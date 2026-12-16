@@ -51,7 +51,9 @@ struct FuncEntry {
     defined: bool,
     def_order: usize,
     direct_calls: Vec<usize>,
+    reachable_calls: Vec<usize>,
     direct_used_globals: HashSet<String>,
+    writes_output: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +224,10 @@ pub(super) struct Compiler<'a> {
     fatal_nesting: bool,
     total_private_bytes: u64,
     const_slots: HashMap<usize, ConstVal>,
+    local_consts: HashMap<usize, ConstVal>,
+    fold_local_consts: bool,
+    stmt_reachable: bool,
+    reachable_output_write: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -293,6 +299,10 @@ impl<'a> Compiler<'a> {
             fatal_nesting: false,
             total_private_bytes: 0,
             const_slots: HashMap::new(),
+            local_consts: HashMap::new(),
+            fold_local_consts: false,
+            stmt_reachable: true,
+            reachable_output_write: false,
         };
         c.init_builtins();
         for item in items {
@@ -434,6 +444,21 @@ impl<'a> Compiler<'a> {
 
     fn alloc(&mut self) -> Option<usize> {
         self.alloc_slots(1)
+    }
+
+    fn invalidate_slot_consts(&mut self, base: usize, count: usize) {
+        let end = base.saturating_add(count.max(1));
+        self.local_consts.retain(|&slot, _| slot < base || slot >= end);
+    }
+
+    fn invalidate_target_consts(&mut self, target: &LValueTarget) {
+        match target {
+            LValueTarget::Slots(addr) if addr.terms.is_empty() => {
+                self.invalidate_slot_consts(addr.base, addr.slot_count);
+            }
+            LValueTarget::Dummy => {}
+            _ => self.local_consts.clear(),
+        }
     }
 
     fn push_scope(&mut self) {
@@ -875,6 +900,7 @@ impl<'a> Compiler<'a> {
             let slot = self.alloc_slots(slot_count)?;
 
             let mut const_val = None;
+            let mut local_const = None;
             if let Some((ref init_expr, eq_loc)) = d.init {
                 if matches!(storage, Storage::Attribute | Storage::Uniform | Storage::Varying) {
                     let qtok = match storage {
@@ -975,6 +1001,9 @@ impl<'a> Compiler<'a> {
                                     );
                                 }
                             }
+                            if storage == Storage::Local {
+                                local_const = rhs.const_val;
+                            }
                             code.push(Op::Copy { dst: slot, src: rhs.slot, count: slot_count });
                         }
                     }
@@ -1013,6 +1042,13 @@ impl<'a> Compiler<'a> {
                 invariant: is_invariant,
             };
             self.scopes.last_mut().unwrap().vars.insert(d.name.clone(), sym);
+            if storage == Storage::Local {
+                if let Some(cv) = local_const {
+                    self.local_consts.insert(slot, cv);
+                } else {
+                    self.invalidate_slot_consts(slot, slot_count);
+                }
+            }
             if is_global && matches!(storage, Storage::Attribute | Storage::Uniform | Storage::Varying) {
                 self.stage.vars.insert(
                     d.name.clone(),
@@ -1168,7 +1204,9 @@ impl<'a> Compiler<'a> {
                 defined: false,
                 def_order: usize::MAX,
                 direct_calls: Vec::new(),
+                reachable_calls: Vec::new(),
                 direct_used_globals: HashSet::new(),
+                writes_output: false,
             });
             self.stage.functions.push(Vec::new());
             self.fn_by_name.entry(func.name.clone()).or_default().push(id);
@@ -1217,10 +1255,20 @@ impl<'a> Compiler<'a> {
         let prev_ret = self.current_ret.replace((canonical_ret_ty, canonical_ret_prec, ret_slot, ret_slot_count));
         let prev_used = std::mem::take(&mut self.current_used_globals);
 
+        let prev_stmt_reachable = self.stmt_reachable;
+        let prev_reachable_output = self.reachable_output_write;
+        self.stmt_reachable = true;
+        self.reachable_output_write = false;
+        self.local_consts.clear();
         let mut body_code = Vec::new();
         for stmt in stmts {
-            let _ = self.compile_stmt(stmt, &mut body_code);
+            let falls = self.compile_stmt(stmt, &mut body_code).unwrap_or(false);
+            self.stmt_reachable = falls;
         }
+        let writes_output = self.reachable_output_write;
+        self.stmt_reachable = prev_stmt_reachable;
+        self.reachable_output_write = prev_reachable_output;
+        self.functions[func_id].writes_output = writes_output;
         if canonical_ret_ty != BaseType::Void && !stmts_have_return(stmts) {
             self.diagnostics.error(func.name_loc, "Function does not return a value", &func.name);
         }
@@ -1229,6 +1277,7 @@ impl<'a> Compiler<'a> {
         self.current_fn = prev_fn;
         self.current_ret = prev_ret;
         self.pop_scope();
+        self.local_consts.clear();
 
         self.functions[func_id].direct_used_globals = used;
         self.stage.functions[func_id] = body_code;
@@ -1275,6 +1324,28 @@ impl<'a> Compiler<'a> {
         self.stage.used_globals.extend(self.current_used_globals.iter().cloned());
 
         self.stage.code.push(Op::Call(main_id));
+
+        if !self.vertex && self.essl3 {
+            let mut writes: Vec<bool> = self.functions.iter().map(|f| f.writes_output).collect();
+            loop {
+                let mut changed = false;
+                for id in 0..self.functions.len() {
+                    if !writes[id]
+                        && self.functions[id].reachable_calls.iter().any(|&callee| writes.get(callee).copied().unwrap_or(false))
+                    {
+                        writes[id] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if !writes.get(main_id).copied().unwrap_or(false) {
+                self.diagnostics.global_error("Active draw buffers with missing fragment shader outputs");
+                return None;
+            }
+        }
 
         let output_name = if self.vertex {
             "gl_Position"
@@ -1362,24 +1433,32 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_stmt(&mut self, stmt: &'a Stmt, code: &mut Vec<Op>) -> Option<()> {
+    fn compile_stmt(&mut self, stmt: &'a Stmt, code: &mut Vec<Op>) -> Option<bool> {
+        let incoming = self.stmt_reachable;
         match stmt {
-            Stmt::Empty => Some(()),
+            Stmt::Empty => Some(incoming),
             Stmt::Block(stmts) => {
                 self.push_scope();
+                let mut can_fall = incoming;
                 for s in stmts {
-                    let _ = self.compile_stmt(s, code);
+                    self.stmt_reachable = can_fall;
+                    can_fall = self.compile_stmt(s, code).unwrap_or(false);
                 }
+                self.stmt_reachable = incoming;
                 self.pop_scope();
-                Some(())
+                Some(can_fall)
             }
             Stmt::Precision { prec, ty_name, ty_loc, .. } => {
-                self.handle_precision_stmt(*prec, ty_name, *ty_loc)
+                self.handle_precision_stmt(*prec, ty_name, *ty_loc)?;
+                Some(incoming)
             }
-            Stmt::Var(decl) => self.compile_var_decl(decl, false, code),
+            Stmt::Var(decl) => {
+                self.compile_var_decl(decl, false, code)?;
+                Some(incoming)
+            }
             Stmt::Expr(expr) => {
                 self.compile_expr(expr, code)?;
-                Some(())
+                Some(incoming)
             }
             Stmt::If { cond, close_loc, then_branch, else_branch } => {
                 self.compile_if(cond, *close_loc, then_branch, else_branch.as_deref(), code)
@@ -1404,14 +1483,15 @@ impl<'a> Compiler<'a> {
                 None
             }
             Stmt::For { loc, init, cond, step, body } => {
-                self.compile_for(*loc, init.as_deref(), cond.as_ref(), step.as_ref(), body, code)
+                self.compile_for(*loc, init.as_deref(), cond.as_ref(), step.as_ref(), body, code)?;
+                Some(incoming)
             }
             Stmt::Return { loc, value } => {
                 let (ret_ty, _, ret_slot, ret_count) = self.current_ret?;
                 match (ret_ty, value) {
                     (BaseType::Void, None) => {
                         code.push(Op::Return);
-                        Some(())
+                        Some(false)
                     }
                     (BaseType::Void, Some(_)) => {
                         self.diagnostics.error(*loc, "void function cannot return a value", "return");
@@ -1429,7 +1509,7 @@ impl<'a> Compiler<'a> {
                         }
                         code.push(Op::Copy { dst: ret_slot, src: val.slot, count: ret_count });
                         code.push(Op::Return);
-                        Some(())
+                        Some(false)
                     }
                 }
             }
@@ -1439,7 +1519,7 @@ impl<'a> Compiler<'a> {
                     return None;
                 }
                 code.push(Op::Break);
-                Some(())
+                Some(false)
             }
             Stmt::Continue(loc) => {
                 if self.loop_depth == 0 {
@@ -1447,7 +1527,7 @@ impl<'a> Compiler<'a> {
                     return None;
                 }
                 code.push(Op::Continue);
-                Some(())
+                Some(false)
             }
             Stmt::Discard(loc) => {
                 if self.vertex {
@@ -1455,7 +1535,7 @@ impl<'a> Compiler<'a> {
                     return None;
                 }
                 code.push(Op::Discard);
-                Some(())
+                Some(false)
             }
         }
     }
@@ -1468,25 +1548,51 @@ impl<'a> Compiler<'a> {
         then_branch: &'a Stmt,
         else_branch: Option<&'a Stmt>,
         code: &mut Vec<Op>,
-    ) -> Option<()> {
+    ) -> Option<bool> {
+        let incoming = self.stmt_reachable;
+        self.stmt_reachable = incoming;
         let cv = self.compile_expr(cond, code)?;
         if cv.ty != BaseType::Bool {
             self.diagnostics.error(close_loc, "boolean expression expected", "");
             self.diagnostics.error(close_loc, "boolean expression expected", "");
             return None;
         }
+        let const_cond = cv.const_val.and_then(ConstVal::as_bool);
+        let then_reach = incoming && const_cond != Some(false);
+        let else_reach = incoming && const_cond != Some(true);
         let saved_used = self.current_used_globals.clone();
+        let base_consts = self.local_consts.clone();
+        self.local_consts = base_consts.clone();
+        self.stmt_reachable = then_reach;
         let mut then_code = Vec::new();
-        self.compile_stmt(then_branch, &mut then_code)?;
+        let then_fall = self.compile_stmt(then_branch, &mut then_code)?;
+        let then_consts = std::mem::replace(&mut self.local_consts, base_consts.clone());
         let then_used = std::mem::replace(&mut self.current_used_globals, saved_used.clone());
 
         let mut else_code = Vec::new();
-        if let Some(eb) = else_branch {
-            self.compile_stmt(eb, &mut else_code)?;
-        }
+        let else_fall = if let Some(eb) = else_branch {
+            self.stmt_reachable = else_reach;
+            self.compile_stmt(eb, &mut else_code)?
+        } else {
+            else_reach
+        };
+        let else_consts = std::mem::replace(&mut self.local_consts, HashMap::new());
+        self.local_consts = match const_cond {
+            Some(true) => then_consts,
+            Some(false) => else_consts,
+            None => {
+                let mut merged = HashMap::new();
+                for (slot, val) in then_consts {
+                    if else_consts.get(&slot) == Some(&val) {
+                        merged.insert(slot, val);
+                    }
+                }
+                merged
+            }
+        };
         let else_used = std::mem::replace(&mut self.current_used_globals, saved_used);
 
-        match cv.const_val.and_then(ConstVal::as_bool) {
+        match const_cond {
             Some(false) => {
                 for name in then_used {
                     if self.stage.vars.get(&name).is_some_and(|v| v.storage == Storage::Varying) {
@@ -1509,10 +1615,30 @@ impl<'a> Compiler<'a> {
             }
         }
         code.push(Op::Branch(cv.slot, then_code, else_code));
-        Some(())
+        self.stmt_reachable = incoming;
+        Some(match const_cond {
+            Some(true) => then_fall,
+            Some(false) => else_fall,
+            None => then_fall || else_fall,
+        })
     }
 
     fn compile_for(
+        &mut self,
+        for_loc: Loc,
+        init: Option<&'a ForInit>,
+        cond: Option<&'a Expr>,
+        step: Option<&'a Expr>,
+        body: &'a Stmt,
+        code: &mut Vec<Op>,
+    ) -> Option<()> {
+        self.local_consts.clear();
+        let result = self.compile_for_inner(for_loc, init, cond, step, body, code);
+        self.local_consts.clear();
+        result
+    }
+
+    fn compile_for_inner(
         &mut self,
         for_loc: Loc,
         init: Option<&'a ForInit>,
@@ -1793,20 +1919,30 @@ impl<'a> Compiler<'a> {
         }
 
         let mut body_ops = Vec::new();
+        let incoming = self.stmt_reachable;
         self.loop_depth += 1;
         let res = match body {
             Stmt::Block(stmts) => {
                 let mut ok = Some(());
+                let mut can_fall = incoming;
                 for s in stmts {
-                    if self.compile_stmt(s, &mut body_ops).is_none() {
-                        ok = None;
-                        break;
+                    self.stmt_reachable = can_fall;
+                    match self.compile_stmt(s, &mut body_ops) {
+                        Some(falls) => can_fall = falls,
+                        None => {
+                            ok = None;
+                            break;
+                        }
                     }
                 }
                 ok
             }
-            other => self.compile_stmt(other, &mut body_ops),
+            other => {
+                self.stmt_reachable = incoming;
+                self.compile_stmt(other, &mut body_ops).map(|_| ())
+            }
         };
+        self.stmt_reachable = incoming;
         self.loop_depth -= 1;
         self.pop_scope();
         res?;
@@ -2004,16 +2140,24 @@ impl<'a> Compiler<'a> {
                 } else {
                     Some((name.as_str(), expr.loc))
                 };
+                let slot = var.slot.unwrap_or(0);
+                let const_val = var.const_val.or_else(|| {
+                    if self.fold_local_consts && var.storage == Storage::Local {
+                        self.local_consts.get(&slot).copied()
+                    } else {
+                        None
+                    }
+                });
                 Some(ValExpr {
                     ty: var.ty,
                     array_len: var.array_len,
-                    slot: var.slot.unwrap_or(0),
+                    slot,
                     slot_count: var.slot_count,
                     precision: var.precision,
                     is_const,
                     has_call: false,
                     storage: Some(var.storage),
-                    const_val: var.const_val,
+                    const_val,
                     var: Some((name.as_str(), expr.loc)),
                     non_const_var,
                     cmp_lhs: None,
@@ -2025,8 +2169,17 @@ impl<'a> Compiler<'a> {
             ExprKind::Binary { op, op_loc, lhs, rhs } => {
                 let l = self.compile_expr(lhs, code)?;
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let base_consts = self.local_consts.clone();
                     let start = code.len();
                     let r = self.compile_expr(rhs, code)?;
+                    let rhs_consts = std::mem::replace(&mut self.local_consts, base_consts.clone());
+                    let mut merged = HashMap::new();
+                    for (slot, val) in base_consts {
+                        if rhs_consts.get(&slot) == Some(&val) {
+                            merged.insert(slot, val);
+                        }
+                    }
+                    self.local_consts = merged;
                     let rhs_code = code.split_off(start);
                     let (yes, no) = if *op == BinaryOp::And { (rhs_code, Vec::new()) } else { (Vec::new(), rhs_code) };
                     code.push(Op::Branch(l.slot, yes, no));
@@ -2355,7 +2508,17 @@ impl<'a> Compiler<'a> {
                         );
                         return None;
                     }
+                    let local_const = if linfo.storage == Some(Storage::Local) {
+                        rval.const_val
+                    } else {
+                        None
+                    };
                     self.write_lvalue(&target, linfo.ty, rval.slot, code)?;
+                    if let Some(cv) = local_const {
+                        if matches!(target, LValueTarget::Slots(ref addr) if addr.terms.is_empty()) {
+                            self.local_consts.insert(linfo.slot, cv);
+                        }
+                    }
                     let mut out = rval;
                     out.is_const = false;
                     out.storage = None;
@@ -2376,6 +2539,11 @@ impl<'a> Compiler<'a> {
                     _ => unreachable!(),
                 };
                 let old_slot = self.read_lvalue(&target, linfo.ty, code)?;
+                let old_const = if linfo.storage == Some(Storage::Local) {
+                    self.local_consts.get(&linfo.slot).copied()
+                } else {
+                    None
+                };
                 let old_expr = ValExpr {
                     ty: linfo.ty,
                     array_len: None,
@@ -2385,7 +2553,7 @@ impl<'a> Compiler<'a> {
                     is_const: false,
                     has_call: false,
                     storage: None,
-                    const_val: None,
+                    const_val: old_const,
                     var: linfo.var,
                     non_const_var: linfo.non_const_var,
                     cmp_lhs: None,
@@ -2407,7 +2575,17 @@ impl<'a> Compiler<'a> {
                     return None;
                 }
                 let computed = self.compile_binary(bin_op, op_loc, old_expr, rval, code)?;
+                let new_const = if linfo.storage == Some(Storage::Local) {
+                    computed.const_val
+                } else {
+                    None
+                };
                 self.write_lvalue(&target, linfo.ty, computed.slot, code)?;
+                if let Some(cv) = new_const {
+                    if matches!(target, LValueTarget::Slots(ref addr) if addr.terms.is_empty()) {
+                        self.local_consts.insert(linfo.slot, cv);
+                    }
+                }
                 Some(computed)
     }
 
@@ -2420,12 +2598,29 @@ impl<'a> Compiler<'a> {
                     return None;
                 }
                 let saved_used = self.current_used_globals.clone();
+                let base_consts = self.local_consts.clone();
+                self.local_consts = base_consts.clone();
                 let mut yes_code = Vec::new();
                 let y = self.compile_expr(yes, &mut yes_code)?;
+                let yes_consts = std::mem::replace(&mut self.local_consts, base_consts.clone());
                 let yes_used = std::mem::replace(&mut self.current_used_globals, saved_used.clone());
 
                 let mut no_code = Vec::new();
                 let n = self.compile_expr(no, &mut no_code)?;
+                let no_consts = std::mem::replace(&mut self.local_consts, HashMap::new());
+                self.local_consts = match c.const_val.and_then(ConstVal::as_bool) {
+                    Some(true) => yes_consts,
+                    Some(false) => no_consts,
+                    None => {
+                        let mut merged = HashMap::new();
+                        for (slot, val) in yes_consts {
+                            if no_consts.get(&slot) == Some(&val) {
+                                merged.insert(slot, val);
+                            }
+                        }
+                        merged
+                    }
+                };
                 let no_used = std::mem::replace(&mut self.current_used_globals, saved_used);
 
                 match c.const_val.and_then(ConstVal::as_bool) {
@@ -3268,6 +3463,9 @@ impl<'a> Compiler<'a> {
                 }
                 if let Some(cur_fn) = self.current_fn {
                     self.functions[cur_fn].direct_calls.push(fid);
+                    if self.stmt_reachable {
+                        self.functions[cur_fn].reachable_calls.push(fid);
+                    }
                 }
                 code.push(Op::Call(fid));
                 for (target, param_ty, param_slot, _, _) in inout_targets {
@@ -3302,9 +3500,18 @@ impl<'a> Compiler<'a> {
         }
 
         let mut compiled_args = Vec::with_capacity(arg_exprs.len());
-        for ae in arg_exprs {
-            compiled_args.push(self.compile_expr(ae, code)?);
+        let prev_fold = self.fold_local_consts;
+        if BaseType::parse_builtin(name).is_none() && self.lookup_struct(name).is_none() {
+            self.fold_local_consts = true;
         }
+        for ae in arg_exprs {
+            let Some(arg) = self.compile_expr(ae, code) else {
+                self.fold_local_consts = prev_fold;
+                return None;
+            };
+            compiled_args.push(arg);
+        }
+        self.fold_local_consts = prev_fold;
         self.compile_builtin_or_ctor(name, name_loc, &compiled_args, code)
     }
 
@@ -3440,10 +3647,14 @@ impl<'a> Compiler<'a> {
         if let Some(res) = call_builtin(name, name_loc, self.vertex, &b_args, self.diagnostics, self.essl3) {
             let slot = self.alloc()?;
             let cost = builtin_cost(name, args, res.ty);
+            let eval = match res.const_val {
+                Some(value) => Box::new(move |_: &[Value], _: &super::Units| value.to_value()) as super::Eval,
+                None => res.eval,
+            };
             let op = if is_float_type(res.ty) {
-                Op::SetFloat(slot, res.eval, cost)
+                Op::SetFloat(slot, eval, cost)
             } else {
-                Op::Set(slot, res.eval, cost)
+                Op::Set(slot, eval, cost)
             };
             code.push(op);
             return Some(ValExpr {
@@ -3726,9 +3937,15 @@ impl<'a> Compiler<'a> {
                     }
                     Storage::FragColor => {
                         self.used_frag_color = true;
+                        if self.stmt_reachable {
+                            self.reachable_output_write = true;
+                        }
                     }
                     Storage::FragData => {
                         self.used_frag_data = true;
+                        if self.stmt_reachable {
+                            self.reachable_output_write = true;
+                        }
                     }
                     _ => {}
                 }
@@ -4138,6 +4355,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn write_lvalue(&mut self, target: &LValueTarget, ty: BaseType, src_slot: usize, code: &mut Vec<Op>) -> Option<()> {
+        self.invalidate_target_consts(target);
         match target {
             LValueTarget::Slots(addr) => {
                 let count = addr.slot_count.max(1);

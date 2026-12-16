@@ -75,7 +75,6 @@ const PI2: f32 = 0.15915494;
 const SIN5_A: f32 = 74.43889;
 const SIN5_B: f32 = -41.16937;
 const SIN5_C: f32 = 6.2823086;
-const LOG2_LN2: f32 = std::f32::consts::LN_2;
 
 fn min_sw(x: f32, y: f32) -> f32 {
     if x < y { x } else { y }
@@ -307,22 +306,50 @@ fn eval_unary_float(name: &str, relaxed: bool) -> Option<fn(f32) -> f32> {
     })
 }
 
+fn angle_min(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+fn angle_max(a: f32, b: f32) -> f32 {
+    if a < b { b } else { a }
+}
+
+fn angle_clamp(x: f32, min: f32, max: f32) -> f32 {
+    if x > min { if x > max { max } else { x } } else { min }
+}
+
+fn angle_vector_length(values: &[f32]) -> f32 {
+    let mut result = 0.0f32;
+    for &value in values {
+        result += value * value;
+    }
+    result.sqrt()
+}
+
+fn angle_vector_dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut result = 0.0f32;
+    for i in 0..a.len() {
+        result += a[i] * b[i];
+    }
+    result
+}
+
 fn fold_unary_float(name: &str) -> Option<fn(f32) -> f32> {
     Some(match name {
-        "radians" => |d| d * (std::f32::consts::PI / 180.),
-        "degrees" => |r| r * (180. / std::f32::consts::PI),
+        "radians" => |d| DEG_TO_RAD * d,
+        "degrees" => |r| RAD_TO_DEG * r,
         "sin" => f32::sin,
         "cos" => f32::cos,
         "tan" => f32::tan,
-        "asin" => f32::asin,
-        "acos" => f32::acos,
+        "asin" => |x| if x.abs() > 1.0 { 0.0 } else { x.asin() },
+        "acos" => |x| if x.abs() > 1.0 { 0.0 } else { x.acos() },
         "atan" => f32::atan,
         "exp" => f32::exp,
-        "log" => f32::ln,
+        "log" => |x| if x <= 0.0 { 0.0 } else { x.ln() },
         "exp2" => f32::exp2,
-        "log2" => |x| x.ln() / LOG2_LN2,
-        "sqrt" => f32::sqrt,
-        "inversesqrt" => |x| 1.0 / x.sqrt(),
+        "log2" => |x| if x <= 0.0 { 0.0 } else { x.ln() / 2.0f32.ln() },
+        "sqrt" => |x| if x < 0.0 { 0.0 } else { x.sqrt() },
+        "inversesqrt" => |x| if x <= 0.0 { 0.0 } else { 1.0 / x.sqrt() },
         "abs" => f32::abs,
         "sign" => sw_sign,
         "floor" => f32::floor,
@@ -604,15 +631,16 @@ pub(super) fn call_builtin(
             let normalize = name == "normalize";
             let const_val = match cx {
                 Some(ConstVal::Float(a, _)) => {
-                    let len = dot(n, |i| (a[i], a[i])).sqrt();
+                    let len = angle_vector_length(&a[..n]);
                     if normalize {
                         let mut out = [0.; 16];
-                        if len == 0. {
+                        if len != 0. {
+                            for i in 0..n { out[i] = a[i] / len; }
+                        } else {
                             for _ in 0..n {
                                 diagnostics.warning(call_loc, "operation result is undefined for the values passed in", "normalize");
                             }
                         }
-                        for i in 0..n { out[i] = a[i] * len.recip(); }
                         Some(ConstVal::Float(out, n))
                     } else {
                         Some(ConstVal::scalar_float(len))
@@ -640,7 +668,7 @@ pub(super) fn call_builtin(
             "dot" if tx == ty => {
                 let const_val = match (cx, cy) {
                     (Some(ConstVal::Float(a, _)), Some(ConstVal::Float(b, _))) => {
-                        Some(ConstVal::scalar_float(dot(n, |i| (a[i], b[i]))))
+                        Some(ConstVal::scalar_float(angle_vector_dot(&a[..n], &b[..n])))
                     }
                     _ => None,
                 };
@@ -654,7 +682,9 @@ pub(super) fn call_builtin(
             "distance" if tx == ty => {
                 let const_val = match (cx, cy) {
                     (Some(ConstVal::Float(a, _)), Some(ConstVal::Float(b, _))) => {
-                        Some(ConstVal::scalar_float(dot(n, |i| (a[i] - b[i], a[i] - b[i])).sqrt()))
+                        let mut diff = [0.; 4];
+                        for i in 0..n { diff[i] = a[i] - b[i]; }
+                        Some(ConstVal::scalar_float(angle_vector_length(&diff[..n])))
                     }
                     _ => None,
                 };
@@ -693,7 +723,7 @@ pub(super) fn call_builtin(
             "reflect" if tx == ty => {
                 let const_val = match (cx, cy) {
                     (Some(ConstVal::Float(i_v, _)), Some(ConstVal::Float(n_v, _))) => {
-                        let d = 2. * dot(n, |k| (n_v[k], i_v[k]));
+                        let d = 2.0f32 * angle_vector_dot(&n_v[..n], &i_v[..n]);
                         let mut out = [0.; 16];
                         for k in 0..n { out[k] = i_v[k] - d * n_v[k]; }
                         Some(ConstVal::Float(out, n))
@@ -711,7 +741,6 @@ pub(super) fn call_builtin(
                 });
             }
             "pow" | "atan" if tx == ty => {
-                let fold: fn(f32, f32) -> f32 = if name == "pow" { f32::powf } else { f32::atan2 };
                 let is_pow = name == "pow";
                 let const_val = match (cx, cy) {
                     (Some(ConstVal::Float(a, _)), Some(ConstVal::Float(b, _))) => {
@@ -724,8 +753,12 @@ pub(super) fn call_builtin(
                             };
                             if undef {
                                 diagnostics.warning(call_loc, "operation result is undefined for the values passed in", name);
+                                out[i] = 0.;
+                            } else if is_pow {
+                                out[i] = a[i].powf(b[i]);
+                            } else {
+                                out[i] = a[i].atan2(b[i]);
                             }
-                            out[i] = fold(a[i], b[i]);
                         }
                         Some(ConstVal::Float(out, n))
                     }
@@ -743,11 +776,6 @@ pub(super) fn call_builtin(
                 });
             }
             "min" | "max" | "mod" if compatible => {
-                let fold: fn(f32, f32) -> f32 = match name {
-                    "min" => f32::min,
-                    "max" => f32::max,
-                    _ => |a, b| a - b * (a / b).floor(),
-                };
                 let run: fn(f32, f32) -> f32 = match name {
                     "min" => min_sw,
                     "max" => max_sw,
@@ -756,7 +784,15 @@ pub(super) fn call_builtin(
                 let const_val = match (cx, cy) {
                     (Some(ConstVal::Float(a, _)), Some(ConstVal::Float(b, bn))) => {
                         let mut out = [0.; 16];
-                        for i in 0..n { out[i] = fold(a[i], b[if bn == 1 { 0 } else { i }]); }
+                        for i in 0..n {
+                            let x = a[i];
+                            let y = b[if bn == 1 { 0 } else { i }];
+                            out[i] = match name {
+                                "min" => angle_min(x, y),
+                                "max" => angle_max(x, y),
+                                _ => x - y * (x / y).floor(),
+                            };
+                        }
                         Some(ConstVal::Float(out, n))
                     }
                     _ => None,
@@ -802,7 +838,7 @@ pub(super) fn call_builtin(
                         let mut out = [0.; 16];
                         for i in 0..n {
                             let t = c[if cn == 1 { 0 } else { i }];
-                            out[i] = t * (b[i] - a[i]) + a[i];
+                            out[i] = a[i] * (1.0f32 - t) + b[i] * t;
                         }
                         Some(ConstVal::Float(out, n))
                     }
@@ -826,18 +862,31 @@ pub(super) fn call_builtin(
                             let k = if ln == 1 { 0 } else { i };
                             if lo[k] > hi[k] {
                                 diagnostics.warning(call_loc, "operation result is undefined for the values passed in", "clamp");
+                                out[i] = 0.;
+                            } else {
+                                out[i] = angle_clamp(a[i], lo[k], hi[k]);
                             }
-                            out[i] = min_sw(max_sw(a[i], lo[k]), hi[k]);
                         }
                         Some(ConstVal::Float(out, n))
                     }
                     _ => None,
                 };
+                let x_and_min_const = matches!(
+                    (cx, cy),
+                    (Some(ConstVal::Float(..)), Some(ConstVal::Float(..)))
+                );
                 return Some(BuiltinResult {
                     ty: tx,
                     precision: prec,
                     eval: Box::new(move |v, _| lanes(n, |i| {
-                        min_sw(max_sw(v[sx][i], component(sy, ty, v, i)), component(sz, tz, v, i))
+                        let x = v[sx][i];
+                        let lo = component(sy, ty, v, i);
+                        let hi = component(sz, tz, v, i);
+                        if x_and_min_const {
+                            angle_clamp(x, lo, hi)
+                        } else {
+                            min_sw(max_sw(x, lo), hi)
+                        }
                     })),
                     const_val,
                 });
@@ -851,9 +900,11 @@ pub(super) fn call_builtin(
                             let k = if en == 1 { 0 } else { i };
                             if e0[k] >= e1[k] {
                                 diagnostics.warning(call_loc, "operation result is undefined for the values passed in", "smoothstep");
+                                out[i] = 0.;
+                            } else {
+                                let t = angle_clamp((x[i] - e0[k]) / (e1[k] - e0[k]), 0.0, 1.0);
+                                out[i] = t * t * (3.0 - 2.0 * t);
                             }
-                            let t = min_sw(max_sw((x[i] - e0[k]) / (e1[k] - e0[k]), 0.0), 1.0);
-                            out[i] = t * t * (3. - 2. * t);
                         }
                         Some(ConstVal::Float(out, nz))
                     }
@@ -874,7 +925,7 @@ pub(super) fn call_builtin(
             "faceforward" if tx == ty && ty == tz => {
                 let const_val = match (cx, cy, cz) {
                     (Some(ConstVal::Float(nv, _)), Some(ConstVal::Float(iv, _)), Some(ConstVal::Float(nref, _))) => {
-                        let d = dot(n, |k| (nref[k], iv[k]));
+                        let d = angle_vector_dot(&nref[..n], &iv[..n]);
                         let mut out = [0.; 16];
                         for k in 0..n { out[k] = if d < 0. { nv[k] } else { -nv[k] }; }
                         Some(ConstVal::Float(out, n))
@@ -895,10 +946,10 @@ pub(super) fn call_builtin(
                 let const_val = match (cx, cy, cz) {
                     (Some(ConstVal::Float(iv, _)), Some(ConstVal::Float(nv, _)), Some(ConstVal::Float(eta_v, _))) => {
                         let eta = eta_v[0];
-                        let d = dot(n, |k| (nv[k], iv[k]));
-                        let k = 1. - eta * eta * (1. - d * d);
+                        let d = angle_vector_dot(&nv[..n], &iv[..n]);
+                        let k = 1.0f32 - eta * eta * (1.0f32 - d * d);
                         let mut out = [0.; 16];
-                        if k >= 0. {
+                        if k >= 0.0 {
                             let scale = eta * d + k.sqrt();
                             for j in 0..n { out[j] = eta * iv[j] - scale * nv[j]; }
                         }

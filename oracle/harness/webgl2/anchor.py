@@ -606,10 +606,11 @@ void main() {
         vs23 = """#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_pos;
-void main() { gl_Position = vec4(sqrt(-1.0), a_pos.y, 0.0, 1.0); }"""
+uniform float u;
+void main() { gl_Position = vec4(sqrt(u), a_pos.y, 0.0, 1.0); }"""
         payload23 = request([0, 0, 16, 16], [193, 197, 199, 211], 4, 1, 3, 0,
                             [], [attr(0, 2, 8, 0, 0)],
-                            floats([v for p in tri for v in p]), '', vs23, fs8)
+                            floats([v for p in tri for v in p]), 'f1:u=-1.0', vs23, fs8)
         check(peers, 'nonfinite-clip-builtin-sqrt-refusal', payload23, bytes([0]))
         readbacks += 1
 

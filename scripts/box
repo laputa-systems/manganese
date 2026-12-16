@@ -101,6 +101,9 @@ run_goldens() {
         exec python3 -B oracle/harness/webgl/browser.py "$runner" "$@"
     fi
     if [ "$box" = webgl2 ]; then
+        if [ "$1" = run ]; then
+            python3 -B oracle/harness/webgl2/threeway.py "$3" || exit $?
+        fi
         exec python3 -B oracle/harness/webgl2/browser.py "$runner" "$@"
     fi
     exec "$runner" "$@"

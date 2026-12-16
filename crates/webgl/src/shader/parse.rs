@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 const MAX_STMT_DEPTH: usize = 208;
 const MAX_EXPR_DEPTH: usize = 256;
+const MAX_PAREN_DEPTH: usize = 2048;
 
 fn is_future_reserved(word: &str) -> bool {
     matches!(
@@ -1196,7 +1197,7 @@ impl<'a> Parser<'a> {
                 while self.peek().is_some_and(|t| t.text == "(") {
                     self.next_token()?;
                     parens += 1;
-                    if depth + parens >= MAX_EXPR_DEPTH {
+                    if parens > MAX_PAREN_DEPTH {
                         return self.expr_too_complex();
                     }
                 }

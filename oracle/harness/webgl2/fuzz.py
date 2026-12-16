@@ -788,6 +788,396 @@ void main() { colorOut = v_color; }'''
                                [(0, 2, 12, 0, 0), (1, 1, 12, 8, 0)], buffer, '', vs, fs)
 
 
+
+_NUMBER_SPELLINGS = [
+    '0.0', '-0.0', '1.0', '-1.0', '2.0', '-2.0', '0.5', '-0.5', '0.25', '0.125', '3.0', '7.0',
+    '1.0e-38', '1.17549435e-38', '-1.17549435e-38', '1.1754944e-38', '3.5264827722071697e-38',
+    '8.228459895236627e-38', '3.4028234663852886e38', '-3.4028234663852886e38',
+    '1.0e20', '-1.0e20', '1.0e14', 'Infinity', '-Infinity', 'NaN', '+Infinity', '+NaN', '-NaN',
+    '0x10', '0X1f', '0b101', '0o17', '+1.5', '.5', '1.', '1e-2', '1.0E+2',
+    '  1.0  ', '\t2.5\t', '1_0', '0x1_0', '1_0.0', '1e', '0x', '', '1e+', '0x1p3',
+]
+
+_CONST_NUMBERS = [
+    '0.0', '-0.0', '1.0', '-1.0', '2.0', '-2.0', '0.5', '-0.5', '0.25', '7.0',
+    '1.0e-38', '-1.0e-38', '1.17549435e-38', '-1.17549435e-38', '3.4028234e38',
+    '-3.4028234e38', '1.0e20', '-1.0e20', '1.0e14', '-1.0e14',
+]
+
+
+_FUZZ_SMALL_TRI = [(-0.12, -0.12), (0.0, -0.12), (-0.12, 0.0)]
+
+
+def _fuzz_shader_request(body, extra='', spec=''):
+    vs = '''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }'''
+    fs = f'''#version 300 es
+precision highp float;
+{extra}
+out vec4 colorOut;
+void main() {{
+  {body}
+}}'''
+    buffer = b''.join(struct.pack('<2f', x, y) for x, y in _FUZZ_SMALL_TRI)
+    return corpus.make_request([0, 0, 16, 16], [17, 34, 51, 68], 4, 1, 3, 0, [],
+                               [(0, 2, 8, 0, 0)], buffer, spec, vs, fs)
+
+
+def _float_expr_case(rng: random.Random, expr: str, extra: str = '', spec: str = '',
+                     vector: int = 0) -> bytes:
+    if vector == 0:
+        body = f'colorOut = vec4({expr}, 0.0, 0.0, 1.0);'
+    elif vector == 2:
+        body = f'vec2 r = {expr}; colorOut = vec4(r, 0.0, 1.0);'
+    else:
+        body = f'vec3 r = {expr}; colorOut = vec4(r, 1.0);'
+    return _fuzz_shader_request(body, extra, spec)
+
+
+def loop_decrement_case(rng: random.Random) -> bytes:
+    kind = rng.randrange(12)
+    if kind == 0:
+        start, end, op, step = rng.choice([(0, 3, '<', 'i++'), (3, 0, '>', 'i--'),
+                                           (0, 4, '<', '++i'), (4, 0, '>', '--i'),
+                                           (8, 2, '>', 'i -= 2'), (-2, 1, '<', 'i += 1')])
+        body = f'int n = 0; for (int i = {start}; i {op} {end}; {step}) {{ n += 1; }} colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);'
+        return _fuzz_shader_request(body)
+    if kind == 1:
+        start, end, op, step = rng.choice([(8.0, 0.0, '>', 'z -= 0.5'), (0.0, 2.0, '<', 'z += 0.25'),
+                                           (4.0, 0.0, '>', 'z--'), (0.0, 4.0, '<', 'z++'),
+                                           (1.0, 0.0, '>', '--z'), (0.0, 1.0, '<', '++z')])
+        body = (f'float y = 0.0; for (float z = {start}; z {op} {end}; {step}) {{ y += z * 0.125; }} '
+                'colorOut = vec4(y / 8.0, 0.0, 0.0, 1.0);')
+        return _fuzz_shader_request(body)
+    if kind == 2:
+        op = rng.choice(['--', '++'])
+        prefix = rng.choice([True, False])
+        stmt = f'{op}d' if prefix else f'd{op}'
+        init = rng.choice([1, 2, 3, -1])
+        body = f'int d = {init}; {stmt}; int q = 8 / d; colorOut = vec4(float(q) / 16.0, 0.0, 0.0, 1.0);'
+        return _fuzz_shader_request(body)
+    if kind == 3:
+        op = rng.choice(['--', '++'])
+        prefix = rng.choice([True, False])
+        stmt = f'{op}x' if prefix else f'x{op}'
+        init = rng.choice(['5.0', '4.0', '2.0', '8.0'])
+        body = f'float x = {init}; {stmt}; colorOut = vec4(x / 8.0, 0.0, 0.0, 1.0);'
+        return _fuzz_shader_request(body)
+    if kind == 4:
+        body = rng.choice([
+            'int n = 0; for (int i = 2; i > 0; i--) { n++; } colorOut = vec4(float(n) / 8.0, 0.0, 0.0, 1.0);',
+            'int n = 0; for (int i = 0; i < 2; i++) { n++; } colorOut = vec4(float(n) / 8.0, 0.0, 0.0, 1.0);',
+            'float y = 0.0; for (int i = 3; i > 0; i--) { y += 0.25; } colorOut = vec4(y, 0.0, 0.0, 1.0);',
+        ])
+        return _fuzz_shader_request(body)
+    if kind == 5:
+        body = 'int n = 0; for (int i = 2; i > 0; i--) { n++; } colorOut = vec4(float(n) / 8.0, 0.0, 0.0, 1.0);'
+        if rng.randrange(2):
+            body = 'float y = 0.0; for (float z = 1.0; z > 0.0; z--) { y += z; } colorOut = vec4(y / 4.0, 0.0, 0.0, 1.0);'
+        return _fuzz_shader_request(body)
+    if kind == 6:
+        body = rng.choice([
+            'int d = 1; d--; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);',
+            'int d = 2; --d; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);',
+            'int d = 0; d++; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);',
+            'int d = 2; d--; d--; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);',
+        ])
+        return _fuzz_shader_request(body)
+    if kind == 7:
+        body = (f'float x = {rng.choice(_CONST_NUMBERS)}; x--; '
+                'float y = x * 1.0e-38; colorOut = vec4(y, 0.0, 0.0, 1.0);')
+        return _fuzz_shader_request(body)
+    if kind == 8:
+        body = (f'float x = {rng.choice(_CONST_NUMBERS)}; --x; '
+                'float y = x * 1.0e-38; colorOut = vec4(y, 0.0, 0.0, 1.0);')
+        return _fuzz_shader_request(body)
+    if kind == 9:
+        body = ('int n = 0; for (int i = 0; i < 3; i++) { int d = 2; d--; if (i == 1) d--; n += d; } '
+                'colorOut = vec4(float(n) / 8.0, 0.0, 0.0, 1.0);')
+        return _fuzz_shader_request(body)
+    if kind == 10:
+        body = ('float y = 1.0; for (float z = 4.0; z > 0.0; z -= 0.5) { y = y * 0.75 + z * 0.125; } '
+                'colorOut = vec4(y / 8.0, 0.0, 0.0, 1.0);')
+        return _fuzz_shader_request(body)
+    body = rng.choice([
+        'int a = 2; int b = a--; int c = a--; colorOut = vec4(float(b + c) / 8.0, 0.0, 0.0, 1.0);',
+        'int a = 2; int b = --a; int c = --a; colorOut = vec4(float(b + c) / 8.0, 0.0, 0.0, 1.0);',
+        'float a = 2.0; float b = a--; float c = --a; colorOut = vec4((b + c) / 8.0, 0.0, 0.0, 1.0);',
+    ])
+    return _fuzz_shader_request(body)
+
+
+def constant_division_case(rng: random.Random) -> bytes:
+    value = rng.choice(['3.5264827722071697e-38', '8.228459895236627e-38', '1.17549435e-38',
+                        '1.1754944e-38', '3.0', '7.0', '-2.0', '0.0', '1.0e38', 'Infinity', 'NaN', '1_0'])
+    divisor = rng.choice(['3.0', '7.0', '2.0', '-3.0', '0.25', '1.0 + 2.0', '(2.0 + 5.0)'])
+    kind = rng.randrange(10)
+    if kind == 0:
+        return _fuzz_shader_request('float x = u / ' + divisor + '; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+                                    'uniform float u;', f'f1:u={value}')
+    if kind == 1:
+        return _fuzz_shader_request('vec2 x = vec2(u, u) / ' + divisor + '; colorOut = vec4(x, 0.0, 1.0);',
+                                    'uniform float u;', f'f1:u={value}')
+    if kind == 2:
+        denom = rng.choice(['3.0', '7.0'])
+        return _fuzz_shader_request(f'const float k = {denom}; float x = u / k; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+                                    'uniform float u;', f'f1:u={value}')
+    if kind == 3:
+        return _fuzz_shader_request('float x = u; x /= ' + divisor + '; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+                                    'uniform float u;', f'f1:u={value}')
+    if kind == 4:
+        return _fuzz_shader_request('vec3 x = vec3(u); x /= 3.0; colorOut = vec4(x, 1.0);',
+                                    'uniform float u;', f'f1:u={value}')
+    if kind == 5:
+        denom = rng.choice(['3.0', '7.0', '0.25', '1.0e38'])
+        return _fuzz_shader_request(f'float x = {value if value not in ("Infinity", "NaN", "1_0") else "1.0"} / {denom}; '
+                                    'colorOut = vec4(x, 0.0, 0.0, 1.0);')
+    if kind == 6:
+        return _fuzz_shader_request(
+            f'float x = u / {divisor} / {rng.choice(["2.0", "3.0", "7.0"])}; '
+            'colorOut = vec4(x, 0.0, 0.0, 1.0);', 'uniform float u;', f'f1:u={value}')
+    if kind == 7:
+        return _fuzz_shader_request(
+            'float x = u / 3.0 + u / 7.0; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+            'uniform float u;', f'f1:u={value}')
+    if kind == 8:
+        return _fuzz_shader_request(
+            'mat2 m = mat2(1.0, 0.0, 0.0, 1.0); mat2 x = m / 3.0; colorOut = vec4(x[0][0], x[1][1], 0.0, 1.0);')
+    return _fuzz_shader_request(
+        f'float x = 1.0; for (int i = 0; i < 3; i++) {{ x = x / 3.0; }} '
+        f'float y = u / 7.0 + x; colorOut = vec4(y, 0.0, 0.0, 1.0);',
+        'uniform float u;', f'f1:u={value}')
+
+
+def builtin_edge_case(rng: random.Random) -> bytes:
+    numbers = [
+        '0.0', '-0.0', '1.0', '-1.0', '2.0', '-2.0', '0.5', '-0.5', '0.25', '0.75', '3.0', '7.0',
+        '1.0e-38', '-1.0e-38', '1.17549435e-38', '-1.17549435e-38',
+        '3.4028234e38', '-3.4028234e38', '1.0e20', '-1.0e20', '1.0e14', '-1.0e14',
+    ]
+    unary = ['radians', 'degrees', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan',
+             'exp', 'log', 'exp2', 'log2', 'sqrt', 'inversesqrt', 'abs', 'sign',
+             'floor', 'ceil', 'fract']
+    binary = ['pow', 'mod', 'atan', 'min', 'max', 'step']
+    use_uniform = rng.randrange(2) == 0
+    if use_uniform:
+        arg = 'u'
+        extra = 'uniform float u;'
+        spec = f'f1:u={rng.choice(_NUMBER_SPELLINGS)}'
+    else:
+        arg = rng.choice(numbers)
+        extra = ''
+        spec = ''
+    kind = rng.randrange(6)
+    if kind == 0:
+        name = rng.choice(unary)
+        expr = f'{name}({arg})'
+    elif kind == 1:
+        name = rng.choice(binary)
+        other = rng.choice(numbers) if not use_uniform or rng.randrange(2) else 'u'
+        expr = f'{name}({arg}, {other})'
+    elif kind == 2:
+        name = rng.choice(['clamp', 'mix', 'smoothstep', 'step'])
+        if name == 'clamp':
+            expr = f'clamp({arg}, {rng.choice(numbers)}, {rng.choice(numbers)})'
+        elif name == 'mix':
+            expr = f'mix({arg}, {rng.choice(numbers)}, {rng.choice(numbers)})'
+        elif name == 'smoothstep':
+            expr = f'smoothstep({rng.choice(numbers)}, {rng.choice(numbers)}, {arg})'
+        else:
+            expr = f'step({rng.choice(numbers)}, {arg})'
+    elif kind == 3:
+        name = rng.choice(['length', 'normalize', 'reflect', 'refract', 'faceforward', 'dot', 'distance', 'cross'])
+        a = rng.choice(numbers)
+        b = rng.choice(numbers)
+        c = rng.choice(numbers)
+        if name in ('length',):
+            expr = f'length(vec2({arg}, {b}))'
+        elif name == 'normalize':
+            expr = f'normalize(vec2({arg}, {b}))'
+        elif name == 'reflect':
+            expr = f'reflect(vec2({arg}, {b}), vec2({c}, {rng.choice(numbers)}))'
+        elif name == 'refract':
+            expr = f'refract(vec2({arg}, {b}), vec2({c}, {rng.choice(numbers)}), {rng.choice(numbers)})'
+        elif name == 'faceforward':
+            expr = f'faceforward(vec3({arg}, {a}, {b}), vec3({c}, 1.0, 0.5), vec3(-1.0, 0.25, 2.0))'
+        elif name == 'dot':
+            expr = f'dot(vec2({arg}, {a}), vec2({b}, {c}))'
+        elif name == 'distance':
+            expr = f'distance(vec2({arg}, {a}), vec2({b}, {c}))'
+        else:
+            expr = f'cross(vec3({arg}, {a}, {b}), vec3({c}, 1.0, 0.5))'
+        vector = 3 if name in ('faceforward', 'cross') else 2
+        if vector == 3:
+            body = f'vec3 r = {expr}; colorOut = vec4(r, 1.0);'
+        else:
+            body = f'vec2 r = {expr}; colorOut = vec4(r, 0.0, 1.0);'
+        return _fuzz_shader_request(body, extra, spec)
+    elif kind == 4:
+        expr = rng.choice([
+            f'{rng.choice(unary)}({arg})',
+            f'pow({arg}, {rng.choice(numbers)})',
+            f'atan({arg}, {rng.choice(numbers)})',
+        ])
+    else:
+        expr = f'{rng.choice(binary)}({arg}, {rng.choice(numbers)})'
+    return _fuzz_shader_request(f'colorOut = vec4({expr}, 0.0, 0.0, 1.0);', extra, spec)
+
+
+def vector_builtin_case(rng: random.Random) -> bytes:
+    a = rng.choice(_CONST_NUMBERS)
+    b = rng.choice(_CONST_NUMBERS)
+    c = rng.choice(_CONST_NUMBERS)
+    d = rng.choice(_CONST_NUMBERS)
+    kind = rng.randrange(12)
+    if kind == 0:
+        return _float_expr_case(rng, f'dot(vec2({a}, {b}), vec2({c}, {d}))')
+    if kind == 1:
+        return _float_expr_case(rng, f'distance(vec2({a}, {b}), vec2({c}, {d}))')
+    if kind == 2:
+        return _float_expr_case(rng, f'normalize(vec2({a}, {b}))', vector=2)
+    if kind == 3:
+        return _float_expr_case(rng, f'normalize(vec3({a}, {b}, {c}))', vector=3)
+    if kind == 4:
+        return _float_expr_case(rng, f'reflect(vec2({a}, {b}), vec2({c}, {d}))', vector=2)
+    if kind == 5:
+        return _float_expr_case(rng, f'refract(vec2({a}, {b}), vec2({c}, {d}), {rng.choice(_CONST_NUMBERS)})', vector=2)
+    if kind == 6:
+        return _float_expr_case(rng, f'faceforward(vec3({a}, {b}, {c}), vec3({d}, 1.0, 0.5), vec3(-1.0, 0.25, 2.0))', vector=3)
+    if kind == 7:
+        return _float_expr_case(rng, f'cross(vec3({a}, {b}, {c}), vec3({d}, 1.0, 0.5))', vector=3)
+    if kind == 8:
+        return _float_expr_case(rng, f'vec2({a}, {b}) / {rng.choice(_CONST_NUMBERS)}', vector=2)
+    if kind == 9:
+        return _float_expr_case(rng, f'mat2({a}, {b}, {c}, {d}) * vec2(0.5, 0.25)', vector=2)
+    if kind == 10:
+        return _fuzz_shader_request(f'mat2 m = mat2({a}, {b}, {c}, {d}); mat2 n = matrixCompMult(m, mat2(0.5, 1.0, 1.0, 0.25)); '
+                                    'colorOut = vec4(n[0][0], n[1][1], 0.0, 1.0);')
+    return _fuzz_shader_request(
+        f'vec2 v = abs(vec2({a}, {b})); vec2 w = sign(vec2({c}, {d})); vec2 q = floor(v) + ceil(w) + fract(v); '
+        'colorOut = vec4(q, 0.0, 1.0);')
+
+
+def deep_nesting_case(rng: random.Random) -> bytes:
+    depth = rng.choice([1, 8, 32, 100, 128, 200, 255, 256, 300, 400])
+    inner = rng.choice(['1.0', '0.25', '2.0', '-0.5', '1.0 + 0.0'])
+    expr = '(' * depth + inner + ')' * depth
+    if rng.randrange(2):
+        expr = '+' * rng.randint(1, 8) + expr
+    body = f'colorOut = vec4({expr} * 0.25, 0.0, 0.0, 1.0);'
+    return _fuzz_shader_request(body)
+
+
+def static_refusal_case(rng: random.Random) -> bytes:
+    choices = [
+        # loop bounds, init, step, index assignment, float loop step
+        ('uniform int u;', 'int n = 0; for (int i = 0; i < u; i++) { n++; } colorOut = vec4(float(n), 0.0, 0.0, 1.0);', 'i1:u=3'),
+        ('', 'int b = 3; int n = 0; for (int i = 0; i < b; i++) { n++; } colorOut = vec4(float(n), 0.0, 0.0, 1.0);', ''),
+        ('uniform int u;', 'int n = 0; for (int i = 0; i < 3 && u > 0; i++) { n++; } colorOut = vec4(float(n), 0.0, 0.0, 1.0);', 'i1:u=1'),
+        ('uniform int u;', 'int n = 0; for (int i = 0; i < 3; i += u) { n++; } colorOut = vec4(float(n), 0.0, 0.0, 1.0);', 'i1:u=1'),
+        ('uniform int u;', 'int n = 0; for (int i = u; i < 3; i++) { n++; } colorOut = vec4(float(n), 0.0, 0.0, 1.0);', 'i1:u=0'),
+        ('', 'int n = 0; for (int i = 0; i < 3; i++) { i = 1; n++; } colorOut = vec4(float(n), 0.0, 0.0, 1.0);', ''),
+        ('', 'int n = 0; for (int i = 0; i < 3; i++) { i += 1; n++; } colorOut = vec4(float(n), 0.0, 0.0, 1.0);', ''),
+        ('', 'int i = 0; for (i = 0; i < 3; i++) { } colorOut = vec4(1.0, 0.0, 0.0, 1.0);', ''),
+        ('', 'for (int i = 0, j = 0; i < 3; i++) { } colorOut = vec4(1.0, 0.0, 0.0, 1.0);', ''),
+        ('', 'for (; ; ) { break; } colorOut = vec4(1.0, 0.0, 0.0, 1.0);', ''),
+        ('', 'for (int i = 0; i < 3; ) { } colorOut = vec4(1.0, 0.0, 0.0, 1.0);', ''),
+        ('', 'int n = 0; while (n < 3) { n++; } colorOut = vec4(1.0, 0.0, 0.0, 1.0);', ''),
+        ('', 'int n = 0; do { n++; } while (n < 3); colorOut = vec4(1.0, 0.0, 0.0, 1.0);', ''),
+        ('', 'for (bool b = false; b; b = false) { } colorOut = vec4(1.0, 0.0, 0.0, 1.0);', ''),
+        # dynamic indices
+        ('uniform int u;', 'float a[3]; a[0]=1.0; a[1]=2.0; a[2]=3.0; colorOut = vec4(a[u], 0.0, 0.0, 1.0);', 'i1:u=2'),
+        ('uniform int u;', 'vec3 v = vec3(1.0, 2.0, 3.0); colorOut = vec4(v[u], 0.0, 0.0, 1.0);', 'i1:u=2'),
+        ('uniform int u;', 'mat2 m = mat2(1.0, 2.0, 3.0, 4.0); colorOut = vec4(m[u], 0.0, 1.0);', 'i1:u=1'),
+        ('', 'float a[2]; colorOut = vec4(a[2], 0.0, 0.0, 1.0);', ''),
+        ('', 'float a[2]; colorOut = vec4(a[-1], 0.0, 0.0, 1.0);', ''),
+        ('', 'vec2 v = vec2(1.0); colorOut = vec4(v[2], 0.0, 0.0, 1.0);', ''),
+        # declaration and qualifier refusals
+        ('uniform float u;', 'const float k; colorOut = vec4(k, 0.0, 0.0, 1.0);', 'f1:u=1.0'),
+        ('uniform float u;', 'const float k = u; colorOut = vec4(k, 0.0, 0.0, 1.0);', 'f1:u=1.0'),
+        ('uniform float u;', 'float a[2] = float[2](1.0, 2.0); colorOut = vec4(a[0], 0.0, 0.0, 1.0);', 'f1:u=1.0'),
+        ('', 'uniform float x = 1.0; out vec4 colorOut2; void main() { colorOut = vec4(x); }', ''),
+        ('uniform float u;', 'uniform float u = 1.0; colorOut = vec4(u);', 'f1:u=1.0'),
+        # l-values and type errors
+        ('', 'const int k = 1; k = 2; colorOut = vec4(float(k), 0.0, 0.0, 1.0);', ''),
+        ('uniform int u;', 'u = 2; colorOut = vec4(float(u), 0.0, 0.0, 1.0);', 'i1:u=1'),
+        ('', 'int x = 1; 1 = x; colorOut = vec4(float(x), 0.0, 0.0, 1.0);', ''),
+        ('', 'int x = 1; (x > 0 ? x : 1) = 2; colorOut = vec4(float(x), 0.0, 0.0, 1.0);', ''),
+        ('', 'int x = 1; (true ? x : 2) = 2; colorOut = vec4(float(x), 0.0, 0.0, 1.0);', ''),
+        ('', 'int x = 1; x += 1.0; colorOut = vec4(float(x), 0.0, 0.0, 1.0);', ''),
+        ('', 'int x = 1; x *= 2.0; colorOut = vec4(float(x), 0.0, 0.0, 1.0);', ''),
+        ('', 'vec2 v = vec2(1.0); v = 1.0; colorOut = vec4(v, 0.0, 1.0);', ''),
+        ('', 'vec2 v = vec2(1.0); v += 1.0; colorOut = vec4(v, 0.0, 1.0);', ''),
+        ('', 'float x = 1; colorOut = vec4(x, 0.0, 0.0, 1.0);', ''),
+        ('', 'int x = 1.0; colorOut = vec4(float(x), 0.0, 0.0, 1.0);', ''),
+        ('', 'vec2 v = 1.0; colorOut = vec4(v, 0.0, 1.0);', ''),
+        ('', 'colorOut = vec4(float(1) + 2.0, 0.0, 0.0, 1.0);', ''),
+        ('', 'colorOut = vec4(1.0 % 2.0, 0.0, 0.0, 1.0);', ''),
+        ('', 'colorOut = vec4(1.0 & 2.0, 0.0, 0.0, 1.0);', ''),
+        ('', 'vec2 v = vec2(1.0); colorOut = vec4(v.x, v.y, 0.0, 1.0) = vec4(1.0);', ''),
+        ('', 'int x = 1; colorOut = vec4(float(x++ + 1), 0.0, 0.0, 1.0);', ''),
+        ('', 'float x = 1.0; int y = 2; x = true ? x : y; colorOut = vec4(x, 0.0, 0.0, 1.0);', ''),
+        # constructors and functions
+        ('', 'colorOut = vec4(vec2(1.0, 2.0), 0.0, 1.0); vec2 v = vec2();', ''),
+        ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); vec2 v = vec2(vec3(1.0));', ''),
+        ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); vec3 v = vec3(vec2(1.0));', ''),
+        ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); mat2 m = mat2(mat3(1.0), 2.0);', ''),
+        ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); vec2 v = vec2(1.0, 2.0, 3.0);', ''),
+        ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); vec2 v = vec2(1.0, 2.0, 3.0);', ''),
+        ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); vec2 v = vec2(vec3(1.0));', ''),
+        ('', 'struct S { float x; }; S s = S(1.0, 2.0); colorOut = vec4(s.x, 0.0, 0.0, 1.0);', ''),
+        ('', 'struct S { float x; }; S s = S(1); colorOut = vec4(s.x, 0.0, 0.0, 1.0);', ''),
+        ('', 'struct S { float x; }; colorOut = vec4(S().x, 0.0, 0.0, 1.0);', ''),
+        ('', 'void f(float x) {} colorOut = vec4(1.0, 0.0, 0.0, 1.0); void main() { f(); }', ''),
+        ('', 'float f(float x) { return x; } void main() { colorOut = vec4(f(1.0, 2.0), 0.0, 0.0, 1.0); }', ''),
+        # builtins and functions outside subset
+        ('uniform sampler2D s;', 'colorOut = vec4(texture(s, vec3(0.5)), 0.0);', ''),
+        ('uniform samplerCube s;', 'colorOut = vec4(texture(s, vec2(0.5)), 0.0);', ''),
+        ('', 'colorOut = vec4(texture2D(vec2(0.5)), 0.0, 0.0, 1.0);', ''),
+        ('', 'colorOut = vec4(dFdx(1.0), 0.0, 0.0, 1.0);', ''),
+        ('', 'colorOut = vec4(1.0); colorOut.x = 2.0;', ''),
+        # fragment interface variations
+        ('', 'colorOut = vec4(1.0);', ''),
+        ('', 'vec4 c = vec4(1.0); colorOut = c;', ''),
+    ]
+    extra, body, spec = rng.choice(choices)
+    if body.startswith('#version'):
+        return _fuzz_shader_request(body, extra, spec)
+    return _fuzz_shader_request(body, extra, spec)
+
+
+def js_number_case(rng: random.Random) -> bytes:
+    value = rng.choice(_NUMBER_SPELLINGS)
+    kind = rng.randrange(8)
+    if kind == 0:
+        body = 'float x = u * 1.0e-14 * 1.0e-14 * 1.0e-12; colorOut = vec4(x, 0.0, 0.0, 1.0);'
+        extra, spec = 'uniform float u;', f'f1:u={value}'
+    elif kind == 1:
+        body = 'float x = u * 0.5; colorOut = vec4(x, 0.0, 0.0, 1.0);'
+        extra, spec = 'uniform float u;', f'f1:u={value}'
+    elif kind == 2:
+        body = 'float x = u * 0.25 + 0.25; colorOut = vec4(x, 0.0, 0.0, 1.0);'
+        extra, spec = 'uniform float u;', f'f1:u={value}'
+    elif kind == 3:
+        body = 'float x = u / 3.0; colorOut = vec4(x, 0.0, 0.0, 1.0);'
+        extra, spec = 'uniform float u;', f'f1:u={value}'
+    elif kind == 4:
+        body = 'vec2 x = vec2(u, -u); colorOut = vec4(x, 0.0, 1.0);'
+        extra, spec = 'uniform float u;', f'f1:u={value}'
+    elif kind == 5:
+        body = 'int x = u; colorOut = vec4(float(x & 255) / 255.0, 0.0, 0.0, 1.0);'
+        extra, spec = 'uniform int u;', f'i1:u={value}'
+    elif kind == 6:
+        body = 'float x = u > 0.0 ? 1.0 : 0.0; colorOut = vec4(x, 0.0, 0.0, 1.0);'
+        extra, spec = 'uniform float u;', f'f1:u={value}'
+    else:
+        body = 'float x = u + 1.0; colorOut = vec4(x * 0.25, 0.0, 0.0, 1.0);'
+        extra, spec = 'uniform float u;', f'f1:u={value}'
+    return _fuzz_shader_request(body, extra, spec)
+
+
 def run_loop(seed: int, cases: int, rng: random.Random, normal, edge) -> None:
     timeout = fuzzdriver.positive('PEER_TIMEOUT_SECS', fuzzdriver.DEFAULT_TIMEOUT_SECS)
     max_output = fuzzdriver.positive('PEER_MAX_OUTPUT', fuzzdriver.DEFAULT_MAX_OUTPUT)
@@ -806,22 +1196,31 @@ def run_loop(seed: int, cases: int, rng: random.Random, normal, edge) -> None:
         for index in range(cases):
             record = b''
             saved = pathlib.Path(f'.work/tmp/fuzz-webgl2-{seed}-case{index}.bin')
-            if rng.randrange(100) < 15:
-                record = edge(rng)
-                fuzzdriver.preserve(record, saved)
-                expected = oracle.ask(record)
-                actual = candidate.ask(record)
-                if expected != b'\x00' or actual != b'\x00':
-                    failure = f'declared refusal returned oracle={expected[:33].hex()} candidate={actual[:33].hex()}'
+            record = edge(rng) if rng.randrange(100) < 15 else normal(rng)
+            fuzzdriver.preserve(record, saved)
+            try:
+                guard_refused = seam.declared_refusal(record)
+            except Exception as error:
+                failure = (f'guard error\nrequest hex={record.hex()}\n'
+                           f'{type(error).__name__}: {error}')
+                break
+            actual = candidate.ask(record)
+            candidate_refused = actual == b'\x00'
+            if guard_refused != candidate_refused:
+                failure = (f'guard disagreement\nguard={guard_refused} '
+                           f'candidate_refused={candidate_refused}\n'
+                           f'candidate hex={actual.hex()}')
+                break
+            expected = oracle.ask(record)
+            if guard_refused:
+                if expected != b'\x00':
+                    failure = (f'guard refused but oracle returned bytes\n'
+                               f'oracle hex={expected.hex()}\ncandidate hex={actual.hex()}')
                     break
-            else:
-                record = normal(rng)
-                fuzzdriver.preserve(record, saved)
-                expected = oracle.ask(record)
-                actual = candidate.ask(record)
-                if expected != actual:
-                    failure = f'divergence\noracle hex={expected.hex()}\ncandidate hex={actual.hex()}'
-                    break
+            elif actual != expected:
+                failure = (f'byte divergence\noracle hex={expected.hex()}\n'
+                           f'candidate hex={actual.hex()}\nguard={guard_refused}')
+                break
             saved.unlink(missing_ok=True)
             completed += 1
         else:
@@ -858,24 +1257,38 @@ def main() -> None:
 
     def generate_normal(r: random.Random) -> bytes:
         roll = r.randrange(100)
-        if roll < 25:
+        if roll < 18:
             return corpus.generate(r, False)
-        if roll < 45:
+        if roll < 28:
             return boundary_case(r)
-        if roll < 55:
+        if roll < 36:
             return near_float_case(r)
+        if roll < 44:
+            return loop_decrement_case(r)
+        if roll < 52:
+            return constant_division_case(r)
+        if roll < 62:
+            return builtin_edge_case(r)
         if roll < 70:
+            return vector_builtin_case(r)
+        if roll < 76:
+            return deep_nesting_case(r)
+        if roll < 82:
+            return static_refusal_case(r)
+        if roll < 88:
+            return js_number_case(r)
+        if roll < 93:
             request = build_mutable_request(r)
             fields = parse_wire(request)
             mutate_request(r, fields)
             return fields_to_wire(fields)
-        if roll < 85:
+        if roll < 97:
             template = 9 if r.randrange(2) == 0 else None
             request = build_mutable_request(r, template)
             fields = parse_wire(request)
             mutate_shader(r, fields)
             return fields_to_wire(fields)
-        if roll < 95:
+        if roll < 99:
             return corpus.malformed(r, False)
         base = corpus.generate(r, False)
         return raw_malformed_mutation(r, base)

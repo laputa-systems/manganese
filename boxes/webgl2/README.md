@@ -191,7 +191,7 @@ Invalid sources in those forms are rejected as Hydrogen rejects them. The ESSL
 
 ## Corpus, fuzz and anchor
 
-The seen and holdout corpora each contain 416 requests generated from disjoint
+The seen and holdout corpora each contain 533 requests generated from disjoint
 seeds and marked sources: ten program families covering the ESSL 3.00
 operators, all 11 built-in constants, macros and texture call; eight-attribute,
 five-instance, divisor 2..5, disabled-attribute and default-component layouts;
@@ -218,20 +218,35 @@ specs plus a non-finite fragment uniform control; `mat2x2`, `mat3x3` and
 `mat4x4` alias cases; user `texture` redefinitions; accepted version-line
 whitespace and comment, form-feed, vertical-tab, hexadecimal and block-comment
 hash forms; line-continuation rejection including block and consecutive line
-comments; and malformed and translator-rejection cases. Each lane records 110
-declared refusals and 306 rendered requests. The fuzz driver mixes valid
-generation and structured mutations restricted to the declared in-seam numeric
-domain (indexed requests with restart/high indices, buffer lengths and partial
-bytes, uniform operands, malformed uniform syntax, line/comment and number
-changes, safe integer literal changes, sampler types, translator rejection
-shapes and malformed headers), in-seam integer boundary generation across
-scalar/vector/local/uniform forms, near-FLT_MIN loop and varying generation,
-canned malformed requests, and explicit out-of-seam integer, float,
+comments; malformed and translator-rejection cases; domain-edge builtin
+constant folding with partial constant/runtime bounds and local-constant
+propagation; static refusal sites across loop bounds and steps, array, vector
+and matrix indices, constructors, assignments, expression typing,
+declarations, output liveness and vertex texture bias; prefix and postfix
+increment and decrement in loops in both directions; reciprocal lowering for
+division by literal, folded, `const`, compound and vector constants;
+single-rounded polynomial discriminators; JavaScript-number uniform spellings;
+and deep parenthesis nesting to 320 levels. Seen records 178 declared refusals
+and 355 rendered requests; holdout records 177 and 356. The fuzz driver mixes
+valid generation and structured mutations restricted to the declared in-seam
+numeric domain (indexed requests with restart/high indices, buffer lengths and
+partial bytes, uniform operands, malformed uniform syntax, line/comment and
+number changes, safe integer literal changes, sampler types, translator
+rejection shapes and malformed headers), in-seam integer boundary generation
+across scalar/vector/local/uniform forms, near-FLT_MIN loop and varying
+generation, canned malformed requests, and explicit out-of-seam integer, float,
 uniform-mismatch, non-finite-clip, continuation, normal-range subnormal-chain
 (fragment and vertex-to-varying), struct-form and builtin/overflow/loop
 non-finite-clip edge generators whose requests must return `[0]` on both
-oracle wrapper and candidate. Every corpus and fuzz request is evaluated by
-the seam guard.
+oracle wrapper and candidate. It also generates decrement/increment loops in
+both directions, division by literal/folded/const/compound/vector constants,
+every builtin at and around domain edges as constants and uniforms, deep
+nesting, static refusal forms and JavaScript-number uniform edge spellings.
+Every corpus and fuzz request is evaluated by the seam guard and checked
+three ways: guard refusal must equal candidate refusal (`[0]`), and when
+neither refuses, candidate bytes must equal raw Hydrogen bytes; the box's
+seen and holdout lanes run `threeway.py` over all corpus requests before the
+golden comparison, and the fuzz driver fails on any disagreement.
 
 The anchor checks independent analytic expectations for four tiled instances,
 stride-offset interleaved UNSIGNED_SHORT elements, partial-readback

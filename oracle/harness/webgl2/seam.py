@@ -1,6 +1,9 @@
 import math
 import re
 import struct
+import sys
+
+sys.setrecursionlimit(50000)
 
 
 class SeamRefusal(Exception):
@@ -47,21 +50,31 @@ _BASE_KIND_CACHE = {}
 _TYLEN_CACHE = {}
 
 
+JS_WHITESPACE = ' \t\n\r\x0b\x0c'
+DECIMAL_NUMBER_RE = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z')
+
+
 def parse_number(text: str) -> float:
-    s = text.strip()
+    s = text.strip(JS_WHITESPACE)
     if not s:
         return 0.0
     for prefix, radix in (('0x', 16), ('0X', 16), ('0b', 2), ('0B', 2), ('0o', 8), ('0O', 8)):
         if s.startswith(prefix):
-            try:
-                return float(int(s[len(prefix):], radix))
-            except ValueError:
+            digits = s[len(prefix):]
+            valid = '0123456789abcdefABCDEF' if radix == 16 else ('01' if radix == 2 else '01234567')
+            if not digits or any(ch not in valid for ch in digits):
                 return math.nan
+            try:
+                return float(int(digits, radix))
+            except OverflowError:
+                return math.inf
     if s in ('Infinity', '+Infinity'):
         return math.inf
     if s == '-Infinity':
         return -math.inf
     if s in ('NaN', '+NaN', '-NaN'):
+        return math.nan
+    if not DECIMAL_NUMBER_RE.match(s):
         return math.nan
     try:
         return float(s)
@@ -248,34 +261,37 @@ STAGE_QUALIFIERS = {'const', 'uniform', 'in', 'out', 'inout', 'varying', 'attrib
 
 
 class Val:
-    __slots__ = ('ty', 'data')
+    __slots__ = ('ty', 'data', 'const')
 
-    def __init__(self, ty, data):
+    def __init__(self, ty, data, const=False):
         self.ty = ty
         self.data = list(data)
+        self.const = const
 
     def __repr__(self):
         return f'{self.ty}:{self.data}'
 
 
 class StructVal:
-    __slots__ = ('ty', 'fields')
+    __slots__ = ('ty', 'fields', 'const')
 
-    def __init__(self, name, fields):
+    def __init__(self, name, fields, const=False):
         self.ty = 'struct:' + name
         self.fields = fields
+        self.const = const
 
     def __repr__(self):
         return f'{self.ty}:{self.fields}'
 
 
 class ArrayVal:
-    __slots__ = ('ty', 'elem_ty', 'items')
+    __slots__ = ('ty', 'elem_ty', 'items', 'const')
 
-    def __init__(self, elem_ty, items):
+    def __init__(self, elem_ty, items, const=False):
         self.ty = 'array'
         self.elem_ty = elem_ty
         self.items = list(items)
+        self.const = const
 
     def __repr__(self):
         return f'array[{len(self.items)}]:{self.items}'
@@ -321,10 +337,22 @@ def clone_value(val):
     if is_unknown(val):
         return val
     if isinstance(val, StructVal):
-        return StructVal(val.ty.split(':', 1)[1], {k: clone_value(v) for k, v in val.fields.items()})
+        return StructVal(val.ty.split(':', 1)[1], {k: clone_value(v) for k, v in val.fields.items()}, val.const)
     if isinstance(val, ArrayVal):
-        return ArrayVal(val.elem_ty, [clone_value(v) for v in val.items])
-    return Val(val.ty, list(val.data))
+        return ArrayVal(val.elem_ty, [clone_value(v) for v in val.items], val.const)
+    return Val(val.ty, list(val.data), val.const)
+
+
+def with_const(val, flag):
+    if is_unknown(val) or not isinstance(val, (Val, StructVal, ArrayVal)):
+        return val
+    if val.const == flag:
+        return val
+    if isinstance(val, Val):
+        return Val(val.ty, val.data, flag)
+    if isinstance(val, StructVal):
+        return StructVal(val.ty.split(':', 1)[1], val.fields, flag)
+    return ArrayVal(val.elem_ty, val.items, flag)
 
 
 def ty_len(ty):
@@ -347,15 +375,15 @@ def is_float_val(val):
     return base_kind(val.ty) == 'float'
 
 
-def make_scalar(kind, value):
+def make_scalar(kind, value, const=False):
     if kind == 'int':
-        return Val('int', [s32(int(value))])
+        return Val('int', [s32(int(value))], const)
     if kind == 'bool':
-        return Val('bool', [1 if value else 0])
-    return Val('float', [f32(float(value))])
+        return Val('bool', [1 if value else 0], const)
+    return Val('float', [f32(float(value))], const)
 
 
-def make_vec(kind, n, data):
+def make_vec(kind, n, data, const=False):
     if kind == 'int':
         ty = _TYLEN_CACHE.get(('ivec', n))
         if ty is None:
@@ -371,7 +399,7 @@ def make_vec(kind, n, data):
         if ty is None:
             ty = 'float' if n == 1 else f'vec{n}'
             _TYLEN_CACHE[('vec', n)] = ty
-    return Val(ty, data)
+    return Val(ty, data, const)
 
 
 def fcheck(val):
@@ -539,7 +567,32 @@ def apply_unary(op, val):
     raise Unknown(op)
 
 
-def apply_binary(op, a, b):
+def candidate_reciprocal(value):
+    value = f32(value)
+    if value == 0.0:
+        return None
+    reciprocal = f32_recip(value)
+    if not math.isfinite(reciprocal):
+        return None
+    if reciprocal != 0.0 and abs(reciprocal) < MIN_NORMAL32:
+        return None
+    return reciprocal
+
+
+def float_div_runtime(x, y, const_a, const_b):
+    x = f32(x); y = f32(y)
+    if const_b and not const_a:
+        reciprocal = candidate_reciprocal(y)
+        if reciprocal is not None:
+            return f32(f32(x) * reciprocal)
+    return float_binary('/', x, y)
+
+
+def apply_binary(op, a, b, const_a=None, const_b=None):
+    if const_a is None:
+        const_a = getattr(a, 'const', False)
+    if const_b is None:
+        const_b = getattr(b, 'const', False)
     if is_unknown(a) or is_unknown(b):
         if op in ('/', '%', '<<', '>>'):
             raise Unknown('unknown-int-op')
@@ -584,17 +637,14 @@ def apply_binary(op, a, b):
             if la == 1 and lb == 1:
                 x = ad[0]; y = bd[0]
                 if op == '+':
-                    r = x + y
+                    r = f32(x + y)
                 elif op == '-':
-                    r = x - y
+                    r = f32(x - y)
                 elif op == '*':
-                    r = x * y
+                    r = f32(x * y)
                 else:
-                    if y == 0.0:
-                        r = math.nan if (x == 0.0 or math.isnan(x)) else math.copysign(math.inf, x) * math.copysign(1.0, y)
-                    else:
-                        r = x / y
-                return fcheck(Val('float', [f32(r)]))
+                    r = float_div_runtime(x, y, const_a, const_b)
+                return fcheck(Val('float', [f32(r)], const_a and const_b))
             if not (la == lb or la == 1 or lb == 1):
                 raise Unknown('shape')
             n = la if la > lb else lb
@@ -609,21 +659,35 @@ def apply_binary(op, a, b):
                 for i in range(n):
                     out.append(f32((ad[0] if la == 1 else ad[i]) * (bd[0] if lb == 1 else bd[i])))
             else:
-                for i in range(n):
-                    x = ad[0] if la == 1 else ad[i]
-                    y = bd[0] if lb == 1 else bd[i]
-                    if y == 0.0:
-                        r = math.nan if (x == 0.0 or math.isnan(x)) else math.copysign(math.inf, x) * math.copysign(1.0, y)
-                    else:
-                        r = x / y
-                    out.append(f32(r))
+                recips = None
+                if const_b and not const_a:
+                    trial = []
+                    eligible = True
+                    for i in range(n):
+                        y = bd[0 if lb == 1 else i]
+                        reciprocal = candidate_reciprocal(y)
+                        if reciprocal is None:
+                            eligible = False
+                            break
+                        trial.append(reciprocal)
+                    if eligible:
+                        recips = trial
+                if recips is not None:
+                    for i in range(n):
+                        x = ad[0] if la == 1 else ad[i]
+                        out.append(f32(f32(x) * recips[i]))
+                else:
+                    for i in range(n):
+                        x = ad[0] if la == 1 else ad[i]
+                        y = bd[0 if lb == 1 else i]
+                        out.append(float_binary('/', x, y))
             return fcheck(make_vec('float', n, out))
         if ka == 'int' and kb == 'int':
             ad = a.data; bd = b.data
             la = len(ad); lb = len(bd)
             if la == 1 and lb == 1:
                 r = int_checked_binary('/', ad[0], bd[0]) if op == '/' else int_binary(op, ad[0], bd[0])
-                return Val('int', [r])
+                return Val('int', [r], const_a and const_b)
             if not (la == lb or la == 1 or lb == 1):
                 raise Unknown('shape')
             n = la if la > lb else lb
@@ -934,8 +998,8 @@ def f32_sqrt_plain(x):
 def sw_sin5(x):
     x = f32(x)
     x2 = f32(x * x)
-    a = f32(SW_SIN5_A * x2 + SW_SIN5_B)
-    b = f32(a * x2 + SW_SIN5_C)
+    a = f32(f32(SW_SIN5_A * x2) + SW_SIN5_B)
+    b = f32(f32(a * x2) + SW_SIN5_C)
     return f32(b * x)
 
 
@@ -975,15 +1039,15 @@ def sw_i32_cast(x):
 
 def sw_sin(x):
     x = f32(x)
-    x2 = f32(x * -SW_PI2 + 0.25)
-    z = f32(0.25 - abs(f32(x2 - sw_round_ties_even(x2))))
+    x2 = f32(f32(x * f32(-SW_PI2)) + f32(0.25))
+    z = f32(f32(0.25) - abs(f32(x2 - sw_round_ties_even(x2))))
     return sw_sin5(z)
 
 
 def sw_cos(x):
     x = f32(x)
     x2 = f32(x * SW_PI2)
-    z = f32(0.25 - abs(f32(x2 - sw_round_ties_even(x2))))
+    z = f32(f32(0.25) - abs(f32(x2 - sw_round_ties_even(x2))))
     return sw_sin5(z)
 
 
@@ -994,8 +1058,11 @@ def sw_tan(x):
 def sw_asin_4(x):
     x = f32(x)
     ax = abs(x)
-    p = f32(1.5707288 + ax * f32(-0.2121144 + ax * f32(0.0742610 + ax * -0.0187293)))
-    r = f32(1.5707964 - f32(f32_sqrt_plain(f32(1.0 - ax)) * p))
+    p = f32(-0.0187293)
+    p = f32(f32(ax * p) + f32(0.0742610))
+    p = f32(f32(ax * p) + f32(-0.2121144))
+    p = f32(f32(ax * p) + f32(1.5707288))
+    r = f32(f32(1.5707964) - f32(f32_sqrt_plain(f32(f32(1.0) - ax)) * p))
     return f32_from_bits(f32_bits(r) | (f32_bits(x) & 0x80000000))
 
 
@@ -1004,9 +1071,9 @@ def sw_asin_8(x):
     ax = abs(x)
     p = f32(-0.0012624911)
     for c in (0.006700901, -0.017088126, 0.03089188, -0.050174305, 0.08897899, -0.2145988):
-        p = f32(p * ax + f32(c))
-    p = f32(SW_HALF_PI + ax * p)
-    r = f32(1.5707964 - f32(f32_sqrt_plain(f32(1.0 - ax)) * p))
+        p = f32(f32(p * ax) + f32(c))
+    p = f32(SW_HALF_PI + f32(ax * p))
+    r = f32(f32(1.5707964) - f32(f32_sqrt_plain(f32(f32(1.0) - ax)) * p))
     return f32_from_bits(f32_bits(r) | (f32_bits(x) & 0x80000000))
 
 
@@ -1020,7 +1087,7 @@ def sw_asin_highp(x):
 
 
 def sw_acos(x):
-    return f32(1.5707964 - sw_asin_4(x))
+    return f32(f32(1.5707964) - sw_asin_4(x))
 
 
 def sw_atan_01(x):
@@ -1028,17 +1095,17 @@ def sw_atan_01(x):
     x2 = f32(x * x)
     p = f32(0.0028662257)
     for c in (-0.016165737, 0.042909614, -0.07528964, 0.10656264, -0.142089, 0.19993551, -0.33333147):
-        p = f32(p * x2 + f32(c))
-    return f32(x + x * f32(x2 * p))
+        p = f32(f32(p * x2) + f32(c))
+    return f32(x + f32(x * f32(x2 * p)))
 
 
 def sw_atan(x):
     x = f32(x)
     ax = abs(x)
     o = ax >= 1.0
-    y = f32(1.0 / ax) if o else ax
+    y = float_binary('/', 1.0, ax) if o else ax
     theta = sw_atan_01(y)
-    r = f32(1.5707964 - theta) if o else theta
+    r = f32(f32(1.5707964) - theta) if o else theta
     return f32_from_bits(f32_bits(r) | (f32_bits(x) & 0x80000000))
 
 
@@ -1047,7 +1114,7 @@ def sw_atan2(y, x):
     s = y < 0.0
     theta = f32(-SW_PI) if s else f32(0.0)
     x0 = f32_from_bits((f32_bits(y) & 0x80000000) ^ f32_bits(x))
-    y0 = abs(y)
+    y0 = sw_abs(y)
     q = x0 < 0.0
     if q:
         theta = f32(theta + SW_HALF_PI)
@@ -1062,7 +1129,7 @@ def sw_atan2(y, x):
         x2, y2 = x1, y1
     zero_x = x2 == 0.0
     inf_y = (f32_bits(y2) & 0x7FFFFFFF) == 0x7F800000
-    atan2_theta = sw_atan_01(f32(float_binary('/', y2, x2)))
+    atan2_theta = sw_atan_01(float_binary('/', y2, x2))
     if not zero_x and not inf_y:
         add = f32(SW_HALF_PI - atan2_theta) if o else atan2_theta
     elif inf_y:
@@ -1094,9 +1161,12 @@ def sw_log2(x):
     x1bits = ((bits & 0x7F800000) >> 8) | 0x3F800000
     x1 = f32(f32(f32_from_bits(x1bits) - f32(1.4960938)) * f32(256.0))
     x0 = f32_from_bits((bits & 0x007FFFFF) | 0x3F800000)
-    x2 = f32(f32(f32(f32(9.5428179e-2) * x0 + f32(4.7779095e-1)) * x0) + f32(1.9782813e-1))
-    x3 = f32(f32(f32(f32(f32(1.6618466e-2) * x0 + f32(2.0350508e-1)) * x0 + f32(0.273829)) * x0) + f32(0.04049669))
-    x1 = f32(x1 + f32(f32(x0 - f32(1.0)) * f32(float_binary('/', x2, x3))))
+    x2 = f32(f32(f32(9.5428179e-2) * x0) + f32(4.7779095e-1))
+    x2 = f32(f32(x2 * x0) + f32(1.9782813e-1))
+    x3 = f32(f32(f32(1.6618466e-2) * x0) + f32(2.0350508e-1))
+    x3 = f32(f32(x3 * x0) + f32(0.273829))
+    x3 = f32(f32(x3 * x0) + f32(0.04049669))
+    x1 = f32(x1 + f32(f32(x0 - f32(1.0)) * float_binary('/', x2, x3)))
     return x if bits == 0x7F800000 else x1
 
 
@@ -1206,12 +1276,8 @@ def fold_f32_exp2(x):
 
 def fold_f32_log(x):
     x = f32(x)
-    if math.isnan(x):
-        return math.nan
-    if x < 0.0:
-        return math.nan
-    if x == 0.0:
-        return -math.inf
+    if x <= 0.0:
+        return 0.0
     if x == math.inf:
         return math.inf
     return f32(math.log(x))
@@ -1219,35 +1285,29 @@ def fold_f32_log(x):
 
 def fold_f32_log2(x):
     x = f32(x)
-    if math.isnan(x):
-        return math.nan
-    if x < 0.0:
-        return math.nan
-    if x == 0.0:
-        return -math.inf
+    if x <= 0.0:
+        return 0.0
     if x == math.inf:
         return math.inf
-    return f32(f32(math.log(x)) / SW_LN2)
+    return float_binary('/', f32(math.log(x)), SW_LN2)
 
 
 def fold_f32_pow(x, y):
     x = f32(x); y = f32(y)
+    if x < 0.0 or (x == 0.0 and y <= 0.0):
+        return 0.0
     try:
         return f32(math.pow(x, y))
     except OverflowError:
-        if x < 0.0 and math.isfinite(y) and y == math.trunc(y) and int(y) % 2:
-            return -math.inf
         return math.inf
     except ValueError:
-        if x == 0.0 and y < 0.0:
-            if math.copysign(1.0, x) < 0.0 and math.isfinite(y) and y == math.trunc(y) and int(y) % 2:
-                return -math.inf
-            return math.inf
         return math.nan
 
 
 def fold_f32_atan2(y, x):
     y = f32(y); x = f32(x)
+    if x == 0.0 and y == 0.0:
+        return 0.0
     if math.isnan(y) or math.isnan(x):
         return math.nan
     return f32(math.atan2(y, x))
@@ -1255,24 +1315,12 @@ def fold_f32_atan2(y, x):
 
 def fold_f32_min(a, b):
     a = f32(a); b = f32(b)
-    if math.isnan(a):
-        return b
-    if math.isnan(b):
-        return a
-    if a == 0.0 and b == 0.0:
-        return -0.0 if (math.copysign(1.0, a) < 0 or math.copysign(1.0, b) < 0) else a
-    return a if a < b else b
+    return b if b < a else a
 
 
 def fold_f32_max(a, b):
     a = f32(a); b = f32(b)
-    if math.isnan(a):
-        return b
-    if math.isnan(b):
-        return a
-    if a == 0.0 and b == 0.0:
-        return 0.0 if (math.copysign(1.0, a) > 0 or math.copysign(1.0, b) > 0) else a
-    return a if a > b else b
+    return b if a < b else a
 
 
 def min_sw(x, y):
@@ -1337,9 +1385,9 @@ def runtime_unary(name, x):
 def fold_unary(name, x):
     x = f32(x)
     if name == 'radians':
-        return f32(x * SW_DEG_TO_RAD)
+        return f32(SW_DEG_TO_RAD * x)
     if name == 'degrees':
-        return f32(x * SW_RAD_TO_DEG)
+        return f32(SW_RAD_TO_DEG * x)
     if name == 'sin':
         return fold_f32_sin(x)
     if name == 'cos':
@@ -1347,16 +1395,14 @@ def fold_unary(name, x):
     if name == 'tan':
         return fold_f32_tan(x)
     if name == 'asin':
-        return math.nan if not math.isfinite(x) or abs(x) > 1.0 else (x if math.isnan(x) else f32(math.asin(x)))
+        if abs(x) > 1.0:
+            return 0.0
+        return f32(math.asin(x))
     if name == 'acos':
-        return math.nan if not math.isfinite(x) or abs(x) > 1.0 else f32(math.acos(x))
+        if abs(x) > 1.0:
+            return 0.0
+        return f32(math.acos(x))
     if name == 'atan':
-        if math.isnan(x):
-            return math.nan
-        if x == math.inf:
-            return SW_HALF_PI
-        if x == -math.inf:
-            return f32(-SW_HALF_PI)
         return f32(math.atan(x))
     if name == 'exp':
         return fold_f32_exp(x)
@@ -1367,8 +1413,12 @@ def fold_unary(name, x):
     if name == 'log2':
         return fold_f32_log2(x)
     if name == 'sqrt':
+        if x < 0.0:
+            return 0.0
         return f32_sqrt_plain(x)
     if name == 'inversesqrt':
+        if x <= 0.0:
+            return 0.0
         return float_binary('/', 1.0, f32_sqrt_plain(x))
     if name == 'abs':
         return sw_abs(x)
@@ -1387,7 +1437,7 @@ def f32_pow(x, y):
     return fold_f32_pow(x, y)
 
 
-def builtin_call(name, args, runtime=True):
+def eval_builtin_call(name, args, runtime=True):
     if name in ('texture', 'texture2D', 'textureCube'):
         if any(is_unknown(a) for a in args):
             return UNKNOWN
@@ -1495,6 +1545,36 @@ def builtin_call(name, args, runtime=True):
     raise Unknown('builtin ' + name)
 
 
+def angle_fold_dot(a, b):
+    result = f32(0.0)
+    for x, y in zip(a, b):
+        result = f32(result + f32(f32(x) * f32(y)))
+    return result
+
+
+def angle_fold_length(a):
+    result = f32(0.0)
+    for x in a:
+        result = f32(result + f32(f32(x) * f32(x)))
+    return f32_sqrt_plain(result)
+
+
+def angle_gl_clamp(x, mn, mx):
+    x = f32(x); mn = f32(mn); mx = f32(mx)
+    if x > mn:
+        return mx if x > mx else x
+    return mn
+
+
+def builtin_call(name, args, runtime=True):
+    result = eval_builtin_call(name, args, runtime)
+    if not runtime and isinstance(result, (Val, StructVal, ArrayVal)):
+        if name not in ('texture', 'texture2D', 'texture2DProj', 'texture2DLod',
+                        'texture2DProjLod', 'textureCube', 'textureCubeLod'):
+            result = with_const(result, True)
+    return result
+
+
 def f32_dot(a, b):
     return f32_dot_product(a, b)
 
@@ -1504,25 +1584,36 @@ def builtin_vector(name, args, runtime=True):
         if len(args) != 2 or args[0].ty != args[1].ty or base_kind(args[0].ty) != 'float':
             raise Unknown('dot')
         a, b = args
-        return fcheck(make_scalar('float', f32_dot_product(a.data, b.data)))
+        r = f32_dot_product(a.data, b.data) if runtime else angle_fold_dot(a.data, b.data)
+        return fcheck(make_scalar('float', r))
     if name == 'distance':
         if len(args) != 2 or args[0].ty != args[1].ty or base_kind(args[0].ty) != 'float':
             raise Unknown('distance')
         a, b = args
         diff = [f32(f32(x) - f32(y)) for x, y in zip(a.data, b.data)]
-        return fcheck(make_scalar('float', f32_sqrt_plain(f32_dot_product(diff, diff))))
+        r = f32_sqrt_plain(f32_dot_product(diff, diff)) if runtime else angle_fold_length(diff)
+        return fcheck(make_scalar('float', r))
     if name == 'length':
         if len(args) != 1 or base_kind(args[0].ty) != 'float':
             raise Unknown('length')
         a = args[0]
-        return fcheck(make_scalar('float', f32_sqrt_plain(f32_dot_product(a.data, a.data))))
+        r = f32_sqrt_plain(f32_dot_product(a.data, a.data)) if runtime else angle_fold_length(a.data)
+        return fcheck(make_scalar('float', r))
     if name == 'normalize':
         if len(args) != 1 or base_kind(args[0].ty) != 'float':
             raise Unknown('normalize')
         a = args[0]
-        length = f32_sqrt_plain(f32_dot_product(a.data, a.data))
-        inv = f32_recip(length)
-        return fcheck(make_vec('float', len(a.data), [f32(f32(x) * inv) for x in a.data]))
+        if runtime:
+            length = f32_sqrt_plain(f32_dot_product(a.data, a.data))
+            inv = f32_recip(length)
+            out = [f32(f32(x) * inv) for x in a.data]
+        else:
+            length = angle_fold_length(a.data)
+            if length != 0.0:
+                out = [float_binary('/', f32(x), length) for x in a.data]
+            else:
+                out = [0.0] * len(a.data)
+        return fcheck(make_vec('float', len(a.data), out))
     if name == 'cross':
         if len(args) != 2 or args[0].ty != 'vec3' or args[1].ty != 'vec3':
             raise Unknown('cross')
@@ -1538,7 +1629,8 @@ def builtin_vector(name, args, runtime=True):
         if len(args) != 2 or args[0].ty != args[1].ty or base_kind(args[0].ty) != 'float':
             raise Unknown('reflect')
         inc, nrm = args
-        d = f32(2.0 * f32_dot_product(nrm.data, inc.data))
+        dot_product = f32_dot_product(nrm.data, inc.data) if runtime else angle_fold_dot(nrm.data, inc.data)
+        d = f32(2.0 * dot_product)
         return fcheck(make_vec('float', len(inc.data), [
             f32(f32(x) - f32(f32(d) * f32(y))) for x, y in zip(inc.data, nrm.data)
         ]))
@@ -1546,7 +1638,7 @@ def builtin_vector(name, args, runtime=True):
         if len(args) != 3 or not (args[0].ty == args[1].ty == args[2].ty) or base_kind(args[0].ty) != 'float':
             raise Unknown('faceforward')
         nv, iv, nref = args
-        d = f32_dot_product(nref.data, iv.data)
+        d = f32_dot_product(nref.data, iv.data) if runtime else angle_fold_dot(nref.data, iv.data)
         if d < 0.0:
             out = [f32(x) for x in nv.data]
         else:
@@ -1557,7 +1649,7 @@ def builtin_vector(name, args, runtime=True):
             raise Unknown('refract')
         inc, nrm, eta_val = args
         eta = f32(eta_val.data[0])
-        d = f32_dot_product(nrm.data, inc.data)
+        d = f32_dot_product(nrm.data, inc.data) if runtime else angle_fold_dot(nrm.data, inc.data)
         k = f32(f32(1.0) - f32(f32(f32(eta * eta)) * f32(f32(1.0) - f32(d * d))))
         if k < 0.0:
             return fcheck(make_vec('float', len(inc.data), [0.0] * len(inc.data)))
@@ -1577,7 +1669,13 @@ def builtin_vector(name, args, runtime=True):
         for i in range(n):
             start = a.data[i]
             ti = t.data[0 if len(t.data) == 1 else i]
-            out.append(f32(f32(f32(ti) * f32(f32(b.data[i]) - f32(start))) + f32(start)))
+            if runtime:
+                out.append(f32(f32(f32(ti) * f32(f32(b.data[i]) - f32(start))) + f32(start)))
+            else:
+                x = f32(start); y = f32(b.data[i]); alpha = f32(ti)
+                term1 = f32(x * f32(f32(1.0) - alpha))
+                term2 = f32(y * alpha)
+                out.append(f32(term1 + term2))
         return fcheck(make_vec('float', n, out))
     if name == 'clamp':
         if len(args) != 3 or base_kind(args[0].ty) != 'float':
@@ -1590,10 +1688,16 @@ def builtin_vector(name, args, runtime=True):
         n = len(x.data)
         out = []
         for i in range(n):
-            v = x.data[i]
-            l = lo.data[0 if len(lo.data) == 1 else i]
-            h = hi.data[0 if len(hi.data) == 1 else i]
-            out.append(min_sw(max_sw(f32(v), f32(l)), f32(h)))
+            v = f32(x.data[i])
+            l = f32(lo.data[0 if len(lo.data) == 1 else i])
+            h = f32(hi.data[0 if len(hi.data) == 1 else i])
+            if runtime:
+                if getattr(x, 'const', False) and getattr(lo, 'const', False):
+                    out.append(angle_gl_clamp(v, l, h))
+                else:
+                    out.append(min_sw(max_sw(v, l), h))
+            else:
+                out.append(0.0 if l > h else angle_gl_clamp(v, l, h))
         return fcheck(make_vec('float', n, out))
     if name in ('min', 'max', 'mod'):
         if len(args) != 2 or base_kind(args[0].ty) != 'float':
@@ -1614,7 +1718,7 @@ def builtin_vector(name, args, runtime=True):
                 if y == 0.0:
                     r = math.nan
                 else:
-                    r = f32(f32(x) - f32(f32(y) * sw_floor(f32(float_binary('/', x, y)))))
+                    r = f32(f32(x) - f32(f32(y) * sw_floor(float_binary('/', x, y))))
             out.append(f32(r))
         return fcheck(make_vec('float', n, out))
     if name == 'step':
@@ -1643,8 +1747,16 @@ def builtin_vector(name, args, runtime=True):
             a = f32(e0.data[0 if len(e0.data) == 1 else i])
             b = f32(e1.data[0 if len(e1.data) == 1 else i])
             v = f32(x.data[i])
-            t = min_sw(max_sw(f32(float_binary('/', f32(v - a), f32(b - a))), f32(0.0)), f32(1.0))
-            out.append(f32(f32(f32(t * t)) * f32(f32(3.0) - f32(f32(2.0) * t))))
+            if not runtime and a >= b:
+                out.append(0.0)
+                continue
+            ratio = float_binary('/', f32(v - a), f32(b - a))
+            if runtime:
+                t = min_sw(max_sw(ratio, f32(0.0)), f32(1.0))
+            else:
+                t = angle_gl_clamp(ratio, f32(0.0), f32(1.0))
+            t2 = f32(t * t)
+            out.append(f32(t2 * f32(f32(3.0) - f32(f32(2.0) * t))))
         return fcheck(make_vec('float', n, out))
     if name == 'matrixCompMult':
         if len(args) != 2 or not args[0].ty.startswith('mat') or args[0].ty != args[1].ty:
@@ -2272,6 +2384,9 @@ def parse_source(source, vertex=True):
 EvalSignal = object()
 
 
+_SHADOW = object()
+
+
 class ConstEnv:
     def __init__(self, structs=None):
         self.scopes = [{}]
@@ -2309,10 +2424,10 @@ def collect_structs(items):
             else:
                 val = const_eval(array_expr, env)
                 if val is None or is_unknown(val) or base_kind(val.ty) != 'int' or len(val.data) != 1:
-                    raise Unknown('struct array size')
+                    raise SeamRefusal('struct array size')
                 alen = int(val.data[0])
-                if alen < 0 or alen > 256:
-                    raise InvalidProgram('struct array size')
+                if alen <= 0 or alen > 256:
+                    raise SeamRefusal('struct array size')
             fields.append((fname, fty, alen))
         defs[name] = fields
     return defs
@@ -2330,6 +2445,8 @@ def const_eval(expr, env):
     if kind == 'ident':
         name = expr[1]
         found = env.lookup(name)
+        if found is _SHADOW:
+            return None
         if found is not None:
             return found
         if name in BUILTIN_CONSTANTS:
@@ -2358,7 +2475,7 @@ def const_eval(expr, env):
         if a is None or b is None:
             return None
         try:
-            return apply_binary(op, a, b)
+            return apply_binary(op, a, b, True, True)
         except Unknown:
             return None
     if kind == 'ternary':
@@ -2580,17 +2697,17 @@ def parse_uniform_spec(spec):
             continue
         equal = entry.split('=')
         if len(equal) != 2:
-            raise InvalidProgram('uniform spec')
+            raise SeamRefusal('uniform spec')
         lhs, rhs = equal
         colon = lhs.split(':')
         if len(colon) != 2:
-            raise InvalidProgram('uniform spec')
+            raise SeamRefusal('uniform spec')
         kind, name = colon
         if not name or kind not in UNIFORM_COUNTS:
-            raise InvalidProgram('uniform spec')
+            raise SeamRefusal('uniform spec')
         parts = rhs.split(',')
         if len(parts) != UNIFORM_COUNTS[kind]:
-            raise InvalidProgram('uniform spec')
+            raise SeamRefusal('uniform spec')
         entries.append((kind, name, parts))
     return entries
 
@@ -2815,6 +2932,16 @@ class Interpreter:
         self.declared_uniforms = {}
         self.call_stack = []
         self.discarded = False
+        self.const_cells = set()
+        self.const_env = ConstEnv(self.structs)
+
+    def push_env(self):
+        self.env.push()
+        self.const_env.push()
+
+    def pop_env(self):
+        self.env.pop()
+        self.const_env.pop()
 
     def eval_array_len(self, array_expr):
         if array_expr is None:
@@ -2918,7 +3045,9 @@ class Interpreter:
                         ])
                     else:
                         val = self.uniform_value(name, ty_norm)
-                    env.define(name, VarCell(val))
+                    cell = VarCell(with_const(val, False))
+                    env.define(name, cell)
+                    self.const_env.define(name, _SHADOW)
                 elif 'in' in qual and self.vertex:
                     location = quals.get('location')
                     if alen is not None:
@@ -2927,7 +3056,9 @@ class Interpreter:
                         val = self.attrs.get(location)
                         if val is None:
                             val = default_attr_val(ty_norm)
-                    env.define(name, VarCell(val))
+                    cell = VarCell(with_const(val, False))
+                    env.define(name, cell)
+                    self.const_env.define(name, _SHADOW)
                     self.declared_ins.append((name, ty_norm, alen))
                 elif ('in' in qual or 'varying' in qual) and not self.vertex:
                     val = self.varyings.get(name)
@@ -2936,11 +3067,14 @@ class Interpreter:
                             val = ArrayVal(ty_norm, [default_val(ty_norm, self.structs) for _ in range(alen)])
                     elif val is None:
                         val = default_val(ty_norm, self.structs)
-                    env.define(name, VarCell(val))
+                    cell = VarCell(with_const(val, False))
+                    env.define(name, cell)
+                    self.const_env.define(name, _SHADOW)
                     self.declared_ins.append((name, ty_norm, alen))
                 elif 'out' in qual or 'varying' in qual or 'attribute' in qual:
                     cell = VarCell(decl_default())
                     env.define(name, cell)
+                    self.const_env.define(name, _SHADOW)
                     if self.vertex:
                         self.declared_outs.append((name, ty_norm, alen, cell))
                     else:
@@ -2959,12 +3093,26 @@ class Interpreter:
                             if not isinstance(val, ArrayVal) or len(val.items) != size:
                                 raise InvalidProgram('array init')
                             arr = ArrayVal(ty_norm, list(val.items))
-                        env.define(name, VarCell(arr))
+                        cell = VarCell(with_const(arr, False))
+                        env.define(name, cell)
+                        self.const_env.define(name, _SHADOW)
                     else:
                         val = default_val(ty_norm, self.structs)
                         if init is not None:
                             val = self.coerce_assign(self.eval_expr(init), ty_norm)
-                        env.define(name, VarCell(val))
+                        if 'const' in qual:
+                            cell = VarCell(with_const(val, True))
+                            env.define(name, cell)
+                            if isinstance(val, Val):
+                                self.const_env.define(name, with_const(val, True))
+                            else:
+                                self.const_env.define(name, _SHADOW)
+                            if getattr(val, 'const', False):
+                                self.const_cells.add(cell)
+                        else:
+                            cell = VarCell(with_const(val, False))
+                            env.define(name, cell)
+                            self.const_env.define(name, _SHADOW)
 
     def coerce_assign(self, val, ty):
         if is_unknown(val):
@@ -2977,7 +3125,7 @@ class Interpreter:
                 if base_kind(val.ty) in ('float', 'int', 'bool'):
                     if base_kind(ty) == base_kind(val.ty):
                         return val
-                    return construct_val(ty, [val], self.structs)
+                    return with_const(construct_val(ty, [val], self.structs), val.const)
         return val
 
     def lookup_expr(self, name):
@@ -3047,6 +3195,11 @@ class Interpreter:
                     base_ref.set(Val(cur.ty, data))
                 return LRef(getter, setter)
             raise InvalidProgram('index lvalue')
+        if kind == 'ternary':
+            cond = self.eval_expr(expr[1])
+            if is_unknown(cond) or not isinstance(cond, Val) or cond.ty != 'bool' or len(cond.data) != 1:
+                raise InvalidProgram('ternary lvalue')
+            return self.lvalue(expr[2] if cond.data[0] else expr[3])
         if kind == 'field':
             base_ref = self.lvalue(expr[1])
             field = expr[2]
@@ -3104,57 +3257,67 @@ class Interpreter:
             cache = self.prog.literal_cache
             val = cache.get(expr)
             if val is None:
-                val = Val('int', [s32(expr[1])])
+                val = Val('int', [s32(expr[1])], True)
                 cache[expr] = val
             return val
         if kind == 'bool':
             cache = self.prog.literal_cache
             val = cache.get(expr)
             if val is None:
-                val = Val('bool', [1 if expr[1] else 0])
+                val = Val('bool', [1 if expr[1] else 0], True)
                 cache[expr] = val
             return val
         if kind == 'float':
             cache = self.prog.literal_cache
             val = cache.get(expr)
             if val is None:
-                val = fcheck(Val('float', [f32(expr[1])]))
+                val = fcheck(Val('float', [f32(expr[1])], True))
                 cache[expr] = val
             return val
         if kind == 'ident':
-            return self.lookup_expr(expr[1])
+            name = expr[1]
+            cell = self.env.lookup(name)
+            val = self.lookup_expr(name)
+            if cell is not None:
+                is_const = isinstance(cell, VarCell) and cell in self.const_cells
+            else:
+                is_const = name in BUILTIN_CONSTANTS or name in ('__VERSION__', 'gl_MaxVaryingVectors')
+            return with_const(val, is_const)
         if kind == 'unary':
             op = expr[1]
             if op in ('++', '--'):
                 ref = self.lvalue(expr[2])
-                old = ref.get()
+                old = with_const(ref.get(), False)
                 if is_unknown(old):
                     raise InvalidProgram('inc unknown')
-                delta = make_scalar(base_kind(old.ty), 1 if op == '++' else -1)
+                delta = make_scalar(base_kind(old.ty), 1 if op == '++' else -1, True)
                 try:
-                    new = apply_binary('+' if op == '++' else '-', old, delta)
+                    new = apply_binary('+', old, delta, False, True)
                 except Unknown as error:
                     raise InvalidProgram(str(error))
+                new = with_const(fcheck(new), False)
                 ref.set(new)
                 return new
+            inner = self.eval_expr(expr[2])
             try:
-                result = apply_unary(op, self.eval_expr(expr[2]))
+                result = apply_unary(op, inner)
             except Unknown as error:
                 raise InvalidProgram(str(error))
-            return fcheck(result)
+            return with_const(fcheck(result), getattr(inner, 'const', False))
         if kind == 'post':
             ref = self.lvalue(expr[2])
-            old = ref.get()
+            old = with_const(ref.get(), False)
             if is_unknown(old):
                 raise InvalidProgram('post unknown')
             op = expr[1]
-            delta = make_scalar(base_kind(old.ty), 1 if op == '++' else -1)
+            delta = make_scalar(base_kind(old.ty), 1 if op == '++' else -1, True)
             try:
-                new = apply_binary('+' if op == '++' else '-', old, delta)
+                new = apply_binary('+', old, delta, False, True)
             except Unknown as error:
                 raise InvalidProgram(str(error))
+            new = with_const(fcheck(new), False)
             ref.set(new)
-            return old
+            return with_const(old, False)
         if kind == 'binary':
             op = expr[1]
             if op in ('&&', '||'):
@@ -3169,45 +3332,56 @@ class Interpreter:
                 right = self.eval_expr(expr[3])
                 if is_unknown(right):
                     raise InvalidProgram('bool unknown')
-                return make_scalar('bool', truth(right))
+                return make_scalar('bool', truth(right), getattr(left, 'const', False) and getattr(right, 'const', False))
             left = self.eval_expr(expr[2])
             right = self.eval_expr(expr[3])
+            lc = getattr(left, 'const', False)
+            rc = getattr(right, 'const', False)
             try:
-                result = apply_binary(op, left, right)
+                result = apply_binary(op, left, right, lc, rc)
             except Unknown as error:
                 raise InvalidProgram(str(error))
             if is_unknown(result):
                 raise InvalidProgram('unknown arithmetic')
-            return result
+            return with_const(fcheck(result), lc and rc)
         if kind == 'ternary':
+            try:
+                folded = const_eval(expr, self.const_env)
+            except (Unknown, SeamUnsupported):
+                folded = None
+            if folded is not None:
+                return with_const(fcheck(folded), True)
             cond = self.eval_expr(expr[1])
             if is_unknown(cond):
                 raise InvalidProgram('ternary condition')
             chosen = expr[2] if truth(cond) else expr[3]
-            return self.eval_expr(chosen)
+            return with_const(self.eval_expr(chosen), False)
         if kind == 'comma':
             self.eval_expr(expr[1])
-            return self.eval_expr(expr[2])
+            return with_const(self.eval_expr(expr[2]), False)
         if kind == 'assign':
             op = expr[1]
             ref = self.lvalue(expr[2])
             rhs = self.eval_expr(expr[3])
             if op == '=':
-                old = ref.get()
+                old = with_const(ref.get(), False)
                 if not is_unknown(old) and isinstance(old, Val) and isinstance(rhs, Val):
                     val = self.coerce_assign(rhs, old.ty)
                 else:
                     val = rhs
+                val = with_const(val, False)
                 ref.set(val)
                 return val
-            old = ref.get()
+            old = with_const(ref.get(), False)
             if is_unknown(old) or is_unknown(rhs):
                 raise InvalidProgram('compound unknown')
             bin_op = op[:-1]
+            rhs_const = getattr(rhs, 'const', False)
             try:
-                result = apply_binary(bin_op, old, rhs)
+                result = apply_binary(bin_op, old, rhs, False, rhs_const)
             except Unknown as error:
                 raise InvalidProgram(str(error))
+            result = with_const(fcheck(result), False)
             ref.set(result)
             return result
         if kind == 'call':
@@ -3218,7 +3392,7 @@ class Interpreter:
                 result = apply_field(base, expr[2], self.structs)
             except Unknown as error:
                 raise InvalidProgram(str(error))
-            return result
+            return with_const(result, getattr(base, 'const', False))
         if kind == 'index':
             base = self.eval_expr(expr[1])
             idx = self.eval_expr(expr[2])
@@ -3228,11 +3402,12 @@ class Interpreter:
                 i = int(idx.data[0])
                 if i < 0 or i >= len(base.items):
                     raise InvalidProgram('array index')
-                return base.items[i]
+                return with_const(base.items[i], False)
             try:
-                return apply_index(base, idx, self.structs)
+                result = apply_index(base, idx, self.structs)
             except Unknown as error:
                 raise InvalidProgram(str(error))
+            return with_const(result, getattr(base, 'const', False) and getattr(idx, 'const', False))
         raise SeamUnsupported('expression ' + kind)
 
     def eval_call(self, name, arg_exprs):
@@ -3241,15 +3416,17 @@ class Interpreter:
         if struct_name is not None:
             args = [self.eval_expr(arg) for arg in arg_exprs]
             try:
-                return construct_val('struct:' + struct_name, args, self.structs)
+                result = construct_val('struct:' + struct_name, args, self.structs)
             except Unknown as error:
                 raise InvalidProgram(str(error))
+            return with_const(result, all(getattr(arg, 'const', False) for arg in args))
         if tyname in BUILTIN_TYPES and not tyname.startswith('sampler') and tyname != 'void':
             args = [self.eval_expr(arg) for arg in arg_exprs]
             try:
-                return construct_val(tyname, args, self.structs)
+                result = construct_val(tyname, args, self.structs)
             except Unknown as error:
                 raise InvalidProgram(str(error))
+            return with_const(result, all(getattr(arg, 'const', False) for arg in args))
         if name in self.prog.functions:
             candidates = self.prog.functions[name]
             for ret_ty, params, body in candidates:
@@ -3290,14 +3467,15 @@ class Interpreter:
                         else:
                             val = self.coerce_assign(val, pty)
                         param_cells.append((pname, pty, val, None, pqual))
-                self.env.push()
+                self.push_env()
                 local_cells = {}
                 for pname, pty, val, ref, pqual in param_cells:
                     if pname is None:
                         continue
-                    cell = VarCell(val)
+                    cell = VarCell(with_const(val, False))
                     local_cells[pname] = (cell, ref)
                     self.env.define(pname, cell)
+                    self.const_env.define(pname, _SHADOW)
                 result = default_val(TYPE_ALIASES.get(ret_ty, ret_ty), self.structs)
                 try:
                     try:
@@ -3309,29 +3487,31 @@ class Interpreter:
                     for pname, (cell, ref) in local_cells.items():
                         if ref is not None:
                             ref.set(cell.val)
-                    self.env.pop()
+                    self.pop_env()
                     self.call_stack.pop()
-                return fcheck(result)
+                return with_const(fcheck(result), False)
         args = [self.eval_expr(arg) for arg in arg_exprs]
         if self.vertex and name in ('texture', 'texture2D', 'textureCube') and len(args) == 3:
             raise InvalidProgram('vertex texture bias')
+        all_const = all(getattr(arg, 'const', False) for arg in args)
         try:
-            return builtin_call(name, args)
+            return builtin_call(name, args, runtime=not all_const)
         except Unknown as error:
             raise InvalidProgram(str(error))
 
     def exec_stmt(self, stmt):
         kind = stmt[0]
         if kind == 'block':
-            self.env.push()
+            self.push_env()
             try:
                 for child in stmt[1]:
                     self.exec_stmt(child)
             finally:
-                self.env.pop()
+                self.pop_env()
         elif kind == 'decl':
             _, ty, quals, decls = stmt
             ty_norm = TYPE_ALIASES.get(ty, ty)
+            qual = quals.get('qual', set()) if isinstance(quals, dict) else quals
             for name, array_expr, init in decls:
                 if array_expr is not None:
                     size_val = self.eval_expr(array_expr)
@@ -3346,12 +3526,27 @@ class Interpreter:
                         if not isinstance(init_val, ArrayVal) or len(init_val.items) != size:
                             raise InvalidProgram('array init')
                         arr = ArrayVal(ty_norm, list(init_val.items))
-                    self.env.define(name, VarCell(arr))
+                    cell = VarCell(with_const(arr, False))
+                    self.env.define(name, cell)
+                    self.const_env.define(name, _SHADOW)
                 else:
                     val = default_val(ty_norm, self.structs)
+                    init_const = False
                     if init is not None:
-                        val = self.coerce_assign(self.eval_expr(init), ty_norm)
-                    self.env.define(name, VarCell(val))
+                        raw_val = self.eval_expr(init)
+                        init_const = getattr(raw_val, 'const', False)
+                        val = self.coerce_assign(raw_val, ty_norm)
+                    if 'const' in qual:
+                        if not init_const:
+                            raise SeamRefusal('non-constant const initializer')
+                        cell = VarCell(with_const(val, True))
+                        self.env.define(name, cell)
+                        self.const_cells.add(cell)
+                        self.const_env.define(name, with_const(val, True))
+                    else:
+                        cell = VarCell(with_const(val, False))
+                        self.env.define(name, cell)
+                        self.const_env.define(name, _SHADOW)
         elif kind == 'expr':
             self.eval_expr(stmt[1])
         elif kind == 'if':
@@ -3364,7 +3559,7 @@ class Interpreter:
                 self.exec_stmt(stmt[3])
         elif kind == 'for':
             _, init, cond, step, body = stmt
-            self.env.push()
+            self.push_env()
             try:
                 if init is not None:
                     if init[0] == 'decl':
@@ -3391,7 +3586,7 @@ class Interpreter:
                 else:
                     raise InvalidProgram('loop limit')
             finally:
-                self.env.pop()
+                self.pop_env()
         elif kind == 'while':
             cond, body = stmt[1], stmt[2]
             count = 0
@@ -4150,14 +4345,20 @@ def static_builtin_return(name, arg_types):
 
 
 class StaticEnv:
-    def __init__(self):
+    def __init__(self, structs=None):
         self.scopes = [{}]
+        self.meta_scopes = [{}]
+        self.const_env = ConstEnv(structs if structs is not None else {})
 
     def push(self):
         self.scopes.append({})
+        self.meta_scopes.append({})
+        self.const_env.push()
 
     def pop(self):
         self.scopes.pop()
+        self.meta_scopes.pop()
+        self.const_env.pop()
 
     def lookup(self, name):
         for scope in reversed(self.scopes):
@@ -4165,15 +4366,146 @@ class StaticEnv:
                 return scope[name]
         return None
 
-    def define(self, name, ty):
+    def lookup_meta(self, name):
+        for scope in reversed(self.meta_scopes):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def define(self, name, ty, meta=None, const_value=_SHADOW):
         self.scopes[-1][name] = ty
+        self.meta_scopes[-1][name] = meta if meta is not None else {}
+        self.const_env.define(name, const_value)
 
 
-def static_decl_type(ty, array_expr):
+def static_const_eval(expr, env):
+    if expr is None:
+        return None
+    try:
+        return const_eval(expr, env.const_env)
+    except (Unknown, SeamUnsupported):
+        return None
+
+
+def static_array_parts(ty):
+    if ty.startswith('array['):
+        end = ty.index(']')
+        return int(ty[6:end]), ty[end + 2:]
+    if ty.startswith('array:'):
+        return None, ty[6:]
+    return None, ty
+
+
+def static_decl_type(ty, array_expr, env):
     ty = TYPE_ALIASES.get(ty, ty)
     if array_expr is not None:
-        return 'array:' + ty
+        val = static_const_eval(array_expr, env)
+        if val is None or is_unknown(val) or base_kind(val.ty) != 'int' or len(val.data) != 1:
+            raise SeamRefusal('array size must be constant integer expression')
+        size = int(val.data[0])
+        if size <= 0:
+            raise SeamRefusal('array size must be greater than zero')
+        if size > 16384:
+            raise SeamRefusal('array size exceeds limit')
+        return f'array[{size}]:{ty}'
     return ty
+
+
+def static_non_const_var(expr, env, functions):
+    kind = expr[0]
+    if kind in ('int', 'float', 'bool'):
+        return None
+    if kind == 'ident':
+        name = expr[1]
+        meta = env.lookup_meta(name)
+        if meta is not None and (meta.get('const_qual') or meta.get('loop_index')):
+            return None
+        if name in BUILTIN_CONSTANTS or name in ('__VERSION__', 'gl_MaxVaryingVectors'):
+            return None
+        if name in ('gl_DepthRange',):
+            return None
+        return (name, None)
+    if kind in ('unary', 'post'):
+        if kind == 'unary' and expr[1] in ('++', '--'):
+            name = expr[2][1] if expr[2][0] == 'ident' else None
+            return None if name and static_non_const_var(expr[2], env, functions) is None else (name, None) if name else None
+        return static_non_const_var(expr[2], env, functions)
+    if kind == 'binary':
+        left = static_non_const_var(expr[2], env, functions)
+        if left is not None:
+            return left
+        return static_non_const_var(expr[3], env, functions)
+    if kind == 'ternary':
+        for part in (expr[1], expr[2], expr[3]):
+            found = static_non_const_var(part, env, functions)
+            if found is not None:
+                return found
+        return None
+    if kind == 'assign':
+        if expr[1] == '=':
+            return static_non_const_var(expr[3], env, functions)
+        found = static_non_const_var(expr[2], env, functions)
+        if found is None and expr[2][0] == 'ident':
+            found = (expr[2][1], None)
+        if found is not None:
+            return found
+        return static_non_const_var(expr[3], env, functions)
+    if kind == 'comma':
+        found = static_non_const_var(expr[1], env, functions)
+        if found is not None:
+            return found
+        return static_non_const_var(expr[2], env, functions)
+    if kind == 'call':
+        name = expr[1]
+        if name in functions:
+            return (name, None)
+        for arg in expr[2]:
+            found = static_non_const_var(arg, env, functions)
+            if found is not None:
+                return found
+        return None
+    if kind == 'field':
+        return static_non_const_var(expr[1], env, functions)
+    if kind == 'index':
+        found = static_non_const_var(expr[1], env, functions)
+        if found is not None:
+            return found
+        return static_non_const_var(expr[2], env, functions)
+    return (None, None)
+
+
+def static_constructor_type(ty, args):
+    if not args:
+        raise SeamRefusal('ctor empty')
+    if any(a.startswith('struct:') or a.startswith('sampler') or a == 'void' or a.startswith('array') for a in args):
+        raise SeamRefusal('ctor arg')
+    if ty.startswith('mat') and len(args) > 1 and any(a.startswith('mat') for a in args):
+        raise SeamRefusal('mat ctor')
+    if len(args) == 1 and args[0].startswith('mat'):
+        return ty
+    if len(args) == 1 and args[0] in ('int', 'float', 'bool'):
+        return ty
+    target = ty_len(ty)
+    sources = 0
+    for arg in args:
+        if sources >= target:
+            raise SeamRefusal('ctor too many')
+        sources += ty_len(arg)
+    if sources < target:
+        raise SeamRefusal('ctor len')
+    return ty
+
+
+def static_intish_type(t):
+    return t in ('int', 'any') or (t.startswith('ivec') and len(t) == 5)
+
+
+def static_vector_len(t):
+    if t in ('vec2', 'vec3', 'vec4', 'ivec2', 'ivec3', 'ivec4', 'bvec2', 'bvec3', 'bvec4'):
+        return int(t[-1])
+    if t.startswith('mat') and len(t) == 4:
+        return int(t[3])
+    return None
 
 
 def static_type_of(expr, env, structs, functions, vertex):
@@ -4193,87 +4525,154 @@ def static_type_of(expr, env, structs, functions, vertex):
             return 'int'
         if name in ('gl_DepthRange',):
             return 'struct:gl_DepthRange'
-        raise InvalidProgram('undeclared ' + name)
+        raise SeamRefusal('undeclared ' + name)
     if kind == 'call':
         name = expr[1]
         arg_types = [static_type_of(arg, env, structs, functions, vertex) for arg in expr[2]]
         ty_norm = TYPE_ALIASES.get(name, name)
         if ty_norm in BUILTIN_TYPES and ty_norm not in ('void',) and not ty_norm.startswith('sampler'):
-            return ty_norm
+            return static_constructor_type(ty_norm, arg_types)
         if name in structs:
+            fields = structs[name]
+            if len(fields) != len(arg_types):
+                raise SeamRefusal('struct ctor count')
+            for (_fname, fty, alen), aty in zip(fields, arg_types):
+                if alen is not None:
+                    raise SeamRefusal('struct array field')
+                if fty != aty:
+                    raise SeamRefusal('struct field type')
             return 'struct:' + name
         if ty_norm.startswith('sampler'):
-            raise InvalidProgram('sampler ctor')
+            raise SeamRefusal('sampler ctor')
         if name in functions:
-            candidates = functions[name]
-            matching = [ret for ret, params in candidates if len(params) == len(arg_types)]
+            matching = []
+            for ret, params in functions[name]:
+                if len(params) != len(arg_types):
+                    continue
+                if all(p == a or p == 'any' or a == 'any' for p, a in zip(params, arg_types)):
+                    matching.append(ret)
             if matching:
                 return matching[0]
+            if any(len(params) == len(arg_types) for _ret, params in functions[name]):
+                raise SeamRefusal('function argument types')
         if name in BUILTIN_FUNCTIONS:
-            return static_builtin_return(name, arg_types)
-        raise InvalidProgram('undeclared function ' + name)
+            if vertex and name in ('texture', 'texture2D', 'textureCube') and len(arg_types) == 3:
+                raise SeamRefusal('vertex texture bias')
+            if is_builtin_signature_py(name, arg_types, True):
+                ret = static_builtin_return(name, arg_types)
+                if ret == 'any':
+                    raise SeamRefusal('builtin return')
+                return ret
+            raise SeamRefusal('builtin signature')
+        raise SeamRefusal('undeclared function ' + name)
     if kind == 'unary':
         op = expr[1]
+        if op in ('++', '--'):
+            static_check_lvalue(expr[2], env, structs, functions, vertex)
         inner = static_type_of(expr[2], env, structs, functions, vertex)
         if op == '!':
+            if inner != 'bool':
+                raise SeamRefusal('logical not type')
             return 'bool'
         if op == '~':
             if inner not in ('int', 'ivec2', 'ivec3', 'ivec4', 'any'):
-                raise InvalidProgram('float bitwise')
+                raise SeamRefusal('float bitwise')
             return inner
+        if inner not in ('int', 'float', 'any') and not inner.startswith(('vec', 'ivec', 'mat')):
+            raise SeamRefusal('unary operand')
         return inner
     if kind == 'post':
-        return static_type_of(expr[2], env, structs, functions, vertex)
+        static_check_lvalue(expr[2], env, structs, functions, vertex)
+        inner = static_type_of(expr[2], env, structs, functions, vertex)
+        if inner not in ('int', 'float') and not inner.startswith(('vec', 'ivec', 'mat')):
+            raise SeamRefusal('inc operand')
+        return inner
     if kind == 'binary':
         op = expr[1]
         left = static_type_of(expr[2], env, structs, functions, vertex)
         right = static_type_of(expr[3], env, structs, functions, vertex)
-        if op in ('==', '!=', '<', '<=', '>', '>=', '&&', '||', '^^'):
+        if op in ('==', '!=', '<', '<=', '>', '>='):
             return 'bool'
-        if op == '%':
-            if left not in ('int', 'ivec2', 'ivec3', 'ivec4', 'any') or right not in ('int', 'ivec2', 'ivec3', 'ivec4', 'any'):
-                raise InvalidProgram('float modulo')
+        if op in ('&&', '||', '^^'):
+            if left != 'bool' or right != 'bool':
+                raise SeamRefusal('logical operand')
+            return 'bool'
+        def combine_int(left, right):
+            if left == 'any' or right == 'any':
+                if left == 'any' and right == 'any':
+                    return 'any'
+                return right if left == 'any' else left
+            if left == 'int':
+                return right
+            if right == 'int':
+                return left
             return left
-        if op in ('&', '|', '^', '<<', '>>'):
-            if ((left not in ('int', 'ivec2', 'ivec3', 'ivec4', 'any')
-                 and not left.startswith('ivec'))
-                or (right not in ('int', 'ivec2', 'ivec3', 'ivec4', 'any')
-                    and not right.startswith('ivec'))):
-                raise InvalidProgram('float bitwise')
-            return left
+        if op in ('%', '&', '|', '^', '<<', '>>'):
+            if not static_intish_type(left) or not static_intish_type(right):
+                raise SeamRefusal('int op')
+            lv = static_vector_len(left); rv = static_vector_len(right)
+            if lv is not None and rv is not None and lv != rv:
+                raise SeamRefusal('int op shape')
+            if op in ('<<', '>>') and left == 'int' and right.startswith('ivec'):
+                raise SeamRefusal('shift type')
+            return combine_int(left, right)
         if op in ('+', '-', '*', '/'):
             if 'any' in (left, right):
                 return 'any'
-            if left.startswith('mat'):
-                if right == 'float' or right == left:
-                    return left
-                if right.startswith('vec') and right[3:] == left[3:]:
-                    return right
-                return left if left == right else 'any'
-            if right.startswith('mat'):
-                if left == 'float' or left == right:
-                    return right
-                if left.startswith('vec') and left[3:] == right[3:]:
-                    return left
-                return right if left == right else 'any'
-            if left.startswith('ivec') or right.startswith('ivec'):
-                return left if left.startswith('ivec') else right
-            if left == 'int' and right == 'int':
-                return 'int'
-            return 'float'
-        return 'any'
+            if left in ('bool', 'void') or right in ('bool', 'void') or left.startswith('bvec') or right.startswith('bvec'):
+                raise SeamRefusal('bool arith')
+            if left == 'float' and right in ('float', 'vec2', 'vec3', 'vec4', 'mat2', 'mat3', 'mat4'):
+                return right
+            if right == 'float' and left in ('float', 'vec2', 'vec3', 'vec4', 'mat2', 'mat3', 'mat4'):
+                return left
+            if left == 'int' and right in ('int', 'ivec2', 'ivec3', 'ivec4'):
+                return right
+            if right == 'int' and left in ('int', 'ivec2', 'ivec3', 'ivec4'):
+                return left
+            if op == '*' and left.startswith('mat') and right.startswith('vec') and left[3:] == right[3:]:
+                return right
+            if op == '*' and left.startswith('vec') and right.startswith('mat') and left[3:] == right[3:]:
+                return left
+            if left == right:
+                return left
+            raise SeamRefusal('binary op')
+        raise SeamRefusal('binary op')
     if kind == 'ternary':
-        static_type_of(expr[1], env, structs, functions, vertex)
+        cond = static_type_of(expr[1], env, structs, functions, vertex)
+        if cond != 'bool':
+            raise SeamRefusal('ternary condition')
         yes = static_type_of(expr[2], env, structs, functions, vertex)
         no = static_type_of(expr[3], env, structs, functions, vertex)
-        return yes if yes == no else (yes if no == 'any' else (no if yes == 'any' else yes))
+        if yes.startswith('struct:') or no.startswith('struct:'):
+            raise SeamRefusal('ternary struct')
+        if yes.startswith('sampler') or no.startswith('sampler'):
+            raise SeamRefusal('ternary sampler')
+        if yes == no or no == 'any':
+            return yes
+        if yes == 'any':
+            return no
+        raise SeamRefusal('ternary type')
     if kind == 'assign':
         op = expr[1]
+        static_check_lvalue(expr[2], env, structs, functions, vertex)
         left = static_type_of(expr[2], env, structs, functions, vertex)
         right = static_type_of(expr[3], env, structs, functions, vertex)
-        if op == '%=':
-            if left not in ('int', 'ivec2', 'ivec3', 'ivec4', 'any') or right not in ('int', 'ivec2', 'ivec3', 'ivec4', 'any'):
-                raise InvalidProgram('float modulo assign')
+        if left.startswith('array') or right.startswith('array'):
+            raise SeamRefusal('array assign')
+        if op == '=':
+            if left != right:
+                raise SeamRefusal('assign type')
+            return left
+        if op in ('%=', '<<=', '>>=', '&=', '^=', '|='):
+            if not static_intish_type(left) or not static_intish_type(right):
+                raise SeamRefusal('int assign op')
+        compatible = (left == right
+                      or (left.startswith(('vec', 'mat')) and right == 'float')
+                      or (left.startswith('ivec') and right == 'int')
+                      or (op == '*=' and left.startswith('vec') and right.startswith('mat')
+                          and left[3:] == right[3:]))
+        if not compatible:
+            raise SeamRefusal('assign type')
         return left
     if kind == 'comma':
         static_type_of(expr[1], env, structs, functions, vertex)
@@ -4284,178 +4683,563 @@ def static_type_of(expr, env, structs, functions, vertex):
         if base == 'any':
             return 'any'
         if base in ('float', 'int', 'bool'):
-            raise InvalidProgram('field on scalar')
+            raise SeamRefusal('field on scalar')
         if base.startswith('struct:'):
             name = base.split(':', 1)[1]
             fields = structs.get(name)
             if fields is None:
                 if name == 'gl_DepthRange':
-                    return 'float' if field in ('near', 'far', 'diff') else 'any'
-                return 'any'
+                    if field in ('near', 'far', 'diff'):
+                        return 'float'
+                    raise SeamRefusal('unknown field')
+                raise SeamRefusal('unknown struct')
             for fname, fty, alen in fields:
                 if fname == field:
-                    return ('array:' + fty) if alen is not None else fty
-            raise InvalidProgram('unknown field')
+                    return f'array[{alen}]:{fty}' if alen is not None else fty
+            raise SeamRefusal('unknown field')
         if base.startswith(('vec', 'ivec', 'bvec')):
+            try:
+                indices = swizzle_indices(field)
+            except Unknown:
+                raise SeamRefusal('swizzle')
+            n = int(base[-1])
+            if len(indices) == 0 or len(indices) > 4 or any(i >= n for i in indices):
+                raise SeamRefusal('swizzle range')
             scalar = SCALAR_OF.get(base)
-            if scalar is None:
-                scalar = {'vec2': 'float', 'vec3': 'float', 'vec4': 'float',
-                          'ivec2': 'int', 'ivec3': 'int', 'ivec4': 'int',
-                          'bvec2': 'bool', 'bvec3': 'bool', 'bvec4': 'bool'}.get(base, 'any')
-            if len(field) == 1:
-                return scalar
-            prefix = 'vec' if scalar == 'float' else ('ivec' if scalar == 'int' else 'bvec')
-            return prefix + str(len(field))
-        return 'any'
+            return scalar if len(indices) == 1 else ('vec' if scalar == 'float' else 'ivec' if scalar == 'int' else 'bvec') + str(len(indices))
+        raise SeamRefusal('field base')
     if kind == 'index':
         base = static_type_of(expr[1], env, structs, functions, vertex)
-        static_type_of(expr[2], env, structs, functions, vertex)
+        idx_ty = static_type_of(expr[2], env, structs, functions, vertex)
+        if idx_ty != 'int':
+            raise SeamRefusal('integer expression required')
         if base == 'any':
             return 'any'
-        if base.startswith('array:'):
-            return base[6:]
+        idx_val = static_const_eval(expr[2], env)
+        if idx_val is not None and not is_unknown(idx_val) and base_kind(idx_val.ty) == 'int' and len(idx_val.data) == 1:
+            idx_const = int(idx_val.data[0])
+        else:
+            idx_const = None
+        array_len, elem = static_array_parts(base)
+        if base.startswith('array'):
+            if idx_const is not None:
+                if idx_const < 0:
+                    raise SeamRefusal('index negative')
+                if array_len is not None and idx_const >= array_len:
+                    raise SeamRefusal('array index out of range')
+            else:
+                uniform_vertex_array = False
+                if vertex and expr[1][0] == 'ident':
+                    meta = env.lookup_meta(expr[1][1])
+                    if meta is not None and meta.get('storage') == 'uniform':
+                        uniform_vertex_array = True
+                if not uniform_vertex_array and static_non_const_var(expr[2], env, functions) is not None:
+                    raise SeamRefusal('array index non-const symbol')
+            return elem
         if base.startswith('mat'):
-            return 'vec' + base[3:]
+            n = int(base[3])
+            if idx_const is not None:
+                if idx_const < 0 or idx_const >= n:
+                    raise SeamRefusal('matrix field selection out of range')
+            elif static_non_const_var(expr[2], env, functions) is not None:
+                raise SeamRefusal('matrix index non-const symbol')
+            return 'vec' + str(n)
         if base in SCALAR_OF:
+            n = int(base[-1])
+            if idx_const is not None:
+                if idx_const < 0 or idx_const >= n:
+                    raise SeamRefusal('vector field selection out of range')
+            elif static_non_const_var(expr[2], env, functions) is not None:
+                raise SeamRefusal('vector index non-const symbol')
             return SCALAR_OF[base]
-        raise InvalidProgram('index type')
-    raise SeamUnsupported('static expression ' + kind)
+        raise SeamRefusal('index type')
+    raise SeamRefusal('static expression ' + kind)
 
 
-def static_walk_stmt(stmt, env, structs, functions, vertex):
+def static_check_lvalue(expr, env, structs, functions, vertex):
+    kind = expr[0]
+    if kind == 'ident':
+        name = expr[1]
+        meta = env.lookup_meta(name)
+        if meta is None:
+            raise SeamRefusal('undeclared lvalue')
+        if meta.get('loop_index'):
+            raise SeamRefusal('loop index assignment')
+        if meta.get('const_qual'):
+            raise SeamRefusal('const lvalue')
+        storage = meta.get('storage')
+        if storage in ('uniform', 'attribute', 'uniform_builtin', 'frag_coord', 'front_facing', 'point_coord'):
+            raise SeamRefusal('non-writable lvalue')
+        if storage == 'in':
+            raise SeamRefusal('non-writable lvalue')
+        return
+    if kind == 'field':
+        static_check_lvalue(expr[1], env, structs, functions, vertex)
+        return
+    if kind == 'index':
+        static_check_lvalue(expr[1], env, structs, functions, vertex)
+        base = static_type_of(expr[1], env, structs, functions, vertex)
+        idx_ty = static_type_of(expr[2], env, structs, functions, vertex)
+        if idx_ty != 'int':
+            raise SeamRefusal('integer expression required')
+        idx_val = static_const_eval(expr[2], env)
+        if idx_val is not None and not is_unknown(idx_val) and base_kind(idx_val.ty) == 'int' and len(idx_val.data) == 1:
+            idx_const = int(idx_val.data[0])
+        else:
+            idx_const = None
+        array_len, _elem = static_array_parts(base)
+        if base.startswith('array'):
+            if idx_const is not None:
+                if idx_const < 0 or (array_len is not None and idx_const >= array_len):
+                    raise SeamRefusal('array index out of range')
+            elif static_non_const_var(expr[2], env, functions) is not None:
+                raise SeamRefusal('array index non-const symbol')
+            return
+        if base.startswith('mat'):
+            n = int(base[3])
+            if idx_const is not None:
+                if idx_const < 0 or idx_const >= n:
+                    raise SeamRefusal('matrix field selection out of range')
+            elif static_non_const_var(expr[2], env, functions) is not None:
+                raise SeamRefusal('matrix index non-const symbol')
+            return
+        if base in SCALAR_OF:
+            n = int(base[-1])
+            if idx_const is not None:
+                if idx_const < 0 or idx_const >= n:
+                    raise SeamRefusal('vector field selection out of range')
+            elif static_non_const_var(expr[2], env, functions) is not None:
+                raise SeamRefusal('vector index non-const symbol')
+            return
+        raise SeamRefusal('index type')
+    if kind == 'ternary':
+        cond_ty = static_type_of(expr[1], env, structs, functions, vertex)
+        cond_val = static_const_eval(expr[1], env)
+        if cond_ty != 'bool' or cond_val is None or is_unknown(cond_val) or base_kind(cond_val.ty) != 'bool' or len(cond_val.data) != 1:
+            raise SeamRefusal('ternary lvalue')
+        chosen = expr[2] if cond_val.data[0] else expr[3]
+        static_check_lvalue(chosen, env, structs, functions, vertex)
+        return
+    raise SeamRefusal('l-value required')
+
+
+def static_lvalue_is_output(expr, env):
+    kind = expr[0]
+    if kind == 'ident':
+        meta = env.lookup_meta(expr[1])
+        return meta is not None and meta.get('storage') == 'out'
+    if kind in ('field', 'index'):
+        return static_lvalue_is_output(expr[1], env)
+    if kind == 'ternary':
+        cond_val = static_const_eval(expr[1], env)
+        if cond_val is not None and not is_unknown(cond_val) and base_kind(cond_val.ty) == 'bool' and len(cond_val.data) == 1:
+            return static_lvalue_is_output(expr[2] if cond_val.data[0] else expr[3], env)
+        return False
+    return False
+
+
+def static_expr_writes_output(expr, env, vertex, calls=None):
+    if vertex or expr is None:
+        return False
+    kind = expr[0]
+    if kind in ('int', 'float', 'bool', 'ident'):
+        return False
+    if kind == 'unary':
+        op, inner = expr[1], expr[2]
+        if op in ('++', '--') and static_lvalue_is_output(inner, env):
+            return True
+        return static_expr_writes_output(inner, env, vertex, calls)
+    if kind == 'post':
+        if expr[1] in ('++', '--') and static_lvalue_is_output(expr[2], env):
+            return True
+        return static_expr_writes_output(expr[2], env, vertex, calls)
+    if kind == 'binary':
+        a = static_expr_writes_output(expr[2], env, vertex, calls)
+        b = static_expr_writes_output(expr[3], env, vertex, calls)
+        return a or b
+    if kind == 'ternary':
+        a = static_expr_writes_output(expr[1], env, vertex, calls)
+        b = static_expr_writes_output(expr[2], env, vertex, calls)
+        c = static_expr_writes_output(expr[3], env, vertex, calls)
+        return a or b or c
+    if kind == 'assign':
+        if static_lvalue_is_output(expr[2], env):
+            return True
+        a = static_expr_writes_output(expr[2], env, vertex, calls)
+        b = static_expr_writes_output(expr[3], env, vertex, calls)
+        return a or b
+    if kind == 'comma':
+        a = static_expr_writes_output(expr[1], env, vertex, calls)
+        b = static_expr_writes_output(expr[2], env, vertex, calls)
+        return a or b
+    if kind == 'call':
+        if calls is not None:
+            calls.add(expr[1])
+        wrote = False
+        for arg in expr[2]:
+            if static_expr_writes_output(arg, env, vertex, calls):
+                wrote = True
+        return wrote
+    if kind in ('field',):
+        return static_expr_writes_output(expr[1], env, vertex, calls)
+    if kind == 'index':
+        a = static_expr_writes_output(expr[1], env, vertex, calls)
+        b = static_expr_writes_output(expr[2], env, vertex, calls)
+        return a or b
+    return False
+
+
+def static_walk_stmt(stmt, env, structs, functions, vertex, loop_depth=0, return_ty=None, reachable=True, calls=None):
     kind = stmt[0]
     if kind == 'block':
         env.push()
+        can_fall = reachable
+        wrote = False
         try:
             for child in stmt[1]:
-                static_walk_stmt(child, env, structs, functions, vertex)
+                child_fall, child_wrote = static_walk_stmt(
+                    child, env, structs, functions, vertex, loop_depth, return_ty, can_fall, calls)
+                can_fall = child_fall
+                wrote = wrote or child_wrote
         finally:
             env.pop()
-        return
+        return (can_fall, wrote)
     if kind == 'decl':
-        _, ty, _quals, decls = stmt
+        _, ty, quals, decls = stmt
+        qual = quals['qual']
+        ty_norm = TYPE_ALIASES.get(ty, ty)
+        if ty_norm.startswith('sampler'):
+            raise SeamRefusal('local sampler')
+        if 'const' in qual and any(array_expr is not None for _n, array_expr, _init in decls):
+            raise SeamRefusal('const array')
+        wrote = False
         for name, array_expr, init in decls:
             if array_expr is not None:
                 static_type_of(array_expr, env, structs, functions, vertex)
+            decl_ty = static_decl_type(ty_norm, array_expr, env)
+            init_const = None
             if init is not None:
-                static_type_of(init, env, structs, functions, vertex)
-            env.define(name, static_decl_type(ty, array_expr))
-        return
+                init_ty = static_type_of(init, env, structs, functions, vertex)
+                if array_expr is not None:
+                    if not init_ty.startswith('array'):
+                        raise SeamRefusal('array init')
+                elif init_ty != decl_ty:
+                    raise SeamRefusal('declaration init type')
+                init_const = static_const_eval(init, env)
+                if reachable and static_expr_writes_output(init, env, vertex, calls):
+                    wrote = True
+            if 'const' in qual:
+                if init is None:
+                    raise SeamRefusal('const needs init')
+                if init_const is None or array_expr is not None:
+                    raise SeamRefusal('const initializer')
+            meta = {'const_qual': 'const' in qual, 'loop_index': False,
+                    'storage': 'local'}
+            if 'out' in qual:
+                storage = 'out'
+            else:
+                storage = 'local'
+            meta['storage'] = storage
+            env.define(name, decl_ty, meta, init_const if 'const' in qual else _SHADOW)
+        return (reachable, wrote)
     if kind == 'expr':
         static_type_of(stmt[1], env, structs, functions, vertex)
-        return
+        wrote = reachable and static_expr_writes_output(stmt[1], env, vertex, calls)
+        return (reachable, wrote)
     if kind == 'if':
-        static_type_of(stmt[1], env, structs, functions, vertex)
-        static_walk_stmt(stmt[2], env, structs, functions, vertex)
+        cond_ty = static_type_of(stmt[1], env, structs, functions, vertex)
+        if cond_ty != 'bool':
+            raise SeamRefusal('if boolean')
+        cond_val = static_const_eval(stmt[1], env)
+        if cond_val is not None and not is_unknown(cond_val) and base_kind(cond_val.ty) == 'bool' and len(cond_val.data) == 1:
+            const_bool = bool(cond_val.data[0])
+        else:
+            const_bool = None
+        cond_wrote = reachable and static_expr_writes_output(stmt[1], env, vertex, calls)
+        then_reach = reachable and const_bool is not False
+        else_reach = reachable and const_bool is not True
+        then_fall, then_wrote = static_walk_stmt(
+            stmt[2], env, structs, functions, vertex, loop_depth, return_ty, then_reach, calls)
         if stmt[3] is not None:
-            static_walk_stmt(stmt[3], env, structs, functions, vertex)
-        return
+            else_fall, else_wrote = static_walk_stmt(
+                stmt[3], env, structs, functions, vertex, loop_depth, return_ty, else_reach, calls)
+        else:
+            else_fall, else_wrote = else_reach, False
+        then_wrote = then_wrote or cond_wrote
+        else_wrote = else_wrote or (cond_wrote and const_bool is not False)
+        if const_bool is True:
+            falls = then_fall
+        elif const_bool is False:
+            falls = else_fall
+        else:
+            falls = then_fall or else_fall
+        return (falls, then_wrote or else_wrote)
     if kind == 'for':
         _, init, cond, step, body = stmt
         if init is None or init[0] != 'decl':
-            raise InvalidProgram('for init')
+            raise SeamRefusal('for init')
         _, ity, iquals, idecls = init
+        storage_quals = iquals['qual'] - {'lowp', 'mediump', 'highp'}
+        if storage_quals or len(idecls) != 1:
+            raise SeamRefusal('for init decl')
         ity = TYPE_ALIASES.get(ity, ity)
-        if (iquals['qual'] or len(idecls) != 1 or ity not in ('int', 'float')
-                or idecls[0][1] is not None or idecls[0][2] is None):
-            raise InvalidProgram('for init decl')
-        loop_name = idecls[0][0]
-        if (cond is None or cond[0] != 'binary'
-                or cond[1] not in ('<', '<=', '>', '>=', '==', '!=')
-                or cond[2] != ('ident', loop_name)):
-            raise InvalidProgram('for condition')
+        if ity not in ('int', 'float'):
+            raise SeamRefusal('for init type')
+        loop_name, array_expr, init_expr = idecls[0]
+        if array_expr is not None or init_expr is None:
+            raise SeamRefusal('for init declarator')
+        init_ty = static_type_of(init_expr, env, structs, functions, vertex)
+        if init_ty != ity:
+            raise SeamRefusal('for init type')
+        init_val = static_const_eval(init_expr, env)
+        if init_val is None or is_unknown(init_val) or base_kind(init_val.ty) != ('float' if ity == 'float' else 'int') or len(init_val.data) != 1:
+            raise SeamRefusal('loop index non-constant init')
+        wrote = reachable and static_expr_writes_output(init_expr, env, vertex, calls)
+        if cond is None or cond[0] != 'binary':
+            raise SeamRefusal('for condition')
+        op, lhs, rhs = cond[1], cond[2], cond[3]
+        if op not in ('<', '<=', '>', '>=', '==', '!='):
+            raise SeamRefusal('for condition')
+        if lhs != ('ident', loop_name):
+            raise SeamRefusal('for condition lhs')
         if step is None:
-            raise InvalidProgram('for step')
-        if step[0] in ('post', 'unary') and step[1] in ('++', '--') and step[2] == ('ident', loop_name):
-            pass
-        elif (step[0] == 'assign' and step[1] in ('+=', '-=') and step[2] == ('ident', loop_name)):
-            pass
-        else:
-            raise InvalidProgram('for step expr')
+            raise SeamRefusal('for missing step')
         env.push()
         try:
-            static_walk_stmt(init, env, structs, functions, vertex)
-            static_type_of(cond, env, structs, functions, vertex)
-            static_type_of(step, env, structs, functions, vertex)
-            static_walk_stmt(body, env, structs, functions, vertex)
+            meta = {'const_qual': False, 'loop_index': True, 'storage': 'loop_index'}
+            env.define(loop_name, ity, meta, _SHADOW)
+            rhs_ty = static_type_of(rhs, env, structs, functions, vertex)
+            if rhs_ty != ity:
+                raise SeamRefusal('for bound type')
+            bound_val = static_const_eval(rhs, env)
+            if bound_val is None or is_unknown(bound_val) or base_kind(bound_val.ty) != ('float' if ity == 'float' else 'int') or len(bound_val.data) != 1:
+                raise SeamRefusal('loop index non-constant bound')
+            if reachable and static_expr_writes_output(rhs, env, vertex, calls):
+                wrote = True
+            if step[0] == 'post' and step[1] in ('++', '--') and step[2] == ('ident', loop_name):
+                pass
+            elif step[0] == 'unary' and step[1] in ('++', '--') and step[2] == ('ident', loop_name):
+                pass
+            elif step[0] == 'assign' and step[1] in ('+=', '-=') and step[2] == ('ident', loop_name):
+                step_ty = static_type_of(step[3], env, structs, functions, vertex)
+                if step_ty != ity:
+                    raise SeamRefusal('for step type')
+                step_val = static_const_eval(step[3], env)
+                if step_val is None or is_unknown(step_val) or base_kind(step_val.ty) != ('float' if ity == 'float' else 'int') or len(step_val.data) != 1:
+                    raise SeamRefusal('loop index non-constant step')
+                if reachable and static_expr_writes_output(step[3], env, vertex, calls):
+                    wrote = True
+            else:
+                raise SeamRefusal('for step expression')
+            _body_fall, body_wrote = static_walk_stmt(
+                body, env, structs, functions, vertex, loop_depth + 1, return_ty, reachable, calls)
+            wrote = wrote or body_wrote
         finally:
             env.pop()
-        return
+        return (reachable, wrote)
     if kind == 'while':
-        static_type_of(stmt[1], env, structs, functions, vertex)
-        static_walk_stmt(stmt[2], env, structs, functions, vertex)
-        return
+        raise SeamRefusal('while loop')
     if kind == 'do':
-        static_walk_stmt(stmt[1], env, structs, functions, vertex)
-        static_type_of(stmt[2], env, structs, functions, vertex)
-        return
+        raise SeamRefusal('do loop')
     if kind == 'return':
-        if stmt[1] is not None:
-            static_type_of(stmt[1], env, structs, functions, vertex)
-        return
-    if kind in ('break', 'continue', 'discard', 'empty'):
-        return
-    raise SeamUnsupported('static statement ' + kind)
-
+        wrote = False
+        if return_ty is not None and stmt[1] is not None:
+            val_ty = static_type_of(stmt[1], env, structs, functions, vertex)
+            if return_ty == 'void' or val_ty != return_ty:
+                raise SeamRefusal('return type')
+        elif return_ty == 'void' and stmt[1] is not None:
+            raise SeamRefusal('void return value')
+        elif return_ty is not None and return_ty != 'void' and stmt[1] is None:
+            raise SeamRefusal('missing return value')
+        elif stmt[1] is not None:
+            val_ty = static_type_of(stmt[1], env, structs, functions, vertex)
+        if reachable and stmt[1] is not None and static_expr_writes_output(stmt[1], env, vertex, calls):
+            wrote = True
+        return (False, wrote)
+    if kind == 'break':
+        if loop_depth == 0:
+            raise SeamRefusal('break outside loop')
+        return (False, False)
+    if kind == 'continue':
+        if loop_depth == 0:
+            raise SeamRefusal('continue outside loop')
+        return (False, False)
+    if kind == 'discard':
+        if vertex:
+            raise SeamRefusal('discard in vertex')
+        return (False, False)
+    if kind == 'empty':
+        return (reachable, False)
+    raise SeamRefusal('static statement ' + kind)
 
 def static_program_validate(items, vertex):
     structs = collect_structs(items)
     functions = {}
+    function_order = []
     for item in items:
         if item[0] in ('func', 'proto'):
             _, ret_ty, name, params = item[:4]
-            param_types = [TYPE_ALIASES.get(p[1], p[1]) for p in params]
-            for idx in range(len(params)):
-                if params[idx][3] is not None:
-                    param_types[idx] = 'array:' + param_types[idx]
-            functions.setdefault(name, []).append((TYPE_ALIASES.get(ret_ty, ret_ty), param_types))
-    env = StaticEnv()
-    for name, val in BUILTIN_CONSTANTS.items():
-        env.define(name, 'int')
-    env.define('gl_MaxVaryingVectors', 'int')
-    env.define('gl_DepthRange', 'struct:gl_DepthRange')
+            function_order.append(item)
+    func_writes = {}
+    func_calls = {}
+    env = StaticEnv(structs)
+    for name in BUILTIN_CONSTANTS:
+        env.define(name, 'int', {'const_qual': True, 'loop_index': False, 'storage': 'builtin_const'},
+                   Val('int', [s32(BUILTIN_CONSTANTS[name])], True))
+    env.define('gl_MaxVaryingVectors', 'int', {'const_qual': True, 'loop_index': False, 'storage': 'builtin_const'},
+               Val('int', [31], True))
+    env.define('gl_DepthRange', 'struct:gl_DepthRange', {'const_qual': False, 'loop_index': False, 'storage': 'uniform_builtin'}, _SHADOW)
     if vertex:
-        env.define('gl_Position', 'vec4')
-        env.define('gl_PointSize', 'float')
-        env.define('gl_InstanceID', 'int')
+        env.define('gl_Position', 'vec4', {'const_qual': False, 'loop_index': False, 'storage': 'out'}, _SHADOW)
+        env.define('gl_PointSize', 'float', {'const_qual': False, 'loop_index': False, 'storage': 'out'}, _SHADOW)
+        env.define('gl_InstanceID', 'int', {'const_qual': False, 'loop_index': False, 'storage': 'attribute'}, _SHADOW)
     else:
-        env.define('gl_FragColor', 'vec4')
-        env.define('gl_FragData', 'array:vec4')
-        env.define('gl_FragCoord', 'vec4')
-        env.define('gl_FrontFacing', 'bool')
-        env.define('gl_PointCoord', 'vec2')
+        env.define('gl_FragColor', 'vec4', {'const_qual': False, 'loop_index': False, 'storage': 'out'}, _SHADOW)
+        env.define('gl_FragData', 'array[1]:vec4', {'const_qual': False, 'loop_index': False, 'storage': 'out'}, _SHADOW)
+        env.define('gl_FragCoord', 'vec4', {'const_qual': False, 'loop_index': False, 'storage': 'frag_coord'}, _SHADOW)
+        env.define('gl_FrontFacing', 'bool', {'const_qual': False, 'loop_index': False, 'storage': 'front_facing'}, _SHADOW)
+        env.define('gl_PointCoord', 'vec2', {'const_qual': False, 'loop_index': False, 'storage': 'point_coord'}, _SHADOW)
+    function_sigs = {}
+    for item in items:
+        if item[0] in ('func', 'proto'):
+            _, ret_ty, name, params = item[:4]
+            ret_norm = TYPE_ALIASES.get(ret_ty, ret_ty)
+            param_types = []
+            param_quals = []
+            for pquals, pty, pname, parr in params:
+                pty_norm = TYPE_ALIASES.get(pty, pty)
+                if pty_norm.startswith('sampler') and ('out' in pquals['qual'] or 'inout' in pquals['qual']):
+                    raise SeamRefusal('sampler out param')
+                if pty_norm == 'void':
+                    raise SeamRefusal('void param')
+                if parr is not None:
+                    array_val = static_const_eval(parr, env)
+                    if array_val is None or is_unknown(array_val) or base_kind(array_val.ty) != 'int' or len(array_val.data) != 1:
+                        raise SeamRefusal('param array size')
+                    pty_norm = f'array[{int(array_val.data[0])}]:{pty_norm}'
+                elif parr is None and item[0] == 'func':
+                    pass
+                param_types.append(pty_norm)
+                param_quals.append((set(pquals['qual']), parr))
+            function_sigs.setdefault(name, []).append((ret_norm, param_types))
+    functions.update(function_sigs)
     for item in items:
         kind = item[0]
         if kind == 'struct':
             continue
         if kind == 'decl':
-            _, ty, _quals, decls = item
+            _, ty, quals, decls = item
+            qual = quals['qual']
+            ty_norm = TYPE_ALIASES.get(ty, ty)
+            if ty_norm == 'void':
+                raise SeamRefusal('void variable')
+            if ty_norm.startswith('sampler') and 'uniform' not in qual:
+                raise SeamRefusal('sampler must be uniform')
+            if 'const' in qual and any(array_expr is not None for _n, array_expr, _init in decls):
+                raise SeamRefusal('const array')
+            if 'attribute' in qual and not vertex:
+                raise SeamRefusal('attribute in fragment')
             for name, array_expr, init in decls:
                 if array_expr is not None:
                     static_type_of(array_expr, env, structs, functions, vertex)
+                decl_ty = static_decl_type(ty_norm, array_expr, env)
+                if init is not None and qual & {'uniform', 'attribute', 'varying'}:
+                    raise SeamRefusal('qualified initializer')
+                init_const = None
                 if init is not None:
-                    static_type_of(init, env, structs, functions, vertex)
-                env.define(name, static_decl_type(ty, array_expr))
-        elif kind in ('func', 'proto'):
+                    init_ty = static_type_of(init, env, structs, functions, vertex)
+                    if array_expr is not None:
+                        if not init_ty.startswith('array'):
+                            raise SeamRefusal('array initializer')
+                    elif init_ty != decl_ty:
+                        raise SeamRefusal('declaration init type')
+                    init_const = static_const_eval(init, env)
+                if 'const' in qual:
+                    if init is None:
+                        raise SeamRefusal('const needs init')
+                    if init_const is None or array_expr is not None:
+                        raise SeamRefusal('const initializer')
+                if 'uniform' in qual:
+                    storage = 'uniform'
+                elif 'attribute' in qual:
+                    storage = 'attribute'
+                elif 'in' in qual:
+                    storage = 'in'
+                elif 'out' in qual:
+                    storage = 'out'
+                elif 'varying' in qual:
+                    storage = 'varying'
+                else:
+                    storage = 'global'
+                meta = {'const_qual': 'const' in qual, 'loop_index': False, 'storage': storage}
+                env.define(name, decl_ty, meta, init_const if 'const' in qual else _SHADOW)
+            continue
+        if kind in ('func', 'proto'):
             _, ret_ty, name, params = item[:4]
             body = item[4] if kind == 'func' else None
             if body is None:
                 continue
+            ret_norm = TYPE_ALIASES.get(ret_ty, ret_ty)
+            if name == 'main':
+                if params:
+                    raise SeamRefusal('main params')
+                if ret_norm != 'void':
+                    raise SeamRefusal('main return')
             env.push()
-            builtin_names = ['gl_Position', 'gl_PointSize', 'gl_InstanceID', 'gl_FragColor',
-                             'gl_FragData', 'gl_FragCoord', 'gl_FrontFacing', 'gl_PointCoord',
-                             'gl_DepthRange', 'gl_MaxVaryingVectors'] + list(BUILTIN_CONSTANTS)
-            env.scopes[-1].update({n: env.lookup(n) for n in builtin_names if env.lookup(n) is not None})
+            builtin_meta = {
+                'gl_Position': ('vec4', 'out'), 'gl_PointSize': ('float', 'out'),
+                'gl_InstanceID': ('int', 'attribute'),
+                'gl_FragColor': ('vec4', 'out'), 'gl_FragData': ('array[1]:vec4', 'out'),
+                'gl_FragCoord': ('vec4', 'frag_coord'), 'gl_FrontFacing': ('bool', 'front_facing'),
+                'gl_PointCoord': ('vec2', 'point_coord'),
+            }
+            for bname, (bty, bstorage) in builtin_meta.items():
+                if vertex and bname in ('gl_Position', 'gl_PointSize', 'gl_InstanceID'):
+                    env.define(bname, bty, {'const_qual': False, 'loop_index': False, 'storage': bstorage}, _SHADOW)
+                elif not vertex and bname in ('gl_FragColor', 'gl_FragData', 'gl_FragCoord', 'gl_FrontFacing', 'gl_PointCoord'):
+                    env.define(bname, bty, {'const_qual': False, 'loop_index': False, 'storage': bstorage}, _SHADOW)
+            for bname, bval in BUILTIN_CONSTANTS.items():
+                env.define(bname, 'int', {'const_qual': True, 'loop_index': False, 'storage': 'builtin_const'},
+                           Val('int', [s32(bval)], True))
+            env.define('gl_MaxVaryingVectors', 'int', {'const_qual': True, 'loop_index': False, 'storage': 'builtin_const'},
+                       Val('int', [31], True))
+            env.define('gl_DepthRange', 'struct:gl_DepthRange', {'const_qual': False, 'loop_index': False, 'storage': 'uniform_builtin'}, _SHADOW)
+            seen_params = set()
             for pquals, pty, pname, parr in params:
-                if pname is not None:
-                    ty_norm = TYPE_ALIASES.get(pty, pty)
-                    if parr is not None:
-                        ty_norm = 'array:' + ty_norm
-                    env.define(pname, ty_norm)
+                if pname is None:
+                    continue
+                if pname in seen_params:
+                    raise SeamRefusal('duplicate param')
+                seen_params.add(pname)
+                pty_norm = TYPE_ALIASES.get(pty, pty)
+                if parr is not None:
+                    array_val = static_const_eval(parr, env)
+                    if array_val is None or is_unknown(array_val) or base_kind(array_val.ty) != 'int' or len(array_val.data) != 1:
+                        raise SeamRefusal('param array size')
+                    pty_norm = f'array[{int(array_val.data[0])}]:{pty_norm}'
+                pqual = pquals['qual']
+                if 'const' in pqual and ('out' in pqual or 'inout' in pqual):
+                    raise SeamRefusal('const out param')
+                const_qual = 'const' in pqual
+                storage = 'in' if 'in' in pqual or not ('out' in pqual or 'inout' in pqual) else ('out' if 'out' in pqual else 'inout')
+                env.define(pname, pty_norm, {'const_qual': const_qual, 'loop_index': False, 'storage': storage}, _SHADOW)
+            calls = set()
             try:
-                static_walk_stmt(body, env, structs, functions, vertex)
+                _falls, wrote = static_walk_stmt(body, env, structs, functions, vertex, 0, ret_norm, True, calls)
             finally:
                 env.pop()
+            func_writes[name] = func_writes.get(name, False) or wrote
+            func_calls.setdefault(name, set()).update(calls)
+    if not vertex:
+        changed = True
+        while changed:
+            changed = False
+            for name, called in func_calls.items():
+                if not func_writes.get(name, False) and any(func_writes.get(callee, False) for callee in called):
+                    func_writes[name] = True
+                    changed = True
+        if not func_writes.get('main', False):
+            raise SeamRefusal('fragment output missing')
     return True
 
 
@@ -4940,10 +5724,7 @@ def declared_refusal(request: bytes) -> bool:
     try:
         if not wire_structure_valid(fields):
             return True
-        try:
-            entries = parse_uniform_spec(fields['uniform_spec'])
-        except InvalidProgram:
-            return True
+        entries = parse_uniform_spec(fields['uniform_spec'])
         for source in (fields['vs'], fields['fs']):
             if '\\\n' in source or '\\\r\n' in source:
                 return True
@@ -4956,7 +5737,7 @@ def declared_refusal(request: bytes) -> bool:
         try:
             items_vs = parse_source(fields['vs'], True)
             items_fs = parse_source(fields['fs'], False)
-        except (Unknown, RecursionError):
+        except Unknown:
             return True
         if fragment_interface_refusal(items_fs):
             return True
@@ -4964,37 +5745,28 @@ def declared_refusal(request: bytes) -> bool:
             return True
         if removed_function_refusal(items_vs) or removed_function_refusal(items_fs):
             return True
-        try:
-            if uniform_refusal(items_vs, items_fs, fields['uniform_spec'], entries):
-                return True
-            scan_const_program(items_vs)
-            scan_const_program(items_fs)
-            static_program_validate(items_vs, True)
-            static_program_validate(items_fs, False)
-        except (InvalidProgram, RecursionError):
+        if uniform_refusal(items_vs, items_fs, fields['uniform_spec'], entries):
             return True
-        try:
-            structs_vs = collect_structs(items_vs)
-            structs_fs = collect_structs(items_fs)
-        except (Unknown, InvalidProgram, RecursionError):
+        scan_const_program(items_vs)
+        scan_const_program(items_fs)
+        static_program_validate(items_vs, True)
+        static_program_validate(items_fs, False)
+        structs_vs = collect_structs(items_vs)
+        structs_fs = collect_structs(items_fs)
+        program_vs = StageProgram(items_vs, True)
+        program_fs = StageProgram(items_fs, False)
+        if link_varying_refusal(items_vs, items_fs, program_fs, structs_vs, structs_fs):
             return True
-        try:
-            program_vs = StageProgram(items_vs, True)
-            program_fs = StageProgram(items_fs, False)
-            if link_varying_refusal(items_vs, items_fs, program_fs, structs_vs, structs_fs):
-                return True
-            fragment_used = []
-            seen_varying = set()
-            for name, ty, alen, _location in find_stage_ins(items_fs, {'in', 'varying'}, structs_fs):
-                if name not in program_fs.used or name in seen_varying:
-                    continue
-                seen_varying.add(name)
-                fragment_used.append((name, ty, alen))
-            uniforms, _kinds = gather_uniform_values(entries)
-            run_runtime_checks(fields, items_vs, structs_vs, program_vs,
-                               items_fs, structs_fs, program_fs, uniforms, fragment_used)
-        except (InvalidProgram, RecursionError):
-            return True
+        fragment_used = []
+        seen_varying = set()
+        for name, ty, alen, _location in find_stage_ins(items_fs, {'in', 'varying'}, structs_fs):
+            if name not in program_fs.used or name in seen_varying:
+                continue
+            seen_varying.add(name)
+            fragment_used.append((name, ty, alen))
+        uniforms, _kinds = gather_uniform_values(entries)
+        run_runtime_checks(fields, items_vs, structs_vs, program_vs,
+                           items_fs, structs_fs, program_fs, uniforms, fragment_used)
         return False
     except SeamRefusal:
         return True

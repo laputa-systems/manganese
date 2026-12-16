@@ -2883,7 +2883,7 @@ mod tests {
         assert_eq!(hash, [169, 210, 212, 255]);
         assert_eq!(
             draw("precision highp float;void main(){gl_FragColor=vec4(fract(sin(-1234.5)*100.),fract(cos(5678.25)*100.),fract(exp2(-1234.5*.01)*100.),fract(log2(abs(5678.25))*100.));}", &[]),
-            [118, 48, 5, 31],
+            [117, 57, 5, 31],
         );
     }
 

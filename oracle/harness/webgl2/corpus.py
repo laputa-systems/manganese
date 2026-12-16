@@ -1388,11 +1388,11 @@ out vec4 colorOut;
 void main() {{ colorOut = vec4(0.0, 1.0, 0.0, 1.0); }}''' + comment(holdout)
         return shader_request(holdout, vs, fs, spec)
 
-    yield lane, 'refuse-nonfinite-clip-builtin-sqrt-const', clip_case(
+    yield lane, 'insem-const-fold-clip-sqrt', clip_case(
         'x', 'sqrt(-1.0)' if not holdout else 'sqrt(-2.0)')
-    yield lane, 'refuse-nonfinite-clip-builtin-asin-const', clip_case(
+    yield lane, 'insem-const-fold-clip-asin', clip_case(
         'x', 'asin(2.0)' if not holdout else 'asin(-2.0)')
-    yield lane, 'refuse-nonfinite-clip-builtin-acos-const', clip_case(
+    yield lane, 'insem-const-fold-clip-acos', clip_case(
         'x', 'acos(2.0)' if not holdout else 'acos(-2.0)')
     yield lane, 'refuse-nonfinite-clip-builtin-log-uniform', clip_case(
         'x', 'log(u)', 'uniform float u;', 'f1:u=Infinity')
@@ -1405,7 +1405,7 @@ void main() {{ colorOut = vec4(0.0, 1.0, 0.0, 1.0); }}''' + comment(holdout)
     yield lane, 'refuse-nonfinite-clip-builtin-pow-overflow', clip_case(
         'x', 'pow(1.0e20, 2.0)' if not holdout else 'pow(u, 2.0)',
         '' if not holdout else 'uniform float u;', '' if not holdout else 'f1:u=Infinity')
-    yield lane, 'refuse-nonfinite-clip-builtin-invsqrt-zero', clip_case(
+    yield lane, 'insem-const-fold-clip-invsqrt-zero', clip_case(
         'x', 'inversesqrt(0.0)' if not holdout else 'inversesqrt(u)',
         '' if not holdout else 'uniform float u;', '' if not holdout else 'f1:u=0.0')
     yield lane, 'refuse-nonfinite-clip-overflow-const', clip_case(
@@ -1424,6 +1424,357 @@ void main() {{ colorOut = vec4(0.0, 1.0, 0.0, 1.0); }}''' + comment(holdout)
         'x', 'loopy()',
         'float loopy() { float x = 3.0e38; for (int i = 0; i < 2; i++) { x += 1.0e38; } return x; }')
 
+
+
+def round7_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    vs = simple_vertex(holdout)
+
+    def fragment(body: str, extra: str = '') -> str:
+        return f'''#version 300 es
+precision highp float;
+{extra}
+out vec4 colorOut;
+void main() {{
+  {body}
+}}''' + comment(holdout)
+
+    def frag(label: str, body: str, extra: str = '', spec: str = ''):
+        yield lane, label, shader_request(holdout, vs, fragment(body, extra), spec)
+
+    # 1. Constant folding of domain-edge builtins agrees with Hydrogen's translator.
+    const_edges = [
+        ('const-fold-invsqrt-zero', 'inversesqrt(0.0)', 'inversesqrt(-0.0)'),
+        ('const-fold-log2-negative', 'log2(-2.0) * 0.25', 'log2(-4.0) * 0.25'),
+        ('const-fold-log-negative', 'log(-2.0) * 0.25', 'log(-4.0) * 0.25'),
+        ('const-fold-pow-negative-odd', 'pow(-2.0, 3.0) * 0.125', 'pow(-3.0, 3.0) * 0.0625'),
+        ('const-fold-pow-zero-negative', 'pow(0.0, -1.0) * 0.25', 'pow(-0.0, -2.0) * 0.25'),
+        ('const-fold-asin-out-of-range', 'asin(2.0) * 0.5', 'asin(-2.0) * 0.5'),
+        ('const-fold-acos-out-of-range', 'acos(2.0) * 0.5', 'acos(-2.0) * 0.5'),
+        ('const-fold-sqrt-negative', 'sqrt(-1.0) * 0.5', 'sqrt(-4.0) * 0.25'),
+        ('const-fold-atan2-zero', 'atan(0.0, 0.0) * 0.5', 'atan(-0.0, 0.0) * 0.5'),
+        ('const-fold-mod-zero-divisor', 'mod(1.0, 0.0) * 0.5', 'mod(-1.0, 0.0) * 0.5'),
+        ('const-fold-normalize-zero', 'normalize(vec2(0.0)).x * 0.5', 'normalize(vec3(0.0)).y * 0.5'),
+        ('const-fold-vector-pow-edge', 'pow(vec2(-2.0, 0.0), vec2(3.0, -1.0)).x', 'pow(vec2(0.0, -2.0), vec2(-1.0, 3.0)).y'),
+    ]
+    for label, seen_expr, hold_expr in const_edges:
+        expr = hold_expr if holdout else seen_expr
+        yield from frag(label, f'colorOut = vec4({expr}, 0.0, 0.0, 1.0);')
+
+    partial_edges = [
+        ('const-fold-clamp-partial',
+         'clamp(0.5, 0.8, u)', 'clamp(0.2, 0.7, u)',
+         'uniform float u;', 'f1:u=0.2' if not holdout else 'f1:u=0.5'),
+        ('const-fold-local-log2',
+         'float a = -2.0; log2(a) * 0.25', 'float a = -4.0; log2(a) * 0.25',
+         '', ''),
+        ('const-fold-local-clamp',
+         'float a = 0.5; float b = 0.8; clamp(a, b, u)', 'float a = 0.2; float b = 0.7; clamp(a, b, u)',
+         'uniform float u;', 'f1:u=0.2' if not holdout else 'f1:u=0.5'),
+        ('const-fold-local-branch-log2',
+         'float a = -2.0; if (u > 0.0) a = -2.0; else a = -2.0; log2(a) * 0.25',
+         'float a = -4.0; if (u > 0.0) a = -4.0; else a = -4.0; log2(a) * 0.25',
+         'uniform float u;', 'f1:u=1.0'),
+    ]
+    for label, seen_body, hold_body, extra, spec in partial_edges:
+        body = hold_body if holdout else seen_body
+        yield from frag(label, f'colorOut = vec4({body}, 0.0, 0.0, 1.0);', extra, spec)
+
+    # 2. Static refusal sites mirrored by the guard.
+    static_cases = [
+        ('refuse-static-loop-bound-uniform',
+         'int n = 0; for (int i = 0; i < u; i++) { n++; } colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);',
+         'uniform int u;', 'i1:u=3' if not holdout else 'i1:u=4'),
+        ('refuse-static-loop-bound-local',
+         'int b = 3; int n = 0; for (int i = 0; i < b; i++) { n++; } colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-loop-bound-logical',
+         'int n = 0; for (int i = 0; i < 3 && u > 0; i++) { n++; } colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);',
+         'uniform int u;', 'i1:u=1'),
+        ('refuse-static-loop-step-uniform',
+         'int n = 0; for (int i = 0; i < 3; i += u) { n++; } colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);',
+         'uniform int u;', 'i1:u=1'),
+        ('refuse-static-loop-init-uniform',
+         'int n = 0; for (int i = u; i < 3; i++) { n++; } colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);',
+         'uniform int u;', 'i1:u=0'),
+        ('refuse-static-loop-index-assign',
+         'int n = 0; for (int i = 0; i < 3; i++) { i = 1; n++; } colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-loop-index-compound',
+         'int n = 0; for (int i = 0; i < 3; i++) { i += 1; n++; } colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-for-init-not-decl',
+         'int i = 0; for (i = 0; i < 3; i++) { } colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-for-multi-declarator',
+         'for (int i = 0, j = 0; i < 3; i++) { } colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-for-empty-cond',
+         'for (; ; ) { break; } colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-for-empty-step',
+         'for (int i = 0; i < 3; ) { } colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-while',
+         'int n = 0; while (n < 3) { n++; } colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-do-while',
+         'int n = 0; do { n++; } while (n < 3); colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-for-bool-index',
+         'for (bool b = false; b; b = false) { } colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-array-dynamic-uniform-index',
+         'float a[3]; a[0] = 1.0; a[1] = 2.0; a[2] = 3.0; colorOut = vec4(a[u], 0.0, 0.0, 1.0);',
+         'uniform int u;', 'i1:u=2' if not holdout else 'i1:u=1'),
+        ('refuse-static-array-dynamic-local-index',
+         'int i = 1; float a[3]; a[0] = 1.0; a[1] = 2.0; a[2] = 3.0; colorOut = vec4(a[i], 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-vector-dynamic-uniform-index',
+         'vec3 v = vec3(1.0, 2.0, 3.0); colorOut = vec4(v[u], 0.0, 0.0, 1.0);',
+         'uniform int u;', 'i1:u=2'),
+        ('refuse-static-matrix-dynamic-uniform-index',
+         'mat2 m = mat2(1.0, 2.0, 3.0, 4.0); colorOut = vec4(m[u][0], 0.0, 0.0, 1.0);',
+         'uniform int u;', 'i1:u=1'),
+        ('refuse-static-array-index-out-of-range',
+         'float a[2]; a[0] = 1.0; colorOut = vec4(a[2], 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-array-index-negative',
+         'float a[2]; a[0] = 1.0; colorOut = vec4(a[-1], 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-vector-index-out-of-range',
+         'vec2 v = vec2(1.0); colorOut = vec4(v[2], 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-const-no-init',
+         'const float k; colorOut = vec4(k, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-const-nonconst-init',
+         'const float k = u; colorOut = vec4(k, 0.0, 0.0, 1.0);',
+         'uniform float u;', 'f1:u=1.0'),
+        ('refuse-static-array-initializer',
+         'float a[2] = float[2](1.0, 2.0); colorOut = vec4(a[0], 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-array-size-zero',
+         'float a[0]; colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-local-sampler',
+         'sampler2D s; colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-assign-const',
+         'const int k = 1; k = 2; colorOut = vec4(float(k), 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-assign-uniform',
+         'u = 2; colorOut = vec4(float(u), 0.0, 0.0, 1.0);',
+         'uniform int u;', 'i1:u=1'),
+        ('refuse-static-assign-literal',
+         'int x = 1; 1 = x; colorOut = vec4(float(x), 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-assign-ternary-dynamic',
+         'int x = 1; (u > 0 ? x : 1) = 2; colorOut = vec4(float(x), 0.0, 0.0, 1.0);',
+         'uniform int u;', 'i1:u=1'),
+        ('refuse-static-compound-int-float',
+         'int x = 1; x += 1.0; colorOut = vec4(float(x), 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-assign-vec-float',
+         'vec2 v = vec2(1.0); v = 1.0; colorOut = vec4(v, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-decl-float-int',
+         'float x = 1; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-decl-int-float',
+         'int x = 1.0; colorOut = vec4(float(x), 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-decl-vec-scalar',
+         'vec2 v = 1.0; colorOut = vec4(v, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-float-modulo',
+         'colorOut = vec4(1.0 % 2.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-float-bitwise',
+         'colorOut = vec4(1.0 & 2.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-compound-mod-assign-float',
+         'float x = 1.0; x %= 2.0; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-ctor-empty',
+         'vec2 v = vec2(); colorOut = vec4(v, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-ctor-too-few',
+         'vec2 v = vec2(vec3(1.0)); colorOut = vec4(v, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-ctor-too-many',
+         'vec2 v = vec2(1.0, 2.0, 3.0); colorOut = vec4(v, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-mat-ctor-mixed',
+         'mat2 m = mat2(mat3(1.0), 2.0); colorOut = vec4(m[0][0], 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-struct-ctor-count',
+         'struct S { float x; }; S s = S(1.0, 2.0); colorOut = vec4(s.x, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-struct-ctor-type',
+         'struct S { float x; }; S s = S(1); colorOut = vec4(s.x, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-struct-ctor-empty',
+         'struct S { float x; }; S s = S(); colorOut = vec4(s.x, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-func-wrong-arg-count',
+         'float f(float x) { return x; } colorOut = vec4(f(1.0, 2.0), 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-func-wrong-arg-type',
+         'float f(float x) { return x; } colorOut = vec4(f(1), 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-func-undeclared',
+         'colorOut = vec4(nope(1.0), 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-builtin-wrong-arg-count',
+         'colorOut = vec4(sin(1.0, 2.0), 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-array-assign',
+         'float a[2]; float b[2]; a[0] = 1.0; b[0] = 2.0; a = b; colorOut = vec4(a[0], 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-output-discard',
+         'discard; colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-output-return',
+         'return; colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-output-dead-branch',
+         'if (true) { } else { colorOut = vec4(1.0, 0.0, 0.0, 1.0); }',
+         '', ''),
+        ('refuse-static-output-if-discard',
+         'if (true) discard; colorOut = vec4(1.0, 0.0, 0.0, 1.0);',
+         '', ''),
+        ('refuse-static-output-never-written',
+         'float x = 1.0;',
+         '', ''),
+    ]
+    for label, body, extra, spec in static_cases:
+        yield from frag(label, body, extra, spec)
+
+    fs_uniform_init = f'''#version 300 es
+precision highp float;
+uniform float u = 1.0;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(u); }}''' + comment(holdout)
+    yield lane, 'refuse-static-uniform-initializer', shader_request(holdout, vs, fs_uniform_init, 'f1:u=1.0')
+
+    vs_tex_bias = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+uniform sampler2D s;
+void main() {{
+  gl_Position = vec4(texture(s, vec2(0.5), 1.0).xy, 0.0, 1.0);
+}}''' + comment(holdout)
+    fs_tex_bias = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(1.0, 0.0, 0.0, 1.0); }}''' + comment(holdout)
+    yield lane, 'refuse-static-vertex-texture-bias', shader_request(holdout, vs_tex_bias, fs_tex_bias)
+
+    # 3. Prefix/postfix decrement and increment in both directions.
+    dec_cases = [
+        ('dec-int-postfix', 'int x = 5; x--; colorOut = vec4(float(x) / 8.0, 0.0, 0.0, 1.0);',
+         'int x = 6; x--; colorOut = vec4(float(x) / 8.0, 0.0, 0.0, 1.0);'),
+        ('dec-int-prefix', 'int x = 5; --x; colorOut = vec4(float(x) / 8.0, 0.0, 0.0, 1.0);',
+         'int x = 6; --x; colorOut = vec4(float(x) / 8.0, 0.0, 0.0, 1.0);'),
+        ('inc-int-postfix', 'int x = 5; x++; colorOut = vec4(float(x) / 8.0, 0.0, 0.0, 1.0);',
+         'int x = 6; x++; colorOut = vec4(float(x) / 8.0, 0.0, 0.0, 1.0);'),
+        ('inc-int-prefix', 'int x = 5; ++x; colorOut = vec4(float(x) / 8.0, 0.0, 0.0, 1.0);',
+         'int x = 6; ++x; colorOut = vec4(float(x) / 8.0, 0.0, 0.0, 1.0);'),
+        ('dec-float-postfix', 'float x = 5.0; x--; colorOut = vec4(x / 8.0, 0.0, 0.0, 1.0);',
+         'float x = 6.0; x--; colorOut = vec4(x / 8.0, 0.0, 0.0, 1.0);'),
+        ('dec-float-prefix', 'float x = 5.0; --x; colorOut = vec4(x / 8.0, 0.0, 0.0, 1.0);',
+         'float x = 6.0; --x; colorOut = vec4(x / 8.0, 0.0, 0.0, 1.0);'),
+        ('dec-int-loop-descending', 'int n = 0; for (int i = 2; i > 0; i--) { n++; } colorOut = vec4(float(n) / 8.0, 0.0, 0.0, 1.0);',
+         'int n = 0; for (int i = 3; i > 0; i--) { n++; } colorOut = vec4(float(n) / 8.0, 0.0, 0.0, 1.0);'),
+        ('dec-int-loop-descending-prefix', 'int n = 0; for (int i = 4; i > 0; --i) { n += i; } colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);',
+         'int n = 0; for (int i = 5; i > 0; --i) { n += i; } colorOut = vec4(float(n) / 16.0, 0.0, 0.0, 1.0);'),
+        ('dec-int-loop-ascending', 'int n = 0; for (int i = 0; i < 3; i++) { n += i; } colorOut = vec4(float(n) / 8.0, 0.0, 0.0, 1.0);',
+         'int n = 0; for (int i = 0; i < 4; ++i) { n += i; } colorOut = vec4(float(n) / 8.0, 0.0, 0.0, 1.0);'),
+        ('dec-float-loop-descending', 'float y = 0.0; for (float z = 1.0; z > 0.0; z--) { y += z; } colorOut = vec4(y / 4.0, 0.0, 0.0, 1.0);',
+         'float y = 0.0; for (float z = 2.0; z > 0.0; --z) { y += z; } colorOut = vec4(y / 8.0, 0.0, 0.0, 1.0);'),
+        ('dec-int-div-zero', 'int d = 1; d--; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);',
+         'int d = 2; d--; d--; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);'),
+        ('dec-int-prefix-div-zero', 'int d = 1; --d; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);',
+         'int d = 2; --d; --d; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);'),
+        ('inc-int-div-zero', 'int d = -1; d++; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);',
+         'int d = 0; ++d; d--; d--; int q = 8 / d; colorOut = vec4(float(q), 0.0, 0.0, 1.0);'),
+    ]
+    for label, seen_body, hold_body in dec_cases:
+        yield from frag(label, hold_body if holdout else seen_body)
+
+    # 4. Reciprocal lowering of division by a constant.
+    div_cases = [
+        ('div-const-literal', 'uniform float u;', 'float x = u / 3.0; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+         'f1:u=3.5264827722071697e-38', 'f1:u=3.8e-38'),
+        ('div-const-vec-literal', 'uniform float u;', 'vec2 x = vec2(u, u) / 3.0; colorOut = vec4(x, 0.0, 1.0);',
+         'f1:u=3.5264827722071697e-38', 'f1:u=3.8e-38'),
+        ('div-const-folded', 'uniform float u;', 'float x = u / (1.0 + 2.0); colorOut = vec4(x, 0.0, 0.0, 1.0);',
+         'f1:u=3.5264827722071697e-38', 'f1:u=3.8e-38'),
+        ('div-const-variable', 'uniform float u;', 'const float k = 3.0; float x = u / k; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+         'f1:u=3.5264827722071697e-38', 'f1:u=3.8e-38'),
+        ('div-const-seven', 'uniform float u;', 'float x = u / 7.0; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+         'f1:u=8.228459895236627e-38', 'f1:u=8.9e-38'),
+        ('div-const-compound', 'uniform float u;', 'float x = u; x /= 3.0; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+         'f1:u=3.5264827722071697e-38', 'f1:u=3.8e-38'),
+        ('div-const-vector-compound', 'uniform float u;', 'vec3 x = vec3(u); x /= 3.0; colorOut = vec4(x, 1.0);',
+         'f1:u=3.5264827722071697e-38', 'f1:u=3.8e-38'),
+        ('div-const-chain', 'uniform float u;', 'float x = u / 3.0 / 7.0; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+         'f1:u=8.228459895236627e-38', 'f1:u=8.9e-38'),
+    ]
+    for label, extra, body, seen_spec, hold_spec in div_cases:
+        yield from frag(label, body, extra, hold_spec if holdout else seen_spec)
+
+    # 5. Single-rounded seam polynomials and their subnormal boundaries.
+    poly_cases = [
+        ('poly-sin-subnormal-boundary', 'uniform float u;',
+         'float x = sin(u) * 2.360921385419402e-38; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+         'f1:u=3.66276478767395', 'f1:u=3.7'),
+        ('poly-cos-subnormal-boundary', 'uniform float u;',
+         'colorOut = vec4(cos(u) * 1.1755659571738145e-38, 0.0, 0.0, 1.0);',
+         'f1:u=0.008750894106924534', 'f1:u=0.0088'),
+        ('poly-sin-discriminator', 'uniform float u;',
+         'colorOut = vec4(sin(u) * 0.08039683103561401, 0.0, 0.0, 1.0);',
+         'f1:u=1.579293966293335', 'f1:u=1.6'),
+        ('poly-cos-discriminator', 'uniform float u;',
+         'colorOut = vec4(cos(u) * 0.10271310061216354, 0.0, 0.0, 1.0);',
+         'f1:u=0.6718944311141968', 'f1:u=0.7'),
+        ('poly-tan-discriminator', 'uniform float u;',
+         'colorOut = vec4(tan(u) * 0.125, 0.0, 0.0, 1.0);',
+         'f1:u=0.5', 'f1:u=0.75'),
+        ('poly-exp-discriminator', 'uniform float u;',
+         'colorOut = vec4(exp(u) * 0.125, 0.0, 0.0, 1.0);',
+         'f1:u=0.5', 'f1:u=-0.5'),
+    ]
+    for label, extra, body, seen_spec, hold_spec in poly_cases:
+        yield from frag(label, body, extra, hold_spec if holdout else seen_spec)
+
+    # 6. JavaScript Number semantics for uniform spellings.
+    jsnum_spellings = [
+        ('jsnum-underscore-hex', '0x1_0', '1_0'),
+        ('jsnum-underscore-decimal', '1_0.0', '1.0_0'),
+        ('jsnum-hex', '0x10', '0X1f'),
+        ('jsnum-binary', '0b101', '0B11'),
+        ('jsnum-octal', '0o17', '0O10'),
+        ('jsnum-plus-decimal', '+1.5', '.5'),
+        ('jsnum-trailing-dot', '1.', '1e-2'),
+        ('jsnum-exponent-plus', '1.0E+2', '1e+0'),
+        ('jsnum-whitespace', '  1.0  ', '\t2.5\t'),
+        ('jsnum-infinity', 'Infinity', '-Infinity'),
+        ('jsnum-nan', 'NaN', '-NaN'),
+        ('jsnum-bad-exponent', '1e', '1e+'),
+        ('jsnum-bad-hex', '0x', '0x1p3'),
+    ]
+    chain = 'float x = u * 1.0e-14 * 1.0e-14 * 1.0e-12; colorOut = vec4(x, 0.0, 0.0, 1.0);'
+    for label, seen_val, hold_val in jsnum_spellings:
+        value = hold_val if holdout else seen_val
+        yield from frag(label, chain, 'uniform float u;', f'f1:u={value}')
+    yield from frag('jsnum-empty', chain, 'uniform float u;', 'f1:u=')
+
+    # 7. Deep legal nesting evaluates on both guard and candidate.
+    for label, n in [('deep-parens-100', 100), ('deep-parens-256', 256), ('deep-parens-320', 320 if holdout else 300)]:
+        expr = '(' * n + '1.0' + ')' * n
+        yield from frag(label, f'colorOut = vec4({expr} * 0.25, 0.0, 0.0, 1.0);')
 
 def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     lane = 'holdout' if holdout else 'seen'
@@ -1457,6 +1808,7 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     yield from new_refusal_cases(holdout)
     yield from source_form_cases(holdout)
     yield from extended_seam_cases(holdout)
+    yield from round7_cases(holdout)
     for i in range(200):
         yield lane, f'case-{i}', generate(rng, holdout)
     for i in range(20):
