@@ -161,6 +161,10 @@ fn reciprocal(w: f32) -> f32 {
 
 const SUBPIXELS: i32 = 16;
 const INDEX_FETCH_WORK: usize = 1;
+const INDEX_TABLE_WORK: usize = 1;
+const VERTEX_STORE_WORK: usize = 4;
+const LOCATION_TABLE_WORK: usize = 16;
+const LOCATION_ENTRY_WORK: usize = 5;
 const PRIMITIVE_WORK: usize = 8;
 const CLIP_BASE_WORK: usize = 16;
 const CLIP_VERTEX_WORK: usize = 2;
@@ -364,9 +368,14 @@ impl Context {
     pub fn draw_primitives(&mut self, mode: Primitive, attributes: &[&[(&str, &[f32])]]) -> Option<()> {
         self.atomic_draw(|gl| {
             gl.program.begin_draw();
-            let vertices: Vec<_> = attributes.iter().map(|inputs| gl.vertex(inputs)).collect::<Option<_>>()?;
-            let indices: Vec<_> = (0..vertices.len()).collect();
-            gl.assemble(mode, &indices, |i| &vertices[i]);
+            let mut vertices = Vec::new();
+            for inputs in attributes {
+                if !gl.program.charge_draw_work(VERTEX_STORE_WORK) {
+                    return None;
+                }
+                vertices.push(gl.vertex(inputs)?);
+            }
+            gl.assemble(mode, vertices.len(), |i| i, |i| &vertices[i]);
             (!gl.program.draw_exhausted()).then_some(())
         })
     }
@@ -390,6 +399,9 @@ impl Context {
             };
             let Some(&last) = indices.iter().max() else { return Some(()) };
             if last >= points.len() { return None; }
+            if !gl.program.charge_draw_work(last.saturating_add(1).saturating_mul(INDEX_TABLE_WORK)) {
+                return None;
+            }
             let mut vertices: Vec<Option<Vertex>> = Vec::with_capacity(last + 1);
             vertices.resize_with(last + 1, || None);
             for &index in &indices {
@@ -398,12 +410,18 @@ impl Context {
                 let (position, uv) = attributes(point, flip)?;
                 vertices[index] = Some(gl.vertex(&[("position", &position), ("texcoord", &uv)])?);
             }
-            gl.assemble(mode, &indices, |i| vertices[i].as_ref().expect("validated element"));
+            gl.assemble(mode, indices.len(), |i| indices[i], |i| vertices[i].as_ref().expect("validated element"));
             (!gl.program.draw_exhausted()).then_some(())
         })
     }
 
-    fn assemble<'a>(&mut self, mode: Primitive, indices: &[usize], get: impl Fn(usize) -> &'a Vertex + Copy) {
+    fn assemble<'a>(
+        &mut self,
+        mode: Primitive,
+        count: usize,
+        index: impl Fn(usize) -> usize + Copy,
+        get: impl Fn(usize) -> &'a Vertex + Copy,
+    ) {
         let mut draw = |order: [usize; 3]| {
             if self.program.charge_draw_work(PRIMITIVE_WORK) {
                 self.rasterize(order.map(get));
@@ -414,42 +432,46 @@ impl Context {
         };
         match mode {
             Primitive::Points => {
-                for &i in indices {
+                for i in 0..count {
                     if !self.program.charge_draw_work(PRIMITIVE_WORK) { break; }
-                    self.point(get(i));
+                    self.point(get(index(i)));
                 }
             }
             Primitive::Lines => {
-                for &[a,b] in indices.as_chunks::<2>().0 {
+                for start in (0..count).step_by(2) {
+                    if start + 1 >= count { break; }
                     if !self.program.charge_draw_work(PRIMITIVE_WORK) { break; }
-                    self.line(get(a), get(b));
+                    self.line(get(index(start)), get(index(start+1)));
                 }
             }
             Primitive::LineStrip | Primitive::LineLoop => {
-                for &[a,b] in indices.array_windows::<2>() {
+                for start in 0..count.saturating_sub(1) {
                     if !self.program.charge_draw_work(PRIMITIVE_WORK) { break; }
-                    self.line(get(a), get(b));
+                    self.line(get(index(start)), get(index(start+1)));
                 }
-                if mode == Primitive::LineLoop && indices.len() > 1 {
+                if mode == Primitive::LineLoop && count > 1 {
                     if self.program.charge_draw_work(PRIMITIVE_WORK) {
-                        self.line(get(indices[indices.len()-1]), get(indices[0]));
+                        self.line(get(index(count-1)), get(index(0)));
                     }
                 }
             }
             Primitive::Triangles => {
-                for &triangle in indices.as_chunks::<3>().0 {
-                    if !draw(triangle) { break; }
+                for start in (0..count).step_by(3) {
+                    if start + 2 >= count { break; }
+                    if !draw([index(start), index(start+1), index(start+2)]) { break; }
                 }
             }
             Primitive::TriangleStrip => {
-                for (i, triple) in indices.array_windows::<3>().enumerate() {
+                for i in 0..count.saturating_sub(2) {
+                    let triple = [index(i), index(i+1), index(i+2)];
                     if !draw([triple[i%2], triple[1-i%2], triple[2]]) { break; }
                 }
             }
             Primitive::TriangleFan => {
-                if let Some(&first) = indices.first() {
-                    for &[a,b] in indices[1..].array_windows::<2>() {
-                        if !draw([first,a,b]) { break; }
+                if count > 0 {
+                    let first = index(0);
+                    for start in 1..count.saturating_sub(1) {
+                        if !draw([first, index(start), index(start+1)]) { break; }
                     }
                 }
             }
@@ -460,11 +482,17 @@ impl Context {
     pub fn draw_primitives_by_location(&mut self, mode: Primitive, attributes: &[&[(usize, &[f32])]]) -> Option<()> {
         self.atomic_draw(|gl| {
             gl.program.begin_draw();
-            let mut vertices = Vec::with_capacity(attributes.len());
+            let mut vertices = Vec::new();
             for inputs in attributes {
+                if !gl.program.charge_draw_work(LOCATION_TABLE_WORK) {
+                    return None;
+                }
                 let mut locations = [[0., 0., 0., 1.]; 16];
                 let mut seen = 0u16;
                 for &(location, values) in *inputs {
+                    if !gl.program.charge_draw_work(LOCATION_ENTRY_WORK) {
+                        return None;
+                    }
                     if location >= 16 || values.len() > 4 || seen & (1 << location) != 0 {
                         return None;
                     }
@@ -478,8 +506,7 @@ impl Context {
                 }
                 vertices.push(Vertex { clip, varyings, size });
             }
-            let indices: Vec<usize> = (0..vertices.len()).collect();
-            gl.assemble(mode, &indices, |i| &vertices[i]);
+            gl.assemble(mode, vertices.len(), |i| i, |i| &vertices[i]);
             (!gl.program.draw_exhausted()).then_some(())
         })
     }
@@ -732,6 +759,43 @@ mod tests {
         assert!(gl.draw_primitives_by_location(Primitive::Triangles, &inputs).is_none());
         assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), before_color);
         assert_eq!(gl.depth, before_depth);
+    }
+
+    #[test]
+    fn named_draws_ignore_inactive_attributes() {
+        let vs = "attribute vec4 used;attribute vec4 unused;void main(){gl_Position=used;}";
+        let fs = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let mut gl = Context::new(Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        gl.use_program(Program::link(vs, fs).unwrap());
+        gl.clear([0; 4]);
+        let used = [[-1., -1., 0., 1.], [3., -1., 0., 1.], [-1., 3., 0., 1.]];
+        let named = used.each_ref().map(|p| [("used", &p[..])]);
+        let inputs = named.each_ref().map(|a| &a[..]);
+        assert!(gl.draw_primitives(Primitive::Triangles, &inputs).is_some());
+        assert_eq!(gl.read_pixels([8, 8, 1, 1]).unwrap(), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn invalid_location_entries_roll_back_the_draw() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let fs = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let mut program = Program::link(vs, fs).unwrap();
+        program.bind_attrib_location(0, "position").unwrap();
+        let mut gl = Context::new(Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        gl.use_program(program);
+        gl.clear([11, 22, 33, 44]);
+        let before = gl.read_pixels([0, 0, 16, 16]).unwrap();
+        let value = [-1., -1., 0., 1.];
+        let too_long = [0.; 5];
+        let too_high = [(16usize, &value[..])];
+        let duplicate = [(0usize, &value[..]), (0, &value[..])];
+        let long = [(0usize, &too_long[..])];
+        let bad: [&[(usize, &[f32])]; 3] = [&too_high, &duplicate, &long];
+        for entries in bad {
+            let draw = [entries];
+            assert!(gl.draw_primitives_by_location(Primitive::Triangles, &draw).is_none());
+            assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), before);
+        }
     }
 
     #[test]
