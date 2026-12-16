@@ -9,6 +9,15 @@ use std::collections::{HashMap, HashSet};
 const MAX_ALLOC_SLOTS: usize = 65536;
 const MAX_COMPILE_EXPR_DEPTH: usize = 256;
 
+fn const_int_lane(value: Option<ConstVal>, lane: usize) -> Option<i32> {
+    match value {
+        Some(ConstVal::Int(values, count)) if count > 0 => {
+            values.get(if count == 1 { 0 } else { lane % count }).copied()
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 struct VarSym {
     ty: BaseType,
@@ -18,6 +27,7 @@ struct VarSym {
     slot: Option<usize>,
     slot_count: usize,
     const_val: Option<ConstVal>,
+    known: Option<ConstVal>,
     invariant: bool,
 }
 
@@ -357,6 +367,7 @@ impl<'a> Compiler<'a> {
                 slot: Some(dr_slot),
                 slot_count: 3,
                 const_val: None,
+                known: None,
                 invariant: false,
             },
         );
@@ -388,6 +399,7 @@ impl<'a> Compiler<'a> {
             slot: Some(slot),
             slot_count: count,
             const_val,
+            known: None,
             invariant: false,
         };
         self.scopes[0].vars.insert(name.to_owned(), sym);
@@ -447,6 +459,25 @@ impl<'a> Compiler<'a> {
             }
         }
         None
+    }
+
+    fn invalidate_known(&mut self, expr: &Expr) {
+        let mut current = expr;
+        loop {
+            match &current.kind {
+                ExprKind::Ident(name) => {
+                    for scope in self.scopes.iter_mut().rev() {
+                        if let Some(var) = scope.vars.get_mut(name) {
+                            var.known = None;
+                            return;
+                        }
+                    }
+                    return;
+                }
+                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => current = base,
+                _ => return,
+            }
+        }
     }
 
     fn lookup_struct(&self, name: &str) -> Option<usize> {
@@ -864,6 +895,7 @@ impl<'a> Compiler<'a> {
             let slot = self.alloc_slots(slot_count)?;
 
             let mut const_val = None;
+            let mut local_known = None;
             if let Some((ref init_expr, eq_loc)) = d.init {
                 if matches!(storage, Storage::Attribute | Storage::Uniform | Storage::Varying) {
                     let qtok = match storage {
@@ -964,6 +996,9 @@ impl<'a> Compiler<'a> {
                                     );
                                 }
                             }
+                            if !is_top && storage == Storage::Local {
+                                local_known = rhs.const_val;
+                            }
                             code.push(Op::Copy { dst: slot, src: rhs.slot, count: slot_count });
                         }
                     }
@@ -999,6 +1034,7 @@ impl<'a> Compiler<'a> {
                 slot: Some(slot),
                 slot_count,
                 const_val,
+                known: if storage == Storage::Local && !is_top { local_known } else { None },
                 invariant: is_invariant,
             };
             self.scopes.last_mut().unwrap().vars.insert(d.name.clone(), sym);
@@ -1097,7 +1133,10 @@ impl<'a> Compiler<'a> {
         }
 
         let param_base_types: Vec<BaseType> = param_sigs.iter().map(|p| p.ty).collect();
-        if param_sigs.iter().all(|p| p.array_len.is_none()) && is_builtin_signature(&func.name, &param_base_types, self.essl3) {
+        if !(self.essl3 && func.name == "texture")
+            && param_sigs.iter().all(|p| p.array_len.is_none())
+            && is_builtin_signature(&func.name, &param_base_types, self.essl3)
+        {
             self.diagnostics.error(func.name_loc, "built-in functions cannot be redefined", &func.name);
             return None;
         }
@@ -1193,6 +1232,7 @@ impl<'a> Compiler<'a> {
                         slot: Some(sig.slot),
                         slot_count: sig.slot_count,
                         const_val: None,
+                        known: None,
                         invariant: false,
                     },
                 );
@@ -1544,6 +1584,7 @@ impl<'a> Compiler<'a> {
                     slot: Some(slot),
                     slot_count,
                     const_val: None,
+                    known: None,
                     invariant: false,
                 },
             );
@@ -1606,6 +1647,7 @@ impl<'a> Compiler<'a> {
                 slot: Some(idx_slot),
                 slot_count: 1,
                 const_val: None,
+                known: None,
                 invariant: false,
             },
         );
@@ -2069,6 +2111,7 @@ impl<'a> Compiler<'a> {
                             self.emit(code, info.ty, n, move |v, _| lanes(n, |i| v[old_slot][i] + delta))?
                         };
                         self.write_lvalue(&target, new_expr.slot, code)?;
+                        self.invalidate_known(inner);
                         let mut out = new_expr;
                         out.precision = info.precision;
                         out.non_const_var = info.non_const_var;
@@ -2219,6 +2262,7 @@ impl<'a> Compiler<'a> {
                     self.emit(code, info.ty, n, move |v, _| lanes(n, |i| v[saved][i] + delta))?
                 };
                 self.write_lvalue(&target, new_expr.slot, code)?;
+                self.invalidate_known(inner);
                 Some(ValExpr {
                     ty: info.ty,
                     array_len: None,
@@ -2302,6 +2346,7 @@ impl<'a> Compiler<'a> {
                         return None;
                     }
                     self.write_lvalue(&target, rval.slot, code)?;
+                    self.invalidate_known(lhs);
                     let mut out = rval;
                     out.is_const = false;
                     out.storage = None;
@@ -2332,7 +2377,7 @@ impl<'a> Compiler<'a> {
                     has_call: false,
                     storage: None,
                     const_val: None,
-                    var: None,
+                    var: linfo.var,
                     non_const_var: linfo.non_const_var,
                     cmp_lhs: None,
                 };
@@ -2354,6 +2399,7 @@ impl<'a> Compiler<'a> {
                 }
                 let computed = self.compile_binary(bin_op, op_loc, old_expr, rval, code)?;
                 self.write_lvalue(&target, computed.slot, code)?;
+                self.invalidate_known(lhs);
                 Some(computed)
     }
 
@@ -3002,23 +3048,122 @@ impl<'a> Compiler<'a> {
         let a_scalar = a.ty.components() == 1;
         let b_scalar = b.ty.components() == 1;
 
+        let a_syn_const = a.const_val;
+        let b_syn_const = b.const_val;
+        let a_known_const = a_syn_const.or_else(|| {
+            a.var.and_then(|(name, _)| self.lookup_var(name).and_then(|var| var.known))
+        });
+        let b_known_const = b_syn_const.or_else(|| {
+            b.var.and_then(|(name, _)| self.lookup_var(name).and_then(|var| var.known))
+        });
         let mut out = if is_int {
+            let essl3 = self.essl3;
+            let a_is_vector = matches!(a.ty, BaseType::IVec(_));
             self.emit(code, res_ty, len, move |v, _| {
                 lanes(len, |i| {
                     let x = lane_to_i32(v[a.slot][if a_scalar { 0 } else { i }]);
                     let y = lane_to_i32(v[b.slot][if b_scalar { 0 } else { i }]);
-                    let r = match op {
-                        Add => x.wrapping_add(y),
-                        Sub => x.wrapping_sub(y),
-                        Mul => x.wrapping_mul(y),
-                        Div => if y == 0 { 0 } else { x.wrapping_div(y) },
-                        Mod => if y == 0 { 0 } else { x.wrapping_rem(y) },
-                        BitAnd => x & y,
-                        BitOr => x | y,
-                        BitXor => x ^ y,
-                        Shl => x.wrapping_shl(y as u32),
-                        Shr => x.wrapping_shr(y as u32),
-                        _ => unreachable!(),
+                    let r = if !essl3 {
+                        match op {
+                            Add => x.wrapping_add(y),
+                            Sub => x.wrapping_sub(y),
+                            Mul => x.wrapping_mul(y),
+                            Div => if y == 0 { 0 } else { x.wrapping_div(y) },
+                            Mod => if y == 0 { 0 } else { x.wrapping_rem(y) },
+                            BitAnd => x & y,
+                            BitOr => x | y,
+                            BitXor => x ^ y,
+                            Shl => x.wrapping_shl(y as u32),
+                            Shr => x.wrapping_shr(y as u32),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        match op {
+                            Add => x.wrapping_add(y),
+                            Sub => x.wrapping_sub(y),
+                            Mul => x.wrapping_mul(y),
+                            Div => {
+                                let a_syn = const_int_lane(a_syn_const, i);
+                                let b_syn = const_int_lane(b_syn_const, i);
+                                let a_known = const_int_lane(a_known_const, i);
+                                let b_known = const_int_lane(b_known_const, i);
+                                if let (Some(ax), Some(by)) = (a_syn, b_syn) {
+                                    if by == 0 || (ax == i32::MIN && by == -1) {
+                                        i32::MAX
+                                    } else {
+                                        ax.wrapping_div(by)
+                                    }
+                                } else if let (Some(ax), Some(by)) = (a_known, b_known) {
+                                    if by == 0 { 0 } else { ax.wrapping_div(by) }
+                                } else if b_known == Some(0) && !a_is_vector {
+                                    0
+                                } else if y == 0 {
+                                    if x == i32::MIN { 1 } else { x.wrapping_neg() }
+                                } else if x == i32::MIN && y == -1 {
+                                    1
+                                } else {
+                                    x.wrapping_div(y)
+                                }
+                            }
+                            Mod => {
+                                let a_syn = const_int_lane(a_syn_const, i);
+                                let b_syn = const_int_lane(b_syn_const, i);
+                                if let (Some(ax), Some(by)) = (a_syn, b_syn) {
+                                    if by == 0 {
+                                        i32::MAX
+                                    } else if ax < 0 || by < 0 {
+                                        0
+                                    } else {
+                                        ax.wrapping_rem(by)
+                                    }
+                                } else if y == 0 || (x == i32::MIN && y == -1) {
+                                    0
+                                } else {
+                                    let r = x.wrapping_rem(y);
+                                    if r != 0 && ((r < 0) != (y < 0)) { r + y } else { r }
+                                }
+                            }
+                            BitAnd => x & y,
+                            BitOr => x | y,
+                            BitXor => x ^ y,
+                            Shl => {
+                                if let Some(c) = const_int_lane(b_known_const, i) {
+                                    if a_is_vector {
+                                        if const_int_lane(a_syn_const, i).is_some() && !(0..32).contains(&c) {
+                                            0
+                                        } else {
+                                            x.wrapping_shl(c as u32)
+                                        }
+                                    } else if !(0..32).contains(&c) {
+                                        0
+                                    } else {
+                                        x.wrapping_shl(c as u32)
+                                    }
+                                } else {
+                                    x.wrapping_shl(y as u32)
+                                }
+                            }
+                            Shr => {
+                                if let Some(c) = const_int_lane(b_known_const, i) {
+                                    if !(0..32).contains(&c) {
+                                        if const_int_lane(a_syn_const, i).is_some() {
+                                            0
+                                        } else if a_is_vector {
+                                            x.wrapping_shr(y as u32)
+                                        } else if const_int_lane(a_known_const, i).is_some() {
+                                            if c == 32 && x < 0 { -1 } else { 0 }
+                                        } else {
+                                            x.wrapping_shr(y as u32)
+                                        }
+                                    } else {
+                                        x.wrapping_shr(c as u32)
+                                    }
+                                } else {
+                                    x.wrapping_shr(y as u32)
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
                     };
                     i32_to_lane(r)
                 })
@@ -3086,17 +3231,42 @@ impl<'a> Compiler<'a> {
                         Add => x.wrapping_add(y),
                         Sub => x.wrapping_sub(y),
                         Mul => x.wrapping_mul(y),
+                        Div if self.essl3 => {
+                            if y == 0 {
+                                self.diagnostics.warning(op_loc, "Divide by zero error during constant folding", "/");
+                                i32::MAX
+                            } else if x == i32::MIN && y == -1 {
+                                i32::MAX
+                            } else {
+                                x.wrapping_div(y)
+                            }
+                        }
                         Div if y == 0 => {
                             self.diagnostics.warning(op_loc, "Divide by zero error during constant folding", "/");
                             i32::MAX
                         }
                         Div => x.wrapping_div(y),
+                        Mod if self.essl3 => {
+                            if y == 0 {
+                                i32::MAX
+                            } else if x < 0 || y < 0 {
+                                0
+                            } else {
+                                x.wrapping_rem(y)
+                            }
+                        }
                         Mod if y == 0 => 0,
                         Mod => x.wrapping_rem(y),
                         BitAnd => x & y,
                         BitOr => x | y,
                         BitXor => x ^ y,
+                        Shl if self.essl3 => {
+                            if (0..32).contains(&y) { x.wrapping_shl(y as u32) } else { 0 }
+                        }
                         Shl => x.wrapping_shl(y as u32),
+                        Shr if self.essl3 => {
+                            if (0..32).contains(&y) { x.wrapping_shr(y as u32) } else { 0 }
+                        }
                         Shr => x.wrapping_shr(y as u32),
                         _ => unreachable!(),
                     };

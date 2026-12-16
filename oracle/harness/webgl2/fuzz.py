@@ -71,11 +71,46 @@ def mutate_numbers(rng: random.Random, text: str) -> str:
     return text[:m.start()] + replacements[m.group(0)] + text[m.end():]
 
 
+def mutate_integer_literals(rng: random.Random, text: str) -> str:
+    start = text.find('void main')
+    if start < 0:
+        return text
+    head, body = text[:start], text[start:]
+    matches = list(re.finditer(r'(?<![\w.])-?\d+(?![\w.])', body))
+    if not matches:
+        return text
+    match = rng.choice(matches)
+    replacement = rng.choice(['-7', '-1', '0', '1', '2', '3', '4', '7', '31', '32', '33', '-2147483648'])
+    return head + body[:match.start()] + replacement + body[match.end():]
+
+
+def mutate_int_operators(rng: random.Random, text: str) -> str:
+    pattern = re.compile(r'<<=|>>=|%=|<<|>>|%|~|&(?!&)|\|(?!\|)|\^')
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return text
+    match = rng.choice(matches)
+    replacement = rng.choice(['<<', '>>', '%', '&', '|', '^', '~', '/', '<<=', '>>=', '%='])
+    return text[:match.start()] + replacement + text[match.end():]
+
+
+def mutate_sampler(rng: random.Random, text: str) -> str:
+    types = ['sampler2D', 'samplerCube', 'sampler3D', 'sampler2DArray', 'sampler2DShadow',
+             'isampler2D', 'samplerCubeShadow', 'sampler2DArrayShadow', 'usampler2D']
+    present = [name for name in types if name in text]
+    if not present:
+        return text
+    old = rng.choice(present)
+    new = rng.choice(types)
+    return text.replace(old, new, 1)
+
+
 def mutate_shader(rng: random.Random, fields: dict) -> None:
     vs, fs = fields['vs'], fields['fs']
     choices = ['lines', 'spaces', 'numbers', 'reserved', 'reserved_centroid', 'reserved_uint',
                'gl_fragcolor', 'gl_out', 'missing_precision', 'bad_version',
-               'float_mod', 'old_constant', 'reserved_sampler']
+               'float_mod', 'old_constant', 'reserved_sampler', 'int_ops', 'int_operands',
+               'sampler_type']
     if 'texture(' in vs:
         choices.append('texture2d')
     choice = rng.choice(choices)
@@ -110,6 +145,18 @@ def mutate_shader(rng: random.Random, fields: dict) -> None:
         fs = fs.replace('void main() {', 'void main() { float bad = float(gl_MaxVaryingVectors);', 1)
     elif choice == 'texture2d':
         vs = vs.replace('texture(', 'texture2D(', 1)
+    elif choice == 'int_ops':
+        new_fs = mutate_int_operators(rng, fs)
+        vs = mutate_int_operators(rng, vs)
+        fs = new_fs
+    elif choice == 'int_operands':
+        new_fs = mutate_integer_literals(rng, fs)
+        vs = mutate_integer_literals(rng, vs)
+        fs = new_fs
+    elif choice == 'sampler_type':
+        new_fs = mutate_sampler(rng, fs)
+        vs = mutate_sampler(rng, vs)
+        fs = new_fs
     fields['vs'], fields['fs'] = vs, fs
 
 
@@ -126,13 +173,74 @@ def mutate_uniform_spec(rng: random.Random, spec: str) -> str:
         if kind.startswith('f') or kind == 'm2':
             vals = [corpus.fmt(rng.choice(corpus.QCOL)) for _ in vals]
         elif kind.startswith('i'):
-            vals = [str(rng.randint(-2, 2)) for _ in vals]
+            vals = [str(rng.choice([-7, -2, -1, 0, 1, 2, 3, 7, 31, 32, 33, -2147483648, 2147483647]))
+                    for _ in vals]
         entries.append(f'{kind}:{name}=' + ','.join(vals))
     return ';'.join(entries)
 
 
+def malform_uniform_spec(rng: random.Random, spec: str) -> str:
+    if not spec:
+        return spec
+    entries = [entry for entry in spec.split(';') if entry]
+    if not entries:
+        return spec
+    index = rng.randrange(len(entries))
+    entry = entries[index]
+    choice = rng.randrange(7)
+    if choice == 0:
+        entry = entry.replace('=', '=1=', 1)
+    elif choice == 1:
+        entry = entry.replace('=', '', 1)
+    elif choice == 2:
+        entry = entry.replace(':', '', 1)
+    elif choice == 3:
+        entry = entry.replace(':', ':x:', 1)
+    elif choice == 4:
+        entry = 'z4' + entry[2:] if len(entry) > 2 else 'z4'
+    elif choice == 5 and ',' in entry:
+        entry = entry.rsplit(',', 1)[0]
+    else:
+        entry = entry + '=extra'
+    entries[index] = entry
+    return ';'.join(entries)
+
+
+def mutate_indices(rng: random.Random, fields: dict) -> None:
+    if not fields['indices']:
+        index_type = rng.randrange(2)
+        count = rng.randint(1, 12)
+        vertex_count = max(fields['vertex_count'], 1)
+        sentinel = 255 if index_type == 0 else 65535
+        indices = [rng.randrange(vertex_count) for _ in range(count)]
+        if rng.randrange(3) == 0:
+            indices[rng.randrange(count)] = sentinel
+        fields['indices'] = indices
+        fields['index_type'] = index_type
+        return
+    action = rng.randrange(4)
+    if action == 0:
+        pos = rng.randrange(len(fields['indices']))
+        sentinel = 255 if fields['index_type'] == 0 else 65535
+        fields['indices'][pos] = sentinel
+    elif action == 1:
+        pos = rng.randrange(len(fields['indices']))
+        fields['indices'][pos] = rng.randrange(max(fields['vertex_count'], 1))
+    elif action == 2:
+        if fields['index_type'] == 0:
+            fields['index_type'] = 1
+        else:
+            fields['index_type'] = 0
+            fields['indices'] = [index & 0xFF if index not in (65535,) else 255
+                                 for index in fields['indices']]
+    else:
+        if fields['index_type'] == 1:
+            pos = rng.randrange(len(fields['indices']))
+            fields['indices'][pos] = rng.choice([255, 256, 300, 400, 65535])
+
+
 def mutate_request(rng: random.Random, fields: dict) -> None:
-    choice = rng.randrange(8)
+    choice = rng.randrange(10)
     if choice == 0:
         x = rng.randrange(16); y = rng.randrange(16)
         fields['read'] = [x, y, rng.randint(1, 16 - x), rng.randint(1, 16 - y)]
@@ -144,31 +252,40 @@ def mutate_request(rng: random.Random, fields: dict) -> None:
         fields['topology'] = rng.randrange(7)
     elif choice == 4:
         fields['vertex_count'] = rng.randrange(0, 9)
-    elif choice == 5:
-        if fields['indices']:
-            pos = rng.randrange(len(fields['indices']))
-            sentinel = 255 if fields['index_type'] == 0 else 65535
-            if rng.randrange(2):
-                fields['indices'][pos] = sentinel
-            else:
-                fields['indices'][pos] = rng.randrange(max(fields['vertex_count'], 1))
-        elif fields['layouts']:
-            fields['instances'] = max(fields['instances'], 1)
+    elif choice in (5, 8):
+        mutate_indices(rng, fields)
     elif choice == 6:
         fields['uniform_spec'] = mutate_uniform_spec(rng, fields['uniform_spec'])
+    elif choice == 9:
+        fields['uniform_spec'] = malform_uniform_spec(rng, fields['uniform_spec'])
     else:
         layouts = list(fields['layouts'])
         if layouts:
             i = rng.randrange(len(layouts))
-            loc, size, stride, offset, _ = layouts[i]
-            layouts[i] = (loc, size, stride, offset, rng.choice([0, 1, 2, 3, 5]))
+            loc, size, stride, offset, divisor = layouts[i]
+            if rng.randrange(2):
+                divisor = rng.choice([0, 1, 2, 3, 5])
+            else:
+                size = rng.randint(1, 4)
+            layouts[i] = (loc, size, stride, offset, divisor)
             fields['layouts'] = layouts
         buffer = bytearray(fields['buffer'])
-        if len(buffer) >= 4:
+        action = rng.randrange(4)
+        if action == 0 and len(buffer) > 1:
+            buffer = buffer[:rng.randrange(1, len(buffer))]
+        elif action == 1:
+            buffer.extend(bytes(rng.randrange(256) for _ in range(rng.randint(1, 3))))
+        elif action == 2 and len(buffer) >= 4:
             off = rng.randrange(len(buffer) // 4) * 4
             value = rng.choice(corpus.POS_GRID + corpus.QCOL)
             buffer[off:off + 4] = struct.pack('<f', value)
-            fields['buffer'] = bytes(buffer)
+        else:
+            target = rng.choice([1, 2, 3, 5, 6, 7, 9, 10, 11, 13])
+            if len(buffer) >= target:
+                buffer = buffer[:target]
+            else:
+                buffer.extend(bytes(rng.randrange(256) for _ in range(target - len(buffer))))
+        fields['buffer'] = bytes(buffer)
 
 
 def raw_malformed_mutation(rng: random.Random, data: bytes) -> bytes:
@@ -191,6 +308,23 @@ def raw_malformed_mutation(rng: random.Random, data: bytes) -> bytes:
     return bytes(out)
 
 
+def build_mutable_request(rng: random.Random, template: int | None = None) -> bytes:
+    if template is None:
+        template = rng.randrange(10)
+    vertex_count = rng.randint(1, 7)
+    instances = rng.randrange(6)
+    topology = rng.randrange(7)
+    if rng.randrange(2):
+        index_type = rng.randrange(2)
+        count = rng.randint(1, 12)
+        indices = [rng.randrange(vertex_count) for _ in range(count)]
+        if rng.randrange(3) == 0:
+            indices[rng.randrange(count)] = 255 if index_type == 0 else 65535
+        return corpus.build(rng, False, template, vertex_count, instances, topology,
+                            indices, index_type)
+    return corpus.build(rng, False, template, vertex_count, instances, topology, [], 0)
+
+
 def main() -> None:
     seed, cases = fuzzdriver.budget()
     rng = random.Random(seed)
@@ -200,16 +334,13 @@ def main() -> None:
         if roll < 30:
             return corpus.generate(rng, False)
         if roll < 55:
-            template = rng.randrange(10)
-            request = corpus.build(rng, False, template, rng.randint(1, 7), rng.randrange(6),
-                                   rng.randrange(7), [], 0)
+            request = build_mutable_request(rng)
             fields = parse_wire(request)
             mutate_request(rng, fields)
             return fields_to_wire(fields)
         if roll < 80:
-            template = rng.randrange(10)
-            request = corpus.build(rng, False, template, rng.randint(1, 7), rng.randrange(6),
-                                   rng.randrange(7), [], 0)
+            template = 9 if rng.randrange(2) == 0 else None
+            request = build_mutable_request(rng, template)
             fields = parse_wire(request)
             mutate_shader(rng, fields)
             return fields_to_wire(fields)

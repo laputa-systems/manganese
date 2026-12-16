@@ -8,6 +8,22 @@
     if (!renderer.includes('ANGLE') || !renderer.includes('SwiftShader')) throw Error(renderer);
     gl.disable(gl.DITHER);
     const modes = [gl.POINTS, gl.LINES, gl.LINE_STRIP, gl.LINE_LOOP, gl.TRIANGLES, gl.TRIANGLE_STRIP, gl.TRIANGLE_FAN];
+    const validUniformSpec = spec => {
+        if (!spec) return true;
+        for (const entry of spec.split(';')) {
+            if (!entry) continue;
+            const equal = entry.split('=');
+            if (equal.length !== 2) return false;
+            const [lhs, rhs] = equal;
+            const colon = lhs.split(':');
+            if (colon.length !== 2) return false;
+            const [kind, name] = colon;
+            if (!name) return false;
+            if (!['f1', 'f2', 'f3', 'f4', 'i1', 'i2', 'i3', 'i4', 'm2'].includes(kind)) return false;
+            if (kind === 'm2' && rhs.split(',').length !== 4) return false;
+        }
+        return true;
+    };
     const applyUniforms = (program, spec) => {
         if (!spec) return;
         for (const entry of spec.split(';')) {
@@ -100,6 +116,7 @@
         } catch (_error) {
             return [0];
         }
+        if (!validUniformSpec(parsed.uniformSpec)) return [0];
         const program = gl.createProgram();
         const shaders = [];
         let ok = true;

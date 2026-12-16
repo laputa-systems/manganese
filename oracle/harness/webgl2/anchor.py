@@ -367,6 +367,117 @@ void main() { colorOut = vec4(1.0, 0.0, 0.0, 1.0); }"""
         readbacks += 1
         pixels += 256
 
+        white = bytes([255, 255, 255, 255])
+        clear10 = [61, 67, 71, 73]
+        fs10 = '''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {
+  int c0 = gl_MaxVertexAttribs - 16;
+  int c1 = gl_MaxVertexUniformVectors - 4096;
+  int c2 = gl_MaxVertexOutputVectors - 32;
+  int c3 = gl_MaxVertexTextureImageUnits - 32;
+  int c4 = gl_MaxCombinedTextureImageUnits - 64;
+  int c5 = gl_MaxTextureImageUnits - 32;
+  int c6 = gl_MaxFragmentUniformVectors - 4096;
+  int c7 = gl_MaxFragmentInputVectors - 32;
+  int c8 = gl_MaxDrawBuffers - 8;
+  int c9 = gl_MinProgramTexelOffset + 8;
+  int c10 = gl_MaxProgramTexelOffset - 7;
+  int ok = (c0 == 0 ? 1 : 0) * (c1 == 0 ? 1 : 0) * (c2 == 0 ? 1 : 0)
+         * (c3 == 0 ? 1 : 0) * (c4 == 0 ? 1 : 0) * (c5 == 0 ? 1 : 0)
+         * (c6 == 0 ? 1 : 0) * (c7 == 0 ? 1 : 0) * (c8 == 0 ? 1 : 0)
+         * (c9 == 0 ? 1 : 0) * (c10 == 0 ? 1 : 0);
+  colorOut = vec4(float(ok), float(ok), float(ok), 1.0);
+}'''
+        payload10 = request([0, 0, 16, 16], clear10, 4, 1, 3, 0, [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), '', vs8, fs10)
+        check(peers, 'builtin-constants', payload10, bytes([1]) + white * 256)
+        readbacks += 1
+        pixels += 256
+
+        clear11 = [79, 83, 89, 97]
+        fs11 = '''#version 300 es
+precision highp float;
+uniform int u_m;
+uniform int u_p;
+uniform int u_min;
+uniform int u_zero;
+uniform int u_neg1;
+uniform int u_shift;
+out vec4 colorOut;
+void main() {
+  int m = u_m % u_p;
+  int ma = u_m;
+  ma %= u_p;
+  int d0 = u_m / u_zero;
+  int dmin = u_min / u_neg1;
+  int mmin = u_min % u_neg1;
+  int sh = 2 << u_shift;
+  int ok = (m == 1 ? 1 : 0) * (ma == 1 ? 1 : 0) * (d0 == 7 ? 1 : 0)
+         * (dmin == 1 ? 1 : 0) * (mmin == 0 ? 1 : 0) * (sh == 2 ? 1 : 0);
+  colorOut = vec4(float(ok), float(ok), float(ok), 1.0);
+}'''
+        spec11 = 'i1:u_m=-7;i1:u_p=4;i1:u_min=-2147483648;i1:u_zero=0;i1:u_neg1=-1;i1:u_shift=32'
+        payload11 = request([0, 0, 16, 16], clear11, 4, 1, 3, 0, [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), spec11, vs8, fs11)
+        check(peers, 'integer-runtime-edges', payload11, bytes([1]) + white * 256)
+        readbacks += 1
+        pixels += 256
+
+        clear12 = [101, 103, 107, 109]
+        fs12 = '''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {
+  int m1 = (-7) % 4;
+  int m2 = 7 % (-4);
+  int m3 = 7 % 0;
+  int d1 = (-7) / 0;
+  int d2 = (-2147483647 - 1) / (-1);
+  int m4 = (-2147483647 - 1) % 0;
+  int s1 = 1 << 32;
+  int s2 = 1 << (-2);
+  int s3 = (-1) >> 32;
+  int x = 1;
+  x <<= 32;
+  int ok = (m1 == 0 ? 1 : 0) * (m2 == 0 ? 1 : 0) * (m3 == 2147483647 ? 1 : 0)
+         * (d1 == 2147483647 ? 1 : 0) * (d2 == 2147483647 ? 1 : 0)
+         * (m4 == 2147483647 ? 1 : 0) * (s1 == 0 ? 1 : 0) * (s2 == 0 ? 1 : 0)
+         * (s3 == 0 ? 1 : 0) * (x == 0 ? 1 : 0);
+  colorOut = vec4(float(ok), float(ok), float(ok), 1.0);
+}'''
+        payload12 = request([0, 0, 16, 16], clear12, 4, 1, 3, 0, [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), '', vs8, fs12)
+        check(peers, 'integer-constant-edges', payload12, bytes([1]) + white * 256)
+        readbacks += 1
+        pixels += 256
+
+        clear13 = [113, 127, 131, 137]
+        vs13 = '''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+out vec4 v_color;
+void main() {
+  vec2 s = a_pos * 1.0e38;
+  v_color = vec4((s.x > 0.0) ? 1.0 : 0.0, (s.y > 0.0) ? 1.0 : 0.0, 0.0, 1.0);
+  gl_Position = vec4(-0.9375, -0.9375, 0.0, 1.0);
+  gl_PointSize = 1.0;
+}'''
+        fs13 = '''#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 colorOut;
+void main() { colorOut = v_color; }'''
+        payload13 = request([0, 0, 16, 16], clear13, 0, 1, 1, 0, [], [attr(0, 2, 8, 0, 0)],
+                            bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80]), '', vs13, fs13)
+        expected13 = bytearray([1, 255, 255, 0, 255])
+        for _ in range(255):
+            expected13.extend(clear13)
+        check(peers, 'partial-attribute-zero-extend', payload13, bytes(expected13))
+        readbacks += 1
+        pixels += 256
+
     print(f'anchor {readbacks} exact readbacks, {pixels} RGBA pixels')
 
 

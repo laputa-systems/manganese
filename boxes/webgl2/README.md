@@ -20,7 +20,10 @@ Every request begins with opcode 1. The fields are:
    offset and divisor (`0..255`).
 5. little-endian `u16 buffer_len` and raw bytes of the vertex buffer.
 6. little-endian `u16 uniform_len` and an ASCII uniform binding spec using the
-   `f1`..`f4`, `i1`..`i4` and `m2` forms.
+   `f1`..`f4`, `i1`..`i4` and `m2` forms. Each nonempty `;` entry has one
+   `kind:name=values` binding; entries with missing or extra `=` or `:`,
+   unknown kinds, empty names or a malformed `m2` tuple are rejected with `[0]`
+   by both the wrapper and candidate.
 7. little-endian `u16` lengths and ASCII ESSL 3.00 vertex and fragment source.
 8. when indexed, `index_count` indices in the selected width.
 
@@ -36,12 +39,16 @@ topology segments (a line loop closes each segment, a triangle list drops a
 partial primitive at the sentinel). The wrapper zero-pads the vertex buffer to
 the highest fetched row so an out-of-range vertex fetch reads deterministic
 zeros instead of SwiftShader pool bytes; the candidate fetches the same
-zero-filled components. A draw `getError()` returns `[0]`.
+zero-filled components. A component whose fetch starts in range but ends past
+the buffer keeps and zero-extends its available bytes, and denormal float
+inputs are flushed as SwiftShader does. A draw `getError()` returns `[0]`.
 
 ## ESSL 3.00 subset
 
-A source starts with `#version 300 es` on its first line and contains no other
-preprocessor directives; C and line comments are accepted. Vertex inputs use
+A source starts with `#version 300 es` on its first line, allowing spaces/tabs
+and block or line comments around the directive, and contains no other
+preprocessor directives; C and line comments are accepted and `#` lines inside
+block comments are not directives. Vertex inputs use
 `layout(location = N) in <float type> <name>;` with distinct locations 0 through
 15. Vertex and fragment interfaces use `in` and `out`; a fragment shader
 declares exactly one `out vec4` (optionally `layout(location = 0)`) with a
@@ -56,9 +63,17 @@ qualified by the `webgl` box plus:
 - integer `%`, `~`, `&`, `|`, `^`, `<<`, `>>` and their compound assignments,
   including scalar/vector mixtures and constant expressions. Operands must be
   signed integer scalars or same-size `ivec` vectors; shifts take a scalar
-  right operand.
+  right operand. Runtime and constant edge cases follow Hydrogen/ANGLE:
+  runtime `%` takes the divisor's sign (floor-mod) and yields `0` for a zero
+  divisor, constant `%` yields `0` for negative operands and `0x7fffffff` for a
+  zero divisor, runtime division by a zero-valued variable negates (with
+  `INT_MIN / 0 = 1`) and `INT_MIN / -1 = 1` while a scalar known-zero divisor
+  yields `0`, constant division by zero and `INT_MIN / -1` fold to `0x7fffffff`,
+  and constant shifts with counts outside `0..31` yield `0`.
+- square matrices including the `mat2x2`, `mat3x3` and `mat4x4` aliases.
 - `texture(sampler, coord)` for `sampler2D` and `samplerCube`, including the
-  optional bias form in the fragment stage.
+  optional bias form in the fragment stage; a matching user-defined `texture`
+  function is accepted and takes precedence.
 - ESSL 3.00 built-in constants with Hydrogen's values:
   `gl_MaxVertexAttribs = 16`, `gl_MaxVertexUniformVectors = 4096`,
   `gl_MaxVertexOutputVectors = 32`, `gl_MaxVertexTextureImageUnits = 32`,
@@ -95,22 +110,28 @@ lists are taken from the specification (revision 6).
 
 ## Corpus, fuzz and anchor
 
-The seen and holdout corpora each contain 271 requests generated from disjoint
+The seen and holdout corpora each contain 295 requests generated from disjoint
 seeds and marked sources: ten program families covering the ESSL 3.00
-operators, built-ins, macros and texture call; eight-attribute, five-instance,
-divisor 2..5, disabled-attribute and default-component layouts; `m2` and
-`i2`..`i4` uniforms; UBYTE/USHORT restart cases; USHORT indices above 254; and
-malformed and translator-rejection cases. The fuzz driver mixes valid
-generation, structured mutations of valid requests and shader text (including
-line/comment and number changes, translator rejection shapes and malformed
-headers), and canned malformed requests.
+operators, all 11 built-in constants, macros and texture call; eight-attribute,
+five-instance, divisor 2..5, disabled-attribute and default-component layouts;
+`m2` and `i2`..`i4` uniforms; UBYTE/USHORT restart cases; USHORT indices above
+254; integer runtime and constant edge cases (negative modulo, zero divisors,
+`INT_MIN`, out-of-range shifts); non-multiple-of-4 buffers with partial
+out-of-range components; and malformed and translator-rejection cases. The fuzz
+driver mixes valid generation, structured mutations of valid requests (including
+indexed requests with restart/high indices, buffer lengths, uniform operands and
+malformed uniform syntax) and shader text (including line/comment and number
+changes, integer operators/operands, sampler types, translator rejection shapes
+and malformed headers), and canned malformed requests.
 
 The anchor checks independent analytic expectations for four tiled instances,
 stride-offset interleaved UNSIGNED_SHORT elements, partial-readback
 UNSIGNED_BYTE elements, per-instance divisor attributes, overlapping strip
 instances, eight attributes over five instances, divisor 2 and 3 with default
-components and `m2`/`i2`..`i4` uniforms, and UBYTE/USHORT restart with a high
-USHORT index: 9 readbacks, 2128 RGBA pixels.
+components and `m2`/`i2`..`i4` uniforms, UBYTE/USHORT restart with a high
+USHORT index, all 11 built-in constants, integer runtime and constant edges,
+and partial out-of-range attribute zero-extension: 13 readbacks, 3152 RGBA
+pixels.
 
 ## Reproduction on Threadripper
 

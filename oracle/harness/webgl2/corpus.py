@@ -317,10 +317,15 @@ in vec4 v_color;
 in vec4 v_tex;
 out vec4 {out};
 void main() {{
+  int csum = gl_MaxVertexAttribs + gl_MaxVertexUniformVectors
+           + gl_MaxVertexOutputVectors + gl_MaxVertexTextureImageUnits
+           + gl_MaxCombinedTextureImageUnits + gl_MaxTextureImageUnits
+           + gl_MaxFragmentUniformVectors + gl_MaxFragmentInputVectors
+           + gl_MaxDrawBuffers + gl_MinProgramTexelOffset + gl_MaxProgramTexelOffset;
   float k = float(gl_MaxDrawBuffers) / 8.0;
   float o = float(gl_MaxVertexOutputVectors) / 32.0;
   {out} = vec4(v_color.r * k, v_color.g * o,
-               v_tex.r + float(__VERSION__) / 300.0 * 0.0, 1.0);
+               v_tex.r + float(csum & 255) / 512.0 + float(__VERSION__) / 300.0 * 0.0, 1.0);
 }}''' + comment(holdout)
         attrs = [
             {'location': l0, 'size': 2, 'divisor': 0, 'kind': 'pos'},
@@ -696,6 +701,154 @@ def restart_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
         read=[0, 0, 16, 16])
 
 
+def full_int_encode(expr: str) -> str:
+    return (f'int v = {expr};\n'
+            '  colorOut = vec4(float(v & 255) / 255.0, float((v >> 8) & 255) / 255.0,\n'
+            '                  float((v >> 16) & 255) / 255.0, float((v >> 24) & 255) / 255.0);')
+
+
+def edge_request(holdout: bool, body: str, extra: str = '', spec: str = '') -> bytes:
+    vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+    fs = f'''#version 300 es
+precision highp float;
+{extra}
+out vec4 colorOut;
+void main() {{
+  {body}
+}}''' + comment(holdout)
+    tri = [(-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)]
+    buffer = b''.join(struct.pack('<2f', *pos) for pos in tri)
+    clear = [17, 34, 51, 68] if not holdout else [68, 51, 34, 17]
+    return make_request([0, 0, 16, 16], clear, 4, 1, 3, 0, [],
+                        [(0, 2, 8, 0, 0)], buffer, spec, vs, fs)
+
+
+def integer_edge_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    two = 'uniform int u_a;\nuniform int u_b;'
+    vector = two
+    if holdout:
+        cases = [
+            ('mod-negative-runtime', full_int_encode('u_a % u_b'), two, 'i1:u_a=7;i1:u_b=-4'),
+            ('mod-assign-negative', full_int_encode('u_a; v %= u_b'), two, 'i1:u_a=1;i1:u_b=-4'),
+            ('mod-vector-negative', full_int_encode('u_a'), vector, 'i1:u_a=7;i1:u_b=-7'),
+            ('mod-const-negative', full_int_encode('7 % (-4)'), '', ''),
+            ('mod-const-zero', full_int_encode('(-7) % 0'), '', ''),
+            ('div-zero-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=-7;i1:u_b=0'),
+            ('div-zero-intmin-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=2147483647;i1:u_b=0'),
+            ('div-intmin-neg1-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=-2147483648;i1:u_b=-1'),
+            ('div-const-zero', full_int_encode('(-2147483648) / 0'), '', ''),
+            ('div-const-intmin-neg1', full_int_encode('(-2147483647 - 1) % (-1)'), '', ''),
+            ('shift-const-32', full_int_encode('(-1) >> 32'), '', ''),
+            ('shift-const-33', full_int_encode('(-1) >> 33'), '', ''),
+            ('shift-const-negative', full_int_encode('1 << (-2)'), '', ''),
+            ('shift-compound-32', full_int_encode('7; v >>= 33'), '', ''),
+            ('shift-runtime-33', full_int_encode('u_a << u_b'), two, 'i1:u_a=-1;i1:u_b=33'),
+            ('mod-intmin-runtime', full_int_encode('u_a % u_b'), two, 'i1:u_a=-2147483648;i1:u_b=-3'),
+            ('vector-div-zero', full_int_encode('ivec2(1, -7) / ivec2(0, 0); int t = v.x; v = t'), '', ''),
+        ]
+    else:
+        cases = [
+            ('mod-negative-runtime', full_int_encode('u_a % u_b'), two, 'i1:u_a=-7;i1:u_b=4'),
+            ('mod-assign-negative', full_int_encode('u_a; v %= u_b'), two, 'i1:u_a=-7;i1:u_b=4'),
+            ('mod-vector-negative', full_int_encode('u_a'), vector, 'i1:u_a=-7;i1:u_b=7'),
+            ('mod-const-negative', full_int_encode('(-7) % 4'), '', ''),
+            ('mod-const-zero', full_int_encode('7 % 0'), '', ''),
+            ('div-zero-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=7;i1:u_b=0'),
+            ('div-zero-intmin-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=-2147483648;i1:u_b=0'),
+            ('div-intmin-neg1-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=-2147483648;i1:u_b=-1'),
+            ('div-const-zero', full_int_encode('1 / 0'), '', ''),
+            ('div-const-intmin-neg1', full_int_encode('(-2147483647 - 1) / (-1)'), '', ''),
+            ('shift-const-32', full_int_encode('1 << 32'), '', ''),
+            ('shift-const-33', full_int_encode('1 << 33'), '', ''),
+            ('shift-const-negative', full_int_encode('1 << (-2)'), '', ''),
+            ('shift-compound-32', full_int_encode('1; v <<= 32'), '', ''),
+            ('shift-runtime-33', full_int_encode('u_a << u_b'), two, 'i1:u_a=1;i1:u_b=32'),
+            ('mod-intmin-runtime', full_int_encode('u_a % u_b'), two, 'i1:u_a=-2147483648;i1:u_b=3'),
+            ('vector-div-zero', full_int_encode('ivec2(1, -7) / ivec2(0, 0); int t = v.x; v = t'), '', ''),
+        ]
+    for label, body, extra, spec in cases:
+        if label == 'mod-vector-negative':
+            body = ('ivec2 vt = ivec2(u_a, u_b);\n'
+                    '  ivec2 t = vt % ivec2(-4, 4);\n' if holdout else
+                    'ivec2 vt = ivec2(u_a, u_b);\n'
+                    '  ivec2 t = vt % ivec2(4, -4);\n') + \
+                   '  int v = t.x * 256 + t.y;\n'
+            body += ('  colorOut = vec4(float(v & 255) / 255.0, float((v >> 8) & 255) / 255.0,\n'
+                     '                  float((v >> 16) & 255) / 255.0, float((v >> 24) & 255) / 255.0);')
+        elif label == 'vector-div-zero':
+            body = ('ivec2 t = ivec2(1, -7) / ivec2(0, 0);\n'
+                    '  int v = t.x * 256 + t.y;\n'
+                    '  colorOut = vec4(float(v & 255) / 255.0, float((v >> 8) & 255) / 255.0,\n'
+                    '                  float((v >> 16) & 255) / 255.0, float((v >> 24) & 255) / 255.0);')
+        yield lane, f'edge-{label}', edge_request(holdout, body, extra, spec)
+
+
+def partial_program(size: int, holdout: bool) -> tuple[str, str]:
+    letters = ['x', 'y', 'z', 'w']
+    channels = []
+    for i in range(4):
+        if i < size:
+            comp = 's' if size == 1 else f's.{letters[i]}'
+            channels.append(f'({comp} > 0.0 ? 1.0 : 0.0)')
+        else:
+            channels.append('0.0')
+    vtype = {1: 'float', 2: 'vec2', 3: 'vec3', 4: 'vec4'}[size]
+    vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in {vtype} a_v;
+out vec4 v_color;
+void main() {{
+  {vtype} s = a_v * 1.0e38;
+  v_color = vec4({', '.join(channels)});
+  gl_Position = vec4(-0.9375, -0.9375, 0.0, 1.0);
+  gl_PointSize = 1.0;
+}}''' + comment(holdout)
+    fs = f'''#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 colorOut;
+void main() {{ colorOut = v_color; }}''' + comment(holdout)
+    return vs, fs
+
+
+def partial_request(holdout: bool, size: int, buffer: bytes, clear) -> bytes:
+    vs, fs = partial_program(size, holdout)
+    return make_request([0, 0, 16, 16], clear, 0, 1, 1, 0, [],
+                        [(0, size, size * 4, 0, 0)], buffer, '', vs, fs)
+
+
+def partial_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    if holdout:
+        clear = [68, 51, 34, 17]
+        cases = [
+            ('len1-size1', 1, bytes([0x01])),
+            ('len2-size1', 1, bytes([0x80, 0x00])),
+            ('len3-size1', 1, bytes([0x01, 0x00, 0x80])),
+            ('len5-size2', 2, bytes([0x00, 0x00, 0x80, 0x3e, 0x01])),
+            ('len6-size2', 2, bytes([0x00, 0x00, 0x80, 0x3e, 0x80, 0x00])),
+            ('len7-size2', 2, bytes([0x00, 0x00, 0x80, 0x3e, 0x00, 0x00, 0x80])),
+            ('len7-size4', 4, bytes([0x00, 0x00, 0x80, 0x3e, 0x00, 0x00, 0x80])),
+        ]
+    else:
+        clear = [17, 34, 51, 68]
+        cases = [
+            ('len1-size1', 1, bytes([0x80])),
+            ('len2-size1', 1, bytes([0x00, 0x80])),
+            ('len3-size1', 1, bytes([0x00, 0x00, 0x80])),
+            ('len5-size2', 2, bytes([0x00, 0x00, 0x80, 0x3f, 0x80])),
+            ('len6-size2', 2, bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x80])),
+            ('len7-size2', 2, bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80])),
+            ('len7-size4', 4, bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80])),
+        ]
+    for label, size, buffer in cases:
+        yield lane, f'partial-{label}', partial_request(holdout, size, buffer, clear)
+
+
 def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     lane = 'holdout' if holdout else 'seen'
     rng = random.Random(73021 if holdout else 19417)
@@ -717,6 +870,8 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     yield lane, 'uniform-m2-ints', build(
         rng, holdout, 7, 4, 3, 4, [0, 1, 2, 0, 2, 3], 1, read=[0, 0, 16, 16])
     yield from restart_cases(holdout)
+    yield from integer_edge_cases(holdout)
+    yield from partial_cases(holdout)
     for i in range(200):
         yield lane, f'case-{i}', generate(rng, holdout)
     for i in range(20):

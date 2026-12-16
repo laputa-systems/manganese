@@ -201,6 +201,7 @@ fn is_supported_essl3_keyword(word: &str) -> bool {
         | "float" | "int" | "void" | "bool" | "true" | "false"
         | "invariant" | "discard" | "return"
         | "mat2" | "mat3" | "mat4"
+        | "mat2x2" | "mat3x3" | "mat4x4"
         | "vec2" | "vec3" | "vec4"
         | "ivec2" | "ivec3" | "ivec4"
         | "bvec2" | "bvec3" | "bvec4"
@@ -239,6 +240,65 @@ struct Translated {
     instance_id: bool,
 }
 
+fn valid_version_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return false;
+            }
+            continue;
+        }
+        if b == b'#' {
+            tokens.push("#");
+            i += 1;
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            tokens.push(&line[start..i]);
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            tokens.push(&line[start..i]);
+            continue;
+        }
+        return false;
+    }
+    tokens.len() == 4 && tokens[0] == "#" && tokens[1] == "version" && tokens[2] == "300" && tokens[3] == "es"
+}
+
 fn translate(source: &str, vertex: bool) -> Option<Translated> {
     if !source.is_ascii() || source.len() > MAX_RECORD {
         return None;
@@ -247,13 +307,8 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
         Some(end) => (&source[..end], &source[end + 1..]),
         None => (source, ""),
     };
-    if first.trim_end_matches('\r').trim() != "#version 300 es" {
+    if !valid_version_line(first) {
         return None;
-    }
-    for line in rest.lines() {
-        if line.trim_start().starts_with('#') {
-            return None;
-        }
     }
     let tokens = tokenize(rest, 2)?;
     let mut out: Vec<(usize, String)> = Vec::new();
@@ -406,6 +461,16 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
         if token.kind == Kind::Ident {
             if token.text == "mn_instance_id" {
                 return None;
+            }
+            if let Some(alias) = match token.text.as_str() {
+                "mat2x2" => Some("mat2"),
+                "mat3x3" => Some("mat3"),
+                "mat4x4" => Some("mat4"),
+                _ => None,
+            } {
+                out.push((token.line, alias.to_owned()));
+                i += 1;
+                continue;
             }
             if token.text == "__VERSION__" {
                 out.push((token.line, "300".to_owned()));
@@ -753,8 +818,24 @@ fn apply_uniforms(program: &mut Program, spec: &str) -> Option<()> {
         if entry.is_empty() {
             continue;
         }
-        let (lhs, rhs) = entry.split_once('=')?;
-        let (kind, name) = lhs.split_once(':')?;
+        let mut equal = entry.split('=');
+        let lhs = equal.next()?;
+        let rhs = equal.next()?;
+        if equal.next().is_some() {
+            return None;
+        }
+        let mut colon = lhs.split(':');
+        let kind = colon.next()?;
+        let name = colon.next()?;
+        if colon.next().is_some()
+            || name.is_empty()
+            || !matches!(kind, "f1" | "f2" | "f3" | "f4" | "i1" | "i2" | "i3" | "i4" | "m2")
+        {
+            return None;
+        }
+        if kind == "m2" && rhs.split(',').count() != 4 {
+            return None;
+        }
         if !program.has_active_uniform(name) {
             continue;
         }
@@ -771,13 +852,10 @@ fn apply_uniforms(program: &mut Program, spec: &str) -> Option<()> {
             }
             "m2" => {
                 let parts: Vec<&str> = rhs.split(',').collect();
-                if parts.len() != 4 {
-                    return None;
-                }
                 let values: Vec<f32> = parts.iter().map(|text| js_number(text) as f32).collect();
                 program.uniform_matrix2(name, &values)?;
             }
-            _ => {}
+            _ => unreachable!(),
         }
     }
     Some(())
@@ -788,10 +866,16 @@ fn fetch_attribute(buffer: &[u8], attr: &AttributeLayout, row: usize) -> [f32; 4
     let start = row.checked_mul(stride).and_then(|base| base.checked_add(usize::from(attr.offset)));
     let mut values = [0f32, 0., 0., 1.];
     for (component, value) in values.iter_mut().take(usize::from(attr.size)).enumerate() {
-        *value = start
-            .and_then(|start| start.checked_add(component * 4))
-            .and_then(|s| buffer.get(s..s.checked_add(4)?))
-            .map_or(0.0, |chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let mut bytes = [0u8; 4];
+        if let Some(offset) = start
+            .and_then(|base| base.checked_add(component * 4))
+            .filter(|&offset| offset < buffer.len())
+        {
+            let available = (buffer.len() - offset).min(4);
+            bytes[..available].copy_from_slice(&buffer[offset..offset + available]);
+        }
+        let value_f32 = f32::from_le_bytes(bytes);
+        *value = if value_f32 != 0.0 && value_f32.abs() < f32::MIN_POSITIVE { 0.0 } else { value_f32 };
     }
     values
 }
@@ -1033,5 +1117,37 @@ mod tests {
         let layouts = [(0, 2, 8, 0, 0), (1, 2, 8, color_block_offset, 0), (2, 4, 16, tint_block_offset, 2)];
         let response = render(&request_full(vs, fs, &layouts, &full, 5, 4, 6, 0, &[], "")).expect("divisor");
         assert_eq!(&response[..5], &[1, 128, 191, 255, 255]);
+    }
+
+    #[test]
+    fn partial_attribute_fetch_zero_extends_available_bytes() {
+        let vs = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nout vec4 v_color;\nvoid main() {\n  vec2 s = a_pos * 1.0e38;\n  v_color = vec4((s.x > 0.0) ? 1.0 : 0.0, (s.y > 0.0) ? 1.0 : 0.0, 0.0, 1.0);\n  gl_Position = vec4(-0.9375, -0.9375, 0.0, 1.0);\n  gl_PointSize = 1.0;\n}\n";
+        let fs = "#version 300 es\nprecision highp float;\nin vec4 v_color;\nout vec4 colorOut;\nvoid main() { colorOut = v_color; }\n";
+        let buffer = [0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80];
+        let response = render(&request_full(vs, fs, &[(0, 2, 8, 0, 0)], &buffer, 1, 0, 1, 0, &[], "")).expect("partial fetch");
+        assert_eq!(&response[..5], &[1, 255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn translation_accepts_version_comments_block_comments_and_square_matrix_aliases() {
+        let vs = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+        let tri = f32s(&[-1., -1., 3., -1., -1., 3.]);
+        let fs = "#version 300 es /* trailing */\nprecision highp float;\n/*\n#define NOT_A_DIRECTIVE 1\n*/\nmat2x2 m = mat2x2(1.0);\nout vec4 colorOut;\nvoid main() { colorOut = vec4(m[0][0], 0.0, 0.0, 1.0); }\n";
+        let response = render(&request_full(vs, fs, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "")).expect("comments and alias");
+        assert_eq!(&response[..5], &[1, 255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn user_texture_redefinition_is_preferred_and_malformed_uniform_specs_are_rejected() {
+        let vs = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+        let tri = f32s(&[-1., -1., 3., -1., -1., 3.]);
+        let fs = "#version 300 es\nprecision highp float;\nuniform sampler2D s;\nvec4 texture(sampler2D s2, vec2 uv) { return vec4(0.25); }\nout vec4 colorOut;\nvoid main() { colorOut = texture(s, vec2(0.5)); }\n";
+        let response = render(&request_full(vs, fs, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "")).expect("texture redefinition");
+        assert_eq!(&response[..5], &[1, 64, 64, 64, 64]);
+
+        let plain = "#version 300 es\nprecision highp float;\nuniform vec4 u;\nout vec4 colorOut;\nvoid main() { colorOut = u; }\n";
+        assert!(render(&request_full(vs, plain, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "f4:u=1=2,0,0,1")).is_none());
+        let response = render(&request_full(vs, plain, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "f4:u=1,0,0,1")).expect("valid uniform");
+        assert_eq!(&response[..5], &[1, 255, 0, 0, 255]);
     }
 }
