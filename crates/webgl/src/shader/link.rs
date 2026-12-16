@@ -197,7 +197,7 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
             let comps = fvar.ty.components();
             for i in 0..count {
                 if v_slot + i < vertex.values.len() && f_slot + i < fragment.values.len() {
-                    varyings.push((v_slot + i, f_slot + i, comps));
+                    varyings.push((v_slot + i, f_slot + i, comps, matches!(fvar.ty, BaseType::Float | BaseType::Vec(_) | BaseType::Mat(_))));
                 }
             }
         }

@@ -3,7 +3,7 @@ use super::super::essl::preprocess::integer_value;
 use super::ast::*;
 use super::builtins::{call_builtin, dot, fold_float_op, is_builtin_signature};
 use super::types::*;
-use super::{DynamicTerm, Op, SetCost, Stage, Value, Variable, i32_to_lane, lane_to_i32, lanes};
+use super::{DynamicTerm, Op, SetCost, Stage, Value, Variable, i32_to_lane, is_float_type, lane_to_i32, lanes};
 use std::collections::{HashMap, HashSet};
 
 const MAX_ALLOC_SLOTS: usize = 65536;
@@ -269,6 +269,7 @@ impl<'a> Compiler<'a> {
                 used_globals: HashSet::new(),
                 invariant_position: vertex && invariant_all,
                 invariant_frag_coord: false,
+                float_seam: essl3,
                 code: Vec::new(),
                 functions: Vec::new(),
                 values: Vec::new(),
@@ -1703,7 +1704,7 @@ impl<'a> Compiler<'a> {
                 }
             };
             lanes(1, |_| if ok { 1. } else { 0. })
-        }), SetCost::fixed(1), 0));
+        }), SetCost::fixed(1)));
 
         let Some(step_expr) = step else {
             self.diagnostics.error(for_loc, "Missing expression", "for");
@@ -1726,11 +1727,11 @@ impl<'a> Compiler<'a> {
                         delta_int = di;
                         step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                             lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
-                        }), SetCost::fixed(1), 0));
+                        }), SetCost::fixed(1)));
                     } else {
                         let delta = if inc { 1. } else { -1. };
                         delta_float = delta;
-                        step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta)), SetCost::fixed(1), 0));
+                        step_ops.push(Op::SetFloat(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta)), SetCost::fixed(1)));
                     }
                 } else {
                     let bad_name = match &expr.kind { ExprKind::Ident(n) => n.as_str(), _ => "" };
@@ -1776,12 +1777,12 @@ impl<'a> Compiler<'a> {
                     delta_int = di;
                     step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                         lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
-                    }), SetCost::fixed(1), 0));
+                    }), SetCost::fixed(1)));
                 } else {
                     let raw = match sc { ConstVal::Float(a, _) => a[0], _ => 0. };
                     let delta = if *op == AssignOp::Add { raw } else { -raw };
                     delta_float = delta;
-                    step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta)), SetCost::fixed(1), 0));
+                    step_ops.push(Op::SetFloat(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta)), SetCost::fixed(1)));
                 }
             }
             _ => {
@@ -1812,7 +1813,13 @@ impl<'a> Compiler<'a> {
 
         let iterations = match (init_const, bound_const) {
             (Some(init_const), Some(bound_const)) => {
-                loop_iterations(idx_ty, init_const, cmp_op_copy, bound_const, delta_int, delta_float)
+                match loop_iterations(idx_ty, init_const, cmp_op_copy, bound_const, delta_int, delta_float, self.essl3) {
+                    Ok(iterations) => iterations,
+                    Err(()) => {
+                        self.diagnostics.error(for_loc, "float operand outside the ESSL 3.00 seam", "for");
+                        return None;
+                    }
+                }
             }
             _ => None,
         };
@@ -1827,22 +1834,16 @@ impl<'a> Compiler<'a> {
         Some(())
     }
 
-    fn float_check_lanes(&self, ty: BaseType) -> u8 {
-        if !self.essl3 {
-            return 0;
-        }
-        match ty {
-            BaseType::Float | BaseType::Vec(_) | BaseType::Mat(_) => ty.components().min(16) as u8,
-            _ => 0,
-        }
-    }
-
     fn emit(&mut self, code: &mut Vec<Op>, ty: BaseType, work: usize, eval: impl Fn(&[Value], &super::Units) -> Value
         + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe + 'static) -> Option<ValExpr<'a>>
     {
         let slot = self.alloc()?;
-        let check = self.float_check_lanes(ty);
-        code.push(Op::Set(slot, Box::new(eval), SetCost::fixed(work), check));
+        let op = if is_float_type(ty) {
+            Op::SetFloat(slot, Box::new(eval), SetCost::fixed(work))
+        } else {
+            Op::Set(slot, Box::new(eval), SetCost::fixed(work))
+        };
+        code.push(op);
         Some(ValExpr {
             ty,
             array_len: None,
@@ -2109,7 +2110,7 @@ impl<'a> Compiler<'a> {
                             );
                             return None;
                         }
-                        let old_slot = self.read_lvalue(&target, code)?;
+                        let old_slot = self.read_lvalue(&target, info.ty, code)?;
                         let n = info.ty.components();
                         let is_int = matches!(info.ty, BaseType::Int | BaseType::IVec(_));
                         let new_expr = if is_int {
@@ -2121,7 +2122,7 @@ impl<'a> Compiler<'a> {
                             let delta = if inc { 1. } else { -1. };
                             self.emit(code, info.ty, n, move |v, _| lanes(n, |i| v[old_slot][i] + delta))?
                         };
-                        self.write_lvalue(&target, new_expr.slot, code)?;
+                        self.write_lvalue(&target, info.ty, new_expr.slot, code)?;
                         let mut out = new_expr;
                         out.precision = info.precision;
                         out.non_const_var = info.non_const_var;
@@ -2257,7 +2258,7 @@ impl<'a> Compiler<'a> {
                     );
                     return None;
                 }
-                let old_slot = self.read_lvalue(&target, code)?;
+                let old_slot = self.read_lvalue(&target, info.ty, code)?;
                 let saved = self.alloc()?;
                 code.push(Op::Copy { dst: saved, src: old_slot, count: 1 });
                 let n = info.ty.components();
@@ -2271,7 +2272,7 @@ impl<'a> Compiler<'a> {
                     let delta = if inc { 1. } else { -1. };
                     self.emit(code, info.ty, n, move |v, _| lanes(n, |i| v[saved][i] + delta))?
                 };
-                self.write_lvalue(&target, new_expr.slot, code)?;
+                self.write_lvalue(&target, info.ty, new_expr.slot, code)?;
                 Some(ValExpr {
                     ty: info.ty,
                     array_len: None,
@@ -2354,7 +2355,7 @@ impl<'a> Compiler<'a> {
                         );
                         return None;
                     }
-                    self.write_lvalue(&target, rval.slot, code)?;
+                    self.write_lvalue(&target, linfo.ty, rval.slot, code)?;
                     let mut out = rval;
                     out.is_const = false;
                     out.storage = None;
@@ -2374,7 +2375,7 @@ impl<'a> Compiler<'a> {
                     AssignOp::BitXor => BinaryOp::BitXor,
                     _ => unreachable!(),
                 };
-                let old_slot = self.read_lvalue(&target, code)?;
+                let old_slot = self.read_lvalue(&target, linfo.ty, code)?;
                 let old_expr = ValExpr {
                     ty: linfo.ty,
                     array_len: None,
@@ -2406,7 +2407,7 @@ impl<'a> Compiler<'a> {
                     return None;
                 }
                 let computed = self.compile_binary(bin_op, op_loc, old_expr, rval, code)?;
-                self.write_lvalue(&target, computed.slot, code)?;
+                self.write_lvalue(&target, linfo.ty, computed.slot, code)?;
                 Some(computed)
     }
 
@@ -3207,10 +3208,6 @@ impl<'a> Compiler<'a> {
                     let y = bv[if bl == 1 { 0 } else { i }];
                     cv[i] = fold_float_op(op, op_loc, x, y, self.diagnostics);
                 }
-                if self.essl3 && cv[..len].iter().any(|v| v.is_subnormal()) {
-                    self.diagnostics.error(op_loc, "float operand outside the ESSL 3.00 seam", op.as_str());
-                    return None;
-                }
                 Some(ConstVal::Float(cv, len))
             }
             _ => None,
@@ -3245,11 +3242,11 @@ impl<'a> Compiler<'a> {
                 let ret_slot_count = self.functions[fid].ret_slot_count;
 
                 let mut in_copies: Vec<(Vec<Op>, usize, usize, usize)> = Vec::new();
-                let mut inout_targets: Vec<(LValueTarget, usize, usize, ParamQual)> = Vec::new();
+                let mut inout_targets: Vec<(LValueTarget, BaseType, usize, usize, ParamQual)> = Vec::new();
                 for (((param, arg), arg_code), arg_expr) in params.iter().zip(&compiled_args).zip(arg_codes).zip(arg_exprs) {
                     if matches!(param.qual, ParamQual::Out | ParamQual::InOut) {
                         let (target, _) = self.resolve_lvalue(arg_expr, name_loc, "assign", Some(name), code)?;
-                        inout_targets.push((target, param.slot, param.slot_count, param.qual));
+                        inout_targets.push((target, param.ty, param.slot, param.slot_count, param.qual));
                     } else if is_deferred_arg_read(arg_expr) {
                         in_copies.push((arg_code, param.slot, arg.slot, param.slot_count));
                     } else {
@@ -3263,9 +3260,9 @@ impl<'a> Compiler<'a> {
                     code.extend(deferred_ops);
                     code.push(Op::Copy { dst, src, count });
                 }
-                for (target, param_slot, param_count, qual) in &inout_targets {
+                for (target, param_ty, param_slot, param_count, qual) in &inout_targets {
                     if *qual == ParamQual::InOut {
-                        let old_slot = self.read_lvalue(target, code)?;
+                        let old_slot = self.read_lvalue(target, *param_ty, code)?;
                         code.push(Op::Copy { dst: *param_slot, src: old_slot, count: *param_count });
                     }
                 }
@@ -3273,8 +3270,8 @@ impl<'a> Compiler<'a> {
                     self.functions[cur_fn].direct_calls.push(fid);
                 }
                 code.push(Op::Call(fid));
-                for (target, param_slot, _, _) in inout_targets {
-                    self.write_lvalue(&target, param_slot, code)?;
+                for (target, param_ty, param_slot, _, _) in inout_targets {
+                    self.write_lvalue(&target, param_ty, param_slot, code)?;
                 }
                 let out_slot = if ret_slot_count > 0 {
                     let s = self.alloc_slots(ret_slot_count)?;
@@ -3441,17 +3438,14 @@ impl<'a> Compiler<'a> {
         }
         let b_args: Vec<_> = args.iter().map(|a| (a.ty, a.slot, a.precision, a.const_val)).collect();
         if let Some(res) = call_builtin(name, name_loc, self.vertex, &b_args, self.diagnostics, self.essl3) {
-            if self.essl3
-                && let Some(ConstVal::Float(values, count)) = res.const_val
-                && values[..count].iter().any(|v| v.is_subnormal())
-            {
-                self.diagnostics.error(name_loc, "float operand outside the ESSL 3.00 seam", name);
-                return None;
-            }
             let slot = self.alloc()?;
             let cost = builtin_cost(name, args, res.ty);
-            let check = self.float_check_lanes(res.ty);
-            code.push(Op::Set(slot, res.eval, cost, check));
+            let op = if is_float_type(res.ty) {
+                Op::SetFloat(slot, res.eval, cost)
+            } else {
+                Op::Set(slot, res.eval, cost)
+            };
+            code.push(op);
             return Some(ValExpr {
                 ty: res.ty,
                 array_len: None,
@@ -4063,7 +4057,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn read_lvalue(&mut self, target: &LValueTarget, code: &mut Vec<Op>) -> Option<usize> {
+    fn read_lvalue(&mut self, target: &LValueTarget, ty: BaseType, code: &mut Vec<Op>) -> Option<usize> {
         Some(match target {
             LValueTarget::Slots(addr) => {
                 let count = addr.slot_count.max(1);
@@ -4082,7 +4076,12 @@ impl<'a> Compiler<'a> {
                 let comps = components.clone();
                 let work = comps.len();
                 let dst = self.alloc()?;
-                code.push(Op::Set(dst, Box::new(move |v, _| lanes(comps.len(), |i| v[src][comps[i]])), SetCost::fixed(work), 0));
+                let op = if is_float_type(ty) {
+                    Op::SetFloat(dst, Box::new(move |v, _| lanes(comps.len(), |i| v[src][comps[i]])), SetCost::fixed(work))
+                } else {
+                    Op::Set(dst, Box::new(move |v, _| lanes(comps.len(), |i| v[src][comps[i]])), SetCost::fixed(work))
+                };
+                code.push(op);
                 dst
             }
             LValueTarget::MatrixCol { addr, dim, col_static, col_slot, components, elem_idx_slot } => {
@@ -4097,7 +4096,7 @@ impl<'a> Compiler<'a> {
                     dim
                 };
                 let dst = self.alloc()?;
-                code.push(Op::Set(dst, Box::new(move |v, _| {
+                let eval = Box::new(move |v: &[Value], _: &super::Units| {
                     let col = col_static.unwrap_or_else(|| {
                         lane_to_i32(v[col_slot.unwrap()][0]).clamp(0, (dim - 1) as i32) as usize
                     });
@@ -4109,24 +4108,36 @@ impl<'a> Compiler<'a> {
                     } else {
                         lanes(dim, |i| v[src][col * dim + i])
                     }
-                }), SetCost::fixed(work), 0));
+                });
+                let op = if is_float_type(ty) {
+                    Op::SetFloat(dst, eval, SetCost::fixed(work))
+                } else {
+                    Op::Set(dst, eval, SetCost::fixed(work))
+                };
+                code.push(op);
                 dst
             }
             LValueTarget::VectorElem { addr, len, idx_slot } => {
                 let src = self.load_lvalue_slot(addr, code)?;
                 let (len, idx_slot) = (*len, *idx_slot);
                 let dst = self.alloc()?;
-                code.push(Op::Set(dst, Box::new(move |v, _| {
+                let eval = Box::new(move |v: &[Value], _: &super::Units| {
                     let i = lane_to_i32(v[idx_slot][0]).clamp(0, (len - 1) as i32) as usize;
                     lanes(1, |_| v[src][i])
-                }), SetCost::fixed(1), 0));
+                });
+                let op = if is_float_type(ty) {
+                    Op::SetFloat(dst, eval, SetCost::fixed(1))
+                } else {
+                    Op::Set(dst, eval, SetCost::fixed(1))
+                };
+                code.push(op);
                 dst
             }
             LValueTarget::Dummy => 0,
         })
     }
 
-    fn write_lvalue(&mut self, target: &LValueTarget, src_slot: usize, code: &mut Vec<Op>) -> Option<()> {
+    fn write_lvalue(&mut self, target: &LValueTarget, ty: BaseType, src_slot: usize, code: &mut Vec<Op>) -> Option<()> {
         match target {
             LValueTarget::Slots(addr) => {
                 let count = addr.slot_count.max(1);
@@ -4141,13 +4152,19 @@ impl<'a> Compiler<'a> {
                 let (slot, back) = self.prepare_lvalue_slot(addr, code)?;
                 let comps = components.clone();
                 let work = 1usize.saturating_add(comps.len());
-                code.push(Op::Set(slot, Box::new(move |v, _| {
+                let eval = Box::new(move |v: &[Value], _: &super::Units| {
                     let mut out = v[slot];
                     for (src_i, &dst_i) in comps.iter().enumerate() {
                         out[dst_i] = v[src_slot][src_i];
                     }
                     out
-                }), SetCost::fixed(work), 0));
+                });
+                let op = if is_float_type(ty) {
+                    Op::SetFloat(slot, eval, SetCost::fixed(work))
+                } else {
+                    Op::Set(slot, eval, SetCost::fixed(work))
+                };
+                code.push(op);
                 if let Some(addr) = back {
                     code.push(Op::StoreSlots { base: addr.base, terms: addr.terms, src: slot, count: 1 });
                 }
@@ -4163,7 +4180,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     dim
                 });
-                code.push(Op::Set(slot, Box::new(move |v, _| {
+                let eval = Box::new(move |v: &[Value], _: &super::Units| {
                     let mut out = v[slot];
                     let col = col_static.unwrap_or_else(|| {
                         lane_to_i32(v[col_slot.unwrap()][0]).clamp(0, (dim - 1) as i32) as usize
@@ -4181,7 +4198,13 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     out
-                }), SetCost::fixed(work), 0));
+                });
+                let op = if is_float_type(ty) {
+                    Op::SetFloat(slot, eval, SetCost::fixed(work))
+                } else {
+                    Op::Set(slot, eval, SetCost::fixed(work))
+                };
+                code.push(op);
                 if let Some(addr) = back {
                     code.push(Op::StoreSlots { base: addr.base, terms: addr.terms, src: slot, count: 1 });
                 }
@@ -4189,12 +4212,18 @@ impl<'a> Compiler<'a> {
             LValueTarget::VectorElem { addr, len, idx_slot } => {
                 let (slot, back) = self.prepare_lvalue_slot(addr, code)?;
                 let (len, idx_slot) = (*len, *idx_slot);
-                code.push(Op::Set(slot, Box::new(move |v, _| {
+                let eval = Box::new(move |v: &[Value], _: &super::Units| {
                     let mut out = v[slot];
                     let i = lane_to_i32(v[idx_slot][0]).clamp(0, (len - 1) as i32) as usize;
                     out[i] = v[src_slot][0];
                     out
-                }), SetCost::fixed(2), 0));
+                });
+                let op = if is_float_type(ty) {
+                    Op::SetFloat(slot, eval, SetCost::fixed(2))
+                } else {
+                    Op::Set(slot, eval, SetCost::fixed(2))
+                };
+                code.push(op);
                 if let Some(addr) = back {
                     code.push(Op::StoreSlots { base: addr.base, terms: addr.terms, src: slot, count: 1 });
                 }
@@ -4214,10 +4243,10 @@ fn modular_inverse_power_of_two(odd: u64, modulus: u64) -> u64 {
     inverse & (modulus - 1)
 }
 
-fn loop_iterations(ty: BaseType, init: ConstVal, op: BinaryOp, bound: ConstVal, delta_int: i32, delta_float: f32) -> Option<usize> {
+fn loop_iterations(ty: BaseType, init: ConstVal, op: BinaryOp, bound: ConstVal, delta_int: i32, delta_float: f32, float_seam: bool) -> Result<Option<usize>, ()> {
     if ty == BaseType::Int {
-        let start = init.as_int()?;
-        let limit = bound.as_int()?;
+        let start = init.as_int().ok_or(())?;
+        let limit = bound.as_int().ok_or(())?;
         let condition = |cur: i32| match op {
             BinaryOp::Lt => cur < limit,
             BinaryOp::Le => cur <= limit,
@@ -4228,13 +4257,13 @@ fn loop_iterations(ty: BaseType, init: ConstVal, op: BinaryOp, bound: ConstVal, 
             _ => false,
         };
         if !condition(start) {
-            return Some(0);
+            return Ok(Some(0));
         }
-        return match op {
+        return Ok(match op {
             BinaryOp::Eq => (delta_int != 0).then_some(1),
             BinaryOp::Ne => {
                 if delta_int == 0 {
-                    return None;
+                    return Ok(None);
                 }
                 let modulus = 1u64 << 32;
                 let diff = (i64::from(limit) - i64::from(start)).rem_euclid(modulus as i64) as u64;
@@ -4242,7 +4271,7 @@ fn loop_iterations(ty: BaseType, init: ConstVal, op: BinaryOp, bound: ConstVal, 
                 let shift = step.trailing_zeros();
                 let gcd = 1u64 << shift;
                 if diff % gcd != 0 {
-                    return None;
+                    return Ok(None);
                 }
                 let reduced_mod = modulus >> shift;
                 let reduced_step = step >> shift;
@@ -4261,19 +4290,22 @@ fn loop_iterations(ty: BaseType, init: ConstVal, op: BinaryOp, bound: ConstVal, 
                     BinaryOp::Le if delta_int > 0 => ((b - a) / d + 1) as u128,
                     BinaryOp::Gt if delta_int < 0 => ((a - b - 1) / (-d) + 1) as u128,
                     BinaryOp::Ge if delta_int < 0 => ((a - b) / (-d) + 1) as u128,
-                    _ => return None,
+                    _ => return Ok(None),
                 };
                 usize::try_from(count).ok()
             }
             _ => None,
-        };
+        });
     }
-    let (ConstVal::Float(init, _), ConstVal::Float(bound, _)) = (init, bound) else { return None };
+    let (ConstVal::Float(init, _), ConstVal::Float(bound, _)) = (init, bound) else { return Ok(None) };
     let mut cur = init[0];
     let limit = bound[0];
     let step = delta_float;
     if !cur.is_finite() || !limit.is_finite() || !step.is_finite() || step == 0.0 {
-        return None;
+        return Ok(None);
+    }
+    if float_seam && (cur.is_subnormal() || limit.is_subnormal() || step.is_subnormal()) {
+        return Err(());
     }
     let condition = |cur: f32| match op {
         BinaryOp::Lt => cur < limit,
@@ -4285,15 +4317,18 @@ fn loop_iterations(ty: BaseType, init: ConstVal, op: BinaryOp, bound: ConstVal, 
         _ => false,
     };
     if !condition(cur) {
-        return Some(0);
+        return Ok(Some(0));
     }
     for count in 0..MAX_FLOAT_LOOP_ITERATIONS {
         cur += step;
+        if float_seam && cur.is_subnormal() {
+            return Err(());
+        }
         if !condition(cur) {
-            return Some(count + 1);
+            return Ok(Some(count + 1));
         }
     }
-    None
+    Ok(None)
 }
 
 fn collect_struct_leaf_slots(

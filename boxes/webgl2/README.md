@@ -24,7 +24,12 @@ Every request begins with opcode 1. The fields are:
    `kind:name=values` binding with exactly the kind's component count (`m2`
    takes four); entries with missing or extra `=` or `:`, missing or extra
    components, unknown kinds, empty names or a malformed `m2` tuple are rejected
-   with `[0]` by both the wrapper and candidate.
+   with `[0]` by both the wrapper and candidate. An active uniform binding whose
+   kind does not match the uniform's declared type (`f*` for float scalars and
+   vectors, `i*` for int, bool or sampler scalars and vectors, `m2` for `mat2`)
+   is rejected with `[0]` by both sides; the wrapper checks the linked active
+   uniform types before uploading and never clears GL errors to hide a refused
+   binding.
 7. little-endian `u16` lengths and ASCII ESSL 3.00 vertex and fragment source.
 8. when indexed, `index_count` indices in the selected width.
 
@@ -57,10 +62,47 @@ not reproduce SwiftShader's denormal input flush or flush-to-zero on subnormal
 arithmetic results, so those values are outside the WebGL1 seam. The same
 contract applies to WebGL2: zero and finite normal float inputs and results are
 in the seam, while denormal float inputs (attribute or uniform, either sign)
-and subnormal float arithmetic results are outside it. A shader that fetches a
-denormal input, binds a denormal uniform value, folds a subnormal constant or
-produces a subnormal float result at run time refuses the whole draw with
-`[0]` and writes no pixel.
+and subnormal float results are outside it. Any such value refuses the whole
+draw with `[0]` and writes no pixel.
+
+The candidate enforces the float seam structurally through a single checked
+float result path, with every float-typed `Op::Set` replaced by
+`Op::SetFloat`; there is no per-operation check-count parameter that a site can
+omit. The checked values and their locations are:
+
+- Compile-time float constants and constant-folded expressions, including
+  literals, builtins, constructors, swizzles, index expressions, short-circuit
+  operands, both ternary branches, dead code and unused functions, are checked
+  for subnormal results by `compile_expr`; compile-time constant float loop
+  iteration bounds, steps and advanced values are checked by
+  `loop_iterations`.
+- Every runtime float-typed operation result is checked when `Op::SetFloat`
+  executes: arithmetic, constructors, builtins, swizzles, array and matrix
+  component reads/writes, assignments including compound assignments, `++`/`--`
+  and `+=`/`-=`, loop step updates and function in/out copies. Comparison
+  operands are already checked float inputs/results. Non-float values use
+  `Op::Set` and are never mistaken for subnormal float lanes.
+- Float attribute inputs are checked when fetched at vertex entry (including
+  partial zero-extended floats); float uniform and matrix inputs are checked
+  when uploaded, including float bindings for inactive or undeclared uniforms;
+  subnormal inputs are refused before the draw.
+- At vertex exit the candidate checks linked float varying outputs,
+  `gl_Position` and `gl_PointSize`.
+- At fragment entry it checks `gl_FragCoord`, `gl_PointCoord` and every
+  interpolated component of every linked float varying the fragment reads.
+- The stage output is checked when a stage completes.
+
+The oracle wrapper and the Python seam guard enforce the same declared refusal
+before and during draw setup: raw backslash-newline continuations anywhere in
+either source (including comments and CRLF), subnormal attribute or float
+uniform inputs, compile-time integer seam operands and subnormal float results
+across all expressions (including compound assignments, functions and both
+ternary branches), runtime integer seam operands through uniforms, attributes,
+instance IDs, loops and functions, float loop steps, subnormal varying
+interpolation, non-finite vertex clip coordinates and active uniform type
+mismatch. Known valid ESSL outside these recognized refusal forms, malformed shaders and
+other translator-rejected forms are left to the real WebGL compile/link/draw
+path, which also returns `[0]` on failure.
 
 ## ESSL 3.00 subset
 
@@ -116,11 +158,14 @@ replay each instance in ascending ID order on the existing `Context`.
 
 ### Outside the seam
 
-Declared that out-of-seam integer operands, denormal float inputs and subnormal
-float arithmetic results return `[0]` and never a pixel; they are excluded from
-pixel comparisons in the corpus, fuzz domain and anchor, which assert refusal
-separately. The oracle adapter applies the same declared seam guard so no
-golden or fuzz comparison uses Hydrogen's undefined edge result. Valid ESSL
+Declared that out-of-seam integer operands, denormal float inputs, subnormal
+float results (including loop steps, constant-folded results and interpolated
+varyings) and non-finite vertex clip coordinates return `[0]` and never a
+pixel; they are excluded from pixel comparisons in the corpus, fuzz domain and
+anchor, which assert refusal separately. Active uniform kind/type mismatches
+and backslash-newline continuations in comments also return `[0]`. The oracle
+adapter and seam guard apply the same declared seam so no golden or fuzz
+comparison uses Hydrogen's undefined edge result. Valid ESSL
 3.00 using these forms is also refused by the candidate with reply `[0]` and is
 excluded from the corpus, fuzz domain and anchor: unsigned integers and uvec
 types, non-square matrices, `switch`/`case`/`default`, `centroid`, `flat`,
@@ -136,28 +181,38 @@ Invalid sources in those forms are rejected as Hydrogen rejects them. The ESSL
 
 ## Corpus, fuzz and anchor
 
-The seen and holdout corpora each contain 328 requests generated from disjoint
+The seen and holdout corpora each contain 381 requests generated from disjoint
 seeds and marked sources: ten program families covering the ESSL 3.00
 operators, all 11 built-in constants, macros and texture call; eight-attribute,
 five-instance, divisor 2..5, disabled-attribute and default-component layouts;
 `m2` and `i2`..`i4` uniforms; UBYTE/USHORT restart cases; USHORT indices above
 254; in-seam scalar, local, copied-local, vector, compound and constant integer
-forms; one refusal case per out-of-seam integer edge kind (zero divisors,
+forms plus in-seam boundary cases for shifts 0 and 31, divisors +1 and -1,
+`INT_MIN / 1`, `INT_MAX % n`, zero-dividend modulo and scalar/vector/local/
+uniform forms; near-FLT_MIN float loops and same-sign varying interpolation
+controls; one refusal case per out-of-seam integer edge kind (zero divisors,
 `INT_MIN / -1`, `INT_MIN % -1`, negative modulo, high and negative shifts,
-vector forms); non-multiple-of-4 buffers with partial out-of-range finite
-components; negative and positive denormal input, subnormal constant result and
-subnormal literal refusals; exact-component, malformed, missing and extra
-component uniform specs plus a non-finite fragment uniform control; `mat2x2`, `mat3x3` and `mat4x4`
-alias cases; user `texture` redefinitions; accepted version-line whitespace and
-comment, form-feed, vertical-tab, hexadecimal and block-comment hash forms;
-line-continuation rejection; and malformed and translator-rejection cases. The
-fuzz driver mixes valid generation and structured mutations restricted to the
-declared in-seam numeric domain (indexed requests with restart/high indices,
-buffer lengths and partial bytes, uniform operands, malformed uniform syntax,
-line/comment and number changes, safe integer literal changes, sampler types,
-translator rejection shapes and malformed headers), canned malformed requests,
-and explicit out-of-seam integer and float edge generators whose requests must
-return `[0]`.
+vector forms, runtime uniform operands, compound forms and function/ternary
+constant edges); non-multiple-of-4 buffers with partial out-of-range finite
+components; negative and positive denormal input, subnormal constant result,
+subnormal literal, float loop-step, varying-interpolation and vertex-output
+refusals; non-finite uniform/attribute clip refusals; exact-component,
+malformed, missing and extra component, and active kind/type mismatch uniform
+specs plus a non-finite fragment uniform control; `mat2x2`, `mat3x3` and
+`mat4x4` alias cases; user `texture` redefinitions; accepted version-line
+whitespace and comment, form-feed, vertical-tab, hexadecimal and block-comment
+hash forms; line-continuation rejection including block and consecutive line
+comments; and malformed and translator-rejection cases. Each lane records 75
+declared refusals and 306 rendered requests. The fuzz driver mixes valid
+generation and structured mutations restricted to the declared in-seam numeric
+domain (indexed requests with restart/high indices, buffer lengths and partial
+bytes, uniform operands, malformed uniform syntax, line/comment and number
+changes, safe integer literal changes, sampler types, translator rejection
+shapes and malformed headers), in-seam integer boundary generation across
+scalar/vector/local/uniform forms, near-FLT_MIN loop and varying generation,
+canned malformed requests, and explicit out-of-seam integer, float,
+uniform-mismatch, non-finite-clip and continuation edge generators whose
+requests must return `[0]` on both oracle wrapper and candidate.
 
 The anchor checks independent analytic expectations for four tiled instances,
 stride-offset interleaved UNSIGNED_SHORT elements, partial-readback
@@ -165,9 +220,10 @@ UNSIGNED_BYTE elements, per-instance divisor attributes, overlapping strip
 instances, eight attributes over five instances, divisor 2 and 3 with default
 components and `m2`/`i2`..`i4` uniforms, UBYTE/USHORT restart with a high
 USHORT index, all 11 built-in constants, in-seam scalar/vector/compound integer
-forms, declared integer and subnormal-result refusals, partial out-of-range
-attribute zero-extension and denormal-input refusal: 15 readbacks, 2896 RGBA
-pixels.
+forms, declared integer, subnormal-result, float-loop-step, varying-
+interpolation, uniform-type-mismatch, non-finite-clip and comment-continuation
+refusals, partial out-of-range attribute zero-extension and denormal-input
+refusal: 20 readbacks, 2896 RGBA pixels.
 
 ## Reproduction on Threadripper
 

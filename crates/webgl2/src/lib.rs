@@ -1257,6 +1257,15 @@ mod tests {
         for spec in ["f4:u=NaN,0.0,0.0,0.0", "f4:u=0.0,Infinity,0.0,0.0"] {
             assert!(render(&request_full(vs_clip, fs_green, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], spec)).is_none(), "{spec}");
         }
+        let fs_loop = "#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main() { int n = 0; for (float z = 2.0e-38; z > 0.0; z -= 1.5e-38) { n++; } colorOut = vec4(float(n) / 4.0, 0.0, 0.0, 1.0); }\n";
+        assert!(render(&request_full(vs, fs_loop, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "")).is_none());
+        let fs_plain = "#version 300 es\nprecision highp float;\nuniform float u;\nout vec4 colorOut;\nvoid main() { colorOut = vec4(u, 0.0, 0.0, 1.0); }\n";
+        assert!(render(&request_full(vs, fs_plain, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "i1:u=1")).is_none());
+        let vs_vary = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nlayout(location = 1) in float a_val;\nout float v_val;\nvoid main() { v_val = a_val; gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+        let fs_vary = "#version 300 es\nprecision highp float;\nin float v_val;\nout vec4 colorOut;\nvoid main() { colorOut = vec4((v_val > 0.0) ? 1.0 : 0.0, 0.0, 0.0, 1.0); }\n";
+        let min = 1.17549435e-38f32;
+        let vary_buffer = f32s(&[-1., -1., min, 3., -1., -min, -1., 3., min]);
+        assert!(render(&request_full(vs_vary, fs_vary, &[(0, 2, 12, 0, 0), (1, 1, 12, 8, 0)], &vary_buffer, 1, 4, 3, 0, &[], "")).is_none());
     }
 
     #[test]

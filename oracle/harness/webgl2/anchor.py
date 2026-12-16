@@ -489,6 +489,68 @@ void main() { colorOut = v_color; }'''
         check(peers, 'denormal-attribute-refusal', payload14, bytes([0]))
         readbacks += 1
 
+        fs15 = """#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {
+  int n = 0;
+  for (float z = 2.0e-38; z > 0.0; z -= 1.5e-38) { n++; }
+  colorOut = vec4(float(n) / 4.0, 0.0, 0.0, 1.0);
+}"""
+        payload15 = request([0, 0, 16, 16], [167, 173, 179, 181], 4, 1, 3, 0, [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), '', vs8, fs15)
+        check(peers, 'float-loop-step-refusal', payload15, bytes([0]))
+        readbacks += 1
+
+        vs16 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in float a_val;
+out float v_val;
+void main() { v_val = a_val; gl_Position = vec4(a_pos, 0.0, 1.0); }"""
+        fs16 = """#version 300 es
+precision highp float;
+in float v_val;
+out vec4 colorOut;
+void main() { colorOut = vec4((v_val > 0.0) ? 1.0 : 0.0, 0.0, 0.0, 1.0); }"""
+        min_normal = 1.17549435e-38
+        vary_buffer = floats([-1.0, -1.0, min_normal, 3.0, -1.0, -min_normal, -1.0, 3.0, min_normal])
+        payload16 = request([0, 0, 16, 16], [191, 193, 197, 199], 4, 1, 3, 0, [],
+                            [attr(0, 2, 12, 0, 0), attr(1, 1, 12, 8, 0)], vary_buffer, '', vs16, fs16)
+        check(peers, 'float-varying-interpolation-refusal', payload16, bytes([0]))
+        readbacks += 1
+
+        fs17 = """#version 300 es
+precision highp float;
+uniform float u;
+out vec4 colorOut;
+void main() { colorOut = vec4(u, 0.0, 0.0, 1.0); }"""
+        payload17 = request([0, 0, 16, 16], [211, 223, 227, 229], 4, 1, 3, 0, [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), 'i1:u=1', vs8, fs17)
+        check(peers, 'uniform-type-mismatch-refusal', payload17, bytes([0]))
+        readbacks += 1
+
+        vs18 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+uniform vec4 u;
+void main() { gl_Position = vec4(a_pos + u.xy, 0.0, 1.0); }"""
+        payload18 = request([0, 0, 16, 16], [233, 239, 241, 251], 4, 1, 6, 0, [], [attr(0, 2, 8, 0, 0)],
+                            floats(quad), 'f4:u=NaN,0.0,0.0,0.0', vs18, fs8)
+        check(peers, 'nonfinite-clip-refusal', payload18, bytes([0]))
+        readbacks += 1
+
+        fs19 = """#version 300 es
+precision highp float;
+/* comment \\
+   continued */
+out vec4 colorOut;
+void main() { colorOut = vec4(0.0, 1.0, 0.0, 1.0); }"""
+        payload19 = request([0, 0, 16, 16], [3, 5, 7, 11], 4, 1, 3, 0, [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), '', vs8, fs19)
+        check(peers, 'line-continuation-comment-refusal', payload19, bytes([0]))
+        readbacks += 1
+
     print(f'anchor {readbacks} exact readbacks, {pixels} RGBA pixels')
 
 

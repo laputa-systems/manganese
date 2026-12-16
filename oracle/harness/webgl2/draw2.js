@@ -25,13 +25,55 @@
         }
         return true;
     };
+    const subnormalBuffer = new ArrayBuffer(4);
+    const subnormalView = new DataView(subnormalBuffer);
+    const isSubnormalFloat = value => {
+        const f = Math.fround(value);
+        if (!Number.isFinite(f) || f === 0) return false;
+        subnormalView.setFloat32(0, f, true);
+        const bits = subnormalView.getUint32(0, true);
+        return (bits & 0x7f800000) === 0 && (bits & 0x007fffff) !== 0;
+    };
+    const activeUniformTypes = program => {
+        const types = new Map();
+        const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+        for (let i = 0; i < count; i++) {
+            const info = gl.getActiveUniform(program, i);
+            if (info) types.set(info.name, info.type);
+        }
+        return types;
+    };
+    const floatUniformTypes = new Map([
+        [gl.FLOAT, 1], [gl.FLOAT_VEC2, 2], [gl.FLOAT_VEC3, 3], [gl.FLOAT_VEC4, 4],
+        [gl.BOOL, 1], [gl.BOOL_VEC2, 2], [gl.BOOL_VEC3, 3], [gl.BOOL_VEC4, 4],
+    ]);
+    const intUniformTypes = new Map([
+        [gl.INT, 1], [gl.INT_VEC2, 2], [gl.INT_VEC3, 3], [gl.INT_VEC4, 4],
+        [gl.BOOL, 1], [gl.BOOL_VEC2, 2], [gl.BOOL_VEC3, 3], [gl.BOOL_VEC4, 4],
+        [gl.SAMPLER_2D, 1], [gl.SAMPLER_CUBE, 1],
+    ]);
+    const uniformCounts = {f1: 1, f2: 2, f3: 3, f4: 4, i1: 1, i2: 2, i3: 3, i4: 4, m2: 4};
     const applyUniforms = (program, spec) => {
-        if (!spec) return;
+        if (!spec) return true;
+        const active = activeUniformTypes(program);
         for (const entry of spec.split(';')) {
             if (!entry) continue;
             const [lhs, rhs] = entry.split('=');
             const [kind, name] = lhs.split(':');
             const vals = rhs.split(',').map(Number);
+            const isFloat = kind[0] === 'f' || kind === 'm2';
+            if (isFloat && vals.some(isSubnormalFloat)) return false;
+            if (!active.has(name)) continue;
+            const activeType = active.get(name);
+            if (kind === 'm2') {
+                if (activeType !== gl.FLOAT_MAT2 || vals.length !== 4) return false;
+            } else if (kind[0] === 'f') {
+                if (floatUniformTypes.get(activeType) !== uniformCounts[kind]) return false;
+            } else {
+                if (intUniformTypes.get(activeType) !== uniformCounts[kind]) return false;
+                if ((activeType === gl.SAMPLER_2D || activeType === gl.SAMPLER_CUBE)
+                    && ((vals[0] | 0) < 0 || (vals[0] | 0) >= 64)) return false;
+            }
             const loc = gl.getUniformLocation(program, name);
             if (!loc) continue;
             if (kind === 'f1') gl.uniform1f(loc, vals[0]);
@@ -44,6 +86,7 @@
             else if (kind === 'i4') gl.uniform4i(loc, vals[0] | 0, vals[1] | 0, vals[2] | 0, vals[3] | 0);
             else if (kind === 'm2') gl.uniformMatrix2fv(loc, false, vals);
         }
+        return true;
     };
     window.draw2 = data => {
         if (!Array.isArray(data) || data.length < 17) return [0];
@@ -150,7 +193,11 @@
         gl.colorMask(true, true, true, true);
         gl.depthFunc(gl.LESS);
         gl.useProgram(program);
-        applyUniforms(program, parsed.uniformSpec);
+        if (!applyUniforms(program, parsed.uniformSpec)) {
+            for (const shader of shaders) gl.deleteShader(shader);
+            gl.deleteProgram(program);
+            return [0];
+        }
         gl.clearColor(parsed.clear[0] / 255, parsed.clear[1] / 255, parsed.clear[2] / 255, parsed.clear[3] / 255);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
         const vao = gl.createVertexArray();
@@ -190,7 +237,18 @@
             if (attr.divisor) gl.vertexAttribDivisor(attr.location, attr.divisor);
         }
         let ebo = null;
-        while (gl.getError() !== 0) {}
+        const cleanup = () => {
+            gl.bindVertexArray(null);
+            gl.deleteVertexArray(vao);
+            gl.deleteBuffer(vbo);
+            if (ebo) gl.deleteBuffer(ebo);
+            for (const shader of shaders) gl.deleteShader(shader);
+            gl.deleteProgram(program);
+        };
+        if (gl.getError() !== 0) {
+            cleanup();
+            return [0];
+        }
         if (parsed.indexCount > 0) {
             ebo = gl.createBuffer();
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
@@ -202,14 +260,6 @@
             gl.drawArraysInstanced(modes[parsed.topology], 0, parsed.vertexCount, parsed.instances);
         }
         const drawError = gl.getError();
-        const cleanup = () => {
-            gl.bindVertexArray(null);
-            gl.deleteVertexArray(vao);
-            gl.deleteBuffer(vbo);
-            if (ebo) gl.deleteBuffer(ebo);
-            for (const shader of shaders) gl.deleteShader(shader);
-            gl.deleteProgram(program);
-        };
         if (drawError) {
             cleanup();
             return [0];

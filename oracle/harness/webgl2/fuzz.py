@@ -340,6 +340,95 @@ def build_mutable_request(rng: random.Random, template: int | None = None) -> by
     return corpus.build(rng, False, template, vertex_count, instances, topology, [], 0)
 
 
+def s32lit(value: int) -> str:
+    return '(-2147483647 - 1)' if value == -2147483648 else str(value)
+
+
+def boundary_case(rng: random.Random) -> bytes:
+    op = rng.choice(['/', '%', '<<', '>>'])
+
+    def pair_for(operation):
+        if operation == '/':
+            return rng.choice([
+                (2147483647, 1), (2147483647, -1), (-2147483648, 1),
+                (-2147483647, -1), (-7, 1), (7, -1),
+            ])
+        if operation == '%':
+            return rng.choice([
+                (0, 7), (0, 2147483647), (2147483647, 97), (2147483647, 1),
+                (7, 4), (100, 97),
+            ])
+        if operation == '<<':
+            return rng.choice([(1, 0), (1, 31), (3, 31), (-7, 0), (-2147483648, 31)])
+        return rng.choice([(-1, 0), (-1, 31), (-2147483648, 0), (-2147483648, 31), (8, 0), (8, 31)])
+
+    x, y = pair_for(op)
+    x2, y2 = pair_for(op)
+    form = rng.randrange(9)
+    if form == 0:
+        return corpus.edge_request(False, corpus.full_int_encode(f'{s32lit(x)} {op} {s32lit(y)}'))
+    if form == 1:
+        return corpus.edge_request(False, f'int la = {s32lit(x)}; int lb = {s32lit(y)}; int v = la {op} lb;\n  ' + corpus.INT_ENCODE)
+    if form == 2:
+        return corpus.edge_request(False, f'int la = {s32lit(x)}; int la2 = la; int lb = {s32lit(y)}; int v = la2 {op} lb;\n  ' + corpus.INT_ENCODE)
+    if form == 3:
+        return corpus.edge_request(False, f'int x = {s32lit(x)}; x {op}= {s32lit(y)}; int v = x;\n  ' + corpus.INT_ENCODE)
+    if form == 4:
+        return corpus.edge_request(False, f'int v = u_a {op} u_b;\n  ' + corpus.INT_ENCODE,
+                                   'uniform int u_a;\nuniform int u_b;', f'i1:u_a={x};i1:u_b={y}')
+    if form == 5:
+        return corpus.edge_request(False,
+            f'ivec2 la = ivec2({s32lit(x)}, {s32lit(x2)}); ivec2 lb = ivec2({s32lit(y)}, {s32lit(y2)}); '
+            f'ivec2 t = la {op} lb; int v = t.x + t.y;\n  ' + corpus.INT_ENCODE)
+    if form == 6:
+        return corpus.edge_request(False,
+            f'ivec2 t = u_a {op} u_b; int v = t.x + t.y;\n  ' + corpus.INT_ENCODE,
+            'uniform ivec2 u_a;\nuniform ivec2 u_b;',
+            f'i2:u_a={x},{x2};i2:u_b={y},{y2}')
+    if form == 7:
+        return corpus.edge_request(False,
+            f'ivec2 x = ivec2({s32lit(x)}, {s32lit(x2)}); x {op}= ivec2({s32lit(y)}, {s32lit(y2)}); '
+            f'int v = x.x + x.y;\n  ' + corpus.INT_ENCODE)
+    if rng.randrange(2):
+        return corpus.edge_request(False,
+            f'int v = 0; for (int i = 0; i < 1; i++) {{ int la = {s32lit(x)}; int lb = {s32lit(y)}; v = la {op} lb; }}\n  '
+            + corpus.INT_ENCODE)
+    return corpus.edge_request(False, f'int v = ({s32lit(x)} {op} {s32lit(y)}) + (7 / 1);\n  ' + corpus.INT_ENCODE)
+
+
+def near_float_case(rng: random.Random) -> bytes:
+    min_normal = '1.17549435e-38'
+    kind = rng.randrange(4)
+    if kind == 0:
+        body = (f'float y = 0.0; for (float z = {min_normal}; z < 3.5e-38; z += {min_normal}) {{ '
+                'y = z * 1.0e38; } colorOut = vec4(y / 255.0, 0.0, 0.0, 1.0);')
+        return corpus.edge_request(False, body)
+    if kind == 1:
+        body = (f'int n = 0; for (float z = {min_normal}; z > 0.0; z -= {min_normal}) {{ n++; }} '
+                'colorOut = vec4(float(n) / 8.0, 0.0, 0.0, 1.0);')
+        return corpus.edge_request(False, body)
+    vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in float a_val;
+out float v_val;
+void main() {{ v_val = a_val; gl_Position = vec4(a_pos, 0.0, 1.0); }}'''
+    body = rng.choice([
+        'colorOut = vec4(v_val * 1.0e38 / 255.0, 0.0, 0.0, 1.0);',
+        'colorOut = vec4((v_val > 0.0) ? 1.0 : 0.0, 0.0, 0.0, 1.0);',
+    ])
+    fs = f'''#version 300 es
+precision highp float;
+in float v_val;
+out vec4 colorOut;
+void main() {{ {body} }}'''
+    sign = 1.0 if rng.randrange(2) == 0 else -1.0
+    val = sign * 1.17549435e-38
+    buffer = struct.pack('<3f', -1.0, -1.0, val) + struct.pack('<3f', 3.0, -1.0, val) + struct.pack('<3f', -1.0, 3.0, val)
+    return corpus.make_request([0, 0, 16, 16], [17, 34, 51, 68], 4, 1, 3, 0, [],
+                               [(0, 2, 12, 0, 0), (1, 1, 12, 8, 0)], buffer, '', vs, fs)
+
+
 def edge_case(rng: random.Random) -> bytes:
     int_ops = ['/', '%', '<<', '>>']
     op = rng.choice(int_ops)
@@ -362,7 +451,7 @@ def edge_case(rng: random.Random) -> bytes:
         return 'uniform int u_a;\nuniform int u_b;'
     def uniform_spec():
         return f'i1:u_a={x};i1:u_b={y}'
-    kind = rng.randrange(10)
+    kind = rng.randrange(18)
     if kind == 0:
         return corpus.edge_request(False, corpus.full_int_encode(f'{s32lit(x)} {op} {s32lit(y)}'))
     if kind == 1:
@@ -399,10 +488,67 @@ out vec4 colorOut;
 int f(int a, int b) {{ return a {op} b; }}
 void main() {{ int v=f({s32lit(x)}, {s32lit(y)}); {corpus.INT_ENCODE} }}'''
         return corpus.shader_request(False, corpus.simple_vertex(False), fs)
+    if kind == 9:
+        return corpus.edge_request(False, encoded(
+            f'int v = true ? 3 : ({s32lit(x)} {op} {s32lit(y)});'))
+    if kind == 10:
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+int dead() {{ return {s32lit(x)} {op} {s32lit(y)}; }}
+void main() {{ colorOut = vec4(1.0, 0.0, 0.0, 1.0); }}'''
+        return corpus.shader_request(False, corpus.simple_vertex(False), fs)
+    if kind in (11, 12, 13):
+        if kind == 11:
+            value = rng.choice(['NaN', 'Infinity'])
+            vs = '''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+uniform vec4 u;
+void main() { gl_Position = vec4(a_pos + u.xy, 0.0, 1.0); }'''
+            fs = '#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main() { colorOut = vec4(0.0, 1.0, 0.0, 1.0); }'
+            return corpus.make_request(
+                [0, 0, 16, 16], [17, 34, 51, 68], 4, 1, 6, 0, [], [(0, 2, 8, 0, 0)],
+                struct.pack('<12f', -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0),
+                f'f4:u={value},0.0,0.0,0.0', vs, fs)
+        if kind == 12:
+            value = rng.choice([float('nan'), float('inf'), float('-inf')])
+            buffer = struct.pack('<6f', value, -1.0, 3.0, -1.0, -1.0, 3.0)
+            return corpus.make_request([0, 0, 16, 16], [17, 34, 51, 68], 4, 1, 3, 0, [],
+                                       [(0, 2, 8, 0, 0)], buffer, '', corpus.simple_vertex(False),
+                                       '#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main() { colorOut = vec4(0.0, 1.0, 0.0, 1.0); }')
+        forms = [
+            ('uniform int u;', 'colorOut = vec4(float(u), 0.0, 0.0, 1.0);', 'f1:u=1'),
+            ('uniform float u;', 'colorOut = vec4(u, 0.0, 0.0, 1.0);', 'i1:u=1'),
+            ('uniform vec2 u;', 'colorOut = vec4(u, 0.0, 1.0);', 'f4:u=1,2,3,4'),
+            ('uniform vec4 u;', 'colorOut = u;', 'm2:u=1,0,0,1'),
+        ]
+        extra, body, spec = rng.choice(forms)
+        fs = f'''#version 300 es
+precision highp float;
+{extra}
+out vec4 colorOut;
+void main() {{ {body} }}'''
+        return corpus.shader_request(False, corpus.simple_vertex(False), fs, spec)
+    if kind in (14, 15):
+        fs = '#version 300 es\nprecision highp float;\nout vec4 colorOut;\n'
+        if kind == 14:
+            fs += '/* comment \\\n   continued */\n'
+        else:
+            fs += '// first \\\n// second\n'
+        fs += 'void main() { colorOut = vec4(0.25, 0.5, 0.75, 1.0); }'
+        return corpus.shader_request(False, corpus.simple_vertex(False), fs)
+    if kind == 16:
+        body = rng.choice([
+            'int x = 1; x <<= 32; int v = x;',
+            'int x = 1; x /= 0; int v = x;',
+            'int x = 7; x %= (-4); int v = x;',
+        ])
+        return corpus.edge_request(False, body + '\n  ' + corpus.INT_ENCODE)
     if rng.randrange(2):
         return corpus.edge_request(False, encoded(
             f'int v=0; for (int i=0; i<1; i++) {{ int la={s32lit(x)}; int lb={s32lit(y)}; v=la {op} lb; }}'))
-    float_kind = rng.randrange(5)
+    float_kind = rng.randrange(9)
     if float_kind == 0:
         bits = rng.choice([bytes([0x01, 0x00, 0x00, 0x00]), bytes([0x01, 0x00, 0x00, 0x80]),
                            bytes([0x02, 0x00, 0x00, 0x00]), bytes([0x02, 0x00, 0x00, 0x80])])
@@ -416,9 +562,64 @@ void main() {{ int v=f({s32lit(x)}, {s32lit(y)}); {corpus.INT_ENCODE} }}'''
     if float_kind == 3:
         return corpus.edge_request(False,
             'float x = 1.0 / 3.4028234663852886e38; colorOut = vec4(x, 0.0, 0.0, 1.0);')
-    return corpus.edge_request(False,
-        'float x = 1.0 / u; colorOut = vec4(x, 0.0, 0.0, 1.0);',
-        'uniform float u;', 'f1:u=3.4028234663852886e38')
+    if float_kind == 4:
+        return corpus.edge_request(False,
+            'float x = 1.0 / u; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+            'uniform float u;', 'f1:u=3.4028234663852886e38')
+    if float_kind == 5:
+        loop = rng.choice([
+            'int n = 0; for (float z = 2.0e-38; z > 0.0; z -= 1.5e-38) { n++; } colorOut = vec4(float(n) / 4.0, 0.0, 0.0, 1.0);',
+            'float y = 0.0; for (float z = 2.0e-38; z > 0.0; z -= 1.5e-38) { y = z * 1.0e38; } colorOut = vec4(y / 255.0, 0.0, 0.0, 1.0);',
+            'int n = 0; for (float z = 2.0e-38; z > 0.0; z += u) { n++; } colorOut = vec4(float(n) / 4.0, 0.0, 0.0, 1.0);',
+        ])
+        spec = 'f1:u=-1.5e-38' if 'z += u' in loop else ''
+        extra = 'uniform float u;' if spec else ''
+        return corpus.edge_request(False, loop, extra, spec)
+    if float_kind == 6:
+        min_f = 1.17549435e-38
+        vs = '''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in float a_val;
+out float v_val;
+void main() { v_val = a_val; gl_Position = vec4(a_pos, 0.0, 1.0); }'''
+        body = rng.choice([
+            'colorOut = vec4((v_val > 0.0) ? 1.0 : 0.0, (v_val < 0.0) ? 1.0 : 0.0, (v_val == 0.0) ? 1.0 : 0.0, 1.0);',
+            'colorOut = vec4(v_val * 1.0e38 / 255.0, 0.0, 0.0, 1.0);',
+        ])
+        fs = f'''#version 300 es
+precision highp float;
+in float v_val;
+out vec4 colorOut;
+void main() {{ {body} }}'''
+        buffer = struct.pack('<3f', -1.0, -1.0, min_f) + struct.pack('<3f', 3.0, -1.0, -min_f) + struct.pack('<3f', -1.0, 3.0, min_f)
+        return corpus.make_request([0, 0, 16, 16], [9, 9, 9, 255], 4, 1, 3, 0, [],
+                                   [(0, 2, 12, 0, 0), (1, 1, 12, 8, 0)], buffer, '', vs, fs)
+    if float_kind == 7:
+        body = rng.choice([
+            'float x = u / 2.0; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+            'float x = u * 0.75; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+        ])
+        return corpus.edge_request(False, body, 'uniform float u;', 'f1:u=1.17549435e-38')
+    min_f = 1.17549435e-38
+    vs = '''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in float a_val;
+out vec4 v_color;
+void main() {
+  float x = a_val * 0.5;
+  v_color = vec4(x * 1.0e38, 0.0, 0.0, 1.0);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}'''
+    fs = '''#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 colorOut;
+void main() { colorOut = v_color; }'''
+    buffer = struct.pack('<3f', -1.0, -1.0, min_f) + struct.pack('<3f', 3.0, -1.0, min_f) + struct.pack('<3f', -1.0, 3.0, min_f)
+    return corpus.make_request([0, 0, 16, 16], [17, 34, 51, 68], 4, 1, 3, 0, [],
+                               [(0, 2, 12, 0, 0), (1, 1, 12, 8, 0)], buffer, '', vs, fs)
 
 
 def run_loop(seed: int, cases: int, rng: random.Random, normal, edge) -> None:
@@ -442,9 +643,10 @@ def run_loop(seed: int, cases: int, rng: random.Random, normal, edge) -> None:
             if rng.randrange(100) < 15:
                 record = edge(rng)
                 fuzzdriver.preserve(record, saved)
+                expected = oracle.ask(record)
                 actual = candidate.ask(record)
-                if actual != b'\x00':
-                    failure = f'declared refusal returned {actual.hex()}'
+                if expected != b'\x00' or actual != b'\x00':
+                    failure = f'declared refusal returned oracle={expected[:33].hex()} candidate={actual[:33].hex()}'
                     break
             else:
                 record = normal(rng)
@@ -490,14 +692,18 @@ def main() -> None:
 
     def generate_normal(r: random.Random) -> bytes:
         roll = r.randrange(100)
-        if roll < 30:
+        if roll < 25:
             return corpus.generate(r, False)
+        if roll < 45:
+            return boundary_case(r)
         if roll < 55:
+            return near_float_case(r)
+        if roll < 70:
             request = build_mutable_request(r)
             fields = parse_wire(request)
             mutate_request(r, fields)
             return fields_to_wire(fields)
-        if roll < 80:
+        if roll < 85:
             template = 9 if r.randrange(2) == 0 else None
             request = build_mutable_request(r, template)
             fields = parse_wire(request)

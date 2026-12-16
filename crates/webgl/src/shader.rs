@@ -89,7 +89,8 @@ impl SetCost {
 }
 
 enum Op {
-    Set(usize, Eval, SetCost, u8),
+    Set(usize, Eval, SetCost),
+    SetFloat(usize, Eval, SetCost),
     CheckedSet(usize, CheckedEval, SetCost),
     Charge(usize),
     Zero { dst: usize, count: usize },
@@ -235,6 +236,7 @@ fn execute<'a>(
     dirty: &mut Dirty,
     texture: &Units,
     budget: &mut usize,
+    float_seam: bool,
 ) -> Flow {
     let mut frames: Vec<ExecFrame<'a>> = Vec::new();
     let mut depth = 0usize;
@@ -251,16 +253,24 @@ fn execute<'a>(
                 let op = &cur_code[cur_pc];
                 cur_pc += 1;
                 match op {
-                    Op::Set(slot, eval, cost, check) => {
+                    Op::Set(slot, eval, cost) => {
+                        if !charge_work(budget, cost.runtime(values, texture)) {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        if *slot < values.len() {
+                            values[*slot] = eval(values, texture);
+                            dirty.mark_slot(*slot);
+                        }
+                    }
+                    Op::SetFloat(slot, eval, cost) => {
                         if !charge_work(budget, cost.runtime(values, texture)) {
                             flow = Flow::Exhausted;
                             break;
                         }
                         if *slot < values.len() {
                             let value = eval(values, texture);
-                            if *check > 0
-                                && value[..usize::from(*check)].iter().any(|v| v.is_subnormal())
-                            {
+                            if float_seam && value.iter().any(|v| v.is_subnormal()) {
                                 flow = Flow::Exhausted;
                                 break;
                             }
@@ -560,7 +570,7 @@ fn sequence_work(code: &[Op], functions: &[Vec<Op>], memo: &mut [Option<Option<S
     let mut may_discard = false;
     for op in code {
         let work = match op {
-            Op::Set(_, _, cost, _) | Op::CheckedSet(_, _, cost) => StaticWork {
+            Op::Set(_, _, cost) | Op::SetFloat(_, _, cost) | Op::CheckedSet(_, _, cost) => StaticWork {
                 min: cost.min_work(),
                 always_flows: true,
                 may_break: false,
@@ -698,6 +708,7 @@ struct Stage {
     used_globals: HashSet<String>,
     invariant_position: bool,
     invariant_frag_coord: bool,
+    float_seam: bool,
     code: Vec<Op>,
     functions: Vec<Vec<Op>>,
     values: Vec<Value>,
@@ -739,12 +750,23 @@ impl Stage {
     }
 
     fn run(&mut self, texture: &Units, budget: &mut usize) -> RunOutcome {
-        match execute(&self.code, &self.functions, &mut self.values, &mut self.dirty, texture, budget) {
-            Flow::Next | Flow::Return => RunOutcome::Output(*self.values[self.output].first_chunk().unwrap()),
+        match execute(&self.code, &self.functions, &mut self.values, &mut self.dirty, texture, budget, self.float_seam) {
+            Flow::Next | Flow::Return => {
+                let output = *self.values[self.output].first_chunk().unwrap();
+                if self.float_seam && output.iter().any(|value| value.is_subnormal()) {
+                    RunOutcome::Exhausted
+                } else {
+                    RunOutcome::Output(output)
+                }
+            }
             Flow::Exhausted => RunOutcome::Exhausted,
             Flow::Discard | Flow::Break | Flow::Continue => RunOutcome::Discard,
         }
     }
+}
+
+pub(in crate::shader) fn is_float_type(ty: BaseType) -> bool {
+    matches!(ty, BaseType::Float | BaseType::Vec(_) | BaseType::Mat(_))
 }
 
 pub(super) fn lanes(n: usize, f: impl Fn(usize) -> f32) -> Value {
@@ -897,7 +919,7 @@ pub struct Program {
     vertex: Stage,
     fragment: Stage,
     active_attributes: Vec<ActiveAttribute>,
-    varyings: Vec<(usize, usize, usize)>,
+    varyings: Vec<(usize, usize, usize, bool)>,
     attrib_locations: [Option<String>; 16],
     vertex_attributes: Option<Vec<(usize, usize, BaseType)>>,
     vertex_point_size_slot: Option<usize>,
@@ -1040,11 +1062,19 @@ impl Program {
             if let BaseType::Mat(n) = ty {
                 for column in 0..n {
                     let src = locations.get(loc + column).copied().unwrap_or(default);
+                    if stage.float_seam && src[..n].iter().any(|value| value.is_subnormal()) {
+                        self.draw_exhausted = true;
+                        return None;
+                    }
                     stage.values[slot][column * n..(column + 1) * n].copy_from_slice(&src[..n]);
                 }
             } else {
                 let src = locations.get(loc).copied().unwrap_or(default);
                 let n = ty.components().min(4);
+                if stage.float_seam && is_float_type(ty) && src[..n].iter().any(|value| value.is_subnormal()) {
+                    self.draw_exhausted = true;
+                    return None;
+                }
                 stage.values[slot][..n].copy_from_slice(&src[..n]);
             }
             stage.dirty.mark_slot(slot);
@@ -1058,17 +1088,26 @@ impl Program {
             }
         };
         let varying_work = self.varyings.iter()
-            .map(|&(_, _, len)| len.saturating_mul(VARYING_COMPONENT_WORK))
+            .map(|&(_, _, len, _)| len.saturating_mul(VARYING_COMPONENT_WORK))
             .sum::<usize>();
         if varying_work > 0 && !charge_work(&mut self.draw_budget, varying_work) {
             self.draw_exhausted = true;
             return None;
         }
         let mut data = Vec::new();
-        for &(src, _, len) in &self.varyings {
-            data.extend_from_slice(&stage.values[src][..len]);
+        for &(src, _, len, is_float) in &self.varyings {
+            let values = &stage.values[src][..len];
+            if stage.float_seam && is_float && values.iter().any(|value| value.is_subnormal()) {
+                self.draw_exhausted = true;
+                return None;
+            }
+            data.extend_from_slice(values);
         }
         let size = self.vertex_point_size_slot.map_or(1., |slot| stage.values[slot][0]);
+        if stage.float_seam && (size.is_subnormal() || position.iter().any(|value| value.is_subnormal())) {
+            self.draw_exhausted = true;
+            return None;
+        }
         Some((position, data, size))
     }
 
@@ -1152,6 +1191,9 @@ impl Program {
                     stage.values[slot][i] = lane;
                 }
             } else {
+                if stage.float_seam && data.iter().any(|value| value.is_subnormal()) {
+                    return None;
+                }
                 stage.initial_values[slot][..data.len()].copy_from_slice(data);
                 stage.values[slot][..data.len()].copy_from_slice(data);
             }
@@ -1174,6 +1216,9 @@ impl Program {
                     stage.values[slot][i] = lane;
                 }
             } else {
+                if stage.float_seam && data.iter().any(|value| value.is_subnormal()) {
+                    return None;
+                }
                 stage.initial_values[slot][..data.len()].copy_from_slice(data);
                 stage.values[slot][..data.len()].copy_from_slice(data);
             }
@@ -1185,6 +1230,9 @@ impl Program {
     pub fn uniform_matrix2(&mut self, name: &str, data: &[f32]) -> Option<()> {
         self.update_uniform(name, |stage, slot, ty| {
             if ty != BaseType::Mat(2) || data.len() != 4 {
+                return None;
+            }
+            if stage.float_seam && data.iter().any(|value| value.is_subnormal()) {
                 return None;
             }
             stage.initial_values[slot][..4].copy_from_slice(data);
@@ -1259,6 +1307,10 @@ impl Program {
                 return None;
             }
             let slot = attr.slot?;
+            if stage.float_seam && is_float_type(attr.ty) && values.iter().any(|value| value.is_subnormal()) {
+                self.draw_exhausted = true;
+                return None;
+            }
             stage.values[slot][..values.len()].copy_from_slice(values);
             stage.dirty.mark_slot(slot);
         }
@@ -1271,17 +1323,26 @@ impl Program {
             }
         };
         let varying_work = self.varyings.iter()
-            .map(|&(_, _, len)| len.saturating_mul(VARYING_COMPONENT_WORK))
+            .map(|&(_, _, len, _)| len.saturating_mul(VARYING_COMPONENT_WORK))
             .sum::<usize>();
         if varying_work > 0 && !charge_work(&mut self.draw_budget, varying_work) {
             self.draw_exhausted = true;
             return None;
         }
         let mut data = Vec::new();
-        for &(src, _, len) in &self.varyings {
-            data.extend_from_slice(&stage.values[src][..len]);
+        for &(src, _, len, is_float) in &self.varyings {
+            let values = &stage.values[src][..len];
+            if stage.float_seam && is_float && values.iter().any(|value| value.is_subnormal()) {
+                self.draw_exhausted = true;
+                return None;
+            }
+            data.extend_from_slice(values);
         }
         let size = self.vertex_point_size_slot.map_or(1., |slot| stage.values[slot][0]);
+        if stage.float_seam && (size.is_subnormal() || position.iter().any(|value| value.is_subnormal())) {
+            self.draw_exhausted = true;
+            return None;
+        }
         Some((position, data, size))
     }
 
@@ -1320,13 +1381,18 @@ impl Program {
             + front_facing_slot.is_some() as usize
             + point_coord_slot.is_some() as usize
             + self.varyings.iter()
-                .map(|&(_, _, len)| len.saturating_mul(VARYING_COMPONENT_WORK))
+                .map(|&(_, _, len, _)| len.saturating_mul(VARYING_COMPONENT_WORK))
                 .sum::<usize>();
         if input_work > 0 && !charge_work(&mut self.draw_budget, input_work) {
             self.draw_exhausted = true;
             return None;
         }
+        let float_seam = self.fragment.float_seam;
         if let Some(slot) = frag_coord_slot {
+            if float_seam && frag_coord.iter().any(|value| value.is_subnormal()) {
+                self.draw_exhausted = true;
+                return None;
+            }
             self.fragment.values[slot][..4].copy_from_slice(&frag_coord);
             self.fragment.dirty.mark_slot(slot);
         }
@@ -1335,14 +1401,27 @@ impl Program {
             self.fragment.dirty.mark_slot(slot);
         }
         if let Some(slot) = point_coord_slot {
+            if float_seam && point_coord.iter().any(|value| value.is_subnormal()) {
+                self.draw_exhausted = true;
+                return None;
+            }
             self.fragment.values[slot][..2].copy_from_slice(&point_coord);
             self.fragment.dirty.mark_slot(slot);
         }
-        for &(_, dst, len) in &self.varyings {
+        let mut varying_subnormal = false;
+        for &(_, dst, len, is_float) in &self.varyings {
             for value in &mut self.fragment.values[dst][..len] {
-                *value = inputs.next().expect("linked varying component");
+                let input = inputs.next().expect("linked varying component");
+                if float_seam && is_float && input.is_subnormal() {
+                    varying_subnormal = true;
+                }
+                *value = input;
             }
             self.fragment.dirty.mark_slot(dst);
+        }
+        if varying_subnormal {
+            self.draw_exhausted = true;
+            return None;
         }
         let result = match self.fragment.run(texture, &mut self.draw_budget) {
             RunOutcome::Output(color) => Some(color),
