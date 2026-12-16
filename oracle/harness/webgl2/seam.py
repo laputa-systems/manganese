@@ -590,7 +590,7 @@ def apply_unary(op, val):
     raise Unknown(op)
 
 
-def candidate_reciprocal(value: float) -> float:
+def candidate_reciprocal(value: float) -> float | None:
     value = f32(value)
     if value == 0.0:
         return None
@@ -3271,7 +3271,7 @@ class Interpreter:
                 raise InvalidProgram('index base')
             if base.ty.startswith('vec') or base.ty.startswith('ivec') or base.ty.startswith('bvec'):
                 if i < 0 or i >= len(base.data):
-                    raise InvalidProgram('vec index')
+                    i = max(0, min(len(base.data) - 1, i))
                 def getter():
                     return make_scalar(base_kind(base.ty), base_ref.get().data[i])
                 def setter(v):
@@ -3283,7 +3283,7 @@ class Interpreter:
             if base.ty.startswith('mat'):
                 n = int(base.ty[3:])
                 if i < 0 or i >= n:
-                    raise InvalidProgram('mat index')
+                    i = max(0, min(n - 1, i))
                 def getter():
                     cur = base_ref.get()
                     return make_vec('float', n, cur.data[i * n:(i + 1) * n])
@@ -3500,12 +3500,24 @@ class Interpreter:
                     raise InvalidProgram('array index unknown')
                 i = int(idx.data[0])
                 if i < 0 or i >= len(base.items):
-                    raise InvalidProgram('array index')
+                    i = max(0, min(len(base.items) - 1, i))
                 return with_const(base.items[i], False)
-            try:
-                result = apply_index(base, idx, self.structs)
-            except Unknown as error:
-                raise InvalidProgram(str(error))
+            if is_unknown(base) or is_unknown(idx):
+                raise InvalidProgram('index unknown')
+            if isinstance(base, Val) and base.ty.startswith('mat'):
+                n = int(base.ty[3:])
+                col = max(0, min(n - 1, int(idx.data[0])))
+                result = make_vec('float', n, base.data[col * n:(col + 1) * n])
+            elif isinstance(base, Val) and (
+                base.ty.startswith('vec') or base.ty.startswith('ivec') or base.ty.startswith('bvec')
+            ):
+                i = max(0, min(len(base.data) - 1, int(idx.data[0])))
+                result = make_scalar(base_kind(base.ty), base.data[i])
+            else:
+                try:
+                    result = apply_index(base, idx, self.structs)
+                except Unknown as error:
+                    raise InvalidProgram(str(error))
             return with_const(result, getattr(base, 'const', False) and getattr(idx, 'const', False))
         raise SeamUnsupported('expression ' + kind)
 

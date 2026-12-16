@@ -653,6 +653,25 @@ void main() { gl_Position = vec4(loopy(), a_pos.y, 0.0, 1.0); }"""
         check(peers, 'nonfinite-clip-overflow-loop-refusal', payload25, bytes([0]))
         readbacks += 1
 
+        vs26 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+uniform float ua[3];
+uniform int ui;
+out float v_val;
+void main() { v_val = ua[ui]; gl_Position = vec4(a_pos, 0.0, 1.0); }"""
+        fs26 = """#version 300 es
+precision highp float;
+in float v_val;
+out vec4 colorOut;
+void main() { colorOut = vec4(v_val, 0.0, 0.0, 1.0); }"""
+        payload26 = request([0, 0, 16, 16], [0, 0, 0, 0], 4, 1, 3, 0,
+                            [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), 'i1:ui=5', vs26, fs26)
+        check(peers, 'vertex-uniform-array-index-clamp', payload26, bytes([1]) + bytes([0, 0, 0, 255]) * 256)
+        readbacks += 1
+        pixels += 256
+
     print(f'anchor {readbacks} exact readbacks, {pixels} RGBA pixels')
 
 

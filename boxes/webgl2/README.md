@@ -259,7 +259,8 @@ forms, declared integer, subnormal-result, float-loop-step, varying-
 interpolation, uniform-type-mismatch, non-finite-clip, normal-range subnormal
 fragment and vertex-chain, struct-constructor-subnormal, builtin/overflow/loop
 non-finite clip and comment-continuation refusals, partial out-of-range
-attribute zero-extension and denormal-input refusal: 26 readbacks, 2896 RGBA
+attribute zero-extension, denormal-input refusal and vertex uniform-array index
+clamping: 27 readbacks, 3152 RGBA
 pixels.
 
 ## Reproduction on Threadripper
