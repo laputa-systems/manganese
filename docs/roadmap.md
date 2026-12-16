@@ -4,6 +4,18 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
+- **WebGL2 instanced draws, 2026-12-16.** The [draw box](../boxes/webgl2/README.md)
+  at `d6cdc000` covers VAO layouts, attribute divisors, instance order, indexed
+  restart and exact pixel readback with two fixed shader programs. The
+  [receipt](../boxes/webgl2/acceptance.txt) records 462 seen and 462 holdout
+  replies, a fresh 10,000-case comparison against Hydrogen and the analytic
+  anchor. The 924 goldens remain local to Threadripper. Assembly integration
+  and publication are pending.
+  Keep general ESSL 3.00 translation on `lane/webgl2-s1` separate. Its guard
+  and renderer disagreed on whether to fold a mutable local passed to
+  `sin`, and on signed zero across branches. The draw box exercises the
+  existing WebGL rasterizer without adding a second shader interpreter.
+
 - **Resumed 2026-12-15 (owner).** The owner restarted the campaign on Codex lanes, run by the Stuff fleet coordinator on Threadripper only. Codex's cybersecurity filter refuses crypto and WebGL briefs, so those lanes moved to Antigravity (Gemini 4 Neon Medium) per the fleet routing rule; each lane still gets an independent Opus review before it merges.
   - **`key-encoding-2` landed (merge `07537d77`).** PKCS#8 EC import accepts explicit `SpecifiedECDomain` parameters for P-224, P-256, P-384 and P-521 only when every value matches the named curve (BoringSSL's rule, including generator coordinate zero stripping), parses `ECPrivateKey`'s optional `[0]`/`[1]` fields by exact tag and rejects leftover bytes, and re-exports the named curve OID; SPKI stays named-curve-only. TLS 1.2 and 1.3 send `decode_error` (`net::ERR_SSL_PROTOCOL_ERROR`) before chain verification when the leaf's public key is unparseable (P-224, RSA under 512 bits, X25519), finding the SPKI with a lenient walker like `ssl_cert_skip_to_spki`, so a readable key with a malformed extension still fails as `ERR_CERT_INVALID`. Verified at the merge: `cargo test -p tls-client -p cert-verify -p web-crypto`, `make tls-handshake-ml-dsa-anchor` (114/114), `make box BOX=tls-handshake` (122 seen, 54 holdout), `make box BOX=web-crypto` seen, holdout and fuzz, and `make check lint`. Adding the explicit-key pool changed the sampled PKCS#8 holdout set (seed 80521). One anchor run failed once and passed 114/114 on rerun; watch for a flake.
   - **`ct-expiry` landed (merge `1570671b`; `ac58bff6`, `24c19891`).** The pinned CT log list passed Chromium's 70-day timeliness threshold on 2026-12-14 13:39:47 UTC, and live runs confirmed frozen Hydrogen also reports `certificateTransparencyCompliance: "unknown"` since then, so seven `cdp_delivery` expectations, not the verifier, were wrong. Deterministic fixtures now verify at 2026-12-10 through `CertificatePolicy::with_verification_time` and the `test-support`-only `network_role::serve_with_inherited_trust_anchor_at`; `certificate_transparency_compliance_matches_frozen_navigation` compares both transports with Hydrogen at the real time. The HSTS preload snapshot would have expired the same way on 2027-01-06 20:20:02 UTC: `HstsPreloads::with_pinned_time` pins its deterministic tests, and the live preload comparison and the three TLS witnesses now take their expectation from Hydrogen in the same run. Verified at the lane head: `make assembly A=headless-fetch`, `cargo test -p cert-verify -p tls-client -p net-policy`, `make box BOX=tls-handshake` (122 seen, 54 holdout), the live CT and HSTS comparisons, the three witnesses and `make check lint`.
