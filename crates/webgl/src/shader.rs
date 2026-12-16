@@ -129,6 +129,7 @@ const VERTEX_SETUP_WORK: usize = 1;
 const FRAGMENT_SETUP_WORK: usize = 3;
 const CACHED_FRAGMENT_WORK: usize = 6;
 const ATTRIBUTE_WORK: usize = 1;
+const ATTRIBUTE_SCAN_WORK: usize = 1;
 const VARYING_COMPONENT_WORK: usize = 1;
 const MAX_EXECUTION_DEPTH: usize = 1024;
 const MAX_CALL_DEPTH: usize = 256;
@@ -1179,9 +1180,20 @@ impl Program {
         }
         for (name, var) in &stage.vars {
             if var.storage != Storage::Attribute { continue; }
-            let mut matches = attributes.iter().filter(|(key, _)| *key == name);
-            let (_, values) = matches.next()?;
-            if matches.next().is_some() || values.len() != var.ty.components() { return None; }
+            let mut matched: Option<&[f32]> = None;
+            for &(key, values) in attributes {
+                let scan_work = ATTRIBUTE_SCAN_WORK.saturating_add(key.len());
+                if !charge_work(&mut self.draw_budget, scan_work) {
+                    self.draw_exhausted = true;
+                    return None;
+                }
+                if key == name {
+                    if matched.is_some() { return None; }
+                    matched = Some(values);
+                }
+            }
+            let values = matched?;
+            if values.len() != var.ty.components() { return None; }
             let work = var.ty.attribute_slots().saturating_mul(ATTRIBUTE_WORK);
             if work > 0 && !charge_work(&mut self.draw_budget, work) {
                 self.draw_exhausted = true;
@@ -2187,7 +2199,39 @@ mod tests {
             eprintln!("calibration {label:24} {:8.3} ms", elapsed.as_secs_f64() * 1000.);
             max = max.max(elapsed);
         }
-        eprintln!("calibration max {:8.3} ms", max.as_secs_f64() * 1000.);
+
+        fn time_attribute_scan(label: &str) -> std::time::Duration {
+            let name = "a".repeat(250);
+            let unmatched = format!("{}b", "a".repeat(249));
+            let vertex = format!("attribute vec4 {name};void main(){{gl_Position={name};}}");
+            let fragment = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+            let program = Program::link(&vertex, fragment).unwrap_or_else(|| panic!("{label} failed to link"));
+            let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            let cap = program.draw_budget_cap;
+            assert!(program.vertex_work_bound.is_none_or(|bound| bound <= cap), "{label} vertex preflight");
+            assert!(program.fragment_work_bound.is_none_or(|bound| bound <= cap), "{label} fragment preflight");
+            context.use_program(program);
+            let value = [0., 0., 0., 1.];
+            let mut entries: Vec<(&str, &[f32])> = Vec::with_capacity(1_000_001);
+            entries.push((name.as_str(), &value[..]));
+            entries.extend(std::iter::repeat_n((unmatched.as_str(), &value[..]), 1_000_000));
+            let start = std::time::Instant::now();
+            let result = context.draw_arrays([&entries[..], &entries[..], &entries[..]]);
+            let elapsed = start.elapsed();
+            assert!(result.is_none(), "{label} draw unexpectedly succeeded");
+            assert_eq!(context.program.draw_budget, 0, "{label} did not exhaust runtime budget");
+            assert!(context.program.draw_exhausted(), "{label} draw not marked exhausted");
+            let limit = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(elapsed <= limit, "{label} took {elapsed:?}, limit {limit:?}");
+            elapsed
+        }
+        let elapsed = time_attribute_scan("attribute name scan");
+        eprintln!("calibration {:24} {:8.3} ms", "attribute name scan", elapsed.as_secs_f64() * 1000.);
+        max = max.max(elapsed);
 
         let v15_vs = "attribute vec2 position;attribute vec2 texcoord;varying highp vec2 uv;void main(){uv=texcoord;gl_Position=vec4(position,0.,1.);}";
         let v15_fs = "precision highp float;void main(){float s=0.;for(int i=0;i<64;i++)for(int j=0;j<64;j++)for(int k=0;k<64;k++)s+=1.;gl_FragColor=vec4(s/262144.,0.,0.,1.);}";
@@ -2197,13 +2241,50 @@ mod tests {
         let mut gl = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
         gl.use_program(v15);
         let cap = gl.program.draw_budget_cap;
+        let start = std::time::Instant::now();
         assert!(draw_test_quad(&mut gl).is_some());
+        let elapsed = start.elapsed();
+        let limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::from_millis(200)
+        };
+        assert!(elapsed <= limit, "v15 cached quad took {elapsed:?}, limit {limit:?}");
+        eprintln!("calibration {:24} {:8.3} ms", "v15 cached quad", elapsed.as_secs_f64() * 1000.);
+        max = max.max(elapsed);
         let spent = cap - gl.program.draw_budget;
         eprintln!(
             "v15 spent={spent} budget={MAX_DRAW_WORK} headroom={:.3}x",
             MAX_DRAW_WORK as f64 / spent as f64
         );
         assert!(MAX_DRAW_WORK >= spent * 4, "V15 headroom below 4x: spent {spent} budget {MAX_DRAW_WORK}");
+        eprintln!("calibration max {:8.3} ms", max.as_secs_f64() * 1000.);
+    }
+
+    #[test]
+    fn attribute_name_scan_is_charged_and_duplicates_stay_invalid() {
+        let name = "a".repeat(250);
+        let unmatched = format!("{}b", "a".repeat(249));
+        let vs = format!("attribute vec4 {name};void main(){{gl_Position={name};}}");
+        let fs = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let mut gl = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        gl.use_program(Program::link(&vs, fs).unwrap());
+        let value = [0., 0., 0., 1.];
+        let entries = [(name.as_str(), &value[..]), (unmatched.as_str(), &value[..])];
+        assert!(gl.draw_arrays([&entries[..], &entries[..], &entries[..]]).is_some());
+        gl.clear([7, 8, 9, 10]);
+        let duplicate = [(name.as_str(), &value[..]), (name.as_str(), &value[..])];
+        assert!(gl.draw_arrays([&duplicate[..], &duplicate[..], &duplicate[..]]).is_none());
+        assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), [7, 8, 9, 10].repeat(256));
+        let mut huge: Vec<(&str, &[f32])> = Vec::with_capacity(1_000_001);
+        huge.push((name.as_str(), &value[..]));
+        huge.extend(std::iter::repeat_n((unmatched.as_str(), &value[..]), 1_000_000));
+        let start = std::time::Instant::now();
+        assert!(gl.draw_arrays([&huge[..], &huge[..], &huge[..]]).is_none());
+        assert!(start.elapsed().as_secs_f64() < 1.0, "attribute scan took {:?}", start.elapsed());
+        assert_eq!(gl.program.draw_budget, 0);
+        assert!(gl.program.draw_exhausted());
+        assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), [7, 8, 9, 10].repeat(256));
     }
 
     #[test]
