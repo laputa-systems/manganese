@@ -103,7 +103,12 @@ run_goldens() {
     exec "$runner" "$@"
 }
 case $mode in
-    seen|holdout) run_goldens run "$box" "$mode" ;;
+    seen|holdout)
+        if [ "$box" = webgl ]; then
+            python3 -B oracle/harness/webgl/browser.py python3 -B oracle/harness/webgl/diagnostics.py "$mode"
+        fi
+        run_goldens run "$box" "$mode"
+        ;;
     fuzz)
         if [ "${INJECT:-0}" = 1 ]; then
             [ "$box" = selftest ] || { echo "INJECT is only supported for selftest" >&2; exit 2; }

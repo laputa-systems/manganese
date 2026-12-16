@@ -3730,3 +3730,12 @@ against a frozen guest with loopback access. The local origin serves one HTML do
 The probe checks that the new loader emits init, DOMContentLoaded and load for the
 original frame. Enabling lifecycle events twice after load replays the same stored
 timestamps. Live and replayed DOMContentLoaded timestamps can differ.
+
+### WebGL ESSL validation
+
+The `webgl` box diagnostic surface (MGB1 prefix `252`) compares vertex compile,
+fragment compile and program link status, `getError`, and exact UTF-8 info log
+text against frozen Hydrogen with ANGLE SwiftShader. Its scope is single-error
+sources: multi-error diagnostic recovery and ordering are outside the box
+contract. Seen, holdout and fuzz diagnostic inputs stay within single-error
+sources.

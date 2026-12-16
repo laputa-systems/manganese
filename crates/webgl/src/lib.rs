@@ -2,6 +2,12 @@
 
 //! Single-sample WebGL1 RGBA8 context with bounded ESSL 1.00 shaders.
 //!
+//! Each draw runs under a per-draw budget of 6,000,000 weighted work units;
+//! V15's cached full-screen quad costs 1,342,668 units. A draw that exhausts
+//! the budget is rolled back atomically. A shader whose uncached per-fragment
+//! work exceeds the budget fails atomically with status only, a deliberate
+//! divergence from Hydrogen, whose SwiftShader backend has no such budget.
+//!
 //! ```
 //! use webgl::{Context, Texture};
 //! # fn example() -> Option<()> {
@@ -14,6 +20,7 @@
 //! # assert!(example().is_some());
 //! ```
 
+mod essl;
 mod output;
 mod shader;
 #[doc(inline)]
@@ -93,6 +100,13 @@ impl Texture {
         Some(())
     }
 
+    pub(crate) fn filter_taps(&self) -> usize {
+        match self.filter {
+            Filter::Nearest => 1,
+            Filter::Linear => 4,
+        }
+    }
+
     fn texel(&self, x: i32, y: i32) -> Pixel {
         let x = self.wrap[0].index(x, self.width);
         let y = self.wrap[1].index(y, self.height);
@@ -146,6 +160,17 @@ fn reciprocal(w: f32) -> f32 {
 }
 
 const SUBPIXELS: i32 = 16;
+const INDEX_FETCH_WORK: usize = 1;
+const INDEX_TABLE_WORK: usize = 1;
+const VERTEX_STORE_WORK: usize = 4;
+const LOCATION_TABLE_WORK: usize = 16;
+const LOCATION_ENTRY_WORK: usize = 5;
+const PRIMITIVE_WORK: usize = 8;
+const CLIP_BASE_WORK: usize = 16;
+const CLIP_VERTEX_WORK: usize = 2;
+const PLANE_SETUP_WORK: usize = 16;
+const PLANE_VARYING_WORK: usize = 4;
+const COVERAGE_WORK: usize = 2;
 
 fn project([x,y,_,w]: [f32; 4]) -> [i32; 2] {
     [x,y].map(|v| ((7.5 + v*reciprocal(w)*8.)*SUBPIXELS as f32).round_ties_even() as i32)
@@ -241,12 +266,13 @@ impl Plane {
         Self { origin: p[a], coefficients, depth }
     }
 
-    fn at(&self, center: [i32; 2]) -> (f32, impl Iterator<Item=f32> + '_) {
+    fn at(&self, center: [i32; 2]) -> (f32, f32, impl Iterator<Item=f32> + '_) {
         let x = center[0].wrapping_sub(self.origin[0]) as f32 / SUBPIXELS as f32;
         let y = center[1].wrapping_sub(self.origin[1]) as f32 / SUBPIXELS as f32;
         let eval = move |&[a,b,c]: &[f32;3]| x*a + (c+y*b);
-        let rhw = eval(&self.coefficients[0]).recip();
-        (eval(&self.depth), self.coefficients[1..].iter().map(move |v| eval(v)*rhw))
+        let rhw_inv = eval(&self.coefficients[0]);
+        let rhw = rhw_inv.recip();
+        (eval(&self.depth), rhw_inv, self.coefficients[1..].iter().map(move |v| eval(v)*rhw))
     }
 }
 
@@ -327,69 +353,166 @@ impl Context {
         self.draw_primitives(Primitive::Triangles, &attributes)
     }
 
+    fn atomic_draw(&mut self, draw: impl FnOnce(&mut Self) -> Option<()>) -> Option<()> {
+        let pixels = self.pixels;
+        let depth = self.depth;
+        let result = draw(self);
+        if result.is_none() {
+            self.pixels = pixels;
+            self.depth = depth;
+        }
+        result
+    }
+
     /// Validate all vertices before assembling non-indexed primitives in input order.
     pub fn draw_primitives(&mut self, mode: Primitive, attributes: &[&[(&str, &[f32])]]) -> Option<()> {
-        let vertices: Vec<_> = attributes.iter().map(|inputs| self.vertex(inputs)).collect::<Option<_>>()?;
-        let indices: Vec<_> = (0..vertices.len()).collect();
-        self.assemble(mode, &indices, |i| &vertices[i]);
-        Some(())
+        self.atomic_draw(|gl| {
+            gl.program.begin_draw();
+            let mut vertices = Vec::new();
+            for inputs in attributes {
+                if !gl.program.charge_draw_work(VERTEX_STORE_WORK) {
+                    return None;
+                }
+                vertices.push(gl.vertex(inputs)?);
+            }
+            gl.assemble(mode, vertices.len(), |i| i, |i| &vertices[i]);
+            (!gl.program.draw_exhausted()).then_some(())
+        })
     }
 
     /// Draw indexed primitives with the same position and texcoord mapping as
     /// draw_triangle. Validate the entire element array before writing pixels.
     pub fn draw_elements(&mut self, mode: Primitive, points: &[[u8; 2]], flip: [bool; 2],
                          elements: Elements<'_>) -> Option<()> {
-        let indices: Vec<usize> = match elements {
-            Elements::Bytes(bytes) => bytes.iter().copied().map(usize::from).collect(),
-            Elements::Shorts(words) => words.iter().copied().map(usize::from).collect(),
-        };
-        let Some(&last) = indices.iter().max() else { return Some(()) };
-        if last >= points.len() { return None; }
-        let mut vertices = Vec::with_capacity(last+1);
-        vertices.resize_with(last+1, || None);
-        for &index in &indices {
-            if vertices[index].is_some() { continue; }
-            let point = points[index];
-            let (position, uv) = attributes(point, flip)?;
-            vertices[index] = Some(self.vertex(&[("position", &position), ("texcoord", &uv)])?);
-        }
-        self.assemble(mode, &indices, |i| vertices[i].as_ref().expect("validated element"));
-        Some(())
+        self.atomic_draw(|gl| {
+            gl.program.begin_draw();
+            let count = match elements {
+                Elements::Bytes(bytes) => bytes.len(),
+                Elements::Shorts(words) => words.len(),
+            };
+            if count > 0 && !gl.program.charge_draw_work(count.saturating_mul(INDEX_FETCH_WORK)) {
+                return None;
+            }
+            let indices: Vec<usize> = match elements {
+                Elements::Bytes(bytes) => bytes.iter().copied().map(usize::from).collect(),
+                Elements::Shorts(words) => words.iter().copied().map(usize::from).collect(),
+            };
+            let Some(&last) = indices.iter().max() else { return Some(()) };
+            if last >= points.len() { return None; }
+            if !gl.program.charge_draw_work(last.saturating_add(1).saturating_mul(INDEX_TABLE_WORK)) {
+                return None;
+            }
+            let mut vertices: Vec<Option<Vertex>> = Vec::with_capacity(last + 1);
+            vertices.resize_with(last + 1, || None);
+            for &index in &indices {
+                if vertices[index].is_some() { continue; }
+                let point = points[index];
+                let (position, uv) = attributes(point, flip)?;
+                vertices[index] = Some(gl.vertex(&[("position", &position), ("texcoord", &uv)])?);
+            }
+            gl.assemble(mode, indices.len(), |i| indices[i], |i| vertices[i].as_ref().expect("validated element"));
+            (!gl.program.draw_exhausted()).then_some(())
+        })
     }
 
-    fn assemble<'a>(&mut self, mode: Primitive, indices: &[usize], get: impl Fn(usize) -> &'a Vertex + Copy) {
+    fn assemble<'a>(
+        &mut self,
+        mode: Primitive,
+        count: usize,
+        index: impl Fn(usize) -> usize + Copy,
+        get: impl Fn(usize) -> &'a Vertex + Copy,
+    ) {
         let mut draw = |order: [usize; 3]| {
-            self.rasterize(order.map(get));
+            if self.program.charge_draw_work(PRIMITIVE_WORK) {
+                self.rasterize(order.map(get));
+                true
+            } else {
+                false
+            }
         };
         match mode {
             Primitive::Points => {
-                for &i in indices { self.point(get(i)); }
+                for i in 0..count {
+                    if !self.program.charge_draw_work(PRIMITIVE_WORK) { break; }
+                    self.point(get(index(i)));
+                }
             }
             Primitive::Lines => {
-                for &[a,b] in indices.as_chunks::<2>().0 { self.line(get(a), get(b)); }
+                for start in (0..count).step_by(2) {
+                    if start + 1 >= count { break; }
+                    if !self.program.charge_draw_work(PRIMITIVE_WORK) { break; }
+                    self.line(get(index(start)), get(index(start+1)));
+                }
             }
             Primitive::LineStrip | Primitive::LineLoop => {
-                for &[a,b] in indices.array_windows::<2>() { self.line(get(a), get(b)); }
-                if mode == Primitive::LineLoop && indices.len() > 1 {
-                    self.line(get(indices[indices.len()-1]), get(indices[0]));
+                for start in 0..count.saturating_sub(1) {
+                    if !self.program.charge_draw_work(PRIMITIVE_WORK) { break; }
+                    self.line(get(index(start)), get(index(start+1)));
+                }
+                if mode == Primitive::LineLoop && count > 1 {
+                    if self.program.charge_draw_work(PRIMITIVE_WORK) {
+                        self.line(get(index(count-1)), get(index(0)));
+                    }
                 }
             }
             Primitive::Triangles => {
-                for &triangle in indices.as_chunks::<3>().0 { draw(triangle); }
+                for start in (0..count).step_by(3) {
+                    if start + 2 >= count { break; }
+                    if !draw([index(start), index(start+1), index(start+2)]) { break; }
+                }
             }
             Primitive::TriangleStrip => {
-                for (i, triple) in indices.array_windows::<3>().enumerate() {
-                    draw([triple[i%2], triple[1-i%2], triple[2]]);
+                for i in 0..count.saturating_sub(2) {
+                    let triple = [index(i), index(i+1), index(i+2)];
+                    if !draw([triple[i%2], triple[1-i%2], triple[2]]) { break; }
                 }
             }
             Primitive::TriangleFan => {
-                for &[a,b] in indices[1..].array_windows::<2>() { draw([indices[0],a,b]); }
+                if count > 0 {
+                    let first = index(0);
+                    for start in 1..count.saturating_sub(1) {
+                        if !draw([first, index(start), index(start+1)]) { break; }
+                    }
+                }
             }
         }
     }
 
+    /// Validate all vertices before assembling location-indexed non-indexed primitives.
+    pub fn draw_primitives_by_location(&mut self, mode: Primitive, attributes: &[&[(usize, &[f32])]]) -> Option<()> {
+        self.atomic_draw(|gl| {
+            gl.program.begin_draw();
+            let mut vertices = Vec::new();
+            for inputs in attributes {
+                if !gl.program.charge_draw_work(LOCATION_TABLE_WORK) {
+                    return None;
+                }
+                let mut locations = [[0., 0., 0., 1.]; 16];
+                let mut seen = 0u16;
+                for &(location, values) in *inputs {
+                    if !gl.program.charge_draw_work(LOCATION_ENTRY_WORK) {
+                        return None;
+                    }
+                    if location >= 16 || values.len() > 4 || seen & (1 << location) != 0 {
+                        return None;
+                    }
+                    seen |= 1 << location;
+                    locations[location] = [0., 0., 0., 1.];
+                    locations[location][..values.len()].copy_from_slice(values);
+                }
+                let (clip, varyings, size) = gl.program.vertex_by_location(&gl.textures, gl.depth_range, &locations)?;
+                if !clip.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                vertices.push(Vertex { clip, varyings, size });
+            }
+            gl.assemble(mode, vertices.len(), |i| i, |i| &vertices[i]);
+            (!gl.program.draw_exhausted()).then_some(())
+        })
+    }
+
     fn vertex(&mut self, inputs: &[(&str, &[f32])]) -> Option<Vertex> {
-        let (clip, varyings, size) = self.program.vertex(&self.textures, inputs)?;
+        let (clip, varyings, size) = self.program.vertex(&self.textures, self.depth_range, inputs)?;
         clip.iter().all(|v| v.is_finite()).then_some(Vertex { clip, varyings, size })
     }
 
@@ -420,16 +543,68 @@ impl Context {
     }
 
     fn fill(&mut self, vertices: [&Vertex; 3], mode: Primitive, corners: Vec<[f32;4]>) {
+        let clip_work = CLIP_BASE_WORK.saturating_add(corners.len().saturating_mul(CLIP_VERTEX_WORK));
+        if !self.program.charge_draw_work(clip_work) { return; }
         let polygon = clip(corners);
         if polygon.len() < 3 { return; }
+        let plane_work = PLANE_SETUP_WORK.saturating_add(
+            vertices[0].varyings.len().saturating_mul(PLANE_VARYING_WORK),
+        );
+        if !self.program.charge_draw_work(plane_work) { return; }
         let plane = Plane::setup(vertices, self.depth_range, mode);
+        let front_facing = match mode {
+            Primitive::Points | Primitive::Lines => true,
+            _ => {
+                let p = vertices.map(|v| project(v.clip));
+                let dx = i128::from(p[1][0]) - i128::from(p[0][0]);
+                let dy = i128::from(p[1][1]) - i128::from(p[0][1]);
+                let ex = i128::from(p[2][0]) - i128::from(p[0][0]);
+                let ey = i128::from(p[2][1]) - i128::from(p[0][1]);
+                dx * ey - dy * ex >= 0
+            }
+        };
+        let point_info = if mode == Primitive::Points {
+            let v = vertices[0];
+            let [cx, cy] = [
+                7.5 + v.clip[0] * reciprocal(v.clip[3]) * 8.,
+                7.5 + v.clip[1] * reciprocal(v.clip[3]) * 8.,
+            ];
+            let size = v.size.clamp(1., 1023.);
+            Some((cx, cy, size))
+        } else {
+            None
+        };
         let (xs, ys) = self.bounds();
+        let tested_pixels = xs.len().saturating_mul(ys.len());
+        if tested_pixels > 0
+            && !self.program.charge_draw_work(tested_pixels.saturating_mul(COVERAGE_WORK))
+        {
+            return;
+        }
         for y in ys {
             for x in xs.clone() {
                 let center = [SUBPIXELS*x as i32, SUBPIXELS*y as i32];
                 if !covers(&polygon, center) { continue; }
-                let (z, inputs) = plane.at(center);
-                let Some(color) = self.program.fragment(&self.textures, inputs) else { continue };
+                let (z, inv_w, inputs) = plane.at(center);
+                let frag_coord = [x as f32 + 0.5, y as f32 + 0.5, z, inv_w];
+                let point_coord = if let Some((cx, cy, size)) = point_info {
+                    let s = (0.5 + (x as f32 - cx) / size).clamp(0., 1.);
+                    let t = (0.5 - (y as f32 - cy) / size).clamp(0., 1.);
+                    [s, t]
+                } else {
+                    [0., 0.]
+                };
+                let Some(color) = self.program.fragment(
+                    &self.textures,
+                    self.depth_range,
+                    frag_coord,
+                    front_facing,
+                    point_coord,
+                    inputs,
+                ) else {
+                    if self.program.draw_exhausted() { return; }
+                    continue;
+                };
                 self.fragment_output(x, y, z, color);
             }
         }
@@ -557,6 +732,137 @@ mod tests {
             }
             assert_eq!(gl.read_pixels([0,14,1,2]).unwrap(), [1,2,3,4, 5,6,7,8]);
         }
+    }
+
+    #[test]
+    fn exhausted_draw_leaves_color_and_depth_unchanged() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<4;i++)s+=1.;gl_FragColor=vec4(1.,gl_FragCoord.x*.001,0.,1.);}";
+        let mut program = Program::link(vs, fs).unwrap();
+        program.bind_attrib_location(0, "position").unwrap();
+        program.set_draw_budget_cap(20_000);
+        let mut gl = Context::new(Texture::rgba8(1, 1, &[255; 4]).unwrap());
+        gl.use_program(program);
+        gl.clear([11, 22, 33, 44]);
+        gl.depth_range(0.25, 0.75).unwrap();
+        gl.depth_test(true);
+        let before_color = gl.read_pixels([0, 0, 16, 16]).unwrap();
+        let before_depth = gl.depth;
+        let triangle = [
+            [-1., -1., 0.5, 1.],
+            [1., -1., 0.5, 1.],
+            [-1., 1., 0.5, 1.],
+        ];
+        let clip: Vec<[f32; 4]> = (0..20).flat_map(|_| triangle).collect();
+        let vertices: Vec<[(usize, &[f32]); 1]> = clip.iter().map(|clip| [(0, &clip[..])]).collect();
+        let inputs: Vec<&[(usize, &[f32])]> = vertices.iter().map(|v| &v[..]).collect();
+        assert!(gl.draw_primitives_by_location(Primitive::Triangles, &inputs).is_none());
+        assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), before_color);
+        assert_eq!(gl.depth, before_depth);
+    }
+
+    #[test]
+    fn named_draws_ignore_inactive_attributes() {
+        let vs = "attribute vec4 used;attribute vec4 unused;void main(){gl_Position=used;}";
+        let fs = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let mut gl = Context::new(Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        gl.use_program(Program::link(vs, fs).unwrap());
+        gl.clear([0; 4]);
+        let used = [[-1., -1., 0., 1.], [3., -1., 0., 1.], [-1., 3., 0., 1.]];
+        let named = used.each_ref().map(|p| [("used", &p[..])]);
+        let inputs = named.each_ref().map(|a| &a[..]);
+        assert!(gl.draw_primitives(Primitive::Triangles, &inputs).is_some());
+        assert_eq!(gl.read_pixels([8, 8, 1, 1]).unwrap(), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn invalid_location_entries_roll_back_the_draw() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let fs = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let mut program = Program::link(vs, fs).unwrap();
+        program.bind_attrib_location(0, "position").unwrap();
+        let mut gl = Context::new(Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        gl.use_program(program);
+        gl.clear([11, 22, 33, 44]);
+        let before = gl.read_pixels([0, 0, 16, 16]).unwrap();
+        let value = [-1., -1., 0., 1.];
+        let too_long = [0.; 5];
+        let too_high = [(16usize, &value[..])];
+        let duplicate = [(0usize, &value[..]), (0, &value[..])];
+        let long = [(0usize, &too_long[..])];
+        let bad: [&[(usize, &[f32])]; 3] = [&too_high, &duplicate, &long];
+        for entries in bad {
+            let draw = [entries];
+            assert!(gl.draw_primitives_by_location(Primitive::Triangles, &draw).is_none());
+            assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn short_primitive_counts_draw_like_webgl_without_error() {
+        let vs = "attribute vec2 position;void main(){gl_Position=vec4(position,0.,1.);}";
+        let fs = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let positions = [[0., 0.], [0.5, 0.5], [-0.5, 0.5]];
+        let named = positions.each_ref().map(|p| [("position", &p[..])]);
+        let named_slices: Vec<&[(&str, &[f32])]> = named.iter().map(|v| &v[..]).collect();
+        let located = positions.each_ref().map(|p| [(0usize, &p[..])]);
+        let located_slices: Vec<&[(usize, &[f32])]> = located.iter().map(|v| &v[..]).collect();
+        let points = [[8, 8], [12, 12], [4, 12]];
+        let byte_indices = [0u8, 1, 2];
+        let short_indices = [0u16, 1, 2];
+        let modes = [
+            (Primitive::Points, [false, true, true]),
+            (Primitive::Lines, [false, false, true]),
+            (Primitive::LineStrip, [false, false, true]),
+            (Primitive::LineLoop, [false, false, true]),
+            (Primitive::Triangles, [false, false, false]),
+            (Primitive::TriangleStrip, [false, false, false]),
+            (Primitive::TriangleFan, [false, false, false]),
+        ];
+        #[derive(Clone, Copy, Debug)]
+        enum Entry { Primitives, Locations, Bytes, Shorts }
+        for (mode, expected) in modes {
+            for count in 0..=2 {
+                for entry in [Entry::Primitives, Entry::Locations, Entry::Bytes, Entry::Shorts] {
+                    let mut gl = Context::new(Texture::rgba8(1, 1, &[0; 4]).unwrap());
+                    gl.use_program(Program::link(vs, fs).unwrap());
+                    gl.clear([0; 4]);
+                    let result = match entry {
+                        Entry::Primitives => gl.draw_primitives(mode, &named_slices[..count]),
+                        Entry::Locations => gl.draw_primitives_by_location(mode, &located_slices[..count]),
+                        Entry::Bytes => gl.draw_elements(mode, &points, [false; 2], Elements::Bytes(&byte_indices[..count])),
+                        Entry::Shorts => gl.draw_elements(mode, &points, [false; 2], Elements::Shorts(&short_indices[..count])),
+                    };
+                    assert!(result.is_some(), "{mode:?} count {count} via {entry:?} failed");
+                    let drew = gl.read_pixels([0, 0, 16, 16]).unwrap().iter().any(|&pixel| pixel != 0);
+                    assert_eq!(drew, expected[count], "{mode:?} count {count} via {entry:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_finite_positions_draw_without_overflow() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let fs = "precision highp float;void main(){gl_FragColor=vec4(1.);}";
+        let mut gl = Context::new(Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        gl.use_program(Program::link(vs, fs).unwrap());
+        let extreme = [3.0e38f32, -3.0e38, 0., 1.];
+        let inside = [[-0.5, -0.5, 0., 1.], [0.5, -0.5, 0., 1.], [0., 0.5, 0., 1.]];
+        let attributes = [
+            [("position", &extreme[..])],
+            [("position", &inside[0][..])],
+            [("position", &inside[1][..])],
+        ];
+        let inputs: Vec<&[(&str, &[f32])]> = attributes.iter().map(|v| &v[..]).collect();
+        assert!(gl.draw_primitives(Primitive::Triangles, &inputs).is_some());
+        let located = [
+            [(0usize, &extreme[..])],
+            [(0usize, &inside[0][..])],
+            [(0usize, &inside[1][..])],
+        ];
+        let locations: Vec<&[(usize, &[f32])]> = located.iter().map(|v| &v[..]).collect();
+        assert!(gl.draw_primitives_by_location(Primitive::Triangles, &locations).is_some());
     }
 
     #[test]
