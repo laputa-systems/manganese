@@ -18,9 +18,20 @@ if [ ! -f "crates/asm-$id/Cargo.toml" ]; then
     echo "unknown assembly: $id" >&2
     exit 1
 fi
-mkdir -p .work/tmp
-TMPDIR=$root/.work/tmp
+mkdir -p .work/tmp "$HOME/.s"
+short=$HOME/.s/mn-assembly-$$
+rm -f "$short"
+ln -s "$root/.work/tmp" "$short"
+trap 'rm -f "$short"' EXIT
+trap 'trap - EXIT HUP INT TERM; if [ -n "${child:-}" ]; then kill -s HUP "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; rm -f "$short"; kill -s HUP "$$"' HUP
+trap 'trap - EXIT HUP INT TERM; if [ -n "${child:-}" ]; then kill -s INT "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; rm -f "$short"; kill -s INT "$$"' INT
+trap 'trap - EXIT HUP INT TERM; if [ -n "${child:-}" ]; then kill -s TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; rm -f "$short"; kill -s TERM "$$"' TERM
+TMPDIR=$short
 CARGO_TARGET_DIR=$root/.work/tmp/target
 RUSTC_WRAPPER=kache
 export TMPDIR CARGO_TARGET_DIR RUSTC_WRAPPER
-exec cargo test --locked --offline --target x86_64-unknown-linux-musl -p "asm-$id"
+status=0
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p "asm-$id" &
+child=$!
+wait "$child" || status=$?
+exit "$status"

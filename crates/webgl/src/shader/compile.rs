@@ -2945,6 +2945,31 @@ impl<'a> Compiler<'a> {
             })?
         } else {
             let mat_div_scalar = op == Div && matches!(a.ty, BaseType::Mat(_)) && b.ty == BaseType::Float;
+            let reciprocal = if op == Div
+                && !mat_div_scalar
+                && !(a.const_val.is_some() && b.const_val.is_some())
+            {
+                b.const_val.and_then(|value| {
+                    let ConstVal::Float(values, _) = value else { return None; };
+                    let mut out = [0f32; 16];
+                    for i in 0..len {
+                        let divisor = values[if b_scalar { 0 } else { i }];
+                        if divisor == 0. {
+                            return None;
+                        }
+                        let reciprocal = 1.0f32 / divisor;
+                        if !reciprocal.is_finite()
+                            || (reciprocal != 0. && reciprocal.abs() < f32::MIN_POSITIVE)
+                        {
+                            return None;
+                        }
+                        out[i] = reciprocal;
+                    }
+                    Some(out)
+                })
+            } else {
+                None
+            };
             self.emit(code, res_ty, len, move |v, _| {
                 lanes(len, |i| {
                     let x = v[a.slot][if a_scalar { 0 } else { i }];
@@ -2957,7 +2982,10 @@ impl<'a> Compiler<'a> {
                             let inv = 1.0 / y;
                             x * inv
                         }
-                        Div => x / y,
+                        Div => match reciprocal {
+                            Some(reciprocal) => x * reciprocal[if b_scalar { 0 } else { i }],
+                            None => x / y,
+                        },
                         _ => unreachable!(),
                     }
                 })

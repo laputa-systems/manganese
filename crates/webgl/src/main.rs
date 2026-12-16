@@ -486,4 +486,42 @@ mod tests {
         let mut program = link("float u;", "gl_FragColor=vec4(u,0.,0.,1.);");
         assert!(apply_uniforms(&mut program, "i1:u=1").is_none());
     }
+
+    fn hex_request(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16).expect("hex"))
+            .collect()
+    }
+
+    fn pixel(response: &[u8], [x, y]: [usize; 2]) -> [u8; 4] {
+        let start = 1 + 4 * (y * 16 + x);
+        response[start..start + 4].try_into().expect("rgba pixel")
+    }
+
+    #[test]
+    fn reduced_modulated_blend_rounds_reciprocal_quotient_like_swiftshader() {
+        let request = hex_request(
+            "fdd10100001010463c6280e62c71981e0900090d0f0f000906010200030002010c02010e0c37",
+        );
+        let response = render(&request).expect("valid request");
+        for [x, y] in [[14, 12], [15, 13], [12, 14], [13, 14], [14, 14], [15, 14]] {
+            assert_eq!(pixel(&response, [x, y]), [12, 9, 10, 128], "pixel ({x}, {y})");
+        }
+        assert_eq!(pixel(&response, [0, 0]), [70, 60, 98, 128]);
+        assert_eq!(pixel(&response, [15, 15]), [70, 60, 98, 128]);
+    }
+
+    #[test]
+    fn reduced_extended_blend_rounds_reciprocal_quotient_like_swiftshader() {
+        let request = hex_request(
+            "fdd70700001010a3f9a7e0b17e146a029fa162b130aa78d0d726da98d8f80df8732cb5e9e6029fc349cd83f41cf725f014c3c1f42eac9280d0ed0493b406e1aabc5675b3d7f30cf80fdceb47d6a4cc3c389337089c284cf63413d32e8cd638f1a5034fb8357a16e258bbe579008500abe63652a819f7c7f042e7420579147822c40aaf2d6679392768d40d3e03b064fbc27785ef48b79bad994d400b1a76ac31d92198c69c431e437ea022b606860d7db36035aca30f6928ceaad67a90f267642ad91aa5a7db68c8e17bde88d83f5c24040f0609060909090e030001020101000c0d02070499",
+        );
+        let response = render(&request).expect("valid request");
+        for [x, y] in [[3, 9], [4, 9], [4, 10]] {
+            assert_eq!(pixel(&response, [x, y]), [125, 249, 167, 197], "pixel ({x}, {y})");
+        }
+        assert_eq!(pixel(&response, [0, 0]), [163, 249, 167, 224]);
+        assert_eq!(pixel(&response, [15, 15]), [163, 249, 167, 224]);
+    }
 }

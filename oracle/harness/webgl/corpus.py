@@ -86,6 +86,12 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
         yield lane, f'primitives-{i}', indexed(generate(rng, sizes, 4), rng, range(6,14))
     for i in range(64):
         yield lane, f'output-{i}', extended(stateful(generate(rng, sizes, 8), rng), rng)
+    if holdout:
+        yield lane, 'reciprocal-output-0', bytes.fromhex(
+            'fdd70700001010a3f9a7e0b17e146a029fa162b130aa78d0d726da98d8f80df8732cb5e9e6029fc349cd83f41cf725f014c3c1f42eac9280d0ed0493b406e1aabc5675b3d7f30cf80fdceb47d6a4cc3c389337089c284cf63413d32e8cd638f1a5034fb8357a16e258bbe579008500abe63652a819f7c7f042e7420579147822c40aaf2d6679392768d40d3e03b064fbc27785ef48b79bad994d400b1a76ac31d92198c69c431e437ea022b606860d7db36035aca30f6928ceaad67a90f267642ad91aa5a7db68c8e17bde88d83f5c24040f0609060909090e030001020101000c0d02070499')
+    else:
+        yield lane, 'reciprocal-output-0', bytes.fromhex(
+            'fdd10100001010463c6280e62c71981e0900090d0f0f000906010200030002010c02010e0c37')
     for i, probe in enumerate(validation(holdout)):
         yield lane, f'status-{i}', probe
 
