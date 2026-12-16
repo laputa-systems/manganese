@@ -5188,6 +5188,13 @@ name = "webgl"
 version = "0.1.0"
 
 [[package]]
+name = "webgl2"
+version = "0.1.0"
+dependencies = [
+ "webgl",
+]
+
+[[package]]
 name = "webp"
 version = "0.1.0"
 dependencies = [
