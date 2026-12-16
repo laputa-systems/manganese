@@ -282,6 +282,11 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
         return (Err(err), info_log);
     }
 
+    let active_attributes = super::compute_active_attributes(&vertex);
+    let vertex_point_size_slot = vertex.vars.get("gl_PointSize").and_then(|v| v.slot);
+    let fragment_frag_coord_slot = fragment.vars.get("gl_FragCoord").and_then(|v| v.slot);
+    let fragment_front_facing_slot = fragment.vars.get("gl_FrontFacing").and_then(|v| v.slot);
+    let fragment_point_coord_slot = fragment.vars.get("gl_PointCoord").and_then(|v| v.slot);
     let vertex_work_bound = super::static_work_bound(&vertex);
     let fragment_work_bound = super::static_work_bound(&fragment);
     let fragment_input_dependent = !varyings.is_empty()
@@ -291,9 +296,14 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
     let mut program = Program {
         vertex,
         fragment,
+        active_attributes,
         varyings,
         attrib_locations: std::array::from_fn(|_| None),
         vertex_attributes: None,
+        vertex_point_size_slot,
+        fragment_frag_coord_slot,
+        fragment_front_facing_slot,
+        fragment_point_coord_slot,
         vertex_work_bound,
         fragment_work_bound,
         fragment_input_dependent,
