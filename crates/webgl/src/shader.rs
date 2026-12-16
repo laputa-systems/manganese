@@ -1179,7 +1179,7 @@ impl Program {
             return None;
         }
         for (name, var) in &stage.vars {
-            if var.storage != Storage::Attribute { continue; }
+            if var.storage != Storage::Attribute || !stage.used_globals.contains(name.as_str()) { continue; }
             let mut matched: Option<&[f32]> = None;
             for &(key, values) in attributes {
                 let scan_work = ATTRIBUTE_SCAN_WORK.saturating_add(key.len());
@@ -2231,6 +2231,115 @@ mod tests {
         }
         let elapsed = time_attribute_scan("attribute name scan");
         eprintln!("calibration {:24} {:8.3} ms", "attribute name scan", elapsed.as_secs_f64() * 1000.);
+        max = max.max(elapsed);
+
+        fn time_locations(label: &str, attributes: &[&[(usize, &[f32])]]) -> std::time::Duration {
+            let vertex = "void main(){}";
+            let fragment = "precision highp float;void main(){gl_FragColor=vec4(1.);}";
+            let program = Program::link(vertex, fragment).unwrap_or_else(|| panic!("{label} failed to link"));
+            let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            let cap = program.draw_budget_cap;
+            assert!(program.vertex_work_bound.is_none_or(|bound| bound <= cap), "{label} vertex preflight");
+            assert!(program.fragment_work_bound.is_none_or(|bound| bound <= cap), "{label} fragment preflight");
+            context.use_program(program);
+            context.clear([9, 8, 7, 6]);
+            let before = context.read_pixels([0, 0, 16, 16]).unwrap();
+            let start = std::time::Instant::now();
+            let result = context.draw_primitives_by_location(Primitive::Triangles, attributes);
+            let elapsed = start.elapsed();
+            assert!(result.is_none(), "{label} draw unexpectedly succeeded");
+            assert_eq!(context.program.draw_budget, 0, "{label} did not exhaust runtime budget");
+            assert!(context.program.draw_exhausted(), "{label} draw not marked exhausted");
+            assert_eq!(context.read_pixels([0, 0, 16, 16]).unwrap(), before, "{label} changed readback");
+            let limit = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(elapsed <= limit, "{label} took {elapsed:?}, limit {limit:?}");
+            elapsed
+        }
+
+        let mut padded = [[0f32; 16]; 16];
+        for (index, slot) in padded.iter_mut().enumerate() {
+            slot[..4].copy_from_slice(&[index as f32, 0., 0., 1.]);
+        }
+        let mut shuffled = [0usize; 16];
+        for (index, location) in shuffled.iter_mut().enumerate() {
+            *location = (index * 7 + 3) % 16;
+        }
+        let entries: Vec<(usize, &[f32])> = shuffled.iter().map(|&location| (location, &padded[location][..4])).collect();
+        let location_probe = vec![&entries[..]; 2_000_000];
+        let elapsed = time_locations("location entries probe", &location_probe);
+        eprintln!("calibration {:24} {:8.3} ms", "location entries probe", elapsed.as_secs_f64() * 1000.);
+        max = max.max(elapsed);
+        let empty_locations: &[(usize, &[f32])] = &[];
+        let empty_location_probe = vec![empty_locations; 2_000_000];
+        let elapsed = time_locations("empty location tables", &empty_location_probe);
+        eprintln!("calibration {:24} {:8.3} ms", "empty location tables", elapsed.as_secs_f64() * 1000.);
+        max = max.max(elapsed);
+
+        fn time_named_storage(label: &str, attributes: &[&[(&str, &[f32])]]) -> std::time::Duration {
+            let vertex = "void main(){}";
+            let fragment = "precision highp float;void main(){gl_FragColor=vec4(1.);}";
+            let mut program = Program::link(vertex, fragment).unwrap_or_else(|| panic!("{label} failed to link"));
+            program.bind_attrib_location(0, "position").unwrap();
+            let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            let cap = program.draw_budget_cap;
+            assert!(program.vertex_work_bound.is_none_or(|bound| bound <= cap), "{label} vertex preflight");
+            assert!(program.fragment_work_bound.is_none_or(|bound| bound <= cap), "{label} fragment preflight");
+            context.use_program(program);
+            context.clear([9, 8, 7, 6]);
+            let before = context.read_pixels([0, 0, 16, 16]).unwrap();
+            let start = std::time::Instant::now();
+            let result = context.draw_primitives(Primitive::Triangles, attributes);
+            let elapsed = start.elapsed();
+            assert!(result.is_none(), "{label} draw unexpectedly succeeded");
+            assert_eq!(context.program.draw_budget, 0, "{label} did not exhaust runtime budget");
+            assert!(context.program.draw_exhausted(), "{label} draw not marked exhausted");
+            assert_eq!(context.read_pixels([0, 0, 16, 16]).unwrap(), before, "{label} changed readback");
+            let limit = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(elapsed <= limit, "{label} took {elapsed:?}, limit {limit:?}");
+            elapsed
+        }
+
+        let empty_named: &[(&str, &[f32])] = &[];
+        let named_storage_probe = vec![empty_named; 2_000_000];
+        let elapsed = time_named_storage("named vertex storage", &named_storage_probe);
+        eprintln!("calibration {:24} {:8.3} ms", "named vertex storage", elapsed.as_secs_f64() * 1000.);
+        max = max.max(elapsed);
+
+        fn time_sparse_elements(label: &str) -> std::time::Duration {
+            let program = Program::link(
+                "attribute vec2 position;void main(){gl_Position=vec4(position,0.,1.);}",
+                "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}",
+            ).unwrap_or_else(|| panic!("{label} failed to link"));
+            let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            let cap = program.draw_budget_cap;
+            assert!(program.vertex_work_bound.is_none_or(|bound| bound <= cap), "{label} vertex preflight");
+            assert!(program.fragment_work_bound.is_none_or(|bound| bound <= cap), "{label} fragment preflight");
+            context.use_program(program);
+            let points = vec![[8u8, 8]; 65536];
+            let indices = [65535u16];
+            let start = std::time::Instant::now();
+            let result = context.draw_elements(Primitive::Points, &points, [false; 2], Elements::Shorts(&indices));
+            let elapsed = start.elapsed();
+            assert!(result.is_some(), "{label} draw unexpectedly failed");
+            assert!(cap - context.program.draw_budget >= 65536, "{label} did not charge index table");
+            let limit = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(elapsed <= limit, "{label} took {elapsed:?}, limit {limit:?}");
+            elapsed
+        }
+        let elapsed = time_sparse_elements("sparse element table");
+        eprintln!("calibration {:24} {:8.3} ms", "sparse element table", elapsed.as_secs_f64() * 1000.);
         max = max.max(elapsed);
 
         let v15_vs = "attribute vec2 position;attribute vec2 texcoord;varying highp vec2 uv;void main(){uv=texcoord;gl_Position=vec4(position,0.,1.);}";
