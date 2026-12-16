@@ -36,6 +36,12 @@ struct Variable {
     order: usize,
 }
 
+struct ActiveAttribute {
+    name: String,
+    slot: Option<usize>,
+    ty: BaseType,
+}
+
 #[derive(Clone)]
 pub(super) struct DynamicTerm {
     pub idx_slot: usize,
@@ -117,6 +123,7 @@ enum Flow {
 
 pub(super) const MAX_DRAW_WORK: usize = 6_000_000;
 pub(super) const MAX_COMBINED_TEXTURE_IMAGE_UNITS: usize = 64;
+const MAX_SHADER_BYTES: usize = 16384;
 const TEXTURE_TAP_WORK: usize = 4;
 const TEXTURE_PROJ_WORK: usize = 4;
 const BRANCH_WORK: usize = 1;
@@ -726,6 +733,9 @@ pub(super) fn lanes(n: usize, f: impl Fn(usize) -> f32) -> Value {
 }
 
 fn resolve_uniform_path(stage: &Stage, path: &str) -> Option<(usize, BaseType, bool)> {
+    if path.len() > MAX_SHADER_BYTES {
+        return None;
+    }
     let bytes = path.as_bytes();
     let mut pos = 0usize;
     let start = pos;
@@ -807,8 +817,18 @@ fn resolve_uniform_path(stage: &Stage, path: &str) -> Option<(usize, BaseType, b
     Some((slot, ty, active))
 }
 
+fn compute_active_attributes(stage: &Stage) -> Vec<ActiveAttribute> {
+    let mut active: Vec<(&str, &Variable)> = stage.vars.iter()
+        .filter(|(name, var)| var.storage == Storage::Attribute && stage.used_globals.contains(name.as_str()))
+        .map(|(name, var)| (name.as_str(), var))
+        .collect();
+    active.sort_by_key(|(_, var)| var.order);
+    active.into_iter()
+        .map(|(name, var)| ActiveAttribute { name: name.to_owned(), slot: var.slot, ty: var.ty })
+        .collect()
+}
+
 fn compile_stage(source: &str, vertex: bool) -> (Option<compile::CompileOutput>, String) {
-    const MAX_SHADER_BYTES: usize = 16384;
     let mut diagnostics = Diagnostics::default();
     if source.len() > MAX_SHADER_BYTES || !source.is_ascii() {
         diagnostics.global_error("unsupported or invalid shader in the CPU backend");
@@ -843,9 +863,14 @@ fn compile_stage(source: &str, vertex: bool) -> (Option<compile::CompileOutput>,
 pub struct Program {
     vertex: Stage,
     fragment: Stage,
+    active_attributes: Vec<ActiveAttribute>,
     varyings: Vec<(usize, usize, usize)>,
     attrib_locations: [Option<String>; 16],
     vertex_attributes: Option<Vec<(usize, usize, BaseType)>>,
+    vertex_point_size_slot: Option<usize>,
+    fragment_frag_coord_slot: Option<usize>,
+    fragment_front_facing_slot: Option<usize>,
+    fragment_point_coord_slot: Option<usize>,
     vertex_work_bound: Option<usize>,
     fragment_work_bound: Option<usize>,
     fragment_input_dependent: bool,
@@ -916,19 +941,14 @@ impl Program {
     }
 
     fn compute_vertex_attributes(&self) -> Option<Vec<(usize, usize, BaseType)>> {
-        let stage = &self.vertex;
-        let mut active: Vec<(&String, &Variable)> = stage.vars.iter()
-            .filter(|(name, var)| var.storage == Storage::Attribute && stage.used_globals.contains(name.as_str()))
-            .collect();
-        active.sort_by_key(|(_, var)| var.order);
         let mut used_locs = [false; 16];
         let mut assigned: Vec<(usize, usize, BaseType)> = Vec::new();
         let mut unbound: Vec<(usize, usize, BaseType)> = Vec::new();
-        for (name, var) in active {
-            let slot = var.slot?;
-            let ty = var.ty;
+        for attr in &self.active_attributes {
+            let slot = attr.slot?;
+            let ty = attr.ty;
             let slots_needed = ty.attribute_slots();
-            let bound = self.attrib_locations.iter().position(|binding| binding.as_deref() == Some(name.as_str()));
+            let bound = self.attrib_locations.iter().position(|binding| binding.as_deref() == Some(attr.name.as_str()));
             if let Some(loc) = bound
                 && loc.checked_add(slots_needed).is_some_and(|end| end <= 16)
                 && (loc..loc + slots_needed).all(|l| !used_locs[l])
@@ -956,7 +976,7 @@ impl Program {
         if self.draw_exhausted {
             return None;
         }
-        let vertex_setup = VERTEX_SETUP_WORK.saturating_add(self.vertex.vars.len());
+        let vertex_setup = VERTEX_SETUP_WORK.saturating_add(self.active_attributes.len());
         if !charge_work(&mut self.draw_budget, vertex_setup) {
             self.draw_exhausted = true;
             return None;
@@ -1008,7 +1028,7 @@ impl Program {
         for &(src, _, len) in &self.varyings {
             data.extend_from_slice(&stage.values[src][..len]);
         }
-        let size = stage.vars["gl_PointSize"].slot.map_or(1., |slot| stage.values[slot][0]);
+        let size = self.vertex_point_size_slot.map_or(1., |slot| stage.values[slot][0]);
         Some((position, data, size))
     }
 
@@ -1039,7 +1059,7 @@ impl Program {
 
     /// Select unit zero or one for a declared sampler.
     pub fn sampler(&mut self, name: &str, unit: usize) -> Option<()> {
-        if unit > 1 { return None; }
+        if unit > 1 || name.len() > MAX_SHADER_BYTES { return None; }
         let mut found = false;
         for stage in [&mut self.vertex, &mut self.fragment] {
             if let Some(var) = stage.vars.get(name) {
@@ -1168,7 +1188,7 @@ impl Program {
         if self.draw_exhausted {
             return None;
         }
-        let vertex_setup = VERTEX_SETUP_WORK.saturating_add(self.vertex.vars.len());
+        let vertex_setup = VERTEX_SETUP_WORK.saturating_add(self.active_attributes.len());
         if !charge_work(&mut self.draw_budget, vertex_setup) {
             self.draw_exhausted = true;
             return None;
@@ -1178,8 +1198,7 @@ impl Program {
             self.draw_exhausted = true;
             return None;
         }
-        for (name, var) in &stage.vars {
-            if var.storage != Storage::Attribute || !stage.used_globals.contains(name.as_str()) { continue; }
+        for attr in &self.active_attributes {
             let mut matched: Option<&[f32]> = None;
             for &(key, values) in attributes {
                 let scan_work = ATTRIBUTE_SCAN_WORK.saturating_add(key.len());
@@ -1187,19 +1206,19 @@ impl Program {
                     self.draw_exhausted = true;
                     return None;
                 }
-                if key == name {
+                if key == attr.name.as_str() {
                     if matched.is_some() { return None; }
                     matched = Some(values);
                 }
             }
             let values = matched?;
-            if values.len() != var.ty.components() { return None; }
-            let work = var.ty.attribute_slots().saturating_mul(ATTRIBUTE_WORK);
+            if values.len() != attr.ty.components() { return None; }
+            let work = attr.ty.attribute_slots().saturating_mul(ATTRIBUTE_WORK);
             if work > 0 && !charge_work(&mut self.draw_budget, work) {
                 self.draw_exhausted = true;
                 return None;
             }
-            let slot = var.slot?;
+            let slot = attr.slot?;
             stage.values[slot][..values.len()].copy_from_slice(values);
             stage.dirty.mark_slot(slot);
         }
@@ -1222,7 +1241,7 @@ impl Program {
         for &(src, _, len) in &self.varyings {
             data.extend_from_slice(&stage.values[src][..len]);
         }
-        let size = stage.vars["gl_PointSize"].slot.map_or(1., |slot| stage.values[slot][0]);
+        let size = self.vertex_point_size_slot.map_or(1., |slot| stage.values[slot][0]);
         Some((position, data, size))
     }
 
@@ -1254,9 +1273,9 @@ impl Program {
             self.draw_exhausted = true;
             return None;
         }
-        let frag_coord_slot = self.fragment.vars.get("gl_FragCoord").and_then(|v| v.slot);
-        let front_facing_slot = self.fragment.vars.get("gl_FrontFacing").and_then(|v| v.slot);
-        let point_coord_slot = self.fragment.vars.get("gl_PointCoord").and_then(|v| v.slot);
+        let frag_coord_slot = self.fragment_frag_coord_slot;
+        let front_facing_slot = self.fragment_front_facing_slot;
+        let point_coord_slot = self.fragment_point_coord_slot;
         let input_work = frag_coord_slot.is_some() as usize
             + front_facing_slot.is_some() as usize
             + point_coord_slot.is_some() as usize
@@ -2312,6 +2331,130 @@ mod tests {
         let elapsed = time_named_storage("named vertex storage", &named_storage_probe);
         eprintln!("calibration {:24} {:8.3} ms", "named vertex storage", elapsed.as_secs_f64() * 1000.);
         max = max.max(elapsed);
+
+        fn long_inactive_attributes() -> String {
+            let attributes: String = (0..64)
+                .map(|index| {
+                    let prefix = format!("inactive_{index}_");
+                    let name = format!("{prefix}{}", "a".repeat(200 - prefix.len()));
+                    format!("attribute vec4 {name};")
+                })
+                .collect();
+            format!("{attributes}void main(){{gl_Position=vec4(0.,0.,0.,1.);}}")
+        }
+
+        fn time_inactive_attributes(label: &str, indexed: bool) -> std::time::Duration {
+            let vertex = long_inactive_attributes();
+            let fragment = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+            let program = Program::link(&vertex, fragment).unwrap_or_else(|| panic!("{label} failed to link"));
+            let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            let cap = program.draw_budget_cap;
+            assert!(program.vertex_work_bound.is_none_or(|bound| bound <= cap), "{label} vertex preflight");
+            assert!(program.fragment_work_bound.is_none_or(|bound| bound <= cap), "{label} fragment preflight");
+            context.use_program(program);
+            context.clear([9, 8, 7, 6]);
+            let before = context.read_pixels([0, 0, 16, 16]).unwrap();
+            let empty: &[(&str, &[f32])] = &[];
+            let named = vec![empty; 2_000_000];
+            let points = vec![[8u8, 8]; 65_536];
+            let indices: Vec<u16> = (0..2_000_000).map(|i| (i % 65_536) as u16).collect();
+            let start = std::time::Instant::now();
+            let result = if indexed {
+                context.draw_elements(Primitive::Points, &points, [false; 2], Elements::Shorts(&indices))
+            } else {
+                context.draw_primitives(Primitive::Triangles, &named)
+            };
+            let elapsed = start.elapsed();
+            assert!(result.is_none(), "{label} draw unexpectedly succeeded");
+            assert_eq!(context.program.draw_budget, 0, "{label} did not exhaust runtime budget");
+            assert!(context.program.draw_exhausted(), "{label} draw not marked exhausted");
+            assert_eq!(context.read_pixels([0, 0, 16, 16]).unwrap(), before, "{label} changed readback");
+            let limit = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(elapsed <= limit, "{label} took {elapsed:?}, limit {limit:?}");
+            elapsed
+        }
+        for (label, indexed) in [
+            ("inactive attr primitives", false),
+            ("inactive attr elements", true),
+        ] {
+            let elapsed = time_inactive_attributes(label, indexed);
+            eprintln!("calibration {label:24} {:8.3} ms", elapsed.as_secs_f64() * 1000.);
+            max = max.max(elapsed);
+        }
+
+        fn time_unused_globals(label: &str) -> std::time::Duration {
+            let declarations = |prefix: &str| -> String {
+                (0..18).flat_map(|index| {
+                    let stem = format!("{prefix}_{index}_");
+                    let name = format!("{stem}{}", "b".repeat(140 - stem.len()));
+                    [
+                        format!("uniform vec4 {name};"),
+                        format!("varying vec4 {name}_v;"),
+                        format!("uniform sampler2D {name}_s;"),
+                    ]
+                }).collect()
+            };
+            let vertex = format!(
+                "attribute vec4 position;{}void main(){{gl_Position=position;}}",
+                declarations("v")
+            );
+            let fragment = format!(
+                "precision highp float;{}void main(){{float s=gl_FragCoord.x*1e-9+(gl_FrontFacing?1.:0.)+gl_PointCoord.x*0.;\
+                 for(int i=0;i<1024;i++){{s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;s+=1.;}}\
+                 gl_FragColor=vec4(s*1e-9,0.,0.,1.);}}",
+                declarations("f")
+            );
+            let mut program = Program::link(&vertex, &fragment).unwrap_or_else(|| panic!("{label} failed to link"));
+            program.bind_attrib_location(0, "position").unwrap();
+            let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            let cap = program.draw_budget_cap;
+            assert!(program.vertex_work_bound.is_none_or(|bound| bound <= cap), "{label} vertex preflight");
+            assert!(program.fragment_work_bound.is_none_or(|bound| bound <= cap), "{label} fragment preflight");
+            context.use_program(program);
+            context.clear([9, 8, 7, 6]);
+            let before = context.read_pixels([0, 0, 16, 16]).unwrap();
+            let start = std::time::Instant::now();
+            let result = draw_test_quad(&mut context);
+            let elapsed = start.elapsed();
+            assert!(result.is_none(), "{label} draw unexpectedly succeeded");
+            assert_eq!(context.program.draw_budget, 0, "{label} did not exhaust runtime budget");
+            assert!(context.program.draw_exhausted(), "{label} draw not marked exhausted");
+            assert_eq!(context.read_pixels([0, 0, 16, 16]).unwrap(), before, "{label} changed readback");
+            let limit = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(elapsed <= limit, "{label} took {elapsed:?}, limit {limit:?}");
+            elapsed
+        }
+        let elapsed = time_unused_globals("unused long globals");
+        eprintln!("calibration {:24} {:8.3} ms", "unused long globals", elapsed.as_secs_f64() * 1000.);
+        max = max.max(elapsed);
+
+        {
+            let mut program = Program::link(
+                "void main(){}",
+                "precision highp float;void main(){gl_FragColor=vec4(1.);}",
+            ).unwrap();
+            let long_name = "a".repeat(10_000_000);
+            let start = std::time::Instant::now();
+            assert!(!program.has_active_uniform(&long_name));
+            assert!(program.uniform(&long_name, &[0.]).is_none());
+            let elapsed = start.elapsed();
+            let limit = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(elapsed <= limit, "long uniform name took {elapsed:?}, limit {limit:?}");
+            eprintln!("calibration {:24} {:8.3} ms", "long uniform name", elapsed.as_secs_f64() * 1000.);
+            max = max.max(elapsed);
+        }
 
         fn time_sparse_elements(label: &str) -> std::time::Duration {
             let program = Program::link(
