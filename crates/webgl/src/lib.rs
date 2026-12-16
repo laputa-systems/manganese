@@ -3,7 +3,7 @@
 //! Single-sample WebGL1 RGBA8 context with bounded ESSL 1.00 shaders.
 //!
 //! Each draw runs under a per-draw budget of 6,000,000 weighted work units;
-//! V15's cached full-screen quad costs 1,340,022 units. A draw that exhausts
+//! V15's cached full-screen quad costs 1,342,668 units. A draw that exhausts
 //! the budget is rolled back atomically. A shader whose uncached per-fragment
 //! work exceeds the budget fails atomically with status only, a deliberate
 //! divergence from Hydrogen, whose SwiftShader backend has no such budget.
@@ -160,6 +160,13 @@ fn reciprocal(w: f32) -> f32 {
 }
 
 const SUBPIXELS: i32 = 16;
+const INDEX_FETCH_WORK: usize = 1;
+const PRIMITIVE_WORK: usize = 8;
+const CLIP_BASE_WORK: usize = 16;
+const CLIP_VERTEX_WORK: usize = 2;
+const PLANE_SETUP_WORK: usize = 16;
+const PLANE_VARYING_WORK: usize = 4;
+const COVERAGE_WORK: usize = 2;
 
 fn project([x,y,_,w]: [f32; 4]) -> [i32; 2] {
     [x,y].map(|v| ((7.5 + v*reciprocal(w)*8.)*SUBPIXELS as f32).round_ties_even() as i32)
@@ -370,6 +377,13 @@ impl Context {
                          elements: Elements<'_>) -> Option<()> {
         self.atomic_draw(|gl| {
             gl.program.begin_draw();
+            let count = match elements {
+                Elements::Bytes(bytes) => bytes.len(),
+                Elements::Shorts(words) => words.len(),
+            };
+            if count > 0 && !gl.program.charge_draw_work(count.saturating_mul(INDEX_FETCH_WORK)) {
+                return None;
+            }
             let indices: Vec<usize> = match elements {
                 Elements::Bytes(bytes) => bytes.iter().copied().map(usize::from).collect(),
                 Elements::Shorts(words) => words.iter().copied().map(usize::from).collect(),
@@ -391,42 +405,51 @@ impl Context {
 
     fn assemble<'a>(&mut self, mode: Primitive, indices: &[usize], get: impl Fn(usize) -> &'a Vertex + Copy) {
         let mut draw = |order: [usize; 3]| {
-            if !self.program.draw_exhausted() {
+            if self.program.charge_draw_work(PRIMITIVE_WORK) {
                 self.rasterize(order.map(get));
+                true
+            } else {
+                false
             }
         };
         match mode {
             Primitive::Points => {
                 for &i in indices {
-                    if self.program.draw_exhausted() { break; }
+                    if !self.program.charge_draw_work(PRIMITIVE_WORK) { break; }
                     self.point(get(i));
                 }
             }
             Primitive::Lines => {
                 for &[a,b] in indices.as_chunks::<2>().0 {
-                    if self.program.draw_exhausted() { break; }
+                    if !self.program.charge_draw_work(PRIMITIVE_WORK) { break; }
                     self.line(get(a), get(b));
                 }
             }
             Primitive::LineStrip | Primitive::LineLoop => {
                 for &[a,b] in indices.array_windows::<2>() {
-                    if self.program.draw_exhausted() { break; }
+                    if !self.program.charge_draw_work(PRIMITIVE_WORK) { break; }
                     self.line(get(a), get(b));
                 }
-                if mode == Primitive::LineLoop && indices.len() > 1 && !self.program.draw_exhausted() {
-                    self.line(get(indices[indices.len()-1]), get(indices[0]));
+                if mode == Primitive::LineLoop && indices.len() > 1 {
+                    if self.program.charge_draw_work(PRIMITIVE_WORK) {
+                        self.line(get(indices[indices.len()-1]), get(indices[0]));
+                    }
                 }
             }
             Primitive::Triangles => {
-                for &triangle in indices.as_chunks::<3>().0 { draw(triangle); }
+                for &triangle in indices.as_chunks::<3>().0 {
+                    if !draw(triangle) { break; }
+                }
             }
             Primitive::TriangleStrip => {
                 for (i, triple) in indices.array_windows::<3>().enumerate() {
-                    draw([triple[i%2], triple[1-i%2], triple[2]]);
+                    if !draw([triple[i%2], triple[1-i%2], triple[2]]) { break; }
                 }
             }
             Primitive::TriangleFan => {
-                for &[a,b] in indices[1..].array_windows::<2>() { draw([indices[0],a,b]); }
+                for &[a,b] in indices[1..].array_windows::<2>() {
+                    if !draw([indices[0],a,b]) { break; }
+                }
             }
         }
     }
@@ -491,8 +514,14 @@ impl Context {
     }
 
     fn fill(&mut self, vertices: [&Vertex; 3], mode: Primitive, corners: Vec<[f32;4]>) {
+        let clip_work = CLIP_BASE_WORK.saturating_add(corners.len().saturating_mul(CLIP_VERTEX_WORK));
+        if !self.program.charge_draw_work(clip_work) { return; }
         let polygon = clip(corners);
         if polygon.len() < 3 { return; }
+        let plane_work = PLANE_SETUP_WORK.saturating_add(
+            vertices[0].varyings.len().saturating_mul(PLANE_VARYING_WORK),
+        );
+        if !self.program.charge_draw_work(plane_work) { return; }
         let plane = Plane::setup(vertices, self.depth_range, mode);
         let front_facing = match mode {
             Primitive::Points | Primitive::Lines => true,
@@ -515,6 +544,12 @@ impl Context {
             None
         };
         let (xs, ys) = self.bounds();
+        let tested_pixels = xs.len().saturating_mul(ys.len());
+        if tested_pixels > 0
+            && !self.program.charge_draw_work(tested_pixels.saturating_mul(COVERAGE_WORK))
+        {
+            return;
+        }
         for y in ys {
             for x in xs.clone() {
                 let center = [SUBPIXELS*x as i32, SUBPIXELS*y as i32];
