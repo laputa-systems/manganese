@@ -4,6 +4,7 @@ import struct
 import sys
 
 import corpus
+import seam
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fuzzdriver import Peer
@@ -70,7 +71,18 @@ class _peers:
         return False
 
 
+def check_parser_limits() -> None:
+    source = '#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main(){colorOut=vec4(%s1.0%s,0.0,0.0,1.0);}'
+    seam.parse_source(source % ('(' * 2048, ')' * 2048))
+    try:
+        seam.parse_source(source % ('(' * 2049, ')' * 2049))
+    except seam.Unknown:
+        return
+    raise ValueError('guard accepted parenthesis depth 2049')
+
+
 def run() -> None:
+    check_parser_limits()
     with _peers() as peers:
         readbacks = 0
         pixels = 0

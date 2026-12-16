@@ -776,11 +776,6 @@ pub(super) fn call_builtin(
                 });
             }
             "min" | "max" | "mod" if compatible => {
-                let run: fn(f32, f32) -> f32 = match name {
-                    "min" => min_sw,
-                    "max" => max_sw,
-                    _ => |a, b| a - b * (a / b).floor(),
-                };
                 let const_val = match (cx, cy) {
                     (Some(ConstVal::Float(a, _)), Some(ConstVal::Float(b, bn))) => {
                         let mut out = [0.; 16];
@@ -797,10 +792,23 @@ pub(super) fn call_builtin(
                     }
                     _ => None,
                 };
+                let eval: super::Eval = match name {
+                    "min" => Box::new(move |v, _| lanes(n, |i| min_sw(v[sx][i], component(sy, ty, v, i)))),
+                    "max" => Box::new(move |v, _| lanes(n, |i| max_sw(v[sx][i], component(sy, ty, v, i)))),
+                    _ => Box::new(move |v, _| lanes(n, |i| {
+                        let a = v[sx][i];
+                        let b = component(sy, ty, v, i);
+                        let q = a / b;
+                        if essl3 && q.is_subnormal() {
+                            return f32::from_bits(1);
+                        }
+                        a - b * q.floor()
+                    })),
+                };
                 return Some(BuiltinResult {
                     ty: tx,
                     precision: prec,
-                    eval: Box::new(move |v, _| lanes(n, |i| run(v[sx][i], component(sy, ty, v, i)))),
+                    eval,
                     const_val,
                 });
             }
@@ -844,12 +852,32 @@ pub(super) fn call_builtin(
                     }
                     _ => None,
                 };
+                let t_const = match cz {
+                    Some(ConstVal::Float(c, cn)) => {
+                        let mut flags = [0u8; 16];
+                        for (i, flag) in flags.iter_mut().enumerate().take(n) {
+                            let t = c[if cn == 1 { 0 } else { i }];
+                            *flag = if t == 1.0 { 1 } else if t == 0.0 { 2 } else { 0 };
+                        }
+                        Some(flags)
+                    }
+                    _ => None,
+                };
                 return Some(BuiltinResult {
                     ty: tx,
                     precision: prec,
                     eval: Box::new(move |v, _| lanes(n, |i| {
                         let start = v[sx][i];
-                        component(sz, tz, v, i) * (v[sy][i] - start) + start
+                        let end = v[sy][i];
+                        if let Some(flags) = t_const {
+                            if flags[i] == 1 {
+                                return end;
+                            }
+                            if flags[i] == 2 {
+                                return start;
+                            }
+                        }
+                        component(sz, tz, v, i) * (end - start) + start
                     })),
                     const_val,
                 });

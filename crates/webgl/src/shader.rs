@@ -2793,6 +2793,19 @@ mod tests {
     }
 
     #[test]
+    fn parser_paren_depth_limit_accepts_2048_and_refuses_2049() {
+        let fs = "precision mediump float;void main(){gl_FragColor=vec4(1.);}";
+        let source = |n: usize| format!(
+            "void main(){{gl_Position=vec4({}1.0{},0.,0.,1.);}}",
+            "(".repeat(n), ")".repeat(n)
+        );
+        let [v, _, _] = Program::diagnostics(&source(2048), fs);
+        assert!(v.0, "{}", v.1);
+        let [v, _, _] = Program::diagnostics(&source(2049), fs);
+        assert_eq!(v.1, "ERROR: Expression too complex.\n");
+    }
+
+    #[test]
     fn nested_dynamic_lvalues_compile_and_evaluate() {
         let shader = "precision highp float;struct S{vec2 v;};void f(inout float x){x=.5;}void main(){
             vec2 a[2];a[0]=vec2(0.);a[1]=vec2(.25,.25);

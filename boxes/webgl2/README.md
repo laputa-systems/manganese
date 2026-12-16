@@ -191,7 +191,7 @@ Invalid sources in those forms are rejected as Hydrogen rejects them. The ESSL
 
 ## Corpus, fuzz and anchor
 
-The seen and holdout corpora each contain 533 requests generated from disjoint
+The seen and holdout corpora each contain 536 requests generated from disjoint
 seeds and marked sources: ten program families covering the ESSL 3.00
 operators, all 11 built-in constants, macros and texture call; eight-attribute,
 five-instance, divisor 2..5, disabled-attribute and default-component layouts;
@@ -219,15 +219,16 @@ specs plus a non-finite fragment uniform control; `mat2x2`, `mat3x3` and
 whitespace and comment, form-feed, vertical-tab, hexadecimal and block-comment
 hash forms; line-continuation rejection including block and consecutive line
 comments; malformed and translator-rejection cases; domain-edge builtin
-constant folding with partial constant/runtime bounds and local-constant
-propagation; static refusal sites across loop bounds and steps, array, vector
+constant folding with partial constant/runtime bounds, local-constant
+propagation, constant-alpha `mix` edges and subnormal `mod` intermediate
+refusals; static refusal sites across loop bounds and steps, array, vector
 and matrix indices, constructors, assignments, expression typing,
 declarations, output liveness and vertex texture bias; prefix and postfix
 increment and decrement in loops in both directions; reciprocal lowering for
 division by literal, folded, `const`, compound and vector constants;
 single-rounded polynomial discriminators; JavaScript-number uniform spellings;
-and deep parenthesis nesting to 320 levels. Seen records 178 declared refusals
-and 355 rendered requests; holdout records 177 and 356. The fuzz driver mixes
+and deep parenthesis nesting to 320 levels. Seen records 179 declared refusals
+and 357 rendered requests; holdout records 178 and 358. The fuzz driver mixes
 valid generation and structured mutations restricted to the declared in-seam
 numeric domain (indexed requests with restart/high indices, buffer lengths and
 partial bytes, uniform operands, malformed uniform syntax, line/comment and

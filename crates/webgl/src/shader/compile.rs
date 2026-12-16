@@ -1562,7 +1562,6 @@ impl<'a> Compiler<'a> {
         let else_reach = incoming && const_cond != Some(true);
         let saved_used = self.current_used_globals.clone();
         let base_consts = self.local_consts.clone();
-        self.local_consts = base_consts.clone();
         self.stmt_reachable = then_reach;
         let mut then_code = Vec::new();
         let then_fall = self.compile_stmt(then_branch, &mut then_code)?;
@@ -2599,7 +2598,6 @@ impl<'a> Compiler<'a> {
                 }
                 let saved_used = self.current_used_globals.clone();
                 let base_consts = self.local_consts.clone();
-                self.local_consts = base_consts.clone();
                 let mut yes_code = Vec::new();
                 let y = self.compile_expr(yes, &mut yes_code)?;
                 let yes_consts = std::mem::replace(&mut self.local_consts, base_consts.clone());

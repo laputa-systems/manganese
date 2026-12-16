@@ -1439,7 +1439,7 @@ void main() {{
   {body}
 }}''' + comment(holdout)
 
-    def frag(label: str, body: str, extra: str = '', spec: str = ''):
+    def frag(label: str, body: str, extra: str = '', spec: str = '') -> Iterator[tuple[str, str, bytes]]:
         yield lane, label, shader_request(holdout, vs, fragment(body, extra), spec)
 
     # 1. Constant folding of domain-edge builtins agrees with Hydrogen's translator.
@@ -1475,6 +1475,16 @@ void main() {{
          'float a = -2.0; if (u > 0.0) a = -2.0; else a = -2.0; log2(a) * 0.25',
          'float a = -4.0; if (u > 0.0) a = -4.0; else a = -4.0; log2(a) * 0.25',
          'uniform float u;', 'f1:u=1.0'),
+        ('const-fold-mix-alpha-one',
+         'mix(u, 7.0, 1.0)', 'mix(u, 5.0, 1.0)',
+         'uniform float u;', 'f1:u=1.0e20'),
+        ('const-fold-mix-alpha-zero',
+         'mix(u, -3.4028234e38, 0.0)', 'mix(u, 3.4028234e38, 0.0)',
+         'uniform float u;', 'f1:u=3.4028234e38' if not holdout else 'f1:u=-3.4028234e38'),
+        ('insem-float-mod-subnormal-intermediate',
+         'mod(u, v)', 'mod(u, v)',
+         'uniform float u;\nuniform float v;',
+         ('f1:u=1.0;f1:v=-3.4028234e38' if not holdout else 'f1:u=0.5;f1:v=-3.4028234e38')),
     ]
     for label, seen_body, hold_body, extra, spec in partial_edges:
         body = hold_body if holdout else seen_body

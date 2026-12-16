@@ -2,8 +2,31 @@ import math
 import re
 import struct
 import sys
+from enum import StrEnum
+from typing import Any
 
-sys.setrecursionlimit(50000)
+sys.setrecursionlimit(10000)
+
+MAX_STMT_DEPTH = 208
+MAX_EXPR_DEPTH = 256
+MAX_PAREN_DEPTH = 2048
+
+
+class Storage(StrEnum):
+    LOCAL = 'local'
+    OUT = 'out'
+    IN = 'in'
+    INOUT = 'inout'
+    UNIFORM = 'uniform'
+    ATTRIBUTE = 'attribute'
+    VARYING = 'varying'
+    GLOBAL = 'global'
+    LOOP_INDEX = 'loop_index'
+    BUILTIN_CONST = 'builtin_const'
+    UNIFORM_BUILTIN = 'uniform_builtin'
+    FRAG_COORD = 'frag_coord'
+    FRONT_FACING = 'front_facing'
+    POINT_COORD = 'point_coord'
 
 
 class SeamRefusal(Exception):
@@ -333,7 +356,7 @@ def base_kind(ty):
     return kind
 
 
-def clone_value(val):
+def clone_value(val: Any) -> Any:
     if is_unknown(val):
         return val
     if isinstance(val, StructVal):
@@ -343,7 +366,7 @@ def clone_value(val):
     return Val(val.ty, list(val.data), val.const)
 
 
-def with_const(val, flag):
+def with_const(val: Any, flag: bool) -> Any:
     if is_unknown(val) or not isinstance(val, (Val, StructVal, ArrayVal)):
         return val
     if val.const == flag:
@@ -375,7 +398,7 @@ def is_float_val(val):
     return base_kind(val.ty) == 'float'
 
 
-def make_scalar(kind, value, const=False):
+def make_scalar(kind: str, value: Any, const: bool = False) -> Any:
     if kind == 'int':
         return Val('int', [s32(int(value))], const)
     if kind == 'bool':
@@ -383,7 +406,7 @@ def make_scalar(kind, value, const=False):
     return Val('float', [f32(float(value))], const)
 
 
-def make_vec(kind, n, data, const=False):
+def make_vec(kind: str, n: int, data: list[Any], const: bool = False) -> Any:
     if kind == 'int':
         ty = _TYLEN_CACHE.get(('ivec', n))
         if ty is None:
@@ -567,7 +590,7 @@ def apply_unary(op, val):
     raise Unknown(op)
 
 
-def candidate_reciprocal(value):
+def candidate_reciprocal(value: float) -> float:
     value = f32(value)
     if value == 0.0:
         return None
@@ -579,7 +602,7 @@ def candidate_reciprocal(value):
     return reciprocal
 
 
-def float_div_runtime(x, y, const_a, const_b):
+def float_div_runtime(x: float, y: float, const_a: bool, const_b: bool) -> float:
     x = f32(x); y = f32(y)
     if const_b and not const_a:
         reciprocal = candidate_reciprocal(y)
@@ -588,7 +611,7 @@ def float_div_runtime(x, y, const_a, const_b):
     return float_binary('/', x, y)
 
 
-def apply_binary(op, a, b, const_a=None, const_b=None):
+def apply_binary(op: str, a: Any, b: Any, const_a: bool | None = None, const_b: bool | None = None) -> Any:
     if const_a is None:
         const_a = getattr(a, 'const', False)
     if const_b is None:
@@ -1437,7 +1460,7 @@ def f32_pow(x, y):
     return fold_f32_pow(x, y)
 
 
-def eval_builtin_call(name, args, runtime=True):
+def eval_builtin_call(name: str, args: list[Any], runtime: bool = True) -> Any:
     if name in ('texture', 'texture2D', 'textureCube'):
         if any(is_unknown(a) for a in args):
             return UNKNOWN
@@ -1545,28 +1568,28 @@ def eval_builtin_call(name, args, runtime=True):
     raise Unknown('builtin ' + name)
 
 
-def angle_fold_dot(a, b):
+def angle_fold_dot(a: list[float], b: list[float]) -> float:
     result = f32(0.0)
     for x, y in zip(a, b):
         result = f32(result + f32(f32(x) * f32(y)))
     return result
 
 
-def angle_fold_length(a):
+def angle_fold_length(a: list[float]) -> float:
     result = f32(0.0)
     for x in a:
         result = f32(result + f32(f32(x) * f32(x)))
     return f32_sqrt_plain(result)
 
 
-def angle_gl_clamp(x, mn, mx):
+def angle_gl_clamp(x: float, mn: float, mx: float) -> float:
     x = f32(x); mn = f32(mn); mx = f32(mx)
     if x > mn:
         return mx if x > mx else x
     return mn
 
 
-def builtin_call(name, args, runtime=True):
+def builtin_call(name: str, args: list[Any], runtime: bool = True) -> Any:
     result = eval_builtin_call(name, args, runtime)
     if not runtime and isinstance(result, (Val, StructVal, ArrayVal)):
         if name not in ('texture', 'texture2D', 'texture2DProj', 'texture2DLod',
@@ -1670,7 +1693,12 @@ def builtin_vector(name, args, runtime=True):
             start = a.data[i]
             ti = t.data[0 if len(t.data) == 1 else i]
             if runtime:
-                out.append(f32(f32(f32(ti) * f32(f32(b.data[i]) - f32(start))) + f32(start)))
+                if getattr(t, 'const', False) and ti == 1.0:
+                    out.append(f32(b.data[i]))
+                elif getattr(t, 'const', False) and ti == 0.0:
+                    out.append(f32(start))
+                else:
+                    out.append(f32(f32(f32(ti) * f32(f32(b.data[i]) - f32(start))) + f32(start)))
             else:
                 x = f32(start); y = f32(b.data[i]); alpha = f32(ti)
                 term1 = f32(x * f32(f32(1.0) - alpha))
@@ -1718,7 +1746,10 @@ def builtin_vector(name, args, runtime=True):
                 if y == 0.0:
                     r = math.nan
                 else:
-                    r = f32(f32(x) - f32(f32(y) * sw_floor(float_binary('/', x, y))))
+                    q = float_binary('/', x, y)
+                    if runtime:
+                        fcheck(make_scalar('float', q))
+                    r = f32(f32(x) - f32(f32(y) * sw_floor(q)))
             out.append(f32(r))
         return fcheck(make_vec('float', n, out))
     if name == 'step':
@@ -2119,7 +2150,7 @@ class Parser:
                     if pty.startswith('sampler') and ('out' in pquals['qual'] or 'inout' in pquals['qual']):
                         raise Unknown('sampler out param')
                 if self.peek() == '{':
-                    body = self.parse_block()
+                    body = self.parse_block(0)
                     items.append(('func', ty, name, params, body))
                 else:
                     self.expect(';')
@@ -2164,30 +2195,34 @@ class Parser:
             break
         return params
 
-    def parse_block(self):
+    def parse_block(self, depth=0):
+        if depth > MAX_STMT_DEPTH:
+            raise Unknown('statement too complex')
         self.expect('{')
         self.push_prec()
         stmts = []
         try:
             while not self.accept('}'):
-                stmts.append(self.parse_stmt())
+                stmts.append(self.parse_stmt(depth + 1))
         finally:
             self.pop_prec()
         return ('block', stmts)
 
-    def parse_stmt(self):
+    def parse_stmt(self, depth=0):
+        if depth > MAX_STMT_DEPTH:
+            raise Unknown('statement too complex')
         token = self.peek()
         if token == '{':
-            return self.parse_block()
+            return self.parse_block(depth)
         if token == ';':
             self.take()
             return ('empty',)
         if token == 'if':
             self.take(); self.expect('(')
-            cond = self.parse_expr()
+            cond = self.parse_expr(0)
             self.expect(')')
-            yes = self.parse_stmt()
-            no = self.parse_stmt() if self.accept('else') else None
+            yes = self.parse_stmt(depth + 1)
+            no = self.parse_stmt(depth + 1) if self.accept('else') else None
             return ('if', cond, yes, no)
         if token == 'for':
             self.take(); self.expect('(')
@@ -2205,29 +2240,29 @@ class Parser:
                 self.expect(';')
                 init = ('decl', ty, quals, decls)
             else:
-                init = ('expr', self.parse_expr())
+                init = ('expr', self.parse_expr(0))
                 self.expect(';')
-            cond = None if self.peek() == ';' else self.parse_expr()
+            cond = None if self.peek() == ';' else self.parse_expr(0)
             self.expect(';')
-            step = None if self.peek() == ')' else self.parse_expr()
+            step = None if self.peek() == ')' else self.parse_expr(0)
             self.expect(')')
-            body = self.parse_stmt()
+            body = self.parse_stmt(depth + 1)
             return ('for', init, cond, step, body)
         if token == 'while':
             self.take(); self.expect('(')
-            cond = self.parse_expr()
+            cond = self.parse_expr(0)
             self.expect(')')
-            body = self.parse_stmt()
+            body = self.parse_stmt(depth + 1)
             return ('while', cond, body)
         if token == 'do':
             self.take()
-            body = self.parse_stmt()
+            body = self.parse_stmt(depth + 1)
             self.expect('while'); self.expect('(')
-            cond = self.parse_expr(); self.expect(')'); self.expect(';')
+            cond = self.parse_expr(0); self.expect(')'); self.expect(';')
             return ('do', body, cond)
         if token == 'return':
             self.take()
-            value = None if self.accept(';') else self.parse_expr()
+            value = None if self.accept(';') else self.parse_expr(0)
             if value is not None:
                 self.expect(';')
             return ('return', value)
@@ -2264,32 +2299,49 @@ class Parser:
             decls = self.parse_declarators()
             self.expect(';')
             return ('decl', ty, quals, decls)
-        expr = self.parse_expr()
+        expr = self.parse_expr(0)
         self.expect(';')
         return ('expr', expr)
 
-    def parse_expr(self):
-        left = self.parse_assign()
+    def parse_expr(self, depth=0):
+        left = self.parse_assign(depth)
+        return self.parse_comma_tail(left, depth)
+
+    def parse_comma_tail(self, left, depth):
+        chain = depth
         while self.accept(','):
-            right = self.parse_assign()
+            chain += 1
+            if chain >= MAX_EXPR_DEPTH:
+                raise Unknown('expression too complex')
+            right = self.parse_assign(chain)
             left = ('comma', left, right)
         return left
 
-    def parse_assign(self):
-        left = self.parse_ternary()
+    def parse_assign(self, depth=0):
+        if depth >= MAX_EXPR_DEPTH:
+            raise Unknown('expression too complex')
+        left = self.parse_ternary(depth)
+        return self.parse_assign_tail(left, depth)
+
+    def parse_assign_tail(self, left, depth):
         op = self.peek()
         if op in ('=', '+=', '-=', '*=', '/=', '%=', '<<=', '>>=', '&=', '^=', '|='):
             self.take()
-            right = self.parse_assign()
+            right = self.parse_assign(depth + 1)
             return ('assign', op, left, right)
         return left
 
-    def parse_ternary(self):
-        cond = self.parse_binary(0)
+    def parse_ternary(self, depth=0):
+        cond = self.parse_binary(0, depth)
+        return self.parse_ternary_tail(cond, depth)
+
+    def parse_ternary_tail(self, cond, depth):
         if self.accept('?'):
-            yes = self.parse_expr()
+            if depth + 1 >= MAX_EXPR_DEPTH:
+                raise Unknown('expression too complex')
+            yes = self.parse_expr(depth + 1)
             self.expect(':')
-            no = self.parse_assign()
+            no = self.parse_assign(depth + 1)
             return ('ternary', cond, yes, no)
         return cond
 
@@ -2297,48 +2349,95 @@ class Parser:
         ['||'], ['&&'], ['^^'], ['|'], ['^'], ['&'],
         ['==', '!='], ['<', '<=', '>', '>='], ['<<', '>>'], ['+', '-'], ['*', '/', '%'],
     ]
+    BINARY_PRECEDENCE = {op: level for level, ops in enumerate(BINARY_LEVELS) for op in ops}
 
-    def parse_binary(self, level):
-        if level == len(self.BINARY_LEVELS):
-            return self.parse_unary()
-        left = self.parse_binary(level + 1)
-        while self.peek() in self.BINARY_LEVELS[level]:
-            op = self.take()
-            right = self.parse_binary(level + 1)
-            left = ('binary', op, left, right)
-        return left
+    def parse_binary(self, level, depth=0):
+        if depth >= MAX_EXPR_DEPTH:
+            raise Unknown('expression too complex')
+        left = self.parse_unary(depth)
+        return self.parse_binary_prec(left, level, depth)
 
-    def parse_unary(self):
-        token = self.peek()
-        if token in ('+', '-', '!', '~', '++', '--'):
+    def parse_binary_prec(self, left, min_level, depth):
+        while True:
+            op = self.peek()
+            level = self.BINARY_PRECEDENCE.get(op)
+            if level is None or level < min_level:
+                return left
             self.take()
-            return ('unary', token, self.parse_unary())
-        return self.parse_postfix()
+            if depth + 1 >= MAX_EXPR_DEPTH:
+                raise Unknown('expression too complex')
+            right = self.parse_binary(level + 1, depth + 1)
+            left = ('binary', op, left, right)
 
-    def parse_postfix(self):
-        node = self.parse_primary()
+    def parse_binary_tail(self, left, depth):
+        return self.parse_binary_prec(left, 0, depth)
+
+    def parse_unary(self, depth=0):
+        ops = []
+        while self.peek() in ('+', '-', '!', '~', '++', '--'):
+            if depth + len(ops) >= MAX_EXPR_DEPTH:
+                raise Unknown('expression too complex')
+            ops.append(self.take())
+        expr = self.parse_postfix(depth + len(ops))
+        for op in reversed(ops):
+            expr = ('unary', op, expr)
+        return expr
+
+    def parse_postfix(self, depth=0):
+        node = self.parse_primary(depth)
+        return self.parse_postfix_tail(node, depth)
+
+    def parse_postfix_tail(self, node, depth):
+        chain = depth
         while True:
             if self.accept('['):
-                idx = self.parse_expr()
+                chain += 1
+                if chain >= MAX_EXPR_DEPTH:
+                    raise Unknown('expression too complex')
+                idx = self.parse_expr(chain)
                 self.expect(']')
                 node = ('index', node, idx)
             elif self.accept('.'):
+                chain += 1
+                if chain >= MAX_EXPR_DEPTH:
+                    raise Unknown('expression too complex')
                 field = self.take()
                 if not self.is_ident(field):
                     raise Unknown('field')
                 node = ('field', node, field)
             elif self.peek() in ('++', '--'):
+                chain += 1
+                if chain >= MAX_EXPR_DEPTH:
+                    raise Unknown('expression too complex')
                 op = self.take()
                 node = ('post', op, node)
             else:
-                break
-        return node
+                return node
 
-    def parse_primary(self):
+    def parse_expr_tail(self, node, depth):
+        node = self.parse_postfix_tail(node, depth)
+        node = self.parse_binary_tail(node, depth)
+        node = self.parse_ternary_tail(node, depth)
+        node = self.parse_assign_tail(node, depth)
+        return self.parse_comma_tail(node, depth)
+
+    def parse_primary(self, depth=0):
+        if depth >= MAX_EXPR_DEPTH:
+            raise Unknown('expression too complex')
         token = self.take()
         if token == '(':
-            expr = self.parse_expr()
-            self.expect(')')
+            parens = 1
+            while self.peek() == '(':
+                self.take()
+                parens += 1
+                if parens > MAX_PAREN_DEPTH:
+                    raise Unknown('expression too complex')
+            expr = self.parse_expr(depth + 1)
+            while parens > 0:
+                self.expect(')')
+                parens -= 1
+                if parens > 0 and self.peek() != ')':
+                    expr = self.parse_expr_tail(expr, depth + 1)
             return expr
         if token in ('true', 'false'):
             return ('bool', token == 'true')
@@ -2354,7 +2453,7 @@ class Parser:
                 args = []
                 if self.peek() != ')':
                     while True:
-                        args.append(self.parse_assign())
+                        args.append(self.parse_assign(depth + 1))
                         if self.accept(','):
                             continue
                         break
@@ -2950,7 +3049,7 @@ class Interpreter:
         if is_unknown(value) or base_kind(value.ty) != 'int':
             raise InvalidProgram('array size')
         length = int(value.data[0])
-        if length < 0 or length > 256:
+        if length <= 0 or length > 16384:
             raise InvalidProgram('array size')
         return length
 
@@ -3085,7 +3184,7 @@ class Interpreter:
                         if is_unknown(size_val) or base_kind(size_val.ty) != 'int':
                             raise InvalidProgram('array size')
                         size = int(size_val.data[0])
-                        if size < 0 or size > 256:
+                        if size <= 0 or size > 16384:
                             raise InvalidProgram('array size')
                         arr = ArrayVal(ty_norm, [default_val(ty_norm, self.structs) for _ in range(size)])
                         if init is not None:
@@ -3518,7 +3617,7 @@ class Interpreter:
                     if is_unknown(size_val) or base_kind(size_val.ty) != 'int':
                         raise InvalidProgram('array size')
                     size = int(size_val.data[0])
-                    if size < 0 or size > 256:
+                    if size <= 0 or size > 16384:
                         raise InvalidProgram('array size')
                     arr = ArrayVal(ty_norm, [default_val(ty_norm, self.structs) for _ in range(size)])
                     if init is not None:
@@ -3771,10 +3870,10 @@ def stage_array_len(array_expr, env):
         return None
     value = const_eval(array_expr, env)
     if value is None or is_unknown(value) or base_kind(value.ty) != 'int':
-        raise InvalidProgram('array size')
+        raise SeamRefusal('array size')
     length = int(value.data[0])
-    if length < 0 or length > 256:
-        raise InvalidProgram('array size')
+    if length <= 0 or length > 16384:
+        raise SeamRefusal('array size')
     return length
 
 
@@ -4378,7 +4477,7 @@ class StaticEnv:
         self.const_env.define(name, const_value)
 
 
-def static_const_eval(expr, env):
+def static_const_eval(expr: Any, env: Any) -> Any:
     if expr is None:
         return None
     try:
@@ -4387,7 +4486,7 @@ def static_const_eval(expr, env):
         return None
 
 
-def static_array_parts(ty):
+def static_array_parts(ty: str) -> tuple[int | None, str]:
     if ty.startswith('array['):
         end = ty.index(']')
         return int(ty[6:end]), ty[end + 2:]
@@ -4396,7 +4495,7 @@ def static_array_parts(ty):
     return None, ty
 
 
-def static_decl_type(ty, array_expr, env):
+def static_decl_type(ty: str, array_expr: Any, env: Any) -> str:
     ty = TYPE_ALIASES.get(ty, ty)
     if array_expr is not None:
         val = static_const_eval(array_expr, env)
@@ -4411,7 +4510,32 @@ def static_decl_type(ty, array_expr, env):
     return ty
 
 
-def static_non_const_var(expr, env, functions):
+PRIVATE_BASE_BYTES = {
+    'bool': 4, 'int': 4, 'float': 4,
+    'ivec2': 8, 'bvec2': 8, 'vec2': 8,
+    'ivec3': 12, 'bvec3': 12, 'vec3': 12,
+    'ivec4': 16, 'bvec4': 16, 'vec4': 16,
+    'mat2': 16, 'mat3': 36, 'mat4': 64,
+}
+
+
+def static_check_private_size(ty_norm: str, array_expr: Any, qual: set[str], env: Any) -> None:
+    if 'uniform' in qual:
+        return
+    base = PRIVATE_BASE_BYTES.get(ty_norm)
+    if base is None:
+        return
+    count = 1
+    if array_expr is not None:
+        val = static_const_eval(array_expr, env)
+        if val is None or is_unknown(val) or base_kind(val.ty) != 'int' or len(val.data) != 1:
+            return
+        count = int(val.data[0])
+    if base * count >= 65536:
+        raise SeamRefusal('private variable size')
+
+
+def static_non_const_var(expr: Any, env: Any, functions: Any) -> Any:
     kind = expr[0]
     if kind in ('int', 'float', 'bool'):
         return None
@@ -4474,7 +4598,7 @@ def static_non_const_var(expr, env, functions):
     return (None, None)
 
 
-def static_constructor_type(ty, args):
+def static_constructor_type(ty: str, args: list[str]) -> str:
     if not args:
         raise SeamRefusal('ctor empty')
     if any(a.startswith('struct:') or a.startswith('sampler') or a == 'void' or a.startswith('array') for a in args):
@@ -4496,11 +4620,11 @@ def static_constructor_type(ty, args):
     return ty
 
 
-def static_intish_type(t):
+def static_intish_type(t: str) -> bool:
     return t in ('int', 'any') or (t.startswith('ivec') and len(t) == 5)
 
 
-def static_vector_len(t):
+def static_vector_len(t: str) -> int | None:
     if t in ('vec2', 'vec3', 'vec4', 'ivec2', 'ivec3', 'ivec4', 'bvec2', 'bvec3', 'bvec4'):
         return int(t[-1])
     if t.startswith('mat') and len(t) == 4:
@@ -4731,7 +4855,7 @@ def static_type_of(expr, env, structs, functions, vertex):
                 uniform_vertex_array = False
                 if vertex and expr[1][0] == 'ident':
                     meta = env.lookup_meta(expr[1][1])
-                    if meta is not None and meta.get('storage') == 'uniform':
+                    if meta is not None and meta.get('storage') == Storage.UNIFORM:
                         uniform_vertex_array = True
                 if not uniform_vertex_array and static_non_const_var(expr[2], env, functions) is not None:
                     raise SeamRefusal('array index non-const symbol')
@@ -4756,7 +4880,7 @@ def static_type_of(expr, env, structs, functions, vertex):
     raise SeamRefusal('static expression ' + kind)
 
 
-def static_check_lvalue(expr, env, structs, functions, vertex):
+def static_check_lvalue(expr: Any, env: Any, structs: Any, functions: Any, vertex: bool) -> None:
     kind = expr[0]
     if kind == 'ident':
         name = expr[1]
@@ -4768,9 +4892,9 @@ def static_check_lvalue(expr, env, structs, functions, vertex):
         if meta.get('const_qual'):
             raise SeamRefusal('const lvalue')
         storage = meta.get('storage')
-        if storage in ('uniform', 'attribute', 'uniform_builtin', 'frag_coord', 'front_facing', 'point_coord'):
+        if storage in (Storage.UNIFORM, Storage.ATTRIBUTE, Storage.UNIFORM_BUILTIN, Storage.FRAG_COORD, Storage.FRONT_FACING, Storage.POINT_COORD):
             raise SeamRefusal('non-writable lvalue')
-        if storage == 'in':
+        if storage == Storage.IN:
             raise SeamRefusal('non-writable lvalue')
         return
     if kind == 'field':
@@ -4823,11 +4947,11 @@ def static_check_lvalue(expr, env, structs, functions, vertex):
     raise SeamRefusal('l-value required')
 
 
-def static_lvalue_is_output(expr, env):
+def static_lvalue_is_output(expr: Any, env: Any) -> bool:
     kind = expr[0]
     if kind == 'ident':
         meta = env.lookup_meta(expr[1])
-        return meta is not None and meta.get('storage') == 'out'
+        return meta is not None and meta.get('storage') == Storage.OUT
     if kind in ('field', 'index'):
         return static_lvalue_is_output(expr[1], env)
     if kind == 'ternary':
@@ -4838,7 +4962,7 @@ def static_lvalue_is_output(expr, env):
     return False
 
 
-def static_expr_writes_output(expr, env, vertex, calls=None):
+def static_expr_writes_output(expr: Any, env: Any, vertex: bool, calls: Any = None) -> bool:
     if vertex or expr is None:
         return False
     kind = expr[0]
@@ -4889,7 +5013,7 @@ def static_expr_writes_output(expr, env, vertex, calls=None):
     return False
 
 
-def static_walk_stmt(stmt, env, structs, functions, vertex, loop_depth=0, return_ty=None, reachable=True, calls=None):
+def static_walk_stmt(stmt: Any, env: Any, structs: Any, functions: Any, vertex: bool, loop_depth: int = 0, return_ty: Any = None, reachable: bool = True, calls: Any = None) -> tuple[bool, bool]:
     kind = stmt[0]
     if kind == 'block':
         env.push()
@@ -4917,6 +5041,7 @@ def static_walk_stmt(stmt, env, structs, functions, vertex, loop_depth=0, return
             if array_expr is not None:
                 static_type_of(array_expr, env, structs, functions, vertex)
             decl_ty = static_decl_type(ty_norm, array_expr, env)
+            static_check_private_size(ty_norm, array_expr, qual, env)
             init_const = None
             if init is not None:
                 init_ty = static_type_of(init, env, structs, functions, vertex)
@@ -4934,11 +5059,11 @@ def static_walk_stmt(stmt, env, structs, functions, vertex, loop_depth=0, return
                 if init_const is None or array_expr is not None:
                     raise SeamRefusal('const initializer')
             meta = {'const_qual': 'const' in qual, 'loop_index': False,
-                    'storage': 'local'}
+                    'storage': Storage.LOCAL}
             if 'out' in qual:
-                storage = 'out'
+                storage = Storage.OUT
             else:
-                storage = 'local'
+                storage = Storage.LOCAL
             meta['storage'] = storage
             env.define(name, decl_ty, meta, init_const if 'const' in qual else _SHADOW)
         return (reachable, wrote)
@@ -5006,7 +5131,7 @@ def static_walk_stmt(stmt, env, structs, functions, vertex, loop_depth=0, return
             raise SeamRefusal('for missing step')
         env.push()
         try:
-            meta = {'const_qual': False, 'loop_index': True, 'storage': 'loop_index'}
+            meta = {'const_qual': False, 'loop_index': True, 'storage': Storage.LOOP_INDEX}
             env.define(loop_name, ity, meta, _SHADOW)
             rhs_ty = static_type_of(rhs, env, structs, functions, vertex)
             if rhs_ty != ity:
@@ -5075,37 +5200,31 @@ def static_walk_stmt(stmt, env, structs, functions, vertex, loop_depth=0, return
 def static_program_validate(items, vertex):
     structs = collect_structs(items)
     functions = {}
-    function_order = []
-    for item in items:
-        if item[0] in ('func', 'proto'):
-            _, ret_ty, name, params = item[:4]
-            function_order.append(item)
     func_writes = {}
     func_calls = {}
     env = StaticEnv(structs)
     for name in BUILTIN_CONSTANTS:
-        env.define(name, 'int', {'const_qual': True, 'loop_index': False, 'storage': 'builtin_const'},
+        env.define(name, 'int', {'const_qual': True, 'loop_index': False, 'storage': Storage.BUILTIN_CONST},
                    Val('int', [s32(BUILTIN_CONSTANTS[name])], True))
-    env.define('gl_MaxVaryingVectors', 'int', {'const_qual': True, 'loop_index': False, 'storage': 'builtin_const'},
+    env.define('gl_MaxVaryingVectors', 'int', {'const_qual': True, 'loop_index': False, 'storage': Storage.BUILTIN_CONST},
                Val('int', [31], True))
-    env.define('gl_DepthRange', 'struct:gl_DepthRange', {'const_qual': False, 'loop_index': False, 'storage': 'uniform_builtin'}, _SHADOW)
+    env.define('gl_DepthRange', 'struct:gl_DepthRange', {'const_qual': False, 'loop_index': False, 'storage': Storage.UNIFORM_BUILTIN}, _SHADOW)
     if vertex:
-        env.define('gl_Position', 'vec4', {'const_qual': False, 'loop_index': False, 'storage': 'out'}, _SHADOW)
-        env.define('gl_PointSize', 'float', {'const_qual': False, 'loop_index': False, 'storage': 'out'}, _SHADOW)
-        env.define('gl_InstanceID', 'int', {'const_qual': False, 'loop_index': False, 'storage': 'attribute'}, _SHADOW)
+        env.define('gl_Position', 'vec4', {'const_qual': False, 'loop_index': False, 'storage': Storage.OUT}, _SHADOW)
+        env.define('gl_PointSize', 'float', {'const_qual': False, 'loop_index': False, 'storage': Storage.OUT}, _SHADOW)
+        env.define('gl_InstanceID', 'int', {'const_qual': False, 'loop_index': False, 'storage': Storage.ATTRIBUTE}, _SHADOW)
     else:
-        env.define('gl_FragColor', 'vec4', {'const_qual': False, 'loop_index': False, 'storage': 'out'}, _SHADOW)
-        env.define('gl_FragData', 'array[1]:vec4', {'const_qual': False, 'loop_index': False, 'storage': 'out'}, _SHADOW)
-        env.define('gl_FragCoord', 'vec4', {'const_qual': False, 'loop_index': False, 'storage': 'frag_coord'}, _SHADOW)
-        env.define('gl_FrontFacing', 'bool', {'const_qual': False, 'loop_index': False, 'storage': 'front_facing'}, _SHADOW)
-        env.define('gl_PointCoord', 'vec2', {'const_qual': False, 'loop_index': False, 'storage': 'point_coord'}, _SHADOW)
+        env.define('gl_FragColor', 'vec4', {'const_qual': False, 'loop_index': False, 'storage': Storage.OUT}, _SHADOW)
+        env.define('gl_FragData', 'array[1]:vec4', {'const_qual': False, 'loop_index': False, 'storage': Storage.OUT}, _SHADOW)
+        env.define('gl_FragCoord', 'vec4', {'const_qual': False, 'loop_index': False, 'storage': Storage.FRAG_COORD}, _SHADOW)
+        env.define('gl_FrontFacing', 'bool', {'const_qual': False, 'loop_index': False, 'storage': Storage.FRONT_FACING}, _SHADOW)
+        env.define('gl_PointCoord', 'vec2', {'const_qual': False, 'loop_index': False, 'storage': Storage.POINT_COORD}, _SHADOW)
     function_sigs = {}
     for item in items:
         if item[0] in ('func', 'proto'):
             _, ret_ty, name, params = item[:4]
             ret_norm = TYPE_ALIASES.get(ret_ty, ret_ty)
             param_types = []
-            param_quals = []
             for pquals, pty, pname, parr in params:
                 pty_norm = TYPE_ALIASES.get(pty, pty)
                 if pty_norm.startswith('sampler') and ('out' in pquals['qual'] or 'inout' in pquals['qual']):
@@ -5117,10 +5236,7 @@ def static_program_validate(items, vertex):
                     if array_val is None or is_unknown(array_val) or base_kind(array_val.ty) != 'int' or len(array_val.data) != 1:
                         raise SeamRefusal('param array size')
                     pty_norm = f'array[{int(array_val.data[0])}]:{pty_norm}'
-                elif parr is None and item[0] == 'func':
-                    pass
                 param_types.append(pty_norm)
-                param_quals.append((set(pquals['qual']), parr))
             function_sigs.setdefault(name, []).append((ret_norm, param_types))
     functions.update(function_sigs)
     for item in items:
@@ -5143,6 +5259,7 @@ def static_program_validate(items, vertex):
                 if array_expr is not None:
                     static_type_of(array_expr, env, structs, functions, vertex)
                 decl_ty = static_decl_type(ty_norm, array_expr, env)
+                static_check_private_size(ty_norm, array_expr, qual, env)
                 if init is not None and qual & {'uniform', 'attribute', 'varying'}:
                     raise SeamRefusal('qualified initializer')
                 init_const = None
@@ -5160,17 +5277,17 @@ def static_program_validate(items, vertex):
                     if init_const is None or array_expr is not None:
                         raise SeamRefusal('const initializer')
                 if 'uniform' in qual:
-                    storage = 'uniform'
+                    storage = Storage.UNIFORM
                 elif 'attribute' in qual:
-                    storage = 'attribute'
+                    storage = Storage.ATTRIBUTE
                 elif 'in' in qual:
-                    storage = 'in'
+                    storage = Storage.IN
                 elif 'out' in qual:
-                    storage = 'out'
+                    storage = Storage.OUT
                 elif 'varying' in qual:
-                    storage = 'varying'
+                    storage = Storage.VARYING
                 else:
-                    storage = 'global'
+                    storage = Storage.GLOBAL
                 meta = {'const_qual': 'const' in qual, 'loop_index': False, 'storage': storage}
                 env.define(name, decl_ty, meta, init_const if 'const' in qual else _SHADOW)
             continue
@@ -5187,11 +5304,11 @@ def static_program_validate(items, vertex):
                     raise SeamRefusal('main return')
             env.push()
             builtin_meta = {
-                'gl_Position': ('vec4', 'out'), 'gl_PointSize': ('float', 'out'),
-                'gl_InstanceID': ('int', 'attribute'),
-                'gl_FragColor': ('vec4', 'out'), 'gl_FragData': ('array[1]:vec4', 'out'),
-                'gl_FragCoord': ('vec4', 'frag_coord'), 'gl_FrontFacing': ('bool', 'front_facing'),
-                'gl_PointCoord': ('vec2', 'point_coord'),
+                'gl_Position': ('vec4', Storage.OUT), 'gl_PointSize': ('float', Storage.OUT),
+                'gl_InstanceID': ('int', Storage.ATTRIBUTE),
+                'gl_FragColor': ('vec4', Storage.OUT), 'gl_FragData': ('array[1]:vec4', Storage.OUT),
+                'gl_FragCoord': ('vec4', Storage.FRAG_COORD), 'gl_FrontFacing': ('bool', Storage.FRONT_FACING),
+                'gl_PointCoord': ('vec2', Storage.POINT_COORD),
             }
             for bname, (bty, bstorage) in builtin_meta.items():
                 if vertex and bname in ('gl_Position', 'gl_PointSize', 'gl_InstanceID'):
@@ -5199,11 +5316,11 @@ def static_program_validate(items, vertex):
                 elif not vertex and bname in ('gl_FragColor', 'gl_FragData', 'gl_FragCoord', 'gl_FrontFacing', 'gl_PointCoord'):
                     env.define(bname, bty, {'const_qual': False, 'loop_index': False, 'storage': bstorage}, _SHADOW)
             for bname, bval in BUILTIN_CONSTANTS.items():
-                env.define(bname, 'int', {'const_qual': True, 'loop_index': False, 'storage': 'builtin_const'},
+                env.define(bname, 'int', {'const_qual': True, 'loop_index': False, 'storage': Storage.BUILTIN_CONST},
                            Val('int', [s32(bval)], True))
-            env.define('gl_MaxVaryingVectors', 'int', {'const_qual': True, 'loop_index': False, 'storage': 'builtin_const'},
+            env.define('gl_MaxVaryingVectors', 'int', {'const_qual': True, 'loop_index': False, 'storage': Storage.BUILTIN_CONST},
                        Val('int', [31], True))
-            env.define('gl_DepthRange', 'struct:gl_DepthRange', {'const_qual': False, 'loop_index': False, 'storage': 'uniform_builtin'}, _SHADOW)
+            env.define('gl_DepthRange', 'struct:gl_DepthRange', {'const_qual': False, 'loop_index': False, 'storage': Storage.UNIFORM_BUILTIN}, _SHADOW)
             seen_params = set()
             for pquals, pty, pname, parr in params:
                 if pname is None:
@@ -5221,7 +5338,7 @@ def static_program_validate(items, vertex):
                 if 'const' in pqual and ('out' in pqual or 'inout' in pqual):
                     raise SeamRefusal('const out param')
                 const_qual = 'const' in pqual
-                storage = 'in' if 'in' in pqual or not ('out' in pqual or 'inout' in pqual) else ('out' if 'out' in pqual else 'inout')
+                storage = Storage.IN if 'in' in pqual or not ('out' in pqual or 'inout' in pqual) else (Storage.OUT if 'out' in pqual else Storage.INOUT)
                 env.define(pname, pty_norm, {'const_qual': const_qual, 'loop_index': False, 'storage': storage}, _SHADOW)
             calls = set()
             try:
@@ -5241,6 +5358,97 @@ def static_program_validate(items, vertex):
         if not func_writes.get('main', False):
             raise SeamRefusal('fragment output missing')
     return True
+
+
+def varying_pack_refusal(items_fs: Any, program_fs: Any) -> bool:
+    env = stage_const_env(items_fs)
+    items = []
+    order = 0
+    for item in items_fs:
+        if item[0] != 'decl':
+            continue
+        ty, quals, decls = item[1], item[2], item[3]
+        for name, array_expr, _init in decls:
+            order += 1
+            if name not in program_fs.used:
+                continue
+            if quals['qual'] & {'in', 'varying'}:
+                ty_norm = TYPE_ALIASES.get(ty, ty)
+                count = stage_array_len(array_expr, env) or 1
+                if ty_norm == 'mat4':
+                    rows, cols, cls = 4 * count, 4, 0
+                elif ty_norm == 'vec4':
+                    rows, cols, cls = count, 4, 0
+                elif ty_norm == 'mat2':
+                    rows, cols, cls = 2 * count, 4, 1
+                elif ty_norm == 'mat3':
+                    rows, cols, cls = 3 * count, 3, 2
+                elif ty_norm == 'vec3':
+                    rows, cols, cls = count, 3, 2
+                elif ty_norm == 'vec2':
+                    rows, cols, cls = count, 2, 3
+                else:
+                    rows, cols, cls = count, 1, 4
+                items.append((cls, -rows, order, rows, cols))
+    for bname, cols in (('gl_FragCoord', 4), ('gl_PointCoord', 4)):
+        if bname in program_fs.used:
+            items.append((0, -1, 1 << 30, 1, cols))
+    items.sort()
+    grid = [[False] * 4 for _ in range(31)]
+
+    def can_place(start, col, rows, cols):
+        return all(not grid[r][c] for r in range(start, start + rows) for c in range(col, col + cols))
+
+    def mark(start, col, rows, cols):
+        for r in range(start, start + rows):
+            for c in range(col, col + cols):
+                grid[r][c] = True
+
+    def place_top_down(col, rows, cols):
+        for start in range(0, 31 - rows + 1):
+            if can_place(start, col, rows, cols):
+                mark(start, col, rows, cols)
+                return True
+        return False
+
+    def place_bottom_up(col, rows, cols):
+        for start in range(31 - rows, -1, -1):
+            if can_place(start, col, rows, cols):
+                mark(start, col, rows, cols)
+                return True
+        return False
+
+    def place_float_best_fit(rows):
+        best = None
+        for col in range(3, -1, -1):
+            r = 0
+            while r < 31:
+                if grid[r][col]:
+                    r += 1
+                    continue
+                start = r
+                while r < 31 and not grid[r][col]:
+                    r += 1
+                run_len = r - start
+                if run_len >= rows and (best is None or run_len < best[0]):
+                    best = (run_len, start, col)
+        if best is None:
+            return False
+        mark(best[1], best[2], rows, 1)
+        return True
+
+    for _cls, _neg_rows, _order, rows, cols in items:
+        if rows > 31:
+            return True
+        if cols in (4, 3):
+            placed = place_top_down(0, rows, cols)
+        elif cols == 2:
+            placed = place_top_down(0, rows, 2) or place_bottom_up(2, rows, 2)
+        else:
+            placed = place_float_best_fit(rows)
+        if not placed:
+            return True
+    return False
 
 
 def link_varying_refusal(items_vs, items_fs, program_fs, structs_vs, structs_fs):
@@ -5756,6 +5964,8 @@ def declared_refusal(request: bytes) -> bool:
         program_vs = StageProgram(items_vs, True)
         program_fs = StageProgram(items_fs, False)
         if link_varying_refusal(items_vs, items_fs, program_fs, structs_vs, structs_fs):
+            return True
+        if varying_pack_refusal(items_fs, program_fs):
             return True
         fragment_used = []
         seen_varying = set()

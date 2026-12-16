@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
 import tempfile
 
@@ -85,10 +86,8 @@ def run(directory: Path, holdout: bool) -> int:
 def main() -> None:
     if len(sys.argv) != 2 or sys.argv[1] not in ('seen', 'holdout'):
         raise SystemExit('usage: threeway.py seen|holdout')
-    short = Path.home() / '.s' / f'mn-gl3-{os.getpid()}'
+    short = Path.home() / '.s' / f'mn-gl3-{os.getpid()}-{secrets.token_hex(4)}'
     short.parent.mkdir(exist_ok=True)
-    if short.exists() or short.is_symlink():
-        short.unlink()
     short.symlink_to(Path('.work/tmp').resolve())
     try:
         os.environ['TMPDIR'] = str(short)

@@ -808,7 +808,7 @@ _CONST_NUMBERS = [
 _FUZZ_SMALL_TRI = [(-0.12, -0.12), (0.0, -0.12), (-0.12, 0.0)]
 
 
-def _fuzz_shader_request(body, extra='', spec=''):
+def _fuzz_shader_request(body: str, extra: str = '', spec: str = '') -> bytes:
     vs = '''#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_pos;
@@ -825,7 +825,7 @@ void main() {{
                                [(0, 2, 8, 0, 0)], buffer, spec, vs, fs)
 
 
-def _float_expr_case(rng: random.Random, expr: str, extra: str = '', spec: str = '',
+def _float_expr_case(expr: str, extra: str = '', spec: str = '',
                      vector: int = 0) -> bytes:
     if vector == 0:
         body = f'colorOut = vec4({expr}, 0.0, 0.0, 1.0);'
@@ -1033,25 +1033,25 @@ def vector_builtin_case(rng: random.Random) -> bytes:
     d = rng.choice(_CONST_NUMBERS)
     kind = rng.randrange(12)
     if kind == 0:
-        return _float_expr_case(rng, f'dot(vec2({a}, {b}), vec2({c}, {d}))')
+        return _float_expr_case( f'dot(vec2({a}, {b}), vec2({c}, {d}))')
     if kind == 1:
-        return _float_expr_case(rng, f'distance(vec2({a}, {b}), vec2({c}, {d}))')
+        return _float_expr_case( f'distance(vec2({a}, {b}), vec2({c}, {d}))')
     if kind == 2:
-        return _float_expr_case(rng, f'normalize(vec2({a}, {b}))', vector=2)
+        return _float_expr_case( f'normalize(vec2({a}, {b}))', vector=2)
     if kind == 3:
-        return _float_expr_case(rng, f'normalize(vec3({a}, {b}, {c}))', vector=3)
+        return _float_expr_case( f'normalize(vec3({a}, {b}, {c}))', vector=3)
     if kind == 4:
-        return _float_expr_case(rng, f'reflect(vec2({a}, {b}), vec2({c}, {d}))', vector=2)
+        return _float_expr_case( f'reflect(vec2({a}, {b}), vec2({c}, {d}))', vector=2)
     if kind == 5:
-        return _float_expr_case(rng, f'refract(vec2({a}, {b}), vec2({c}, {d}), {rng.choice(_CONST_NUMBERS)})', vector=2)
+        return _float_expr_case( f'refract(vec2({a}, {b}), vec2({c}, {d}), {rng.choice(_CONST_NUMBERS)})', vector=2)
     if kind == 6:
-        return _float_expr_case(rng, f'faceforward(vec3({a}, {b}, {c}), vec3({d}, 1.0, 0.5), vec3(-1.0, 0.25, 2.0))', vector=3)
+        return _float_expr_case( f'faceforward(vec3({a}, {b}, {c}), vec3({d}, 1.0, 0.5), vec3(-1.0, 0.25, 2.0))', vector=3)
     if kind == 7:
-        return _float_expr_case(rng, f'cross(vec3({a}, {b}, {c}), vec3({d}, 1.0, 0.5))', vector=3)
+        return _float_expr_case( f'cross(vec3({a}, {b}, {c}), vec3({d}, 1.0, 0.5))', vector=3)
     if kind == 8:
-        return _float_expr_case(rng, f'vec2({a}, {b}) / {rng.choice(_CONST_NUMBERS)}', vector=2)
+        return _float_expr_case( f'vec2({a}, {b}) / {rng.choice(_CONST_NUMBERS)}', vector=2)
     if kind == 9:
-        return _float_expr_case(rng, f'mat2({a}, {b}, {c}, {d}) * vec2(0.5, 0.25)', vector=2)
+        return _float_expr_case( f'mat2({a}, {b}, {c}, {d}) * vec2(0.5, 0.25)', vector=2)
     if kind == 10:
         return _fuzz_shader_request(f'mat2 m = mat2({a}, {b}, {c}, {d}); mat2 n = matrixCompMult(m, mat2(0.5, 1.0, 1.0, 0.25)); '
                                     'colorOut = vec4(n[0][0], n[1][1], 0.0, 1.0);')
@@ -1125,7 +1125,6 @@ def static_refusal_case(rng: random.Random) -> bytes:
         ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); vec3 v = vec3(vec2(1.0));', ''),
         ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); mat2 m = mat2(mat3(1.0), 2.0);', ''),
         ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); vec2 v = vec2(1.0, 2.0, 3.0);', ''),
-        ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); vec2 v = vec2(1.0, 2.0, 3.0);', ''),
         ('', 'colorOut = vec4(1.0, 0.0, 0.0, 1.0); vec2 v = vec2(vec3(1.0));', ''),
         ('', 'struct S { float x; }; S s = S(1.0, 2.0); colorOut = vec4(s.x, 0.0, 0.0, 1.0);', ''),
         ('', 'struct S { float x; }; S s = S(1); colorOut = vec4(s.x, 0.0, 0.0, 1.0);', ''),
@@ -1143,8 +1142,6 @@ def static_refusal_case(rng: random.Random) -> bytes:
         ('', 'vec4 c = vec4(1.0); colorOut = c;', ''),
     ]
     extra, body, spec = rng.choice(choices)
-    if body.startswith('#version'):
-        return _fuzz_shader_request(body, extra, spec)
     return _fuzz_shader_request(body, extra, spec)
 
 
