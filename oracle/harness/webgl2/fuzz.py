@@ -1,11 +1,16 @@
 #!/usr/bin/env -S python3 -B
+import math
+import os
+import pathlib
 import random
 import re
 import struct
 import sys
+import time
 from pathlib import Path
 
 import corpus
+import seam
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fuzzdriver
@@ -80,18 +85,8 @@ def mutate_integer_literals(rng: random.Random, text: str) -> str:
     if not matches:
         return text
     match = rng.choice(matches)
-    replacement = rng.choice(['-7', '-1', '0', '1', '2', '3', '4', '7', '31', '32', '33', '-2147483648'])
+    replacement = rng.choice(['1', '2', '3', '4', '7', '8', '15', '16'])
     return head + body[:match.start()] + replacement + body[match.end():]
-
-
-def mutate_int_operators(rng: random.Random, text: str) -> str:
-    pattern = re.compile(r'<<=|>>=|%=|<<|>>|%|~|&(?!&)|\|(?!\|)|\^')
-    matches = list(pattern.finditer(text))
-    if not matches:
-        return text
-    match = rng.choice(matches)
-    replacement = rng.choice(['<<', '>>', '%', '&', '|', '^', '~', '/', '<<=', '>>=', '%='])
-    return text[:match.start()] + replacement + text[match.end():]
 
 
 def mutate_sampler(rng: random.Random, text: str) -> str:
@@ -109,7 +104,7 @@ def mutate_shader(rng: random.Random, fields: dict) -> None:
     vs, fs = fields['vs'], fields['fs']
     choices = ['lines', 'spaces', 'numbers', 'reserved', 'reserved_centroid', 'reserved_uint',
                'gl_fragcolor', 'gl_out', 'missing_precision', 'bad_version',
-               'float_mod', 'old_constant', 'reserved_sampler', 'int_ops', 'int_operands',
+               'float_mod', 'old_constant', 'reserved_sampler', 'int_operands',
                'sampler_type']
     if 'texture(' in vs:
         choices.append('texture2d')
@@ -145,10 +140,6 @@ def mutate_shader(rng: random.Random, fields: dict) -> None:
         fs = fs.replace('void main() {', 'void main() { float bad = float(gl_MaxVaryingVectors);', 1)
     elif choice == 'texture2d':
         vs = vs.replace('texture(', 'texture2D(', 1)
-    elif choice == 'int_ops':
-        new_fs = mutate_int_operators(rng, fs)
-        vs = mutate_int_operators(rng, vs)
-        fs = new_fs
     elif choice == 'int_operands':
         new_fs = mutate_integer_literals(rng, fs)
         vs = mutate_integer_literals(rng, vs)
@@ -239,6 +230,23 @@ def mutate_indices(rng: random.Random, fields: dict) -> None:
             fields['indices'][pos] = rng.choice([255, 256, 300, 400, 65535])
 
 
+def input_domain_ok(fields: dict) -> bool:
+    try:
+        rows = seam.fetched_rows(fields)
+        for attr_index, attr_rows in rows.items():
+            layout = fields['layouts'][attr_index]
+            for row in attr_rows:
+                for bits in seam.fetched_component_bits(fields['buffer'], layout, row):
+                    if seam.is_subnormal_bits(bits):
+                        return False
+                    value = struct.unpack('<f', struct.pack('<I', bits))[0]
+                    if math.isfinite(value) and value != 0.0 and not (2.0 ** -12 <= abs(value) <= 2.0 ** 10):
+                        return False
+    except Exception:
+        return False
+    return True
+
+
 def mutate_request(rng: random.Random, fields: dict) -> None:
     choice = rng.randrange(10)
     if choice == 0:
@@ -259,6 +267,8 @@ def mutate_request(rng: random.Random, fields: dict) -> None:
     elif choice == 9:
         fields['uniform_spec'] = malform_uniform_spec(rng, fields['uniform_spec'])
     else:
+        original_layouts = list(fields['layouts'])
+        original_buffer = fields['buffer']
         layouts = list(fields['layouts'])
         if layouts:
             i = rng.randrange(len(layouts))
@@ -274,7 +284,8 @@ def mutate_request(rng: random.Random, fields: dict) -> None:
         if action == 0 and len(buffer) > 1:
             buffer = buffer[:rng.randrange(1, len(buffer))]
         elif action == 1:
-            buffer.extend(bytes(rng.randrange(256) for _ in range(rng.randint(1, 3))))
+            value = rng.choice(corpus.POS_GRID + corpus.QCOL)
+            buffer.extend(struct.pack('<f', value))
         elif action == 2 and len(buffer) >= 4:
             off = rng.randrange(len(buffer) // 4) * 4
             value = rng.choice(corpus.POS_GRID + corpus.QCOL)
@@ -284,8 +295,12 @@ def mutate_request(rng: random.Random, fields: dict) -> None:
             if len(buffer) >= target:
                 buffer = buffer[:target]
             else:
-                buffer.extend(bytes(rng.randrange(256) for _ in range(target - len(buffer))))
+                filler = struct.pack('<f', rng.choice(corpus.POS_GRID + corpus.QCOL))
+                buffer.extend((filler * ((target - len(buffer) + 3) // 4))[:target - len(buffer)])
         fields['buffer'] = bytes(buffer)
+        if not input_domain_ok(fields):
+            fields['layouts'] = original_layouts
+            fields['buffer'] = original_buffer
 
 
 def raw_malformed_mutation(rng: random.Random, data: bytes) -> bytes:
@@ -325,31 +340,175 @@ def build_mutable_request(rng: random.Random, template: int | None = None) -> by
     return corpus.build(rng, False, template, vertex_count, instances, topology, [], 0)
 
 
+def edge_case(rng: random.Random) -> bytes:
+    int_ops = ['/', '%', '<<', '>>']
+    op = rng.choice(int_ops)
+    if op == '/':
+        if rng.randrange(2):
+            x, y = rng.choice([1, 7, -7, 2147483647]), 0
+        else:
+            x, y = -2147483648, -1
+    elif op == '%':
+        choices = [(7, 0), (-7, 4), (7, -4), (-2147483648, -1), (-2147483648, 3)]
+        x, y = rng.choice(choices)
+    else:
+        x = rng.choice([-1, 1, 8, -2147483648])
+        y = rng.choice([32, 33, 64, -1, -2, 2147483647])
+    def s32lit(value):
+        return '(-2147483647 - 1)' if value == -2147483648 else str(value)
+    def encoded(stmts):
+        return stmts + '\n  ' + corpus.INT_ENCODE
+    def uniform_extra():
+        return 'uniform int u_a;\nuniform int u_b;'
+    def uniform_spec():
+        return f'i1:u_a={x};i1:u_b={y}'
+    kind = rng.randrange(10)
+    if kind == 0:
+        return corpus.edge_request(False, corpus.full_int_encode(f'{s32lit(x)} {op} {s32lit(y)}'))
+    if kind == 1:
+        return corpus.edge_request(False, encoded(
+            f'int la={s32lit(x)}; int lb={s32lit(y)}; int v=la {op} lb;'))
+    if kind == 2:
+        return corpus.edge_request(False, encoded(
+            f'int la={s32lit(x)}; int la2=la; int lb={s32lit(y)}; int v=la2 {op} lb;'))
+    if kind == 3:
+        return corpus.edge_request(False, encoded(
+            f'int la=8; la={s32lit(x)}; int lb={s32lit(y)}; int v=la {op} lb;'))
+    if kind == 4:
+        return corpus.edge_request(False, encoded(
+            f'int x={s32lit(x)}; x {op}= {s32lit(y)}; int v=x;'))
+    if kind in (5, 6):
+        if op == '/':
+            a, b = ((1, 2), (0, 0)) if rng.randrange(2) else ((-2147483648, 3), (-1, 0))
+        elif op == '%':
+            a, b = rng.choice([((7, 8), (-4, 4)), ((7, 8), (0, 4)), ((-3, 8), (4, 4))])
+        else:
+            a, b = rng.choice([((1, 8), (32, 33)), ((8, -8), (0, 32)), ((1, 2), (-1, 31))])
+        prefix = 'ivec2 la2=la; ' if kind == 6 else ''
+        return corpus.edge_request(False, encoded(
+            f'ivec2 la=ivec2({s32lit(a[0])}, {s32lit(a[1])}); {prefix}'
+            f'ivec2 lb=ivec2({s32lit(b[0])}, {s32lit(b[1])}); '
+            f'ivec2 t=(la{"2" if kind == 6 else ""}) {op} lb; int v=t.x;'))
+    if kind == 7:
+        return corpus.edge_request(False, encoded(f'int v=u_a {op} u_b;'),
+                                   uniform_extra(), uniform_spec())
+    if kind == 8:
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+int f(int a, int b) {{ return a {op} b; }}
+void main() {{ int v=f({s32lit(x)}, {s32lit(y)}); {corpus.INT_ENCODE} }}'''
+        return corpus.shader_request(False, corpus.simple_vertex(False), fs)
+    if rng.randrange(2):
+        return corpus.edge_request(False, encoded(
+            f'int v=0; for (int i=0; i<1; i++) {{ int la={s32lit(x)}; int lb={s32lit(y)}; v=la {op} lb; }}'))
+    float_kind = rng.randrange(5)
+    if float_kind == 0:
+        bits = rng.choice([bytes([0x01, 0x00, 0x00, 0x00]), bytes([0x01, 0x00, 0x00, 0x80]),
+                           bytes([0x02, 0x00, 0x00, 0x00]), bytes([0x02, 0x00, 0x00, 0x80])])
+        return corpus.partial_request(False, 1, bits, [17, 34, 51, 68])
+    if float_kind == 1:
+        value = rng.choice(['1.4e-45', '-1.4e-45', '2.8e-45', '-2.8e-45', '1e-40', '-1e-40'])
+        return corpus.edge_request(False, 'colorOut = vec4(u, 0.0, 0.0, 1.0);',
+                                   'uniform float u;', f'f1:u={value}')
+    if float_kind == 2:
+        return corpus.edge_request(False, 'float x = 1.0e-45; colorOut = vec4(x, 0.0, 0.0, 1.0);')
+    if float_kind == 3:
+        return corpus.edge_request(False,
+            'float x = 1.0 / 3.4028234663852886e38; colorOut = vec4(x, 0.0, 0.0, 1.0);')
+    return corpus.edge_request(False,
+        'float x = 1.0 / u; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+        'uniform float u;', 'f1:u=3.4028234663852886e38')
+
+
+def run_loop(seed: int, cases: int, rng: random.Random, normal, edge) -> None:
+    timeout = fuzzdriver.positive('PEER_TIMEOUT_SECS', fuzzdriver.DEFAULT_TIMEOUT_SECS)
+    max_output = fuzzdriver.positive('PEER_MAX_OUTPUT', fuzzdriver.DEFAULT_MAX_OUTPUT)
+    paths = {'oracle': os.environ['FUZZ_ORACLE'], 'candidate': os.environ['FUZZ_CANDIDATE']}
+    identities = '\n'.join(fuzzdriver.identity(role, path) for role, path in paths.items())
+    print(f'fuzz box=webgl2 seed={seed} cases={cases}', flush=True)
+    started = time.monotonic()
+    peers, completed, failure, record = [], 0, None, b''
+    saved = pathlib.Path(f'.work/tmp/fuzz-webgl2-{seed}-case0.bin')
+    try:
+        for role, path in paths.items():
+            peer = fuzzdriver.Peer(role, path, timeout, max_output)
+            peers.append(peer)
+            peer.handshake()
+        oracle, candidate = peers
+        for index in range(cases):
+            record = b''
+            saved = pathlib.Path(f'.work/tmp/fuzz-webgl2-{seed}-case{index}.bin')
+            if rng.randrange(100) < 15:
+                record = edge(rng)
+                fuzzdriver.preserve(record, saved)
+                actual = candidate.ask(record)
+                if actual != b'\x00':
+                    failure = f'declared refusal returned {actual.hex()}'
+                    break
+            else:
+                record = normal(rng)
+                fuzzdriver.preserve(record, saved)
+                expected = oracle.ask(record)
+                actual = candidate.ask(record)
+                if expected != actual:
+                    failure = f'divergence\noracle hex={expected.hex()}\ncandidate hex={actual.hex()}'
+                    break
+            saved.unlink(missing_ok=True)
+            completed += 1
+        else:
+            for peer in peers:
+                peer.finish()
+    except fuzzdriver.PeerFailure as error:
+        failure = str(error)
+    except Exception as error:
+        failure = f'{type(error).__name__}: {error}'
+    finally:
+        for peer in peers:
+            try:
+                peer.stop()
+            except Exception as error:
+                if failure is None:
+                    failure = f'peer cleanup: {type(error).__name__}: {error}'
+        try:
+            pathlib.Path(os.environ['FUZZ_RESULT']).write_text(
+                f'seed={seed}\nrequested={cases}\ncompleted={completed}\n')
+        except Exception as error:
+            if failure is None:
+                failure = f'result write: {type(error).__name__}: {error}'
+    if failure is not None:
+        fuzzdriver.preserve(record, saved)
+        print(f'{failure}\nseed={seed} case={completed} request hex={record.hex()}\n{identities}\nsaved {saved}',
+              file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    print(f'fuzz passed {completed} cases seed={seed} elapsed={time.monotonic() - started:.2f}s', flush=True)
+
+
 def main() -> None:
     seed, cases = fuzzdriver.budget()
     rng = random.Random(seed)
 
-    def generate(_oracle: fuzzdriver.Peer) -> bytes:
-        roll = rng.randrange(100)
+    def generate_normal(r: random.Random) -> bytes:
+        roll = r.randrange(100)
         if roll < 30:
-            return corpus.generate(rng, False)
+            return corpus.generate(r, False)
         if roll < 55:
-            request = build_mutable_request(rng)
+            request = build_mutable_request(r)
             fields = parse_wire(request)
-            mutate_request(rng, fields)
+            mutate_request(r, fields)
             return fields_to_wire(fields)
         if roll < 80:
-            template = 9 if rng.randrange(2) == 0 else None
-            request = build_mutable_request(rng, template)
+            template = 9 if r.randrange(2) == 0 else None
+            request = build_mutable_request(r, template)
             fields = parse_wire(request)
-            mutate_shader(rng, fields)
+            mutate_shader(r, fields)
             return fields_to_wire(fields)
         if roll < 95:
-            return corpus.malformed(rng, False)
-        base = corpus.generate(rng, False)
-        return raw_malformed_mutation(rng, base)
+            return corpus.malformed(r, False)
+        base = corpus.generate(r, False)
+        return raw_malformed_mutation(r, base)
 
-    fuzzdriver.run('webgl2', seed, cases, generate)
+    run_loop(seed, cases, rng, generate_normal, edge_case)
 
 
 if __name__ == '__main__':

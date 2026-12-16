@@ -19,8 +19,9 @@
             if (colon.length !== 2) return false;
             const [kind, name] = colon;
             if (!name) return false;
-            if (!['f1', 'f2', 'f3', 'f4', 'i1', 'i2', 'i3', 'i4', 'm2'].includes(kind)) return false;
-            if (kind === 'm2' && rhs.split(',').length !== 4) return false;
+            const counts = {f1:1, f2:2, f3:3, f4:4, i1:1, i2:2, i3:3, i4:4, m2:4};
+            if (!(kind in counts)) return false;
+            if (rhs.split(',').length !== counts[kind]) return false;
         }
         return true;
     };

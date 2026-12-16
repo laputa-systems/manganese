@@ -240,13 +240,23 @@ struct Translated {
     instance_id: bool,
 }
 
+fn parse_version_number(token: &str) -> Option<u32> {
+    if let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse().ok()
+}
+
 fn valid_version_line(line: &str) -> bool {
     let bytes = line.as_bytes();
     let mut tokens: Vec<&str> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if matches!(b, b' ' | b'\t' | b'\r') {
+        if matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
             i += 1;
             continue;
         }
@@ -296,11 +306,21 @@ fn valid_version_line(line: &str) -> bool {
         }
         return false;
     }
-    tokens.len() == 4 && tokens[0] == "#" && tokens[1] == "version" && tokens[2] == "300" && tokens[3] == "es"
+    tokens.len() == 4
+        && tokens[0] == "#"
+        && tokens[1] == "version"
+        && parse_version_number(tokens[2]) == Some(300)
+        && tokens[3] == "es"
+}
+
+fn has_line_continuation(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    bytes.windows(2).any(|pair| pair == b"\\\n")
+        || bytes.windows(3).any(|triple| triple == b"\\\r\n")
 }
 
 fn translate(source: &str, vertex: bool) -> Option<Translated> {
-    if !source.is_ascii() || source.len() > MAX_RECORD {
+    if !source.is_ascii() || source.len() > MAX_RECORD || has_line_continuation(source) {
         return None;
     }
     let (first, rest) = match source.find('\n') {
@@ -799,18 +819,12 @@ fn js_to_i32(value: f64) -> i32 {
     (modulo as u64 as u32) as i32
 }
 
-fn float_arguments(rhs: &str, count: usize) -> Vec<f32> {
-    let parts: Vec<&str> = rhs.split(',').collect();
-    (0..count)
-        .map(|i| parts.get(i).map_or(0.0, |text| js_number(text)) as f32)
-        .collect()
+fn float_values(parts: &[&str]) -> Vec<f32> {
+    parts.iter().map(|text| js_number(text) as f32).collect()
 }
 
-fn int_arguments(rhs: &str, count: usize) -> Vec<i32> {
-    let parts: Vec<&str> = rhs.split(',').collect();
-    (0..count)
-        .map(|i| parts.get(i).map_or(0, |text| js_to_i32(js_number(text))))
-        .collect()
+fn int_values(parts: &[&str]) -> Vec<i32> {
+    parts.iter().map(|text| js_to_i32(js_number(text))).collect()
 }
 
 fn apply_uniforms(program: &mut Program, spec: &str) -> Option<()> {
@@ -827,41 +841,45 @@ fn apply_uniforms(program: &mut Program, spec: &str) -> Option<()> {
         let mut colon = lhs.split(':');
         let kind = colon.next()?;
         let name = colon.next()?;
-        if colon.next().is_some()
-            || name.is_empty()
-            || !matches!(kind, "f1" | "f2" | "f3" | "f4" | "i1" | "i2" | "i3" | "i4" | "m2")
-        {
+        if colon.next().is_some() || name.is_empty() {
             return None;
         }
-        if kind == "m2" && rhs.split(',').count() != 4 {
+        let expected = match kind {
+            "f1" | "i1" => 1,
+            "f2" | "i2" => 2,
+            "f3" | "i3" => 3,
+            "f4" | "i4" | "m2" => 4,
+            _ => return None,
+        };
+        let parts: Vec<&str> = rhs.split(',').collect();
+        if parts.len() != expected {
             return None;
         }
-        if !program.has_active_uniform(name) {
-            continue;
-        }
-        match kind {
-            "f1" | "f2" | "f3" | "f4" => {
-                let count = match kind { "f1" => 1, "f2" => 2, "f3" => 3, _ => 4 };
-                let values = float_arguments(rhs, count);
-                program.uniform_f(name, &values)?;
+        if matches!(kind, "f1" | "f2" | "f3" | "f4" | "m2") {
+            let values = float_values(&parts);
+            if values.iter().any(|value| value.is_subnormal()) {
+                return None;
             }
-            "i1" | "i2" | "i3" | "i4" => {
-                let count = match kind { "i1" => 1, "i2" => 2, "i3" => 3, _ => 4 };
-                let values = int_arguments(rhs, count);
-                program.uniform_i(name, &values)?;
+            if !program.has_active_uniform(name) {
+                continue;
             }
-            "m2" => {
-                let parts: Vec<&str> = rhs.split(',').collect();
-                let values: Vec<f32> = parts.iter().map(|text| js_number(text) as f32).collect();
-                program.uniform_matrix2(name, &values)?;
+            match kind {
+                "f1" | "f2" | "f3" | "f4" => program.uniform_f(name, &values)?,
+                "m2" => program.uniform_matrix2(name, &values)?,
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
+        } else {
+            let values = int_values(&parts);
+            if !program.has_active_uniform(name) {
+                continue;
+            }
+            program.uniform_i(name, &values)?;
         }
     }
     Some(())
 }
 
-fn fetch_attribute(buffer: &[u8], attr: &AttributeLayout, row: usize) -> [f32; 4] {
+fn fetch_attribute(buffer: &[u8], attr: &AttributeLayout, row: usize) -> Option<[f32; 4]> {
     let stride = effective_stride(attr);
     let start = row.checked_mul(stride).and_then(|base| base.checked_add(usize::from(attr.offset)));
     let mut values = [0f32, 0., 0., 1.];
@@ -875,9 +893,12 @@ fn fetch_attribute(buffer: &[u8], attr: &AttributeLayout, row: usize) -> [f32; 4
             bytes[..available].copy_from_slice(&buffer[offset..offset + available]);
         }
         let value_f32 = f32::from_le_bytes(bytes);
-        *value = if value_f32 != 0.0 && value_f32.abs() < f32::MIN_POSITIVE { 0.0 } else { value_f32 };
+        if value_f32.is_subnormal() {
+            return None;
+        }
+        *value = value_f32;
     }
-    values
+    Some(values)
 }
 
 fn draw_instance(
@@ -892,7 +913,7 @@ fn draw_instance(
         let mut entries = Vec::with_capacity(request.attributes.len() + 1);
         for attr in &request.attributes {
             let row = if attr.divisor > 0 { instance / usize::from(attr.divisor) } else { vertex };
-            entries.push((usize::from(attr.location), fetch_attribute(request.buffer, attr, row)));
+            entries.push((usize::from(attr.location), fetch_attribute(request.buffer, attr, row)?));
         }
         if let Some(location) = instance_location {
             entries.push((location, [instance as f32, 0., 0., 1.]));
@@ -1149,5 +1170,117 @@ mod tests {
         assert!(render(&request_full(vs, plain, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "f4:u=1=2,0,0,1")).is_none());
         let response = render(&request_full(vs, plain, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "f4:u=1,0,0,1")).expect("valid uniform");
         assert_eq!(&response[..5], &[1, 255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn integer_seam_refuses_edges_and_keeps_defined_forms_exact() {
+        let vs = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+        let tri = f32s(&[-1., -1., 3., -1., -1., 3.]);
+        let frag = |pre: &str, body: &str| {
+            format!("#version 300 es\nprecision highp float;\n{pre}\nout vec4 colorOut;\nvoid main() {{ {body} }}\n")
+        };
+        let refuse = |pre: &str, body: &str, spec: &str| {
+            let fs = frag(pre, body);
+            assert!(
+                render(&request_full(vs, &fs, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], spec)).is_none(),
+                "{body} {spec}"
+            );
+        };
+        for body in [
+            "int v = 1 / 0; colorOut = vec4(float(v));",
+            "int v = 1 % 0; colorOut = vec4(float(v));",
+            "int v = (-2147483647 - 1) / (-1); colorOut = vec4(float(v));",
+            "int v = (-2147483647 - 1) % (-1); colorOut = vec4(float(v));",
+            "int v = 7 % (-4); colorOut = vec4(float(v));",
+            "int v = 1 << 32; colorOut = vec4(float(v));",
+            "int v = 1 >> (-1); colorOut = vec4(float(v));",
+            "int x = 1; x <<= 32; colorOut = vec4(float(x));",
+            "ivec2 t = ivec2(1, 2) / ivec2(0, 1); int v = t.x; colorOut = vec4(float(v));",
+            "ivec2 t = ivec2(7, 8) % ivec2(4, -4); int v = t.y; colorOut = vec4(float(v));",
+            "ivec2 la = ivec2(1, 8); int v = (la << ivec2(32, 33)).x; colorOut = vec4(float(v));",
+            "int la = 8; int la2 = la; int lc = 33; int v = la2 >> lc; colorOut = vec4(float(v));",
+        ] {
+            refuse("", body, "");
+        }
+        let ints = "uniform int u_a;\nuniform int u_b;";
+        for (body, spec) in [
+            ("int v = u_a / u_b; colorOut = vec4(float(v));", "i1:u_a=-2147483648;i1:u_b=-1"),
+            ("int v = u_a / u_b; colorOut = vec4(float(v));", "i1:u_a=7;i1:u_b=0"),
+            ("int v = u_a % u_b; colorOut = vec4(float(v));", "i1:u_a=7;i1:u_b=-4"),
+            ("int v = u_a % u_b; colorOut = vec4(float(v));", "i1:u_a=-2147483648;i1:u_b=-1"),
+            ("int v = u_a << u_b; colorOut = vec4(float(v));", "i1:u_a=1;i1:u_b=32"),
+            ("int v = u_a >> u_b; colorOut = vec4(float(v));", "i1:u_a=1;i1:u_b=-1"),
+        ] {
+            refuse(ints, body, spec);
+        }
+        let response = render(&request_full(
+            vs,
+            &frag("", "int la = 7; int lb = 4; int v = (la / lb) * 16 + (la % lb); colorOut = vec4(float(v & 255) / 255.0, 0.0, 0.0, 1.0);"),
+            &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "",
+        )).expect("in seam scalar");
+        assert_eq!(&response[..5], &[1, 19, 0, 0, 255]);
+        let response = render(&request_full(
+            vs,
+            &frag("", "ivec2 la = ivec2(8, 16); ivec2 lc = ivec2(0, 31); ivec2 t = la << lc; int v = t.x; colorOut = vec4(float(v & 255) / 255.0, 0.0, 0.0, 1.0);"),
+            &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "",
+        )).expect("in seam vector");
+        assert_eq!(&response[..5], &[1, 8, 0, 0, 255]);
+    }
+
+    #[test]
+    fn float_seam_refuses_denormals_and_subnormal_results() {
+        let vs = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+        let tri = f32s(&[-1., -1., 3., -1., -1., 3.]);
+        let frag = |body: &str| format!("#version 300 es\nprecision highp float;\nuniform float u;\nout vec4 colorOut;\nvoid main() {{ {body} }}\n");
+        for spec in ["f1:u=1.4e-45", "f1:u=-1.4e-45", "f1:u=2.8e-45"] {
+            let fs = frag("colorOut = vec4(u, 0.0, 0.0, 1.0);");
+            assert!(render(&request_full(vs, &fs, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], spec)).is_none(), "{spec}");
+        }
+        for body in [
+            "float x = 1.401298464324817e-45; colorOut = vec4(x, 0.0, 0.0, 1.0);",
+            "float x = 1.0 / 3.4028234663852886e38; colorOut = vec4(x, 0.0, 0.0, 1.0);",
+            "float x = 1.0 / u; colorOut = vec4(x, 0.0, 0.0, 1.0);",
+        ] {
+            let fs = frag(body);
+            let spec = if body.contains("1.0 / u") { "f1:u=3.4028234663852886e38" } else { "" };
+            assert!(render(&request_full(vs, &fs, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], spec)).is_none(), "{body}");
+        }
+        for buffer in [[0x01, 0x00, 0x00, 0x00], [0x01, 0x00, 0x00, 0x80]] {
+            let fs = "#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main() { colorOut = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+            assert!(render(&request_full(vs, fs, &[(0, 1, 4, 0, 0)], &buffer, 1, 0, 1, 0, &[], "")).is_none());
+        }
+        let fs_nan = "#version 300 es\nprecision highp float;\nuniform vec4 u;\nout vec4 colorOut;\nvoid main() { colorOut = vec4((u.x == 0.5) ? 1.0 : 0.0, (u.y != u.y) ? 1.0 : 0.0, (u.z > 1.0e30) ? 1.0 : 0.0, 1.0); }\n";
+        let response = render(&request_full(vs, fs_nan, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "f4:u=0.5,NaN,Infinity,1.0")).expect("nonfinite uniform");
+        assert_eq!(&response[..5], &[1, 255, 255, 255, 255]);
+        let vs_clip = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nuniform vec4 u;\nvoid main() { gl_Position = vec4(a_pos + u.xy, 0.0, 1.0); }\n";
+        let fs_green = "#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main() { colorOut = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+        for spec in ["f4:u=NaN,0.0,0.0,0.0", "f4:u=0.0,Infinity,0.0,0.0"] {
+            assert!(render(&request_full(vs_clip, fs_green, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], spec)).is_none(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn uniform_components_require_exact_counts_and_line_continuations_are_rejected() {
+        let vs = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+        let tri = f32s(&[-1., -1., 3., -1., -1., 3.]);
+        let plain = "#version 300 es\nprecision highp float;\nuniform vec4 u;\nout vec4 colorOut;\nvoid main() { colorOut = u; }\n";
+        for spec in ["f4:u=1,0,0", "f4:u=1,0,0,1,2", "f4:missing=0.5", "m2:u=1,2,3"] {
+            assert!(render(&request_full(vs, plain, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], spec)).is_none(), "{spec}");
+        }
+        let plain2 = "#version 300 es\nprecision highp float;\nuniform vec2 u;\nout vec4 colorOut;\nvoid main() { colorOut = vec4(u, 0.0, 1.0); }\n";
+        assert!(render(&request_full(vs, plain2, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "f2:u=1")).is_none());
+        let fs_cont = "#version 300 es\nprecision highp float;\nout vec4 colorOut;\n// \\\nvoid main() { colorOut = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        assert!(render(&request_full(vs, fs_cont, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "")).is_none());
+        for version in [
+            "#version 300 es // trailing",
+            "#version 300 es /* trailing */",
+            "\u{000c}#version 300 es",
+            "\u{000b}#version 300 es",
+            "#version 0x12c es",
+        ] {
+            let fs = format!("{version}\nprecision highp float;\nout vec4 colorOut;\nvoid main() {{ colorOut = vec4(1.0, 0.0, 0.0, 1.0); }}\n");
+            let response = render(&request_full(vs, &fs, &[(0, 2, 8, 0, 0)], &tri, 1, 4, 3, 0, &[], "")).expect(version);
+            assert_eq!(&response[..5], &[1, 255, 0, 0, 255]);
+        }
     }
 }

@@ -501,7 +501,9 @@ def malformed(rng: random.Random, holdout: bool, kind: int | None = None) -> byt
         request[10] = 7 if not holdout else 9
         return bytes(request)
     if kind == 3:
-        return build(rng, holdout, rng.randrange(10), 4, 2, 4, [0, 1, 2, 0, 2, 4], 0)
+        request = bytearray(build(rng, holdout, rng.randrange(10), 4, 2, 4, [0, 1, 2, 0, 2, 4], 0))
+        request[13] = 2
+        return bytes(request)
     if kind == 4:
         request = bytearray(build(rng, holdout, 0, 6, 2, 4, [], 0))
         request[15 + 5] = request[15]
@@ -726,65 +728,220 @@ void main() {{
                         [(0, 2, 8, 0, 0)], buffer, spec, vs, fs)
 
 
-def integer_edge_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+INT_ENCODE = (
+    'colorOut = vec4(float(v & 255) / 255.0, float((v >> 8) & 255) / 255.0,\n'
+    '                  float((v >> 16) & 255) / 255.0, float((v >> 24) & 255) / 255.0);'
+)
+
+
+def integer_in_seam_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     lane = 'holdout' if holdout else 'seen'
-    two = 'uniform int u_a;\nuniform int u_b;'
-    vector = two
     if holdout:
-        cases = [
-            ('mod-negative-runtime', full_int_encode('u_a % u_b'), two, 'i1:u_a=7;i1:u_b=-4'),
-            ('mod-assign-negative', full_int_encode('u_a; v %= u_b'), two, 'i1:u_a=1;i1:u_b=-4'),
-            ('mod-vector-negative', full_int_encode('u_a'), vector, 'i1:u_a=7;i1:u_b=-7'),
-            ('mod-const-negative', full_int_encode('7 % (-4)'), '', ''),
-            ('mod-const-zero', full_int_encode('(-7) % 0'), '', ''),
-            ('div-zero-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=-7;i1:u_b=0'),
-            ('div-zero-intmin-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=2147483647;i1:u_b=0'),
-            ('div-intmin-neg1-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=-2147483648;i1:u_b=-1'),
-            ('div-const-zero', full_int_encode('(-2147483648) / 0'), '', ''),
-            ('div-const-intmin-neg1', full_int_encode('(-2147483647 - 1) % (-1)'), '', ''),
-            ('shift-const-32', full_int_encode('(-1) >> 32'), '', ''),
-            ('shift-const-33', full_int_encode('(-1) >> 33'), '', ''),
-            ('shift-const-negative', full_int_encode('1 << (-2)'), '', ''),
-            ('shift-compound-32', full_int_encode('7; v >>= 33'), '', ''),
-            ('shift-runtime-33', full_int_encode('u_a << u_b'), two, 'i1:u_a=-1;i1:u_b=33'),
-            ('mod-intmin-runtime', full_int_encode('u_a % u_b'), two, 'i1:u_a=-2147483648;i1:u_b=-3'),
-            ('vector-div-zero', full_int_encode('ivec2(1, -7) / ivec2(0, 0); int t = v.x; v = t'), '', ''),
+        bodies = [
+            ('int-local-div-mod', 'int la=9; int lb=4; int v=(la/lb)*16 + (la%lb);'),
+            ('int-local-negative-div', 'int la=-9; int lb=4; int v=la/lb;'),
+            ('int-local-copy', 'int la=9; int la2=la; int lb=4; int v=(la2/lb)*16 + (la2%lb);'),
+            ('int-vector-shift', 'ivec2 la=ivec2(8,16); ivec2 lc=ivec2(0,31); ivec2 t=la << lc; int v=t.x + t.y;'),
+            ('int-vector-rshift', 'ivec2 la=ivec2(-16,8); ivec2 lc=ivec2(3,0); ivec2 t=la >> lc; int v=t.x*256 + t.y;'),
+            ('int-vector-mod', 'ivec2 la=ivec2(15,25); ivec2 lb=ivec2(4,7); ivec2 t=la % lb; int v=t.x*256 + t.y;'),
+            ('int-compound', 'int x=7; x/=4; x%=3; x<<=2; int v=x;'),
+            ('int-vector-compound', 'ivec2 x=ivec2(15,25); x/=ivec2(4,7); x%=ivec2(3,5); int v=x.x*256 + x.y;'),
+            ('int-constant', 'int v=(7 / 2) + ((7 % 2) << 4);'),
+            ('int-vector-constant', 'ivec2 t=(ivec2(1,2) << ivec2(3,4)) + ivec2(8,9) / ivec2(2,3); int v=t.x*256 + t.y;'),
+            ('int-loop-local', 'int v=0; for(int i=0;i<3;i++){ int la=8; int lc=2; v += la >> lc; }'),
         ]
     else:
-        cases = [
-            ('mod-negative-runtime', full_int_encode('u_a % u_b'), two, 'i1:u_a=-7;i1:u_b=4'),
-            ('mod-assign-negative', full_int_encode('u_a; v %= u_b'), two, 'i1:u_a=-7;i1:u_b=4'),
-            ('mod-vector-negative', full_int_encode('u_a'), vector, 'i1:u_a=-7;i1:u_b=7'),
-            ('mod-const-negative', full_int_encode('(-7) % 4'), '', ''),
-            ('mod-const-zero', full_int_encode('7 % 0'), '', ''),
-            ('div-zero-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=7;i1:u_b=0'),
-            ('div-zero-intmin-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=-2147483648;i1:u_b=0'),
-            ('div-intmin-neg1-runtime', full_int_encode('u_a / u_b'), two, 'i1:u_a=-2147483648;i1:u_b=-1'),
-            ('div-const-zero', full_int_encode('1 / 0'), '', ''),
-            ('div-const-intmin-neg1', full_int_encode('(-2147483647 - 1) / (-1)'), '', ''),
-            ('shift-const-32', full_int_encode('1 << 32'), '', ''),
-            ('shift-const-33', full_int_encode('1 << 33'), '', ''),
-            ('shift-const-negative', full_int_encode('1 << (-2)'), '', ''),
-            ('shift-compound-32', full_int_encode('1; v <<= 32'), '', ''),
-            ('shift-runtime-33', full_int_encode('u_a << u_b'), two, 'i1:u_a=1;i1:u_b=32'),
-            ('mod-intmin-runtime', full_int_encode('u_a % u_b'), two, 'i1:u_a=-2147483648;i1:u_b=3'),
-            ('vector-div-zero', full_int_encode('ivec2(1, -7) / ivec2(0, 0); int t = v.x; v = t'), '', ''),
+        bodies = [
+            ('int-local-div-mod', 'int la=7; int lb=4; int v=(la/lb)*16 + (la%lb);'),
+            ('int-local-negative-div', 'int la=-7; int lb=4; int v=la/lb;'),
+            ('int-local-copy', 'int la=7; int la2=la; int lb=4; int v=(la2/lb)*16 + (la2%lb);'),
+            ('int-vector-shift', 'ivec2 la=ivec2(4,8); ivec2 lc=ivec2(1,30); ivec2 t=la << lc; int v=t.x + t.y;'),
+            ('int-vector-rshift', 'ivec2 la=ivec2(-8,8); ivec2 lc=ivec2(1,31); ivec2 t=la >> lc; int v=t.x*256 + t.y;'),
+            ('int-vector-mod', 'ivec2 la=ivec2(7,15); ivec2 lb=ivec2(4,4); ivec2 t=la % lb; int v=t.x*256 + t.y;'),
+            ('int-compound', 'int x=15; x/=4; x%=2; x<<=3; int v=x;'),
+            ('int-vector-compound', 'ivec2 x=ivec2(7,15); x/=ivec2(2,4); x%=ivec2(2,3); int v=x.x*256 + x.y;'),
+            ('int-constant', 'int v=(9 / 4) + ((9 % 4) << 3);'),
+            ('int-vector-constant', 'ivec2 t=(ivec2(2,4) >> ivec2(1,2)) + ivec2(9,17) % ivec2(4,5); int v=t.x*256 + t.y;'),
+            ('int-loop-local', 'int v=0; for(int i=0;i<2;i++){ int la=12; int lc=1; v += la / 2 + (la % 5); }'),
         ]
-    for label, body, extra, spec in cases:
-        if label == 'mod-vector-negative':
-            body = ('ivec2 vt = ivec2(u_a, u_b);\n'
-                    '  ivec2 t = vt % ivec2(-4, 4);\n' if holdout else
-                    'ivec2 vt = ivec2(u_a, u_b);\n'
-                    '  ivec2 t = vt % ivec2(4, -4);\n') + \
-                   '  int v = t.x * 256 + t.y;\n'
-            body += ('  colorOut = vec4(float(v & 255) / 255.0, float((v >> 8) & 255) / 255.0,\n'
-                     '                  float((v >> 16) & 255) / 255.0, float((v >> 24) & 255) / 255.0);')
-        elif label == 'vector-div-zero':
-            body = ('ivec2 t = ivec2(1, -7) / ivec2(0, 0);\n'
-                    '  int v = t.x * 256 + t.y;\n'
-                    '  colorOut = vec4(float(v & 255) / 255.0, float((v >> 8) & 255) / 255.0,\n'
-                    '                  float((v >> 16) & 255) / 255.0, float((v >> 24) & 255) / 255.0);')
-        yield lane, f'edge-{label}', edge_request(holdout, body, extra, spec)
+    for label, body in bodies:
+        yield lane, f'inseam-{label}', edge_request(holdout, body + '\n  ' + INT_ENCODE)
+
+
+def integer_refusal_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    if holdout:
+        exprs = [
+            ('div-zero', '(3 + 2) / 0'),
+            ('mod-zero', '(3 + 2) % 0'),
+            ('div-intmin-neg1', '(-2147483647 - 1) / (-1)'),
+            ('mod-intmin-neg1', '(-2147483647 - 1) % (-1)'),
+            ('mod-negative', '9 % (-4)'),
+            ('shift-high', '2 << 32'),
+            ('shift-negative', '2 >> (-2)'),
+        ]
+        vectors = [
+            ('vector-div-zero', 'ivec2 t=ivec2(1,2) / ivec2(0,1); int v=t.x;'),
+            ('vector-mod-negative', 'ivec2 t=ivec2(7,9) % ivec2(4,-4); int v=t.y;'),
+        ]
+    else:
+        exprs = [
+            ('div-zero', '1 / 0'),
+            ('mod-zero', '1 % 0'),
+            ('div-intmin-neg1', '(-2147483647 - 1) / (-1)'),
+            ('mod-intmin-neg1', '(-2147483647 - 1) % (-1)'),
+            ('mod-negative', '7 % (-4)'),
+            ('shift-high', '1 << 32'),
+            ('shift-negative', '1 >> (-1)'),
+        ]
+        vectors = [
+            ('vector-div-zero', 'ivec2 t=ivec2(1,2) / ivec2(0,1); int v=t.x;'),
+            ('vector-mod-negative', 'ivec2 t=ivec2(7,8) % ivec2(4,-4); int v=t.y;'),
+        ]
+    for label, expr in exprs:
+        yield lane, f'refuse-{label}', edge_request(holdout, full_int_encode(expr))
+    for label, body in vectors:
+        yield lane, f'refuse-{label}', edge_request(holdout, body + '\n  ' + INT_ENCODE)
+
+
+def shader_request(holdout: bool, vs: str, fs: str, uniform_spec: str = '', clear=None) -> bytes:
+    tri = [(-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)]
+    buffer = b''.join(struct.pack('<2f', *pos) for pos in tri)
+    if clear is None:
+        clear = [17, 34, 51, 68] if not holdout else [68, 51, 34, 17]
+    return make_request([0, 0, 16, 16], clear, 4, 1, 3, 0, [],
+                        [(0, 2, 8, 0, 0)], buffer, uniform_spec, vs, fs)
+
+
+def simple_vertex(holdout: bool) -> str:
+    return f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+
+
+def uniform_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    vs = simple_vertex(holdout)
+    def fragment(body: str, extra: str = '') -> str:
+        return f'''#version 300 es
+precision highp float;
+{extra}
+out vec4 colorOut;
+void main() {{ {body} }}''' + comment(holdout)
+    malformed = [
+        ('uniform-missing-f4-components', 'uniform vec4 u;', 'colorOut = u;', 'f4:u=0.5,1.0,2.0' if not holdout else 'f4:u=0.25,0.5'),
+        ('uniform-missing-f2-components', 'uniform vec2 u;', 'colorOut = vec4(u, 0.0, 1.0);', 'f2:u=0.5' if not holdout else 'f2:u='),
+        ('uniform-missing-i4-components', 'uniform ivec4 u;', 'colorOut = vec4(float(u.x), 0.0, 0.0, 1.0);', 'i4:u=1,2,3' if not holdout else 'i4:u=1'),
+        ('uniform-extra-components', 'uniform vec2 u;', 'colorOut = vec4(u, 0.0, 1.0);', 'f2:u=1.0,2.0,3.0'),
+        ('uniform-extra-equal', 'uniform vec4 u;', 'colorOut = u;', 'f4:u=1.0=2.0,0.0,0.0,1.0'),
+        ('uniform-missing-equal', 'uniform vec4 u;', 'colorOut = u;', 'f4:u'),
+        ('uniform-missing-colon', 'uniform vec4 u;', 'colorOut = u;', 'f4u=1.0,0.0,0.0,1.0'),
+        ('uniform-bad-kind', 'uniform vec4 u;', 'colorOut = u;', 'z4:u=1.0,0.0,0.0,1.0'),
+        ('uniform-m2-short', 'uniform mat2 u;', 'colorOut = vec4(u[0][0], 0.0, 0.0, 1.0);', 'm2:u=1.0,0.0,0.0'),
+    ]
+    for label, extra, body, spec in malformed:
+        yield lane, label, shader_request(holdout, vs, fragment(body, extra), spec)
+    body = ('colorOut = vec4((u.x == 0.5) ? 1.0 : 0.0, (u.y != u.y) ? 1.0 : 0.0, '
+            '(u.z > 0.0) ? 1.0 : 0.0, 1.0);')
+    yield lane, 'uniform-nonfinite-fragment', shader_request(
+        holdout, vs, fragment(body, 'uniform vec4 u;'), 'f4:u=0.5,NaN,Infinity,1.0')
+
+
+def float_seam_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    vs = simple_vertex(holdout)
+    fs_v = simple_vertex(holdout).replace('void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }',
+        'void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }')
+    body = 'colorOut = vec4(u, 0.0, 0.0, 1.0);'
+    fs = f'''#version 300 es
+precision highp float;
+uniform float u;
+out vec4 colorOut;
+void main() {{ {body} }}''' + comment(holdout)
+    negative = '-1.4e-45' if not holdout else '-2.8e-45'
+    positive = '1.4e-45' if not holdout else '2.8e-45'
+    yield lane, 'refuse-denormal-uniform-negative', shader_request(holdout, vs, fs, f'f1:u={negative}')
+    yield lane, 'refuse-denormal-uniform-positive', shader_request(holdout, vs, fs, f'f1:u={positive}')
+    clear = [17, 34, 51, 68] if not holdout else [68, 51, 34, 17]
+    neg_buf = bytes([0x01, 0x00, 0x00, 0x80]) if not holdout else bytes([0x02, 0x00, 0x00, 0x80])
+    pos_buf = bytes([0x01, 0x00, 0x00, 0x00]) if not holdout else bytes([0x02, 0x00, 0x00, 0x00])
+    yield lane, 'refuse-denormal-attribute-negative', partial_request(holdout, 1, neg_buf, clear)
+    yield lane, 'refuse-denormal-attribute-positive', partial_request(holdout, 1, pos_buf, clear)
+    fs_sub = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{
+  float x = {1.0 if not holdout else 2.0} / 3.4028234663852886e38;
+  colorOut = vec4(x, 0.0, 0.0, 1.0);
+}}''' + comment(holdout)
+    yield lane, 'refuse-subnormal-result-constant', shader_request(holdout, vs, fs_sub)
+    fs_lit = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{
+  float x = {1.401298464324817e-45 if not holdout else 2.802596928649634e-45};
+  colorOut = vec4(x, 0.0, 0.0, 1.0);
+}}''' + comment(holdout)
+    yield lane, 'refuse-subnormal-literal', shader_request(holdout, vs, fs_lit)
+
+
+def source_form_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    body_fs = '''precision highp float;
+out vec4 colorOut;
+void main() { colorOut = vec4(0.75, 0.5, 0.25, 1.0); }''' + comment(holdout)
+    vs = simple_vertex(holdout)
+    version_forms = [
+        ('version-trailing-space', '#version 300 es   \t' if not holdout else '#version 300 es\t  '),
+        ('version-line-comment', '#version 300 es // trailing' if not holdout else '#version 300 es // holdout'),
+        ('version-block-comment', '#version 300 es /* trailing */' if not holdout else '#version 300 es/*h*/'),
+        ('version-leading-space', ' \t#version 300 es' if not holdout else '\t #version 300 es'),
+        ('version-formfeed-vtab', '\f#version 300 es' if not holdout else '\v#version 300 es'),
+        ('version-hex', '#version 0x12c es' if not holdout else '#version 0X12C es'),
+    ]
+    for label, version in version_forms:
+        yield lane, label, shader_request(holdout, vs, version + '\n' + body_fs)
+    fs_block = f'''#version 300 es
+/*
+#define NOT_A_DIRECTIVE 1
+#error not a directive
+*/
+precision highp float;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(0.5, 0.25, 0.125, 1.0); }}''' + comment(holdout)
+    yield lane, 'block-comment-hash', shader_request(holdout, vs, fs_block)
+    fs_cont = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+// \\
+void main() {{ colorOut = vec4(1.0, 0.0, 0.0, 1.0); }}''' + comment(holdout)
+    yield lane, 'refuse-line-continuation', shader_request(holdout, vs, fs_cont)
+    aliases = [
+        ('alias-mat2x2', 'mat2x2', 'vec4(m[0][0], m[1][1], 0.0, 1.0)'),
+        ('alias-mat3x3', 'mat3x3', 'vec4(m[0][0], m[1][1], m[2][2], 1.0)'),
+        ('alias-mat4x4', 'mat4x4', 'vec4(m[0][0], m[1][1], m[3][3], 1.0)'),
+    ]
+    for label, ty, output in aliases:
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{ {ty} m = {ty}(1.0); colorOut = {output}; }}''' + comment(holdout)
+        yield lane, label, shader_request(holdout, vs, fs)
+    fs_tex = f'''#version 300 es
+precision highp float;
+uniform sampler2D s;
+out vec4 colorOut;
+vec4 texture(sampler2D ts, vec2 uv) {{ return vec4(0.25, 0.5, 0.75, 1.0); }}
+void main() {{ colorOut = texture(s, vec2(0.5)); }}''' + comment(holdout)
+    yield lane, 'user-texture-redefine', shader_request(holdout, vs, fs_tex)
+    fs_tex2 = f'''#version 300 es
+precision highp float;
+uniform sampler2D s;
+out vec4 colorOut;
+vec4 texture(sampler2D ts, vec2 uv, float bias) {{ return vec4(0.75, 0.5, 0.25, 1.0); }}
+void main() {{ colorOut = texture(s, vec2(0.25), 1.5); }}''' + comment(holdout)
+    yield lane, 'user-texture-redefine-bias', shader_request(holdout, vs, fs_tex2)
 
 
 def partial_program(size: int, holdout: bool) -> tuple[str, str]:
@@ -826,24 +983,26 @@ def partial_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     if holdout:
         clear = [68, 51, 34, 17]
         cases = [
-            ('len1-size1', 1, bytes([0x01])),
-            ('len2-size1', 1, bytes([0x80, 0x00])),
-            ('len3-size1', 1, bytes([0x01, 0x00, 0x80])),
-            ('len5-size2', 2, bytes([0x00, 0x00, 0x80, 0x3e, 0x01])),
-            ('len6-size2', 2, bytes([0x00, 0x00, 0x80, 0x3e, 0x80, 0x00])),
-            ('len7-size2', 2, bytes([0x00, 0x00, 0x80, 0x3e, 0x00, 0x00, 0x80])),
-            ('len7-size4', 4, bytes([0x00, 0x00, 0x80, 0x3e, 0x00, 0x00, 0x80])),
+            ('len1-size1-zero', 1, bytes([0x00])),
+            ('len2-size1-zero', 1, bytes([0x00, 0x00])),
+            ('len3-size1-normal', 1, bytes([0x00, 0x00, 0xc0])),
+            ('len4-size1', 1, bytes([0x00, 0x00, 0x80, 0x3e])),
+            ('len5-size2', 2, bytes([0x00, 0x00, 0x80, 0x3e, 0x00])),
+            ('len6-size2', 2, bytes([0x00, 0x00, 0x80, 0x3e, 0x00, 0x00])),
+            ('len7-size2-normal', 2, bytes([0x00, 0x00, 0x80, 0x3e, 0x00, 0x00, 0xc0])),
+            ('len7-size4-normal', 4, bytes([0x00, 0x00, 0x80, 0x3e, 0x00, 0x00, 0xc0])),
         ]
     else:
         clear = [17, 34, 51, 68]
         cases = [
-            ('len1-size1', 1, bytes([0x80])),
-            ('len2-size1', 1, bytes([0x00, 0x80])),
-            ('len3-size1', 1, bytes([0x00, 0x00, 0x80])),
-            ('len5-size2', 2, bytes([0x00, 0x00, 0x80, 0x3f, 0x80])),
-            ('len6-size2', 2, bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x80])),
-            ('len7-size2', 2, bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80])),
-            ('len7-size4', 4, bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80])),
+            ('len1-size1-zero', 1, bytes([0x00])),
+            ('len2-size1-zero', 1, bytes([0x00, 0x00])),
+            ('len3-size1-normal', 1, bytes([0x00, 0x00, 0x80])),
+            ('len4-size1', 1, bytes([0x00, 0x00, 0x80, 0x3f])),
+            ('len5-size2', 2, bytes([0x00, 0x00, 0x80, 0x3f, 0x00])),
+            ('len6-size2', 2, bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x00])),
+            ('len7-size2-normal', 2, bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80])),
+            ('len7-size4-normal', 4, bytes([0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80])),
         ]
     for label, size, buffer in cases:
         yield lane, f'partial-{label}', partial_request(holdout, size, buffer, clear)
@@ -870,8 +1029,12 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     yield lane, 'uniform-m2-ints', build(
         rng, holdout, 7, 4, 3, 4, [0, 1, 2, 0, 2, 3], 1, read=[0, 0, 16, 16])
     yield from restart_cases(holdout)
-    yield from integer_edge_cases(holdout)
+    yield from integer_in_seam_cases(holdout)
+    yield from integer_refusal_cases(holdout)
     yield from partial_cases(holdout)
+    yield from uniform_cases(holdout)
+    yield from float_seam_cases(holdout)
+    yield from source_form_cases(holdout)
     for i in range(200):
         yield lane, f'case-{i}', generate(rng, holdout)
     for i in range(20):

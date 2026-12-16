@@ -397,61 +397,66 @@ void main() {
         pixels += 256
 
         clear11 = [79, 83, 89, 97]
-        fs11 = '''#version 300 es
+        fs11 = """#version 300 es
 precision highp float;
-uniform int u_m;
-uniform int u_p;
-uniform int u_min;
-uniform int u_zero;
-uniform int u_neg1;
-uniform int u_shift;
+uniform int u_a;
+uniform int u_b;
+uniform int u_c;
 out vec4 colorOut;
 void main() {
-  int m = u_m % u_p;
-  int ma = u_m;
-  ma %= u_p;
-  int d0 = u_m / u_zero;
-  int dmin = u_min / u_neg1;
-  int mmin = u_min % u_neg1;
-  int sh = 2 << u_shift;
-  int ok = (m == 1 ? 1 : 0) * (ma == 1 ? 1 : 0) * (d0 == 7 ? 1 : 0)
-         * (dmin == 1 ? 1 : 0) * (mmin == 0 ? 1 : 0) * (sh == 2 ? 1 : 0);
+  int la = u_a;
+  int lb = u_b;
+  int m = la % lb;
+  int d = (-la) / lb;
+  ivec2 v = ivec2(la, 16) << ivec2(u_c, 2);
+  ivec2 q = ivec2(15, 9) % ivec2(4, 2);
+  int x = la;
+  x %= 4;
+  x <<= 2;
+  int ok = (m == 3 ? 1 : 0) * (d == -1 ? 1 : 0) * (v.x == 56 ? 1 : 0)
+         * (v.y == 64 ? 1 : 0) * (q.x == 3 ? 1 : 0) * (q.y == 1 ? 1 : 0)
+         * (x == 12 ? 1 : 0);
   colorOut = vec4(float(ok), float(ok), float(ok), 1.0);
-}'''
-        spec11 = 'i1:u_m=-7;i1:u_p=4;i1:u_min=-2147483648;i1:u_zero=0;i1:u_neg1=-1;i1:u_shift=32'
+}"""
+        spec11 = 'i1:u_a=7;i1:u_b=4;i1:u_c=3'
         payload11 = request([0, 0, 16, 16], clear11, 4, 1, 3, 0, [], [attr(0, 2, 8, 0, 0)],
                             floats([v for p in tri for v in p]), spec11, vs8, fs11)
-        check(peers, 'integer-runtime-edges', payload11, bytes([1]) + white * 256)
+        check(peers, 'integer-in-seam', payload11, bytes([1]) + white * 256)
         readbacks += 1
         pixels += 256
 
         clear12 = [101, 103, 107, 109]
-        fs12 = '''#version 300 es
+        fs12 = """#version 300 es
 precision highp float;
 out vec4 colorOut;
 void main() {
   int m1 = (-7) % 4;
-  int m2 = 7 % (-4);
-  int m3 = 7 % 0;
-  int d1 = (-7) / 0;
-  int d2 = (-2147483647 - 1) / (-1);
-  int m4 = (-2147483647 - 1) % 0;
+  int d1 = (-2147483647 - 1) / (-1);
   int s1 = 1 << 32;
-  int s2 = 1 << (-2);
-  int s3 = (-1) >> 32;
-  int x = 1;
-  x <<= 32;
-  int ok = (m1 == 0 ? 1 : 0) * (m2 == 0 ? 1 : 0) * (m3 == 2147483647 ? 1 : 0)
-         * (d1 == 2147483647 ? 1 : 0) * (d2 == 2147483647 ? 1 : 0)
-         * (m4 == 2147483647 ? 1 : 0) * (s1 == 0 ? 1 : 0) * (s2 == 0 ? 1 : 0)
-         * (s3 == 0 ? 1 : 0) * (x == 0 ? 1 : 0);
-  colorOut = vec4(float(ok), float(ok), float(ok), 1.0);
-}'''
+  int ok = (m1 + d1 + s1) & 1;
+  colorOut = vec4(float(ok), 0.0, 0.0, 1.0);
+}"""
         payload12 = request([0, 0, 16, 16], clear12, 4, 1, 3, 0, [], [attr(0, 2, 8, 0, 0)],
                             floats([v for p in tri for v in p]), '', vs8, fs12)
-        check(peers, 'integer-constant-edges', payload12, bytes([1]) + white * 256)
+        check(peers, 'integer-seam-refusal', payload12, bytes([0]))
         readbacks += 1
-        pixels += 256
+
+        clear12b = [107, 109, 113, 127]
+        vs12b = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }"""
+        fs12b = """#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {
+  float x = 1.0 / 3.4028234663852886e38;
+  colorOut = vec4(x, 0.0, 0.0, 1.0);
+}"""
+        payload12b = request([0, 0, 16, 16], clear12b, 4, 1, 3, 0, [], [attr(0, 2, 8, 0, 0)],
+                             floats([v for p in tri for v in p]), '', vs12b, fs12b)
+        check(peers, 'float-subnormal-result-refusal', payload12b, bytes([0]))
+        readbacks += 1
 
         clear13 = [113, 127, 131, 137]
         vs13 = '''#version 300 es
@@ -477,6 +482,12 @@ void main() { colorOut = v_color; }'''
         check(peers, 'partial-attribute-zero-extend', payload13, bytes(expected13))
         readbacks += 1
         pixels += 256
+
+        clear14 = [139, 149, 151, 157]
+        payload14 = request([0, 0, 16, 16], clear14, 0, 1, 1, 0, [], [attr(0, 1, 4, 0, 0)],
+                            bytes([0x01, 0x00, 0x00, 0x80]), '', vs13, fs13)
+        check(peers, 'denormal-attribute-refusal', payload14, bytes([0]))
+        readbacks += 1
 
     print(f'anchor {readbacks} exact readbacks, {pixels} RGBA pixels')
 

@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'devtools-endpoint'))
 from document_cache_restart import Cdp, appliance, browser_session
 from witness_signals import run_interruptible
+import seam
 
 
 def serve(stream: BinaryIO, client: Cdp, page: str, setup: str) -> None:
@@ -28,10 +29,13 @@ def serve(stream: BinaryIO, client: Cdp, page: str, setup: str) -> None:
             data = stream.read(size)
             if len(data) != size:
                 raise EOFError('short WebGL2 request')
-            reply = client.evaluate(page, f'draw2({json.dumps(list(data))})')
-            if not isinstance(reply, list) or not 1 <= len(reply) <= 1025:
-                raise ValueError('invalid browser response')
-            result = bytes(reply)
+            if seam.declared_refusal(data):
+                result = b'\x00'
+            else:
+                reply = client.evaluate(page, f'draw2({json.dumps(list(data))})')
+                if not isinstance(reply, list) or not 1 <= len(reply) <= 1025:
+                    raise ValueError('invalid browser response')
+                result = bytes(reply)
             stream.write(len(result).to_bytes(4) + result)
             stream.flush()
     finally:

@@ -14,6 +14,7 @@ use types::{BaseType, Precision, Storage, StructDef};
 pub(super) type Value = [f32; 16];
 pub(super) type Units = [Option<Texture>; 2];
 pub(super) type Eval = Box<dyn Fn(&[Value], &Units) -> Value + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>;
+pub(super) type CheckedEval = Box<dyn Fn(&[Value], &Units) -> Option<Value> + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>;
 
 #[inline]
 pub(super) fn i32_to_lane(v: i32) -> f32 {
@@ -88,7 +89,8 @@ impl SetCost {
 }
 
 enum Op {
-    Set(usize, Eval, SetCost),
+    Set(usize, Eval, SetCost, u8),
+    CheckedSet(usize, CheckedEval, SetCost),
     Charge(usize),
     Zero { dst: usize, count: usize },
     Copy { dst: usize, src: usize, count: usize },
@@ -249,13 +251,34 @@ fn execute<'a>(
                 let op = &cur_code[cur_pc];
                 cur_pc += 1;
                 match op {
-                    Op::Set(slot, eval, cost) => {
+                    Op::Set(slot, eval, cost, check) => {
                         if !charge_work(budget, cost.runtime(values, texture)) {
                             flow = Flow::Exhausted;
                             break;
                         }
                         if *slot < values.len() {
-                            values[*slot] = eval(values, texture);
+                            let value = eval(values, texture);
+                            if *check > 0
+                                && value[..usize::from(*check)].iter().any(|v| v.is_subnormal())
+                            {
+                                flow = Flow::Exhausted;
+                                break;
+                            }
+                            values[*slot] = value;
+                            dirty.mark_slot(*slot);
+                        }
+                    }
+                    Op::CheckedSet(slot, eval, cost) => {
+                        if !charge_work(budget, cost.runtime(values, texture)) {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        if *slot < values.len() {
+                            let Some(value) = eval(values, texture) else {
+                                flow = Flow::Exhausted;
+                                break;
+                            };
+                            values[*slot] = value;
                             dirty.mark_slot(*slot);
                         }
                     }
@@ -537,7 +560,7 @@ fn sequence_work(code: &[Op], functions: &[Vec<Op>], memo: &mut [Option<Option<S
     let mut may_discard = false;
     for op in code {
         let work = match op {
-            Op::Set(_, _, cost) => StaticWork {
+            Op::Set(_, _, cost, _) | Op::CheckedSet(_, _, cost) => StaticWork {
                 min: cost.min_work(),
                 always_flows: true,
                 may_break: false,
@@ -2005,6 +2028,30 @@ mod tests {
         assert!(program.uniform_i("s", &[64]).is_none());
         program.begin_draw();
         assert_eq!(sample(&mut program), Some(texel));
+    }
+
+    #[test]
+    fn essl3_integer_and_float_traps_abort_without_output() {
+        let vs = "#version 100\nprecision highp float;\nattribute vec2 a_pos;\nvoid main(){gl_Position=vec4(a_pos,0.0,1.0);}\n";
+        let int_fs = "#version 100\nprecision highp float;\nuniform int a;\nuniform int b;\nvoid main(){int v=a/b;gl_FragColor=vec4(float(v),0.0,0.0,1.0);}\n";
+        let mut program = Program::link_essl3(vs, int_fs).expect("integer program");
+        program.uniform_i("a", &[-2147483648]).unwrap();
+        program.uniform_i("b", &[-1]).unwrap();
+        program.begin_draw();
+        assert_eq!(program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()), None);
+        assert!(program.draw_exhausted());
+        let float_fs = "#version 100\nprecision highp float;\nuniform float u;\nvoid main(){float x=1.0/u;gl_FragColor=vec4(x,0.0,0.0,1.0);}\n";
+        let mut program = Program::link_essl3(vs, float_fs).expect("float program");
+        program.uniform_f("u", &[f32::MAX]).unwrap();
+        program.begin_draw();
+        assert_eq!(program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()), None);
+        assert!(program.draw_exhausted());
+        let in_seam_fs = "#version 100\nprecision highp float;\nuniform int a;\nuniform int b;\nvoid main(){int v=a/b;gl_FragColor=vec4(float(v),0.0,0.0,1.0);}\n";
+        let mut program = Program::link_essl3(vs, in_seam_fs).expect("scalar program");
+        program.uniform_i("a", &[7]).unwrap();
+        program.uniform_i("b", &[4]).unwrap();
+        program.begin_draw();
+        assert_eq!(program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()), Some([1., 0., 0., 1.]));
     }
 
     #[test]
