@@ -77,8 +77,29 @@ def check_parser_limits() -> None:
     try:
         seam.parse_source(source % ('(' * 2049, ')' * 2049))
     except seam.Unknown:
-        return
-    raise ValueError('guard accepted parenthesis depth 2049')
+        pass
+    else:
+        raise ValueError('guard accepted parenthesis depth 2049')
+    vs = '''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+%s'''
+    fs = '''#version 300 es
+precision highp float;
+out vec4 colorOut;
+%s'''
+    main = '\nvoid main(){gl_Position=vec4(a_pos,0.0,1.0);}'
+    frag_main = '\nvoid main(){colorOut=vec4(1.0,0.0,0.0,1.0);}'
+    buffer = bytes(24)
+    for shader_vs, shader_fs in [
+        (vs % '', fs % frag_main),
+        (vs % main, fs % 'float f(float x){return f(x);}'),
+        (vs % main, fs % 'float f(float x){return g(x);} float g(float x){return f(x);}'),
+    ]:
+        request = corpus.make_request([0, 0, 16, 16], [17, 34, 51, 68], 4, 1, 3, 0, [],
+                                      [(0, 2, 8, 0, 0)], buffer, '', shader_vs, shader_fs)
+        if not seam.declared_refusal(request):
+            raise ValueError('guard accepted missing main or recursive call')
 
 
 def run() -> None:

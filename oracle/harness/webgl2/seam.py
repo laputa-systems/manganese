@@ -5209,6 +5209,44 @@ def static_walk_stmt(stmt: Any, env: Any, structs: Any, functions: Any, vertex: 
         return (reachable, False)
     raise SeamRefusal('static statement ' + kind)
 
+def static_validate_call_graph(func_calls: dict[str, set[str]], defined: set[str]) -> None:
+    state = {}
+    for start in defined:
+        if state.get(start, 0) != 0:
+            continue
+        stack = [(start, iter(func_calls.get(start, set())))]
+        state[start] = 1
+        while stack:
+            name, children = stack[-1]
+            try:
+                callee = next(children)
+            except StopIteration:
+                state[name] = 2
+                stack.pop()
+                continue
+            if callee not in defined:
+                raise SeamRefusal('undefined function call')
+            callee_state = state.get(callee, 0)
+            if callee_state == 1:
+                raise SeamRefusal('recursive function call')
+            if callee_state == 0:
+                state[callee] = 1
+                stack.append((callee, iter(func_calls.get(callee, set()))))
+    depths = {}
+
+    def depth(name):
+        if name in depths:
+            return depths[name]
+        value = 1 + max((depth(callee) for callee in func_calls.get(name, set())), default=0)
+        if value > 256:
+            raise SeamRefusal('call stack too deep')
+        depths[name] = value
+        return value
+
+    for name in defined:
+        depth(name)
+
+
 def static_program_validate(items, vertex):
     structs = collect_structs(items)
     functions = {}
@@ -5359,6 +5397,14 @@ def static_program_validate(items, vertex):
                 env.pop()
             func_writes[name] = func_writes.get(name, False) or wrote
             func_calls.setdefault(name, set()).update(calls)
+    defined = {item[2] for item in items if item[0] == 'func'}
+    if 'main' not in defined:
+        raise SeamRefusal('missing main')
+    user_calls = {
+        name: {callee for callee in called if callee in functions}
+        for name, called in func_calls.items()
+    }
+    static_validate_call_graph(user_calls, defined)
     if not vertex:
         changed = True
         while changed:
