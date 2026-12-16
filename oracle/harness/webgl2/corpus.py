@@ -1257,6 +1257,174 @@ def partial_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
         yield lane, f'partial-{label}', partial_request(holdout, size, buffer, clear)
 
 
+def extended_seam_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    vs_simple = simple_vertex(holdout)
+    min_normal = '1.17549435e-38'
+    factor = '1.0e-14' if not holdout else '1.5e-14'
+    tri = [(-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)]
+    tri_buffer = b''.join(struct.pack('<2f', *pos) for pos in tri)
+    clear = [17, 34, 51, 68] if not holdout else [68, 51, 34, 17]
+
+    def fragment_case(label, body, extra='', spec=''):
+        fs = f'''#version 300 es
+precision highp float;
+{extra}
+out vec4 colorOut;
+void main() {{
+  {body}
+}}''' + comment(holdout)
+        yield lane, label, shader_request(holdout, vs_simple, fs, spec)
+
+    yield from fragment_case(
+        'refuse-normal-subnormal-fragment-uniform-chain',
+        'float x = u_a * u_b * u_c; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+        'uniform float u_a;\nuniform float u_b;\nuniform float u_c;',
+        f'f1:u_a={factor};f1:u_b={factor};f1:u_c={factor}')
+    yield from fragment_case(
+        'refuse-normal-subnormal-fragment-const-chain',
+        f'float x = {factor}; x *= {factor}; x *= {factor}; colorOut = vec4(x, 0.0, 0.0, 1.0);')
+    yield from fragment_case(
+        'refuse-normal-subnormal-fragment-loop',
+        f'float x = 1.0; for (int i = 0; i < 3; i++) {{ x *= {factor}; }} colorOut = vec4(x, 0.0, 0.0, 1.0);')
+    yield from fragment_case(
+        'refuse-normal-subnormal-fragment-function',
+        f'float f(float a) {{ return a * {factor} * {factor}; }} float x = f({factor}); colorOut = vec4(x, 0.0, 0.0, 1.0);')
+    yield from fragment_case(
+        'refuse-normal-subnormal-fragment-vector',
+        f'vec4 v = vec4({factor}) * {factor} * {factor}; colorOut = v;')
+    yield from fragment_case(
+        'refuse-normal-subnormal-fragment-array',
+        f'float a[3]; a[0] = {factor}; a[1] = {factor}; a[2] = {factor}; float x = a[0] * a[1] * a[2]; colorOut = vec4(x, 0.0, 0.0, 1.0);')
+    yield from fragment_case(
+        'refuse-normal-subnormal-fragment-out-param',
+        f'void f(out float o, float a) {{ o = a * {factor} * {factor}; }} float y = 0.0; f(y, {factor}); colorOut = vec4(y, 0.0, 0.0, 1.0);')
+
+    def vertex_case(label, vs_body, extra='', spec='', layouts=None, buffer=None):
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+{extra}
+out float v_x;
+void main() {{
+  {vs_body}
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+in float v_x;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(v_x, 0.0, 0.0, 1.0); }}''' + comment(holdout)
+        if layouts is None:
+            layouts = [(0, 2, 8, 0, 0)]
+        if buffer is None:
+            buffer = tri_buffer
+        yield lane, label, make_request([0, 0, 16, 16], clear, 4, 1, 3, 0, [],
+                                        layouts, buffer, spec, vs, fs)
+
+    yield from vertex_case(
+        'refuse-normal-subnormal-vertex-varying-uniform-chain',
+        f'float x = u_a * {factor} * {factor}; v_x = x;',
+        'uniform float u_a;', f'f1:u_a={factor}')
+    yield from vertex_case(
+        'refuse-normal-subnormal-vertex-varying-loop',
+        f'float x = 1.0; for (int i = 0; i < 3; i++) {{ x *= {factor}; }} v_x = x;')
+    yield from vertex_case(
+        'refuse-normal-subnormal-vertex-varying-attribute-chain',
+        f'float x = a_val * {factor} * {factor}; v_x = x;',
+        'layout(location = 1) in float a_val;', f'',
+        [(0, 2, 12, 0, 0), (1, 1, 12, 8, 0)],
+        b''.join(struct.pack('<3f', *row) for row in
+                 [(-1.0, -1.0, 1.0e-14 if not holdout else 1.5e-14),
+                  (3.0, -1.0, 1.0e-14 if not holdout else 1.5e-14),
+                  (-1.0, 3.0, 1.0e-14 if not holdout else 1.5e-14)]))
+    yield from vertex_case(
+        'refuse-normal-subnormal-vertex-varying-vector',
+        f'vec2 v = vec2({factor}) * {factor} * {factor}; v_x = v.x;')
+
+    struct_cases = [
+        ('refuse-struct-const-constructor',
+         f'struct S {{ float x; }}; S s = S({min_normal} * 0.5); colorOut = vec4(s.x, 0.0, 0.0, 1.0);', '', ''),
+        ('refuse-struct-runtime-field',
+         'struct S { float x; }; S s; s.x = u * 0.5; colorOut = vec4(s.x, 0.0, 0.0, 1.0);',
+         'uniform float u;', f'f1:u={min_normal}'),
+        ('refuse-struct-nested-constructor',
+         'struct A { float y; }; struct S { A a; vec2 v; }; S s = S(A(u * 0.5), vec2(1.0)); colorOut = vec4(s.a.y, 0.0, 0.0, 1.0);',
+         'struct A { float y; };\nstruct S { A a; vec2 v; };\nuniform float u;', f'f1:u={min_normal}'),
+        ('refuse-struct-nested-field-write',
+         'struct A { float y; }; struct S { A a; vec2 v; }; S s; s.a.y = u * 0.5; colorOut = vec4(s.a.y, 0.0, 0.0, 1.0);',
+         'struct A { float y; };\nstruct S { A a; vec2 v; };\nuniform float u;', f'f1:u={min_normal}'),
+        ('refuse-struct-out-param',
+         'struct S { float x; }; void f(out S o, float v) { o.x = v * 0.5; } S s; f(s, u); colorOut = vec4(s.x, 0.0, 0.0, 1.0);',
+         'struct S { float x; };\nuniform float u;', f'f1:u={min_normal}'),
+        ('refuse-struct-return',
+         'struct S { float x; }; S f(float v) { S s; s.x = v * 0.5; return s; } colorOut = vec4(f(u).x, 0.0, 0.0, 1.0);',
+         'struct S { float x; };\nuniform float u;', f'f1:u={min_normal}'),
+        ('refuse-struct-array-field',
+         'struct S { float a[2]; }; S s; s.a[1] = u * 0.5; colorOut = vec4(s.a[1], 0.0, 0.0, 1.0);',
+         'struct S { float a[2]; };\nuniform float u;', f'f1:u={min_normal}'),
+        ('refuse-struct-normal-range-chain-field',
+         'struct S { float x; }; S s; s.x = u_a * u_b * u_c; colorOut = vec4(s.x, 0.0, 0.0, 1.0);',
+         'struct S { float x; };\nuniform float u_a;\nuniform float u_b;\nuniform float u_c;',
+         f'f1:u_a={factor};f1:u_b={factor};f1:u_c={factor}'),
+        ('refuse-struct-swizzle-write',
+         'struct S { vec2 v; }; S s; s.v.y = u * 0.5; colorOut = vec4(s.v, 0.0, 1.0);',
+         'struct S { vec2 v; };\nuniform float u;', f'f1:u={min_normal}'),
+    ]
+    for label, body, extra, spec in struct_cases:
+        yield from fragment_case(label, body, extra, spec)
+
+    def clip_case(label, expr, extra='', spec=''):
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+{extra}
+void main() {{
+  gl_Position = vec4({expr}, a_pos.y, 0.0, 1.0);
+}}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(0.0, 1.0, 0.0, 1.0); }}''' + comment(holdout)
+        return shader_request(holdout, vs, fs, spec)
+
+    yield lane, 'refuse-nonfinite-clip-builtin-sqrt-const', clip_case(
+        'x', 'sqrt(-1.0)' if not holdout else 'sqrt(-2.0)')
+    yield lane, 'refuse-nonfinite-clip-builtin-asin-const', clip_case(
+        'x', 'asin(2.0)' if not holdout else 'asin(-2.0)')
+    yield lane, 'refuse-nonfinite-clip-builtin-acos-const', clip_case(
+        'x', 'acos(2.0)' if not holdout else 'acos(-2.0)')
+    yield lane, 'refuse-nonfinite-clip-builtin-log-uniform', clip_case(
+        'x', 'log(u)', 'uniform float u;', 'f1:u=Infinity')
+    yield lane, 'refuse-nonfinite-clip-builtin-log2-uniform', clip_case(
+        'x', 'log2(u)', 'uniform float u;', 'f1:u=Infinity')
+    yield lane, 'refuse-nonfinite-clip-builtin-sqrt-uniform', clip_case(
+        'x', 'sqrt(u)', 'uniform float u;', 'f1:u=-1.0' if not holdout else 'f1:u=-2.0')
+    yield lane, 'refuse-nonfinite-clip-builtin-asin-uniform', clip_case(
+        'x', 'asin(u)', 'uniform float u;', 'f1:u=2.0' if not holdout else 'f1:u=-2.0')
+    yield lane, 'refuse-nonfinite-clip-builtin-pow-overflow', clip_case(
+        'x', 'pow(1.0e20, 2.0)' if not holdout else 'pow(u, 2.0)',
+        '' if not holdout else 'uniform float u;', '' if not holdout else 'f1:u=Infinity')
+    yield lane, 'refuse-nonfinite-clip-builtin-invsqrt-zero', clip_case(
+        'x', 'inversesqrt(0.0)' if not holdout else 'inversesqrt(u)',
+        '' if not holdout else 'uniform float u;', '' if not holdout else 'f1:u=0.0')
+    yield lane, 'refuse-nonfinite-clip-overflow-const', clip_case(
+        'x', '1.0e14 * 1.0e14 * 1.0e14 * 1.0e14' if not holdout else '1.0e20 * 2.0e20 * 3.0e20')
+    yield lane, 'refuse-nonfinite-clip-overflow-uniform', clip_case(
+        'x', 'u * u', 'uniform float u;', 'f1:u=1.0e20' if not holdout else 'f1:u=2.0e20')
+    yield lane, 'refuse-nonfinite-clip-overflow-exp', clip_case(
+        'x', 'exp(100.0)' if not holdout else 'exp2(200.0)')
+    yield lane, 'refuse-nonfinite-clip-overflow-loop', clip_case(
+        'x', 'loopy()',
+        'float loopy() { float x = 1.0; for (int i = 0; i < 3; i++) { x *= 1.0e14; } return x; }')
+    yield lane, 'refuse-nonfinite-clip-loop-double', clip_case(
+        'x', 'loopy()',
+        'float loopy() { float x = 1.0; for (int i = 0; i < 130; i++) { x *= 2.0; } return x; }')
+    yield lane, 'refuse-nonfinite-clip-loop-add', clip_case(
+        'x', 'loopy()',
+        'float loopy() { float x = 3.0e38; for (int i = 0; i < 2; i++) { x += 1.0e38; } return x; }')
+
+
 def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     lane = 'holdout' if holdout else 'seen'
     rng = random.Random(73021 if holdout else 19417)
@@ -1288,6 +1456,7 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     yield from clip_cases(holdout)
     yield from new_refusal_cases(holdout)
     yield from source_form_cases(holdout)
+    yield from extended_seam_cases(holdout)
     for i in range(200):
         yield lane, f'case-{i}', generate(rng, holdout)
     for i in range(20):

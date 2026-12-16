@@ -429,6 +429,166 @@ void main() {{ {body} }}'''
                                [(0, 2, 12, 0, 0), (1, 1, 12, 8, 0)], buffer, '', vs, fs)
 
 
+def _tri_buffer():
+    tri = [(-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)]
+    return b''.join(struct.pack('<2f', *pos) for pos in tri)
+
+
+def _clip_request(vs_extra, vs_main, uniform_spec=''):
+    vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+{vs_extra}
+void main() {{
+  {vs_main}
+}}'''
+    fs = '''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() { colorOut = vec4(0.0, 1.0, 0.0, 1.0); }'''
+    return corpus.shader_request(False, vs, fs, uniform_spec)
+
+
+def _fragment_refusal(body, extra='', spec=''):
+    fs = f'''#version 300 es
+precision highp float;
+{extra}
+out vec4 colorOut;
+void main() {{
+  {body}
+}}'''
+    return corpus.shader_request(False, corpus.simple_vertex(False), fs, spec)
+
+
+def _vertex_varying_request(vs_extra, vs_stmt, uniform_spec='', layouts=None, buffer=None):
+    vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+{vs_extra}
+out float v_x;
+void main() {{
+  {vs_stmt}
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}}'''
+    fs = '''#version 300 es
+precision highp float;
+in float v_x;
+out vec4 colorOut;
+void main() { colorOut = vec4(v_x, 0.0, 0.0, 1.0); }'''
+    if layouts is None:
+        layouts = [(0, 2, 8, 0, 0)]
+    if buffer is None:
+        buffer = _tri_buffer()
+    return corpus.make_request([0, 0, 16, 16], [17, 34, 51, 68], 4, 1, 3, 0, [],
+                               layouts, buffer, uniform_spec, vs, fs)
+
+
+def normal_chain_case(rng: random.Random) -> bytes:
+    factor = rng.choice(['1.0e-14', '1.5e-14', '2.0e-14'])
+    kind = rng.randrange(8)
+    if kind == 0:
+        return _fragment_refusal(
+            'float x = u_a * u_b * u_c; colorOut = vec4(x, 0.0, 0.0, 1.0);',
+            'uniform float u_a;\nuniform float u_b;\nuniform float u_c;',
+            f'f1:u_a={factor};f1:u_b={factor};f1:u_c={factor}')
+    if kind == 1:
+        return _fragment_refusal(
+            f'float x = {factor}; x *= {factor}; x *= {factor}; colorOut = vec4(x, 0.0, 0.0, 1.0);')
+    if kind == 2:
+        return _fragment_refusal(
+            f'float x = 1.0; for (int i = 0; i < 3; i++) {{ x *= {factor}; }} colorOut = vec4(x, 0.0, 0.0, 1.0);')
+    if kind == 3:
+        return _fragment_refusal(
+            f'float f(float a) {{ return a * {factor} * {factor}; }} colorOut = vec4(f({factor}), 0.0, 0.0, 1.0);')
+    if kind == 4:
+        return _fragment_refusal(
+            f'vec4 v = vec4({factor}) * {factor} * {factor}; colorOut = v;')
+    if kind == 5:
+        return _vertex_varying_request(
+            'uniform float u_a;',
+            f'float x = u_a * {factor} * {factor}; v_x = x;',
+            f'f1:u_a={factor}')
+    if kind == 6:
+        return _vertex_varying_request(
+            '',
+            f'float x = 1.0; for (int i = 0; i < 3; i++) {{ x *= {factor}; }} v_x = x;')
+    layouts = [(0, 2, 12, 0, 0), (1, 1, 12, 8, 0)]
+    buffer = b''.join(struct.pack('<3f', x, y, float(factor))
+                      for x, y in [(-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)])
+    return _vertex_varying_request(
+        'layout(location = 1) in float a_val;',
+        f'float x = a_val * {factor} * {factor}; v_x = x;',
+        '', layouts, buffer)
+
+
+def struct_refusal_case(rng: random.Random) -> bytes:
+    min_normal = '1.17549435e-38'
+    factor = rng.choice(['1.0e-14', '1.5e-14', '2.0e-14'])
+    kind = rng.randrange(8)
+    if kind == 0:
+        return _fragment_refusal(
+            f'struct S {{ float x; }}; S s = S({min_normal} * 0.5); colorOut = vec4(s.x, 0.0, 0.0, 1.0);')
+    if kind == 1:
+        return _fragment_refusal(
+            'struct S { float x; }; S s; s.x = u * 0.5; colorOut = vec4(s.x, 0.0, 0.0, 1.0);',
+            'uniform float u;', f'f1:u={min_normal}')
+    if kind == 2:
+        return _fragment_refusal(
+            'struct A { float y; }; struct S { A a; vec2 v; }; S s = S(A(u * 0.5), vec2(1.0)); colorOut = vec4(s.a.y, 0.0, 0.0, 1.0);',
+            'struct A { float y; };\nstruct S { A a; vec2 v; };\nuniform float u;', f'f1:u={min_normal}')
+    if kind == 3:
+        return _fragment_refusal(
+            'struct S { float x; }; void f(out S o, float v) { o.x = v * 0.5; } S s; f(s, u); colorOut = vec4(s.x, 0.0, 0.0, 1.0);',
+            'struct S { float x; };\nuniform float u;', f'f1:u={min_normal}')
+    if kind == 4:
+        return _fragment_refusal(
+            'struct S { float x; }; S f(float v) { S s; s.x = v * 0.5; return s; } colorOut = vec4(f(u).x, 0.0, 0.0, 1.0);',
+            'struct S { float x; };\nuniform float u;', f'f1:u={min_normal}')
+    if kind == 5:
+        return _fragment_refusal(
+            'struct S { float a[2]; }; S s; s.a[1] = u * 0.5; colorOut = vec4(s.a[1], 0.0, 0.0, 1.0);',
+            'struct S { float a[2]; };\nuniform float u;', f'f1:u={min_normal}')
+    if kind == 6:
+        return _fragment_refusal(
+            'struct S { float x; }; S s; s.x = u_a * u_b * u_c; colorOut = vec4(s.x, 0.0, 0.0, 1.0);',
+            'struct S { float x; };\nuniform float u_a;\nuniform float u_b;\nuniform float u_c;',
+            f'f1:u_a={factor};f1:u_b={factor};f1:u_c={factor}')
+    return _fragment_refusal(
+        'struct S { vec2 v; }; S s; s.v.y = u * 0.5; colorOut = vec4(s.v, 0.0, 1.0);',
+        'struct S { vec2 v; };\nuniform float u;', f'f1:u={min_normal}')
+
+
+def nonfinite_clip_case(rng: random.Random) -> bytes:
+    kind = rng.randrange(12)
+    if kind == 0:
+        return _clip_request('', 'gl_Position = vec4(sqrt(-1.0), a_pos.y, 0.0, 1.0);')
+    if kind == 1:
+        return _clip_request('', 'gl_Position = vec4(asin(2.0), a_pos.y, 0.0, 1.0);')
+    if kind == 2:
+        return _clip_request('', 'gl_Position = vec4(acos(-2.0), a_pos.y, 0.0, 1.0);')
+    if kind == 3:
+        return _clip_request('', 'gl_Position = vec4(inversesqrt(0.0), a_pos.y, 0.0, 1.0);')
+    if kind == 4:
+        return _clip_request('uniform float u;', 'gl_Position = vec4(sqrt(u), a_pos.y, 0.0, 1.0);', 'f1:u=-1.0')
+    if kind == 5:
+        return _clip_request('uniform float u;', 'gl_Position = vec4(log(u), a_pos.y, 0.0, 1.0);', 'f1:u=Infinity')
+    if kind == 6:
+        return _clip_request('uniform float u;', 'gl_Position = vec4(log2(u), a_pos.y, 0.0, 1.0);', 'f1:u=Infinity')
+    if kind == 7:
+        return _clip_request('', 'gl_Position = vec4(pow(1.0e20, 2.0), a_pos.y, 0.0, 1.0);')
+    if kind == 8:
+        return _clip_request('', 'gl_Position = vec4(1.0e14 * 1.0e14 * 1.0e14 * 1.0e14, a_pos.y, 0.0, 1.0);')
+    if kind == 9:
+        return _clip_request('uniform float u;', 'gl_Position = vec4(u * u, a_pos.y, 0.0, 1.0);', 'f1:u=1.0e20')
+    if kind == 10:
+        return _clip_request(
+            'float loopy() { float x = 1.0; for (int i = 0; i < 3; i++) { x *= 1.0e14; } return x; }',
+            'gl_Position = vec4(loopy(), a_pos.y, 0.0, 1.0);')
+    return _clip_request(
+        'float loopy() { float x = 1.0; for (int i = 0; i < 130; i++) { x *= 2.0; } return x; }',
+        'gl_Position = vec4(loopy(), a_pos.y, 0.0, 1.0);')
+
+
 def edge_case(rng: random.Random) -> bytes:
     int_ops = ['/', '%', '<<', '>>']
     op = rng.choice(int_ops)
@@ -451,7 +611,13 @@ def edge_case(rng: random.Random) -> bytes:
         return 'uniform int u_a;\nuniform int u_b;'
     def uniform_spec():
         return f'i1:u_a={x};i1:u_b={y}'
-    kind = rng.randrange(18)
+    kind = rng.randrange(21)
+    if kind == 18:
+        return normal_chain_case(rng)
+    if kind == 19:
+        return struct_refusal_case(rng)
+    if kind == 20:
+        return nonfinite_clip_case(rng)
     if kind == 0:
         return corpus.edge_request(False, corpus.full_int_encode(f'{s32lit(x)} {op} {s32lit(y)}'))
     if kind == 1:

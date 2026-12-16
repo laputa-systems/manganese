@@ -92,17 +92,25 @@ omit. The checked values and their locations are:
   interpolated component of every linked float varying the fragment reads.
 - The stage output is checked when a stage completes.
 
-The oracle wrapper and the Python seam guard enforce the same declared refusal
-before and during draw setup: raw backslash-newline continuations anywhere in
-either source (including comments and CRLF), subnormal attribute or float
-uniform inputs, compile-time integer seam operands and subnormal float results
-across all expressions (including compound assignments, functions and both
-ternary branches), runtime integer seam operands through uniforms, attributes,
-instance IDs, loops and functions, float loop steps, subnormal varying
-interpolation, non-finite vertex clip coordinates and active uniform type
-mismatch. Known valid ESSL outside these recognized refusal forms, malformed shaders and
-other translator-rejected forms are left to the real WebGL compile/link/draw
-path, which also returns `[0]` on failure.
+The oracle wrapper routes every request through the Python seam guard before
+the frozen browser draw path. The guard has no risk flags or literal/input
+heuristics: it parses and statically checks every vertex and fragment program,
+then runs an independent IEEE-single interpreter over every drawn vertex and
+covered fragment and every input. It models the declared refusal forms at
+compile time and runtime: raw backslash-newline continuations anywhere in
+either source (including comments and CRLF), malformed wire or uniform specs,
+translator/parser/precision/static/link refusal forms, subnormal attribute or
+float uniform inputs, integer seam operands, subnormal float results across
+literals, constant folding, arithmetic, builtins, constructors, struct and
+array members, swizzles, assignments, compound assignments, loop steps,
+function copies and in/out parameters, subnormal vertex outputs and
+interpolated varyings, non-finite vertex clip coordinates and active uniform
+type mismatch. Its builtin semantics include IEEE domain and overflow behavior
+for `sqrt`/`inversesqrt`, `asin`/`acos`, `log`/`log2`, `pow`, `exp`/`exp2` and
+the other supported builtins. If the guard reaches a construct it cannot
+evaluate, the wrapper reports an error for that request and fails the session;
+it never treats an unevaluated request as not refused. The guard is independent
+of the candidate and never calls candidate code.
 
 ## ESSL 3.00 subset
 
@@ -170,18 +178,20 @@ comparison uses Hydrogen's undefined edge result. Valid ESSL
 excluded from the corpus, fuzz domain and anchor: unsigned integers and uvec
 types, non-square matrices, `switch`/`case`/`default`, `centroid`, `flat`,
 `smooth` and other interpolation qualifiers, interface blocks, array
-constructors and first-class arrays, 3D/array/shadow/integer/unsigned/shadow
-cube sampler types, the removed ESSL 1.00 keywords and built-ins (`attribute`,
-`varying`, `gl_FragColor`, `gl_FragData`, `gl_MaxVaryingVectors`, `texture2D*`,
-`textureCube*`), `textureProj`/`textureLod`/`textureGrad`/`textureOffset`/
-`textureSize`/`textureQueryLod`, `gl_VertexID`, `gl_FragDepth`, backslash-newline
-line continuations, and any preprocessor directive after the version line.
+constructors and first-class arrays, `while`/`do` loops,
+`dFdx`/`dFdy`/`fwidth` derivatives, `atanh`, 3D/array/shadow/integer/unsigned/
+shadow cube sampler types, the removed ESSL 1.00 keywords and built-ins
+(`attribute`, `varying`, `gl_FragColor`, `gl_FragData`, `gl_MaxVaryingVectors`,
+`texture2D*`, `textureCube*`), `textureProj`/`textureLod`/`textureGrad`/
+`textureOffset`/`textureSize`/`textureQueryLod`, `gl_VertexID`, `gl_FragDepth`,
+backslash-newline line continuations, and any preprocessor directive after the
+version line.
 Invalid sources in those forms are rejected as Hydrogen rejects them. The ESSL
 3.00 reserved and keyword lists are taken from the specification (revision 6).
 
 ## Corpus, fuzz and anchor
 
-The seen and holdout corpora each contain 381 requests generated from disjoint
+The seen and holdout corpora each contain 416 requests generated from disjoint
 seeds and marked sources: ten program families covering the ESSL 3.00
 operators, all 11 built-in constants, macros and texture call; eight-attribute,
 five-instance, divisor 2..5, disabled-attribute and default-component layouts;
@@ -196,13 +206,19 @@ vector forms, runtime uniform operands, compound forms and function/ternary
 constant edges); non-multiple-of-4 buffers with partial out-of-range finite
 components; negative and positive denormal input, subnormal constant result,
 subnormal literal, float loop-step, varying-interpolation and vertex-output
-refusals; non-finite uniform/attribute clip refusals; exact-component,
+refusals; non-finite uniform/attribute clip refusals; normal-range subnormal
+chains in fragment and vertex-to-varying programs (uniform products, constant
+and compound chains, loops, functions, vectors, arrays, out parameters and
+attribute chains); struct constructor, field-read/write, nested, out-parameter,
+return, array-field and swizzle forms with subnormal results; non-finite clip
+refusals from `sqrt`, `asin`, `acos`, `log`, `log2`, `pow`, `inversesqrt`,
+`exp`/`exp2`, constant and uniform overflow, and overflow loops; exact-component,
 malformed, missing and extra component, and active kind/type mismatch uniform
 specs plus a non-finite fragment uniform control; `mat2x2`, `mat3x3` and
 `mat4x4` alias cases; user `texture` redefinitions; accepted version-line
 whitespace and comment, form-feed, vertical-tab, hexadecimal and block-comment
 hash forms; line-continuation rejection including block and consecutive line
-comments; and malformed and translator-rejection cases. Each lane records 75
+comments; and malformed and translator-rejection cases. Each lane records 110
 declared refusals and 306 rendered requests. The fuzz driver mixes valid
 generation and structured mutations restricted to the declared in-seam numeric
 domain (indexed requests with restart/high indices, buffer lengths and partial
@@ -211,8 +227,11 @@ changes, safe integer literal changes, sampler types, translator rejection
 shapes and malformed headers), in-seam integer boundary generation across
 scalar/vector/local/uniform forms, near-FLT_MIN loop and varying generation,
 canned malformed requests, and explicit out-of-seam integer, float,
-uniform-mismatch, non-finite-clip and continuation edge generators whose
-requests must return `[0]` on both oracle wrapper and candidate.
+uniform-mismatch, non-finite-clip, continuation, normal-range subnormal-chain
+(fragment and vertex-to-varying), struct-form and builtin/overflow/loop
+non-finite-clip edge generators whose requests must return `[0]` on both
+oracle wrapper and candidate. Every corpus and fuzz request is evaluated by
+the seam guard.
 
 The anchor checks independent analytic expectations for four tiled instances,
 stride-offset interleaved UNSIGNED_SHORT elements, partial-readback
@@ -221,9 +240,11 @@ instances, eight attributes over five instances, divisor 2 and 3 with default
 components and `m2`/`i2`..`i4` uniforms, UBYTE/USHORT restart with a high
 USHORT index, all 11 built-in constants, in-seam scalar/vector/compound integer
 forms, declared integer, subnormal-result, float-loop-step, varying-
-interpolation, uniform-type-mismatch, non-finite-clip and comment-continuation
-refusals, partial out-of-range attribute zero-extension and denormal-input
-refusal: 20 readbacks, 2896 RGBA pixels.
+interpolation, uniform-type-mismatch, non-finite-clip, normal-range subnormal
+fragment and vertex-chain, struct-constructor-subnormal, builtin/overflow/loop
+non-finite clip and comment-continuation refusals, partial out-of-range
+attribute zero-extension and denormal-input refusal: 26 readbacks, 2896 RGBA
+pixels.
 
 ## Reproduction on Threadripper
 

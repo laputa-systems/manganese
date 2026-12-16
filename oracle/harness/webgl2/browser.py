@@ -29,7 +29,13 @@ def serve(stream: BinaryIO, client: Cdp, page: str, setup: str) -> None:
             data = stream.read(size)
             if len(data) != size:
                 raise EOFError('short WebGL2 request')
-            if seam.declared_refusal(data):
+            try:
+                refused = seam.declared_refusal(data)
+            except Exception as error:
+                print(f'WebGL2 seam guard failed on {len(data)}-byte request: '
+                      f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
+                raise RuntimeError(f'WebGL2 seam guard error: {error}') from error
+            if refused:
                 result = b'\x00'
             else:
                 reply = client.evaluate(page, f'draw2({json.dumps(list(data))})')

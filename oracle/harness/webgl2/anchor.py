@@ -551,6 +551,95 @@ void main() { colorOut = vec4(0.0, 1.0, 0.0, 1.0); }"""
         check(peers, 'line-continuation-comment-refusal', payload19, bytes([0]))
         readbacks += 1
 
+        fs20 = """#version 300 es
+precision highp float;
+uniform float u_a;
+uniform float u_b;
+uniform float u_c;
+out vec4 colorOut;
+void main() {
+  float x = u_a * u_b * u_c;
+  colorOut = vec4(x, 0.0, 0.0, 1.0);
+}"""
+        payload20 = request([0, 0, 16, 16], [131, 137, 139, 149], 4, 1, 3, 0,
+                            [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]),
+                            'f1:u_a=1.0e-14;f1:u_b=1.0e-14;f1:u_c=1.0e-14', vs8, fs20)
+        check(peers, 'normal-subnormal-fragment-chain-refusal', payload20, bytes([0]))
+        readbacks += 1
+
+        vs21 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+uniform float u_a;
+out float v_x;
+void main() {
+  float x = u_a * 1.0e-14 * 1.0e-14;
+  v_x = x;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}"""
+        fs21 = """#version 300 es
+precision highp float;
+in float v_x;
+out vec4 colorOut;
+void main() { colorOut = vec4(v_x, 0.0, 0.0, 1.0); }"""
+        payload21 = request([0, 0, 16, 16], [151, 157, 163, 167], 4, 1, 3, 0,
+                            [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), 'f1:u_a=1.0e-14', vs21, fs21)
+        check(peers, 'normal-subnormal-vertex-varying-chain-refusal', payload21, bytes([0]))
+        readbacks += 1
+
+        fs22 = """#version 300 es
+precision highp float;
+struct S { float x; };
+out vec4 colorOut;
+void main() {
+  S s = S(1.17549435e-38 * 0.5);
+  colorOut = vec4(s.x, 0.0, 0.0, 1.0);
+}"""
+        payload22 = request([0, 0, 16, 16], [173, 179, 181, 191], 4, 1, 3, 0,
+                            [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), '', vs8, fs22)
+        check(peers, 'struct-constructor-subnormal-refusal', payload22, bytes([0]))
+        readbacks += 1
+
+        vs23 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() { gl_Position = vec4(sqrt(-1.0), a_pos.y, 0.0, 1.0); }"""
+        payload23 = request([0, 0, 16, 16], [193, 197, 199, 211], 4, 1, 3, 0,
+                            [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), '', vs23, fs8)
+        check(peers, 'nonfinite-clip-builtin-sqrt-refusal', payload23, bytes([0]))
+        readbacks += 1
+
+        vs24 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {
+  gl_Position = vec4(1.0e14 * 1.0e14 * 1.0e14 * 1.0e14, a_pos.y, 0.0, 1.0);
+}"""
+        payload24 = request([0, 0, 16, 16], [223, 227, 229, 233], 4, 1, 3, 0,
+                            [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), '', vs24, fs8)
+        check(peers, 'nonfinite-clip-overflow-const-refusal', payload24, bytes([0]))
+        readbacks += 1
+
+        vs25 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+float loopy() {
+  float x = 1.0;
+  for (int i = 0; i < 3; i++) { x *= 1.0e14; }
+  return x;
+}
+void main() { gl_Position = vec4(loopy(), a_pos.y, 0.0, 1.0); }"""
+        payload25 = request([0, 0, 16, 16], [239, 241, 251, 253], 4, 1, 3, 0,
+                            [], [attr(0, 2, 8, 0, 0)],
+                            floats([v for p in tri for v in p]), '', vs25, fs8)
+        check(peers, 'nonfinite-clip-overflow-loop-refusal', payload25, bytes([0]))
+        readbacks += 1
+
     print(f'anchor {readbacks} exact readbacks, {pixels} RGBA pixels')
 
 
