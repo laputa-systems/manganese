@@ -127,6 +127,7 @@ const FLOW_WORK: usize = 1;
 const RESET_SLOT_WORK: usize = 1;
 const VERTEX_SETUP_WORK: usize = 1;
 const FRAGMENT_SETUP_WORK: usize = 3;
+const CACHED_FRAGMENT_WORK: usize = 6;
 const ATTRIBUTE_WORK: usize = 1;
 const VARYING_COMPONENT_WORK: usize = 1;
 const MAX_EXECUTION_DEPTH: usize = 1024;
@@ -886,6 +887,18 @@ impl Program {
         self.draw_exhausted
     }
 
+    pub(super) fn charge_draw_work(&mut self, work: usize) -> bool {
+        if self.draw_exhausted {
+            return false;
+        }
+        if charge_work(&mut self.draw_budget, work) {
+            true
+        } else {
+            self.draw_exhausted = true;
+            false
+        }
+    }
+
     /// Bind an active vertex attribute name to a location for location-based draws.
     pub fn bind_attrib_location(&mut self, location: usize, name: &str) -> Option<()> {
         if location >= self.attrib_locations.len() {
@@ -1216,6 +1229,9 @@ impl Program {
         if !self.fragment_input_dependent
             && let Some(result) = self.cached_fragment
         {
+            if !self.charge_draw_work(CACHED_FRAGMENT_WORK) {
+                return None;
+            }
             return result;
         }
         if !charge_work(&mut self.draw_budget, FRAGMENT_SETUP_WORK) {
@@ -1275,7 +1291,7 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Context, Primitive};
+    use crate::{Context, Elements, Primitive};
 
     fn draw_test_quad(context: &mut Context) -> Option<()> {
         let quad = [
@@ -2106,8 +2122,68 @@ mod tests {
             ("reset-heavy globals", reset_vs, reset_fs.as_str(), 80),
             ("minimal varying fragment", minimal_vs, minimal_fs, 25_000),
             ("vertex-heavy globals", vertex_heavy_vs.as_str(), vertex_heavy_fs, 2_000),
+            (
+                "cached constant quads",
+                "attribute vec4 position;void main(){gl_Position=position;}",
+                "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}",
+                25_000,
+            ),
         ] {
             let elapsed = time_quads(label, vertex, fragment, quads);
+            eprintln!("calibration {label:24} {:8.3} ms", elapsed.as_secs_f64() * 1000.);
+            max = max.max(elapsed);
+        }
+        eprintln!("calibration max {:8.3} ms", max.as_secs_f64() * 1000.);
+
+        fn time_elements(
+            label: &str,
+            vertex: &str,
+            fragment: &str,
+            points: &[[u8; 2]],
+            indices: &[u8],
+        ) -> std::time::Duration {
+            let program = Program::link(vertex, fragment).unwrap_or_else(|| panic!("{label} failed to link"));
+            let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            let cap = program.draw_budget_cap;
+            assert!(program.vertex_work_bound.is_none_or(|bound| bound <= cap), "{label} vertex preflight");
+            assert!(program.fragment_work_bound.is_none_or(|bound| bound <= cap), "{label} fragment preflight");
+            context.use_program(program);
+            let start = std::time::Instant::now();
+            let result = context.draw_elements(Primitive::Triangles, points, [false; 2], Elements::Bytes(indices));
+            let elapsed = start.elapsed();
+            assert!(result.is_none(), "{label} draw unexpectedly succeeded");
+            assert_eq!(context.program.draw_budget, 0, "{label} did not exhaust runtime budget");
+            assert!(context.program.draw_exhausted(), "{label} draw not marked exhausted");
+            let limit = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(elapsed <= limit, "{label} took {elapsed:?}, limit {limit:?}");
+            elapsed
+        }
+
+        let element_vs = "attribute vec2 position;void main(){gl_Position=vec4(position,0.,1.);}";
+        let element_fs = "precision highp float;void main(){gl_FragColor=vec4(gl_FragCoord.x*1e-9,0.,0.,1.);}";
+        let constant_fs = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let mixed_points = [[8, 8], [8, 8], [8, 8], [7, 7], [9, 7], [7, 9]];
+        let mut mixed = Vec::with_capacity(6_000_000);
+        mixed.extend(std::iter::repeat_n([0u8, 1, 2], 500_000).flatten());
+        mixed.extend(std::iter::repeat_n([3u8, 4, 5], 1_500_000).flatten());
+        let tiny_points = [[7, 7], [9, 7], [7, 9]];
+        let tiny: Vec<u8> = std::iter::repeat_n([0u8, 1, 2], 2_000_000).flatten().collect();
+        let degenerate_points = [[8, 8], [8, 8], [8, 8]];
+        let degenerate: Vec<u8> = std::iter::repeat_n([0u8, 1, 2], 500_000).flatten().collect();
+        let culled_points = [[16, 16], [16, 15], [15, 16]];
+        let culled: Vec<u8> = std::iter::repeat_n([0u8, 1, 2], 500_000).flatten().collect();
+        let culled_vs = "attribute vec2 position;void main(){gl_Position=vec4(position*4.,0.,1.);}";
+        for (label, vertex, fragment, points, indices) in [
+            ("mixed degenerate+tiny", element_vs, element_fs, &mixed_points[..], &mixed[..]),
+            ("tiny elements", element_vs, element_fs, &tiny_points[..], &tiny[..]),
+            ("degenerate cached", element_vs, constant_fs, &degenerate_points[..], &degenerate[..]),
+            ("culled elements", culled_vs, element_fs, &culled_points[..], &culled[..]),
+        ] {
+            let elapsed = time_elements(label, vertex, fragment, points, indices);
             eprintln!("calibration {label:24} {:8.3} ms", elapsed.as_secs_f64() * 1000.);
             max = max.max(elapsed);
         }
