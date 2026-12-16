@@ -779,3 +779,14 @@ webgl-record:
 
 webgl-anchor:
 	python3 -B oracle/harness/webgl/browser.py python3 -B oracle/harness/webgl/anchor.py
+
+.PHONY: webgl2-harness webgl2-record webgl2-anchor
+webgl2-harness:
+	mkdir -p .work/tmp/webgl2
+	kache rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=cc -C link-arg=-fuse-ld=mold oracle/harness/webgl2/oracle.rs -o .work/tmp/webgl2/oracle
+
+webgl2-record:
+	python3 -B oracle/harness/webgl2/browser.py python3 -B oracle/harness/webgl2/record.py
+
+webgl2-anchor:
+	python3 -B oracle/harness/webgl2/browser.py python3 -B oracle/harness/webgl2/anchor.py

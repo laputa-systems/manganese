@@ -100,6 +100,9 @@ run_goldens() {
     if [ "$box" = webgl ]; then
         exec python3 -B oracle/harness/webgl/browser.py "$runner" "$@"
     fi
+    if [ "$box" = webgl2 ]; then
+        exec python3 -B oracle/harness/webgl2/browser.py "$runner" "$@"
+    fi
     exec "$runner" "$@"
 }
 case $mode in
