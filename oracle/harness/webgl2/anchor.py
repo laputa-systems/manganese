@@ -243,6 +243,130 @@ void main() { colorOut = vec4(q15(v_id * 0.25), 0.0, 0.0, 1.0); }'''
         readbacks += 1
         pixels += 256
 
+
+        clear6 = [3, 5, 7, 9]
+        vs6 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_0;
+layout(location = 1) in vec2 a_1;
+layout(location = 2) in vec2 a_2;
+layout(location = 3) in vec2 a_3;
+layout(location = 4) in vec2 a_4;
+layout(location = 5) in vec2 a_5;
+layout(location = 6) in vec2 a_6;
+layout(location = 7) in vec2 a_7;
+out vec4 v_color;
+void main() {
+  vec2 s = a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7;
+  v_color = vec4(s.x * 0.125 + float(gl_InstanceID) * 0.0625, s.y * 0.125, 0.5, 1.0);
+  gl_Position = vec4(a_0, 0.0, 1.0);
+}"""
+        fs6 = """#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 colorOut;
+float q15(float x) { return floor(clamp(x, 0.0, 1.0) * 15.0 + 0.5) / 15.0; }
+void main() { colorOut = vec4(q15(v_color.r), q15(v_color.g), q15(v_color.b), 1.0); }"""
+        positions6 = [(-1.,-1.), (1.,-1.), (-1.,1.), (1.,-1.), (1.,1.), (-1.,1.)]
+        constants6 = [(0.25,0.125), (0.5,0.25), (0.125,0.5), (0.25,0.25),
+                      (0.375,0.125), (0.125,0.375), (0.25,0.5)]
+        buffer6 = bytearray()
+        for px, py in positions6:
+            row = [px, py]
+            for cx, cy in constants6:
+                row.extend([cx, cy])
+            buffer6.extend(floats(row))
+        layouts6 = [attr(i, 2, 64, i * 8, 0) for i in range(8)]
+        payload6 = request([0,0,16,16], clear6, 4, 5, 6, 0, [], layouts6, bytes(buffer6), '', vs6, fs6)
+        sx = sum(c[0] for c in constants6)
+        sy = sum(c[1] for c in constants6)
+        expected6 = bytearray([1])
+        for _ in range(256):
+            expected6.extend([q15(sx * 0.125 + 4 * 0.0625), q15(sy * 0.125), q15(0.5), 255])
+        check(peers, 'eight-attributes-five-instances', payload6, bytes(expected6))
+        readbacks += 1
+        pixels += 256
+
+        clear7 = [11, 13, 15, 17]
+        vs7 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_color;
+layout(location = 2) in vec4 a_tint2;
+layout(location = 4) in vec4 a_tint3;
+layout(location = 5) in vec4 a_missing;
+uniform mat2 u_mat;
+uniform ivec2 u_i2;
+uniform ivec3 u_i3;
+uniform ivec4 u_i4;
+out vec4 v_color;
+void main() {
+  vec2 mp = u_mat * vec2(0.5, 0.25);
+  int k = u_i2.x + u_i3.y + u_i4.w;
+  float red = a_color.r * 0.5 + a_tint2.g * 0.25 + a_tint3.g * 0.125 + a_missing.a * 0.25 + mp.x * 0.125;
+  float green = a_color.g * 0.5 + a_tint2.b * 0.25 + a_tint3.b * 0.125 + a_color.a * 0.25 + mp.y * 0.125;
+  float blue = float(k) * 0.0625 + float(gl_InstanceID) * 0.0625;
+  v_color = vec4(red, green, blue, 1.0);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}"""
+        fs7 = fs6.replace('colorOut', 'result7')
+        buffer7 = bytearray()
+        for px, py in positions6:
+            buffer7.extend(floats([px, py]))
+        offset_color = len(buffer7)
+        for _ in positions6:
+            buffer7.extend(floats([0.25, 0.5]))
+        offset_tint2 = len(buffer7)
+        for row in ([0.,0.,0.,1.], [0.25,0.5,0.25,1.], [0.5,0.125,0.5,1.]):
+            buffer7.extend(floats(row))
+        offset_tint3 = len(buffer7)
+        for row in ([0.,0.,0.,1.], [0.25,0.5,0.25,1.]):
+            buffer7.extend(floats(row))
+        layouts7 = [attr(0, 2, 8, 0, 0), attr(1, 2, 8, offset_color, 0),
+                    attr(2, 4, 16, offset_tint2, 2), attr(4, 4, 16, offset_tint3, 3)]
+        spec7 = 'm2:u_mat=0.5,0.25,0.25,0.5;i2:u_i2=1,2;i3:u_i3=3,4,5;i4:u_i4=6,7,8,9'
+        payload7 = request([0,0,16,16], clear7, 4, 5, 6, 0, [], layouts7, bytes(buffer7), spec7, vs7, fs7)
+        expected7 = bytearray([1])
+        for _ in range(256):
+            expected7.extend([q15(0.5078125), q15(0.6875), q15(1.125), 255])
+        check(peers, 'divisor-defaults-uniforms', payload7, bytes(expected7))
+        readbacks += 1
+        pixels += 256
+
+        clear8 = [23, 29, 31, 37]
+        vs8 = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }"""
+        fs8 = """#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() { colorOut = vec4(1.0, 0.0, 0.0, 1.0); }"""
+        tri = [(-1.,-1.), (3.,-1.), (-1.,3.)]
+        payload8 = request([0,0,16,16], clear8, 4, 1, 3, 0, [0,1,2,255,0,1,2],
+                           [attr(0, 2, 8, 0, 0)], floats([v for p in tri for v in p]), '', vs8, fs8)
+        expected8 = bytearray([1])
+        for _ in range(256):
+            expected8.extend([255, 0, 0, 255])
+        check(peers, 'restart-ubyte-triangles', payload8, bytes(expected8))
+        readbacks += 1
+        pixels += 256
+
+        clear9 = [41, 43, 47, 53]
+        high_rows = bytearray()
+        for i in range(303):
+            pos = (-1.,-1.) if i == 300 else (3.,-1.) if i == 301 else (-1.,3.) if i == 302 else (2.,2.)
+            high_rows.extend(floats(list(pos)))
+        payload9 = request([0,0,16,16], clear9, 4, 2, 3, 1,
+                           [300,301,302,65535,300,301,302],
+                           [attr(0, 2, 8, 0, 0)], bytes(high_rows), '', vs8, fs8)
+        expected9 = bytearray([1])
+        for _ in range(256):
+            expected9.extend([255, 0, 0, 255])
+        check(peers, 'restart-ushort-high-index', payload9, bytes(expected9))
+        readbacks += 1
+        pixels += 256
+
     print(f'anchor {readbacks} exact readbacks, {pixels} RGBA pixels')
 
 

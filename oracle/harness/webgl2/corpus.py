@@ -204,6 +204,129 @@ void main() {{
             {'location': l2, 'size': 3, 'divisor': 0, 'kind': 'color'},
         ]
         return vs, fs, attrs, ''
+    if template == 6:
+        locs = rng.sample(range(16), 8)
+        declarations = ''.join(f'layout(location = {locs[i]}) in vec2 a_{i};\n' for i in range(8))
+        vs = f'''#version 300 es
+precision highp float;
+{declarations}out vec4 v_color;
+void main() {{
+  vec2 sum = a_0 + a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7;
+  v_color = vec4(fract(sum.x * 0.25), fract(sum.y * 0.25),
+                 fract(float(gl_InstanceID) * 0.125 + 0.125), 1.0);
+  gl_Position = vec4((a_0.x + a_1.x) * 0.5 + float(gl_InstanceID) * 0.125 - 0.125,
+                     (a_0.y + a_1.y) * 0.5, 0.0, 1.0);
+}}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 {out};
+void main() {{
+  {out} = vec4(v_color.rgb, 1.0);
+}}''' + comment(holdout)
+        attrs = [
+            {'location': locs[i], 'size': 2, 'divisor': 0, 'kind': 'pos' if i < 2 else 'color'}
+            for i in range(8)
+        ]
+        return vs, fs, attrs, ''
+    if template == 7:
+        l0, l1, l2, l3 = rng.sample(range(16), 4)
+        divisor = rng.choice([2, 3, 4, 5])
+        mat = [rng.choice([-0.5, 0.0, 0.25, 0.5, 1.0]) for _ in range(4)]
+        i2 = [rng.randint(-2, 2), rng.randint(-2, 2)]
+        i3 = [rng.randint(-2, 2), rng.randint(-2, 2), rng.randint(-2, 2)]
+        i4 = [rng.randint(-2, 2), rng.randint(-2, 2), rng.randint(-2, 2), rng.randint(-2, 2)]
+        spec = (f'm2:u_mat={",".join(fmt(v) for v in mat)};'
+                f'i2:u_i2={i2[0]},{i2[1]};'
+                f'i3:u_i3={i3[0]},{i3[1]},{i3[2]};'
+                f'i4:u_i4={i4[0]},{i4[1]},{i4[2]},{i4[3]}')
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = {l0}) in vec2 a_pos;
+layout(location = {l1}) in vec4 a_color;
+layout(location = {l2}) in vec4 a_tint;
+layout(location = {l3}) in vec4 a_missing;
+uniform mat2 u_mat;
+uniform ivec2 u_i2;
+uniform ivec3 u_i3;
+uniform ivec4 u_i4;
+out vec4 v_color;
+void main() {{
+  int k = u_i2.x + u_i3.y + u_i4.w;
+  vec2 p = u_mat * a_pos;
+  v_color = vec4(a_color.r * 0.5 + a_tint.g * 0.25 + a_missing.a * 0.25,
+                 a_color.g * 0.5 + a_tint.b * 0.5,
+                 float(k) * 0.125 + float(gl_InstanceID) * 0.0625, 1.0);
+  gl_Position = vec4(p * 0.5 + vec2(float(gl_InstanceID) * 0.125 - 0.125, 0.0), 0.0, 1.0);
+}}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 {out};
+void main() {{
+  {out} = vec4(v_color.rgb, 1.0);
+}}''' + comment(holdout)
+        attrs = [
+            {'location': l0, 'size': 2, 'divisor': 0, 'kind': 'pos'},
+            {'location': l1, 'size': 2, 'divisor': 0, 'kind': 'color'},
+            {'location': l2, 'size': 4, 'divisor': divisor, 'kind': 'color'},
+        ]
+        return vs, fs, attrs, spec
+    if template == 8:
+        l0 = rng.randrange(16)
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = {l0}) in vec2 a_pos;
+out vec4 v_color;
+void main() {{
+  v_color = vec4(a_pos.x * 0.5 + 0.5, a_pos.y * 0.5 + 0.5,
+                 float(gl_InstanceID) * 0.125 + 0.125, 1.0);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 {out};
+void main() {{
+  {out} = vec4(v_color.rgb, 1.0);
+}}''' + comment(holdout)
+        attrs = [{'location': l0, 'size': 2, 'divisor': 0, 'kind': 'pos'}]
+        return vs, fs, attrs, ''
+    if template == 9:
+        l0, l1 = rng.sample(range(16), 2)
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = {l0}) in vec2 a_pos;
+layout(location = {l1}) in vec4 a_color;
+uniform sampler2D u_s;
+out vec4 v_color;
+out vec4 v_tex;
+void main() {{
+  int bits = ((7 & 4) | (gl_InstanceID << 1)) ^ 3;
+  int rem = (128 + bits) % 7;
+  int shifted = (128 - rem) >> 2;
+  int inv = ~(rem & 3);
+  float f = float(bits + rem + shifted + (inv & 15)) * 0.0625;
+  v_color = vec4(f, a_color.g, fract(float(__LINE__) + float(__VERSION__)), 1.0);
+  v_tex = texture(u_s, a_color.rg + vec2(0.125));
+  gl_Position = vec4(a_pos + vec2(float(gl_InstanceID) * 0.0625, 0.0), 0.0, 1.0);
+}}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+in vec4 v_color;
+in vec4 v_tex;
+out vec4 {out};
+void main() {{
+  float k = float(gl_MaxDrawBuffers) / 8.0;
+  float o = float(gl_MaxVertexOutputVectors) / 32.0;
+  {out} = vec4(v_color.r * k, v_color.g * o,
+               v_tex.r + float(__VERSION__) / 300.0 * 0.0, 1.0);
+}}''' + comment(holdout)
+        attrs = [
+            {'location': l0, 'size': 2, 'divisor': 0, 'kind': 'pos'},
+            {'location': l1, 'size': 4, 'divisor': 0, 'kind': 'color'},
+        ]
+        return vs, fs, attrs, ''
     raise ValueError(f'unknown template {template}')
 
 
@@ -216,14 +339,15 @@ def sample_values(rng: random.Random, kind: str, size: int) -> list[float]:
 def pack_buffer(rng: random.Random, attrs, values, style: int):
     rows = len(values[0]) if values else 1
     if style == 0:
-        pad = rng.choice([0, 4, 8])
         sizes = [attr['size'] * 4 for attr in attrs]
-        total = pad + sum(sizes)
+        total_sizes = sum(sizes)
+        valid_pads = [pad for pad in (0, 4, 8) if pad + total_sizes <= 64]
+        pad = rng.choice(valid_pads or [0])
+        total = pad + total_sizes
         trailing = 4 if total + 4 <= 64 and rng.randrange(2) else 0
         stride = total + trailing
         if stride > 64:
-            trailing = 0
-            stride = total
+            raise ValueError('stride exceeds wire byte')
         order = list(range(len(attrs)))
         if rng.randrange(2):
             order.reverse()
@@ -257,7 +381,8 @@ def pack_buffer(rng: random.Random, attrs, values, style: int):
         buffer.extend(b'\0' * (rows * stride))
         for row in range(rows):
             start = offset + row * stride
-            buffer[start:start + spacing] = struct.pack(f'<{attr["size"]}f', *values[ai][row])
+            buffer[start:start + spacing] = struct.pack(
+                f'<{attr["size"]}f', *values[ai][row])
         layouts.append((attr['location'], attr['size'], wire_stride, offset, attr['divisor']))
     if rng.randrange(2):
         buffer.extend(b'\0' * 4)
@@ -301,7 +426,9 @@ def build(rng: random.Random, holdout: bool, template: int, vertex_count: int, i
     vs, fs, attrs, uniform_spec = program(template, rng, holdout)
     if shader_override is not None:
         vs, fs = shader_override
-    rows = max(vertex_count, instances, 1)
+    sentinel = 255 if index_type == 0 else 65535
+    max_used = max((index for index in indices if index != sentinel), default=0)
+    rows = max(vertex_count, instances, max_used + 1 if indices else 1, 1)
     for attr in attrs:
         values = [sample_values(rng, attr['kind'], attr['size']) for _ in range(rows)]
         attr['values'] = values
@@ -328,14 +455,18 @@ def build(rng: random.Random, holdout: bool, template: int, vertex_count: int, i
 
 def generate(rng: random.Random, holdout: bool, template: int | None = None) -> bytes:
     if template is None:
-        template = rng.randrange(6)
-    instances = rng.randrange(5)
+        template = rng.randrange(10)
+    instances = rng.randrange(6)
     topology = rng.choice(list(TOPOLOGIES))
     if rng.randrange(2):
         vertex_count = rng.randint(3, 7)
         index_count = rng.randint(3, 12)
         indices = [rng.randrange(vertex_count) for _ in range(index_count)]
         index_type = rng.randrange(2)
+        if rng.randrange(3) == 0:
+            sentinel = 255 if index_type == 0 else 65535
+            for _ in range(rng.randint(1, 2)):
+                indices[rng.randrange(len(indices))] = sentinel
     else:
         vertex_count = rng.randint(1, 7)
         indices = []
@@ -349,11 +480,11 @@ def generate(rng: random.Random, holdout: bool, template: int | None = None) -> 
 
 def malformed(rng: random.Random, holdout: bool, kind: int | None = None) -> bytes:
     if kind is None:
-        kind = rng.randrange(10)
+        kind = rng.randrange(20)
     if kind == 0:
         return bytes([2 if holdout else 9, 0, 0, 0])
     if kind == 1:
-        request = bytearray(build(rng, holdout, rng.randrange(6), 6, 2, 4, [], 0))
+        request = bytearray(build(rng, holdout, rng.randrange(10), 6, 2, 4, [], 0))
         if holdout:
             request[1] = 15
             request[3] = 2
@@ -361,11 +492,11 @@ def malformed(rng: random.Random, holdout: bool, kind: int | None = None) -> byt
             request[3] = 0
         return bytes(request)
     if kind == 2:
-        request = bytearray(build(rng, holdout, rng.randrange(6), 6, 2, 4, [], 0))
+        request = bytearray(build(rng, holdout, rng.randrange(10), 6, 2, 4, [], 0))
         request[10] = 7 if not holdout else 9
         return bytes(request)
     if kind == 3:
-        return build(rng, holdout, rng.randrange(6), 4, 2, 4, [0, 1, 2, 0, 2, 4], 0)
+        return build(rng, holdout, rng.randrange(10), 4, 2, 4, [0, 1, 2, 0, 2, 4], 0)
     if kind == 4:
         request = bytearray(build(rng, holdout, 0, 6, 2, 4, [], 0))
         request[15 + 5] = request[15]
@@ -375,10 +506,9 @@ def malformed(rng: random.Random, holdout: bool, kind: int | None = None) -> byt
         request[15 + 2] = 2
         return bytes(request)
     if kind == 6:
-        request = build(rng, holdout, rng.randrange(6), 6, 2, 4, [], 0)
+        request = build(rng, holdout, rng.randrange(10), 6, 2, 4, [], 0)
         return request[:-1]
     if kind == 7:
-        out = 'colorOut'
         bad_vs = f'''#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_pos;
@@ -390,24 +520,186 @@ void main() {{
         bad_fs = f'''#version 300 es
 precision highp float;
 in vec4 v_color;
-out vec4 {out};
-void main() {{ {out} = missingSymbol; }}''' + comment(holdout)
+out vec4 colorOut;
+void main() {{ colorOut = missingSymbol; }}''' + comment(holdout)
         return build(rng, holdout, 0, 6, 2, 4, [], 0, shader_override=(bad_vs, bad_fs))
     if kind == 8:
-        return build(rng, holdout, rng.randrange(6), 6, 2, 4, [], 0, read=[0, 0, 0, 16])
+        return build(rng, holdout, rng.randrange(10), 6, 2, 4, [], 0, read=[0, 0, 0, 16])
     if kind == 9:
         vs = ('#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\n'
               'void main(){gl_Position=vec4(a_pos,0.0,1.0);}' + comment(holdout))
         fs = ('#version 300 es\nprecision highp float;\nout vec4 colorOut;\n'
               'void main(){colorOut=vec4(1.0) }' + comment(holdout))
         return build(rng, holdout, 0, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 10:
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ float layout = 0.25; gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(1.0, 0.0, 0.0, 1.0); }}''' + comment(holdout)
+        return build(rng, holdout, 8, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 11:
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+uniform sampler2D s;
+out vec4 colorOut;
+void main() {{ colorOut = texture2D(s, vec2(0.5)); }}''' + comment(holdout)
+        return build(rng, holdout, 8, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 12:
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+        fs = f'''#version 300 es
+out vec4 colorOut;
+void main() {{ colorOut = vec4(1.0, 0.0, 0.0, 1.0); }}''' + comment(holdout)
+        return build(rng, holdout, 8, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 13:
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 gl_out;
+void main() {{ gl_out = vec4(1.0, 0.0, 0.0, 1.0); }}''' + comment(holdout)
+        return build(rng, holdout, 8, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 14:
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{ gl_FragColor = vec4(1.0); colorOut = vec4(0.0); }}''' + comment(holdout)
+        return build(rng, holdout, 8, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 15:
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{ int m = 7; float bad = float(m) % 4.0; colorOut = vec4(bad); }}''' + comment(holdout)
+        return build(rng, holdout, 8, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 16:
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 0) in vec2 b_pos;
+void main() {{ gl_Position = vec4(a_pos + b_pos, 0.0, 1.0); }}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(1.0, 0.0, 0.0, 1.0); }}''' + comment(holdout)
+        return build(rng, holdout, 8, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 17:
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(float(gl_MaxVaryingVectors) / 32.0, 0.0, 0.0, 1.0); }}''' + comment(holdout)
+        return build(rng, holdout, 8, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 18:
+        vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+void main() {{ float uint = 0.25; gl_Position = vec4(a_pos, 0.0, 1.0); }}''' + comment(holdout)
+        fs = f'''#version 300 es
+precision highp float;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(1.0, 0.0, 0.0, 1.0); }}''' + comment(holdout)
+        return build(rng, holdout, 8, 6, 2, 4, [], 0, shader_override=(vs, fs))
+    if kind == 19:
+        request = bytearray(build(rng, holdout, 8, 6, 2, 4, [], 0))
+        request[-2] = 0xFF
+        return bytes(request)
     raise ValueError(kind)
+
+
+def restart_program(holdout: bool):
+    vs = f'''#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+out vec4 v_color;
+void main() {{
+  v_color = vec4(a_pos.x * 0.25 + 0.5, a_pos.y * 0.25 + 0.5,
+                 float(gl_InstanceID) * 0.125 + 0.125, 1.0);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}}''' + comment(holdout)
+    fs = f'''#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 colorOut;
+void main() {{ colorOut = vec4(v_color.rgb, 1.0); }}''' + comment(holdout)
+    return vs, fs
+
+
+def restart_request(holdout: bool, rows: list[tuple[float, float]], indices: list[int],
+                    index_type: int, topology: int, instances: int = 1,
+                    read=None, clear=None) -> bytes:
+    vs, fs = restart_program(holdout)
+    buffer = b''.join(struct.pack('<2f', *pos) for pos in rows)
+    if read is None:
+        read = [0, 0, 16, 16]
+    if clear is None:
+        clear = [17, 34, 51, 68] if not holdout else [68, 51, 34, 17]
+    layout = [(0, 2, 8, 0, 0)]
+    return make_request(read, clear, topology, instances, min(max(len(rows), 1), 255), index_type,
+                        indices, layout, buffer, '', vs, fs)
+
+
+def restart_cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    tri = [(-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)] if not holdout else [(1.0, 1.0), (-3.0, 1.0), (1.0, -3.0)]
+    strip = [(-1.0, -1.0), (0.0, -1.0), (-1.0, 1.0), (0.0, 1.0),
+             (0.0, -1.0), (1.0, -1.0), (0.0, 1.0), (1.0, 1.0)]
+    line_points = [(-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0)]
+    point_rows = [(0.0625, 0.0625), (3.0, 3.0), (3.0, 3.0), (3.0, 3.0)]
+    yield lane, 'restart-ubyte-triangles', restart_request(
+        holdout, tri, [0, 1, 2, 255, 0, 1, 2], 0, 4, instances=2)
+    yield lane, 'restart-ushort-triangles', restart_request(
+        holdout, tri, [0, 1, 2, 65535, 0, 1, 2], 1, 4)
+    yield lane, 'restart-ubyte-strip', restart_request(
+        holdout, strip, [0, 1, 2, 3, 255, 4, 5, 6, 7], 0, 5)
+    yield lane, 'restart-ushort-fan', restart_request(
+        holdout, tri, [0, 1, 2, 65535, 0, 1, 2], 1, 6)
+    yield lane, 'restart-ushort-points', restart_request(
+        holdout, point_rows, [0, 1, 65535, 2, 3], 1, 0)
+    yield lane, 'restart-ubyte-lines', restart_request(
+        holdout, line_points, [0, 255, 1, 2], 0, 1)
+    yield lane, 'restart-ubyte-loop', restart_request(
+        holdout, line_points, [0, 1, 255, 0, 2], 0, 3)
+    high_rows = [(2.0, 2.0)] * 303
+    if holdout:
+        high_rows[300] = (1.0, 1.0)
+        high_rows[301] = (-3.0, 1.0)
+        high_rows[302] = (1.0, -3.0)
+    else:
+        high_rows[300] = (-1.0, -1.0)
+        high_rows[301] = (3.0, -1.0)
+        high_rows[302] = (-1.0, 3.0)
+    yield lane, 'restart-ushort-high-index', restart_request(
+        holdout, high_rows, [300, 301, 302, 65535, 300, 301, 302], 1, 4,
+        read=[0, 0, 16, 16])
 
 
 def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     lane = 'holdout' if holdout else 'seen'
     rng = random.Random(73021 if holdout else 19417)
-    for template in range(6):
+    for template in range(10):
         yield lane, f't{template}-arrays', build(
             rng, holdout, template, 6, 3, 4, [], 0, read=[0, 0, 16, 16])
         yield lane, f't{template}-elements-byte', build(
@@ -418,7 +710,14 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
             read=[0, 0, 16, 16])
         yield lane, f't{template}-partial', build(
             rng, holdout, template, 6, 2, 4, [], 0)
-    for i in range(180):
+    yield lane, 'max8-five-instances', build(
+        rng, holdout, 6, 6, 5, 4, [], 0, read=[0, 0, 16, 16])
+    yield lane, 'divisor-high-five', build(
+        rng, holdout, 7, 6, 5, 5, [], 0, read=[0, 0, 16, 16])
+    yield lane, 'uniform-m2-ints', build(
+        rng, holdout, 7, 4, 3, 4, [0, 1, 2, 0, 2, 3], 1, read=[0, 0, 16, 16])
+    yield from restart_cases(holdout)
+    for i in range(200):
         yield lane, f'case-{i}', generate(rng, holdout)
-    for i in range(12):
-        yield lane, f'malformed-{i}', malformed(rng, holdout, i % 10)
+    for i in range(20):
+        yield lane, f'malformed-{i}', malformed(rng, holdout, i)

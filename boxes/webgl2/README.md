@@ -17,39 +17,100 @@ Every request begins with opcode 1. The fields are:
    `index_count`, index type (`0` UNSIGNED_BYTE or `1` UNSIGNED_SHORT), and
    `attribute_count`.
 4. each attribute: `location`, component count (`1..4`), byte stride, byte
-   offset and divisor (`0` or `1`).
+   offset and divisor (`0..255`).
 5. little-endian `u16 buffer_len` and raw bytes of the vertex buffer.
 6. little-endian `u16 uniform_len` and an ASCII uniform binding spec using the
-   same `f1`..`f4`, `i1`..`i4` and `m2` forms as the WebGL1 box.
+   `f1`..`f4`, `i1`..`i4` and `m2` forms.
 7. little-endian `u16` lengths and ASCII ESSL 3.00 vertex and fragment source.
 8. when indexed, `index_count` indices in the selected width.
 
-The reply is `[0]` for malformed, rejected or non-linking input. A rendered
+The reply is `[0]` for malformed, rejected or erroring input. A rendered
 request replies `[1]` followed by the selected RGBA8 rectangle, lowest row
 first.
+
+`vertex_count` is the non-indexed draw count and is not an index bound:
+`UNSIGNED_SHORT` indices above 254 and restart sentinels reach the draw.
+Indexed draws use WebGL2 fixed-index primitive restart; `255` for UNSIGNED_BYTE
+and `65535` for UNSIGNED_SHORT split the index stream into independent
+topology segments (a line loop closes each segment, a triangle list drops a
+partial primitive at the sentinel). The wrapper zero-pads the vertex buffer to
+the highest fetched row so an out-of-range vertex fetch reads deterministic
+zeros instead of SwiftShader pool bytes; the candidate fetches the same
+zero-filled components. A draw `getError()` returns `[0]`.
 
 ## ESSL 3.00 subset
 
 A source starts with `#version 300 es` on its first line and contains no other
-preprocessor directives; C comments are accepted. Vertex inputs use
+preprocessor directives; C and line comments are accepted. Vertex inputs use
 `layout(location = N) in <float type> <name>;` with distinct locations 0 through
-15. Vertex and fragment interfaces use `in` and `out`, and a fragment shader
-declares exactly one `out vec4` (optionally `layout(location = 0)`), which may
-be named freely. Fragment inputs use `in`; vertex outputs use `out`.
-`gl_InstanceID` is available in the vertex stage. The remaining core ESSL 1.00
-subset already qualified by the `webgl` box (floats, vectors, matrices,
-uniforms, control flow, functions, local arrays and built-ins) is preserved.
+15. Vertex and fragment interfaces use `in` and `out`; a fragment shader
+declares exactly one `out vec4` (optionally `layout(location = 0)`) with a
+non-reserved name. The fragment language has no default float precision, so an
+`out` declaration requires an explicit precision or a preceding
+`precision <p> float;` statement, matching ANGLE. `gl_InstanceID` is available
+in the vertex stage.
 
-The candidate translates declarations into the WebGL1 compiler's qualifiers,
-maps the fragment out variable to `gl_FragColor`, and rewrites
-`gl_InstanceID` to a per-instance float attribute converted with `int()`.
-Uniforms are uploaded after linking. Each VAO layout fetches `FLOAT` attributes
-from the raw little-endian buffer at the declared stride and offset; divisor 1
-selects the row by instance and divisor 0 by vertex. Instanced draws replay
-each instance in ascending ID order on the existing `Context`, expanding
-element indices into the same primitive sequence and passing the instance
-attribute alongside the VAO attributes. The WebGL1 crate, box, harness and
-goldens are untouched.
+The supported operations and built-ins are the ESSL 1.00 float subset already
+qualified by the `webgl` box plus:
+
+- integer `%`, `~`, `&`, `|`, `^`, `<<`, `>>` and their compound assignments,
+  including scalar/vector mixtures and constant expressions. Operands must be
+  signed integer scalars or same-size `ivec` vectors; shifts take a scalar
+  right operand.
+- `texture(sampler, coord)` for `sampler2D` and `samplerCube`, including the
+  optional bias form in the fragment stage.
+- ESSL 3.00 built-in constants with Hydrogen's values:
+  `gl_MaxVertexAttribs = 16`, `gl_MaxVertexUniformVectors = 4096`,
+  `gl_MaxVertexOutputVectors = 32`, `gl_MaxVertexTextureImageUnits = 32`,
+  `gl_MaxCombinedTextureImageUnits = 64`, `gl_MaxTextureImageUnits = 32`,
+  `gl_MaxFragmentUniformVectors = 4096`, `gl_MaxFragmentInputVectors = 32`,
+  `gl_MaxDrawBuffers = 8`, `gl_MinProgramTexelOffset = -8` and
+  `gl_MaxProgramTexelOffset = 7`.
+- `__VERSION__` expands to `300` and `__LINE__` keeps the original source line
+  numbers across translation.
+
+The translator preserves original line structure, rejects the ESSL 3.00
+specification's unsupported keywords and reserved words, removed ESSL 1.00
+built-ins and `gl_*` output names, and maps the remaining syntax onto the
+WebGL1 compiler with its ESSL 3.00 integer/texture mode. Uniforms are uploaded
+after linking. Each VAO layout fetches `FLOAT` attributes from the raw
+little-endian buffer at the declared stride and offset; divisor 0 selects the
+row by vertex, and divisor `d > 0` selects row `instance / d`. Instanced draws
+replay each instance in ascending ID order on the existing `Context`.
+
+### Outside the seam
+
+Valid ESSL 3.00 using these forms is refused by the candidate with reply `[0]`
+and is excluded from the corpus, fuzz domain and anchor: unsigned integers and
+uvec types, non-square matrices, `switch`/`case`/`default`, `centroid`, `flat`,
+`smooth` and other interpolation qualifiers, interface blocks, array
+constructors and first-class arrays, 3D/array/shadow/integer/unsigned/shadow
+cube sampler types, the removed ESSL 1.00 keywords and built-ins (`attribute`,
+`varying`, `gl_FragColor`, `gl_FragData`, `gl_MaxVaryingVectors`, `texture2D*`,
+`textureCube*`), `textureProj`/`textureLod`/`textureGrad`/`textureOffset`/
+`textureSize`/`textureQueryLod`, `gl_VertexID`, `gl_FragDepth`, and any
+preprocessor directive after the version line. Invalid sources in those forms
+are rejected as Hydrogen rejects them. The ESSL 3.00 reserved and keyword
+lists are taken from the specification (revision 6).
+
+## Corpus, fuzz and anchor
+
+The seen and holdout corpora each contain 271 requests generated from disjoint
+seeds and marked sources: ten program families covering the ESSL 3.00
+operators, built-ins, macros and texture call; eight-attribute, five-instance,
+divisor 2..5, disabled-attribute and default-component layouts; `m2` and
+`i2`..`i4` uniforms; UBYTE/USHORT restart cases; USHORT indices above 254; and
+malformed and translator-rejection cases. The fuzz driver mixes valid
+generation, structured mutations of valid requests and shader text (including
+line/comment and number changes, translator rejection shapes and malformed
+headers), and canned malformed requests.
+
+The anchor checks independent analytic expectations for four tiled instances,
+stride-offset interleaved UNSIGNED_SHORT elements, partial-readback
+UNSIGNED_BYTE elements, per-instance divisor attributes, overlapping strip
+instances, eight attributes over five instances, divisor 2 and 3 with default
+components and `m2`/`i2`..`i4` uniforms, and UBYTE/USHORT restart with a high
+USHORT index: 9 readbacks, 2128 RGBA pixels.
 
 ## Reproduction on Threadripper
 
@@ -67,8 +128,3 @@ make box-fuzz BOX=webgl2 SEED=1201 CASES=10000
 make webgl2-anchor
 make check lint
 ```
-
-The anchor checks independent analytic expectations for four tiled instances,
-stride-offset interleaved UNSIGNED_SHORT elements, partial-readback
-UNSIGNED_BYTE elements, per-instance divisor attributes and overlapping strip
-instances.

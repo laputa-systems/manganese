@@ -37,15 +37,30 @@ pub(super) struct Parser<'a> {
     eof: &'a Token,
     diagnostics: &'a mut Diagnostics,
     type_scopes: Vec<HashMap<String, bool>>,
+    essl3: bool,
 }
 
 impl<'a> Parser<'a> {
     pub(super) fn parse(tokens: &'a [Token], eof: &'a Token, diagnostics: &'a mut Diagnostics) -> Option<Vec<TopItem>> {
+        Self::parse_mode(tokens, eof, diagnostics, false)
+    }
+
+    pub(super) fn parse_essl3(tokens: &'a [Token], eof: &'a Token, diagnostics: &'a mut Diagnostics) -> Option<Vec<TopItem>> {
+        Self::parse_mode(tokens, eof, diagnostics, true)
+    }
+
+    fn parse_mode(
+        tokens: &'a [Token],
+        eof: &'a Token,
+        diagnostics: &'a mut Diagnostics,
+        essl3: bool,
+    ) -> Option<Vec<TopItem>> {
         let mut p = Self {
             rest: tokens,
             eof,
             diagnostics,
             type_scopes: vec![HashMap::new()],
+            essl3,
         };
         let mut items = Vec::new();
         while !p.rest.is_empty() {
@@ -868,6 +883,11 @@ impl<'a> Parser<'a> {
             "*=" => AssignOp::Mul,
             "/=" => AssignOp::Div,
             "%=" => AssignOp::Mod,
+            "&=" if self.essl3 => AssignOp::BitAnd,
+            "|=" if self.essl3 => AssignOp::BitOr,
+            "^=" if self.essl3 => AssignOp::BitXor,
+            "<<=" if self.essl3 => AssignOp::Shl,
+            ">>=" if self.essl3 => AssignOp::Shr,
             "&=" | "|=" | "^=" | "<<=" | ">>=" => {
                 self.diagnostics.error(tok.loc, "bit-wise operator supported in GLSL ES 3.00 and above only", &tok.text);
                 return None;
@@ -929,17 +949,22 @@ impl<'a> Parser<'a> {
                 "||" => (1, BinaryOp::Or),
                 "^^" => (2, BinaryOp::Xor),
                 "&&" => (3, BinaryOp::And),
-                "==" => (4, BinaryOp::Eq),
-                "!=" => (4, BinaryOp::Ne),
-                "<" => (5, BinaryOp::Lt),
-                "<=" => (5, BinaryOp::Le),
-                ">" => (5, BinaryOp::Gt),
-                ">=" => (5, BinaryOp::Ge),
-                "+" => (6, BinaryOp::Add),
-                "-" => (6, BinaryOp::Sub),
-                "*" => (7, BinaryOp::Mul),
-                "/" => (7, BinaryOp::Div),
-                "%" => (7, BinaryOp::Mod),
+                "|" if self.essl3 => (4, BinaryOp::BitOr),
+                "^" if self.essl3 => (5, BinaryOp::BitXor),
+                "&" if self.essl3 => (6, BinaryOp::BitAnd),
+                "==" => (if self.essl3 { 7 } else { 4 }, BinaryOp::Eq),
+                "!=" => (if self.essl3 { 7 } else { 4 }, BinaryOp::Ne),
+                "<" => (if self.essl3 { 8 } else { 5 }, BinaryOp::Lt),
+                "<=" => (if self.essl3 { 8 } else { 5 }, BinaryOp::Le),
+                ">" => (if self.essl3 { 8 } else { 5 }, BinaryOp::Gt),
+                ">=" => (if self.essl3 { 8 } else { 5 }, BinaryOp::Ge),
+                "<<" if self.essl3 => (9, BinaryOp::Shl),
+                ">>" if self.essl3 => (9, BinaryOp::Shr),
+                "+" => (if self.essl3 { 10 } else { 6 }, BinaryOp::Add),
+                "-" => (if self.essl3 { 10 } else { 6 }, BinaryOp::Sub),
+                "*" => (if self.essl3 { 11 } else { 7 }, BinaryOp::Mul),
+                "/" => (if self.essl3 { 11 } else { 7 }, BinaryOp::Div),
+                "%" => (if self.essl3 { 11 } else { 7 }, BinaryOp::Mod),
                 "&" | "|" | "^" | "<<" | ">>" => {
                     self.diagnostics.error(tok.loc, "bit-wise operator supported in GLSL ES 3.00 and above only", &tok.text);
                     return None;
@@ -980,6 +1005,7 @@ impl<'a> Parser<'a> {
                 "!" => Some(UnaryOp::Not),
                 "++" => Some(UnaryOp::PreInc),
                 "--" => Some(UnaryOp::PreDec),
+                "~" if self.essl3 => Some(UnaryOp::BitNot),
                 "~" => {
                     self.diagnostics.error(tok.loc, "bit-wise operator supported in GLSL ES 3.00 and above only", "~");
                     return None;

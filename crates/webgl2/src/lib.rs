@@ -19,6 +19,7 @@ enum Kind {
 struct Token {
     kind: Kind,
     text: String,
+    line: usize,
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -29,16 +30,20 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn tokenize(source: &str) -> Option<Vec<Token>> {
+fn tokenize(source: &str, start_line: usize) -> Option<Vec<Token>> {
     let bytes = source.as_bytes();
     if !source.is_ascii() {
         return None;
     }
     let mut tokens = Vec::new();
     let mut i = 0usize;
+    let mut line = start_line;
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                line += 1;
+            }
             i += 1;
             continue;
         }
@@ -58,6 +63,9 @@ fn tokenize(source: &str) -> Option<Vec<Token>> {
                     closed = true;
                     break;
                 }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
                 i += 1;
             }
             if !closed {
@@ -68,13 +76,14 @@ fn tokenize(source: &str) -> Option<Vec<Token>> {
         if b == b'#' {
             return None;
         }
+        let token_line = line;
         if is_ident_start(b) {
             let start = i;
             i += 1;
             while i < bytes.len() && is_ident_continue(bytes[i]) {
                 i += 1;
             }
-            tokens.push(Token { kind: Kind::Ident, text: source[start..i].to_owned() });
+            tokens.push(Token { kind: Kind::Ident, text: source[start..i].to_owned(), line: token_line });
             continue;
         }
         if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
@@ -103,31 +112,125 @@ fn tokenize(source: &str) -> Option<Vec<Token>> {
                     }
                 }
             }
-            tokens.push(Token { kind: Kind::Number, text: source[start..i].to_owned() });
+            tokens.push(Token { kind: Kind::Number, text: source[start..i].to_owned(), line: token_line });
             continue;
         }
         const OPS3: [&str; 2] = ["<<=", ">>="];
-        const OPS2: [&str; 16] = [
-            "<=", ">=", "==", "!=", "&&", "||", "^^", "++", "--", "+=", "-=", "*=", "/=", "%=", "<<", ">>",
+        const OPS2: [&str; 19] = [
+            "<=", ">=", "==", "!=", "&&", "||", "^^", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "<<", ">>",
         ];
         if let Some(op) = OPS3.iter().find(|op| bytes[i..].starts_with(op.as_bytes())) {
-            tokens.push(Token { kind: Kind::Punct, text: (*op).to_owned() });
+            tokens.push(Token { kind: Kind::Punct, text: (*op).to_owned(), line: token_line });
             i += 3;
             continue;
         }
         if let Some(op) = OPS2.iter().find(|op| bytes[i..].starts_with(op.as_bytes())) {
-            tokens.push(Token { kind: Kind::Punct, text: (*op).to_owned() });
+            tokens.push(Token { kind: Kind::Punct, text: (*op).to_owned(), line: token_line });
             i += 2;
             continue;
         }
         if b"+-*/%<>=!&|^~?:;,.()[]{}".contains(&b) {
-            tokens.push(Token { kind: Kind::Punct, text: (b as char).to_string() });
+            tokens.push(Token { kind: Kind::Punct, text: (b as char).to_string(), line: token_line });
             i += 1;
             continue;
         }
         return None;
     }
     Some(tokens)
+}
+
+fn is_essl3_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "const" | "uniform" | "layout" | "centroid" | "flat" | "smooth"
+        | "break" | "continue" | "do" | "for" | "while" | "switch" | "case" | "default"
+        | "if" | "else" | "in" | "out" | "inout"
+        | "float" | "int" | "void" | "bool" | "true" | "false"
+        | "invariant" | "discard" | "return"
+        | "mat2" | "mat3" | "mat4"
+        | "mat2x2" | "mat2x3" | "mat2x4"
+        | "mat3x2" | "mat3x3" | "mat3x4"
+        | "mat4x2" | "mat4x3" | "mat4x4"
+        | "vec2" | "vec3" | "vec4"
+        | "ivec2" | "ivec3" | "ivec4"
+        | "bvec2" | "bvec3" | "bvec4"
+        | "uint" | "uvec2" | "uvec3" | "uvec4"
+        | "lowp" | "mediump" | "highp" | "precision"
+        | "sampler2D" | "sampler3D" | "samplerCube"
+        | "sampler2DShadow" | "samplerCubeShadow"
+        | "sampler2DArray" | "sampler2DArrayShadow"
+        | "isampler2D" | "isampler3D" | "isamplerCube" | "isampler2DArray"
+        | "usampler2D" | "usampler3D" | "usamplerCube" | "usampler2DArray"
+        | "struct"
+    )
+}
+
+fn is_essl3_reserved(word: &str) -> bool {
+    matches!(
+        word,
+        "attribute" | "varying" | "coherent" | "volatile" | "restrict" | "readonly"
+        | "writeonly" | "resource" | "atomic_uint" | "noperspective" | "patch" | "sample"
+        | "subroutine" | "common" | "partition" | "active" | "asm" | "class" | "union"
+        | "enum" | "typedef" | "template" | "this" | "goto" | "inline" | "noinline"
+        | "public" | "static" | "extern" | "external" | "interface" | "long" | "short"
+        | "double" | "half" | "fixed" | "unsigned" | "superp" | "input" | "output"
+        | "hvec2" | "hvec3" | "hvec4" | "dvec2" | "dvec3" | "dvec4"
+        | "fvec2" | "fvec3" | "fvec4" | "sampler3DRect" | "filter"
+        | "image1D" | "image2D" | "image3D" | "imageCube"
+        | "iimage1D" | "iimage2D" | "iimage3D" | "iimageCube"
+        | "uimage1D" | "uimage2D" | "uimage3D" | "uimageCube"
+        | "image1DArray" | "image2DArray" | "iimage1DArray" | "iimage2DArray"
+        | "uimage1DArray" | "uimage2DArray"
+        | "image1DShadow" | "image2DShadow" | "image1DArrayShadow" | "image2DArrayShadow"
+        | "imageBuffer" | "iimageBuffer" | "uimageBuffer"
+        | "sampler1D" | "sampler1DShadow" | "sampler1DArray" | "sampler1DArrayShadow"
+        | "isampler1D" | "isampler1DArray" | "usampler1D" | "usampler1DArray"
+        | "sampler2DRect" | "sampler2DRectShadow" | "isampler2DRect" | "usampler2DRect"
+        | "samplerBuffer" | "isamplerBuffer" | "usamplerBuffer"
+        | "sampler2DMS" | "isampler2DMS" | "usampler2DMS"
+        | "sampler2DMSArray" | "isampler2DMSArray" | "usampler2DMSArray"
+        | "sizeof" | "cast" | "namespace" | "using"
+    )
+}
+
+fn is_supported_essl3_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "const" | "uniform" | "break" | "continue" | "do" | "for" | "while"
+        | "if" | "else" | "in" | "out" | "inout"
+        | "float" | "int" | "void" | "bool" | "true" | "false"
+        | "invariant" | "discard" | "return"
+        | "mat2" | "mat3" | "mat4"
+        | "vec2" | "vec3" | "vec4"
+        | "ivec2" | "ivec3" | "ivec4"
+        | "bvec2" | "bvec3" | "bvec4"
+        | "lowp" | "mediump" | "highp" | "precision"
+        | "sampler2D" | "samplerCube" | "struct"
+    )
+}
+
+fn reserved_source_identifier(word: &str) -> bool {
+    word.starts_with("gl_")
+        || word.starts_with("webgl_")
+        || word.starts_with("_webgl_")
+        || word.contains("__")
+}
+
+fn builtin_constant(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "gl_MaxVertexAttribs" => "16",
+        "gl_MaxVertexUniformVectors" => "4096",
+        "gl_MaxVertexOutputVectors" => "32",
+        "gl_MaxVertexTextureImageUnits" => "32",
+        "gl_MaxCombinedTextureImageUnits" => "64",
+        "gl_MaxTextureImageUnits" => "32",
+        "gl_MaxFragmentUniformVectors" => "4096",
+        "gl_MaxFragmentInputVectors" => "32",
+        "gl_MaxDrawBuffers" => "8",
+        "gl_MinProgramTexelOffset" => "(-8)",
+        "gl_MaxProgramTexelOffset" => "7",
+        _ => return None,
+    })
 }
 
 struct Translated {
@@ -152,12 +255,13 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
             return None;
         }
     }
-    let tokens = tokenize(rest)?;
-    let mut out: Vec<String> = Vec::new();
+    let tokens = tokenize(rest, 2)?;
+    let mut out: Vec<(usize, String)> = Vec::new();
     let mut layout: Vec<(u8, String)> = Vec::new();
     let mut out_name: Option<String> = None;
     let mut used_instance = false;
     let mut pending_location: Option<u8> = None;
+    let mut default_float_precision = false;
     let mut brace = 0i32;
     let mut paren = 0i32;
     let mut i = 0usize;
@@ -184,6 +288,31 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
             i += 6;
             continue;
         }
+        if token.kind == Kind::Ident
+            && (is_essl3_reserved(&token.text)
+                || (is_essl3_keyword(&token.text) && !is_supported_essl3_keyword(&token.text)))
+        {
+            return None;
+        }
+        if token.kind == Kind::Ident {
+            if matches!(token.text.as_str(), "gl_FragColor" | "gl_FragData" | "gl_MaxVaryingVectors") {
+                return None;
+            }
+            if matches!(
+                token.text.as_str(),
+                "texture2D" | "texture2DProj" | "texture2DLod" | "texture2DProjLod" | "textureCube" | "textureCubeLod"
+            ) && tokens.get(i + 1).is_some_and(|t| t.text == "(")
+            {
+                return None;
+            }
+        }
+        if global && token.text == "precision"
+            && tokens.get(i + 1).is_some_and(|t| matches!(t.text.as_str(), "lowp" | "mediump" | "highp"))
+            && tokens.get(i + 2).is_some_and(|t| t.text == "float")
+            && tokens.get(i + 3).is_some_and(|t| t.text == ";")
+        {
+            default_float_precision = true;
+        }
         if global && token.text == "in" {
             if vertex {
                 let location = pending_location.take()?;
@@ -203,14 +332,14 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
                     return None;
                 }
                 layout.push((location, name.text.clone()));
-                out.push("attribute".to_owned());
+                out.push((token.line, "attribute".to_owned()));
                 i += 1;
                 continue;
             }
             if pending_location.take().is_some() {
                 return None;
             }
-            out.push("varying".to_owned());
+            out.push((token.line, "varying".to_owned()));
             i += 1;
             continue;
         }
@@ -219,7 +348,7 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
                 if pending_location.take().is_some() {
                     return None;
                 }
-                out.push("varying".to_owned());
+                out.push((token.line, "varying".to_owned()));
                 i += 1;
                 continue;
             }
@@ -232,7 +361,8 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
                 return None;
             }
             let mut j = i + 1;
-            if tokens.get(j).is_some_and(|t| matches!(t.text.as_str(), "lowp" | "mediump" | "highp")) {
+            let explicit_precision = tokens.get(j).is_some_and(|t| matches!(t.text.as_str(), "lowp" | "mediump" | "highp"));
+            if explicit_precision {
                 j += 1;
             }
             if tokens.get(j).map(|t| t.text.as_str()) != Some("vec4") {
@@ -240,6 +370,15 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
             }
             let name = tokens.get(j + 1)?;
             if name.kind != Kind::Ident || tokens.get(j + 2).map(|t| t.text.as_str()) != Some(";") {
+                return None;
+            }
+            if is_essl3_keyword(&name.text)
+                || is_essl3_reserved(&name.text)
+                || reserved_source_identifier(&name.text)
+            {
+                return None;
+            }
+            if !explicit_precision && !default_float_precision {
                 return None;
             }
             out_name = Some(name.text.clone());
@@ -257,10 +396,10 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
                 return None;
             }
             used_instance = true;
-            out.push("int".to_owned());
-            out.push("(".to_owned());
-            out.push("mn_instance_id".to_owned());
-            out.push(")".to_owned());
+            out.push((token.line, "int".to_owned()));
+            out.push((token.line, "(".to_owned()));
+            out.push((token.line, "mn_instance_id".to_owned()));
+            out.push((token.line, ")".to_owned()));
             i += 1;
             continue;
         }
@@ -268,8 +407,18 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
             if token.text == "mn_instance_id" {
                 return None;
             }
+            if token.text == "__VERSION__" {
+                out.push((token.line, "300".to_owned()));
+                i += 1;
+                continue;
+            }
+            if let Some(value) = builtin_constant(&token.text) {
+                out.push((token.line, value.to_owned()));
+                i += 1;
+                continue;
+            }
             if !vertex && out_name.as_deref() == Some(token.text.as_str()) {
-                out.push("gl_FragColor".to_owned());
+                out.push((token.line, "gl_FragColor".to_owned()));
                 i += 1;
                 continue;
             }
@@ -284,7 +433,7 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
         if brace < 0 || paren < 0 {
             return None;
         }
-        out.push(token.text.clone());
+        out.push((token.line, token.text.clone()));
         i += 1;
     }
     if brace != 0 || paren != 0 || pending_location.is_some() {
@@ -294,10 +443,20 @@ fn translate(source: &str, vertex: bool) -> Option<Translated> {
         return None;
     }
     let mut translated = String::from("#version 100\n");
+    let mut line = 2usize;
     if used_instance {
-        translated.push_str("attribute float mn_instance_id ; ");
+        translated.push_str("attribute float mn_instance_id ;");
     }
-    translated.push_str(&out.join(" "));
+    for (token_line, text) in out {
+        while line < token_line {
+            translated.push('\n');
+            line += 1;
+        }
+        if !translated.ends_with('\n') {
+            translated.push(' ');
+        }
+        translated.push_str(&text);
+    }
     Some(Translated { source: translated, layout, instance_id: used_instance })
 }
 
@@ -322,6 +481,7 @@ struct RenderRequest<'a> {
     vertex_source: &'a str,
     fragment_source: &'a str,
     indices: Vec<usize>,
+    restart: Option<usize>,
 }
 
 struct Reader<'a> {
@@ -419,7 +579,6 @@ fn parse(request: &[u8]) -> Option<RenderRequest<'_>> {
         if attr.location >= 16
             || seen_locations & (1u16 << attr.location) != 0
             || !(1..=4).contains(&attr.size)
-            || attr.divisor > 1
             || attr.offset % 4 != 0
             || attr.stride > 64
             || (attr.stride != 0 && (attr.stride < 4 || attr.stride % 4 != 0))
@@ -444,36 +603,10 @@ fn parse(request: &[u8]) -> Option<RenderRequest<'_>> {
         } else {
             usize::from(reader.u16()?)
         };
-        if index >= vertex_count {
-            return None;
-        }
         indices.push(index);
     }
     if !reader.done() {
         return None;
-    }
-    if instances > 0 && (index_count > 0 || vertex_count > 0) {
-        let max_index = indices.iter().copied().max();
-        for attr in &attributes {
-            let max_row = if attr.divisor == 1 {
-                Some(instances - 1)
-            } else if index_count > 0 {
-                max_index
-            } else if vertex_count > 0 {
-                Some(vertex_count - 1)
-            } else {
-                None
-            };
-            if let Some(row) = max_row {
-                let end = row
-                    .checked_mul(effective_stride(attr))?
-                    .checked_add(usize::from(attr.offset))?
-                    .checked_add(usize::from(attr.size) * 4)?;
-                if end > buffer.len() {
-                    return None;
-                }
-            }
-        }
     }
     Some(RenderRequest {
         read,
@@ -487,6 +620,7 @@ fn parse(request: &[u8]) -> Option<RenderRequest<'_>> {
         vertex_source,
         fragment_source,
         indices,
+        restart: (index_count > 0).then_some(if index_type == 0 { 255 } else { 65535 }),
     })
 }
 
@@ -649,16 +783,17 @@ fn apply_uniforms(program: &mut Program, spec: &str) -> Option<()> {
     Some(())
 }
 
-fn fetch_attribute(buffer: &[u8], attr: &AttributeLayout, row: usize) -> Option<[f32; 4]> {
+fn fetch_attribute(buffer: &[u8], attr: &AttributeLayout, row: usize) -> [f32; 4] {
     let stride = effective_stride(attr);
-    let start = row.checked_mul(stride)?.checked_add(usize::from(attr.offset))?;
-    let end = start.checked_add(usize::from(attr.size) * 4)?;
-    let bytes = buffer.get(start..end)?;
+    let start = row.checked_mul(stride).and_then(|base| base.checked_add(usize::from(attr.offset)));
     let mut values = [0f32, 0., 0., 1.];
-    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-        values[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (component, value) in values.iter_mut().take(usize::from(attr.size)).enumerate() {
+        *value = start
+            .and_then(|start| start.checked_add(component * 4))
+            .and_then(|s| buffer.get(s..s.checked_add(4)?))
+            .map_or(0.0, |chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
-    Some(values)
+    values
 }
 
 fn draw_instance(
@@ -672,8 +807,8 @@ fn draw_instance(
     for &vertex in sequence {
         let mut entries = Vec::with_capacity(request.attributes.len() + 1);
         for attr in &request.attributes {
-            let row = if attr.divisor == 1 { instance } else { vertex };
-            entries.push((usize::from(attr.location), fetch_attribute(request.buffer, attr, row)?));
+            let row = if attr.divisor > 0 { instance / usize::from(attr.divisor) } else { vertex };
+            entries.push((usize::from(attr.location), fetch_attribute(request.buffer, attr, row)));
         }
         if let Some(location) = instance_location {
             entries.push((location, [instance as f32, 0., 0., 1.]));
@@ -696,7 +831,7 @@ pub fn render(request: &[u8]) -> Option<Vec<u8>> {
     let parsed = parse(request)?;
     let vertex = translate(parsed.vertex_source, true)?;
     let fragment = translate(parsed.fragment_source, false)?;
-    let mut program = Program::link(&vertex.source, &fragment.source)?;
+    let mut program = Program::link_essl3(&vertex.source, &fragment.source)?;
     let mut used_locations = 0u16;
     for (location, name) in &vertex.layout {
         program.bind_attrib_location(usize::from(*location), name)?;
@@ -716,13 +851,31 @@ pub fn render(request: &[u8]) -> Option<Vec<u8>> {
     let mut context = Context::new(Texture::rgba8(1, 1, &[0, 0, 0, 255])?);
     context.use_program(program);
     context.clear(parsed.clear);
-    let sequence: Vec<usize> = if parsed.indices.is_empty() {
-        (0..parsed.vertex_count).collect()
+    let segments: Vec<Vec<usize>> = if parsed.indices.is_empty() {
+        let sequence: Vec<usize> = (0..parsed.vertex_count).collect();
+        if sequence.is_empty() { Vec::new() } else { vec![sequence] }
     } else {
-        parsed.indices.clone()
+        let restart = parsed.restart.unwrap_or(usize::MAX);
+        let mut segments = Vec::new();
+        let mut segment = Vec::new();
+        for &index in &parsed.indices {
+            if index == restart {
+                if !segment.is_empty() {
+                    segments.push(std::mem::take(&mut segment));
+                }
+            } else {
+                segment.push(index);
+            }
+        }
+        if !segment.is_empty() {
+            segments.push(segment);
+        }
+        segments
     };
     for instance in 0..parsed.instances {
-        draw_instance(&mut context, &parsed, &sequence, instance, instance_location)?;
+        for segment in &segments {
+            draw_instance(&mut context, &parsed, segment, instance, instance_location)?;
+        }
     }
     let mut output = vec![1];
     output.extend(context.read_pixels(parsed.read)?);
@@ -788,5 +941,97 @@ mod tests {
             "#version 300 es\nprecision highp float;\nout vec3 c;\nvoid main(){c=vec3(1.);}",
             &[], &[], 1,
         )).is_none());
+    }
+
+    fn request_full(
+        vs: &str,
+        fs: &str,
+        attrs: &[(u8, u8, u8, u8, u8)],
+        buffer: &[u8],
+        instances: u8,
+        topology: u8,
+        vertex_count: u8,
+        index_type: u8,
+        indices: &[u16],
+        uniform_spec: &str,
+    ) -> Vec<u8> {
+        let mut data = vec![1, 0, 0, 16, 16, 0, 0, 0, 0, instances, topology, vertex_count,
+                            indices.len() as u8, index_type, attrs.len() as u8];
+        for &(location, size, stride, offset, divisor) in attrs {
+            data.extend([location, size, stride, offset, divisor]);
+        }
+        data.extend((buffer.len() as u16).to_le_bytes());
+        data.extend(buffer);
+        data.extend((uniform_spec.len() as u16).to_le_bytes());
+        data.extend(uniform_spec.as_bytes());
+        data.extend((vs.len() as u16).to_le_bytes());
+        data.extend(vs.as_bytes());
+        data.extend((fs.len() as u16).to_le_bytes());
+        data.extend(fs.as_bytes());
+        if !indices.is_empty() {
+            if index_type == 0 {
+                data.extend(indices.iter().map(|&i| i as u8));
+            } else {
+                for &index in indices {
+                    data.extend(index.to_le_bytes());
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn translation_rejects_essl3_violations_but_keeps_exact_surface_values() {
+        let vs = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+        let tri = f32s(&[-1., -1., 3., -1., -1., 3.]);
+        let attrs = [(0, 2, 8, 0, 0)];
+        let fs_ok = "#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main() { int m = 7 % 4; int n = (7 & 4) | (~1 & 3); colorOut = vec4(float(m + n) / 8.0, float(__VERSION__) / 300.0, float(gl_MaxDrawBuffers) / 8.0, 1.0); }\n";
+        let response = render(&request_full(vs, fs_ok, &attrs, &tri, 1, 4, 3, 0, &[], "")).expect("valid");
+        assert_eq!(&response[..5], &[1, 255, 255, 255, 255]);
+        let bad_fragments = [
+            "#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main() { gl_FragColor = vec4(1.0); colorOut = vec4(1.0); }",
+            "#version 300 es\nprecision highp float;\nuniform sampler2D s;\nout vec4 colorOut;\nvoid main() { colorOut = texture2D(s, vec2(0.5)); }",
+            "#version 300 es\nprecision highp float;\nvoid main() { float layout = 0.25; }",
+            "#version 300 es\nprecision highp float;\nout vec4 gl_out;\nvoid main() { gl_out = vec4(1.0); }",
+            "#version 300 es\nout vec4 colorOut;\nvoid main() { colorOut = vec4(1.0); }",
+            "#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main() { colorOut = vec4(float(gl_MaxVaryingVectors)); }",
+            "#version 300 es\nprecision highp float;\nout vec4 colorOut;\nvoid main() { float bad = 1.0 % 2.0; colorOut = vec4(bad); }",
+        ];
+        for bad in bad_fragments {
+            assert!(render(&request_full(vs, bad, &attrs, &tri, 1, 4, 3, 0, &[], "")).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn primitive_restart_and_divisor_defaults_render_exactly() {
+        let vs = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec2 a_pos;\nlayout(location = 1) in vec4 a_color;\nlayout(location = 2) in vec4 a_tint;\nlayout(location = 3) in vec4 a_missing;\nout vec4 v_color;\nvoid main() { v_color = vec4(a_color.r, a_tint.g, a_missing.a, 1.0); gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+        let fs = "#version 300 es\nprecision highp float;\nin vec4 v_color;\nout vec4 colorOut;\nvoid main() { colorOut = v_color; }\n";
+        let tri = f32s(&[-1., -1., 3., -1., -1., 3.]);
+        let attrs = [(0, 2, 8, 0, 0)];
+        let response = render(&request_full(
+            vs, fs, &attrs, &tri, 1, 4, 3, 0, &[0, 1, 2, 255, 0, 1, 2], "",
+        )).expect("restart");
+        assert_eq!(&response[..5], &[1, 0, 0, 255, 255]);
+        let mut buffer = vec![0u8; 303 * 8];
+        buffer[300 * 8..303 * 8].copy_from_slice(&tri);
+        let response = render(&request_full(
+            vs, fs, &attrs, &buffer, 1, 4, 3, 1, &[300, 301, 302, 65535, 300, 301, 302], "",
+        )).expect("ushort restart");
+        assert_eq!(&response[..5], &[1, 0, 0, 255, 255]);
+
+        let mut full = Vec::new();
+        full.extend(&tri);
+        full.extend(&tri);
+        let color_block_offset = full.len() as u8;
+        for _ in 0..6 {
+            full.extend(f32s(&[0.5, 0.0]));
+        }
+        let tint_block_offset = color_block_offset + 48;
+        for row in [[0.0, 0.25, 0.0, 1.0], [0.0, 0.5, 0.0, 1.0], [0.0, 0.75, 0.0, 1.0]] {
+            full.extend(f32s(&row));
+        }
+        let layouts = [(0, 2, 8, 0, 0), (1, 2, 8, color_block_offset, 0), (2, 4, 16, tint_block_offset, 2)];
+        let response = render(&request_full(vs, fs, &layouts, &full, 5, 4, 6, 0, &[], "")).expect("divisor");
+        assert_eq!(&response[..5], &[1, 128, 191, 255, 255]);
     }
 }

@@ -140,6 +140,7 @@ pub(super) enum UnaryOp {
     Neg,
     Pos,
     Not,
+    BitNot,
     PreInc,
     PreDec,
 }
@@ -147,6 +148,7 @@ pub(super) enum UnaryOp {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum BinaryOp {
     Add, Sub, Mul, Div, Mod,
+    BitAnd, BitOr, BitXor, Shl, Shr,
     Lt, Le, Gt, Ge, Eq, Ne,
     And, Or, Xor,
 }
@@ -155,6 +157,7 @@ impl BinaryOp {
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Add => "+", Self::Sub => "-", Self::Mul => "*", Self::Div => "/", Self::Mod => "%",
+            Self::BitAnd => "&", Self::BitOr => "|", Self::BitXor => "^", Self::Shl => "<<", Self::Shr => ">>",
             Self::Lt => "<", Self::Le => "<=", Self::Gt => ">", Self::Ge => ">=",
             Self::Eq => "==", Self::Ne => "!=",
             Self::And => "&&", Self::Or => "||", Self::Xor => "^^",
@@ -166,6 +169,7 @@ impl BinaryOp {
 pub(super) enum AssignOp {
     Assign,
     Add, Sub, Mul, Div, Mod,
+    Shl, Shr, BitAnd, BitOr, BitXor,
 }
 
 impl AssignOp {
@@ -177,6 +181,11 @@ impl AssignOp {
             Self::Mul => "*=",
             Self::Div => "/=",
             Self::Mod => "%=",
+            Self::Shl => "<<=",
+            Self::Shr => ">>=",
+            Self::BitAnd => "&=",
+            Self::BitOr => "|=",
+            Self::BitXor => "^=",
         }
     }
 }

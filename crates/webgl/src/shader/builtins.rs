@@ -2,7 +2,15 @@ use super::super::essl::diagnostics::{Diagnostics, Loc};
 use super::types::{BaseType, ConstVal, Precision};
 use super::{Eval, Units, Value, lanes};
 
-pub(super) fn is_builtin_signature(name: &str, params: &[BaseType]) -> bool {
+pub(super) fn is_builtin_signature(name: &str, params: &[BaseType], essl3: bool) -> bool {
+    let name = if essl3 && name == "texture" {
+        match params.first() {
+            Some(BaseType::SamplerCube) => "textureCube",
+            _ => "texture2D",
+        }
+    } else {
+        name
+    };
     match (name, params) {
         (
             "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
@@ -330,8 +338,17 @@ pub(super) fn call_builtin(
     vertex: bool,
     args: &[(BaseType, usize, Option<Precision>, Option<ConstVal>)],
     diagnostics: &mut Diagnostics,
+    essl3: bool,
 ) -> Option<BuiltinResult> {
     let prec = args.iter().fold(None, |acc, a| Precision::max(acc, a.2));
+    let name = if essl3 && name == "texture" {
+        match args.first().map(|a| a.0) {
+            Some(BaseType::SamplerCube) => "textureCube",
+            _ => "texture2D",
+        }
+    } else {
+        name
+    };
 
     match (name, args) {
         ("texture2D", &[(BaseType::Sampler2D, s, sp, _), (BaseType::Vec(2), uv, _, _)])

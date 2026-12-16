@@ -828,7 +828,7 @@ fn compute_active_attributes(stage: &Stage) -> Vec<ActiveAttribute> {
         .collect()
 }
 
-fn compile_stage(source: &str, vertex: bool) -> (Option<compile::CompileOutput>, String) {
+fn compile_stage(source: &str, vertex: bool, essl3: bool) -> (Option<compile::CompileOutput>, String) {
     let mut diagnostics = Diagnostics::default();
     if source.len() > MAX_SHADER_BYTES || !source.is_ascii() {
         diagnostics.global_error("unsupported or invalid shader in the CPU backend");
@@ -851,8 +851,18 @@ fn compile_stage(source: &str, vertex: bool) -> (Option<compile::CompileOutput>,
         return (None, diagnostics.into_log());
     }
     let invariant_all = preprocessor.invariant_all();
-    let output = parse::Parser::parse(&tokens, &eof, &mut diagnostics)
-        .and_then(|items| compile::Compiler::compile(&items, vertex, invariant_all, &mut diagnostics));
+    let parsed = if essl3 {
+        parse::Parser::parse_essl3(&tokens, &eof, &mut diagnostics)
+    } else {
+        parse::Parser::parse(&tokens, &eof, &mut diagnostics)
+    };
+    let output = parsed.and_then(|items| {
+        if essl3 {
+            compile::Compiler::compile_essl3(&items, vertex, invariant_all, &mut diagnostics)
+        } else {
+            compile::Compiler::compile(&items, vertex, invariant_all, &mut diagnostics)
+        }
+    });
     if output.is_none() && !diagnostics.failed() {
         diagnostics.global_error("unsupported or invalid shader in the CPU backend");
     }
@@ -892,8 +902,15 @@ impl std::fmt::Debug for Program {
 impl Program {
     /// Link vertex and fragment shaders, rejecting invalid syntax or inconsistent interfaces.
     pub fn link(vertex: &str, fragment: &str) -> Option<Self> {
-        let vs = compile_stage(vertex, true).0?;
-        let fs = compile_stage(fragment, false).0?;
+        let vs = compile_stage(vertex, true, false).0?;
+        let fs = compile_stage(fragment, false, false).0?;
+        link::link_stages(vs.stage, fs.stage).0.ok()
+    }
+
+    /// Link translated ESSL 3.00 syntax with ESSL 1.00 qualifiers and integer-only operators.
+    pub fn link_essl3(vertex: &str, fragment: &str) -> Option<Self> {
+        let vs = compile_stage(vertex, true, true).0?;
+        let fs = compile_stage(fragment, false, true).0?;
         link::link_stages(vs.stage, fs.stage).0.ok()
     }
 
@@ -1040,8 +1057,8 @@ impl Program {
     /// Status and diagnostic text for the vertex shader, fragment shader and link, in order.
     /// Shader and link rejection do not raise a WebGL error for this compile sequence.
     pub fn diagnostics(vertex: &str, fragment: &str) -> [(bool, String); 3] {
-        let (vertex, vertex_log) = compile_stage(vertex, true);
-        let (fragment, fragment_log) = compile_stage(fragment, false);
+        let (vertex, vertex_log) = compile_stage(vertex, true, false);
+        let (fragment, fragment_log) = compile_stage(fragment, false, false);
         let compiled = [vertex.is_some(), fragment.is_some()];
         let (link_ok, link_log) = match (vertex, fragment) {
             (None, _) => (false, "Vertex shader is not compiled.\n".to_owned()),

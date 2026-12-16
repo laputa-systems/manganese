@@ -72,7 +72,7 @@
             const locations = new Set();
             for (let i = 0; i < attrCount; i++) {
                 const location = take(), size = take(), stride = take(), offset = take(), divisor = take();
-                if (location >= 16 || locations.has(location) || size < 1 || size > 4 || divisor > 1) return [0];
+                if (location >= 16 || locations.has(location) || size < 1 || size > 4) return [0];
                 if (offset % 4 !== 0 || stride > 64 || (stride !== 0 && (stride < 4 || stride % 4 !== 0))) return [0];
                 locations.add(location);
                 attrs.push({location, size, stride, offset, divisor});
@@ -90,21 +90,9 @@
             const indices = [];
             for (let i = 0; i < indexCount; i++) {
                 const index = indexType === 0 ? take() : u16();
-                if (index >= vertexCount) return [0];
                 indices.push(index);
             }
             if (p !== bytes.length) return [0];
-            if (instances > 0 && (indexCount > 0 || vertexCount > 0)) {
-                const maxIndex = indexCount > 0 ? Math.max(...indices) : null;
-                for (const attr of attrs) {
-                    const stride = attr.stride === 0 ? attr.size * 4 : attr.stride;
-                    let row = null;
-                    if (attr.divisor === 1) row = instances - 1;
-                    else if (indexCount > 0) row = maxIndex;
-                    else if (vertexCount > 0) row = vertexCount - 1;
-                    if (row !== null && row * stride + attr.offset + attr.size * 4 > buffer.length) return [0];
-                }
-            }
             parsed = {
                 rx, ry, rw, rh, clear, instances, topology, vertexCount, indexCount, indexType,
                 attrs, buffer, uniformSpec, vertexSource, fragmentSource, indices,
@@ -151,13 +139,40 @@
         gl.bindVertexArray(vao);
         const vbo = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-        gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(parsed.buffer), gl.STREAM_DRAW);
+        let needed = parsed.buffer.length;
+        if (parsed.instances > 0) {
+            let maxVertexRow = -1;
+            if (parsed.indexCount > 0) {
+                const restart = parsed.indexType === 0 ? 255 : 65535;
+                for (const index of parsed.indices) {
+                    if (index !== restart && index > maxVertexRow) maxVertexRow = index;
+                }
+            } else if (parsed.vertexCount > 0) {
+                maxVertexRow = parsed.vertexCount - 1;
+            }
+            for (const attr of parsed.attrs) {
+                const stride = attr.stride === 0 ? attr.size * 4 : attr.stride;
+                const row = attr.divisor > 0 ? Math.floor((parsed.instances - 1) / attr.divisor) : maxVertexRow;
+                if (row >= 0) {
+                    const end = row * stride + attr.offset + attr.size * 4;
+                    if (end > needed) needed = end;
+                }
+            }
+        }
+        let bufferBytes = new Uint8Array(parsed.buffer);
+        if (needed > bufferBytes.length) {
+            const padded = new Uint8Array(needed);
+            padded.set(bufferBytes);
+            bufferBytes = padded;
+        }
+        gl.bufferData(gl.ARRAY_BUFFER, bufferBytes, gl.STREAM_DRAW);
         for (const attr of parsed.attrs) {
             gl.enableVertexAttribArray(attr.location);
             gl.vertexAttribPointer(attr.location, attr.size, gl.FLOAT, false, attr.stride, attr.offset);
             if (attr.divisor) gl.vertexAttribDivisor(attr.location, attr.divisor);
         }
         let ebo = null;
+        while (gl.getError() !== 0) {}
         if (parsed.indexCount > 0) {
             ebo = gl.createBuffer();
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
@@ -168,15 +183,23 @@
         } else {
             gl.drawArraysInstanced(modes[parsed.topology], 0, parsed.vertexCount, parsed.instances);
         }
+        const drawError = gl.getError();
+        const cleanup = () => {
+            gl.bindVertexArray(null);
+            gl.deleteVertexArray(vao);
+            gl.deleteBuffer(vbo);
+            if (ebo) gl.deleteBuffer(ebo);
+            for (const shader of shaders) gl.deleteShader(shader);
+            gl.deleteProgram(program);
+        };
+        if (drawError) {
+            cleanup();
+            return [0];
+        }
         const out = new Uint8Array(parsed.rw * parsed.rh * 4);
         gl.readPixels(parsed.rx, parsed.ry, parsed.rw, parsed.rh, gl.RGBA, gl.UNSIGNED_BYTE, out);
         const error = gl.getError();
-        gl.bindVertexArray(null);
-        gl.deleteVertexArray(vao);
-        gl.deleteBuffer(vbo);
-        if (ebo) gl.deleteBuffer(ebo);
-        for (const shader of shaders) gl.deleteShader(shader);
-        gl.deleteProgram(program);
+        cleanup();
         if (error || gl.isContextLost()) throw Error('WebGL error ' + error);
         return [1, ...out];
     };

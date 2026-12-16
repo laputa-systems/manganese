@@ -194,6 +194,7 @@ pub(super) struct Compiler<'a> {
     diagnostics: &'a mut Diagnostics,
     vertex: bool,
     invariant_all: bool,
+    essl3: bool,
     scopes: Vec<Scope>,
     stage: Stage,
     functions: Vec<FuncEntry>,
@@ -220,6 +221,25 @@ impl<'a> Compiler<'a> {
         invariant_all: bool,
         diagnostics: &'a mut Diagnostics,
     ) -> Option<CompileOutput> {
+        Self::compile_mode(items, vertex, invariant_all, diagnostics, false)
+    }
+
+    pub(super) fn compile_essl3(
+        items: &'a [TopItem],
+        vertex: bool,
+        invariant_all: bool,
+        diagnostics: &'a mut Diagnostics,
+    ) -> Option<CompileOutput> {
+        Self::compile_mode(items, vertex, invariant_all, diagnostics, true)
+    }
+
+    fn compile_mode(
+        items: &'a [TopItem],
+        vertex: bool,
+        invariant_all: bool,
+        diagnostics: &'a mut Diagnostics,
+        essl3: bool,
+    ) -> Option<CompileOutput> {
         let global_scope = Scope {
             vars: HashMap::new(),
             structs: HashMap::new(),
@@ -231,6 +251,7 @@ impl<'a> Compiler<'a> {
             diagnostics,
             vertex,
             invariant_all,
+            essl3,
             scopes: vec![global_scope],
             stage: Stage {
                 vars: HashMap::new(),
@@ -1076,7 +1097,7 @@ impl<'a> Compiler<'a> {
         }
 
         let param_base_types: Vec<BaseType> = param_sigs.iter().map(|p| p.ty).collect();
-        if param_sigs.iter().all(|p| p.array_len.is_none()) && is_builtin_signature(&func.name, &param_base_types) {
+        if param_sigs.iter().all(|p| p.array_len.is_none()) && is_builtin_signature(&func.name, &param_base_types, self.essl3) {
             self.diagnostics.error(func.name_loc, "built-in functions cannot be redefined", &func.name);
             return None;
         }
@@ -2053,6 +2074,36 @@ impl<'a> Compiler<'a> {
                         out.non_const_var = info.non_const_var;
                         Some(out)
                     }
+                    UnaryOp::BitNot => {
+                        let arg = self.compile_expr(inner, code)?;
+                        if !matches!(arg.ty, BaseType::Int | BaseType::IVec(_)) || arg.array_len.is_some() {
+                            self.diagnostics.error(
+                                op_loc,
+                                &format!(
+                                    "wrong operand type - no operation '~' exists that takes an operand of type {} (or there is no acceptable conversion)",
+                                    arg.angle_type(&self.stage.structs),
+                                ),
+                                "~",
+                            );
+                            return None;
+                        }
+                        let n = arg.ty.components();
+                        let mut out = self.emit(code, arg.ty, n, move |v, _| {
+                            lanes(n, |i| i32_to_lane(!lane_to_i32(v[arg.slot][i])))
+                        })?;
+                        out.precision = arg.precision;
+                        out.is_const = arg.is_const;
+                        out.has_call = arg.has_call;
+                        out.non_const_var = arg.non_const_var;
+                        out.const_val = match arg.const_val {
+                            Some(ConstVal::Int(mut a, len)) => {
+                                for x in &mut a[..len] { *x = !*x; }
+                                Some(ConstVal::Int(a, len))
+                            }
+                            _ => None,
+                        };
+                        Some(out)
+                    }
                     UnaryOp::Not => {
                         let arg = self.compile_expr(inner, code)?;
                         if arg.ty != BaseType::Bool || arg.array_len.is_some() {
@@ -2186,7 +2237,7 @@ impl<'a> Compiler<'a> {
 
     #[inline(never)]
     fn compile_assign(&mut self, op: AssignOp, op_loc: Loc, lhs: &'a Expr, rhs: &'a Expr, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
-                if op == AssignOp::Mod {
+                if op == AssignOp::Mod && !self.essl3 {
                     self.diagnostics.error(op_loc, "integer modulus operator supported in GLSL ES 3.00 and above only", "%=");
                     return None;
                 }
@@ -2262,6 +2313,12 @@ impl<'a> Compiler<'a> {
                     AssignOp::Sub => BinaryOp::Sub,
                     AssignOp::Mul => BinaryOp::Mul,
                     AssignOp::Div => BinaryOp::Div,
+                    AssignOp::Mod => BinaryOp::Mod,
+                    AssignOp::Shl => BinaryOp::Shl,
+                    AssignOp::Shr => BinaryOp::Shr,
+                    AssignOp::BitAnd => BinaryOp::BitAnd,
+                    AssignOp::BitOr => BinaryOp::BitOr,
+                    AssignOp::BitXor => BinaryOp::BitXor,
                     _ => unreachable!(),
                 };
                 let old_slot = self.read_lvalue(&target, code)?;
@@ -2682,9 +2739,26 @@ impl<'a> Compiler<'a> {
 
     fn compile_binary(&mut self, op: BinaryOp, op_loc: Loc, a: ValExpr<'a>, b: ValExpr<'a>, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
         use BinaryOp::*;
-        if op == Mod {
+        if op == Mod && !self.essl3 {
             self.diagnostics.error(op_loc, "integer modulus operator supported in GLSL ES 3.00 and above only", "%");
             return None;
+        }
+        let int_only = matches!(op, Mod | BitAnd | BitOr | BitXor | Shl | Shr);
+        if int_only {
+            let left_ok = matches!(a.ty, BaseType::Int | BaseType::IVec(_)) && a.array_len.is_none();
+            let right_ok = matches!(b.ty, BaseType::Int | BaseType::IVec(_)) && b.array_len.is_none();
+            let sizes_ok = match (a.ty.vector_len(), b.ty.vector_len()) {
+                (Some(x), Some(y)) => x == y,
+                _ => true,
+            };
+            let shift_ok = !matches!(op, Shl | Shr) || !(a.ty == BaseType::Int && b.ty.vector_len().is_some());
+            if !left_ok || !right_ok || !sizes_ok || !shift_ok {
+                if a.array_len.is_some() || b.array_len.is_some() {
+                    self.diagnostics.error(op_loc, "Invalid operation for arrays", op.as_str());
+                }
+                self.binary_type_error(op, op_loc, a, b);
+                return None;
+            }
         }
         if a.ty == BaseType::Void || b.ty == BaseType::Void {
             self.diagnostics.error(op_loc, "operation with void operands", op.as_str());
@@ -2938,6 +3012,12 @@ impl<'a> Compiler<'a> {
                         Sub => x.wrapping_sub(y),
                         Mul => x.wrapping_mul(y),
                         Div => if y == 0 { 0 } else { x.wrapping_div(y) },
+                        Mod => if y == 0 { 0 } else { x.wrapping_rem(y) },
+                        BitAnd => x & y,
+                        BitOr => x | y,
+                        BitXor => x ^ y,
+                        Shl => x.wrapping_shl(y as u32),
+                        Shr => x.wrapping_shr(y as u32),
                         _ => unreachable!(),
                     };
                     i32_to_lane(r)
@@ -3011,6 +3091,13 @@ impl<'a> Compiler<'a> {
                             i32::MAX
                         }
                         Div => x.wrapping_div(y),
+                        Mod if y == 0 => 0,
+                        Mod => x.wrapping_rem(y),
+                        BitAnd => x & y,
+                        BitOr => x | y,
+                        BitXor => x ^ y,
+                        Shl => x.wrapping_shl(y as u32),
+                        Shr => x.wrapping_shr(y as u32),
                         _ => unreachable!(),
                     };
                 }
@@ -3252,7 +3339,7 @@ impl<'a> Compiler<'a> {
             return None;
         }
         let b_args: Vec<_> = args.iter().map(|a| (a.ty, a.slot, a.precision, a.const_val)).collect();
-        if let Some(res) = call_builtin(name, name_loc, self.vertex, &b_args, self.diagnostics) {
+        if let Some(res) = call_builtin(name, name_loc, self.vertex, &b_args, self.diagnostics, self.essl3) {
             let slot = self.alloc()?;
             let cost = builtin_cost(name, args, res.ty);
             code.push(Op::Set(slot, res.eval, cost));
