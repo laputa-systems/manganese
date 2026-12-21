@@ -1450,7 +1450,7 @@ version = "0.1.0"
 [[package]]
 name = "graviola"
 version = "0.4.5"
-source = "git+https://github.com/laputa-systems/graviola?rev=d86c811bdd41685da344ed16109c7b90c426db8c#d86c811bdd41685da344ed16109c7b90c426db8c"
+source = "git+https://github.com/laputa-systems/graviola?rev=79dee399cca98e126ca2cd1f81f517a887af639e#79dee399cca98e126ca2cd1f81f517a887af639e"
 dependencies = [
  "cfg-if",
  "getrandom 0.4.3",
@@ -1459,7 +1459,7 @@ dependencies = [
 [[package]]
 name = "graviola-tls12-cbc"
 version = "0.1.0"
-source = "git+https://github.com/laputa-systems/graviola?rev=d86c811bdd41685da344ed16109c7b90c426db8c#d86c811bdd41685da344ed16109c7b90c426db8c"
+source = "git+https://github.com/laputa-systems/graviola?rev=79dee399cca98e126ca2cd1f81f517a887af639e#79dee399cca98e126ca2cd1f81f517a887af639e"
 dependencies = [
  "graviola",
  "sha1",
@@ -3709,7 +3709,7 @@ dependencies = [
 [[package]]
 name = "rustls-graviola"
 version = "0.4.0"
-source = "git+https://github.com/laputa-systems/graviola?rev=d86c811bdd41685da344ed16109c7b90c426db8c#d86c811bdd41685da344ed16109c7b90c426db8c"
+source = "git+https://github.com/laputa-systems/graviola?rev=79dee399cca98e126ca2cd1f81f517a887af639e#79dee399cca98e126ca2cd1f81f517a887af639e"
 dependencies = [
  "graviola",
  "graviola-tls12-cbc",
