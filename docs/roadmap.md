@@ -4,6 +4,17 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
+- **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
+  instruction. Main is `7d7186b9`, no pull request is open, and
+  `lane/webgl2-s1` (`d6b642ac`, pushed) stays unmerged for the reason below.
+  Threadripper scratch was trimmed: the unpacked Hydrogen root under
+  `.work/tmp/browser-roots`, the ThinLTO cache, linker maps, superseded
+  `engine.pre-*.a` archives and the ANGLE and SwiftShader source clones are
+  gone. The launch harness unpacks the root again from the artifact store. The
+  private engine archive (`.work/tmp/exe-lto/engine.a` and its inputs),
+  `.work/tmp/blink-gn-merge` and the local WebGL2 goldens were kept, because
+  no published input can rebuild that archive.
+
 - **WebGL2 instanced draws, 2026-12-16.** The [draw box](../boxes/webgl2/README.md)
   at `d6cdc000` covers VAO layouts, attribute divisors, instance order, indexed
   restart and exact pixel readback with two fixed shader programs. The
