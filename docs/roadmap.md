@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 met the build limits.** Vanadium `e5f5438` passed the same 28349 cases as `70fbd6a` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **H3 met the build limits.** Vanadium `0d5e049` passed the same 28349 cases as `15aa6a6` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -41,7 +41,9 @@ This is the single plan for this repository: all current and future work, and th
   share one HTTP/2 connection across four concurrent transfers for the
   same authority. With a local TLS peer the filtered worker delivered
   replies out of order, handled a peer reset and canceled a partial
-  response. Another request reused the connection. Tests also cover
+  response. Another request reused the connection. Failed cancellation
+  and an exhausted request budget each released the worker immediately.
+  A driver timeout failed the request without a retry. Tests also cover
   GOAWAY, peer closure, a change of authority, HTTP/1.1, no ALPN,
   compressed DATA and a short body. Loopback tests
   cover document interception, redirects, same-origin scripts and styles,

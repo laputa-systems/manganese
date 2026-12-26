@@ -18,7 +18,7 @@ const REQUEST: usize = MAX_PATH * 2 + COOKIE + Validators::MAX_ETAG + Validators
     + AgentHeaders::MAX_AGENT + AgentHeaders::MAX_LANGUAGE + 29;
 const REQUEST_TAG: u8 = 0x80;
 const CANCEL: u8 = REQUEST_TAG | 5;
-const VERSION: &[u8; 3] = b"MN\x08";
+const VERSION: &[u8; 3] = b"MN\x09";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Turn(u8);
@@ -151,6 +151,11 @@ fn headers(head: &HttpResponseHeaders) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(super) fn driver_failed(socket: &impl AsFd, turn: Turn) -> io::Result<()> {
+    if turn == Turn::FIRST { return Err(invalid()); }
+    send(socket, turn, 11, &[])
+}
+
 pub(super) fn finish(socket: &impl AsFd, turn: Turn, result: io::Result<Response>) -> io::Result<()> {
     let response = match result {
         Ok(response) => response,
@@ -209,6 +214,7 @@ impl Reply {
         let error = match (code, bytes.is_empty()) {
             (4, false) => return decode_response(turn, &bytes, kind, secure).map(Ok),
             (10, true) if secure && turn != Turn::FIRST => io::ErrorKind::NotConnected.into(),
+            (11, true) if secure && turn != Turn::FIRST => io::Error::new(io::ErrorKind::BrokenPipe, "net::ERR_INVALID_RESPONSE"),
             (5, true) => io::Error::new(io::ErrorKind::PermissionDenied, "net::ERR_SSL_PROTOCOL_ERROR"),
             (6, true) => io::Error::new(io::ErrorKind::FileTooLarge, "net::ERR_FILE_TOO_BIG"),
             (9, true) => io::Error::new(io::ErrorKind::InvalidData, "net::ERR_CONTENT_DECODING_FAILED"),
@@ -430,6 +436,9 @@ mod tests {
             send(&a, number, 10, &[]).unwrap();
             let error = response(&b, number, Kind::Xhr, secure).err().unwrap();
             assert_eq!(error.kind() == io::ErrorKind::NotConnected, number == next && secure);
+            send(&a, number, 11, &[]).unwrap();
+            let error = response(&b, number, Kind::Xhr, secure).err().unwrap();
+            assert_eq!(error.kind() == io::ErrorKind::BrokenPipe, number == next && secure);
         }
     }
 

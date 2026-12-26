@@ -131,29 +131,31 @@ async fn decode(
 struct Http2 {
     authority: String,
     client: h2_client::Client,
-    driver: smol::Task<Result<(), h2_client::Error>>,
     chain: Vec<Vec<u8>>,
 }
 
+struct Session {
+    streams: Http2,
+    driver: smol::Task<Result<(), h2_client::Error>>,
+}
+
 impl Http2 {
-    async fn read(&self, info: &RequestInfo, kind: Kind) -> io::Result<Response> {
-        if !info.url.is_cryptographic() || info.url.host_and_optional_port() != self.authority {
+    fn accept(&self, request: Request) -> io::Result<RequestInfo> {
+        let url = RequestUrl::parse(&request.url).map_err(|_| io::ErrorKind::InvalidInput)?;
+        if !url.is_cryptographic() || url.host_and_optional_port() != self.authority {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        if self.driver.is_finished() {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        let (head, body) = super::h2::read(&self.client, info, kind).await?;
+        Ok(prepare(request, url))
+    }
+
+    async fn read(&self, info: RequestInfo, kind: Kind) -> io::Result<Response> {
+        let (head, body) = super::h2::read(&self.client, &info, kind).await?;
         decode(head, body, kind.limit(), self.chain.clone()).await
     }
+}
 
-    async fn next(&self, request: Request) -> io::Result<Response> {
-        let url = RequestUrl::parse(&request.url).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let kind = request.kind;
-        self.read(&prepare(request, url), kind).await
-    }
-
-    async fn serve(&self, socket: &Async<io::Stdin>) -> io::Result<()> {
+impl Session {
+    async fn serve(mut self, socket: &Async<io::Stdin>) -> io::Result<()> {
         use std::future::poll_fn;
         use std::pin::Pin;
         use std::task::Poll;
@@ -170,6 +172,7 @@ impl Http2 {
         }
 
         let mut last = Turn::FIRST;
+        let mut ended = None;
         let mut streams: Vec<Stream<'_>> = Vec::new();
         while last.next().is_some() || !streams.is_empty() {
             let completion = poll_fn(|cx| {
@@ -191,7 +194,21 @@ impl Http2 {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     last = turn;
-                    streams.push(Stream { turn, response: Box::pin(self.next(request)) });
+                    if ended.is_none() && self.driver.is_finished() {
+                        ended = Some(match (&mut self.driver).await {
+                            Ok(()) => io::ErrorKind::NotConnected,
+                            Err(error) => super::h2::before_headers(error).kind(),
+                        });
+                    }
+                    let kind = request.kind;
+                    match (self.streams.accept(request), ended) {
+                        (Err(error), _) => wire::finish(socket.get_ref(), turn, Err(error))?,
+                        (Ok(info), None) => streams.push(Stream { turn, response: Box::pin(self.streams.read(info, kind)) }),
+                        (Ok(_), Some(io::ErrorKind::NotConnected)) => {
+                            wire::finish(socket.get_ref(), turn, Err(io::ErrorKind::NotConnected.into()))?;
+                        }
+                        (Ok(_), Some(_)) => wire::driver_failed(socket.get_ref(), turn)?,
+                    }
                 }
                 Ok(Event::Request(Command::Cancel(turn))) => {
                     if turn > last { return Err(io::ErrorKind::InvalidData.into()); }
@@ -209,7 +226,7 @@ impl Http2 {
 
 async fn fetch(
     executor: &LocalExecutor<'_>, stream: Async<TcpStream>, probe: Probe, request: Request, certificates: CertificatePolicy,
-    session: &mut Option<Http2>,
+    session: &mut Option<Session>,
 ) -> io::Result<Response> {
     let url = RequestUrl::parse(&request.url).map_err(|_| io::ErrorKind::InvalidInput)?;
     let kind = request.kind;
@@ -226,10 +243,11 @@ async fn fetch(
     match stream.negotiated_protocol() {
         Some(NextProto::Http2) => {
             let (client, connection) = h2_client::connect(stream).await.map_err(io::Error::other)?;
-            let active = session.insert(Http2 {
-                authority: info.url.host_and_optional_port(), client, driver: executor.spawn(connection), chain,
+            let active = session.insert(Session {
+                streams: Http2 { authority: info.url.host_and_optional_port(), client, chain },
+                driver: executor.spawn(connection),
             });
-            active.read(&info, kind).await
+            active.streams.read(info, kind).await
         }
         Some(NextProto::Http11) | None => read(executor, stream, probe, prepared()?, kind.limit(), chain).await,
     }

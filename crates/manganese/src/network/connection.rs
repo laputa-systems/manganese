@@ -45,7 +45,8 @@ impl Drop for Waiting<'_> {
         let canceled = connection.pending.borrow().iter().any(|request| request.turn == self.turn);
         if canceled {
             self.result.close();
-            if wire::cancel(connection.worker.get_ref(), self.turn).is_err() {
+            if let Err(error) = wire::cancel(connection.worker.get_ref(), self.turn) {
+                eprintln!("manganese: failed to cancel network transfer: {error}");
                 connection.abort();
             }
         }
@@ -61,7 +62,9 @@ impl Connection {
     fn abort(&self) {
         self.next.set(None);
         self.pending.borrow_mut().clear();
-        let _ = rustix::net::shutdown(self.worker.get_ref(), rustix::net::Shutdown::Both);
+        if let Err(error) = rustix::net::shutdown(self.worker.get_ref(), rustix::net::Shutdown::Both) {
+            eprintln!("manganese: failed to close network channel: {error}");
+        }
     }
 
     fn send(&self, request: &Request) -> io::Result<Waiting<'_>> {
@@ -82,7 +85,7 @@ impl Connection {
         let index = pending.iter().position(|entry| entry.turn == reply.turn).ok_or(io::ErrorKind::InvalidData)?;
         let request = pending.swap_remove(index);
         let result = reply.decode(request.kind, true)?;
-        if result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotConnected) {
+        if result.as_ref().is_err_and(|error| matches!(error.kind(), io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe)) {
             self.next.set(None);
         }
         self.since.set(Instant::now());
@@ -94,7 +97,13 @@ impl Connection {
     }
 
     async fn exchange(&self, request: &Request) -> io::Result<Response> {
-        let waiter = self.worker.write_with(|_| self.send(request)).await?;
+        let waiter = match self.worker.write_with(|_| self.send(request)).await {
+            Ok(waiter) => waiter,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::QuotaExceeded { self.abort(); }
+                return Err(error);
+            }
+        };
         loop {
             let delivered = async { waiter.result.recv().await.map(Some).map_err(|_| io::ErrorKind::BrokenPipe.into()) };
             let receive = async {
@@ -117,6 +126,19 @@ impl Connection {
 #[derive(Clone, Default)]
 pub(super) struct Slot(Rc<RefCell<Option<Rc<Connection>>>>);
 
+struct Lease<'a> {
+    slot: &'a Slot,
+    connection: Rc<Connection>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if self.connection.next.get().is_none() {
+            self.slot.0.borrow_mut().take_if(|current| Rc::ptr_eq(current, &self.connection));
+        }
+    }
+}
+
 impl Slot {
     pub(super) fn close(&self) { self.0.take(); }
 
@@ -124,11 +146,11 @@ impl Slot {
         self.0.borrow_mut().take_if(|current| current.expired(now));
     }
 
-    fn matching(&self, parsed: &RequestUrl) -> Option<Rc<Connection>> {
+    fn matching(&self, parsed: &RequestUrl) -> Option<Lease<'_>> {
         let mut slot = self.0.borrow_mut();
         slot.take_if(|connection| !parsed.is_cryptographic() || connection.next.get().is_none()
             || connection.expired(Instant::now()) || connection.authority != parsed.host_and_optional_port());
-        slot.clone()
+        slot.clone().map(|connection| Lease { slot: self, connection })
     }
 
     pub(super) async fn exchange(
@@ -145,14 +167,10 @@ impl Slot {
         &self, parsed: &RequestUrl, request: &Request, deadline: Instant, closed: &impl Fn() -> bool,
         dial: impl Future<Output = io::Result<Worker>>,
     ) -> io::Result<(Response, Transfer)> {
-        if let Some(connection) = self.matching(parsed) {
+        if let Some(lease) = self.matching(parsed) {
             checkpoint(deadline, closed)?;
-            let result = connection.exchange(request).await;
-            if connection.next.get().is_none() {
-                self.0.borrow_mut().take_if(|current| Rc::ptr_eq(current, &connection));
-            }
-            match result {
-                Ok(response) => return Ok((response, Transfer { id: connection.id, reused: true })),
+            match lease.connection.exchange(request).await {
+                Ok(response) => return Ok((response, Transfer { id: lease.connection.id, reused: true })),
                 Err(error) if error.kind() == io::ErrorKind::NotConnected => (),
                 Err(error) => return Err(error),
             }

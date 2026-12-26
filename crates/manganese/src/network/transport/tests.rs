@@ -259,15 +259,26 @@ fn negotiate_verified_https() {
     }
 }
 
+fn test_request(kind: Kind) -> Request {
+    Request {
+        agent: Default::default(), kind, url: "https://verified.https.test/test".into(), referer: String::new(),
+        cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+    }
+}
+
+fn completed(socket: &impl std::os::fd::AsFd, turn: wire::Turn, body: &[u8]) {
+    let head = HttpResponseHeaders::from_mojo(b"HTTP/2.0 200 OK\0\0").unwrap();
+    wire::finish(socket, turn, Ok(Response {
+        head, certificates: vec![LEAF.to_vec()], encoded_len: body.len(), body: body.to_vec(),
+    })).unwrap();
+}
+
 #[test]
 fn a_closed_connection_redials_and_the_replacement_expires() {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
     let slot = crate::network::connection::Slot::default();
-    let request = Request {
-        agent: Default::default(), kind: Kind::Document, url: "https://verified.https.test/test".into(), referer: String::new(),
-        cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
-    };
+    let request = test_request(Kind::Document);
     let parsed = RequestUrl::parse(&request.url).unwrap();
     let mut previous = None;
     for attempt in 0..2 {
@@ -299,10 +310,7 @@ fn one_connection_can_complete_out_of_order_and_cancel_one_incomplete_stream() {
 
     let slot = crate::network::connection::Slot::default();
     let (peer, worker, pid) = fixture();
-    let mut request = Request {
-        agent: Default::default(), kind: Kind::Document, url: "https://verified.https.test/test".into(), referer: String::new(),
-        cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
-    };
+    let mut request = test_request(Kind::Document);
     let deadline = Instant::now() + TIMEOUT;
     let parsed = RequestUrl::parse(&request.url).unwrap();
     std::thread::scope(|scope| {
@@ -352,12 +360,7 @@ fn a_late_reply_is_discarded_only_once() {
 
     if std::env::var_os(CHILD).is_some() {
         let socket = child::channel().unwrap();
-        let reply = |turn, byte| {
-            let head = HttpResponseHeaders::from_mojo(b"HTTP/2.0 200 OK\0\0").unwrap();
-            wire::finish(&socket, turn, Ok(Response {
-                head, certificates: vec![LEAF.to_vec()], encoded_len: 1, body: vec![byte],
-            })).unwrap();
-        };
+        let reply = |turn, byte| completed(&socket, turn, &[byte]);
         wire::request(&socket, Turn::FIRST).unwrap();
         reply(Turn::FIRST, 1);
         let canceled = Turn::FIRST.next().unwrap();
@@ -374,22 +377,107 @@ fn a_late_reply_is_discarded_only_once() {
 
     let slot = crate::network::connection::Slot::default();
     let (worker, pid) = test_worker("a_late_reply_is_discarded_only_once", Stdio::inherit());
-    let request = Request {
-        agent: Default::default(), kind: Kind::Xhr, url: "https://verified.https.test/test".into(), referer: String::new(),
-        cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
-    };
+    let request = test_request(Kind::Xhr);
     let deadline = Instant::now() + TIMEOUT;
     let parsed = RequestUrl::parse(&request.url).unwrap();
     smol::block_on(async {
         let (first, _) = slot.exchange_with(&parsed, &request, deadline, &|| false, async { Ok(worker) }).await.unwrap();
         assert_eq!(first.body, [1]);
         let fetch = || slot.exchange_with(&parsed, &request, deadline, &|| false, async {
-            Err(io::Error::other("no connection"))
+            Err(io::ErrorKind::ConnectionRefused.into())
         });
         assert!(smol::future::poll_once(fetch()).await.is_none());
         assert_eq!(fetch().await.unwrap().0.body, [3]);
         assert_eq!(fetch().await.err().unwrap().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(fetch().await.err().unwrap().to_string(), "no connection");
+        assert_eq!(fetch().await.err().unwrap().kind(), io::ErrorKind::ConnectionRefused);
+    });
+    crate::interrupt::wait(&pid, rustix::event::PollFlags::IN, Some(deadline), || false).unwrap();
+}
+
+#[test]
+fn canceled_turns_retire_the_worker_on_exhaustion_or_failed_delivery() {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    if std::env::var_os(CHILD).is_some() {
+        let socket = child::channel().unwrap();
+        wire::request(&socket, wire::Turn::FIRST).unwrap();
+        completed(&socket, wire::Turn::FIRST, &[]);
+        std::thread::park_timeout(TIMEOUT);
+        return;
+    }
+
+    let request = test_request(Kind::Xhr);
+    let parsed = RequestUrl::parse(&request.url).unwrap();
+    for fail in [false, true] {
+        let slot = crate::network::connection::Slot::default();
+        let (worker, pid) = test_worker("canceled_turns_retire_the_worker_on_exhaustion_or_failed_delivery", Stdio::inherit());
+        let control = rustix::io::dup(&worker.socket).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let exited = || {
+            let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
+            poll(&mut [PollFd::new(&pid, PollFlags::IN)], Some(&zero)).unwrap() != 0
+        };
+        smol::block_on(async {
+            slot.exchange_with(&parsed, &request, deadline, &|| false, async { Ok(worker) }).await.unwrap();
+            let fetch = || slot.exchange_with(&parsed, &request, deadline, &|| false, async {
+                Err(io::ErrorKind::ConnectionRefused.into())
+            });
+            for _ in 2..=32 {
+                let mut pending = Box::pin(fetch());
+                assert!(smol::future::poll_once(&mut pending).await.is_none());
+                assert!(!exited());
+                if fail {
+                    rustix::net::shutdown(&control, rustix::net::Shutdown::Write).unwrap();
+                    break;
+                }
+            }
+            assert!(exited(), "retained a worker after cancellation (write failed: {fail})");
+            assert_eq!(fetch().await.err().unwrap().kind(), io::ErrorKind::ConnectionRefused);
+        });
+    }
+}
+
+#[test]
+fn a_transport_timeout_retires_the_driver_without_replaying_the_request() {
+    struct Timeout;
+
+    impl Read for Timeout {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { Err(io::ErrorKind::TimedOut.into()) }
+    }
+
+    impl Write for Timeout {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { Ok(bytes.len()) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    if std::env::var_os(CHILD).is_some() {
+        let socket = Async::new(child::channel().unwrap()).unwrap();
+        let executor = LocalExecutor::new();
+        smol::block_on(async {
+            let (client, connection) = h2_client::connect(smol::io::AssertAsync::new(Timeout)).await.unwrap();
+            let driver = executor.spawn(connection);
+            while !driver.is_finished() { executor.tick().await; }
+            let streams = Http2 { authority: "verified.https.test".into(), client, chain: vec![LEAF.to_vec()] };
+            let session = Session { streams, driver };
+            socket.read_with(|fd| wire::request(fd, wire::Turn::FIRST)).await.unwrap();
+            completed(socket.get_ref(), wire::Turn::FIRST, &[]);
+            session.serve(&socket).await.unwrap();
+        });
+        return;
+    }
+
+    let (worker, pid) = test_worker("a_transport_timeout_retires_the_driver_without_replaying_the_request", Stdio::inherit());
+    let slot = crate::network::connection::Slot::default();
+    let request = test_request(Kind::Xhr);
+    let parsed = RequestUrl::parse(&request.url).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    smol::block_on(async {
+        slot.exchange_with(&parsed, &request, deadline, &|| false, async { Ok(worker) }).await.unwrap();
+        let fetch = || slot.exchange_with(&parsed, &request, deadline, &|| false, async {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!(fetch().await.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(fetch().await.err().unwrap().kind(), io::ErrorKind::ConnectionRefused);
     });
     crate::interrupt::wait(&pid, rustix::event::PollFlags::IN, Some(deadline), || false).unwrap();
 }

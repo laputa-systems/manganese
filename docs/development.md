@@ -447,7 +447,9 @@ share it. Redirects, scripts, styles and XHR use the same browser checks
 on each request. The worker checks the authority again. Requests that
 start before negotiation completes can still open separate connections.
 
-MN8 assigns request numbers 1 through 32 in order on a connection.
+MN9 assigns request numbers 1 through 32 in order on a connection.
+Canceling a request spends its number. The final request releases the
+worker after earlier streams finish, even when it was canceled.
 A reply can arrive in any order. The browser checks its number, resource
 type and attachment against the pending request before delivery. Dropping
 a pending transfer sends its number in a cancel message. The worker drops
@@ -455,6 +457,9 @@ that stream, which sends [CANCEL](https://www.rfc-editor.org/rfc/rfc9113.html#se
 for an incomplete response. A reply already in flight for the canceled
 request is validated and discarded once. An unknown or duplicate number
 closes the connection. A stream error leaves sibling requests running.
+A failed cancel or other channel failure retires the worker. A failed
+HTTP/2 driver reports whether the connection ended normally or failed
+with a protocol or transport error. Neither error allows automatic replay.
 
 The browser closes idle connections after 20 seconds when it services
 tabs, or when their document closes. HTTP/1.1 workers exit after one
