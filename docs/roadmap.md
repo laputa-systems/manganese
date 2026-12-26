@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Accepted 2026-12-25: [native engine](#campaign-native-engine).** A smaller product, a Rust engine without Blink or V8, and the hillclimb loop to build it. Decisions NE1 to NE7 are settled. The harness (H1) is built in the `vanadium` repository. H2, the engine's architecture contract, is written there and waits for the owner. S1 is open and also stops for the owner. The pause below still holds for the appliance campaign.
+- **Accepted 2026-12-25: [native engine](#campaign-native-engine).** A smaller product, a Rust engine without Blink or V8, and the hillclimb loop to build it. Decisions NE1 to NE7 are settled. The harness (H1) is built in the `vanadium` repository. H2, the engine's architecture contract, is written there and waits for the owner. S1 is open. After H2 is accepted, nothing waits for the owner until O1. The pause below still holds for the appliance campaign.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and
@@ -486,7 +486,7 @@ A personal browser for the Laputa desktop, the [extension suite](https://github.
 
 ### Owner decisions
 
-All settled by the owner on 2026-12-25.
+All settled by the owner on 2026-12-25. On 2026-12-26 the owner added: do as much as possible headlessly and without them, and leave Bluetooth to the end. The [Sequence](#sequence-1) follows that.
 
 | ID | Decision | Consequence |
 |---|---|---|
@@ -616,7 +616,7 @@ The whole ceremony runs in the browser process. The page sends the options, and 
 
 The scan needs `CAP_NET_RAW`, and bringing the adapter up needs `CAP_NET_ADMIN`. A small helper holds them, starts for one ceremony, and returns only advertisements with the two FIDO service identifiers.
 
-These choices come from reading the sources. Nothing has been built or tried with a phone. P1 starts with that trial: sign in to one site with an Android phone and an iPhone.
+These choices come from reading the sources. Nothing has been built or tried with a phone. This is the last part to be built. Until then, `navigator.credentials` is tested with a software authenticator behind the same interface.
 
 ### Completion
 
@@ -628,32 +628,47 @@ Five frozen suites define done:
 4. **Standards:** the admitted test262, mjsunit and Wasm case lists, and the WPT cases that Hydrogen passes for the kept surface.
 5. **Security and durability:** isolation, hostile input, permissions, limits, crash and full-disk tests.
 
-Live sites change, so journeys gate a release and never score a worker.
+Live sites change, so journeys gate a release and never score a worker. Signing in needs the owner's accounts, so that half of the journeys waits for O1. Until then, use signed-out pages and recorded ones.
+
+### Comparison with Ladybird
+
+[Ladybird](https://github.com/LadybirdBrowser/ladybird) (BSD-2-Clause) shows what an independent engine reaches. Compare with it to see progress. It is not a goal or a gate: Hydrogen decides what the product must do.
+
+- **Web standards.** wpt.fyi publishes Ladybird's and Chrome's results for each test. From W1 on, report how many cases of the kept surface pass in each engine, by area. List the cases that Ladybird passes and Hydrogen fails, and admit those that the standard clearly asks for. No build of Ladybird is needed.
+- **Speed.** Use the pages of its [web-benchmarks](https://github.com/LadybirdBrowser/web-benchmarks), foremost MicroWeb (about 230 small tests of one operation each) and ReflowBench. Its runner already compares with Chromium without a compiler. Start when D1 can run them. Build one pinned Ladybird on Threadripper at P4, not before.
+- **Licence.** Neither this repository nor js-benchmarks states one (checked 2026-12-26). Fetch them at a pinned commit into `.work/`, as the engine does with V8. Never commit their files.
+- **Tests.** Prefer tests that compare two pages of ours to stored screenshots. Web-platform-tests has thousands, so copy none from Ladybird.
 
 ### Sequence
 
-| Step | Result | Needs | Stops for owner |
-|---|---|---|---|
-| H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | | Done 2026-12-25 |
-| H2 | Architecture contract for the whole engine, reviewed by a second strong agent | H1 | Written 2026-12-26, to be accepted |
-| S1 | A CDP trace of the extension and Shadowdriver suites on Hydrogen. The requirement map checked against it. The sites that use WebAuthn. Requirements version 4 | | Yes |
-| H3 | The engine's core runs scripts and test262's helper files, within the build limits | H2 | |
-| H4 | A pilot of four worker lanes on 12 builtin units | H3 | Yes |
-| H5, H6 | All admitted test262 cases and mjsunit; then Intl and Wasm | H4 | At milestones |
-| W1 | A web harness like H1's: web-platform-tests pinned, run on Hydrogen, and the passing cases of the kept surface frozen as the target. Units and owned paths for the `web-*` crates. A shell that loads one page without a browser and answers with DOM, layout and pixels | S1 | |
-| D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1 | At the first page |
-| P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page | |
-| P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 | |
-| P3 | Desktop: Wayland window, browser interface, input, sound and video, downloads, profile, and [passkeys](#passkeys), whose trial with real phones can start at any time | P1 | Phone trial |
-| P4 | Speed and memory on the desktop journeys, against Hydrogen. This decides whether a compiler is needed | P2, P3 | If a compiler is needed |
-| R1 | All five completion suites pass on one frozen build. An independent security review of the sandbox, the protocol and `js-heap` | P4 | |
-| R2 | Laputa ships it: its browser proof, kernel options and packages change, and Hydrogen stays installable | R1 | Yes: release |
+Everything up to O1 runs headless on Threadripper and does not wait for the owner. Finish a step, report it in Status, and go on.
 
-S1, W1 and the passkey trial do not wait for the engine, so they fill gaps while H3 runs. H2 already fixes the borders between the crates, so later steps add units, not new structure.
+| Step | Result | Needs |
+|---|---|---|
+| H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | Done 2026-12-25 |
+| H2 | Architecture contract for the whole engine, reviewed by a second strong agent | Written 2026-12-26; the owner accepts it |
+| S1 | A CDP trace of the extension and Shadowdriver suites on Hydrogen. The requirement map checked against it. The sites that use WebAuthn. A draft of requirements version 4, which work follows until the owner signs it at O1 | |
+| H3 | The engine's core runs scripts and test262's helper files, within the build limits | H2 |
+| H4 | A pilot of four worker lanes on 12 builtin units | H3 |
+| H5, H6 | All admitted test262 cases and mjsunit; then Intl and Wasm | H4 |
+| W1 | A web harness like H1's: web-platform-tests pinned, run on Hydrogen, and the passing cases of the kept surface frozen as the target. Units and owned paths for the `web-*` crates. A shell that loads one page without a browser and answers with DOM, layout and pixels | S1's draft |
+| D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1 |
+| P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page |
+| P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 |
+| P3 | Desktop: window, browser interface, input, sound and video, downloads, profile. Tested under Tinyland's headless mode | P1 |
+| P4 | Speed and memory on signed-out and recorded journeys, against Hydrogen and Ladybird. A recommendation on whether a compiler is needed, with the measurements | P2, P3 |
+| R1 | Every completion suite passes on one frozen build, except what needs O1. An independent security review of the sandbox, the protocol and `js-heap` | P4 |
+| B1 | [Passkeys](#passkeys): Bluetooth, the phone protocol and USB keys, tested without devices as far as possible | R1 |
+| **O1** | **With the owner:** sign-in journeys, a phone and a USB key, the desktop by eye and ear, requirements version 4, and the compiler question | B1 |
+| R2 | Laputa ships it: its browser proof, kernel options and packages change, and Hydrogen stays installable. The owner approves the release | O1 |
 
-H3 to H6 are described in the engine's roadmap, the build loop and the pilot's pass mark too. P1 to P4 and W1 are a first division, made on 2026-12-26. Split them into units when their turn comes.
+S1 and W1 do not wait for the engine, so they fill gaps while H3 runs. H2 already fixes the borders between the crates, so later steps add units, not new structure.
 
-**Stop the campaign** if H3 cannot reach the engine roadmap's build limits after one change of layout, or if the pilot fails twice.
+H3 to H6 are described in the engine's roadmap, the build loop and the pilot's pass mark too. The later steps are a first division, made on 2026-12-26. Split them into units when their turn comes.
+
+A compiler would need executable memory in page processes, which the sandbox now refuses. That is why it is the owner's question.
+
+**Stop and ask the owner** only if something needs new authority, or if H3 cannot reach the engine roadmap's build limits after one change of layout, or if the pilot fails twice.
 
 ## Campaign: Manganese
 
