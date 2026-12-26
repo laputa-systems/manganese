@@ -194,12 +194,17 @@ async fn full_document(tab: &CrawlerTab) -> Result<Vec<u8>> {
     png(&image, width, height)
 }
 
+fn png_height(image: &[u8]) -> Result<u32> {
+    let height = image.get(20..24).ok_or("truncated screenshot height")?;
+    Ok(u32::from_be_bytes(height.try_into()?))
+}
+
 fn png(image: &Value, width: u32, height: u32) -> Result<Vec<u8>> {
     let png = base64::engine::general_purpose::STANDARD.decode(text(field(image, "data")?)?)?;
     assert_eq!(png.get(..8), Some(b"\x89PNG\r\n\x1a\n".as_slice()));
     let dimensions = png.get(16..24).ok_or("truncated screenshot header")?;
     assert_eq!(&dimensions[..4], &width.to_be_bytes());
-    assert_eq!(&dimensions[4..], &height.to_be_bytes());
+    assert_eq!(png_height(&png)?, height);
     Ok(png)
 }
 
@@ -282,7 +287,7 @@ async fn order_below_fold(
     assert!(complete != full && full_document(tab).await? == complete);
     let served = screenshot_at(tab, 800, 600, 785, 440).await?;
     assert!(served != pending && served != revealed);
-    assert!(complete[20..24] > full[20..24], "stock label did not extend the menu");
+    assert!(png_height(&complete)? > png_height(&full)?, "stock label did not extend the menu");
     assert!(wheel(tab, -440, 0, &complete).await? != top, "scrollbar missed new menu height");
     assert!(wheel(tab, 440, 440, &complete).await? == served, "wheel did not restore the served order");
     Ok(())

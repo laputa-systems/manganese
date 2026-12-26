@@ -442,6 +442,8 @@ fn invalid_or_unsupported_wheel_options_do_not_dispatch() {
         (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1e30,"deltaX":0}), -32602),
         (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1,"deltaX":0,"modifiers":1}), -32000),
         (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1,"deltaX":0,"buttons":1}), -32000),
+        (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1,"deltaX":0,"button":"left"}), -32000),
+        (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1,"deltaX":0,"clickCount":1}), -32000),
         (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1,"deltaX":0,"pointerType":"pen"}), -32000),
     ] {
         let reply = client.request(tab, MOUSE, params.clone());
