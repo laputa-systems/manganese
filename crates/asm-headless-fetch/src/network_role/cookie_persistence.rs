@@ -6,7 +6,6 @@ use profile_cookies::{CanonicalCookie, PartitionKey};
 
 pub(crate) use debugger_cookies::CookieRow;
 
-use crate::debugger_cookies;
 use super::{ClientMessage, ServerMessage, Socket, protocol};
 
 // The bound applies to the encoded message, including JSON escaping and metadata.

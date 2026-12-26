@@ -29,7 +29,7 @@ pub struct CookieDetails {
 /// Cookie commands delivered to the browser owner.
 pub enum CookieCommand {
     Get { urls: Vec<String>, page_url: String },
-    Manage { method: CookieMethod, browser: bool, message: Vec<u8> },
+    Manage { method: CookieMethod, target: CookieTarget, message: Vec<u8> },
 }
 
 impl std::fmt::Debug for CookieCommand {
@@ -40,6 +40,10 @@ impl std::fmt::Debug for CookieCommand {
         }
     }
 }
+
+/// The target that issued a cookie command. Only the browser can name a browser context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieTarget { Browser, Page }
 
 /// Profile cookie management commands.
 #[derive(Clone, Copy, Debug)]
@@ -225,7 +229,8 @@ impl Handler {
             if let Err(data) = method.validate(command.params()) {
                 return Some(Answer { reply: error(id, -32602, "Invalid parameters", Some(&data)), enabled_network: false });
             }
-            let command = CookieCommand::Manage { method, browser: matches!(session, Session::Browser), message: message.to_vec() };
+            let target = match session { Session::Browser => CookieTarget::Browser, Session::Page(_) => CookieTarget::Page };
+            let command = CookieCommand::Manage { method, target, message: message.to_vec() };
             drop(sender.try_send(CookieQuery { command, id, sink: Arc::downgrade(sink), closed, session_closed, answered: false }));
             return Some(Answer { reply: Vec::new(), enabled_network: false });
         }

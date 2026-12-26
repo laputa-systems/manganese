@@ -9,7 +9,7 @@ use std::fmt;
 use std::io;
 use std::time::SystemTime;
 
-use devtools_endpoint::cookie_access::{CookieDetails, CookieError, CookieMethod, CookieReply, MAX_COOKIE_MANAGEMENT_REQUEST};
+use devtools_endpoint::cookie_access::{CookieDetails, CookieError, CookieMethod, CookieReply, CookieTarget, MAX_COOKIE_MANAGEMENT_REQUEST};
 use profile_cookies::{CanonicalCookie, ChromeTime, PartitionKey, Priority, SameSite, SourceScheme, SourceType};
 use serde::{Deserialize, Serialize};
 use serde_json_lenient::Value;
@@ -233,14 +233,14 @@ impl Operation {
     ///
     /// # Errors
     /// Reject invalid fields, unsupported browser contexts and oversized commands.
-    pub fn decode(method: CookieMethod, browser: bool, message: &[u8]) -> Result<Self, CookieError> {
+    pub fn decode(method: CookieMethod, target: CookieTarget, message: &[u8]) -> Result<Self, CookieError> {
         if message.len() > MAX_COOKIE_MANAGEMENT_REQUEST { return Err(invalid("Cookie command exceeds the request limit")); }
         let mut message: Value = serde_json_lenient::from_slice(message).map_err(|_| invalid("Invalid parameters"))?;
         let params_value = message.as_object_mut().and_then(|message| message.remove("params")).unwrap_or_else(|| Value::Object(Default::default()));
         if matches!(method, CookieMethod::StorageGet | CookieMethod::StorageSet | CookieMethod::StorageClear)
             && let Some(id) = params_value.get("browserContextId") {
             let id = id.as_str().ok_or_else(|| invalid("Invalid parameters"))?;
-            return Err(if browser { invalid(format!("Failed to find browser context for id {id}")) }
+            return Err(if target == CookieTarget::Browser { invalid(format!("Failed to find browser context for id {id}")) }
                 else { invalid("browserContextId is only allowed for Browser target") });
         }
         match method {

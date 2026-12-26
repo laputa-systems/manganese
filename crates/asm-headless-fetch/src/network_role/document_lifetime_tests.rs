@@ -27,8 +27,8 @@ pub(super) fn launch(address: std::net::SocketAddr) -> NetworkRole {
 fn cookie_management_replies_after_persisting_sets_and_deletes() {
     use super::cookie_persistence::{BrowserStore, BrowserStoreCleanup};
     use super::{ClientMessage, ServerMessage};
-    use crate::debugger_cookies::{Operation, Reply};
-    use devtools_endpoint::cookie_access::CookieMethod;
+    use debugger_cookies::{Operation, Reply};
+    use devtools_endpoint::cookie_access::{CookieMethod, CookieTarget};
     use profile_cookies::{CookieStore, SessionCookies, StoreConfig};
 
     let path = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
@@ -41,13 +41,13 @@ fn cookie_management_replies_after_persisting_sets_and_deletes() {
     let mut store = smol::block_on(starting.ready()).unwrap();
     let role = launch("127.0.0.1:9".parse().unwrap());
     let expiry = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
-    let set = Operation::decode(CookieMethod::SetMany, false, &serde_json_lenient::to_vec(&serde_json_lenient::json!({
+    let set = Operation::decode(CookieMethod::SetMany, CookieTarget::Page, &serde_json_lenient::to_vec(&serde_json_lenient::json!({
         "params": {"cookies": [
             {"name":"kept", "value":"one", "url":"https://forms.test/", "expires":expiry},
             {"name":"removed", "value":"two", "url":"https://forms.test/", "expires":expiry}
         ]}
     })).unwrap()).ok().unwrap();
-    let delete = Operation::decode(CookieMethod::Delete, false,
+    let delete = Operation::decode(CookieMethod::Delete, CookieTarget::Page,
         br#"{"params":{"name":"removed","url":"https://forms.test/"}}"#).ok().unwrap();
 
     smol::block_on(smol::future::or(async {
@@ -747,8 +747,8 @@ fn staged_network_cookie_persists_and_reopens_in_a_new_worker() {
     let executor = smol::LocalExecutor::new();
     smol::block_on(executor.run(smol::future::or(async {
         let (documents, worker) = ProcessDocuments::start_with_cookie_store(&executor, role, Arc::default(), store);
-        let reply = documents.manage_cookies(crate::debugger_cookies::Operation::All).await.unwrap();
-        let crate::debugger_cookies::Reply::All(rows) = reply else { panic!("expected the full cookie list") };
+        let reply = documents.manage_cookies(debugger_cookies::Operation::All).await.unwrap();
+        let debugger_cookies::Reply::All(rows) = reply else { panic!("expected the full cookie list") };
         assert_eq!(rows.len(), 1_101);
         documents.close();
         worker.await.unwrap();

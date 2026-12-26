@@ -60,8 +60,8 @@ impl Session {
                     Ok(debugger_cookies::lookup(&mut self.0.borrow_mut(), url, partition))
                 }).await.map(CookieReply::Cookies).map_err(|_| CookieError::StoreUnavailable)
             }
-            CookieCommand::Manage { method, browser, message } => {
-                let operation = Operation::decode(*method, *browser, message)?;
+            CookieCommand::Manage { method, target, message } => {
+                let operation = Operation::decode(*method, *target, message)?;
                 if matches!(&operation, Operation::Set { cookies, .. } if cookies.len() > COOKIES_PER_SESSION) {
                     return Err(CookieError::InvalidParameters("Too many cookies".into()));
                 }

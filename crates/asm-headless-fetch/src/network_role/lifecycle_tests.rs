@@ -14,7 +14,7 @@ use super::cookie_persistence::{BrowserStore, BrowserStoreCleanup};
 use super::document_lifetime_tests::launch;
 use super::{BodyDelivery, DocumentTransfer, RequestError, RequestFields, RequestParameters};
 use crate::{CookieProfileOpenTimeout, NavigationProfile, NavigationService};
-use crate::debugger_cookies::Operation;
+use debugger_cookies::Operation;
 use crate::process_documents::ProcessDocuments;
 use crate::resource_fetch::HeadAction;
 use crate::test_support::{RelayMode, spawn_relay};
@@ -187,7 +187,7 @@ fn shutdown_during_body_streaming() {
 }
 
 fn shutdown_during_cookie_persistence(database: &std::path::Path, persistence_times_out: bool) {
-    use devtools_endpoint::cookie_access::CookieMethod;
+    use devtools_endpoint::cookie_access::{CookieMethod, CookieTarget};
 
     let config = StoreConfig::new(SessionCookies::Restore, None);
     let cleanup = BrowserStoreCleanup::default();
@@ -204,7 +204,7 @@ fn shutdown_during_cookie_persistence(database: &std::path::Path, persistence_ti
         pause.pause(blocked).await.unwrap().recv().await.unwrap();
         let expiry = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
         let payload = format!(r#"{{"params":{{"cookies":[{{"name":"drained","value":"yes","url":"https://forms.test/","expires":{expiry}}}]}}}}"#);
-        let operation = Operation::decode(CookieMethod::SetMany, false, payload.as_bytes()).ok().unwrap();
+        let operation = Operation::decode(CookieMethod::SetMany, CookieTarget::Page, payload.as_bytes()).ok().unwrap();
         let mut request = std::pin::pin!(documents.manage_cookies(operation));
         smol::future::or(async { applying.recv().await.unwrap() }, async {
             let _ = request.as_mut().await;

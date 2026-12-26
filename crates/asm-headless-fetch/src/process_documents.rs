@@ -21,7 +21,6 @@ use crate::network_role::browser_binding::{BrowserNative, BrowserNavigation, Nat
 use crate::network_role::cookie_persistence::{BrowserStore, ManagementRows, ResourceContext, ResourceCookies};
 use crate::network_role::native_service::cookie_list::SameSiteContext;
 use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundParcel, Supervision, storage};
-use crate::debugger_cookies;
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
 const RESTARTS_IN_A_ROW: u32 = 16;

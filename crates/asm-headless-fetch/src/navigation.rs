@@ -91,8 +91,8 @@ impl PageNetwork {
         match command {
             CookieCommand::Get { urls, page_url } => self.debugger_cookies(page_url, urls).await
                 .map(CookieReply::Cookies).map_err(|_| CookieError::StoreUnavailable),
-            CookieCommand::Manage { method, browser, message } => {
-                let operation = crate::debugger_cookies::Operation::decode(*method, *browser, message)?;
+            CookieCommand::Manage { method, target, message } => {
+                let operation = debugger_cookies::Operation::decode(*method, *target, message)?;
                 let reply = match &self.transport {
                     Transport::Process(process) if process.uses_cookie_owner() => process.manage_cookies(operation).await,
                     _ => operation.execute_local(&mut self.cookies.borrow_mut()),
@@ -218,7 +218,7 @@ impl PageNetwork {
                 if process.uses_cookie_owner() {
                     let values = response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
                         .filter_map(|(_, value)| String::from_utf8(value.clone()).ok()).collect();
-                    process.manage_cookies(crate::debugger_cookies::Operation::Receive { url: url.to_owned(), values }).await
+                    process.manage_cookies(debugger_cookies::Operation::Receive { url: url.to_owned(), values }).await
                         .map_err(|error| FetchError::NetworkRole(RequestError::Control(error)))?;
                 }
                 let response = cdp.fulfill_document(response).await;

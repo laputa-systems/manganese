@@ -44,7 +44,6 @@ mod adblock_seed;
 mod http_auth;
 mod content_decoding;
 mod document_cache;
-pub(crate) use debugger_cookies;
 mod event_stream;
 mod http_allowance;
 mod download;
