@@ -51,6 +51,34 @@ fn target(reply: &str) -> &str {
 }
 
 #[test]
+fn rendered_commit_installs_one_loader_and_rejects_stale_load_events() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut socket = browser(&endpoint);
+    send(&mut socket, r#"{"id":1,"method":"Target.createTarget","params":{"url":"http://example.test/"}}"#);
+    let target = target(&recv(&mut socket)).to_owned();
+    let navigation = smol::block_on(next_navigation(&receiver)).unwrap();
+    let (tx, rx) = smol::channel::bounded(1);
+    let url = "https://final.test/";
+    let doc = navigation.commit_rendered(url, None, "ready", tx, "new".into()).unwrap();
+    assert_eq!(doc.url(), url);
+    assert!(!doc.is_closed());
+    assert!(!rx.is_closed());
+    let events = endpoint.event_publisher();
+    let (late, _) = smol::channel::bounded(1);
+    assert!(!events.rendered(&target, "ready", late, [0., 1.], "late".into()));
+    assert!(!events.publish_loaded(&target, "old", [0., 1.]));
+    assert!(events.publish_loaded(&target, "ready", [0., 1.]));
+    assert!(!events.publish_loaded(&target, "ready", [0., 1.]));
+    send(&mut socket, &format!(r#"{{"id":2,"method":"Target.getTargetInfo","params":{{"targetId":"{target}"}}}}"#));
+    let reply = recv(&mut socket);
+    assert!(reply.contains(r#""title":"new""#) && reply.contains(url), "{reply}");
+    drop(endpoint);
+    assert!(doc.is_closed());
+}
+
+#[test]
 fn target_creation_queues_navigation_without_a_debugger_session() {
     let (endpoint, receiver) = Endpoint::start_with_navigation(
         SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
@@ -85,6 +113,10 @@ fn closing_the_created_target_cancels_initial_navigation() {
     send(&mut socket, &format!(r#"{{"id":5,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#));
     assert_eq!(recv(&mut socket), r#"{"id":5,"result":{"success":true}}"#);
     assert!(lifetime.is_closed());
+    let (tx, rx) = smol::channel::bounded(1);
+    assert!(navigation.commit_rendered("https://final.test/", None, "closed", tx, "late".into()).is_none());
+    assert!(rx.is_closed());
+    assert!(endpoint.committed_document(&target, "closed").is_none());
     assert!(!navigation.respond(NavigationResult { frame_id: target, loader_id: None, error_text: None, is_download: false }));
 }
 

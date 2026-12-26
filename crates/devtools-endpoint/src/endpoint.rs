@@ -151,17 +151,19 @@ impl Drop for StopLoadingCommand {
     }
 }
 
-enum InitialPages { Network, All }
+enum PageHost { Network, Native }
 
 pub(crate) struct NavigationSender {
-    initial: InitialPages,
+    host: PageHost,
     sender: Sender<PageCommand>,
     queued: Arc<AtomicUsize>,
 }
 
 impl NavigationSender {
+    pub(crate) fn native(&self) -> bool { matches!(self.host, PageHost::Native) }
+
     pub(crate) fn needs_navigation(&self, url: &str) -> bool {
-        matches!(self.initial, InitialPages::All) || url.starts_with("http://") || url.starts_with("https://")
+        self.native() || url.starts_with("http://") || url.starts_with("https://")
     }
 
     pub(crate) fn try_send(&self, mut command: PageCommand) -> bool {
@@ -309,14 +311,34 @@ impl NavigationCommand {
 
     /// Installs the committed document and announces its loader to lifecycle subscribers.
     pub fn commit_loader(&self, url: &str, chain: Option<Vec<Vec<u8>>>, loader: &str) -> bool {
-        let Some(registry) = self.registry.upgrade() else { return false; };
+        self.install(url, chain, loader, None).is_some()
+    }
+
+    /// Commits the URL, history, title and renderer under the target lock.
+    /// A closed target or obsolete history entry leaves the previous loader intact.
+    /// Publish load events after announcing the frame and its execution context.
+    pub fn commit_rendered(&self, url: &str, chain: Option<Vec<Vec<u8>>>, loader: &str,
+        commands: Sender<RendererCommand>, title: String) -> Option<CommittedDocument> {
+        self.install(url, chain, loader, Some((commands, title)))
+    }
+
+    fn install(&self, url: &str, chain: Option<Vec<Vec<u8>>>, loader: &str,
+        rendered: Option<(Sender<RendererCommand>, String)>) -> Option<CommittedDocument> {
+        let registry = self.registry.upgrade()?;
         let mut registry = registry.lock().expect("the target registry is not poisoned");
-        if !registry.commit_navigation(&self.target_id, &self.target_closed, self.kind, url, &self.url, chain) { return false; }
-        let target = registry.get_mut(&self.target_id).expect("the committed target exists");
-        let sinks = target.lifecycle.replace(&self.target_id, loader);
+        let (target, mut changed) = registry.commit_navigation(
+            &self.target_id, &self.target_closed, self.kind, url, &self.url, chain,
+        )?;
+        let commands = rendered.map(|(commands, title)| {
+            changed |= target.set_title(title);
+            commands
+        });
+        let (replaced, sinks) = target.lifecycle.replace(&self.target_id, loader, commands);
+        let document = CommittedDocument { url: target.url.clone(), replaced, target: self.target_lifetime() };
+        if changed { registry.publish_changed(&self.target_id); }
         drop(registry);
         drop(sinks);
-        true
+        Some(document)
     }
 
     /// Commits the originally requested URL if the target remains open.
@@ -474,15 +496,30 @@ impl RendererCommand {
     /// Identifies the CDP attachment that supplied this command.
     pub fn client(&self) -> RendererClient { RendererClient(self.sink.clone()) }
 
-    /// Routes a validated inspector reply to the requesting session.
-    pub fn respond(mut self, message: &[u8]) {
-        if let Some(sink) = std::mem::take(&mut self.sink).upgrade() { sink.push(message); }
+    /// Routes a validated inspector reply and commits any pending script.
+    pub fn respond(self, message: &[u8]) { self.finish(message, true); }
+
+    /// Routes an inspector error and releases any pending script reservation.
+    pub fn reject(self, message: &[u8]) { self.finish(message, false); }
+
+    fn finish_script(&self, sink: &SessionSink, success: bool) {
+        if let RendererRequest::AddScript(script) = &self.request {
+            sink.scripts.lock().expect("document scripts are not poisoned").finish(script.identifier, success);
+        }
+    }
+
+    fn finish(mut self, message: &[u8], success: bool) {
+        if let Some(sink) = std::mem::take(&mut self.sink).upgrade() {
+            self.finish_script(&sink, success);
+            sink.push(message);
+        }
     }
 }
 
 impl Drop for RendererCommand {
     fn drop(&mut self) {
         if let Some(sink) = self.sink.upgrade() {
+            self.finish_script(&sink, false);
             sink.push(format!(r#"{{"id":{},"error":{{"code":-32000,"message":"Renderer unavailable"}}}}"#, self.id).as_bytes());
         }
     }
@@ -516,8 +553,8 @@ impl EventPublisher {
         let Some(handler) = self.0.upgrade() else { return Vec::new(); };
         handler.subscribers(&Session::Page(frame.to_owned())).into_iter().filter_map(|sink| {
             if !sink.is_active() { return None; }
-            let scripts = sink.scripts.lock().expect("document scripts are not poisoned");
-            (!scripts.is_empty()).then(|| (RendererClient(Arc::downgrade(&sink)), scripts.clone()))
+            let scripts = sink.scripts.lock().expect("document scripts are not poisoned").active();
+            (!scripts.is_empty()).then(|| (RendererClient(Arc::downgrade(&sink)), scripts))
         }).collect()
     }
 
@@ -537,18 +574,32 @@ impl EventPublisher {
     pub fn rendered(&self, frame: &str, loader: &str, commands: Sender<RendererCommand>, times: [f64; 2],
         title: String) -> bool {
         let Some(handler) = self.0.upgrade() else { return false; };
+        {
+            let mut registry = handler.registry();
+            let Some(target) = registry.get_mut(frame) else { return false; };
+            if !target.lifecycle.install(loader, commands) { return false; }
+            if target.set_title(title) { registry.publish_changed(frame); }
+        }
+        self.publish_loaded(frame, loader, times);
+        true
+    }
+
+    /// Announces DOM readiness and load once for the current, rendered document.
+    pub fn publish_loaded(&self, frame: &str, loader: &str, times: [f64; 2]) -> bool {
+        let Some(handler) = self.0.upgrade() else { return false; };
         let page = Session::Page(frame.to_owned());
         let mut registry = handler.registry();
         let Some(target) = registry.get_mut(frame) else { return false; };
-        if !target.lifecycle.rendered(frame, loader, commands, times) { return false; }
-        let label = if title.is_empty() { &target.url } else { &title };
-        let changed = target.title != *label;
-        if changed { target.title.clone_from(label); }
-        target.history.entries[target.history.current].title = title;
-        if changed { registry.publish_changed(frame); }
+        let Some(sinks) = target.lifecycle.loaded(frame, loader, times) else { return false; };
+        let clients = handler.subscribers(&page);
         for (name, time) in ["domContentEventFired", "loadEventFired"].into_iter().zip(times) {
-            handler.publish_page(&page, &format!(r#"{{"method":"Page.{name}","params":{{"timestamp":{time}}}}}"#));
+            let event = format!(r#"{{"method":"Page.{name}","params":{{"timestamp":{time}}}}}"#);
+            for client in &clients {
+                if client.page_enabled() { client.push(event.as_bytes()); }
+            }
         }
+        drop(registry);
+        drop(sinks);
         true
     }
 
@@ -811,29 +862,30 @@ impl Endpoint {
     /// Starts an endpoint that routes top-level URL navigation requests to a bounded mailbox.
     /// A full or closed mailbox produces an error response for the affected request.
     pub fn start_with_navigation(address: SocketAddr, config: Config, registry: Registry) -> io::Result<(Self, NavigationReceiver)> {
-        Self::navigation_endpoint(address, config, registry, BrowserClose::Disabled, InitialPages::Network)
+        Self::navigation_endpoint(address, config, registry, BrowserClose::Disabled, PageHost::Network)
     }
 
     /// Starts a browser endpoint whose Browser.close reply stops the listener and its navigation consumer.
     pub fn start_browser(address: SocketAddr, config: Config, registry: Registry) -> io::Result<(Self, NavigationReceiver)> {
-        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, InitialPages::Network)
+        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, PageHost::Network)
     }
 
     /// Route all initial pages, including about:blank, to a browser that owns a
-    /// renderer per document. Browser.close stops the listener and consumer.
+    /// renderer per document. Only main-world initialization scripts without the
+    /// command-line API are accepted. Browser.close stops the listener and consumer.
     ///
     /// # Errors
     /// Rejects non-loopback addresses and propagates listener and thread creation errors.
     pub fn start_browser_with_local_pages(
         address: SocketAddr, config: Config, registry: Registry,
     ) -> io::Result<(Self, NavigationReceiver)> {
-        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, InitialPages::All)
+        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, PageHost::Native)
     }
 
     fn navigation_endpoint(address: SocketAddr, config: Config, registry: Registry, lifecycle: BrowserClose,
-        initial: InitialPages) -> io::Result<(Self, NavigationReceiver)> {
+        host: PageHost) -> io::Result<(Self, NavigationReceiver)> {
         let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
-        let sender = NavigationSender { initial, sender, queued: Arc::new(AtomicUsize::new(0)) };
+        let sender = NavigationSender { host, sender, queued: Arc::new(AtomicUsize::new(0)) };
         let (endpoint, stopped) = Self::start_inner(address, config, registry, Some(sender), lifecycle)?;
         Ok((endpoint, NavigationReceiver { commands: receiver, stopped }))
     }

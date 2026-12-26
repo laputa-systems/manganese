@@ -65,6 +65,30 @@ pub enum Route {
 const MAX_PENDING_EVENTS: usize = 1024;
 const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 
+#[derive(Default)]
+pub(crate) struct DocumentScripts {
+    last: u32,
+    entries: Vec<ScriptEntry>,
+}
+
+struct ScriptEntry {
+    script: crate::endpoint::DocumentScript,
+    bytes: usize,
+    pending: bool,
+}
+
+impl DocumentScripts {
+    pub(crate) fn active(&self) -> Vec<crate::endpoint::DocumentScript> {
+        self.entries.iter().filter(|entry| !entry.pending).map(|entry| entry.script.clone()).collect()
+    }
+
+    pub(crate) fn finish(&mut self, identifier: u32, success: bool) {
+        if let Some(index) = self.entries.iter().position(|entry| entry.pending && entry.script.identifier == identifier) {
+            if success { self.entries[index].pending = false; } else { self.entries.remove(index); }
+        }
+    }
+}
+
 /// The events one open WebSocket connection has not written yet. Publishing appends here and wakes
 /// the connection, which drains the queue in publication order.
 pub(crate) struct SessionSink {
@@ -77,7 +101,7 @@ pub(crate) struct SessionSink {
     extra_headers: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     pub(crate) user_agent: Mutex<Option<crate::cdp::UserAgentOverride>>,
     pub(crate) device_metrics: Mutex<Option<Vec<u8>>>,
-    pub(crate) scripts: Mutex<Vec<crate::endpoint::DocumentScript>>,
+    pub(crate) scripts: Mutex<DocumentScripts>,
     active: AtomicBool,
     closed: Sender<()>,
     closed_receiver: Receiver<()>,
@@ -757,7 +781,7 @@ impl Handler {
         }
         if let Some(result) = crate::cdp::document_script(message, sink.session_id.is_some()) {
             let reply = match result {
-                Ok((id, script, immediate)) => Self::register_document_script(sink, renderer, id, script, immediate),
+                Ok((id, change)) => self.change_document_script(sink, target, id, change),
                 Err(reply) => reply,
             };
             return Some(Answer { reply, enabled_network: false });
@@ -952,23 +976,62 @@ impl Handler {
         }
     }
 
-    fn register_document_script(sink: &Arc<SessionSink>, renderer: Option<Sender<crate::endpoint::RendererCommand>>,
-        id: i32, mut script: crate::endpoint::DocumentScript, immediate: bool) -> Vec<u8> {
-        let mut scripts = sink.scripts.lock().expect("document scripts are not poisoned");
-        let bytes = scripts.iter().map(|script| script.source.len() + script.world.len()).sum::<usize>();
-        if scripts.len() == 128 || bytes + script.source.len() + script.world.len() > 1 << 20 {
-            return crate::cdp::history_invalid(id, "Document script limit exceeded");
+    fn change_document_script(&self, sink: &Arc<SessionSink>, frame: &str,
+        id: i32, change: crate::cdp::ScriptCommand) -> Vec<u8> {
+        use crate::cdp::{ScriptCommand, discovery_reply, document_script_reply, history_invalid};
+
+        let (mut script, immediate) = match change {
+            ScriptCommand::Add(script, immediate) => (script, immediate),
+            ScriptCommand::Remove(identifier) => {
+                let mut stored = sink.scripts.lock().expect("document scripts are not poisoned");
+                let Some(index) = stored.entries.iter().position(|entry| {
+                    !entry.pending && entry.script.identifier.to_string() == identifier
+                }) else { return history_invalid(id, "Script not found"); };
+                stored.entries.remove(index);
+                return discovery_reply(id);
+            }
+        };
+        let native = self.navigation.as_ref().is_some_and(|host| host.native());
+        if native && (!script.world.is_empty() || script.command_line) {
+            return history_invalid(id, "Only the main world without command-line bindings is supported");
         }
-        script.identifier = scripts.len() as u32 + 1;
-        let identifier = script.identifier;
-        scripts.push(script.clone());
-        drop(scripts);
-        if let Some(renderer) = renderer.filter(|_| immediate) {
+        let bytes = if native { script.source.encode_utf16().count() * 2 } else { script.source.len() + script.world.len() };
+        let peers;
+        let registry = self.registry();
+        let Some(target) = registry.get(frame) else { return history_invalid(id, "Target closed"); };
+        let renderer = target.lifecycle.renderer().filter(|_| immediate).cloned();
+        let mut count = 1;
+        let mut total = bytes;
+        if native {
+            peers = self.subscribers(&Session::Page(frame.to_owned()));
+            for peer in &peers {
+                if Arc::ptr_eq(sink, peer) || !peer.is_active() { continue; }
+                let stored = peer.scripts.lock().expect("document scripts are not poisoned");
+                count += stored.entries.len();
+                total += stored.entries.iter().map(|entry| entry.bytes).sum::<usize>();
+            }
+        }
+        let mut stored = sink.scripts.lock().expect("document scripts are not poisoned");
+        if count + stored.entries.len() > 128 || total + stored.entries.iter().map(|entry| entry.bytes).sum::<usize>() > 1 << 20 {
+            return history_invalid(id, "Document script limit exceeded");
+        }
+        let Some(identifier) = stored.last.checked_add(1) else {
+            return history_invalid(id, "Script identifier limit exceeded");
+        };
+        script.identifier = identifier;
+        stored.last = identifier;
+        let pending = renderer.is_some();
+        stored.entries.push(ScriptEntry { script: script.clone(), bytes, pending });
+        drop(stored);
+        drop(registry);
+        if let Some(renderer) = renderer {
             let request = crate::endpoint::RendererRequest::AddScript(script);
-            let _ = renderer.try_send(crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink) });
-            return Vec::new();
+            let command = crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink) };
+            drop(renderer.try_send(command));
+            Vec::new()
+        } else {
+            document_script_reply(id, identifier)
         }
-        crate::cdp::document_script_reply(id, identifier)
     }
 }
 

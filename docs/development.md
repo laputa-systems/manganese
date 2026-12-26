@@ -80,7 +80,21 @@ to true. Send page commands with the returned `sessionId`.
 navigation replaces the document, loader and JavaScript context. A
 failed load leaves the current page in place. Use `Page.getFrameTree`
 for the committed URL and loader. Target discovery reports the DOM
-title or, when empty, the URL.
+title or, when empty, the URL. The endpoint installs the renderer,
+title, history and loader under the same lock. A late load event for a
+replaced loader has no effect.
+
+`Page.addScriptToEvaluateOnNewDocument` accepts a main-world source.
+Set `runImmediately` to run it on the current document too. The
+attachment owns the returned identifier. Pass it to
+`Page.removeScriptToEvaluateOnNewDocument` or detach to stop future
+execution. Each tab admits 128 scripts totaling 1 MiB of UTF-16LE.
+Isolated worlds and command-line bindings are unavailable. Each
+document starts with an empty tree. Scripts and their microtasks run
+before the first HTML token. A `Page.reload` script runs after the
+registered scripts and counts toward the same limits for that load.
+An ordinary exception ends the script. Unsupported features, including
+Promise methods, still stop execution.
 
 `Runtime.enable` announces the main world. `Runtime.evaluate` shares
 globals and DOM wrappers with page scripts. It returns primitive
@@ -103,6 +117,7 @@ It initializes the heap on a dedicated 32 MiB stack because musl
 reports only the mapped portion of the initial stack. Resource limits
 and the syscall filter cover both page threads before the first
 packet. The page agent exits the process after dropping its context.
+Linux also kills it if the browser thread that launched it dies.
 Vanadium's `web-protocol` encodes each message. During a commit the
 browser checks the document ID, sequence number and resource destination
 for each blocking request. HTML, DOM, RGBA, resource bytes and UTF-16

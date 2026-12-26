@@ -9,14 +9,14 @@ base64 = "=0.23.1"
 data-url = "=0.3.2"
 devtools-endpoint = { path = "../devtools-endpoint" }
 img-png = { path = "../../vendor/img/codecs/png", default-features = false }
-js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "0bd8272c79daa953e27809f841b4e7862148d5bc" }
+js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "f748a2d7a23e6dc437f36bb2e2ccde74991fe257" }
 libc = "=0.2.191"
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "thread"] }
 sandbox = { path = "../sandbox" }
 smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
-shell-interrupt = { git = "https://github.com/laputa-systems/vanadium", rev = "0bd8272c79daa953e27809f841b4e7862148d5bc" }
-web-page = { git = "https://github.com/laputa-systems/vanadium", rev = "0bd8272c79daa953e27809f841b4e7862148d5bc" }
-web-protocol = { git = "https://github.com/laputa-systems/vanadium", rev = "0bd8272c79daa953e27809f841b4e7862148d5bc" }
+shell-interrupt = { git = "https://github.com/laputa-systems/vanadium", rev = "f748a2d7a23e6dc437f36bb2e2ccde74991fe257" }
+web-page = { git = "https://github.com/laputa-systems/vanadium", rev = "f748a2d7a23e6dc437f36bb2e2ccde74991fe257" }
+web-protocol = { git = "https://github.com/laputa-systems/vanadium", rev = "f748a2d7a23e6dc437f36bb2e2ccde74991fe257" }
 
 [dev-dependencies]
 serde_json = "=1.0.157"

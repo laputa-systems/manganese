@@ -18,7 +18,7 @@ fn decode(url: &DataUrl<'_>, limit: usize) -> Result<Vec<u8>, FetchFailure> {
 }
 
 pub fn document(url: &str) -> Result<Vec<u8>, &'static str> {
-    if url.split('#').next() == Some("about:blank") { return Ok(Vec::new()); }
+    if url.split('#').next() == Some(crate::cli::BLANK) { return Ok(Vec::new()); }
     if !url.starts_with("data:") { return Err("net::ERR_UNKNOWN_URL_SCHEME"); }
     let data = DataUrl::process(url).map_err(|_| "net::ERR_INVALID_URL")?;
     if !data.mime_type().matches("text", "html") { return Err("Unsupported document type"); }

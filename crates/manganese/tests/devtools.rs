@@ -6,6 +6,17 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+fn process_fd(id: u32) -> std::os::fd::OwnedFd {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    pidfd_open(Pid::from_raw(id as i32).unwrap(), PidfdFlags::empty()).unwrap()
+}
+
+fn ready(fd: &std::os::fd::OwnedFd, timeout: Duration) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut events = [PollFd::new(fd, PollFlags::IN)];
+    poll(&mut events, Some(&Timespec::try_from(timeout).unwrap())).unwrap() != 0
+}
+
 struct Browser(Child);
 
 impl Drop for Browser {
@@ -134,13 +145,70 @@ impl Client {
 
     fn close(mut self) {
         self.call("", "Browser.close", json!({}));
-        let end = Instant::now() + Duration::from_secs(3);
-        while self.browser.0.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < end, "Browser.close did not stop browser");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert!(ready(&process_fd(self.browser.0.id()), Duration::from_secs(3)), "Browser.close did not stop browser");
         assert!(self.browser.0.wait().unwrap().success());
     }
+}
+
+const ADD: &str = "Page.addScriptToEvaluateOnNewDocument";
+const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
+
+#[test]
+fn document_scripts_run_before_parser_tokens_and_reload_scripts_are_transient() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    for (index, source) in [
+        "var order = document.body===null && document.documentElement===null ? 'start':'current';queueMicrotask(()=>order+='P');({})",
+        "order+='B'; throw 3",
+        "order+='C'; document",
+    ].iter().enumerate() {
+        let result = client.call(session, ADD, json!({"source":source,"runImmediately":true}));
+        assert_eq!(result["identifier"], (index + 1).to_string());
+    }
+    assert_eq!(client.eval(session, "order")["value"], "currentPBC");
+    let nav = client.call(session, "Page.navigate", json!({"url":"data:text/html,<body><script>order+='I'</script>"}));
+    assert!(nav["loaderId"].is_string(), "{nav}");
+    assert_eq!(client.eval(session, "order")["value"], "startPBCI");
+    client.call(session, REMOVE, json!({"identifier":"2"}));
+    assert!(client.request(session, REMOVE, json!({"identifier":"2"}))["error"].is_object());
+    client.call(session, "Page.reload", json!({"scriptToEvaluateOnLoad":"order+='R'"}));
+    assert_eq!(client.eval(session, "order")["value"], "startPCRI");
+    client.call(session, "Page.reload", json!({}));
+    assert_eq!(client.eval(session, "order")["value"], "startPCI");
+    assert_eq!(client.call(session, ADD, json!({"source":"order+='D'"}))["identifier"], "4");
+    assert_eq!(client.eval(session, "order")["value"], "startPCI");
+    client.close();
+}
+
+#[test]
+fn script_ownership_and_byte_limit_span_only_live_sessions_on_one_target() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    let targets = client.call("", "Target.getTargets", json!({}));
+    let other = &client.attach(&targets["targetInfos"][0]["targetId"]);
+    for invalid in [
+        json!({"source":"throw 3","includeCommandLineAPI":true}),
+        json!({"source":"throw 3","worldName":"private"}),
+        json!({"source":" ".repeat((1 << 19) + 1)}),
+    ] {
+        let reply = client.request(session, ADD, invalid);
+        assert!(reply["error"].is_object(), "{reply}");
+    }
+    let unsupported = client.request(other, ADD, json!({"source":"document.title = 'unsupported'", "runImmediately":true}));
+    assert_eq!(unsupported["error"]["code"], -32000, "{unsupported}");
+    let large = json!({"source":" ".repeat(1 << 19)});
+    assert_eq!(client.call(session, ADD, large)["identifier"], "1");
+    assert!(client.request(other, ADD, json!({"source":"1"}))["error"].is_object());
+    assert!(client.request(other, REMOVE, json!({"identifier":"1"}))["error"].is_object());
+    client.call(session, REMOVE, json!({"identifier":"1"}));
+    let script = "var assigned = 'second'";
+    assert_eq!(client.call(other, ADD, json!({"source":script}))["identifier"], "2");
+    client.call(session, "Page.reload", json!({}));
+    assert_eq!(client.eval(session, "assigned")["value"], "second");
+    client.call("", "Target.detachFromTarget", json!({"sessionId":other}));
+    client.call(session, "Page.reload", json!({}));
+    assert_eq!(client.eval(session, "typeof assigned")["value"], "undefined");
+    client.close();
 }
 
 #[test]
@@ -245,6 +313,7 @@ fn busy_page(client: &mut Client, session: &str) -> u32 {
         let stat = fs::read_to_string(format!("/proc/{page}/stat")).unwrap();
         stat.rsplit_once(')').unwrap().1.split_whitespace().nth(11).unwrap().parse::<u64>().unwrap()
     };
+    let fd = process_fd(page);
     let before = ticks();
     client.send(&serde_json::to_vec(&json!({
         "id":client.next, "method":"Runtime.evaluate", "sessionId":session,
@@ -253,9 +322,33 @@ fn busy_page(client: &mut Client, session: &str) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(4);
     while ticks() <= before + 2 {
         assert!(Instant::now() < deadline, "page did not enter the loop");
-        std::thread::sleep(Duration::from_millis(10));
+        assert!(!ready(&fd, Duration::from_millis(10)), "page exited during evaluation");
     }
     page
+}
+
+#[test]
+fn abrupt_browser_exit_cannot_orphan_a_busy_page() {
+    use rustix::process::{Pid, Signal, WaitOptions, pidfd_send_signal, set_child_subreaper, waitpid};
+    if std::env::var_os("MANGANESE_SUBREAPER").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "abrupt_browser_exit_cannot_orphan_a_busy_page"])
+            .env("MANGANESE_SUBREAPER", "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    set_child_subreaper(Pid::from_raw(1)).unwrap();
+    let mut client = Client::open();
+    let session = client.initial();
+    let page = busy_page(&mut client, &session);
+    let fd = process_fd(page);
+    client.browser.0.kill().unwrap();
+    client.browser.0.wait().unwrap();
+    let exited = ready(&fd, Duration::from_secs(3));
+    if !exited { pidfd_send_signal(&fd, Signal::KILL).unwrap(); }
+    let (_, status) = waitpid(Pid::from_raw(page as i32), WaitOptions::empty()).unwrap().unwrap();
+    assert!(exited, "page was still running after browser death");
+    assert_eq!(status.terminating_signal(), Some(libc::SIGKILL));
 }
 
 #[test]
@@ -280,11 +373,7 @@ fn interrupt_a_busy_page_and_reap_both_filtered_threads() {
     let browser = client.browser.0.id();
     let page = busy_page(&mut client, &session);
     kill_process(Pid::from_raw(browser as i32).unwrap(), Signal::INT).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while client.browser.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "browser did not handle interrupt");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    assert!(ready(&process_fd(browser), Duration::from_secs(3)), "browser did not handle interrupt");
     assert_eq!(client.browser.0.wait().unwrap().signal(), Some(libc::SIGINT));
     assert_eq!(fs::metadata(format!("/proc/{page}")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }

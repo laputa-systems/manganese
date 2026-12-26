@@ -20,6 +20,7 @@ struct Document {
     renderer: Option<smol::channel::Sender<crate::endpoint::RendererCommand>>,
     loader: String,
     committed_at: f64,
+    loaded: bool,
     end: smol::channel::Sender<()>,
     replaced: smol::channel::Receiver<()>,
 }
@@ -27,7 +28,7 @@ struct Document {
 impl Document {
     fn new(loader: String) -> Self {
         let (end, replaced) = smol::channel::bounded(1);
-        Self { loader, committed_at: timestamp(), end, replaced, renderer: None }
+        Self { loader, committed_at: timestamp(), loaded: false, end, replaced, renderer: None }
     }
 }
 
@@ -38,17 +39,23 @@ impl Lifecycle {
         self.document.as_ref()?.renderer.as_ref()
     }
 
-    pub(crate) fn rendered(&mut self, frame: &str, loader: &str,
-        renderer: smol::channel::Sender<crate::endpoint::RendererCommand>, times: [f64; 2]) -> bool {
+    pub(crate) fn install(&mut self, loader: &str, renderer: smol::channel::Sender<crate::endpoint::RendererCommand>) -> bool {
         let Some(document) = self.document.as_mut().filter(|doc| doc.loader == loader && doc.renderer.is_none()) else { return false; };
         document.renderer = Some(renderer);
+        true
+    }
+
+    pub(crate) fn loaded(&mut self, frame: &str, loader: &str, times: [f64; 2]) -> Option<Vec<Arc<SessionSink>>> {
+        let document = self.document.as_mut().filter(|doc| doc.loader == loader && doc.renderer.is_some() && !doc.loaded)?;
+        document.loaded = true;
+        let sinks: Vec<_> = self.subscribers.iter().filter_map(Weak::upgrade).collect();
         for (name, time) in ["DOMContentLoaded", "load"].into_iter().zip(times) {
             let message = event(frame, loader, name, time);
-            for sink in self.subscribers.iter().filter_map(Weak::upgrade) {
+            for sink in &sinks {
                 if sink.page_enabled() { sink.push(message.as_bytes()); }
             }
         }
-        true
+        Some(sinks)
     }
 
     pub(crate) fn new(loader: Option<String>) -> Self {
@@ -75,18 +82,21 @@ impl Lifecycle {
         }
     }
 
-    pub(crate) fn replace(&mut self, frame: &str, loader: &str) -> Vec<Arc<SessionSink>> {
-        let document = Document::new(loader.to_owned());
+    pub(crate) fn replace(&mut self, frame: &str, loader: &str, renderer: Option<smol::channel::Sender<crate::endpoint::RendererCommand>>)
+        -> (smol::channel::Receiver<()>, Vec<Arc<SessionSink>>) {
+        let mut document = Document::new(loader.to_owned());
+        document.renderer = renderer;
+        let replaced = document.replaced.clone();
         let time = document.committed_at;
         if let Some(previous) = self.document.replace(document) { previous.end.close(); }
-        if self.subscribers.is_empty() { return Vec::new(); }
+        if self.subscribers.is_empty() { return (replaced, Vec::new()); }
         self.subscribers.retain(|sink| sink.strong_count() > 0);
         let sinks: Vec<_> = self.subscribers.iter().filter_map(Weak::upgrade).collect();
         let event = event(frame, loader, "init", time);
         for sink in &sinks {
             if sink.page_enabled() { sink.push(event.as_bytes()); }
         }
-        sinks
+        (replaced, sinks)
     }
 }
 

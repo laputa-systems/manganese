@@ -20,10 +20,10 @@ use smol::channel::Receiver;
 use smol::stream::Stream;
 
 use crate::browser::{Evaluation, Page};
+use crate::cli::BLANK;
 use crate::interrupt;
 
 const MAX_PAGES: usize = 16;
-const BLANK: &str = "about:blank";
 
 struct Tab {
     page: Page,
@@ -75,21 +75,21 @@ impl Browser {
         let existing = self.tabs.iter().position(|tab| tab.frame == frame);
         if self.tabs.len() >= MAX_PAGES && existing.is_none() { return Err("Page limit reached".into()); }
         if command.target_lifetime().is_closed() { return Err("net::ERR_ABORTED".into()); }
-        if command.reload_script().is_some() || !self.events.document_scripts(frame).is_empty() {
-            return Err("Document-start scripts are unavailable".into());
-        }
+        let scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
+            .flat_map(|(_, entries)| entries.into_iter().map(|entry| entry.source))
+            .chain(command.reload_script().map(str::to_owned))
+            .collect();
         let url = command.url();
         let html = crate::resources::document(url)?;
         let target = crate::browser::Target { tab: command.target_lifetime(), browser: self.requests.clone() };
-        let (mut page, _) = Page::load("/".into(), &html, Some(target)).map_err(|error| error.to_string())?;
+        let (mut page, _) = Page::load("/".into(), &html, Some(target), &scripts).map_err(|error| error.to_string())?;
         let ready = monotonic_timestamp();
         let title = page.title().map_err(|error| error.to_string())?;
         let context = self.next_context;
         self.next_context = context.checked_add(1).ok_or("Execution context limit reached")?;
         let loader = RandomIds.target_id();
         let (send, recv) = smol::channel::bounded(32);
-        if !command.commit_loader(url, None, &loader) { return Err("net::ERR_ABORTED".into()); }
-        let document = self.events.committed_document(frame, &loader).ok_or("net::ERR_ABORTED")?;
+        let document = command.commit_rendered(url, None, &loader, send, title).ok_or("net::ERR_ABORTED")?;
         let mut tab = Tab {
             frame: frame.to_owned(), loader: loader.clone(), page, document,
             commands: Box::pin(recv), context, exception_id: 0, unique: RandomIds.target_id(), runtime: Vec::new(),
@@ -108,9 +108,7 @@ impl Browser {
             r#"{{"method":"Page.frameNavigated","params":{{"frame":{},"type":"Navigation"}}}}"#, tab.frame_info(),
         ));
         for client in &tab.runtime { tab.notify_context(client); }
-        if !self.events.rendered(frame, &loader, send, [ready, monotonic_timestamp()], title) {
-            return Err("net::ERR_ABORTED".into());
-        }
+        self.events.publish_loaded(frame, &loader, [ready, monotonic_timestamp()]);
         self.tabs.push(tab);
         Ok(loader)
     }

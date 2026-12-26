@@ -4,60 +4,88 @@ use std::fmt::Write;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command { Help, Version, DumpDom, Screenshot, DevTools(u16) }
 
-struct Flag {
-    command: Command,
+#[derive(Clone, Copy)]
+struct Argument {
     names: &'static [&'static str],
+    value: Option<&'static str>,
     description: &'static str,
 }
 
-const HEADLESS: &str = "--headless";
-const INPUT: &str = "-";
-const PORT: &str = "--remote-debugging-port";
-const ADDRESS: &str = "--remote-debugging-address";
-const LOOPBACK: &str = "127.0.0.1";
-const FLAGS: &[Flag] = &[
-    Flag { command: Command::Help, names: &["--help", "-h"], description: "Show this help and exit." },
-    Flag { command: Command::Version, names: &["--version", "-v"], description: "Print the version and source revision." },
-    Flag { command: Command::DumpDom, names: &["--dump-dom"], description: "Write serialized UTF-8 HTML to stdout." },
-    Flag { command: Command::Screenshot, names: &["--screenshot"], description: "Write an 800 by 600 PNG to stdout." },
-    Flag { command: Command::DevTools(0), names: &[PORT], description: "Listen for DevTools on PORT (0 to allocate). Print the WebSocket URL to stderr." },
-];
+impl Argument {
+    fn name(self) -> &'static str { self.names[0] }
+    fn matches(self, arg: &OsStr) -> bool { self.names.iter().any(|name| arg == *name) }
 
-impl Flag {
-    fn usage(&self) -> String {
-        let name = self.names[0];
-        match self.command {
-            Command::Help | Command::Version => name.into(),
-            Command::DumpDom | Command::Screenshot => format!("{HEADLESS} {name} {INPUT}"),
-            Command::DevTools(port) => format!("{HEADLESS} {name}={port}"),
+    fn syntax(self) -> String {
+        match self.value {
+            Some(value) => format!("{}={value}", self.name()),
+            None => self.name().into(),
         }
     }
+}
+
+const fn literal(names: &'static [&'static str], description: &'static str) -> Argument {
+    Argument { names, value: None, description }
+}
+
+const HEADLESS: Argument = literal(&["--headless"], "Render without a window.");
+const INPUT: Argument = literal(&["-"], "Read up to 1 MiB of UTF-8 HTML from stdin.");
+const PORT: Argument = Argument {
+    names: &["--remote-debugging-port"], value: Some("PORT"),
+    description: "Listen for DevTools on PORT (0 to allocate). Print the WebSocket URL to stderr.",
+};
+const ADDRESS: Argument = Argument {
+    names: &["--remote-debugging-address"], value: Some("127.0.0.1"),
+    description: "Use the loopback address (required if specified).",
+};
+pub const BLANK: &str = "about:blank";
+const START: Argument = literal(&[BLANK], "Optional starting page for DevTools (default).");
+
+struct Form {
+    command: Command,
+    action: Argument,
+}
+
+const FORMS: &[Form] = &[
+    Form { command: Command::Help, action: literal(&["--help", "-h"], "Show this help and exit.") },
+    Form { command: Command::Version, action: literal(&["--version", "-v"], "Print the version and source revision.") },
+    Form { command: Command::DumpDom, action: literal(&["--dump-dom"], "Write serialized UTF-8 HTML to stdout.") },
+    Form { command: Command::Screenshot, action: literal(&["--screenshot"], "Write an 800 by 600 PNG to stdout.") },
+    Form { command: Command::DevTools(0), action: PORT },
+];
+
+impl Form {
+    fn usage(&self, example: bool) -> String {
+        let name = self.action.name();
+        let headless = HEADLESS.name();
+        match self.command {
+            Command::Help | Command::Version => name.into(),
+            Command::DumpDom | Command::Screenshot => format!("{headless} {name} {}", INPUT.name()),
+            Command::DevTools(port) if example => format!("{headless} {name}={port}"),
+            Command::DevTools(_) => format!("{headless} {} [{}] [{}]", self.action.syntax(), ADDRESS.syntax(), START.syntax()),
+        }
+    }
+}
+
+fn arguments() -> impl Iterator<Item = Argument> {
+    std::iter::once(HEADLESS).chain(FORMS.iter().map(|form| form.action)).chain([ADDRESS, START, INPUT])
 }
 
 pub fn help() -> String {
     let mut text = String::from("Usage\n");
-    for flag in FLAGS {
-        if matches!(flag.command, Command::DevTools(_)) {
-            writeln!(text, "  manganese {HEADLESS} {PORT}=PORT [{ADDRESS}={LOOPBACK}] [about:blank]").unwrap();
-        } else {
-            writeln!(text, "  manganese {}", flag.usage()).unwrap();
-        }
+    for form in FORMS { writeln!(text, "  manganese {}", form.usage(false)).unwrap(); }
+    text.push_str("\nOptions\n");
+    for arg in arguments() {
+        let names = if arg.value.is_some() { arg.syntax() } else { arg.names.join(", ") };
+        writeln!(text, "  {names:20} {}", arg.description).unwrap();
     }
-    writeln!(text, "\nOptions\n  {HEADLESS:20} Render without a window. Required for HTML input.").unwrap();
-    for flag in FLAGS {
-        writeln!(text, "  {:20} {}", flag.names.join(", "), flag.description).unwrap();
-    }
-    writeln!(text, "  {ADDRESS}  Optional. Only {LOOPBACK} (the default) is accepted.").unwrap();
-    writeln!(text, "  {:20} Optional starting page for DevTools (default).", "about:blank").unwrap();
-    writeln!(text, "  {INPUT:20} Read up to 1 MiB of UTF-8 HTML from stdin.").unwrap();
     text.push_str("\nUse one form above. No arguments show help. Options cannot repeat.\n\
                    Use -- to end options before the input. No environment settings.\n\
                    Exit codes are 0 for success, 1 for failure, 2 for usage and 3 for an\n\
                    unsupported page. Ctrl-C stops after the current operation (exit 130).\n\
                    A second Ctrl-C forces exit. Discard partial output and run again.\n\
                    DevTools grants local clients full control of the browser.\n\nExamples\n");
-    for flag in FLAGS {
-        let args = flag.usage();
+    for flag in FORMS {
+        let args = flag.usage(true);
         match flag.command {
             Command::Help | Command::Version | Command::DevTools(_) => writeln!(text, "  manganese {args}"),
             Command::DumpDom | Command::Screenshot => {
@@ -76,15 +104,17 @@ pub fn version() -> String {
 }
 
 fn option(arg: &OsStr) -> Option<Command> {
-    FLAGS.iter().find(|flag| flag.names.iter().any(|name| arg == *name)).map(|flag| flag.command)
+    FORMS.iter().find(|flag| flag.action.matches(arg)).map(|flag| flag.command)
 }
+
+fn is_debugger(name: &str) -> bool { PORT.matches(name.as_ref()) || ADDRESS.matches(name.as_ref()) }
 
 fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String> {
     let mut port = None;
     let mut address = None;
     while let Some(arg) = args.next() {
-        if arg == "about:blank" || arg == "--" {
-            if arg == "--" && args.as_slice().first().is_some_and(|s| s == "about:blank") {
+        if START.matches(arg) || arg == "--" {
+            if arg == "--" && args.as_slice().first().is_some_and(|s| START.matches(s)) {
                 args.next();
             }
             if let Some(extra) = args.next() { return Err(format!("unexpected argument {extra:?}")); }
@@ -99,23 +129,23 @@ fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String>
             raw.or_else(|| args.next()?.to_str()).ok_or_else(|| format!("missing value after {key}"))
         };
         match key {
-            PORT if port.is_none() => {
+            key if PORT.matches(key.as_ref()) && port.is_none() => {
                 let text = value()?;
                 if !text.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(format!("invalid {key} {text:?}"));
                 }
                 port = Some(text.parse().map_err(|_| format!("invalid {key} {text:?}"))?);
             }
-            ADDRESS if address.is_none() => {
+            key if ADDRESS.matches(key.as_ref()) && address.is_none() => {
                 let text = value()?;
-                if text != LOOPBACK { return Err(format!("{key} requires {LOOPBACK}, got {text:?}")); }
+                if ADDRESS.value != Some(text) { return Err(format!("expected {}, got {text:?}", ADDRESS.syntax())); }
                 address = Some(text);
             }
-            PORT | ADDRESS => return Err(format!("repeated {key}")),
+            key if is_debugger(key) => return Err(format!("repeated {key}")),
             _ => return Err(format!("unexpected argument {arg:?}")),
         }
     }
-    port.map(Command::DevTools).ok_or_else(|| format!("missing {PORT}"))
+    port.map(Command::DevTools).ok_or_else(|| format!("missing {}", PORT.name()))
 }
 
 pub fn parse(args: &[OsString]) -> Result<Command, String> {
@@ -125,21 +155,21 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if let [arg] = args && option(arg) == Some(Command::Version) { return Ok(Command::Version); }
     let mut args = args.iter();
     let head = args.next().unwrap();
-    if head != HEADLESS { return Err(format!("expected {HEADLESS}, got {head:?}")); }
+    if !HEADLESS.matches(head) { return Err(format!("expected {}, got {head:?}", HEADLESS.name())); }
     if let Some(name) = args.as_slice().first().and_then(|arg| arg.to_str())
-        && matches!(name.split('=').next(), Some(PORT | ADDRESS)) {
+        && name.split('=').next().is_some_and(is_debugger) {
         return debugger(args);
     }
-    let action = args.next().ok_or_else(|| format!("missing action after {HEADLESS}"))?;
+    let action = args.next().ok_or_else(|| format!("missing action after {}", HEADLESS.name()))?;
     let Some(command @ (Command::DumpDom | Command::Screenshot)) = option(action) else {
         return Err(format!("unexpected action {action:?}"));
     };
     let mut source = args.next();
     if source.is_some_and(|s| s == "--") { source = args.next(); }
     match source {
-        Some(s) if s == INPUT => {}
-        Some(s) => return Err(format!("expected {INPUT}, got {s:?}")),
-        None => return Err(format!("missing input {INPUT} after {action:?}")),
+        Some(s) if INPUT.matches(s) => {}
+        Some(s) => return Err(format!("expected {}, got {s:?}", INPUT.name())),
+        None => return Err(format!("missing input {} after {action:?}", INPUT.name())),
     }
     if let Some(arg) = args.next() { return Err(format!("unexpected argument {arg:?}")); }
     Ok(command)
@@ -171,11 +201,17 @@ mod tests {
 
     #[test]
     fn every_example_selects_its_command() {
-        let mut names = std::collections::HashSet::from([HEADLESS]);
-        for flag in FLAGS {
-            for name in flag.names { assert!(names.insert(name)); }
-            let args = flag.usage().split_ascii_whitespace().map(OsString::from).collect::<Vec<_>>();
-            assert_eq!(parse(&args), Ok(flag.command));
+        let mut names = std::collections::HashSet::new();
+        let help = help();
+        for arg in arguments() {
+            for name in arg.names { assert!(names.insert(name)); }
+            assert!(help.contains(&arg.syntax()));
+            assert!(help.contains(arg.description));
+        }
+        for form in FORMS {
+            let args = form.usage(true).split_ascii_whitespace().map(OsString::from).collect::<Vec<_>>();
+            assert_eq!(parse(&args), Ok(form.command));
+            assert!(help.contains(&form.usage(false)));
         }
     }
 }

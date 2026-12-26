@@ -542,25 +542,35 @@ pub(crate) enum HistoryCommand {
     Reload { bypass: bool, loader: Option<String>, script: Option<String> },
 }
 
+pub(crate) enum ScriptCommand {
+    Add(crate::endpoint::DocumentScript, bool),
+    Remove(String),
+}
+
 pub(crate) fn document_script(message: &[u8], attached: bool)
-    -> Option<Result<(i32, crate::endpoint::DocumentScript, bool), Vec<u8>>> {
+    -> Option<Result<(i32, ScriptCommand), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
-    if command.method() != b"Page.addScriptToEvaluateOnNewDocument" ||
-        (!attached && !command.session_id().is_empty()) { return None; }
+    if !attached && !command.session_id().is_empty() { return None; }
     let id = command.call_id()?;
-    let parsed = deserialize_params(command.params(), &[
-        Field { name: "source", kind: FieldKind::String, optional: false },
-        Field { name: "worldName", kind: FieldKind::String, optional: true },
-        Field { name: "includeCommandLineAPI", kind: FieldKind::Bool, optional: true },
-        Field { name: "runImmediately", kind: FieldKind::Bool, optional: true },
-    ]).map(|values| (id, crate::endpoint::DocumentScript {
-        identifier: 0,
-        source: string_field(&values, 0).expect("required source").to_owned(),
-        world: string_field(&values, 1).unwrap_or_default().to_owned(),
-        command_line: matches!(values[2], Some(FieldValue::Bool(true))),
-    }, matches!(values[3], Some(FieldValue::Bool(true)))));
-    Some(parsed.map_err(|data|
+    let parsed = match command.method() {
+        b"Page.addScriptToEvaluateOnNewDocument" => deserialize_params(command.params(), &[
+            Field { name: "source", kind: FieldKind::String, optional: false },
+            Field { name: "worldName", kind: FieldKind::String, optional: true },
+            Field { name: "includeCommandLineAPI", kind: FieldKind::Bool, optional: true },
+            Field { name: "runImmediately", kind: FieldKind::Bool, optional: true },
+        ]).map(|values| ScriptCommand::Add(crate::endpoint::DocumentScript {
+            identifier: 0,
+            source: string_field(&values, 0).expect("required source").to_owned(),
+            world: string_field(&values, 1).unwrap_or_default().to_owned(),
+            command_line: matches!(values[2], Some(FieldValue::Bool(true))),
+        }, matches!(values[3], Some(FieldValue::Bool(true))))),
+        b"Page.removeScriptToEvaluateOnNewDocument" => deserialize_params(command.params(), &[
+            Field { name: "identifier", kind: FieldKind::String, optional: false },
+        ]).map(|values| ScriptCommand::Remove(string_field(&values, 0).expect("required identifier").to_owned())),
+        _ => return None,
+    };
+    Some(parsed.map(|change| (id, change)).map_err(|data|
         Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()))
 }
 

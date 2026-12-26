@@ -8,13 +8,14 @@ use crate::browser::Value;
 use super::{Evaluation, Tab};
 
 enum Error {
+    Page(std::io::Error),
     Invalid(String),
     Unavailable(String),
     Unknown,
 }
 
 impl From<std::io::Error> for Error {
-    fn from(error: std::io::Error) -> Self { Self::Unavailable(error.to_string()) }
+    fn from(error: std::io::Error) -> Self { Self::Page(error) }
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -176,8 +177,12 @@ impl Tab {
     }
 
     fn handle(&mut self, request: &RendererCommand) -> Result<String> {
-        let RendererRequest::Protocol { method, message } = &request.request else {
-            return Err(Error::Unavailable("Document scripts are unavailable".into()));
+        let (method, message) = match &request.request {
+            RendererRequest::AddScript(script) => {
+                self.page.execute(&script.source)?;
+                return Ok(format!(r#"{{"identifier":"{}"}}"#, script.identifier));
+            }
+            RendererRequest::Protocol { method, message } => (method, message),
         };
         let cbor = to_cbor(message).map_err(|_| Error::Invalid("Invalid message".into()))?;
         let command = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid command".into()))?;
@@ -202,24 +207,26 @@ impl Tab {
     }
 
     pub(super) fn inspect(&mut self, request: RendererCommand) {
+        if !request.client().is_active() { return; }
         let id = request.id;
-        let reply = match self.handle(&request) {
-            Ok(value) => format!(r#"{{"id":{id},"result":{value}}}"#),
+        match self.handle(&request) {
+            Ok(value) => request.respond(format!(r#"{{"id":{id},"result":{value}}}"#).as_bytes()),
             Err(error) => {
                 let (code, text) = error.message();
-                format!(r#"{{"id":{id},"error":{{"code":{code},"message":{}}}}}"#, quote(text))
+                let reply = format!(r#"{{"id":{id},"error":{{"code":{code},"message":{}}}}}"#, quote(&text));
+                request.reject(reply.as_bytes());
             }
-        };
-        request.respond(reply.as_bytes());
+        }
     }
 }
 
 impl Error {
-    fn message(&self) -> (i32, &str) {
+    fn message(&self) -> (i32, std::borrow::Cow<'_, str>) {
         match self {
-            Self::Invalid(text) => (-32602, text),
-            Self::Unavailable(text) => (-32000, text),
-            Self::Unknown => (-32601, "Method not found"),
+            Self::Invalid(text) => (-32602, text.into()),
+            Self::Unavailable(text) => (-32000, text.into()),
+            Self::Page(error) => (-32000, error.to_string().into()),
+            Self::Unknown => (-32601, "Method not found".into()),
         }
     }
 }

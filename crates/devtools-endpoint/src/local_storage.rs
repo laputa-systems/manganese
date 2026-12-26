@@ -286,8 +286,8 @@ mod tests {
     fn setup() -> (Handler, LocalStorageRequests, Arc<SessionSink>, Arc<SessionSink>, Arc<SessionSink>) {
         let mut a = Target::new("a", TargetKind::Page, "", "http://a.test/");
         let mut b = Target::new("b", TargetKind::Page, "", "http://b.test/");
-        a.lifecycle.replace("a", "loader-a");
-        b.lifecycle.replace("b", "loader-b");
+        a.lifecycle.replace("a", "loader-a", None);
+        b.lifecycle.replace("b", "loader-b", None);
         let registry = Registry::new(Box::new(SequenceIds::new()), None, vec![a, b]);
         let handler = Handler::new(crate::launch::config(), registry, "127.0.0.1:0".parse().unwrap());
         let (send, recv) = smol::channel::bounded(32);
@@ -345,7 +345,7 @@ mod tests {
             let target = registry.create("about:blank");
             let entry = registry.get_mut(&target.id).unwrap();
             entry.url = "http://a.test/".to_owned();
-            entry.lifecycle.replace(&target.id, "loader-peer");
+            entry.lifecycle.replace(&target.id, "loader-peer", None);
             target.id
         };
         let (peer, _) = handler.open_session(Session::Page(other_id.clone()));
@@ -414,7 +414,7 @@ mod tests {
             let target = registry.create("about:blank");
             let entry = registry.get_mut(&target.id).unwrap();
             entry.url = "http://a.test/".to_owned();
-            entry.lifecycle.replace(&target.id, "loader-peer");
+            entry.lifecycle.replace(&target.id, "loader-peer", None);
             target.id
         };
         let (peer, _) = handler.open_session(Session::Page(other_id.clone()));
@@ -424,7 +424,7 @@ mod tests {
         let set = r#"{"id":2,"method":"DOMStorage.setDOMStorageItem","params":{"storageId":{"securityOrigin":"http://a.test","isLocalStorage":true},"key":"x","value":"y"}}"#;
         assert!(request(&handler, "a", &first, set).is_empty());
         let pending = smol::block_on(receiver.recv()).unwrap();
-        handler.registry().get_mut("a").unwrap().lifecycle.replace("a", "loader-new");
+        handler.registry().get_mut("a").unwrap().lifecycle.replace("a", "loader-new", None);
         assert!(!pending.is_current());
         pending.complete(Ok(LocalStorageOutcome::Mutation(Some(LocalStorageEvent::Added { name: vec![120], value: vec![121] }))));
         let response = String::from_utf8(first.take_pending().remove(0)).unwrap();
@@ -440,7 +440,7 @@ mod tests {
         let get = r#"{"id":4,"method":"DOMStorage.getDOMStorageItems","params":{"storageId":{"storageKey":"http://a.test/","isLocalStorage":true}}}"#;
         assert!(request(&handler, "a", &first, get).is_empty());
         let pending = smol::block_on(receiver.recv()).unwrap();
-        handler.registry().get_mut("a").unwrap().lifecycle.replace("a", "loader-new");
+        handler.registry().get_mut("a").unwrap().lifecycle.replace("a", "loader-new", None);
         assert!(!pending.is_current());
         pending.complete(Ok(LocalStorageOutcome::Items(vec![])));
         assert!(String::from_utf8(first.take_pending().remove(0)).unwrap().contains(FRAME_MISSING));

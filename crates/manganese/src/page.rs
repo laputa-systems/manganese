@@ -137,19 +137,7 @@ fn evaluate(cx: &Context, page: &Page<'_>, id: NonZeroU64, source: &[u16])
     }
 }
 
-pub fn serve() -> io::Result<()> {
-    // musl reports only the mapped part of the process's initial stack.
-    // Vanadium needs stable bounds for both its stack guard and collector.
-    let agent = std::thread::Builder::new().stack_size(32 << 20).spawn(|| {
-        let outcome = std::panic::catch_unwind(run);
-        // The process-wide filter denies the futex wake needed by pthread_join.
-        // The page owns this process and has dropped its context at this point.
-        std::process::exit(if matches!(outcome, Ok(Ok(()))) { 0 } else { 1 });
-    })?;
-    agent.join().map_err(|_| io::Error::other("page thread failed"))?
-}
-
-fn run() -> io::Result<()> {
+pub fn run() -> io::Result<()> {
     let socket = io::stdin();
     if sockopt::socket_type(&socket)? != SocketType::SEQPACKET
         || sockopt::socket_domain(&socket)? != AddressFamily::UNIX {
@@ -159,16 +147,31 @@ fn run() -> io::Result<()> {
     restrict()?;
     let mut page: Option<Page<'_>> = None;
     let mut last = 0;
+    let mut preloads = Vec::new();
+    let mut remaining = web_protocol::MAX_SCRIPT;
     loop {
         let (request, data) = packet::request(&socket)?;
         let id = request.id();
         if id.get() <= last { return Err(io::ErrorKind::InvalidData.into()); }
         last = id.get();
         let reason = match request {
+            ToPage::Preload { .. } if page.is_none() => {
+                let source = data.ok_or(io::ErrorKind::InvalidData)?;
+                if preloads.len() == web_protocol::MAX_PRELOADS || source.len() > remaining {
+                    Failure::Limit
+                } else {
+                    remaining -= source.len();
+                    preloads.push(Utf16::Script.decode(&source).map_err(|_| io::ErrorKind::InvalidData)?);
+                    packet::reply(&socket, &FromPage::Prepared { id }, None)?;
+                    continue;
+                }
+            }
             ToPage::Commit { path, .. } if page.is_none() => {
                 let html = data.ok_or(io::ErrorKind::InvalidData)?;
                 let mut resources = Resources { socket: &socket, id, serial: NonZeroU32::MIN };
-                let result = Page::load(&cx, &path, &html, &mut resources).and_then(|next| {
+                let scripts = std::mem::take(&mut preloads);
+                let sources: Vec<_> = scripts.iter().map(Vec::as_slice).collect();
+                let result = Page::load_with_scripts(&cx, &path, &html, &mut resources, &sources).and_then(|next| {
                     let dom = next.serialize()?;
                     if dom.len() > web_protocol::MAX_DOM { return Err(Error::Limit); }
                     page = Some(next);
@@ -218,11 +221,17 @@ fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
-            ToPage::Evaluate { .. } => {
+            ToPage::Evaluate { .. } | ToPage::Execute { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
                 let source = Utf16::Script.decode(&data.ok_or(io::ErrorKind::InvalidData)?)
                     .map_err(|_| io::ErrorKind::InvalidData)?;
-                match evaluate(&cx, page, id, &source) {
+                let result = if matches!(request, ToPage::Execute { .. }) {
+                    page.evaluate(&source).map(|_| (FromPage::Executed { id }, None))
+                        .map_err(|_| script_failure(&cx))
+                } else {
+                    evaluate(&cx, page, id, &source)
+                };
+                match result {
                     Ok((message, bytes)) => {
                         packet::reply(&socket, &message, bytes.as_deref())?;
                         continue;

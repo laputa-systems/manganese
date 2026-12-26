@@ -144,6 +144,14 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn set_title(&mut self, title: String) -> bool {
+        let label = if title.is_empty() { &self.url } else { &title };
+        let changed = self.title != *label;
+        if changed { self.title.clone_from(label); }
+        self.history.entries[self.history.current].title = title;
+        changed
+    }
+
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
         let (close, closed) = smol::channel::bounded(1);
         let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
@@ -275,17 +283,16 @@ impl Registry {
     }
 
     pub(crate) fn commit_navigation(&mut self, id: &str, lifetime: &smol::channel::Receiver<()>,
-        kind: NavigationKind, url: &str, requested: &str, chain: Option<Vec<Vec<u8>>>) -> bool {
-        let Some(target) = self.targets.iter_mut().find(|target| target.id == id) else { return false; };
+        kind: NavigationKind, url: &str, requested: &str, chain: Option<Vec<Vec<u8>>>) -> Option<(&mut Target, bool)> {
+        let target = self.targets.iter_mut().find(|target| target.id == id)?;
         if target.kind != TargetKind::Page || !target.closed.same_channel(lifetime) || target.closed.is_closed() {
-            return false;
+            return None;
         }
-        if !target.history.commit(kind, url, requested) { return false; }
+        if !target.history.commit(kind, url, requested) { return None; }
         let changed = target.url != url;
         target.url = url.to_owned();
         target.verified_chain = chain;
-        if changed { self.publish_changed(id); }
-        true
+        Some((target, changed))
     }
 
     /// Targets in creation order.
@@ -522,14 +529,14 @@ mod tests {
         let lifetime = registry.get("1").unwrap().closed();
         for index in 0..=MAX_NAVIGATION_ENTRIES {
             let url = format!("https://example.test/{index}");
-            assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, &url, &url, None));
+            assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, &url, &url, None).is_some());
         }
         let (entries, current) = registry.get("1").unwrap().session_history().unwrap().into_parts();
         assert_eq!(entries.len(), MAX_NAVIGATION_ENTRIES);
         assert_eq!(entries[0].url, "https://example.test/1");
         assert_eq!(current, entries.len() - 1);
         let url = "x".repeat(MAX_SESSION_HISTORY_BYTES + 1);
-        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, &url, &url, None));
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, &url, &url, None).is_some());
         assert!(registry.get("1").unwrap().session_history().is_none());
     }
 
@@ -539,21 +546,21 @@ mod tests {
         let lifetime = registry.get("1").unwrap().closed();
         let [first, second, third] = ["https://example.test/first", "https://example.test/second", "https://example.test/third"];
         for url in [first, second] {
-            assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, url, url, None));
+            assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, url, url, None).is_some());
         }
         let history = &registry.get("1").unwrap().history;
         let first_id = history.entries.iter().find(|entry| entry.url == first).unwrap().id;
         let second_id = history.entries[history.current].id;
-        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(first_id), first, first, None));
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(first_id), first, first, None).is_some());
         let history = registry.get("1").unwrap().session_history().unwrap();
         assert_eq!(history.selected().url, first);
         assert_eq!(history.into_parts().0.last().unwrap().url, second);
-        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(second_id), second, second, None));
-        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Reload(second_id), second, second, None));
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(second_id), second, second, None).is_some());
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Reload(second_id), second, second, None).is_some());
         assert_eq!(registry.get("1").unwrap().session_history().unwrap().selected().url, second);
-        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(first_id), first, first, None));
-        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, third, third, None));
-        assert!(!registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(second_id), second, second, None));
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(first_id), first, first, None).is_some());
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, third, third, None).is_some());
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(second_id), second, second, None).is_none());
         let target = registry.get("1").unwrap();
         assert_eq!(target.history.entries[target.history.current].url, third);
         let (entries, _) = target.session_history().unwrap().into_parts();
@@ -566,8 +573,8 @@ mod tests {
         let original = registry.get("1").expect("the first page").closed();
         assert!(registry.close("1"));
         registry.targets.push(Target::new("1", TargetKind::Page, "new", "about:blank"));
-        assert!(!registry.commit_navigation("1", &original, NavigationKind::New,
-            "https://old.test/", "https://old.test/", Some(vec![vec![1]])));
+        assert!(registry.commit_navigation("1", &original, NavigationKind::New,
+            "https://old.test/", "https://old.test/", Some(vec![vec![1]])).is_none());
         assert_eq!(registry.get("1").expect("the replacement page").url, "about:blank");
     }
 
@@ -576,10 +583,10 @@ mod tests {
         let mut registry = launch();
         let lifetime = registry.get("1").unwrap().closed();
         assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New,
-            "https://verified.test/", "https://verified.test/", Some(vec![vec![1]])));
+            "https://verified.test/", "https://verified.test/", Some(vec![vec![1]])).is_some());
         assert!(registry.get("1").unwrap().verified_chain.is_some());
         assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New,
-            "http://other.test/", "http://other.test/", None));
+            "http://other.test/", "http://other.test/", None).is_some());
         assert!(registry.get("1").unwrap().verified_chain.is_none());
     }
 }

@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 met the build limits.** Vanadium `1bc686c` passed 28349 cases with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **H3 met the build limits.** Vanadium `f748a2d` passed 28349 cases with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -24,11 +24,12 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `0bd8272`. Filtered page processes run classic scripts and render
+  `f748a2d`. Filtered page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
-  HTML data URLs, evaluate primitives and capture PNGs. The browser
-  resolves embedded script and style requests. Continue with network
-  navigation, document-start scripts, DOM queries and visible text.
+  HTML data URLs, run main-world document scripts, evaluate primitives
+  and capture PNGs. The browser resolves embedded script and style
+  requests. Continue with network navigation, DOM inspection, isolated
+  worlds, command-line bindings and visible text.
   The initial process tests do not complete the sandbox or its security
   review. Shadowdriver qualification remains open.
 

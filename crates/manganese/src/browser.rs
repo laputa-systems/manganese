@@ -24,6 +24,15 @@ impl Target {
     fn closed(&self) -> bool { self.browser.is_shutdown() || self.tab.is_closed() }
 }
 
+#[derive(Debug)]
+struct PageFailure(Failure);
+
+impl std::fmt::Display for PageFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(out) }
+}
+
+impl std::error::Error for PageFailure {}
+
 struct Process {
     target: Option<Target>,
     socket: OwnedFd,
@@ -56,10 +65,17 @@ impl Process {
         let mut command = Command::new("/proc/self/exe");
         command.arg("--page").env_clear().current_dir("/")
             .stdin(Stdio::from(remote)).stdout(Stdio::null()).stderr(Stdio::null());
-        // SAFETY: only a raw syscall and errno access run between fork and exec.
+        let parent = std::process::id();
+        // SAFETY: only raw syscalls, errno access and OS error codes run between fork and exec.
         // The spawn error pipe must remain open until the exec succeeds.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                if libc::syscall(libc::SYS_prctl, libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::syscall(libc::SYS_getppid) != libc::c_long::from(parent) {
+                    return Err(io::Error::from_raw_os_error(libc::ECHILD));
+                }
                 if libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) == -1 {
                     return Err(io::Error::last_os_error());
                 }
@@ -78,8 +94,8 @@ impl Process {
         match reply {
             FromPage::Failed { reason: Failure::Exception, .. } => Ok((reply, None)),
             FromPage::Failed { reason, .. } => Err(match reason {
-                Failure::Unsupported => io::Error::new(io::ErrorKind::Unsupported, reason.to_string()),
-                _ => io::Error::other(reason.to_string()),
+                Failure::Unsupported => io::Error::new(io::ErrorKind::Unsupported, PageFailure(reason)),
+                _ => io::Error::other(PageFailure(reason)),
             }),
             _ => Ok((reply, bytes)),
         }
@@ -124,9 +140,20 @@ fn decode_string(data: Option<Vec<u8>>) -> io::Result<Vec<u16>> {
 }
 
 impl Page {
-    pub fn load(path: String, html: &[u8], target: Option<Target>) -> io::Result<(Self, String)> {
+    pub fn load(path: String, html: &[u8], target: Option<Target>, scripts: &[String]) -> io::Result<(Self, String)> {
         if html.len() > web_protocol::MAX_HTML { return Err(io::ErrorKind::InvalidInput.into()); }
+        if scripts.len() > web_protocol::MAX_PRELOADS {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Too many document-start scripts"));
+        }
         let mut process = Process::spawn(target)?;
+        let mut remaining = web_protocol::MAX_SCRIPT;
+        for script in scripts {
+            let units = script.encode_utf16().collect::<Vec<_>>();
+            let data = Utf16::Script.encode(&units).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            remaining = remaining.checked_sub(data.len()).ok_or_else(||
+                io::Error::new(io::ErrorKind::InvalidInput, "Document-start scripts exceed 1 MiB"))?;
+            process.call(ToPage::Preload { id: process.next, bytes: data.len() as u32 }, Some(&data))?;
+        }
         let commit = ToPage::Commit { id: process.next, path, bytes: html.len() as u32 };
         let dom = process.call(commit, Some(html))?.1.ok_or(io::ErrorKind::InvalidData)?;
         let dom = String::from_utf8(dom).map_err(|_| io::ErrorKind::InvalidData)?;
@@ -147,6 +174,16 @@ impl Page {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(pixels)
+    }
+
+    pub fn execute(&mut self, source: &str) -> io::Result<()> {
+        let units: Vec<_> = source.encode_utf16().collect();
+        let data = Utf16::Script.encode(&units).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let request = ToPage::Execute { id: self.process.next, bytes: data.len() as u32 };
+        match self.process.call(request, Some(&data))?.0 {
+            FromPage::Executed { .. } | FromPage::Failed { reason: Failure::Exception, .. } => Ok(()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
     }
 
     pub fn evaluate(&mut self, source: &[u16]) -> io::Result<Evaluation> {

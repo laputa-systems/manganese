@@ -25,7 +25,7 @@ fn run(command: Command) -> io::Result<()> {
         Command::Version => cli::version().into_bytes(),
         Command::DumpDom | Command::Screenshot => {
             let html = interrupt::document()?;
-            let (mut page, dom) = browser::Page::load("/".to_owned(), &html, None)?;
+            let (mut page, dom) = browser::Page::load("/".to_owned(), &html, None, &[])?;
             let output = if command == Command::Screenshot {
                 png(800, 600, &page.render(800, 600)?)?
             } else {
@@ -38,14 +38,23 @@ fn run(command: Command) -> io::Result<()> {
     interrupt::write(&output)
 }
 
+fn page_main() -> ExitCode {
+    // musl reports only the mapped part of the process's initial stack.
+    // Vanadium needs stable stack bounds. The process-wide filter denies
+    // pthread_join's futex wake, so the page thread must exit the process.
+    std::panic::set_hook(Box::new(|_| std::process::exit(1)));
+    let agent = std::thread::Builder::new().stack_size(32 << 20).spawn(|| {
+        std::process::exit(if page::run().is_ok() { 0 } else { 1 })
+    });
+    match agent {
+        Ok(thread) => thread.join().unwrap_or(ExitCode::FAILURE),
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [role] = args.as_slice() && role == "--page" {
-        return match page::serve() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        };
-    }
+    if let [role] = args.as_slice() && role == "--page" { return page_main(); }
     shell_interrupt::run(|| {
         let command = match cli::parse(&args) {
             Ok(command) => command,

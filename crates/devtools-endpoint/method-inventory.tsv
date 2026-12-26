@@ -74,6 +74,7 @@ Page.navigate	native	trace
 Page.navigateToHistoryEntry	native	S03; harness:session-storage/history.py
 Page.printToPDF	pending	S08	Printing and PDF are excluded
 Page.reload	native	S03
+Page.removeScriptToEvaluateOnNewDocument	native	test:manganese/tests/devtools.rs
 Page.setFontFamilies	renderer	trace
 Page.setLifecycleEventsEnabled	native	trace
 Page.stopLoading	native	S03; harness:devtools-endpoint/document_outcomes.py

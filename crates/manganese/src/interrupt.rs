@@ -25,7 +25,7 @@ fn preempted_browser_starts_no_page() {
     let status = shell_interrupt::run(|| {
         // SAFETY: this thread installed the process signal handler in a dedicated test child.
         assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
-        let error = crate::browser::Page::load("/".into(), b"<div></div>", None).err().unwrap();
+        let error = crate::browser::Page::load("/".into(), b"<div></div>", None, &[]).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         ExitCode::SUCCESS
     });
