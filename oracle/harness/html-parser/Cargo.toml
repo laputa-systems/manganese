@@ -1,0 +1,17 @@
+[workspace]
+exclude = [".work"]
+
+[package]
+name = "parser-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ak = { path = ".work/tmp/parser/AK/Rust" }
+libweb_html_tokenizer = { path = ".work/tmp/parser/Libraries/LibWeb/HTML/Parser/Rust" }
+html5ever = { version = "=0.40.1" }
+js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "320f47ad03375f8bbe244b05b374a55f64fec046" }
+web-api-dom = { git = "https://github.com/laputa-systems/vanadium", rev = "320f47ad03375f8bbe244b05b374a55f64fec046" }
+web-dom = { git = "https://github.com/laputa-systems/vanadium", rev = "320f47ad03375f8bbe244b05b374a55f64fec046" }
+web-html = { git = "https://github.com/laputa-systems/vanadium", rev = "320f47ad03375f8bbe244b05b374a55f64fec046" }

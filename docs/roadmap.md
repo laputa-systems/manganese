@@ -27,6 +27,15 @@ This is the single plan for this repository: all current and future work, and th
   awaiting contracts and five open units. Keep expanding the diagnostic
   inventory independently.
 
+- **[HTML parser comparison](../oracle/harness/html-parser/README.md).**
+  Both experimental hosts can pause for a script, write more input
+  synchronously and resume with the same live Vanadium nodes. Both
+  reject foster parenting before an already published table. Use
+  Ladybird as the first donor reference. Implement stable insertion
+  and reparenting before deciding whether to port its tree builder.
+  Keep measuring recovery, tokenizer behavior, allocations and update
+  cost. Compare CSS syntax donors after the HTML decision.
+
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
@@ -882,9 +891,9 @@ describe assertions, not the number of independent capabilities.
 
 [Ladybird](https://github.com/LadybirdBrowser/ladybird) and Chrome give independent comparisons. The standard decides normative behavior. Use Hydrogen for the retained consumers and where the standard leaves room. Resolve a disagreement against the relevant algorithm and the client's actual need. Never decide by majority.
 
-- **Web standards.** From W1, compare matching documents and subtest names with [pinned reports](../oracle/harness/wpt/README.md#comparison). Keep timeouts, incomplete reports and unmatched cases visible. A Ladybird pass missing in Hydrogen is a reason to check the standard. Evaluate a standalone parser against the same input, script checkpoints and live tree constraints before considering reuse.
-- **Speed.** Use the pages of its [web-benchmarks](https://github.com/LadybirdBrowser/web-benchmarks), foremost MicroWeb (about 230 small tests of one operation each) and ReflowBench. Its runner already compares with Chromium without a compiler. Start when D1 can run them. Build one pinned Ladybird on Threadripper at P4, not before.
-- **Licence.** Neither this repository nor js-benchmarks states one (checked 2026-12-26). Fetch them at a pinned commit into `.work/`, as the engine does with V8. Never commit their files.
+- **Web standards.** From W1, compare matching documents and subtest names with [pinned reports](../oracle/harness/wpt/README.md#comparison). Keep timeouts, incomplete reports and unmatched cases visible. A Ladybird pass missing in Hydrogen is a reason to check the standard. Build pinned Ladybird `1f8ec02e` on Threadripper for targeted local comparisons now. Compare identical inputs, scripts and document state. Keep raw parser tests separate from browser runs.
+- **Speed.** Use the pages of its [web-benchmarks](https://github.com/LadybirdBrowser/web-benchmarks), foremost MicroWeb (about 230 small tests of one operation each) and ReflowBench. Its runner already compares with Chromium without a compiler. Start when D1 can run them. Reserve performance qualification for P4 and use the same pinned build when practical.
+- **Benchmark licence.** Neither web-benchmarks nor js-benchmarks states one (checked 2026-12-26). Fetch them at a pinned commit into `.work/`, as the engine does with V8. Never commit their files.
 - **Tests.** Prefer tests that compare two pages of ours to stored screenshots. Web-platform-tests has thousands, so copy none from Ladybird.
 
 ### Sequence

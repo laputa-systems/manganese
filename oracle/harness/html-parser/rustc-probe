@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ "${CARGO_PKG_NAME-}" = libweb_html_tokenizer ] && [ "${CARGO_CRATE_NAME-}" = libweb_html_tokenizer ]; then
+    exec kache "$@" --cfg test
+fi
+exec kache "$@"
