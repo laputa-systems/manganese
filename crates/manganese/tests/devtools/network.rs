@@ -512,6 +512,51 @@ fn wait_for_state(client: &mut Client, session: &str, expected: &str) {
 }
 
 #[test]
+fn process_info_matches_live_page_and_in_flight_network_children() {
+    use std::collections::BTreeSet;
+
+    let listener = server();
+    let mut client = Client::open();
+    let session = &client.initial();
+    let pid = client.browser.0.id();
+    let processes = |client: &mut Client, network: bool| {
+        let os = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+        let mut expected: BTreeSet<_> = os.split_ascii_whitespace().map(|s| s.parse::<u32>().unwrap()).collect();
+        assert_eq!(expected.len(), if network { 2 } else { 1 }, "{expected:?}");
+        expected.insert(pid);
+        let snapshot = client.call("", "SystemInfo.getProcessInfo", json!({}));
+        let mut renderer = None;
+        let mut service = None;
+        for entry in snapshot["processInfo"].as_array().unwrap() {
+            let id = u32::try_from(entry["id"].as_u64().unwrap()).unwrap();
+            assert!(expected.remove(&id), "{snapshot}");
+            assert!(entry["cpuTime"].as_f64().unwrap() >= 0.);
+            match entry["type"].as_str().unwrap() {
+                "browser" => assert_eq!(id, pid),
+                "renderer" => assert!(renderer.replace(id).is_none()),
+                "network.mojom.NetworkService" => assert!(service.replace(id).is_none()),
+                _ => panic!("unexpected process {entry}"),
+            }
+        }
+        assert!(expected.is_empty(), "missing {expected:?} in {snapshot}");
+        assert_eq!(service.is_some(), network);
+        (renderer.unwrap(), service)
+    };
+    let body = "<script>var state='pending',x=new XMLHttpRequest();x.open('GET','/held');\
+        x.onload=function(){state=this.responseText};x.send()</script>";
+    local_page(&mut client, session, &listener, body);
+    let (socket, headers) = request(&listener);
+    assert!(headers.starts_with("GET /held HTTP/1.1"));
+    let (page, service) = processes(&mut client, true);
+    let service = super::process_fd(service.unwrap());
+    reply(socket, "200 OK\r\nContent-Type: text/plain", "done");
+    wait_for_state(&mut client, session, "done");
+    assert!(super::ready(&service, Duration::from_secs(3)));
+    assert_eq!(processes(&mut client, false), (page, None));
+    client.close();
+}
+
+#[test]
 fn delayed_xhr_keeps_inspection_live_and_captures_both_bodies() {
     let listener = server();
     let origin = format!("http://{}", listener.local_addr().unwrap());

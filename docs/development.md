@@ -201,6 +201,12 @@ run the collector synchronously on that page. Neither guarantees a drop
 in resident memory. Use the two-target heap test and the crawler
 alongside the process samples below.
 
+`SystemInfo.getProcessInfo` on the browser target reports the browser
+and its live native page and network workers. Linux supplies process IDs
+and cumulative user and system CPU time. The snapshot is best effort
+while workers exit. The in-flight XHR test compares the returned IDs with
+the child list in `/proc` before and after the network worker exits.
+
 The first navigation can receive inspector commands before it finishes.
 `NavigationCommand::commit_rendered` returns the committed document
 and its command receiver together. On the first native load that
