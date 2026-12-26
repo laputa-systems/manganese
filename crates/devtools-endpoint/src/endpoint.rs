@@ -14,6 +14,7 @@ use smol::channel::Receiver;
 use rustix::net::{self, AddressFamily, SocketType, ipproto};
 use smol::Async;
 
+pub use crate::cdp::UserAgentOverride;
 pub use crate::downloads::DownloadCancellation;
 pub use crate::fetch_interception::{AuthenticationResponse, AuthenticationScheme, DocumentDecision, DocumentInterception, DocumentRequest, FulfilledDocument};
 use crate::connection::Connection;
@@ -92,6 +93,12 @@ pub struct NavigationReferrer {
     pub policy: NavigationReferrerPolicy,
 }
 
+#[derive(Default)]
+pub(crate) struct NavigationHeaders {
+    pub(crate) fields: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) identity: Option<Arc<UserAgentOverride>>,
+}
+
 /// A target navigation, optionally carrying a single-use debugger response.
 /// Dropping an unanswered debugger command reports an error to its session.
 pub struct NavigationCommand {
@@ -101,7 +108,7 @@ pub struct NavigationCommand {
     pub(crate) url: String,
     pub(crate) referrer: Option<NavigationReferrer>,
     pub(crate) cache_policy: CachePolicy,
-    pub(crate) extra_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) extra_headers: NavigationHeaders,
     pub(crate) reply: Option<NavigationReply>,
     pub(crate) target_closed: Receiver<()>,
     pub(crate) stop: NavigationStop,
@@ -319,7 +326,9 @@ impl NavigationCommand {
     /// The target's cache policy at the time the navigation was requested.
     pub fn cache_policy(&self) -> CachePolicy { self.cache_policy }
     /// Header overrides captured from the target's active debugger sessions.
-    pub fn extra_headers(&self) -> &[(Vec<u8>, Vec<u8>)] { &self.extra_headers }
+    pub fn extra_headers(&self) -> &[(Vec<u8>, Vec<u8>)] { &self.extra_headers.fields }
+    /// The acknowledged identity selected in the same snapshot as the header overrides.
+    pub fn user_agent_override(&self) -> Option<Arc<UserAgentOverride>> { self.extra_headers.identity.clone() }
     /// The page lifetime, which outlives a detached debugger session.
     pub fn target_lifetime(&self) -> TargetLifetime { TargetLifetime(self.target_closed.clone()) }
 
@@ -526,6 +535,14 @@ impl RendererClient {
 }
 
 impl RendererCommand {
+    /// The proposed identity, pending a successful response from the renderer.
+    pub fn user_agent_override(&self) -> Option<Arc<UserAgentOverride>> {
+        match &self.pending_override {
+            Some(crate::cdp::RendererOverride::UserAgent(agent)) => Some(agent.clone()),
+            _ => None,
+        }
+    }
+
     /// Identifies the CDP attachment that supplied this command.
     pub fn client(&self) -> RendererClient { RendererClient(self.sink.clone()) }
 
@@ -566,6 +583,15 @@ impl std::fmt::Debug for EventPublisher {
 }
 
 impl EventPublisher {
+    /// Select the last attached active session with an identity override.
+    /// A proposed command participates only for its own session, before
+    /// acknowledgement. With no proposal this observes committed state.
+    pub fn selected_user_agent(&self, frame: &str, proposal: Option<&RendererCommand>) -> Option<Arc<UserAgentOverride>> {
+        let handler = self.0.upgrade()?;
+        let sessions = handler.sessions.lock().expect("no code panics while holding the session registry");
+        Handler::selected_agent(&sessions, frame, proposal)
+    }
+
     /// Returns session overrides to replay before the next document's scripts run.
     pub fn renderer_overrides(&self, frame: &str) -> Vec<(RendererClient, Vec<u8>)> {
         let Some(handler) = self.0.upgrade() else { return Vec::new(); };
@@ -584,7 +610,7 @@ impl EventPublisher {
 
     /// Returns the current page's extra request headers for its renderer resource loader.
     pub fn renderer_resource_headers(&self, frame: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.0.upgrade().map_or_else(Vec::new, |handler| handler.extra_headers(frame))
+        self.0.upgrade().map_or_else(Vec::new, |handler| handler.extra_headers(frame).fields)
     }
 
     /// Snapshots the live attachments' scripts before starting the document's renderer.

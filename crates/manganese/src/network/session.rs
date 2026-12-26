@@ -23,6 +23,7 @@ pub struct Session {
 #[derive(Clone)]
 pub struct Document {
     pub url: Url,
+    pub agent: super::AgentHeaders,
     pub(super) session: Session,
     pub(super) policy: CachePolicy,
     pub(super) connection: super::connection::Slot,
@@ -50,7 +51,7 @@ impl Session {
     }
 
     pub fn bind(&self, url: Url, policy: CachePolicy) -> Document {
-        Document { url, session: self.clone(), policy, connection: Default::default() }
+        Document { url, agent: Default::default(), session: self.clone(), policy, connection: Default::default() }
     }
 
     pub async fn evict(&self, requests: CacheEvictions) -> io::Result<()> {

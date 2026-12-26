@@ -224,7 +224,7 @@ mod tests {
     use super::*;
 
     fn request() -> Request {
-        Request { kind: Kind::Xhr, url: "https://example.test/menu?q=1".into(),
+        Request { kind: Kind::Xhr, agent: Default::default(), url: "https://example.test/menu?q=1".into(),
             referer: "https://example.test/".into(), cookie: String::new(),
             cache_load: CacheLoad::Normal, validators: Validators::default() }
     }
@@ -250,6 +250,22 @@ mod tests {
     fn hit(cache: &mut Cache, request: &Request, t: i64) -> Response {
         let Lookup::Hit(value) = lookup(cache, request, t) else { panic!("unexpected cache miss") };
         value
+    }
+
+    #[test]
+    fn vary_matches_the_agent_and_language_sent_by_the_worker() {
+        let mut cache = Cache::default();
+        let mut req = request();
+        req.agent = crate::network::AgentHeaders::new("Example/1", "fr,en;q=0.9").unwrap();
+        let write = miss(&mut cache, &req, 0);
+        let fields = "Cache-Control: max-age=100\r\nVary: User-Agent, Accept-Language";
+        cache.finish(write, &response(fields, "salut"), 1_000_000);
+        for (agent, language) in [("Example/1", "fr"), ("Example/2", "fr,en;q=0.9"), ("", "")] {
+            let mut other = req.clone();
+            other.agent = crate::network::AgentHeaders::new(agent, language).unwrap();
+            drop(miss(&mut cache, &other, 2_000_000));
+        }
+        assert_eq!(hit(&mut cache, &req, 3_000_000).body, b"salut");
     }
 
     #[test]

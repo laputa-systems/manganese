@@ -9,6 +9,7 @@ use devtools_endpoint::json::{protocol_string, protocol_utf16};
 use devtools_endpoint::json_parser::to_cbor;
 
 use crate::browser::Value;
+use crate::identity::PageIdentity;
 use super::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Evaluation, Tab};
 
 enum Error {
@@ -247,7 +248,13 @@ impl Tab {
         }
     }
 
-    fn handle(&mut self, request: &RendererCommand, poll_requests: &mut bool) -> Result<String> {
+    fn handle(&mut self, events: &EventPublisher, request: &RendererCommand, poll_requests: &mut bool) -> Result<String> {
+        if let Some(change) = request.user_agent_override() {
+            PageIdentity::resolve(Some(&change)).map_err(|reason| Error::Invalid(reason.into()))?;
+            self.sync_identity(events, Some(request))?;
+            return Ok("{}".into());
+        }
+        self.sync_identity(events, None)?;
         let (method, message) = match &request.request {
             RendererRequest::AddScript(script) => {
                 *poll_requests = true;
@@ -299,7 +306,7 @@ impl Tab {
         if !request.client().is_active() { return Ok(()); }
         let mut poll_requests = false;
         let id = request.id;
-        let result = self.handle(&request, &mut poll_requests);
+        let result = self.handle(events, &request, &mut poll_requests);
         let follow_up = if poll_requests { self.poll_requests(events) } else { Ok(()) };
         match result {
             Ok(value) => request.respond(format!(r#"{{"id":{id},"result":{value}}}"#).as_bytes()),

@@ -3,7 +3,7 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use js_engine::{Context, EvaluationError, JsString, Stop, Value};
-use web_page::{Answer, Error, FormResponse, Host, Page, Viewport};
+use web_page::{Answer, Error, FormResponse, Host, NavigatorIdentity, Page, Viewport};
 use web_protocol::{Failure, FetchFailure, FromPage, Primitive, ToPage, Utf16};
 
 use crate::packet;
@@ -122,6 +122,7 @@ pub fn run() -> io::Result<()> {
     let fonts = web_font::Fonts::new(matched.bytes(), matched.face_index())
         .map_err(|_| io::Error::other("invalid default font"))?;
     let mut page: Option<Page<'_>> = None;
+    let mut initial = None;
     let mut last = 0;
     let mut pending = BTreeMap::new();
     let mut preloads = Vec::new();
@@ -132,6 +133,21 @@ pub fn run() -> io::Result<()> {
         if id.get() <= last { return Err(io::ErrorKind::InvalidData.into()); }
         last = id.get();
         let reason = match request {
+            ToPage::SetIdentity { identity, .. } => {
+                if let Some(page) = &mut page {
+                    let languages: Vec<_> = identity.languages().iter().map(String::as_str).collect();
+                    let result = NavigatorIdentity::new(identity.user_agent(), identity.platform(), &languages)
+                        .and_then(|value| page.set_identity(value));
+                    if let Err(error) = result {
+                        packet::reply(&socket, &FromPage::Failed { id, reason: failure(error) }, None)?;
+                        continue;
+                    }
+                } else {
+                    initial = Some(identity);
+                }
+                packet::reply(&socket, &FromPage::IdentitySet { id }, None)?;
+                continue;
+            }
             ToPage::Preload { .. } if page.is_none() => {
                 let source = data.ok_or(io::ErrorKind::InvalidData)?;
                 if preloads.len() == web_protocol::MAX_PRELOADS || source.len() > remaining {
@@ -148,9 +164,10 @@ pub fn run() -> io::Result<()> {
                 let mut resources = Resources { socket: &socket, id, serial: NonZeroU32::MIN };
                 let scripts = std::mem::take(&mut preloads);
                 let sources: Vec<_> = scripts.iter().map(Vec::as_slice).collect();
-                let identity = web_page::NavigatorIdentity::new(
-                    devtools_endpoint::launch::HEADLESS_USER_AGENT, "Linux x86_64", &["en-US", "en"],
-                ).expect("valid headless identity");
+                let initial = initial.take().ok_or(io::ErrorKind::InvalidData)?;
+                let languages: Vec<_> = initial.languages().iter().map(String::as_str).collect();
+                let identity = NavigatorIdentity::new(initial.user_agent(), initial.platform(), &languages)
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
                 let result = Page::load_with_identity(&cx, &path, &html, &mut resources, &sources, identity).and_then(|next| {
                     let dom = next.serialize()?;
                     if dom.len() > web_protocol::MAX_DOM { return Err(Error::Limit); }

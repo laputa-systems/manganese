@@ -2,6 +2,7 @@ mod browser;
 mod child;
 mod cli;
 mod devtools;
+mod identity;
 mod interrupt;
 mod network;
 mod packet;

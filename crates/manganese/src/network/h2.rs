@@ -97,10 +97,33 @@ mod tests {
     use http1::request_url::RequestUrl;
 
     #[test]
+    fn explicit_agents_suppress_default_hints_but_keep_request_metadata() {
+        let url = "https://example.test/";
+        for agent in ["", "Custom/2"] {
+            let info = transport::prepare(Request {
+                kind: Kind::Document, url: url.into(), referer: String::new(), cookie: String::new(),
+                cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+                agent: crate::network::AgentHeaders::new(agent, "fr,en;q=0.9").unwrap(),
+            }, RequestUrl::parse(url).unwrap());
+            let (outgoing, _) = request(&info, Kind::Document).unwrap();
+            let fields = outgoing.headers();
+            let expected = if agent.is_empty() { devtools_endpoint::launch::HEADLESS_USER_AGENT } else { agent };
+            assert_eq!(fields["user-agent"], expected);
+            assert_eq!(fields.get_all("user-agent").iter().count(), 1);
+            assert_eq!(fields["accept-language"], "fr,en;q=0.9");
+            assert_eq!(fields.get_all("accept-language").iter().count(), 1);
+            for hint in ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"] {
+                assert_eq!(fields.contains_key(hint), agent.is_empty());
+            }
+            assert_eq!(fields["sec-fetch-dest"], "document");
+        }
+    }
+
+    #[test]
     fn build_one_origin_authority_and_one_value_per_prepared_field() {
         let url = "https://example.test:8443/p%20a?q=1#part";
         let info = transport::prepare(Request {
-            kind: Kind::Xhr, url: url.into(), referer: "https://example.test:8443/document".into(),
+            kind: Kind::Xhr, agent: Default::default(), url: url.into(), referer: "https://example.test:8443/document".into(),
             cookie: "a=one; b=two".into(), cache_load: http1::request::CacheLoad::BypassCache, validators: Default::default(),
         }, RequestUrl::parse(url).unwrap());
         let (request, priority) = request(&info, Kind::Xhr).unwrap();

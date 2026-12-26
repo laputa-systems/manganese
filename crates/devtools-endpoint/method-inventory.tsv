@@ -35,6 +35,7 @@ Emulation.setEmulatedMedia	renderer	trace
 Emulation.setFocusEmulationEnabled	renderer	trace
 Emulation.setLocaleOverride	renderer	trace
 Emulation.setTimezoneOverride	renderer	trace
+Emulation.setUserAgentOverride	native	docs/native-cdp.tsv
 Extensions.getExtensions	pending	trace	Extension enumeration has no handler
 Extensions.loadUnpacked	pending	trace	Unpacked extension loading has no handler
 Extensions.triggerAction	pending	trace	Extension action dispatch has no handler

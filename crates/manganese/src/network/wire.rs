@@ -6,7 +6,7 @@ use http1::request::CacheLoad;
 use http1::response_headers::HttpResponseHeaders;
 use web_protocol::{MAX_PATH, MAX_RESOURCE};
 
-use super::{Kind, Request, Response, cache::Validators};
+use super::{AgentHeaders, Kind, Request, Response, cache::Validators};
 use crate::packet;
 
 pub(super) const HEAD: usize = 256 << 10;
@@ -14,9 +14,10 @@ const CERTIFICATES: usize = 1 << 20;
 const CHAIN: usize = 32;
 pub(super) const MAX_REPLY: usize = MAX_RESOURCE + HEAD + CERTIFICATES + 16;
 pub(super) const COOKIE: usize = 64 << 10;
-const REQUEST: usize = MAX_PATH * 2 + COOKIE + Validators::MAX_ETAG + Validators::MAX_MODIFIED + 21;
+const REQUEST: usize = MAX_PATH * 2 + COOKIE + Validators::MAX_ETAG + Validators::MAX_MODIFIED
+    + AgentHeaders::MAX_AGENT + AgentHeaders::MAX_LANGUAGE + 29;
 const REQUEST_TAG: u8 = 0x80;
-const VERSION: &[u8; 3] = b"MN\x06";
+const VERSION: &[u8; 3] = b"MN\x07";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Turn(u8);
@@ -74,6 +75,7 @@ pub(super) fn start(socket: &impl AsFd, turn: Turn, request: &Request) -> io::Re
     put(&mut data, request.referer.as_bytes())?;
     put(&mut data, request.cookie.as_bytes())?;
     for (_, value) in request.validators.fields() { put(&mut data, value)?; }
+    for value in request.agent.overrides() { put(&mut data, value)?; }
     let code = match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4 };
     send(socket, turn, REQUEST_TAG | code, &data)
 }
@@ -97,11 +99,14 @@ pub(super) fn request(socket: &impl AsFd, turn: Turn) -> io::Result<Request> {
     let etag = take(&mut fields, Validators::MAX_ETAG)?;
     let modified = take(&mut fields, Validators::MAX_MODIFIED)?;
     let validators = Validators::new(etag, modified).ok_or_else(invalid)?;
+    let agent = str::from_utf8(take(&mut fields, AgentHeaders::MAX_AGENT)?).map_err(|_| invalid())?;
+    let language = str::from_utf8(take(&mut fields, AgentHeaders::MAX_LANGUAGE)?).map_err(|_| invalid())?;
+    let agent = AgentHeaders::new(agent, language).map_err(|_| invalid())?;
     if cache_load == CacheLoad::BypassCache && validators.present() || !fields.is_empty()
         || !is_valid_header_value(referer.as_bytes()) || !is_valid_header_value(cookie.as_bytes()) {
         return Err(invalid());
     }
-    Ok(Request { kind, url, referer, cookie, cache_load, validators })
+    Ok(Request { kind, url, referer, cookie, cache_load, validators, agent })
 }
 
 fn headers(head: &HttpResponseHeaders) -> io::Result<Vec<u8>> {
@@ -208,7 +213,8 @@ mod tests {
     fn request_binds_a_single_bounded_cookie_field() {
         let (a, b) = sockets();
         let mut outgoing = Request {
-            kind: Kind::Xhr, cache_load: CacheLoad::Normal, url: "https://example.test/stock".into(),
+            kind: Kind::Xhr, agent: AgentHeaders::new("Example/1", "fr,en;q=0.9").unwrap(),
+            cache_load: CacheLoad::Normal, url: "https://example.test/stock".into(),
             validators: Validators::default(),
             referer: "https://example.test/menu".into(), cookie: "x".repeat(COOKIE),
         };
@@ -216,6 +222,7 @@ mod tests {
         let decoded = request(&b, Turn::FIRST).unwrap();
         assert_eq!(decoded.kind, outgoing.kind);
         assert_eq!(decoded.cookie, outgoing.cookie);
+        assert!(decoded.agent == outgoing.agent);
         assert_eq!(decoded.cache_load, CacheLoad::Normal);
         for mode in [CacheLoad::ValidateCache, CacheLoad::BypassCache] {
             outgoing.cache_load = mode;
@@ -223,7 +230,7 @@ mod tests {
             assert_eq!(request(&b, Turn::FIRST).unwrap().cache_load, mode);
         }
         let mut invalid_mode = vec![3];
-        for field in [outgoing.url.as_bytes(), b"", b"", b"", b""] { put(&mut invalid_mode, field).unwrap(); }
+        for field in [outgoing.url.as_bytes(), b"", b"", b"", b"", b"", b""] { put(&mut invalid_mode, field).unwrap(); }
         send(&a, Turn::FIRST, REQUEST_TAG | 4, &invalid_mode).unwrap();
         assert!(request(&b, Turn::FIRST).is_err());
         assert_eq!(decoded.referer, outgoing.referer);
@@ -234,8 +241,7 @@ mod tests {
             put(&mut data, outgoing.url.as_bytes()).unwrap();
             put(&mut data, outgoing.referer.as_bytes()).unwrap();
             put(&mut data, &field).unwrap();
-            put(&mut data, b"").unwrap();
-            put(&mut data, b"").unwrap();
+            for _ in 0..4 { put(&mut data, b"").unwrap(); }
             send(&a, Turn::FIRST, REQUEST_TAG | 4, &data).unwrap();
             assert!(request(&b, Turn::FIRST).is_err());
             if let Ok(cookie) = String::from_utf8(field) {
@@ -246,11 +252,38 @@ mod tests {
     }
 
     #[test]
+    fn overrides_are_independently_bounded_and_validated_in_the_worker() {
+        let (a, b) = sockets();
+        let url = b"https://test.invalid/".as_slice();
+        let longest_agent = "a".repeat(AgentHeaders::MAX_AGENT);
+        let longest_language = "l".repeat(AgentHeaders::MAX_LANGUAGE);
+        for (agent, language, valid) in [
+            (b"".as_slice(), b"".as_slice(), true),
+            (longest_agent.as_bytes(), longest_language.as_bytes(), true),
+            (format!("{longest_agent}a").as_bytes(), b"", false),
+            (b"", format!("{longest_language}a").as_bytes(), false),
+            (b"example\x7f", b"en", false),
+            (b"example\r\nAnother: true", b"", false),
+            (b"\xff", b"en", false),
+            (b" ", b"en", false),
+            (b"", b"\0", false),
+            (b"", b"fr\n", false),
+        ] {
+            let mut bytes = vec![0];
+            for field in [url, b"", b"", b"", b"", agent, language] { put(&mut bytes, field).unwrap(); }
+            send(&a, Turn::FIRST, REQUEST_TAG | 1, &bytes).unwrap();
+            let decoded = request(&b, Turn::FIRST);
+            assert_eq!(decoded.is_ok(), valid);
+            if valid { assert_eq!(decoded.unwrap().agent.overrides(), [agent, language]); }
+        }
+    }
+
+    #[test]
     fn validators_cross_only_the_matching_request_mode() {
         let (a, b) = sockets();
         let date = b"Mon, 01 Jan 2024 12:30:00 GMT";
         let mut outgoing = Request {
-            kind: Kind::Document, url: "https://test.invalid/".into(), referer: String::new(),
+            kind: Kind::Document, agent: Default::default(), url: "https://test.invalid/".into(), referer: String::new(),
             cookie: String::new(), cache_load: CacheLoad::ValidateCache,
             validators: Validators::new(b"W/\"a,b\"", date).unwrap(),
         };
@@ -267,7 +300,7 @@ mod tests {
             (2, b"W/\"ok\"", date),
         ] {
             let mut bytes = vec![mode];
-            for field in [outgoing.url.as_bytes(), b"", b"", etag, modified] { put(&mut bytes, field).unwrap(); }
+            for field in [outgoing.url.as_bytes(), b"", b"", etag, modified, b"", b""] { put(&mut bytes, field).unwrap(); }
             send(&a, Turn::FIRST, REQUEST_TAG | 1, &bytes).unwrap();
             assert!(request(&b, Turn::FIRST).is_err(), "mode={mode}, etag={etag:?}, date={modified:?}");
         }
@@ -314,7 +347,7 @@ mod tests {
         for _ in 1..32 { turn = turn.next().unwrap(); }
         assert_eq!(turn.next(), None);
         let request_data = Request {
-            kind: Kind::Xhr, url: "https://example.test/".into(), referer: String::new(), cookie: String::new(),
+            agent: Default::default(), kind: Kind::Xhr, url: "https://example.test/".into(), referer: String::new(), cookie: String::new(),
             cache_load: CacheLoad::Normal, validators: Default::default(),
         };
         start(&a, first, &request_data).unwrap();

@@ -110,7 +110,7 @@ pub(crate) struct SessionSink {
     download_events: AtomicBool,
     cache_disabled: AtomicBool,
     extra_headers: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
-    pub(crate) user_agent: Mutex<Option<crate::cdp::UserAgentOverride>>,
+    pub(crate) user_agent: Mutex<Option<Arc<crate::cdp::UserAgentOverride>>>,
     pub(crate) device_metrics: Mutex<Option<Vec<u8>>>,
     pub(crate) scripts: Mutex<DocumentScripts>,
     active: AtomicBool,
@@ -615,7 +615,7 @@ impl Handler {
             } else { NavigationReply::Initial };
             let command = NavigationCommand { target_id: target.id.clone(), kind: crate::registry::NavigationKind::Initial(target.history.entries[target.history.current].id),
                 reload_script: None,
-                url: target.url.clone(), referrer: None, cache_policy: crate::endpoint::CachePolicy::Default, extra_headers: Vec::new(),
+                url: target.url.clone(), referrer: None, cache_policy: crate::endpoint::CachePolicy::Default, extra_headers: Default::default(),
                 reply: Some(reply), target_closed: target.closed(), stop: target.lifecycle.stop.clone(),
                 registry: Arc::downgrade(&self.registry), admission: None };
             if !sender.try_send(PageCommand::Navigate(command)) {
@@ -732,7 +732,21 @@ impl Handler {
         }
     }
 
-    pub(crate) fn extra_headers(&self, target: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn selected_agent(
+        sessions: &[(Session, Weak<SessionSink>)], target: &str, proposal: Option<&crate::endpoint::RendererCommand>,
+    ) -> Option<Arc<crate::cdp::UserAgentOverride>> {
+        sessions.iter().rev().find_map(|(session, weak)| {
+            if !matches!(session, Session::Page(id) if id == target) { return None; }
+            let sink = weak.upgrade().filter(|sink| sink.is_active())?;
+            if let Some(request) = proposal && weak.ptr_eq(&request.sink)
+                && let Some(agent) = request.user_agent_override() {
+                return Some(agent);
+            }
+            sink.user_agent.lock().expect("user-agent override is not poisoned").clone()
+        })
+    }
+
+    pub(crate) fn extra_headers(&self, target: &str) -> crate::endpoint::NavigationHeaders {
         let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
         sessions.retain(|(_, sink)| sink.strong_count() > 0);
         let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -747,11 +761,8 @@ impl Handler {
                 }
             }
         }
-        if let Some(agent) = sessions.iter().rev().find_map(|(session, sink)| {
-            if !matches!(session, Session::Page(id) if id == target) { return None; }
-            let sink = sink.upgrade().filter(|sink| sink.is_active())?;
-            sink.user_agent.lock().expect("user-agent override is not poisoned").clone()
-        }) {
+        let identity = Self::selected_agent(&sessions, target, None);
+        if let Some(agent) = &identity {
             for (name, value) in [(b"User-Agent".as_slice(), Some(agent.agent.as_str())),
                                   (b"Accept-Language".as_slice(), agent.language.as_deref())] {
                 if let Some(value) = value.filter(|value| !value.is_empty()) {
@@ -760,7 +771,7 @@ impl Handler {
                 }
             }
         }
-        headers
+        crate::endpoint::NavigationHeaders { fields: headers, identity }
     }
 
     pub(crate) fn handle_session_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {

@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use devtools_endpoint::endpoint::{NavigationReceiver, NavigationStop, TargetLifetime};
 
 use crate::child::{Role, Worker};
-use web_protocol::{Failure, FromPage, Primitive, ToPage, Utf16};
+use web_protocol::{Failure, FromPage, Identity, Primitive, ToPage, Utf16};
 
+use crate::identity::PageIdentity;
 use crate::{interrupt, packet};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,6 +56,14 @@ impl Process {
         }
     }
 
+    fn set_identity(&mut self, identity: Identity) -> io::Result<()> {
+        let message = ToPage::SetIdentity { id: self.next, identity };
+        match self.call(message, None)?.0 {
+            FromPage::IdentitySet { .. } => Ok(()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
     fn stop(mut self) -> io::Result<()> {
         self.call(ToPage::Stop { id: self.next }, None)?;
         smol::block_on(self.worker.finish(Instant::now() + TIMEOUT))
@@ -91,6 +100,7 @@ pub struct Page {
     process: Process,
 }
 
+#[derive(Debug)]
 pub enum Capture { Viewport, Document }
 
 fn decode_string(data: Option<Vec<u8>>) -> io::Result<Vec<u16>> {
@@ -125,12 +135,19 @@ impl Page {
         Some(&self.network_document()?.url)
     }
 
-    pub fn load(path: String, html: &[u8], target: Option<Target>, scripts: &[String]) -> io::Result<(Self, String)> {
+    pub fn load(
+        path: String, html: &[u8], target: Option<(Target, Identity)>, scripts: &[String],
+    ) -> io::Result<(Self, String)> {
         if html.len() > web_protocol::MAX_HTML { return Err(io::ErrorKind::InvalidInput.into()); }
         if scripts.len() > web_protocol::MAX_PRELOADS {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Too many document-start scripts"));
         }
+        let (target, navigator) = match target {
+            Some((target, navigator)) => (Some(target), navigator),
+            None => (None, PageIdentity::resolve(None).map_err(io::Error::other)?.navigator),
+        };
         let mut process = Process::spawn(target)?;
+        process.set_identity(navigator)?;
         let mut remaining = web_protocol::MAX_SCRIPT;
         for script in scripts {
             let units = script.encode_utf16().collect::<Vec<_>>();
@@ -143,6 +160,14 @@ impl Page {
         let dom = process.call(commit, Some(html))?.1.ok_or(io::ErrorKind::InvalidData)?;
         let dom = String::from_utf8(dom).map_err(|_| io::ErrorKind::InvalidData)?;
         Ok((Self { process }, dom))
+    }
+
+    pub fn set_identity(&mut self, identity: PageIdentity) -> io::Result<()> {
+        self.process.set_identity(identity.navigator)?;
+        if let Some(base) = self.process.target.as_mut().and_then(|target| target.base.as_mut()) {
+            base.agent = identity.headers;
+        }
+        Ok(())
     }
 
     pub fn mouse(&mut self, width: u32, height: u32, input: web_protocol::MouseInput) -> io::Result<()> {

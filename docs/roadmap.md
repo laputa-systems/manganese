@@ -27,12 +27,13 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `1f1bb4b`, including the shared shaping and raster libraries. Filtered
+  `30e2310`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
-  and capture PNGs. Every window exposes the default browser identity
-  before scripts run. The browser resolves embedded script and style
+  and capture PNGs. Every window exposes the selected browser identity
+  before scripts run. DevTools can override it on a live page and
+  subsequent network requests. The browser resolves embedded script and style
   requests. Default Roman text at scale one matched Hydrogen in ten full
   frames, including colored ink, wrapping and fractional positions.
   A [network worker](development.md#network-navigation) now runs HTTP/1.1

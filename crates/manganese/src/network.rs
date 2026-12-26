@@ -1,3 +1,4 @@
+mod agent;
 mod cache;
 mod connection;
 mod h2;
@@ -19,6 +20,7 @@ use web_protocol::{MAX_HTML, MAX_PATH, MAX_RESOURCE};
 
 use crate::interrupt;
 
+pub use agent::AgentHeaders;
 pub use navigation::Navigation;
 pub use session::{Document, Session};
 pub use transport::run;
@@ -140,7 +142,7 @@ async fn attempt(
     };
     let parsed = policy(url, source)?;
     checkpoint(deadline, closed)?;
-    if let Some(nav) = navigation && let Some(response) = nav.intercept(url, &parsed, cache_load).await? {
+    if let Some(nav) = navigation && let Some(response) = nav.intercept(url, &parsed, cache_load, &document.agent).await? {
         return Ok((response, Source::Interception));
     }
     checkpoint(deadline, closed)?;
@@ -148,6 +150,7 @@ async fn attempt(
     let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
     let mut request = Request {
         kind, url: url.as_str().to_owned(), referer, cookie, cache_load, validators: cache::Validators::default(),
+        agent: document.agent.clone(),
     };
     let write = match session.cache.borrow_mut().lookup(&mut request, &parsed, cache::now()?)? {
         cache::Lookup::Hit(response) => return Ok((response, Source::Memory)),
@@ -278,10 +281,12 @@ async fn redirects(
 }
 
 pub async fn document(
-    session: &Session, url: &str, policy: CachePolicy, navigation: &mut Navigation<'_>, closed: impl Fn() -> bool,
+    session: &Session, url: &str, policy: CachePolicy, agent: AgentHeaders,
+    navigation: &mut Navigation<'_>, closed: impl Fn() -> bool,
 ) -> io::Result<(Load, Document)> {
     let parsed = Url::parse(url).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "net::ERR_INVALID_URL"))?;
     let mut document = session.bind(parsed.clone(), policy);
+    document.agent = agent;
     let fetch = Fetch { kind: Kind::Document, document: &document, policy };
     let loaded = load(parsed, fetch, Instant::now() + Duration::from_secs(15), closed, Some(navigation)).await
         .inspect_err(|error| navigation.failed(error))?;
@@ -320,6 +325,7 @@ pub fn resource(
 #[derive(Clone)]
 struct Request {
     kind: Kind,
+    agent: AgentHeaders,
     cache_load: CacheLoad,
     validators: cache::Validators,
     url: String,

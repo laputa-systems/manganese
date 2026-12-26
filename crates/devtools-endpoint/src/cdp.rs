@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::dispatchable::Dispatchable;
 use crate::dispatchable::Field;
 use crate::dispatchable::FieldKind;
@@ -132,17 +134,25 @@ pub(crate) enum SessionControl {
     LifecycleEnabled(bool),
 }
 
-#[derive(Clone)]
-pub(crate) struct UserAgentOverride {
-    pub(crate) agent: String,
-    pub(crate) language: Option<String>,
+/// A parsed emulation request. Empty values restore the corresponding browser default.
+pub struct UserAgentOverride {
+    pub agent: String,
+    pub language: Option<String>,
+    pub platform: Option<String>,
+    pub has_metadata: bool,
     pub(crate) message: Vec<u8>,
+}
+
+impl std::fmt::Debug for UserAgentOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserAgentOverride").field("has_metadata", &self.has_metadata).finish_non_exhaustive()
+    }
 }
 
 pub(crate) enum RendererOverride {
     Metrics(Vec<u8>),
     ClearMetrics,
-    UserAgent(UserAgentOverride),
+    UserAgent(Arc<UserAgentOverride>),
 }
 
 const USER_AGENT_METHOD: &str = "Network.setUserAgentOverride";
@@ -167,7 +177,7 @@ pub(crate) fn renderer_override(message: &[u8], attached: bool) -> Option<Result
     let change = match std::str::from_utf8(command.method()).ok()? {
         DEVICE_METRICS_METHOD => device_metrics(&command, id, message),
         CLEAR_METRICS_METHOD => Ok(RendererOverride::ClearMetrics),
-        USER_AGENT_METHOD => user_agent(&command, id, message),
+        USER_AGENT_METHOD | "Emulation.setUserAgentOverride" => user_agent(&command, id, message),
         _ => return None,
     };
     Some(change.map(|change| (id, change)))
@@ -249,9 +259,11 @@ fn user_agent(command: &Dispatchable<'_>, id: i32, message: &[u8]) -> Result<Ren
     if message.len() > 32 << 10 {
         return Err(Reply::error(Some(id), INVALID_PARAMS, "User-agent override is too large").serialize());
     }
-    Ok(RendererOverride::UserAgent(UserAgentOverride {
-        agent: agent.to_owned(), language: language.map(str::to_owned), message: message.to_vec(),
-    }))
+    Ok(RendererOverride::UserAgent(Arc::new(UserAgentOverride {
+        agent: agent.to_owned(), language: language.map(str::to_owned),
+        platform: string_field(&values, 2).map(str::to_owned), has_metadata: values[3].is_some(),
+        message: message.to_vec(),
+    })))
 }
 
 pub(crate) fn extra_headers_command(message: &[u8], attached: bool) -> Option<Result<(i32, Vec<(Vec<u8>, Vec<u8>)>), Vec<u8>>> {

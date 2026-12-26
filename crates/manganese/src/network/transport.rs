@@ -5,7 +5,6 @@ use std::io;
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use devtools_endpoint::launch::HEADLESS_USER_AGENT;
 use http1::client::{Attempt, Connected, PreparedRequest, send_attempt};
 use http1::redirect::is_redirect_status;
 use http1::request::{RequestInfo, UploadBody};
@@ -34,19 +33,19 @@ impl SocketLiveness for Probe {
     }
 }
 
-pub(super) fn headers(kind: Kind, url: &RequestUrl) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(super) fn headers(kind: Kind, url: &RequestUrl, agent: &super::AgentHeaders) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut headers = Vec::new();
     let mut add = |name: &str, value: &str| {
         headers.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
     };
     let trustworthy = url.is_cryptographic() || url.is_localhost();
-    if trustworthy {
+    if trustworthy && agent.send_client_hints() {
         add("sec-ch-ua", r#""Not:A-Brand";v="8", "Chromium";v="156""#);
         add("sec-ch-ua-mobile", "?0");
         add("sec-ch-ua-platform", r#""Linux""#);
     }
     if kind == Kind::Document { add("Upgrade-Insecure-Requests", "1"); }
-    add("User-Agent", HEADLESS_USER_AGENT);
+    add("User-Agent", agent.agent());
     add("Accept", match kind {
         Kind::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         Kind::Script | Kind::Xhr => "*/*",
@@ -69,7 +68,7 @@ pub(super) fn headers(kind: Kind, url: &RequestUrl) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 pub(super) fn prepare(request: Request, url: RequestUrl) -> RequestInfo {
-    let mut headers = headers(request.kind, &url);
+    let mut headers = headers(request.kind, &url, &request.agent);
     for (name, value) in request.validators.fields() {
         if !value.is_empty() { headers.push((name.to_vec(), value.to_vec())); }
     }
@@ -80,8 +79,8 @@ pub(super) fn prepare(request: Request, url: RequestUrl) -> RequestInfo {
         upload: UploadBody::None,
         caller_headers: headers,
         referrer: (!request.referer.is_empty()).then_some(request.referer),
-        user_agent: HEADLESS_USER_AGENT.as_bytes().to_vec(),
-        accept_language: b"en-US,en;q=0.9".to_vec(),
+        user_agent: request.agent.agent().as_bytes().to_vec(),
+        accept_language: request.agent.language().as_bytes().to_vec(),
         cookie_line: request.cookie.into_bytes(),
     }
 }

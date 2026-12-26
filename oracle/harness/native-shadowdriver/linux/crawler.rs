@@ -174,7 +174,7 @@ async fn full_document(tab: &CrawlerTab) -> Result<Vec<u8>> {
     let width = integer(field(content, "width")?)?;
     let height = integer(field(content, "height")?)?;
     assert_eq!(width, 785);
-    assert!(height >= 1120);
+    assert!(height >= 1120, "long menu height {height}");
     let params = json::from_str(r#"{"format":"png","fromSurface":true,"captureBeyondViewport":true}"#)?;
     let image = tab.command("Page.captureScreenshot", params).await?;
     png(&image, width, height)
@@ -183,8 +183,9 @@ async fn full_document(tab: &CrawlerTab) -> Result<Vec<u8>> {
 fn png(image: &Value, width: u32, height: u32) -> Result<Vec<u8>> {
     let png = base64::engine::general_purpose::STANDARD.decode(text(field(image, "data")?)?)?;
     assert_eq!(png.get(..8), Some(b"\x89PNG\r\n\x1a\n".as_slice()));
-    assert_eq!(&png[16..20], &width.to_be_bytes());
-    assert_eq!(&png[20..24], &height.to_be_bytes());
+    let dimensions = png.get(16..24).ok_or("truncated screenshot header")?;
+    assert_eq!(&dimensions[..4], &width.to_be_bytes());
+    assert_eq!(&dimensions[4..], &height.to_be_bytes());
     Ok(png)
 }
 
@@ -273,10 +274,10 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         browser.sample(0)?;
         let first = open(&session, &server).await?;
         let identity = session.provenance().await?;
-        assert!(identity.product.starts_with("Manganese/"));
+        assert!(identity.product.starts_with("Manganese/"), "product {}", identity.product);
         assert_eq!(identity.js_version, "Vanadium");
         assert_eq!(identity.user_agent, text(&first.evaluate("navigator.userAgent").await?)?);
-        assert!(identity.observed_extension_ids.is_empty());
+        assert!(identity.observed_extension_ids.is_empty(), "extensions {:?}", identity.observed_extension_ids);
         let expected = capture(&first, Order::Open).await?;
         let menu = first.command("Network.getCookies", json::from_str("{}")?).await?;
         assert_eq!(json::to_string(field(&menu, "cookies")?), "[]");
@@ -387,7 +388,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         for record in &requests {
             let mut agents = record.request.headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("User-Agent"));
             assert_eq!(agents.next().map(|(_, value)| value.as_str()), Some(identity.user_agent.as_str()));
-            assert!(agents.next().is_none());
+            assert!(agents.next().is_none(), "duplicate User-Agent for {}", record.request.target);
         }
         let paths: Vec<_> = requests.iter().map(|record| record.request.target.as_str()).collect();
         let mut expected_paths = vec!["/menu"; 10];

@@ -130,14 +130,14 @@ impl<'a> Navigation<'a> {
         self.events.publish(&Session::Page(self.frame.to_owned()), &event);
     }
 
-    pub(super) async fn intercept(&mut self, url: &Url, parsed: &RequestUrl, cache_load: http1::request::CacheLoad)
+    pub(super) async fn intercept(&mut self, url: &Url, parsed: &RequestUrl, cache_load: http1::request::CacheLoad, agent: &super::AgentHeaders)
         -> io::Result<Option<Response>> {
         let url = &url[..Position::AfterQuery];
         let (kind, document, initiator, priority) = match &self.xhr {
             Some(xhr) => (Kind::Xhr, &xhr.document[..Position::AfterQuery], "script", "High"),
             None => (Kind::Document, url, "other", "VeryHigh"),
         };
-        let mut fields = transport::headers(kind, parsed);
+        let mut fields = transport::headers(kind, parsed, agent);
         fields.extend(cache_load.headers().iter().map(|&(name, value)| (name.to_vec(), value.to_vec())));
         if self.xhr.is_some() { fields.push((b"Referer".to_vec(), document.as_bytes().to_vec())); }
         let fields: Vec<_> = fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();

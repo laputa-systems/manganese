@@ -5,13 +5,14 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use devtools_endpoint::cdp::Identity;
 use devtools_endpoint::endpoint::{
     CommittedDocument, Endpoint, EventPublisher, MAX_ACTIVE_SUBRESOURCES, NavigationCommand, NavigationReceiver, NavigationResult,
-    PageCommand, RendererClient, RendererCommand, monotonic_timestamp,
+    PageCommand, RendererClient, RendererCommand, UserAgentOverride, monotonic_timestamp,
 };
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
@@ -21,6 +22,7 @@ use smol::stream::Stream;
 
 use crate::browser::{Evaluation, Page};
 use crate::cli::BLANK;
+use crate::identity::PageIdentity;
 use crate::interrupt;
 
 const MAX_PAGES: usize = 16;
@@ -29,6 +31,7 @@ const DEFAULT_HEIGHT: u32 = 600;
 
 struct Tab {
     page: Page,
+    agent: Option<Arc<UserAgentOverride>>,
     pending: Vec<Pending>,
     frame: String,
     loader: String,
@@ -49,6 +52,19 @@ struct Pending {
 }
 
 impl Tab {
+    fn sync_identity(&mut self, events: &EventPublisher, proposal: Option<&RendererCommand>) -> io::Result<()> {
+        let selected = events.selected_user_agent(&self.frame, proposal);
+        match (&self.agent, &selected) {
+            (None, None) => return Ok(()),
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => return Ok(()),
+            _ => {}
+        }
+        let identity = PageIdentity::resolve(selected.as_deref()).map_err(io::Error::other)?;
+        self.page.set_identity(identity)?;
+        self.agent = selected;
+        Ok(())
+    }
+
     fn poll_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
         if self.document.is_closed() { return Ok(()); }
         for slot in (0..self.pending.len()).rev() {
@@ -70,6 +86,7 @@ impl Tab {
     fn complete(&mut self, slot: usize, result: io::Result<crate::network::Load>, events: &EventPublisher) -> io::Result<()> {
         let pending = self.pending.remove(slot);
         if self.document.is_closed() { return Ok(()); }
+        self.sync_identity(events, None)?;
         self.page.complete_request(pending.serial, result)?;
         self.poll_requests(events)
     }
@@ -151,12 +168,16 @@ impl Browser {
         let requested = command.url();
         let network = requested.split_once(':').is_some_and(|(scheme, _)|
             scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"));
+        let identity = if network {
+            PageIdentity::navigation(command)
+        } else {
+            PageIdentity::resolve(command.user_agent_override().as_deref())
+        }.map_err(str::to_owned)?;
         let (url, path, html, chain) = if network {
-            if command.referrer().is_some() || !command.extra_headers().is_empty() {
-                return Err(NavigationFailure::Failed("Unsupported custom navigation headers".into()));
-            }
             let mut nav = crate::network::Navigation::start(&self.events, frame, &loader);
-            let (load, document) = crate::network::document(&self.network, requested, command.cache_policy(), &mut nav, || target.closed()).await
+            let (load, document) = crate::network::document(
+                &self.network, requested, command.cache_policy(), identity.headers, &mut nav, || target.closed(),
+            ).await
                 .map_err(|e| e.to_string())?;
             observation = Some(nav);
             let url = load.url.as_str().to_owned();
@@ -166,7 +187,8 @@ impl Browser {
         } else {
             (requested.into(), "/".into(), crate::resources::document(requested).map_err(str::to_owned)?, None)
         };
-        let (mut page, _) = Page::load(path, &html, Some(target), &scripts).map_err(|error| error.to_string())?;
+        let (mut page, _) = Page::load(path, &html, Some((target, identity.navigator)), &scripts)
+            .map_err(|error| error.to_string())?;
         let ready = monotonic_timestamp();
         let title = page.title().map_err(|error| error.to_string())?;
         let context = self.next_context;
@@ -176,6 +198,7 @@ impl Browser {
         page.committed();
         observation.into_iter().for_each(crate::network::Navigation::commit);
         let mut tab = Tab {
+            agent: command.user_agent_override(),
             frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(),
             commands: Box::pin(recv), context, exception_id: 0, unique: RandomIds.target_id(), runtime: Vec::new(),
             width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, dom: inspector::Dom::new(self.nodes.clone()),

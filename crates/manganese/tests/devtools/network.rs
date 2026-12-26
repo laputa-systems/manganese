@@ -4,6 +4,9 @@ mod cache;
 #[path = "network/cookies.rs"]
 mod cookies;
 
+#[path = "network/identity.rs"]
+mod identity;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
@@ -515,22 +518,34 @@ fn wait_for_state(client: &mut Client, session: &str, expected: &str) {
 fn process_info_matches_live_page_and_in_flight_network_children() {
     use std::collections::BTreeSet;
 
+    enum Network { InFlight, Closed }
+
+    fn cpu_seconds(pid: u32) -> f64 {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<_> = stat.rsplit_once(')').unwrap().1.split_ascii_whitespace().collect();
+        let user: u64 = fields[11].parse().unwrap();
+        let system: u64 = fields[12].parse().unwrap();
+        (user + system) as f64 / 100.0
+    }
+
     let listener = server();
     let mut client = Client::open();
     let session = &client.initial();
     let pid = client.browser.0.id();
-    let processes = |client: &mut Client, network: bool| {
+    let processes = |client: &mut Client, network: Network| {
         let os = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
         let mut expected: BTreeSet<_> = os.split_ascii_whitespace().map(|s| s.parse::<u32>().unwrap()).collect();
-        assert_eq!(expected.len(), if network { 2 } else { 1 }, "{expected:?}");
+        assert_eq!(expected.len(), match network { Network::InFlight => 2, Network::Closed => 1 }, "{expected:?}");
         expected.insert(pid);
+        let before: std::collections::BTreeMap<_, _> = expected.iter().map(|&id| (id, cpu_seconds(id))).collect();
         let snapshot = client.call("", "SystemInfo.getProcessInfo", json!({}));
         let mut renderer = None;
         let mut service = None;
         for entry in snapshot["processInfo"].as_array().unwrap() {
             let id = u32::try_from(entry["id"].as_u64().unwrap()).unwrap();
             assert!(expected.remove(&id), "{snapshot}");
-            assert!(entry["cpuTime"].as_f64().unwrap() >= 0.);
+            let seconds = entry["cpuTime"].as_f64().unwrap();
+            assert!((before[&id]..=cpu_seconds(id)).contains(&seconds), "{entry}");
             match entry["type"].as_str().unwrap() {
                 "browser" => assert_eq!(id, pid),
                 "renderer" => assert!(renderer.replace(id).is_none()),
@@ -539,7 +554,7 @@ fn process_info_matches_live_page_and_in_flight_network_children() {
             }
         }
         assert!(expected.is_empty(), "missing {expected:?} in {snapshot}");
-        assert_eq!(service.is_some(), network);
+        assert_eq!(service.is_some(), matches!(network, Network::InFlight));
         (renderer.unwrap(), service)
     };
     let body = "<script>var state='pending',x=new XMLHttpRequest();x.open('GET','/held');\
@@ -547,12 +562,12 @@ fn process_info_matches_live_page_and_in_flight_network_children() {
     local_page(&mut client, session, &listener, body);
     let (socket, headers) = request(&listener);
     assert!(headers.starts_with("GET /held HTTP/1.1"));
-    let (page, service) = processes(&mut client, true);
+    let (page, service) = processes(&mut client, Network::InFlight);
     let service = super::process_fd(service.unwrap());
     reply(socket, "200 OK\r\nContent-Type: text/plain", "done");
     wait_for_state(&mut client, session, "done");
     assert!(super::ready(&service, Duration::from_secs(3)));
-    assert_eq!(processes(&mut client, false), (page, None));
+    assert_eq!(processes(&mut client, Network::Closed), (page, None));
     client.close();
 }
 

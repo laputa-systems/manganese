@@ -1257,14 +1257,19 @@ fn renderer_headers_follow_acknowledgement_and_survive_rejection_or_drop() {
     let current = || events.renderer_resource_headers(launch::PAGE_ID);
     let accepted = vec![(b"User-Agent".to_vec(), b"accepted".to_vec())];
     for (id, agent) in [(2, "accepted"), (3, "rejected"), (4, "abandoned")] {
+        let domain = if id == 3 { "Emulation" } else { "Network" };
         send_command(&mut page, &format!(
-            r#"{{"id":{id},"method":"Network.setUserAgentOverride","params":{{"userAgent":"{agent}"}}}}"#
+            r#"{{"id":{id},"method":"{domain}.setUserAgentOverride","params":{{"userAgent":"{agent}","platform":"platform-{id}"}}}}"#
         ));
         let received = smol::block_on(smol::future::or(async { commands.recv().await.ok() }, async {
             smol::Timer::after(Duration::from_secs(2)).await;
             None
         })).expect("user agent reached the renderer");
         assert_eq!(received.id, id);
+        let proposed = received.user_agent_override().unwrap();
+        assert_eq!(proposed.agent, agent);
+        assert_eq!(proposed.platform.as_ref().unwrap(), &format!("platform-{id}"));
+        assert!(!proposed.has_metadata);
         if id == 2 {
             assert!(current().is_empty());
             received.respond(br#"{"id":2,"result":{}}"#);
@@ -1279,4 +1284,13 @@ fn renderer_headers_follow_acknowledgement_and_survive_rejection_or_drop() {
         assert_eq!(overrides.len(), 1);
         assert!(str::from_utf8(&overrides[0].1).unwrap().contains(r#""userAgent":"accepted""#));
     }
+    send_command(&mut page, r#"{"id":5,"method":"Page.navigate","params":{"url":"https://fixture.test/next"}}"#);
+    let request = smol::block_on(smol::future::or(next_navigation(&navigation), async {
+        smol::Timer::after(Duration::from_secs(2)).await;
+        None
+    })).expect("navigation requested");
+    assert_eq!(request.extra_headers(), accepted);
+    let selected = request.user_agent_override().unwrap();
+    assert_eq!(selected.agent, "accepted");
+    assert_eq!(selected.platform.as_deref(), Some("platform-2"));
 }

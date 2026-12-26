@@ -151,7 +151,7 @@ fn negotiate_verified_https() {
     for case in [Exchange::Reuse, Exchange::Http11, Exchange::NoAlpn, Exchange::H2, Exchange::Compressed, Exchange::ShortBody, Exchange::GoAway] {
         let (peer, worker, pid) = fixture();
         let mut request = Request {
-            kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
+            agent: Default::default(), kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
             cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
         };
         if case == Exchange::Reuse {
@@ -229,7 +229,7 @@ fn a_closed_connection_redials_and_the_replacement_expires() {
 
     let slot = crate::network::connection::Slot::default();
     let request = Request {
-        kind: Kind::Document, url: "https://verified.https.test/test".into(), referer: String::new(),
+        agent: Default::default(), kind: Kind::Document, url: "https://verified.https.test/test".into(), referer: String::new(),
         cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
     };
     let parsed = RequestUrl::parse(&request.url).unwrap();

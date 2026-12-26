@@ -116,6 +116,21 @@ as the HTTP workers. The page sees this value in `navigator.userAgent`
 from the first document-start script. Its platform is `Linux x86_64`
 and its preferred languages are `en-US` and `en`.
 
+Use `Network.setUserAgentOverride` or `Emulation.setUserAgentOverride`
+to change the target's user agent, platform and language preferences.
+The last attached active session with an acknowledged override wins.
+Detaching it restores the next selection before the next script turn.
+The browser keeps all three fields together even if two sessions
+disagree. Empty fields restore defaults. The override applies to live
+page reads, future requests, redirects, parser resources and XHR.
+Requests already started retain their snapshot. An explicit agent
+suppresses the default client hints. Metadata overrides are unsupported.
+Only the two validated HTTP fields reach the network process.
+The browser assigns decreasing language quality weights on the wire.
+The navigator exposes the plain tags, replacing underscores with hyphens.
+The user agent and platform limits are 4096 and 256 UTF-8 bytes, with
+up to 32 language entries of 128 bytes each.
+
 `Page.addScriptToEvaluateOnNewDocument` accepts a main-world source.
 Set `runImmediately` to run it on the current document too. The
 attachment owns the returned identifier. Pass it to
@@ -419,7 +434,7 @@ use the same browser checks on each request. The browser takes the
 connection out of the document while the request is pending. Overlapping
 transfers use separate workers and sockets. Dropping
 the transfer reaps its worker. The worker checks the authority again
-and accepts only sequential requests. MN6 numbers both directions from
+and accepts only sequential requests. MN7 numbers both directions from
 1 through 32. The browser closes idle connections after 20 seconds
 when it services tabs, or when their document closes. HTTP/1.1 workers
 exit after one reply. DevTools reports the browser connection ID and
