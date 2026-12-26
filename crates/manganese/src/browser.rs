@@ -76,6 +76,12 @@ pub enum Value {
     String(Vec<u16>),
 }
 
+#[derive(Debug)]
+pub(crate) struct Counters {
+    pub nodes: u32,
+    pub listeners: u32,
+}
+
 pub struct Page {
     process: Process,
 }
@@ -85,12 +91,17 @@ fn decode_string(data: Option<Vec<u8>>) -> io::Result<Vec<u16>> {
         .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
+fn element(nodes: &[web_protocol::Node], node: u32) -> io::Result<usize> {
+    let index = node as usize;
+    match nodes.get(index).map(|node| &node.kind) {
+        Some(web_protocol::NodeKind::Element { .. }) => Ok(index),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "layout reference is not a document element")),
+    }
+}
+
 fn decode_models(data: &[u8], nodes: &[web_protocol::Node]) -> io::Result<Vec<web_protocol::BoxModel>> {
     let models = web_protocol::decode_boxes(data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if models.iter().any(|model| !matches!(nodes.get(model.node as usize).map(|node| &node.kind),
-        Some(web_protocol::NodeKind::Element { .. }))) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "layout box does not refer to a document element"));
-    }
+    for model in &models { element(nodes, model.node)?; }
     Ok(models)
 }
 
@@ -161,9 +172,9 @@ impl Page {
         }
     }
 
-    pub fn counters(&mut self) -> io::Result<(u32, u32)> {
+    pub fn counters(&mut self) -> io::Result<Counters> {
         match self.process.call(ToPage::Counters { id: self.process.next }, None)?.0 {
-            FromPage::Counters { nodes, listeners, .. } => Ok((nodes, listeners)),
+            FromPage::Counters { nodes, listeners, .. } => Ok(Counters { nodes, listeners }),
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
@@ -179,6 +190,24 @@ impl Page {
         let (_, bytes) = self.process.call(ToPage::Boxes { id: self.process.next, width, height }, None)?;
         decode_models(&bytes.ok_or(io::ErrorKind::InvalidData)?, nodes)
             .inspect_err(|_| self.process.worker.terminate())
+    }
+
+    pub fn hit_test(&mut self, width: u32, height: u32, x: u32, y: u32, nodes: &[web_protocol::Node])
+        -> io::Result<Option<usize>> {
+        let command = ToPage::HitTest { id: self.process.next, width, height, x, y };
+        let FromPage::HitTest { node, .. } = self.process.call(command, None)?.0 else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        node.map(|id| element(nodes, id.get())).transpose()
+            .inspect_err(|_| self.process.worker.terminate())
+    }
+
+    pub fn client_rects(&mut self, width: u32, height: u32, node: u32) -> io::Result<Vec<web_protocol::Rect>> {
+        let command = ToPage::ClientRects { id: self.process.next, width, height, node };
+        let (_, bytes) = self.process.call(command, None)?;
+        web_protocol::decode_rects(&bytes.ok_or(io::ErrorKind::InvalidData)?)
+            .inspect_err(|_| self.process.worker.terminate())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     pub fn query_selector(&mut self, scope: u32, selector: &[u16]) -> io::Result<Option<u32>> {

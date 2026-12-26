@@ -274,22 +274,37 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
-            ToPage::Boxes { width, height, .. } => {
+            ToPage::Boxes { width, height, .. } | ToPage::HitTest { width, height, .. }
+            | ToPage::ClientRects { width, height, .. } => {
                 let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
                 let result = fonts.frame().map_err(Error::from).and_then(|mut font| {
                     let layout = page.layout_with_text(Viewport { width, height, scale: 1 }, &mut font)?;
+                    if let ToPage::HitTest { x, y, .. } = request {
+                        let hit = layout.hit_regions().find(|r| r.intersects_pixel(f64::from(x), f64::from(y)));
+                        let node = hit.map(|r| {
+                            u32::try_from(r.node).ok().and_then(NonZeroU32::new).ok_or(Error::Limit)
+                        }).transpose()?;
+                        return Ok((FromPage::HitTest { id, node }, None));
+                    }
+                    if let ToPage::ClientRects { node, .. } = request {
+                        let rects = layout.client_rects(u64::from(node)).iter().map(|rect| {
+                            web_protocol::Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+                        }).collect::<Vec<_>>();
+                        let data = web_protocol::encode_rects(&rects).map_err(|_| Error::Limit)?;
+                        return Ok((FromPage::ClientRects { id, bytes: data.len() as u32 }, Some(data)));
+                    }
                     let boxes = layout.models().map(|model| {
                         let [content, padding, border, margin] = [model.content, model.padding, model.border, model.margin]
                             .map(|rect| web_protocol::Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height });
                         let node = u32::try_from(model.node).map_err(|_| Error::Limit)?;
                         Ok(web_protocol::BoxModel { node, content, padding, border, margin })
                     }).collect::<Result<Vec<_>, Error>>()?;
-                    web_protocol::encode_boxes(&boxes).map_err(|_| Error::Limit)
+                    let data = web_protocol::encode_boxes(&boxes).map_err(|_| Error::Limit)?;
+                    Ok((FromPage::Boxes { id, bytes: data.len() as u32 }, Some(data)))
                 });
                 match result {
-                    Ok(data) => {
-                        let bytes = data.len() as u32;
-                        packet::reply(&socket, &FromPage::Boxes { id, bytes }, Some(&data))?;
+                    Ok((reply, data)) => {
+                        packet::reply(&socket, &reply, data.as_deref())?;
                         continue;
                     }
                     Err(error) => failure(error),

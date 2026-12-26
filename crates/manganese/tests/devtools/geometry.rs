@@ -110,6 +110,8 @@ fn mouse_input_tracks_layout_and_drains_each_listener_turn() {
         "var state=document.readyState;",
         "document.addEventListener('readystatechange',function(){",
         "queueMicrotask(()=>state+=':'+document.readyState)});",
+        "document.addEventListener('DOMContentLoaded',function(){state+=':dom-'+document.readyState},{once:true});",
+        "window.addEventListener('load',function(){state+=':load-'+document.readyState},{once:true});",
         "document.addEventListener('mousemove',function(e){state+=':move'+e.clientX+','+e.clientY});",
         "document.addEventListener('mousedown',function(e){state+=':down'+e.buttons+e.target.id});",
         "document.addEventListener('mouseup',function(e){queueMicrotask(()=>state+=':up'+e.detail)});",
@@ -117,12 +119,12 @@ fn mouse_input_tracks_layout_and_drains_each_listener_turn() {
         "e.target.className='short'}});",
         "document.addEventListener('dblclick',function(e){state+=':double'+e.detail});</script>"
     ));
-    assert_eq!(client.eval(session, "state")["value"], "loading:complete");
+    assert_eq!(client.eval(session, "state")["value"], "loading:interactive:dom-interactive:complete:load-complete");
     let a = select(&mut client, session, "#a");
     client.call(session, MOUSE, json!({"type":"mouseMoved","x":12.75,"y":17.1,"button":"none","clickCount":0}));
     client.call(session, MOUSE, json!({"type":"mousePressed","x":12,"y":17,"button":"left","buttons":1,"clickCount":2}));
     client.call(session, MOUSE, json!({"type":"mouseReleased","x":12,"y":17,"button":"left","buttons":0,"clickCount":1}));
-    let state = "loading:complete:move12,17:down1a:up2:click2a:double2";
+    let state = "loading:interactive:dom-interactive:complete:load-complete:move12,17:down1a:up2:click2a:double2";
     assert_eq!(client.eval(session, "state")["value"], state);
     let model = client.call(session, "DOM.getBoxModel", json!({"nodeId":a}));
     assert_eq!(model["model"]["height"], 8);
@@ -153,5 +155,46 @@ fn rejected_mouse_input_never_starts_a_gesture() {
     }
     client.call(session, MOUSE, json!({"type":"mouseReleased","x":5,"y":9,"button":"left","clickCount":1}));
     assert_eq!(client.eval(session, "clicks")["value"], 0);
+    client.close();
+}
+
+#[test]
+fn inline_quads_and_pointer_targets_follow_fragments_instead_of_union_gaps() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    let url = "data:text/html,<!doctype html><div style='width:70px'>A <span id=s>one <span id=t>two three</span> four</span> end</div>";
+    client.call(session, "Page.navigate", json!({"url":url}));
+    let root = client.call(session, "DOM.getDocument", json!({"depth":0}));
+    let mut lookup = |selector: &str| client.call(session, "DOM.querySelector", json!({
+        "nodeId":root["root"]["nodeId"],"selector":selector
+    }))["nodeId"].clone();
+    let parent = lookup("div");
+    let outer = lookup("#s");
+    let inner = lookup("#t");
+    let html = lookup("html");
+    let model = client.call(session, "DOM.getBoxModel", json!({"nodeId":outer}));
+    assert_eq!(model["model"]["border"], json!([8,8,50.984375,8,50.984375,96,8,96]));
+    assert_eq!(model["model"]["width"], 43);
+    assert_eq!(model["model"]["height"], 88);
+    let fragments = client.call(session, "DOM.getContentQuads", json!({"nodeId":outer}));
+    assert_eq!(fragments["quads"], json!([
+        [22.390625,8,50.984375,8,50.984375,30,22.390625,30],
+        [8,30,36.046875,30,36.046875,52,8,52],
+        [8,52,48.015625,52,48.015625,74,8,74],
+        [8,74,39.6875,74,39.6875,96,8,96]
+    ]));
+    let nested = client.call(session, "DOM.getContentQuads", json!({"nodeId":inner}));
+    assert_eq!(nested["quads"], json!([fragments["quads"][1],fragments["quads"][2]]));
+    client.eval(session, "var last=''; document.addEventListener('mousemove',function(e){last=e.target.id || e.target.tagName})");
+    for (x, y, node, name) in [
+        (9,14,&parent,"DIV"), (20,19,&parent,"DIV"), (22,19,&outer,"s"), (32,19,&outer,"s"),
+        (37,38,&parent,"DIV"), (45,45,&parent,"DIV"), (9,45,&inner,"t"), (22,60,&inner,"t"),
+        (9,75,&outer,"s"), (10,100,&html,"HTML"), (70,95,&parent,"DIV"), (75,580,&html,"HTML"),
+    ] {
+        let found = client.call(session, "DOM.getNodeForLocation", json!({"x":x,"y":y}));
+        assert_eq!(&found["nodeId"], node, "location {x},{y}");
+        client.call(session, MOUSE, json!({"type":"mouseMoved","x":x,"y":y}));
+        assert_eq!(client.eval(session, "last")["value"], name, "mouse {x},{y}");
+    }
     client.close();
 }

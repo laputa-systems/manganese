@@ -19,7 +19,10 @@ const MENU: &str = concat!(
     "<style>body{margin:0}#tea{width:160px;height:40px}.open{background:#ffd365}",
     ".ordering{background:#dceaff}.served{background:#baf2b0}.unavailable{background:#ffccb0}.hidden{display:none}</style>",
     "<body><div id=tea>Order tea</div><div id=stock class=hidden>In stock</div>",
-    "<script>let tea=document.getElementById('tea');tea.className='open';",
+    "<script>let tea=document.getElementById('tea');let readiness=document.readyState;",
+    "window.addEventListener('load',function(){readiness+=document.readyState},{once:true});",
+    "document.addEventListener('DOMContentLoaded',function(){readiness+=document.readyState;",
+    "tea.className='open';",
     "tea.addEventListener('click', function(event){",
     "if (!event.isTrusted || event.detail!==1 || event.target!==tea) return;",
     "tea.className='ordering';let xhr=new XMLHttpRequest();",
@@ -27,7 +30,8 @@ const MENU: &str = concat!(
     "xhr.onload=function(){if (this.status===200 && this.responseText==='in stock'){",
     "document.getElementById('stock').className='available';",
     "queueMicrotask(()=>tea.className='served')}};",
-    "xhr.onerror=function(){if(this.status===0)tea.className='unavailable'};xhr.send()})</script>",
+    "xhr.onerror=function(){if(this.status===0)tea.className='unavailable'};xhr.send()});",
+    "},{once:true})</script>",
 );
 
 struct Browser(Child);
@@ -137,6 +141,7 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
     let completed = rx.recv_timeout(Duration::from_secs(3))?;
     let request_id = text(field(&completed, "requestId")?)?;
     assert_eq!(tab.response_body(request_id, 4096).await?, MENU.as_bytes());
+    assert_eq!(text(&tab.evaluate("readiness").await?)?, "loadinginteractivecomplete");
     assert_eq!(text(&tab.evaluate("document.getElementById('tea').className").await?)?, "open");
     Ok(tab)
 }

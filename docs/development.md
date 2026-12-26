@@ -130,15 +130,17 @@ handles, stack traces and accurate exception locations are pending.
 `Emulation.setDeviceMetricsOverride` supports desktop dimensions at
 scale one, up to 2097152 pixels. The default is 800 by 600.
 
-The document starts in `loading`. After parsing, its `readyState`
-changes to `complete` and it dispatches `readystatechange`.
+The document starts in `loading`. After parsing, `readyState` reaches
+`interactive`, then `complete`. Both changes dispatch `readystatechange`.
+The document fires `DOMContentLoaded` at interactive and the window
+fires `load` at complete. Waiting for asynchronous scripts remains open.
 `Input.dispatchMouseEvent` accepts mouse moves and left-button presses
 and releases in viewport CSS pixels. The page hit-tests its current
-block layout for each event. Set a positive `clickCount` on the press
+block and inline fragments for each event. Set a positive `clickCount` on the press
 to send a click on release. A count of two also sends `dblclick`.
 DOM listeners and queued jobs run in the page's own realm. These
-events grant no permissions. Inline targets, dragging, wheel input,
-default actions and full load-event ordering remain open.
+events grant no permissions. Dragging, wheel input, default actions
+and full load-event ordering remain open.
 
 The DOM inspector reads the page tree without evaluating script.
 `DOM.getDocument` assigns fresh node IDs to one attachment and defaults
@@ -153,12 +155,16 @@ Committing a replacement invalidates both frontend and backend IDs and
 sends `DOM.documentUpdated` to active attachments. `DOM.disable`
 discards the attachment's bindings and subscription.
 
-For a supported block layout, `DOM.getBoxModel` returns four CSS
-rectangles measured with the same font as the screenshot.
-`DOM.getContentQuads` returns a border quad for a visible block and
-an empty list for a hidden one. `DOM.getNodeForLocation` reports the
-topmost block intersecting the requested CSS pixel. It can return a
-backend ID before `DOM.getDocument` binds any nodes.
+For supported layout, `DOM.getBoxModel` returns four CSS rectangles
+measured with the same font as the screenshot. A wrapped inline element
+has one bounding box. `DOM.getContentQuads` returns its individual line
+rectangles, one border quad for a visible block or no quads for a hidden
+element. Hydrogen also splits adjacent text nodes and explicit breaks
+within an inline line and skips collapsed spaces. Those differences
+remain open. `DOM.getNodeForLocation` asks the page for the topmost
+element intersecting a CSS pixel. Gaps between inline fragments pass
+through to the underlying element. The result can include a backend ID
+before `DOM.getDocument` binds any nodes.
 `Page.getLayoutMetrics` reports the unscrolled desktop viewport.
 `DOM.scrollIntoViewIfNeeded` succeeds for a fully visible element.
 Scroll offsets, partial scroll targets and overflowing pages remain open.
@@ -168,7 +174,7 @@ use the document's preorder indices internally. Adding structural edits
 requires stable page identifiers and change notifications.
 `Memory.getDOMCounters` reads the document's node and listener counts
 directly from the page process. The node count includes whitespace.
-The listener count tracks registrations on the document and its nodes
+The listener count tracks registrations on the window, document and its nodes
 through removal and one-shot dispatch. Event handler attributes remain
 unsupported.
 
@@ -210,7 +216,9 @@ agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
 
 The Rust crawler attaches to the browser's local WebSocket with passive
 instrumentation. It waits for document readiness on ten local menu
-tabs and verifies the document bytes in each. The crawler calls
+tabs and verifies the document bytes and all three readiness states.
+The menu installs its click handler at `DOMContentLoaded`.
+The crawler calls
 `human_click` on the first tab. Its click listener changes the display
 and requests stock. The server requires the menu's path-scoped HttpOnly
 cookie on this request. It holds the reply until the crawler

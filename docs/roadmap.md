@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `6e0fd15`, including the shared shaping and raster libraries. Filtered
+  `fb4bce6`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -49,20 +49,21 @@ This is the single plan for this repository: all current and future work, and th
   3000-level live DOM, query scoped selectors and retrieve attributes
   and HTML. The page counts nodes and live listener registrations
   directly. Node IDs are scoped to one attachment and expire on reload.
-  Clients can retrieve block geometry and hit-test a CSS pixel before
-  or after attaching the DOM inspector. Mouse moves and primary clicks
-  now reach the hit-tested block and drain the page's queued jobs.
+  Clients can inspect blocks and wrapped inline fragments before or
+  after attaching the DOM inspector. Mouse events and location queries
+  use the same fragments. The window receives readiness and mouse
+  events. Listener callbacks and microtasks run in the page realm.
   Document loads, same-origin subresources and XHR share a bounded
   in-memory cookie jar across tabs. Each redirect selects again.
   Network and Storage commands inspect and edit the same jar. Changes
   made during a Fetch pause apply when the request resumes.
   Continue with scrolling, HTTP/2 connection reuse, document cookies,
   persistent storage, cache, isolated worlds, command-line bindings,
-  inline geometry and font fallback.
+  text-node quads, exact wrapping thresholds and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
-  completed the local menu journey in three release runs. It waited for
-  readiness and clicked a block. It checked a delayed stock request,
+  completed the local menu journey in repeated release runs. It checked
+  all three readiness states and clicked a block. It checked a delayed stock request,
   both response bodies, path-scoped HttpOnly cookies, live HTML,
   three distinct PNGs, nine other tabs,
   a blocked redirect, cancellation on replacement, cleanup and reconnect.

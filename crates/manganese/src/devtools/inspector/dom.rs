@@ -335,7 +335,7 @@ impl Tab {
                 return Ok("{}".into());
             }
             Command::Counters => {
-                let (nodes, listeners) = self.page.counters()?;
+                let crate::browser::Counters { nodes, listeners } = self.page.counters()?;
                 return Ok(format!(r#"{{"documents":1,"nodes":{nodes},"jsEventListeners":{listeners}}}"#));
             }
             Command::Document => {
@@ -397,8 +397,7 @@ impl Tab {
                 Ok(format!(r#"{{"outerHTML":{}}}"#, quote(&html)))
             }
             Inspection::Geometry(query) => {
-                let models = self.page.boxes(self.width, self.height, &tree.nodes)?;
-                tree.geometry(session, query, params, &models, self.width, self.height)
+                tree.geometry(session, query, params, &mut self.page, self.width, self.height)
             }
         }
     }
