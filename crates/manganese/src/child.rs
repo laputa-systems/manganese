@@ -70,14 +70,14 @@ impl Worker {
         Ok(Self { socket, child, role })
     }
 
-    pub fn finish(mut self, deadline: Instant) -> io::Result<()> {
+    pub async fn finish(mut self, deadline: Instant) -> io::Result<()> {
         loop {
             interrupt::checkpoint()?;
             if let Some(status) = self.child.try_wait()? {
                 return if status.success() { Ok(()) } else { Err(io::Error::other(format!("{} exited with {status}", self.role))) };
             }
             if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
-            std::thread::sleep(Duration::from_millis(1));
+            smol::Timer::after(Duration::from_millis(1)).await;
         }
     }
 }

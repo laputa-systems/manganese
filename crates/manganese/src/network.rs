@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use http1::request_url::RequestUrl;
 use http1::response_headers::HttpResponseHeaders;
-use rustix::event::PollFlags;
 use url_parser::Url;
 use web_protocol::{MAX_HTML, MAX_PATH, MAX_RESOURCE};
 
@@ -82,31 +81,27 @@ async fn connect(url: &RequestUrl, deadline: Instant, closed: &impl Fn() -> bool
     Err(io::Error::new(failure, reason))
 }
 
-fn attempt(
+async fn attempt(
     url: &Url, kind: Kind, source: Option<&Url>, deadline: Instant, closed: &impl Fn() -> bool,
     navigation: Option<&mut Navigation<'_>>,
 ) -> io::Result<Response> {
     let parsed = policy(url, source)?;
     checkpoint(deadline, closed)?;
-    if let Some(nav) = navigation && let Some(response) = nav.intercept(url, &parsed, deadline, closed)? {
+    if let Some(nav) = navigation && let Some(response) = nav.intercept(url, &parsed).await? {
         return Ok(response);
     }
     checkpoint(deadline, closed)?;
-    let stream = smol::block_on(smol::future::or(connect(&parsed, deadline, closed), async {
-        loop {
-            smol::Timer::after(Duration::from_millis(25)).await;
-            checkpoint(deadline, closed)?;
-        }
-    }))?;
+    let stream = connect(&parsed, deadline, closed).await?;
     checkpoint(deadline, closed)?;
     let worker = Worker::spawn(Role::Network(stream))?;
     let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
     let request = Request { kind, url: url.as_str().to_owned(), referer };
-    interrupt::wait(&worker.socket, PollFlags::OUT, Some(deadline), closed)?;
-    wire::start(&worker.socket, &request)?;
-    interrupt::wait(&worker.socket, PollFlags::IN, Some(deadline), closed)?;
-    let response = wire::response(&worker.socket, kind, parsed.is_cryptographic());
-    worker.finish(deadline)?;
+    let response = {
+        let socket = smol::Async::new_nonblocking(&worker.socket)?;
+        socket.write_with(|fd| wire::start(fd, &request)).await?;
+        socket.read_with(|fd| wire::response(fd, kind, parsed.is_cryptographic())).await
+    };
+    worker.finish(deadline).await?;
     response
 }
 
@@ -159,12 +154,26 @@ pub struct Load {
     pub chain: Option<Vec<Vec<u8>>>,
 }
 
-fn load(
-    mut url: Url, kind: Kind, source: Option<&Url>, deadline: Instant, closed: impl Fn() -> bool,
+async fn load(
+    url: Url, kind: Kind, source: Option<&Url>, deadline: Instant, closed: impl Fn() -> bool,
+    navigation: Option<&mut Navigation<'_>>,
+) -> io::Result<Load> {
+    let canceled = async {
+        loop {
+            checkpoint(deadline, &closed)?;
+            smol::Timer::after(Duration::from_millis(25)).await;
+        }
+    };
+    smol::future::or(redirects(url, kind, source, deadline, &closed, navigation), canceled).await
+}
+
+async fn redirects(
+    mut url: Url, kind: Kind, source: Option<&Url>, deadline: Instant, closed: &impl Fn() -> bool,
     mut navigation: Option<&mut Navigation<'_>>,
 ) -> io::Result<Load> {
     for _ in 0..=16 {
-        let response = attempt(&url, kind, source, deadline, &closed, navigation.as_deref_mut())?;
+        let response = attempt(&url, kind, source, deadline, closed, navigation.as_deref_mut()).await?;
+        checkpoint(deadline, closed)?;
         delivery(&response.head, kind)?;
         if !http1::redirect::is_redirect_status(response.head.response_code()) {
             str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
@@ -190,7 +199,7 @@ fn load(
 
 pub fn document(url: &str, navigation: &mut Navigation<'_>, closed: impl Fn() -> bool) -> io::Result<Load> {
     let parsed = Url::parse(url).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "net::ERR_INVALID_URL"))?;
-    load(parsed, Kind::Document, None, Instant::now() + Duration::from_secs(15), closed, Some(navigation))
+    smol::block_on(load(parsed, Kind::Document, None, Instant::now() + Duration::from_secs(15), closed, Some(navigation)))
         .inspect_err(|error| navigation.failed(error))
 }
 
@@ -202,7 +211,7 @@ pub fn resource(
         web_protocol::Destination::Style => Kind::Style,
     };
     let url = base.join(reference).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let resource = load(url, kind, Some(base), deadline, closed, None)?;
+    let resource = smol::block_on(load(url, kind, Some(base), deadline, closed, None))?;
     Ok((resource.url.path().into(), resource.body))
 }
 

@@ -55,7 +55,7 @@ impl Process {
 
     fn stop(mut self) -> io::Result<()> {
         self.call(ToPage::Stop { id: self.next }, None)?;
-        self.worker.finish(Instant::now() + TIMEOUT)
+        smol::block_on(self.worker.finish(Instant::now() + TIMEOUT))
     }
 }
 

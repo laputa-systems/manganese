@@ -1,5 +1,5 @@
 use std::io;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use devtools_endpoint::endpoint::{DocumentCapture, DocumentDecision, DocumentRequest, EventPublisher,
     FulfilledDocument, monotonic_timestamp};
@@ -11,7 +11,7 @@ use http1::response_headers::{HttpResponseHeaders, is_cookie_response_header};
 use url_parser::{Position, Url};
 use web_protocol::MAX_HTML;
 
-use super::{Kind, Response, checkpoint, transport};
+use super::{Kind, Response, transport};
 
 pub struct Navigation<'a> {
     events: &'a EventPublisher,
@@ -92,9 +92,7 @@ impl<'a> Navigation<'a> {
         self.events.publish(&Session::Page(self.frame.to_owned()), &event);
     }
 
-    pub(super) fn intercept(
-        &mut self, url: &Url, parsed: &RequestUrl, deadline: Instant, closed: &impl Fn() -> bool,
-    ) -> io::Result<Option<Response>> {
+    pub(super) async fn intercept(&mut self, url: &Url, parsed: &RequestUrl) -> io::Result<Option<Response>> {
         let fields = transport::headers(Kind::Document, parsed);
         let fields: Vec<_> = fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs_f64();
@@ -107,15 +105,7 @@ impl<'a> Navigation<'a> {
             r#""loaderId":"{}","frameId":"{}","type":"Document","documentURL":{quoted},"wallTime":{wall},"request":{{"url":{quoted},"method":"GET","headers":{},"initialPriority":"VeryHigh","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{{"type":"other"}},"redirectHasExtraInfo":false{redirect}"#,
             self.loader, self.frame, headers(&fields)
         ));
-        let action = smol::block_on(smol::future::or(
-            async { io::Result::Ok(self.events.pause_document_request(request).await) },
-            async {
-                loop {
-                    smol::Timer::after(Duration::from_millis(25)).await;
-                    checkpoint(deadline, closed)?;
-                }
-            }
-        ))?;
+        let action = self.events.pause_document_request(request).await;
         match action {
             DocumentDecision::Fulfill(input) => fulfill(input).map(Some),
             DocumentDecision::Fail(code) => Err(rejected(code)),
