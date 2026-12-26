@@ -12,12 +12,15 @@ use crate::packet;
 
 struct Resources<'a> {
     socket: &'a io::Stdin,
+    address: &'a str,
     id: NonZeroU64,
     serial: NonZeroU32,
 }
 
 impl Host for Resources<'_> {
     type Bytes = Vec<u8>;
+
+    fn document_address(&self) -> Option<&str> { Some(self.address) }
 
     fn cookie_hooks(&self) -> Option<web_page::CookieHooks> { Some(cookies::HOOKS) }
 
@@ -127,6 +130,7 @@ pub fn run() -> io::Result<()> {
         .map_err(|_| io::Error::other("invalid default font"))?;
     let mut page: Option<Page<'_>> = None;
     let mut initial = None;
+    let mut address = None;
     let mut last = 0;
     let mut pending = BTreeMap::new();
     let mut preloads = Vec::new();
@@ -153,7 +157,14 @@ pub fn run() -> io::Result<()> {
                 packet::reply(&socket, &FromPage::IdentitySet { id }, None)?;
                 continue;
             }
-            ToPage::Preload { .. } if page.is_none() => {
+            ToPage::SetAddress { .. } if page.is_none() && address.is_none() && initial.is_some() => {
+                let bytes = data.ok_or(io::ErrorKind::InvalidData)?;
+                let url = request.address_text(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+                address = Some(url.to_owned());
+                packet::reply(&socket, &FromPage::AddressSet { id }, None)?;
+                continue;
+            }
+            ToPage::Preload { .. } if page.is_none() && address.is_some() => {
                 let source = data.ok_or(io::ErrorKind::InvalidData)?;
                 if preloads.len() == web_protocol::MAX_PRELOADS || source.len() > remaining {
                     Failure::Limit
@@ -166,7 +177,8 @@ pub fn run() -> io::Result<()> {
             }
             ToPage::Commit { path, .. } if page.is_none() => {
                 let html = data.ok_or(io::ErrorKind::InvalidData)?;
-                let mut resources = Resources { socket: &socket, id, serial: NonZeroU32::MIN };
+                let address = address.take().ok_or(io::ErrorKind::InvalidData)?;
+                let mut resources = Resources { socket: &socket, address: &address, id, serial: NonZeroU32::MIN };
                 let scripts = std::mem::take(&mut preloads);
                 let sources: Vec<_> = scripts.iter().map(Vec::as_slice).collect();
                 let initial = initial.take().ok_or(io::ErrorKind::InvalidData)?;

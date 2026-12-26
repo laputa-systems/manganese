@@ -191,9 +191,11 @@ impl Browser {
             target.base = Some(document);
             (url, path, load.body, load.chain)
         } else {
-            (requested.into(), "/".into(), crate::resources::document(requested).map_err(str::to_owned)?, None)
+            let body = crate::resources::document(requested).map_err(str::to_owned)?;
+            let url = url_parser::Url::parse(requested).map_err(|_| "net::ERR_INVALID_URL".to_owned())?;
+            (url.as_str().to_owned(), "/".into(), body, None)
         };
-        let (mut page, _) = Page::load(path, &html, Some((target, identity.navigator)), &scripts)
+        let (mut page, _) = Page::load(&url, path, &html, Some((target, identity.navigator)), &scripts)
             .map_err(|error| error.to_string())?;
         let ready = monotonic_timestamp();
         let title = page.title().map_err(|error| error.to_string())?;

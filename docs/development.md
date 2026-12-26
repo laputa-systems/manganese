@@ -138,6 +138,14 @@ title or, when empty, the URL. The endpoint installs the renderer,
 title, history and loader under the same lock. A late load event for a
 replaced loader has no effect.
 
+The browser sends the final serialized URL, including any inherited
+fragment, before the first document-start script. `window.location` and
+`document.location` expose the same object. Its `href` and string value
+agree with `document.URL` and `document.documentURI`. Standard input
+uses `about:blank`. Location assignment and script navigation are
+unsupported. The browser resolves requests and selects the storage
+origin independently of values reported by page scripts.
+
 The browser product is Manganese and the JavaScript engine is Vanadium.
 `Browser.getVersion` reports the same default Linux headless user agent
 as the HTTP workers. The page sees this value in `navigator.userAgent`

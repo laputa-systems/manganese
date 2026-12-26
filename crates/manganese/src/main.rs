@@ -29,7 +29,7 @@ fn run(command: Command) -> io::Result<()> {
         Command::Version => cli::version().into_bytes(),
         Command::DumpDom | Command::Screenshot => {
             let html = interrupt::document()?;
-            let (mut page, dom) = browser::Page::load("/".to_owned(), &html, None, &[])?;
+            let (mut page, dom) = browser::Page::load(cli::BLANK, "/".to_owned(), &html, None, &[])?;
             if page.take_request()?.is_some() {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "network requests need a live page"));
             }

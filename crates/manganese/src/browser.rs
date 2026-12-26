@@ -139,7 +139,7 @@ impl Page {
     }
 
     pub fn load(
-        path: String, html: &[u8], target: Option<(Target, Identity)>, scripts: &[String],
+        address: &str, path: String, html: &[u8], target: Option<(Target, Identity)>, scripts: &[String],
     ) -> io::Result<(Self, String)> {
         if html.len() > web_protocol::MAX_HTML { return Err(io::ErrorKind::InvalidInput.into()); }
         if scripts.len() > web_protocol::MAX_PRELOADS {
@@ -151,6 +151,12 @@ impl Page {
         };
         let mut process = Process::spawn(target)?;
         process.set_identity(navigator)?;
+        let bytes = u32::try_from(address.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let message = ToPage::SetAddress { id: process.next, bytes };
+        message.address_text(address.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let (FromPage::AddressSet { .. }, _) = process.call(message, Some(address.as_bytes()))? else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
         let mut remaining = web_protocol::MAX_SCRIPT;
         for script in scripts {
             let units = script.encode_utf16().collect::<Vec<_>>();

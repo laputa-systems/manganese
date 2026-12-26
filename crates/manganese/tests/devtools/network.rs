@@ -183,11 +183,11 @@ fn redirects_commit_final_origin_and_load_classic_script_and_style() {
         let (socket, next) = request(&listener);
         assert!(next.starts_with("GET /a/index?ok HTTP/1.1\r\n"), "{next}");
         reply(socket, "200 OK\r\nContent-Type: text/html; charset=UTF-8",
-            "<!doctype html><link rel=stylesheet href=theme.css><body><script>var result='a'</script>\
+            "<!doctype html><link rel=stylesheet href=theme.css><body><script>var result='a',inline=document.URL</script>\
              <script src=script.js></script><script>result+='c'</script></body>");
         for (path, dest, mime, body) in [
             ("theme.css", "style", "text/css", "body{background:lime}"),
-            ("script.js", "script", "text/javascript", "result+='b'"),
+            ("script.js", "script", "text/javascript", "result+='b';var externalHref=location.href"),
         ] {
             let (socket, sub) = request(&listener);
             assert!(sub.starts_with(&format!("GET /a/{path} HTTP/1.1\r\n")), "{sub}");
@@ -199,6 +199,8 @@ fn redirects_commit_final_origin_and_load_classic_script_and_style() {
         let mut client = Client::open();
         let session = &client.initial();
         client.call(session, "Runtime.enable", json!({}));
+        assert_eq!(client.eval(session, "document.URL")["value"], "about:blank");
+        client.call(session, super::ADD, json!({"source":"var held=window.location,early=held.href"}));
         let result = client.call(session, "Page.navigate", json!({"url":format!("{origin}/entry?q=1#here")}));
         assert!(result["loaderId"].is_string(), "{result}");
         let frame = &client.call(session, "Page.getFrameTree", json!({}))["frameTree"]["frame"];
@@ -210,6 +212,17 @@ fn redirects_commit_final_origin_and_load_classic_script_and_style() {
         assert!(client.events.iter().any(|event| event["method"] == "Runtime.executionContextCreated"
             && event["params"]["context"]["origin"] == origin));
         assert_eq!(client.eval(session, "result")["value"], "abc");
+        client.call(session, "HeapProfiler.collectGarbage", json!({}));
+        let address = format!("{origin}/a/index?ok#here");
+        for expression in ["early", "inline", "externalHref", "String(document.location)", "location.href", "document.documentURI"] {
+            assert_eq!(client.eval(session, expression)["value"], address, "{expression}");
+        }
+        assert_eq!(client.eval(session, "held===location && location===document.location")["value"], true);
+        let next = "data:text/html,<title>Next</title>#data";
+        let result = client.call(session, "Page.navigate", json!({"url":next}));
+        assert!(result["loaderId"].is_string(), "{result}");
+        assert_eq!(client.eval(session, "early")["value"], next);
+        assert_eq!(client.eval(session, "document.URL===early && typeof externalHref==='undefined'")["value"], true);
         client.close();
     });
 }
