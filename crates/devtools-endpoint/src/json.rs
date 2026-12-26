@@ -107,7 +107,8 @@ pub fn protocol_string(value: &str, out: &mut String) {
     protocol_units(value.encode_utf16(), out);
 }
 
-pub(crate) fn protocol_utf16(value: &[u16], out: &mut String) {
+/// Append a protocol JSON string without replacing lone UTF-16 surrogates.
+pub fn protocol_utf16(value: &[u16], out: &mut String) {
     protocol_units(value.iter().copied(), out);
 }
 

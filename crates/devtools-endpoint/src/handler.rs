@@ -555,7 +555,7 @@ impl Handler {
 
     fn admit_target(&self, registry: &mut Registry, target: &Target) -> bool {
         if let Some(sender) = &self.navigation
-            && (target.url.starts_with("http://") || target.url.starts_with("https://"))
+            && sender.needs_navigation(&target.url)
         {
             let command = NavigationCommand { target_id: target.id.clone(), kind: crate::registry::NavigationKind::Initial(target.history.entries[target.history.current].id),
                 reload_script: None,

@@ -15,7 +15,7 @@ triple=x86_64-unknown-linux-musl
 case "$1" in
     native) mode=debug; set -- ;;
     native-release) mode=release; set -- --release ;;
-    native-test) exec cargo test --locked --offline --target "$triple" -p manganese -p sandbox ;;
+    native-test) exec cargo test --locked --offline --target "$triple" -p manganese -p sandbox -p devtools-endpoint ;;
     *) exit 2 ;;
 esac
 cargo build --locked --offline --target "$triple" -p manganese "$@"

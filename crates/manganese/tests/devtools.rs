@@ -1,0 +1,326 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+struct Browser(Child);
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() { eprintln!("browser cleanup: {error}"); }
+        if let Err(error) = self.0.wait() { eprintln!("browser wait: {error}"); }
+    }
+}
+
+struct Client {
+    browser: Browser,
+    address: String,
+    socket: BufReader<TcpStream>,
+    next: i32,
+    events: Vec<Value>,
+}
+
+impl Client {
+    fn open() -> Self {
+        let mut browser = Browser(Command::new(env!("CARGO_BIN_EXE_manganese"))
+            .args(["--headless", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port", "0", "about:blank"])
+            .stdin(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap());
+        let mut line = String::new();
+        BufReader::new(browser.0.stderr.as_mut().unwrap()).read_line(&mut line).unwrap();
+        let url = line.trim().strip_prefix("DevTools listening on ws://").unwrap_or_else(|| panic!("{line}"));
+        let socket = Self::connect(url);
+        Self { browser, address: url.to_owned(), socket, next: 1, events: Vec::new() }
+    }
+
+    fn connect(url: &str) -> BufReader<TcpStream> {
+        let (authority, path) = url.split_once('/').unwrap();
+        assert!(authority.starts_with("127.0.0.1:"));
+        let mut stream = TcpStream::connect(authority).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(6))).unwrap();
+        write!(stream, "GET /{path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+        let mut socket = BufReader::new(stream);
+        let mut header = String::new();
+        while !header.ends_with("\r\n\r\n") {
+            assert_ne!(socket.read_line(&mut header).unwrap(), 0);
+        }
+        assert!(header.starts_with("HTTP/1.1 101"), "{header}");
+        socket
+    }
+
+    fn send(&mut self, payload: &[u8]) {
+        let mut frame = vec![0x81];
+        match payload.len() {
+            len @ 0..126 => frame.push(0x80 | len as u8),
+            len @ 126..=65535 => {
+                frame.push(0xfe);
+                frame.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            len => {
+                frame.push(0xff);
+                frame.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+        }
+        let mask = [0x31, 0x54, 0x41, 0x59];
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
+        self.socket.get_mut().write_all(&frame).unwrap();
+    }
+
+    fn bytes<const N: usize>(&mut self) -> [u8; N] {
+        let mut data = [0; N];
+        self.socket.read_exact(&mut data).unwrap();
+        data
+    }
+
+    fn receive(&mut self) -> Vec<u8> {
+        let [opcode, length] = self.bytes();
+        assert_eq!(opcode, 0x81);
+        let size = match length {
+            126 => usize::from(u16::from_be_bytes(self.bytes())),
+            127 => usize::try_from(u64::from_be_bytes(self.bytes())).unwrap(),
+            other => usize::from(other),
+        };
+        assert!(size < 64 << 20);
+        let mut payload = vec![0; size];
+        self.socket.read_exact(&mut payload).unwrap();
+        payload
+    }
+
+    fn request(&mut self, session: &str, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        let mut message = json!({"id":id,"method":method,"params":params});
+        if !session.is_empty() { message["sessionId"] = json!(session); }
+        self.send(&serde_json::to_vec(&message).unwrap());
+        loop {
+            let reply: Value = serde_json::from_slice(&self.receive()).unwrap();
+            if reply["id"] == id {
+                if !session.is_empty() { assert_eq!(reply["sessionId"], session); }
+                return reply;
+            }
+            assert!(reply["method"].is_string(), "{reply}");
+            self.events.push(reply);
+        }
+    }
+
+    fn call(&mut self, session: &str, method: &str, params: Value) -> Value {
+        let mut response = self.request(session, method, params);
+        assert!(response["result"].is_object(), "{method}: {response}");
+        response["result"].take()
+    }
+
+    fn attach(&mut self, target: &Value) -> String {
+        let result = self.call("", "Target.attachToTarget", json!({"targetId":target,"flatten":true}));
+        result["sessionId"].as_str().unwrap().to_owned()
+    }
+
+    fn initial(&mut self) -> String {
+        let targets = self.call("", "Target.getTargets", json!({}));
+        let targets = targets["targetInfos"].as_array().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0]["url"], "about:blank");
+        self.attach(&targets[0]["targetId"])
+    }
+
+    fn eval(&mut self, session: &str, expression: &str) -> Value {
+        let mut result = self.call(session, "Runtime.evaluate", json!({"expression":expression,"returnByValue":true}));
+        assert!(result.get("exceptionDetails").is_none(), "{expression}: {result}");
+        result["result"].take()
+    }
+
+    fn close(mut self) {
+        self.call("", "Browser.close", json!({}));
+        let end = Instant::now() + Duration::from_secs(3);
+        while self.browser.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "Browser.close did not stop browser");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(self.browser.0.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn page_identity_jobs_and_primitives_survive_across_commands() {
+    let mut client = Client::open();
+    let version = client.call("", "Browser.getVersion", json!({}));
+    client.call("", "Target.setDiscoverTargets", json!({"discover":true}));
+    assert_eq!(version["jsVersion"], "Vanadium");
+    assert_eq!(version["product"], concat!("Manganese/", env!("CARGO_PKG_VERSION")));
+    let session = &client.initial();
+    client.call(session, "Runtime.enable", json!({}));
+    let context = client.events.iter().find(|e| e["method"] == "Runtime.executionContextCreated").unwrap();
+    let initial_id = context["params"]["context"]["id"].clone();
+    assert!(initial_id.is_number());
+    assert_eq!(client.eval(session, "let x=39; queueMicrotask(()=> x+=3); void 0"), json!({"type":"undefined"}));
+    assert_eq!(client.eval(session, "x")["value"], 42);
+    assert_eq!(client.eval(session, "null")["subtype"], "null");
+    assert_eq!(client.eval(session, "this===window && globalThis===window")["value"], true);
+    assert_eq!(client.eval(session, r#"'a\u0000💎'"#)["value"], "a\0💎");
+    for source in ["-0", "NaN", "Infinity", "-Infinity"] {
+        assert_eq!(client.eval(session, source)["unserializableValue"], source);
+    }
+    let err = client.call(session, "Runtime.evaluate", json!({"expression":"throw 7"}));
+    assert_eq!(err["exceptionDetails"]["executionContextId"], initial_id);
+    assert_eq!(err["result"]["value"], 7);
+    assert_eq!(err["result"], err["exceptionDetails"]["exception"]);
+    let other = client.call(session, "Runtime.evaluate", json!({"expression":"throw 'a💎'"}));
+    assert_eq!(other["result"]["value"], "a💎");
+    assert_ne!(err["exceptionDetails"]["exceptionId"], other["exceptionDetails"]["exceptionId"]);
+    let syntax = client.call(session, "Runtime.evaluate", json!({"expression":"let ="}));
+    assert_eq!(syntax["exceptionDetails"]["text"], "Uncaught");
+    assert_eq!(syntax["result"], json!({"type":"undefined"}));
+    assert_eq!(client.eval(session, "x")["value"], 42);
+    let nav = client.call(session, "Page.navigate", json!({"url":"data:text/html,<title>Example</title><div id=box>ok</div>"}));
+    assert!(nav["loaderId"].is_string(), "{nav}");
+    assert_eq!(client.eval(session, "typeof x")["value"], "undefined");
+    assert_eq!(client.eval(session, "document.getElementById('box').textContent")["value"], "ok");
+    assert_eq!(client.eval(session, "document.title")["value"], "Example");
+    assert!(client.events.iter().any(|event| event["method"] == "Runtime.executionContextsCleared"));
+    let stale = client.request(session, "Runtime.evaluate", json!({"expression":"1","contextId":initial_id}));
+    assert_eq!(stale["error"]["code"], -32000);
+    let nav = client.call(session, "Page.navigate", json!({
+        "url":"data:text/html,<title>Actual</title><script>let reads = 0; Object.defineProperty(document, 'title', {get() { reads++; return 'Fake' }})</script>"
+    }));
+    assert!(nav["loaderId"].is_string(), "{nav}");
+    assert_eq!(client.eval(session, "reads")["value"], 0);
+    assert_eq!(client.eval(session, "document.title")["value"], "Fake");
+    assert_eq!(client.eval(session, "reads")["value"], 1);
+    let targets = client.call("", "Target.getTargets", json!({}));
+    assert_eq!(targets["targetInfos"][0]["title"], "Actual");
+    assert!(client.events.iter().any(|event| event["method"] == "Target.targetInfoChanged"
+        && event["params"]["targetInfo"]["title"] == "Actual"));
+    client.close();
+}
+
+#[test]
+fn independent_targets_keep_their_realms_and_paint_the_live_tree() {
+    let mut client = Client::open();
+    let first = &client.initial();
+    assert_eq!(client.eval(first, "let value=42; value")["value"], 42);
+    let created = client.call("", "Target.createTarget", json!({"url":"about:blank"}));
+    let second = &client.attach(&created["targetId"]);
+    let html = format!(concat!(
+        "<style>body{{margin:0}}.lit{{background:red}}</style>",
+        "<div id=box style='height:4px;{}'></div><script>",
+        "let value = document.getElementById('box'); value.className = 'lit'",
+        "</script>"
+    ), " ".repeat(300_000));
+    let url = format!("data:text/html;base64,{}", base64::engine::general_purpose::STANDARD.encode(&html));
+    client.call(second, "Emulation.setDeviceMetricsOverride", json!({
+        "width":8,"height":4,"mobile":false,"deviceScaleFactor":1
+    }));
+    let navigation = client.call(second, "Page.navigate", json!({"url":url}));
+    assert!(navigation["loaderId"].is_string(), "{navigation}");
+    assert_eq!(client.eval(second, "value === document.getElementById('box')")["value"], true);
+    let red = client.call(second, "Page.captureScreenshot", json!({"format":"png"}));
+    assert_eq!(red, client.call(second, "Page.captureScreenshot", json!({})));
+    assert_eq!(client.eval(second, "value.className=''")["value"], "");
+    let white = client.call(second, "Page.captureScreenshot", json!({}));
+    assert_ne!(red["data"], white["data"]);
+    assert_eq!(client.eval(first, "value")["value"], 42);
+    assert_eq!(client.call("", "Target.closeTarget", json!({"targetId":created["targetId"]}))["success"], true);
+    assert_eq!(client.eval(first, "value")["value"], 42);
+    client.close();
+}
+
+fn busy_page(client: &mut Client, session: &str) -> u32 {
+    use std::fs;
+    let browser = client.browser.0.id();
+    let children = fs::read_to_string(format!("/proc/{browser}/task/{browser}/children")).unwrap();
+    let page: u32 = children.trim().parse().unwrap();
+    let tasks = fs::read_dir(format!("/proc/{page}/task")).unwrap();
+    let mut threads = 0;
+    for thread in tasks {
+        let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+        assert!(status.lines().any(|line| line == "Seccomp:\t2"));
+        assert!(status.lines().any(|line| line == "NoNewPrivs:\t1"));
+        threads += 1;
+    }
+    assert_eq!(threads, 2);
+    let ticks = || {
+        let stat = fs::read_to_string(format!("/proc/{page}/stat")).unwrap();
+        stat.rsplit_once(')').unwrap().1.split_whitespace().nth(11).unwrap().parse::<u64>().unwrap()
+    };
+    let before = ticks();
+    client.send(&serde_json::to_vec(&json!({
+        "id":client.next, "method":"Runtime.evaluate", "sessionId":session,
+        "params":{"expression":"while (true) {}"}
+    })).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while ticks() <= before + 2 {
+        assert!(Instant::now() < deadline, "page did not enter the loop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    page
+}
+
+#[test]
+fn browser_close_preempts_a_busy_page_from_another_connection() {
+    let mut client = Client::open();
+    let session = client.initial();
+    let page = busy_page(&mut client, &session);
+    let control = Client::connect(&client.address);
+    let _busy_connection = std::mem::replace(&mut client.socket, control);
+    client.close();
+    assert_eq!(std::fs::metadata(format!("/proc/{page}")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn interrupt_a_busy_page_and_reap_both_filtered_threads() {
+    use std::fs;
+    use std::os::unix::process::ExitStatusExt;
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let mut client = Client::open();
+    let session = client.initial();
+    let browser = client.browser.0.id();
+    let page = busy_page(&mut client, &session);
+    kill_process(Pid::from_raw(browser as i32).unwrap(), Signal::INT).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while client.browser.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "browser did not handle interrupt");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(client.browser.0.wait().unwrap().signal(), Some(libc::SIGINT));
+    assert_eq!(fs::metadata(format!("/proc/{page}")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn navigation_changes_the_frame_and_screenshot_and_failure_keeps_the_page() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    client.call(session, "Page.enable", json!({}));
+    client.call(session, "Emulation.setDeviceMetricsOverride", json!({
+        "width":64, "height":24, "deviceScaleFactor":1, "mobile":false
+    }));
+    let html = "<!doctype html><style>body{margin:0}div{width:37px;height:16px;background:lime}</style><div id=t></div>";
+    let url = format!("data:text/html;base64,{}", base64::engine::general_purpose::STANDARD.encode(html));
+    let nav = client.call(session, "Page.navigate", json!({"url":url}));
+    let tree = client.call(session, "Page.getFrameTree", json!({}));
+    assert_eq!(tree["frameTree"]["frame"]["url"], url);
+    let targets = client.call("", "Target.getTargets", json!({}));
+    assert_eq!(targets["targetInfos"][0]["title"], url);
+    assert_eq!(tree["frameTree"]["frame"]["loaderId"], nav["loaderId"]);
+    assert!(client.events.iter().any(|event| event["method"] == "Page.loadEventFired"));
+    let error = client.call(session, "Page.navigate", json!({"url":"file:///etc/passwd"}));
+    assert!(error["errorText"].is_string());
+    assert_eq!(client.eval(session, "document.getElementById('t').id")["value"], "t");
+    let capture = client.call(session, "Page.captureScreenshot", json!({}));
+    let png = base64::engine::general_purpose::STANDARD.decode(capture["data"].as_str().unwrap()).unwrap();
+    let mut decoder = img_png::Decoder::new(1 << 20);
+    decoder.push(&png).unwrap();
+    decoder.finish();
+    let img_png::Event::Header(info) = decoder.next_event().unwrap() else { panic!("missing header") };
+    assert_eq!((info.width, info.height), (64, 24));
+    for y in 0..24 {
+        let img_png::Event::Row { data, .. } = decoder.next_event().unwrap() else { panic!("missing row {y}") };
+        for (x, pixel) in data.chunks_exact(4).enumerate() {
+            assert_eq!(pixel, if x < 37 && y < 16 { [0, 255, 0, 255] } else { [255; 4] }, "{x},{y}");
+        }
+    }
+    client.close();
+}

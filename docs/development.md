@@ -53,15 +53,60 @@ Standard output carries one complete DOM serialization or one 800 by 600
 PNG. Invalid arguments exit 2. Unsupported features exit 3. Other failures
 exit 1. After an interrupt the browser stops its page and re-raises the
 signal. Discard partial output and repeat the invocation.
-The first version handles blocks with inline or embedded styles. It
-cannot run page scripts, load external resources, lay out visible text
-or paint scrollbars.
+The native browser understands normal-flow blocks with solid borders,
+embedded styles, inline classic scripts and UTF-8 `data:` scripts and
+stylesheets. Script and style references are limited to 4096 bytes.
+HTTP, modules, asynchronous script loading, visible text layout and
+scrollbars remain open. Unsupported loads fail the document. An
+ordinary uncaught exception ends the current inline script.
+
+### Headless DevTools
+
+Start a fresh browser with the same environment and binary as above.
+
+```sh
+agent-admit --memory-max 1G --wait 10m -- cpu-slot run --cpus 1 -- \
+    "$bin" --headless --remote-debugging-port=0 about:blank
+```
+
+The browser writes its WebSocket URL to standard error. Port zero
+requests a free port. The listener accepts only IPv4 loopback. Anyone
+who can connect can control the browser. Use it on a trusted machine.
+No profile survives exit.
+
+Use `Target.getTargets` and `Target.attachToTarget` with `flatten` set
+to true. Send page commands with the returned `sessionId`.
+`Page.navigate` accepts `about:blank` and `data:text/html`. A successful
+navigation replaces the document, loader and JavaScript context. A
+failed load leaves the current page in place. Use `Page.getFrameTree`
+for the committed URL and loader. Target discovery reports the DOM
+title or, when empty, the URL.
+
+`Runtime.enable` announces the main world. `Runtime.evaluate` shares
+globals and DOM wrappers with page scripts. It returns primitive
+values and reports thrown primitives in `exceptionDetails`. Object
+handles, stack traces and accurate exception locations are pending.
+`Page.captureScreenshot` captures the current full viewport as a PNG.
+`Emulation.setDeviceMetricsOverride` supports desktop dimensions at
+scale one, up to 2097152 pixels. The default is 800 by 600.
+
+The browser admits 16 live tabs and one page operation at a time.
+A page operation has a ten-second deadline. Use `Target.closeTarget`
+to discard a tab or `Browser.close` to stop the browser. Closing the
+browser from a second connection also interrupts a busy page.
+
+### Page process
 
 The browser starts another copy of itself with a private Unix sequenced
 packet socket on descriptor zero. A fresh page receives one document.
-It initializes the heap, applies resource limits and installs the
-syscall filter before reading a packet. Vanadium's `web-protocol`
-encodes the messages. Document, DOM and RGBA bytes travel separately
+It initializes the heap on a dedicated 32 MiB stack because musl
+reports only the mapped portion of the initial stack. Resource limits
+and the syscall filter cover both page threads before the first
+packet. The page agent exits the process after dropping its context.
+Vanadium's `web-protocol` encodes each message. During a commit the
+browser checks the document ID, sequence number and resource destination
+for each blocking request. HTML, DOM, RGBA, resource bytes and UTF-16
+script sources and strings travel separately
 in non-executable [sealed memory](https://man7.org/linux/man-pages/man2/F_ADD_SEALS.2const.html).
 The receiver checks packet boundaries, descriptor count, seals and
 length before reading. The browser checks each reply against the

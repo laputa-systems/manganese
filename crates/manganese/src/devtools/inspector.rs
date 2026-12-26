@@ -1,0 +1,225 @@
+use base64::Engine as _;
+use devtools_endpoint::dispatchable::{Dispatchable, Field, FieldKind, FieldValue, deserialize_params};
+use devtools_endpoint::endpoint::{EventPublisher, RendererClient, RendererCommand, RendererRequest};
+use devtools_endpoint::json::{protocol_string, protocol_utf16};
+use devtools_endpoint::json_parser::to_cbor;
+
+use crate::browser::Value;
+use super::{Evaluation, Tab};
+
+enum Error {
+    Invalid(String),
+    Unavailable(String),
+    Unknown,
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self { Self::Unavailable(error.to_string()) }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+fn quote(text: &str) -> String {
+    let mut out = String::new();
+    protocol_string(text, &mut out);
+    out
+}
+
+fn required(name: &'static str, kind: FieldKind) -> Field { Field { name, kind, optional: false } }
+
+fn optional(name: &'static str, kind: FieldKind) -> Field { Field { name, kind, optional: true } }
+
+fn fields<const N: usize>(params: Option<&[u8]>, spec: [Field; N]) -> Result<[Option<FieldValue>; N]> {
+    deserialize_params(params, &spec).map_err(Error::Invalid)?.try_into()
+        .map_err(|_| Error::Unavailable("Invalid parameter descriptor".into()))
+}
+
+fn remote_object(value: Value) -> String {
+    match value {
+        Value::Undefined => r#"{"type":"undefined"}"#.into(),
+        Value::Null => r#"{"type":"object","subtype":"null","value":null}"#.into(),
+        Value::Boolean(b) => format!(r#"{{"type":"boolean","value":{b}}}"#),
+        Value::String(units) => {
+            let mut text = String::from(r#"{"type":"string","value":"#);
+            protocol_utf16(&units, &mut text);
+            text.push('}');
+            text
+        }
+        Value::Number(n) => {
+            let special = if n.is_nan() { Some("NaN") }
+                else if n == f64::INFINITY { Some("Infinity") }
+                else if n == f64::NEG_INFINITY { Some("-Infinity") }
+                else if n == 0. && n.is_sign_negative() { Some("-0") }
+                else { None };
+            if let Some(repr) = special {
+                format!(r#"{{"type":"number","unserializableValue":"{repr}","description":"{repr}"}}"#)
+            } else {
+                format!(r#"{{"type":"number","value":{n},"description":"{n}"}}"#)
+            }
+        }
+    }
+}
+
+impl Tab {
+    pub(super) fn frame_info(&self) -> String {
+        let url = quote(self.document.url());
+        format!(
+            r#"{{"id":"{}","loaderId":"{}","url":{url},"domainAndRegistry":"","securityOrigin":"null","mimeType":"text/html","secureContextType":"InsecureScheme","crossOriginIsolatedContextType":"NotIsolated","gatedAPIFeatures":[]}}"#,
+            self.frame, self.loader,
+        )
+    }
+
+    pub(super) fn notify_context(&self, client: &RendererClient) {
+        client.notify(format!(
+            r#"{{"method":"Runtime.executionContextCreated","params":{{"context":{{"id":{},"origin":"null","name":"","uniqueId":"{}","auxData":{{"isDefault":true,"type":"default","frameId":"{}"}}}}}}}}"#,
+            self.context, self.unique, self.frame,
+        ).as_bytes());
+    }
+
+    fn evaluate(&mut self, params: Option<&[u8]>) -> Result<String> {
+        use FieldKind::{Bool, Double, Int, Object, String as Text, Utf16};
+        let [source, id, unique, command_line, gesture, side_effect, timeout, repl, options] = fields(params, [
+            required("expression", Utf16), optional("contextId", Int), optional("uniqueContextId", Text),
+            optional("includeCommandLineAPI", Bool), optional("userGesture", Bool), optional("throwOnSideEffect", Bool),
+            optional("timeout", Double), optional("replMode", Bool), optional("serializationOptions", Object),
+        ])?;
+        let Some(FieldValue::Utf16(source)) = source else { return Err(Error::Invalid("expression".into())); };
+        if id.is_some() && unique.is_some() {
+            return Err(Error::Invalid("contextId and uniqueContextId are mutually exclusive".into()));
+        }
+        if matches!(id, Some(FieldValue::Int(id)) if id != self.context)
+            || matches!(unique, Some(FieldValue::String(ref id)) if *id != self.unique) {
+            return Err(Error::Unavailable("Cannot find context with specified id".into()));
+        }
+        if [command_line, gesture, side_effect, repl].contains(&Some(FieldValue::Bool(true)))
+            || timeout.is_some() || options.is_some() {
+            return Err(Error::Unavailable("Unsupported evaluation option".into()));
+        }
+        if source.len() > web_protocol::MAX_SCRIPT / 2 {
+            return Err(Error::Invalid("Script exceeds 1 MiB".into()));
+        }
+        match self.page.evaluate(&source)? {
+            Evaluation::Returned(value) => {
+                let object = remote_object(value);
+                Ok(format!(r#"{{"result":{object}}}"#))
+            }
+            Evaluation::Thrown(value) => {
+                self.exception_id = self.exception_id.checked_add(1)
+                    .ok_or_else(|| Error::Unavailable("Exception ID limit reached".into()))?;
+                let (object, exception) = match value {
+                    Some(value) => {
+                        let object = remote_object(value);
+                        let entry = format!(r#","exception":{object}"#);
+                        (object, entry)
+                    }
+                    None => (remote_object(Value::Undefined), String::new()),
+                };
+                Ok(format!(
+                    r#"{{"result":{object},"exceptionDetails":{{"exceptionId":{},"text":"Uncaught","lineNumber":0,"columnNumber":0,"executionContextId":{}{exception}}}}}"#,
+                    self.exception_id, self.context,
+                ))
+            }
+        }
+    }
+
+    fn screenshot(&mut self, params: Option<&[u8]>) -> Result<String> {
+        use FieldKind::{Bool, Object, String as Text};
+        let [format, clip, surface, beyond] = fields(params, [
+            optional("format", Text), optional("clip", Object), optional("fromSurface", Bool),
+            optional("captureBeyondViewport", Bool),
+        ])?;
+        if matches!(format, Some(FieldValue::String(ref name)) if name != "png")
+            || clip.is_some() || surface == Some(FieldValue::Bool(false)) || beyond == Some(FieldValue::Bool(true)) {
+            return Err(Error::Unavailable("Only full viewport PNG captures are supported".into()));
+        }
+        let rgba = self.page.render(self.width, self.height)?;
+        let png = crate::png(self.width, self.height, &rgba)?;
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        Ok(format!(r#"{{"data":"{data}"}}"#))
+    }
+
+    fn metrics(&mut self, params: Option<&[u8]>) -> Result<()> {
+        use FieldKind::{Bool, Double, Int, Object};
+        let [width, height, ratio, mobile, scale, clip, orientation, keep_size] = fields(params, [
+            required("width", Int), required("height", Int), required("deviceScaleFactor", Double),
+            required("mobile", Bool), optional("scale", Double), optional("viewport", Object),
+            optional("screenOrientation", Object), optional("dontSetVisibleSize", Bool),
+        ])?;
+        let (Some(FieldValue::Int(w)), Some(FieldValue::Int(h))) = (width, height) else {
+            return Err(Error::Invalid("Missing viewport size".into()));
+        };
+        if w < 0 || h < 0 || !matches!(ratio, Some(FieldValue::Double(0.0 | 1.0)))
+            || mobile != Some(FieldValue::Bool(false))
+            || !matches!(scale, None | Some(FieldValue::Double(1.0)))
+            || clip.is_some() || orientation.is_some() || keep_size == Some(FieldValue::Bool(true)) {
+            return Err(Error::Invalid("Only desktop viewports at scale one are supported".into()));
+        }
+        let width = if w == 0 { 800 } else { w as u32 };
+        let height = if h == 0 { 600 } else { h as u32 };
+        if u64::from(width) * u64::from(height) > web_protocol::MAX_PIXELS as u64 {
+            return Err(Error::Invalid("Viewport exceeds pixel limit".into()));
+        }
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
+    pub(super) fn restore_metrics(&mut self, events: &EventPublisher) {
+        for (_, message) in events.renderer_overrides(&self.frame) {
+            if let Ok(cbor) = to_cbor(&message)
+                && let Ok(command) = Dispatchable::parse(&cbor)
+                && command.method() == b"Emulation.setDeviceMetricsOverride"
+                && let Err(error) = self.metrics(command.params()) {
+                eprintln!("manganese: cannot restore viewport: {}", error.message().1);
+            }
+        }
+    }
+
+    fn handle(&mut self, request: &RendererCommand) -> Result<String> {
+        let RendererRequest::Protocol { method, message } = &request.request else {
+            return Err(Error::Unavailable("Document scripts are unavailable".into()));
+        };
+        let cbor = to_cbor(message).map_err(|_| Error::Invalid("Invalid message".into()))?;
+        let command = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid command".into()))?;
+        let params = command.params();
+        match method.as_str() {
+            "Runtime.evaluate" => return self.evaluate(params),
+            "Runtime.enable" => {
+                let client = request.client();
+                self.runtime.retain(RendererClient::is_active);
+                if !self.runtime.iter().any(|entry| client.same_session(entry)) {
+                    self.notify_context(&client);
+                    self.runtime.push(client);
+                }
+            }
+            "Runtime.runIfWaitingForDebugger" => {}
+            "Page.getFrameTree" => return Ok(format!(r#"{{"frameTree":{{"frame":{}}}}}"#, self.frame_info())),
+            "Page.captureScreenshot" => return self.screenshot(params),
+            "Emulation.setDeviceMetricsOverride" => self.metrics(params)?,
+            _ => return Err(Error::Unknown),
+        }
+        Ok("{}".into())
+    }
+
+    pub(super) fn inspect(&mut self, request: RendererCommand) {
+        let id = request.id;
+        let reply = match self.handle(&request) {
+            Ok(value) => format!(r#"{{"id":{id},"result":{value}}}"#),
+            Err(error) => {
+                let (code, text) = error.message();
+                format!(r#"{{"id":{id},"error":{{"code":{code},"message":{}}}}}"#, quote(text))
+            }
+        };
+        request.respond(reply.as_bytes());
+    }
+}
+
+impl Error {
+    fn message(&self) -> (i32, &str) {
+        match self {
+            Self::Invalid(text) => (-32602, text),
+            Self::Unavailable(text) => (-32000, text),
+            Self::Unknown => (-32601, "Method not found"),
+        }
+    }
+}

@@ -1,8 +1,10 @@
 mod browser;
 mod cli;
+mod devtools;
 mod interrupt;
 mod packet;
 mod page;
+mod resources;
 
 use cli::Command;
 use std::io;
@@ -18,15 +20,16 @@ fn png(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
 fn run(command: Command) -> io::Result<()> {
     interrupt::checkpoint()?;
     let output = match command {
+        Command::DevTools(port) => return devtools::serve(port),
         Command::Help => cli::help().into_bytes(),
         Command::Version => cli::version().into_bytes(),
         Command::DumpDom | Command::Screenshot => {
             let html = interrupt::document()?;
-            let mut page = browser::Page::load("/".to_owned(), &html)?;
+            let (mut page, dom) = browser::Page::load("/".to_owned(), &html, None)?;
             let output = if command == Command::Screenshot {
                 png(800, 600, &page.render(800, 600)?)?
             } else {
-                page.dom().as_bytes().to_vec()
+                dom.into_bytes()
             };
             page.stop()?;
             output

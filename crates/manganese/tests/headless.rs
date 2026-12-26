@@ -43,9 +43,49 @@ fn native_dom_and_all_pixels_cross_the_process_boundary() {
 }
 
 #[test]
+fn inline_scripts_mutate_the_tree_in_parser_order() {
+    let source = concat!(
+        "<body><div id=before></div><script>",
+        "let first = document.getElementById('before');",
+        "if (!document.getElementById('after')) queueMicrotask(() => first.className = 'painted')",
+        "</script><div id=after></div><script>",
+        "if (first.className === 'painted') document.body.id = 'done'",
+        "</script>"
+    );
+    let output = run("--dump-dom", source.as_bytes());
+    assert!(output.status.success(), "{output:?}");
+    let dom = String::from_utf8(output.stdout).unwrap();
+    assert!(dom.contains(r#"<body id="done"><div id="before" class="painted"></div>"#), "{dom}");
+}
+
+#[test]
+fn parser_resources_round_trip_in_order_through_the_browser() {
+    let source = concat!(
+        "<link rel=stylesheet href='data:text/css,%23ready%7Bheight:3px;background:lime%7D'>",
+        "<body><div></div>",
+        "<script src=\"data:text/javascript,let%20target=document.body.firstElementChild\"></script>",
+        "<script>target.id='ready'</script>",
+        "<script src='data:application/javascript;base64,dGFyZ2V0LmNsYXNzTmFtZT0nb2sn'></script>"
+    );
+    let output = run("--dump-dom", source.as_bytes());
+    assert!(output.status.success(), "{output:?}");
+    let dom = String::from_utf8(output.stdout).unwrap();
+    assert!(dom.contains(r#"<div id="ready" class="ok"></div>"#), "{dom}");
+    let output = run("--screenshot", source.as_bytes());
+    assert!(output.status.success(), "{output:?}");
+    let reference = run("--screenshot", b"<div style='height:3px;background:lime'></div>");
+    assert!(reference.status.success(), "{reference:?}");
+    assert!(output.stdout == reference.stdout, "external sheet or scripts did not affect rendering");
+}
+
+#[test]
 fn failed_pages_produce_no_partial_answer() {
     for html in [
-        "<!doctype html><script>42</script>",
+        "<!doctype html><script src=missing.js></script>",
+        "<!doctype html><script type=module>42</script>",
+        "<script src='data:text/css,let%20a=42'></script>",
+        "<link rel=stylesheet href='data:text/javascript,body%7B%7D'>",
+        "<script src='file:///tmp/a.js'></script>",
         "<!doctype html><link rel=stylesheet href='/assets/main.css'>",
         "<!doctype html><div style='height:610px'></div>",
     ] {

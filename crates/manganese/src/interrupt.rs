@@ -25,23 +25,25 @@ fn preempted_browser_starts_no_page() {
     let status = shell_interrupt::run(|| {
         // SAFETY: this thread installed the process signal handler in a dedicated test child.
         assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
-        let error = crate::browser::Page::load("/".into(), b"<div></div>").err().unwrap();
+        let error = crate::browser::Page::load("/".into(), b"<div></div>", None).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         ExitCode::SUCCESS
     });
     panic!("interruption returned {status:?} instead of restoring SIGINT");
 }
 
-pub fn wait(fd: &impl AsFd, events: PollFlags, deadline: Option<Instant>) -> io::Result<()> {
+pub fn wait(fd: &impl AsFd, events: PollFlags, deadline: Option<Instant>, cancelled: impl Fn() -> bool) -> io::Result<()> {
     let mut ready = [PollFd::new(fd, events)];
     let timeout = Timespec { tv_sec: 0, tv_nsec: 50_000_000 };
     loop {
         checkpoint()?;
+        if cancelled() { return Err(io::ErrorKind::ConnectionAborted.into()); }
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(io::ErrorKind::TimedOut.into());
         }
         match poll(&mut ready, Some(&timeout)) {
             Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(_) if cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
             Ok(_) => return checkpoint(),
             Err(error) => return Err(error.into()),
         }
@@ -53,7 +55,7 @@ pub fn document() -> io::Result<Vec<u8>> {
     let mut html = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
-        wait(&input, PollFlags::IN, None)?;
+        wait(&input, PollFlags::IN, None, || false)?;
         let size = (web_protocol::MAX_HTML + 1 - html.len()).min(buffer.len());
         let count = rustix::io::read(&input, &mut buffer[..size])?;
         if count == 0 { return Ok(html); }
@@ -67,7 +69,7 @@ pub fn document() -> io::Result<Vec<u8>> {
 pub fn write(mut data: &[u8]) -> io::Result<()> {
     let output = io::stdout();
     while !data.is_empty() {
-        wait(&output, PollFlags::OUT, None)?;
+        wait(&output, PollFlags::OUT, None, || false)?;
         let count = rustix::io::write(&output, &data[..data.len().min(libc::PIPE_BUF)])?;
         if count == 0 { return Err(io::ErrorKind::WriteZero.into()); }
         data = &data[count..];

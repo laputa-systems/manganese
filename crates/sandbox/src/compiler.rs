@@ -118,8 +118,8 @@ impl Compiler {
     }
 }
 
-/// Single-threaded native page with its only socket on descriptor zero.
-/// Install after initializing the heap and before reading any browser message.
+/// The native page agent and its launcher share one socket on descriptor zero.
+/// Install with TSYNC after initializing the heap and before reading browser messages.
 pub fn page_filter() -> Vec<sock_filter> {
     let mut code = Compiler::default();
     code.load(offset_of!(seccomp_data, arch));

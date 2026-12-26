@@ -3,16 +3,29 @@ use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt};
-use web_protocol::{Failure, FromPage, ToPage};
+use devtools_endpoint::endpoint::{NavigationReceiver, TargetLifetime};
+
+use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use web_protocol::{Failure, FromPage, Primitive, ToPage, Utf16};
 
 use crate::{interrupt, packet};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+pub struct Target {
+    pub browser: Rc<NavigationReceiver>,
+    pub tab: TargetLifetime,
+}
+
+impl Target {
+    fn closed(&self) -> bool { self.browser.is_shutdown() || self.tab.is_closed() }
+}
+
 struct Process {
+    target: Option<Target>,
     socket: OwnedFd,
     child: Child,
     next: NonZeroU64,
@@ -34,12 +47,11 @@ impl Process {
         }
     }
 
-    fn spawn() -> io::Result<Self> {
+    fn spawn(target: Option<Target>) -> io::Result<Self> {
         interrupt::checkpoint()?;
+        if target.as_ref().is_some_and(Target::closed) { return Err(io::ErrorKind::ConnectionAborted.into()); }
         let (socket, remote) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
-        for timeout in [sockopt::Timeout::Send, sockopt::Timeout::Recv] {
-            sockopt::set_socket_timeout(&socket, timeout, Some(TIMEOUT))?;
-        }
+        rustix::io::ioctl_fionbio(&socket, true)?;
         // Linux keeps this link bound to the running binary across upgrades.
         let mut command = Command::new("/proc/self/exe");
         command.arg("--page").env_clear().current_dir("/")
@@ -55,21 +67,21 @@ impl Process {
             });
         }
         let child = command.spawn()?;
-        Ok(Self { socket, child, next: NonZeroU64::MIN })
+        Ok(Self { socket, child, target, next: NonZeroU64::MIN })
     }
 
-    fn call(&mut self, request: ToPage, body: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
+    fn call(&mut self, request: ToPage, body: Option<&[u8]>) -> io::Result<(FromPage, Option<Vec<u8>>)> {
         self.next = self.next.checked_add(1).ok_or_else(|| io::Error::other("page request limit"))?;
-        let (reply, bytes) = packet::exchange(&self.socket, &request, body, Instant::now() + TIMEOUT)
+        let cancelled = || self.target.as_ref().is_some_and(Target::closed);
+        let (reply, bytes) = packet::exchange(&self.socket, &request, body, Instant::now() + TIMEOUT, cancelled)
             .inspect_err(|_| self.terminate())?;
         match reply {
+            FromPage::Failed { reason: Failure::Exception, .. } => Ok((reply, None)),
             FromPage::Failed { reason, .. } => Err(match reason {
-                Failure::Unsupported => io::Error::new(io::ErrorKind::Unsupported, "unsupported page feature"),
-                Failure::Resource => io::Error::other("page resource unavailable"),
-                Failure::Limit => io::Error::other("page resource limit"),
-                Failure::Internal => io::Error::other("page evaluation failed"),
+                Failure::Unsupported => io::Error::new(io::ErrorKind::Unsupported, reason.to_string()),
+                _ => io::Error::other(reason.to_string()),
             }),
-            _ => Ok(bytes),
+            _ => Ok((reply, bytes)),
         }
     }
 
@@ -87,31 +99,75 @@ impl Process {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Evaluation {
+    Returned(Value),
+    Thrown(Option<Value>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Value {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    String(Vec<u16>),
+}
+
 pub struct Page {
     process: Process,
-    dom: String,
+}
+
+fn decode_string(data: Option<Vec<u8>>) -> io::Result<Vec<u16>> {
+    Utf16::String.decode(&data.ok_or(io::ErrorKind::InvalidData)?)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 impl Page {
-    pub fn load(path: String, html: &[u8]) -> io::Result<Self> {
+    pub fn load(path: String, html: &[u8], target: Option<Target>) -> io::Result<(Self, String)> {
         if html.len() > web_protocol::MAX_HTML { return Err(io::ErrorKind::InvalidInput.into()); }
-        let mut process = Process::spawn()?;
+        let mut process = Process::spawn(target)?;
         let commit = ToPage::Commit { id: process.next, path, bytes: html.len() as u32 };
-        let dom = process.call(commit, Some(html))?.ok_or(io::ErrorKind::InvalidData)?;
+        let dom = process.call(commit, Some(html))?.1.ok_or(io::ErrorKind::InvalidData)?;
         let dom = String::from_utf8(dom).map_err(|_| io::ErrorKind::InvalidData)?;
-        Ok(Self { process, dom })
+        Ok((Self { process }, dom))
     }
 
-    pub fn dom(&self) -> &str { &self.dom }
+    pub fn title(&mut self) -> io::Result<String> {
+        let reply = self.process.call(ToPage::Title { id: self.process.next }, None)?;
+        let units = decode_string(reply.1)?;
+        String::from_utf16(&units).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
 
     pub fn render(&mut self, width: u32, height: u32) -> io::Result<Vec<u8>> {
         let request = ToPage::Render { id: self.process.next, width, height };
-        let pixels = self.process.call(request, None)?.ok_or(io::ErrorKind::InvalidData)?;
+        let pixels = self.process.call(request, None)?.1.ok_or(io::ErrorKind::InvalidData)?;
         if !pixels.chunks_exact(4).all(|p| p[3] == 255) {
             self.process.terminate();
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(pixels)
+    }
+
+    pub fn evaluate(&mut self, source: &[u16]) -> io::Result<Evaluation> {
+        let data = Utf16::Script.encode(source).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let request = ToPage::Evaluate { id: self.process.next, bytes: data.len() as u32 };
+        let (reply, data) = self.process.call(request, Some(&data))?;
+        let decode = |value| -> io::Result<Value> {
+            Ok(match value {
+                Primitive::Undefined => Value::Undefined,
+                Primitive::Null => Value::Null,
+                Primitive::Boolean(value) => Value::Boolean(value),
+                Primitive::Number(bits) => Value::Number(f64::from_bits(bits)),
+                Primitive::String { .. } => Value::String(decode_string(data)?),
+            })
+        };
+        match reply {
+            FromPage::Evaluated { value, .. } => Ok(Evaluation::Returned(decode(value)?)),
+            FromPage::Thrown { value, .. } => Ok(Evaluation::Thrown(Some(decode(value)?))),
+            FromPage::Failed { reason: Failure::Exception, .. } => Ok(Evaluation::Thrown(None)),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
     }
 
     pub fn stop(self) -> io::Result<()> { self.process.stop() }

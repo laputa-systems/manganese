@@ -151,12 +151,19 @@ impl Drop for StopLoadingCommand {
     }
 }
 
+enum InitialPages { Network, All }
+
 pub(crate) struct NavigationSender {
+    initial: InitialPages,
     sender: Sender<PageCommand>,
     queued: Arc<AtomicUsize>,
 }
 
 impl NavigationSender {
+    pub(crate) fn needs_navigation(&self, url: &str) -> bool {
+        matches!(self.initial, InitialPages::All) || url.starts_with("http://") || url.starts_with("https://")
+    }
+
     pub(crate) fn try_send(&self, mut command: PageCommand) -> bool {
         if self.queued.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count < NAVIGATION_CAPACITY).then_some(count + 1)
@@ -344,6 +351,9 @@ pub struct NavigationReceiver {
 }
 
 impl NavigationReceiver {
+    /// Whether the browser has been asked to stop, including while a page is busy.
+    pub fn is_shutdown(&self) -> bool { self.stopped.is_closed() }
+
     /// Waits until the endpoint stops serving the browser.
     pub async fn wait_for_shutdown(&self) { let _ = self.stopped.recv().await; }
 
@@ -441,6 +451,9 @@ impl std::fmt::Debug for RendererCommand {
 pub struct RendererClient(Weak<SessionSink>);
 
 impl RendererClient {
+    /// Whether the originating session is still attached and can receive events.
+    pub fn is_active(&self) -> bool { self.0.upgrade().is_some_and(|sink| sink.is_active()) }
+
     /// Checks whether both handles refer to the same CDP attachment.
     pub fn same_session(&self, other: &Self) -> bool { self.0.ptr_eq(&other.0) }
 
@@ -519,7 +532,8 @@ impl EventPublisher {
         Some(CommittedDocument { url: page.url.clone(), replaced, target })
     }
 
-    /// Installs the inspector only while the renderer's loader remains current.
+    /// Installs the inspector and publishes the title only for the current loader.
+    /// Discovery falls back to the URL when the document has no title.
     pub fn rendered(&self, frame: &str, loader: &str, commands: Sender<RendererCommand>, times: [f64; 2],
         title: String) -> bool {
         let Some(handler) = self.0.upgrade() else { return false; };
@@ -527,7 +541,11 @@ impl EventPublisher {
         let mut registry = handler.registry();
         let Some(target) = registry.get_mut(frame) else { return false; };
         if !target.lifecycle.rendered(frame, loader, commands, times) { return false; }
+        let label = if title.is_empty() { &target.url } else { &title };
+        let changed = target.title != *label;
+        if changed { target.title.clone_from(label); }
         target.history.entries[target.history.current].title = title;
+        if changed { registry.publish_changed(frame); }
         for (name, time) in ["domContentEventFired", "loadEventFired"].into_iter().zip(times) {
             handler.publish_page(&page, &format!(r#"{{"method":"Page.{name}","params":{{"timestamp":{time}}}}}"#));
         }
@@ -793,17 +811,29 @@ impl Endpoint {
     /// Starts an endpoint that routes top-level URL navigation requests to a bounded mailbox.
     /// A full or closed mailbox produces an error response for the affected request.
     pub fn start_with_navigation(address: SocketAddr, config: Config, registry: Registry) -> io::Result<(Self, NavigationReceiver)> {
-        Self::navigation_endpoint(address, config, registry, BrowserClose::Disabled)
+        Self::navigation_endpoint(address, config, registry, BrowserClose::Disabled, InitialPages::Network)
     }
 
     /// Starts a browser endpoint whose Browser.close reply stops the listener and its navigation consumer.
     pub fn start_browser(address: SocketAddr, config: Config, registry: Registry) -> io::Result<(Self, NavigationReceiver)> {
-        Self::navigation_endpoint(address, config, registry, BrowserClose::Available)
+        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, InitialPages::Network)
     }
 
-    fn navigation_endpoint(address: SocketAddr, config: Config, registry: Registry, lifecycle: BrowserClose) -> io::Result<(Self, NavigationReceiver)> {
+    /// Route all initial pages, including about:blank, to a browser that owns a
+    /// renderer per document. Browser.close stops the listener and consumer.
+    ///
+    /// # Errors
+    /// Rejects non-loopback addresses and propagates listener and thread creation errors.
+    pub fn start_browser_with_local_pages(
+        address: SocketAddr, config: Config, registry: Registry,
+    ) -> io::Result<(Self, NavigationReceiver)> {
+        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, InitialPages::All)
+    }
+
+    fn navigation_endpoint(address: SocketAddr, config: Config, registry: Registry, lifecycle: BrowserClose,
+        initial: InitialPages) -> io::Result<(Self, NavigationReceiver)> {
         let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
-        let sender = NavigationSender { sender, queued: Arc::new(AtomicUsize::new(0)) };
+        let sender = NavigationSender { initial, sender, queued: Arc::new(AtomicUsize::new(0)) };
         let (endpoint, stopped) = Self::start_inner(address, config, registry, Some(sender), lifecycle)?;
         Ok((endpoint, NavigationReceiver { commands: receiver, stopped }))
     }

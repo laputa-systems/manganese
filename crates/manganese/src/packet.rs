@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
+use std::num::NonZeroU32;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 
@@ -87,16 +88,39 @@ pub fn exchange(
     request: &ToPage,
     body: Option<&[u8]>,
     deadline: std::time::Instant,
+    cancelled: impl Fn() -> bool,
 ) -> io::Result<(FromPage, Option<Vec<u8>>)> {
-    crate::interrupt::checkpoint()?;
+    crate::interrupt::wait(socket, rustix::event::PollFlags::OUT, Some(deadline), &cancelled)?;
     send(socket, &request.encode().map_err(protocol)?, request.attachment_len().map_err(protocol)?, body)?;
+    let mut serial = NonZeroU32::MIN;
+    let mut remaining = web_page::MAX_PAGE_BYTES.checked_sub(body.map_or(0, <[u8]>::len)).ok_or_else(invalid)?;
     let mut packet = [0; MAX_PACKET];
-    crate::interrupt::wait(socket, rustix::event::PollFlags::IN, Some(deadline))?;
-    let (len, attachment) = receive(socket, &mut packet)?;
-    let reply = FromPage::decode(&packet[..len]).map_err(protocol)?;
-    reply.validate_reply(request).map_err(protocol)?;
-    let data = read_attachment(attachment, reply.attachment_len().map_err(protocol)?)?;
-    Ok((reply, data))
+    loop {
+        crate::interrupt::wait(socket, rustix::event::PollFlags::IN, Some(deadline), &cancelled)?;
+        let (len, attachment) = receive(socket, &mut packet)?;
+        let reply = FromPage::decode(&packet[..len]).map_err(protocol)?;
+        let FromPage::Fetch { id, destination, ref reference, .. } = reply else {
+            reply.validate_reply(request).map_err(protocol)?;
+            let data = read_attachment(attachment, reply.attachment_len().map_err(protocol)?)?;
+            return Ok((reply, data));
+        };
+        reply.validate_fetch(request, serial).map_err(protocol)?;
+        if attachment.is_some() || serial.get() as usize >= web_page::MAX_REQUESTS {
+            return Err(invalid());
+        }
+        let (response, data) = match crate::resources::load(reference, destination) {
+            Ok(bytes) if bytes.len() <= remaining => {
+                remaining -= bytes.len();
+                (ToPage::Fetched { id, serial, path: "/".into(), bytes: bytes.len() as u32 }, Some(bytes))
+            }
+            Ok(_) => (ToPage::FetchFailed { id, serial, reason: web_protocol::FetchFailure::Limit }, None),
+            Err(reason) => (ToPage::FetchFailed { id, serial, reason }, None),
+        };
+        response.validate_fetch_reply(&reply).map_err(protocol)?;
+        crate::interrupt::wait(socket, rustix::event::PollFlags::OUT, Some(deadline), &cancelled)?;
+        send(socket, &response.encode().map_err(protocol)?, response.attachment_len().map_err(protocol)?, data.as_deref())?;
+        serial = serial.checked_add(1).ok_or_else(invalid)?;
+    }
 }
 
 pub fn request(socket: &impl AsFd) -> io::Result<(ToPage, Option<Vec<u8>>)> {
@@ -107,7 +131,7 @@ pub fn request(socket: &impl AsFd) -> io::Result<(ToPage, Option<Vec<u8>>)> {
     Ok((request, data))
 }
 
-pub fn reply(socket: &impl AsFd, message: FromPage, body: Option<&[u8]>) -> io::Result<()> {
+pub fn reply(socket: &impl AsFd, message: &FromPage, body: Option<&[u8]>) -> io::Result<()> {
     send(socket, &message.encode().map_err(protocol)?, message.attachment_len().map_err(protocol)?, body)
 }
 
@@ -121,7 +145,7 @@ mod tests {
     fn expired_page_operation_does_not_wait_for_a_reply() {
         let (a, _b) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap();
         let stop = ToPage::Stop { id: NonZeroU64::MIN };
-        let error = exchange(&a, &stop, None, std::time::Instant::now()).unwrap_err();
+        let error = exchange(&a, &stop, None, std::time::Instant::now(), || false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
@@ -178,6 +202,33 @@ mod tests {
     }
 
     #[test]
+    fn a_resource_is_bound_to_one_commit_and_serial() {
+        let (a, b) = sockets();
+        let id = NonZeroU64::MIN;
+        let serial = NonZeroU32::MIN;
+        let commit = ToPage::Commit { id, path: "/".into(), bytes: 1 };
+        let fetch = FromPage::Fetch {
+            id, serial, destination: web_protocol::Destination::Style, reference: "data:text/css,body%7B%7D".into(),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        reply(&b, &fetch, None).unwrap();
+        reply(&b, &fetch, None).unwrap();
+        let result = exchange(&a, &commit, Some(b"x"), deadline, || false);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(request(&b).unwrap(), (commit.clone(), Some(vec![b'x'])));
+        let (response, data) = request(&b).unwrap();
+        response.validate_fetch_reply(&fetch).unwrap();
+        assert_eq!(data.as_deref(), Some(b"body{}".as_slice()));
+
+        let (a, b) = sockets();
+        let title = ToPage::Title { id };
+        reply(&b, &fetch, None).unwrap();
+        assert!(exchange(&a, &title, None, deadline, || false).is_err());
+        send(&b, &fetch.encode().unwrap(), Some(0), Some(b"")).unwrap();
+        assert!(exchange(&a, &commit, Some(b"x"), deadline, || false).is_err());
+    }
+
+    #[test]
     fn stale_or_impossible_replies_do_not_satisfy_a_request() {
         let id = NonZeroU64::MIN;
         let render = ToPage::Render { id, width: 1, height: 1 };
@@ -189,9 +240,9 @@ mod tests {
         ] {
             let bytes = [255; 8];
             let len = response.attachment_len().unwrap().unwrap();
-            reply(&b, response, Some(&bytes[..len])).unwrap();
+            reply(&b, &response, Some(&bytes[..len])).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            assert!(exchange(&a, &render, None, deadline).is_err());
+            assert!(exchange(&a, &render, None, deadline, || false).is_err());
             assert_eq!(request(&b).unwrap(), (render.clone(), None));
         }
     }

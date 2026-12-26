@@ -1,11 +1,11 @@
 use std::io;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
-use js_engine::Context;
+use js_engine::{Context, EvaluationError, JsString, Stop, Value};
 use rustix::net::{AddressFamily, SocketType, sockopt};
 use rustix::process::{DumpableBehavior, Resource, Rlimit};
-use web_page::{Answer, Document, Error, FormResponse, Host, Request, Viewport};
-use web_protocol::{Failure, FromPage, ToPage};
+use web_page::{Answer, Error, FormResponse, Host, Page, Viewport};
+use web_protocol::{Failure, FetchFailure, FromPage, Primitive, ToPage, Utf16};
 
 use crate::packet;
 
@@ -27,22 +27,45 @@ fn restrict() -> io::Result<()> {
     };
     // SAFETY: the kernel copies the initialized filter while both it and program are live.
     let result = unsafe {
-        libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, 0, &raw const program)
+        libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, libc::SECCOMP_FILTER_FLAG_TSYNC, &raw const program)
     };
     if result == -1 { return Err(io::Error::last_os_error()); }
+    if result != 0 { return Err(io::Error::other("could not filter all page threads")); }
     Ok(())
 }
 
-struct Output {
-    request: Request,
-    bytes: Option<Vec<u8>>,
+struct Resources<'a> {
+    socket: &'a io::Stdin,
+    id: NonZeroU64,
+    serial: NonZeroU32,
 }
 
-impl Host for Output {
+impl Host for Resources<'_> {
     type Bytes = Vec<u8>;
 
-    fn load(&mut self, _: &str, _: &str) -> Result<web_page::Resource<Self::Bytes>, Error> {
-        Err(Error::Unsupported("external resource"))
+    fn load(&mut self, _: &str, reference: &str, destination: web_page::Destination)
+        -> Result<web_page::Resource<Self::Bytes>, Error> {
+        let serial = self.serial;
+        self.serial = serial.checked_add(1).ok_or(Error::Limit)?;
+        if reference.len() > web_protocol::MAX_REFERENCE { return Err(Error::Limit); }
+        let fetch = FromPage::Fetch { id: self.id, serial, destination, reference: reference.into() };
+        fetch.attachment_len().map_err(|_| Error::Unsupported("resource reference"))?;
+        packet::reply(self.socket, &fetch, None).map_err(|_| Error::Failed("resource request"))?;
+        let (reply, data) = packet::request(self.socket).map_err(|_| Error::Failed("resource response"))?;
+        reply.validate_fetch_reply(&fetch).map_err(|_| Error::Failed("unexpected resource reply"))?;
+        match reply {
+            ToPage::Fetched { path, .. } => Ok(web_page::Resource {
+                path,
+                source: web_page::Source::Bytes(data.ok_or(Error::Failed("missing resource body"))?),
+            }),
+            ToPage::FetchFailed { reason, .. } => Err(match reason {
+                FetchFailure::Limit => Error::Limit,
+                FetchFailure::Resource => Error::Unavailable(reason.to_string()),
+                FetchFailure::Unsupported => Error::Unsupported("external resource"),
+                FetchFailure::Internal => Error::Failed("browser resource load"),
+            }),
+            _ => Err(Error::Failed("unexpected browser request")),
+        }
     }
 
     fn submit_form(&mut self, _: &str, _: &str, _: &[u8]) -> Result<FormResponse, Error> {
@@ -53,49 +76,80 @@ impl Host for Output {
         Err(Error::Unsupported("script binding"))
     }
 
-    fn present(&mut self, answer: Answer<'_>) -> Result<(), Error> {
-        let bytes = match (self.request, answer) {
-            (Request::Dom, Answer::Dom(text)) => text.as_bytes(),
-            (Request::Pixels, Answer::Pixels(data)) => data,
-            _ => return Err(Error::Failed("unexpected answer")),
-        };
-        if self.bytes.is_some() { return Err(Error::Failed("duplicate answer")); }
-        self.bytes = Some(bytes.to_vec());
-        Ok(())
+    fn present(&mut self, _: Answer<'_>) -> Result<(), Error> {
+        Err(Error::Failed("unexpected shell output"))
     }
 }
 
-struct Page {
-    path: String,
-    html: Vec<u8>,
-}
-
-impl Page {
-    fn produce(&self, cx: &Context, request: Request, width: u32, height: u32) -> Result<Vec<u8>, Failure> {
-        let viewport = Viewport { width, height, scale: 1 };
-        let document = Document { path: &self.path, bytes: &self.html, viewport, request };
-        let mut output = Output { request, bytes: None };
-        web_page::run_in(cx, document, &mut output).map_err(|error| match error {
-            Error::Unavailable(_) => Failure::Resource,
-            Error::Unsupported(_) => Failure::Unsupported,
-            Error::Failed(_) => Failure::Internal,
-        })?;
-        output.bytes.ok_or(Failure::Internal)
+fn failure(error: Error) -> Failure {
+    match error {
+        Error::Limit => Failure::Limit,
+        Error::Unsupported(_) => Failure::Unsupported,
+        Error::Unavailable(_) => Failure::Resource,
+        Error::Failed(_) => Failure::Internal,
     }
 }
 
-fn answer(
-    socket: &impl std::os::fd::AsFd,
-    id: NonZeroU64,
-    result: Result<(FromPage, Vec<u8>), Failure>,
-) -> io::Result<()> {
-    match result {
-        Ok((message, data)) => packet::reply(socket, message, Some(&data)),
-        Err(reason) => packet::reply(socket, FromPage::Failed { id, reason }, None),
+fn script_failure(cx: &Context) -> Failure {
+    match cx.take_stop() {
+        Some(Stop::Memory) => Failure::Limit,
+        Some(Stop::Unsupported(_)) => Failure::Unsupported,
+        Some(Stop::Terminated) => Failure::Internal,
+        None => Failure::Exception,
+    }
+}
+
+fn primitive(cx: &Context, result: Value) -> Result<(Primitive, Option<Vec<u8>>), Failure> {
+    let primitive = if result.same_bits(Value::undefined()) {
+        Primitive::Undefined
+    } else if result.same_bits(Value::null()) {
+        Primitive::Null
+    } else if let Some(value) = result.as_bool() {
+        Primitive::Boolean(value)
+    } else if let Some(n) = result.as_number() {
+        Primitive::Number(n.to_bits())
+    } else if result.downcast::<JsString>().is_some() {
+        let data = cx.with_str(result, |units| Utf16::String.encode(units))
+            .map_err(|_| script_failure(cx))?.map_err(|_| Failure::Limit)?;
+        return Ok((Primitive::String { bytes: data.len() as u32 }, Some(data)));
+    } else {
+        return Err(Failure::Unsupported);
+    };
+    Ok((primitive, None))
+}
+
+fn evaluate(cx: &Context, page: &Page<'_>, id: NonZeroU64, source: &[u16])
+    -> Result<(FromPage, Option<Vec<u8>>), Failure> {
+    match page.evaluate(source) {
+        Ok(result) => {
+            let (value, data) = primitive(cx, result)?;
+            Ok((FromPage::Evaluated { id, value }, data))
+        }
+        Err(EvaluationError::Runtime(error)) => {
+            let thrown = error.exception().map_err(|_| script_failure(cx))?;
+            let (value, data) = match primitive(cx, thrown) {
+                Err(Failure::Unsupported) => return Err(Failure::Exception),
+                other => other?,
+            };
+            Ok((FromPage::Thrown { id, value }, data))
+        }
+        Err(EvaluationError::Parse(_)) => Err(script_failure(cx)),
     }
 }
 
 pub fn serve() -> io::Result<()> {
+    // musl reports only the mapped part of the process's initial stack.
+    // Vanadium needs stable bounds for both its stack guard and collector.
+    let agent = std::thread::Builder::new().stack_size(32 << 20).spawn(|| {
+        let outcome = std::panic::catch_unwind(run);
+        // The process-wide filter denies the futex wake needed by pthread_join.
+        // The page owns this process and has dropped its context at this point.
+        std::process::exit(if matches!(outcome, Ok(Ok(()))) { 0 } else { 1 });
+    })?;
+    agent.join().map_err(|_| io::Error::other("page thread failed"))?
+}
+
+fn run() -> io::Result<()> {
     let socket = io::stdin();
     if sockopt::socket_type(&socket)? != SocketType::SEQPACKET
         || sockopt::socket_domain(&socket)? != AddressFamily::UNIX {
@@ -103,33 +157,83 @@ pub fn serve() -> io::Result<()> {
     }
     let cx = Context::new(32 << 20, false).map_err(|_| io::Error::other("page heap"))?;
     restrict()?;
-    let mut page: Option<Page> = None;
+    let mut page: Option<Page<'_>> = None;
     let mut last = 0;
     loop {
         let (request, data) = packet::request(&socket)?;
         let id = request.id();
         if id.get() <= last { return Err(io::ErrorKind::InvalidData.into()); }
         last = id.get();
-        match request {
+        let reason = match request {
             ToPage::Commit { path, .. } if page.is_none() => {
-                let next = Page { path, html: data.ok_or(io::ErrorKind::InvalidData)? };
-                let result = next.produce(&cx, Request::Dom, 800, 600).and_then(|dom| {
-                    if dom.len() > web_protocol::MAX_DOM { return Err(Failure::Limit); }
-                    let bytes = dom.len() as u32;
+                let html = data.ok_or(io::ErrorKind::InvalidData)?;
+                let mut resources = Resources { socket: &socket, id, serial: NonZeroU32::MIN };
+                let result = Page::load(&cx, &path, &html, &mut resources).and_then(|next| {
+                    let dom = next.serialize()?;
+                    if dom.len() > web_protocol::MAX_DOM { return Err(Error::Limit); }
                     page = Some(next);
-                    Ok((FromPage::Loaded { id, bytes }, dom))
+                    Ok(dom)
                 });
-                answer(&socket, id, result)?;
+                match result {
+                    Ok(dom) => {
+                        let bytes = dom.len() as u32;
+                        packet::reply(&socket, &FromPage::Loaded { id, bytes }, Some(dom.as_bytes()))?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
+            ToPage::Title { .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                match page.title() {
+                    Ok(title) => {
+                        let units = title.encode_utf16().collect::<Vec<_>>();
+                        let data = Utf16::String.encode(&units).map_err(|_| io::ErrorKind::InvalidData)?;
+                        let bytes = data.len() as u32;
+                        packet::reply(&socket, &FromPage::Title { id, bytes }, Some(&data))?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
+            ToPage::Serialize { .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                match page.serialize() {
+                    Ok(dom) if dom.len() <= web_protocol::MAX_DOM => {
+                        let bytes = dom.len() as u32;
+                        packet::reply(&socket, &FromPage::Serialized { id, bytes }, Some(dom.as_bytes()))?;
+                        continue;
+                    }
+                    Ok(_) => Failure::Limit,
+                    Err(error) => failure(error),
+                }
             }
             ToPage::Render { width, height, .. } => {
-                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-                let result = page.produce(&cx, Request::Pixels, width, height)
-                    .map(|pixels| (FromPage::Frame { id, width, height }, pixels));
-                answer(&socket, id, result)?;
+                let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+                match page.render(Viewport { width, height, scale: 1 }) {
+                    Ok(pixels) => {
+                        packet::reply(&socket, &FromPage::Frame { id, width, height }, Some(pixels.as_slice()))?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
             }
-            ToPage::Stop { .. } => return packet::reply(&socket, FromPage::Stopped { id }, None),
+            ToPage::Evaluate { .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                let source = Utf16::Script.decode(&data.ok_or(io::ErrorKind::InvalidData)?)
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                match evaluate(&cx, page, id, &source) {
+                    Ok((message, bytes)) => {
+                        packet::reply(&socket, &message, bytes.as_deref())?;
+                        continue;
+                    }
+                    Err(reason) => reason,
+                }
+            }
+            ToPage::Stop { .. } => return packet::reply(&socket, &FromPage::Stopped { id }, None),
             _ => return Err(io::ErrorKind::InvalidData.into()),
-        }
+        };
+        packet::reply(&socket, &FromPage::Failed { id, reason }, None)?;
     }
 }
 
