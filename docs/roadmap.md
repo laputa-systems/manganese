@@ -4,7 +4,9 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Accepted 2026-12-25: [native engine](#campaign-native-engine).** A smaller product, a Rust engine without Blink or V8, and the hillclimb loop to build it. Decisions NE1 to NE7 are settled. The harness (H1) is built in the `vanadium` repository. The owner accepted the engine's architecture contract (H2) on 2026-12-26. H3 is next, and work may go on through B1. S1 is open too. Nothing waits for the owner until O1. The pause below still holds for the appliance campaign.
+- **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
+
+- **H3 in progress in Vanadium.** At `71d0b1d`, numbers, regexp, heap, parser and runtime have landed. The core lane ran arithmetic, a function and an uncaught exception under forced collection. Its first grading run passed 670 of 2170 core cases. Continue from Vanadium's Status. Independent heap review remains open before H4.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and
@@ -537,7 +539,11 @@ This comes from a source search at extensions `a78826e`. The appliance contract 
 - `Emulation`: device metrics, locale, time zone, `setAutomationOverride`; `Input.dispatchMouseEvent`; `Browser`: `getVersion`, `setDownloadBehavior`, `close`; `Storage.getCookies`
 - `SystemInfo`: `getInfo`, `getProcessInfo`; `Memory`: `getDOMCounters`, `forciblyPurgeJavaScriptMemory`
 
-Open: the extension command-line tools and tests drive the browser through Playwright, which sends methods of its own. Record a CDP trace of those suites on Hydrogen before this list freezes.
+Also implement the [client additions](native-requirements.md#cdp-clients)
+from the [Hydrogen trace](native-cdp.tsv). Playwright needs DOM node
+resolution, object handles, window and context management, keyboard
+input, emulation and lifecycle events beyond the original list.
+Keep printing and certificate bypass out of the product.
 
 ### What is cut
 
@@ -588,9 +594,12 @@ Consequences outside this repository:
 | K, L, M | K03 to K05, K07, K08, K13, K14, K19, M02 to M05, M09, M12 | K01, K02, K09, K11, K12, K16 to K18, K20, M01, M06, M08, M10, M11 | K06, K10, K15, all of L, M07 |
 | N, O | N01, N03 to N05, N07, N09 to N12, N14, N15, N17, O01, O02, O04 to O06, O09 | N02, N13, N16, O03, O08 | N06, N08, O07 |
 | P, Q | P03, P06, P07, P09, P10, Q01 to Q03, Q05 to Q08 | P01, P02, P04, P05, P08, Q04, Q09, Q10 | |
-| R, S | R03 to R05, R09, S01, S03, S07 to S09, S14 | R01, R06, R08 (WebAuthn), R11, S02, S04 to S06, S12 | R02, R07, R10, S10, S11, S13 |
+| R, S | R03 to R05, R09, S01, S03, S07 to S09, S14 | R01, R06, R08 (WebAuthn), R11, S02, S04 to S06, S10 (memory and process diagnostics), S12 | R02, R07, R10, S11, S13 |
 
-Sections A, B, T and U describe method and build. They are rewritten with the new manifest, not mapped. This table is a first draft at section level. S1 checks each row against its consumer.
+Sections A, B, T and U describe method and build. The
+[native acceptance criteria](native-requirements.md#acceptance-by-consumer)
+cover their replacements. The clients query process, DOM and heap
+counters, so S10 retains these diagnostics. Tracing stays excluded.
 
 ### Engine structure
 
@@ -666,7 +675,7 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 |---|---|---|
 | H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | Done 2026-12-25 |
 | H2 | Architecture contract for the whole engine, reviewed by a second strong agent | Accepted 2026-12-26 |
-| S1 | A CDP trace of the extension and Shadowdriver suites on Hydrogen. The requirement map checked against it. The sites that use WebAuthn. A draft of requirements version 4, which work follows until the owner signs it at O1 | |
+| S1 | [Version 4 draft](native-requirements.md), sign-in evidence, client trace on Hydrogen and revised requirement map | Done 2026-12-26. Owner review at O1 |
 | H3 | The engine's core runs scripts and test262's helper files, within the build limits | H2 |
 | H4 | A pilot of four worker lanes on 12 builtin units | H3 |
 | H5, H6 | All admitted test262 cases and mjsunit; then Intl and Wasm | H4 |
