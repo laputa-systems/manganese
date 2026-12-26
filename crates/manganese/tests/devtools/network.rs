@@ -7,6 +7,9 @@ mod cookies;
 #[path = "network/identity.rs"]
 mod identity;
 
+#[path = "network/storage.rs"]
+mod storage;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;

@@ -40,3 +40,18 @@ fn alternate_encoding_and_origin_isolation() {
     assert!(matches!(ProfileStorage::open(&profile), Err(Error::InvalidVersion)));
     fs::remove_dir_all(profile).unwrap();
 }
+
+#[test]
+fn bounded_reads_charge_both_encodings_and_reject_the_entire_area() {
+    let mut store = ProfileStorage::in_memory().unwrap();
+    let area = StorageKey::first_party_origin("https://a.test").unwrap();
+    let other = StorageKey::first_party_origin("https://b.test").unwrap();
+    store.set(&area, &DomString::from("é"), &DomString(vec![0xd800, 0])).unwrap();
+    store.set(&area, &DomString::from("文"), &DomString::from("")).unwrap();
+    assert!(matches!(store.entries_bounded(&area, 1, 4), Err(Error::Limit)));
+    assert!(matches!(store.entries_bounded(&area, 2, 3), Err(Error::Limit)));
+    assert!(matches!(store.entries_bounded(&area, 2, 0), Err(Error::Limit)));
+    assert_eq!(store.entries_bounded(&area, 2, 4).unwrap(), store.entries(&area).unwrap());
+    assert!(store.entries_bounded(&other, 0, 0).unwrap().is_empty());
+    store.close().unwrap();
+}

@@ -2881,6 +2881,7 @@ dependencies = [
  "laputa-smol",
  "libc",
  "manganese-url",
+ "profile-local-storage",
  "rustix",
  "rustls",
  "rustls-graviola",

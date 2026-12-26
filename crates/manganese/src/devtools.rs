@@ -293,7 +293,8 @@ impl Browser {
     }
 }
 
-pub fn serve(port: u16) -> io::Result<()> {
+pub fn serve(port: u16, profile: Option<&std::path::Path>) -> io::Result<()> {
+    let mut storage = crate::storage::Storage::open(profile)?;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut config = launch::embedded_config();
     let product = format!("Manganese/{}", env!("CARGO_PKG_VERSION"));
@@ -312,7 +313,10 @@ pub fn serve(port: u16) -> io::Result<()> {
     };
     let cookies = endpoint.register_cookie_owner()?;
     let cache = endpoint.register_cache_owner()?;
+    let local = endpoint.register_local_storage()?;
     let network = browser.network.clone();
     let controls = smol::future::or(network.serve(cookies), network.evict(cache));
-    smol::block_on(smol::future::or(browser.run(&endpoint), controls))
+    let controls = smol::future::or(controls, storage.serve(local));
+    let result = smol::block_on(smol::future::or(browser.run(&endpoint), controls));
+    result.and(storage.close())
 }

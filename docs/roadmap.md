@@ -80,6 +80,9 @@ This is the single plan for this repository: all current and future work, and th
   Document scripts read and write the same jar through the browser.
   Selection uses the final document URL. Scripts cannot read or
   replace HttpOnly entries.
+  DevTools can edit first-party local storage across tabs. An explicit
+  [private profile](development.md#native-browser) preserves it on
+  restart. Session storage and page script access remain open.
   A private memory cache serves fresh GETs for documents, scripts,
   styles and XHR. It checks outgoing cookies and Vary, preserves
   response bodies and honors reload and DevTools cache controls.
@@ -90,7 +93,7 @@ This is the single plan for this repository: all current and future work, and th
   the scroll position or the layout viewport. The inline line breaker
   now accounts for a single 1/64 CSS pixel of rounding at the edge.
   Continue with structured script results,
-  persistent storage, isolated worlds, command-line bindings,
+  page access to storage, isolated worlds, command-line bindings,
   text-node quads and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)

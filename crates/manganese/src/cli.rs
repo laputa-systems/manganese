@@ -1,8 +1,12 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
+use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Command { Help, Version, DumpDom, Screenshot, DevTools(u16) }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Command {
+    Help, Version, DumpDom, Screenshot,
+    DevTools { port: u16, profile: Option<PathBuf> },
+}
 
 #[derive(Clone, Copy)]
 struct Argument {
@@ -37,6 +41,10 @@ const ADDRESS: Argument = Argument {
     names: &["--remote-debugging-address"], value: Some("127.0.0.1"),
     description: "Use the loopback address (required if specified).",
 };
+const PROFILE: Argument = Argument {
+    names: &["--user-data-dir"], value: Some("DIR"),
+    description: "Keep localStorage in a private directory (default: memory only).",
+};
 pub const BLANK: &str = "about:blank";
 const START: Argument = literal(&[BLANK], "Optional starting page for DevTools (default).");
 
@@ -50,7 +58,7 @@ const FORMS: &[Form] = &[
     Form { command: Command::Version, action: literal(&["--version", "-v"], "Print the version and source revision.") },
     Form { command: Command::DumpDom, action: literal(&["--dump-dom"], "Write serialized UTF-8 HTML to stdout.") },
     Form { command: Command::Screenshot, action: literal(&["--screenshot"], "Write an 800 by 600 PNG to stdout.") },
-    Form { command: Command::DevTools(0), action: PORT },
+    Form { command: Command::DevTools { port: 0, profile: None }, action: PORT },
 ];
 
 impl Form {
@@ -60,14 +68,15 @@ impl Form {
         match self.command {
             Command::Help | Command::Version => name.into(),
             Command::DumpDom | Command::Screenshot => format!("{headless} {name} {}", INPUT.name()),
-            Command::DevTools(port) if example => format!("{headless} {name}={port}"),
-            Command::DevTools(_) => format!("{headless} {} [{}] [{}]", self.action.syntax(), ADDRESS.syntax(), START.syntax()),
+            Command::DevTools { port, .. } if example => format!("{headless} {name}={port}"),
+            Command::DevTools { .. } => format!("{headless} {} [{}] [{}] [{}]",
+                self.action.syntax(), ADDRESS.syntax(), PROFILE.syntax(), START.syntax()),
         }
     }
 }
 
 fn arguments() -> impl Iterator<Item = Argument> {
-    std::iter::once(HEADLESS).chain(FORMS.iter().map(|form| form.action)).chain([ADDRESS, START, INPUT])
+    std::iter::once(HEADLESS).chain(FORMS.iter().map(|form| form.action)).chain([ADDRESS, PROFILE, START, INPUT])
 }
 
 pub fn help() -> String {
@@ -87,7 +96,7 @@ pub fn help() -> String {
     for flag in FORMS {
         let args = flag.usage(true);
         match flag.command {
-            Command::Help | Command::Version | Command::DevTools(_) => writeln!(text, "  manganese {args}"),
+            Command::Help | Command::Version | Command::DevTools { .. } => writeln!(text, "  manganese {args}"),
             Command::DumpDom | Command::Screenshot => {
                 let output = if flag.command == Command::Screenshot { " >page.png" } else { "" };
                 writeln!(text, "  printf '%s' '<div></div>' | manganese {args}{output}")
@@ -104,14 +113,17 @@ pub fn version() -> String {
 }
 
 fn option(arg: &OsStr) -> Option<Command> {
-    FORMS.iter().find(|flag| flag.action.matches(arg)).map(|flag| flag.command)
+    FORMS.iter().find(|flag| flag.action.matches(arg)).map(|flag| flag.command.clone())
 }
 
-fn is_debugger(name: &str) -> bool { PORT.matches(name.as_ref()) || ADDRESS.matches(name.as_ref()) }
+fn is_debugger(name: &str) -> bool {
+    [PORT, ADDRESS, PROFILE].iter().any(|flag| flag.matches(name.as_ref()))
+}
 
 fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String> {
     let mut port = None;
     let mut address = None;
+    let mut profile = None;
     while let Some(arg) = args.next() {
         if START.matches(arg) || arg == "--" {
             if arg == "--" && args.as_slice().first().is_some_and(|s| START.matches(s)) {
@@ -141,11 +153,18 @@ fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String>
                 if ADDRESS.value != Some(text) { return Err(format!("expected {}, got {text:?}", ADDRESS.syntax())); }
                 address = Some(text);
             }
+            key if PROFILE.matches(key.as_ref()) && profile.is_none() => {
+                let directory = value()?;
+                if directory.is_empty() || directory.starts_with("--") {
+                    return Err(format!("expected {}, got {directory:?}", PROFILE.syntax()));
+                }
+                profile = Some(PathBuf::from(directory));
+            }
             key if is_debugger(key) => return Err(format!("repeated {key}")),
             _ => return Err(format!("unexpected argument {arg:?}")),
         }
     }
-    port.map(Command::DevTools).ok_or_else(|| format!("missing {}", PORT.name()))
+    port.map(|port| Command::DevTools { port, profile }).ok_or_else(|| format!("missing {}", PORT.name()))
 }
 
 pub fn parse(args: &[OsString]) -> Result<Command, String> {
@@ -182,8 +201,12 @@ mod tests {
     #[test]
     fn devtools_requires_one_loopback_listener() {
         let check = |line: &str| parse(&line.split_ascii_whitespace().map(OsString::from).collect::<Vec<_>>());
-        assert_eq!(check("--headless --remote-debugging-port=65535 -- about:blank"), Ok(Command::DevTools(65535)));
-        assert_eq!(check("--headless --remote-debugging-address 127.0.0.1 --remote-debugging-port 0"), Ok(Command::DevTools(0)));
+        assert_eq!(check("--headless --remote-debugging-port=65535 -- about:blank"), Ok(Command::DevTools { port: 65535, profile: None }));
+        assert_eq!(check("--headless --remote-debugging-address 127.0.0.1 --remote-debugging-port 0"), Ok(Command::DevTools { port: 0, profile: None }));
+        for option in ["--user-data-dir=profile", "--user-data-dir profile"] {
+            assert_eq!(check(&format!("--headless {option} --remote-debugging-port 9")),
+                Ok(Command::DevTools { port: 9, profile: Some("profile".into()) }));
+        }
         for flags in [
             "--remote-debugging-port", "--remote-debugging-port=", "--remote-debugging-port=-1",
             "--remote-debugging-port=65536", "--remote-debugging-port=+2",
@@ -191,6 +214,10 @@ mod tests {
             "--remote-debugging-port=0 --remote-debugging-address localhost",
             "--remote-debugging-port 1 --remote-debugging-port 2",
             "--remote-debugging-address 127.0.0.1",
+            "--user-data-dir= --remote-debugging-port 0",
+            "--user-data-dir --remote-debugging-port 0",
+            "--remote-debugging-port 0 --user-data-dir x --user-data-dir=y",
+            "--remote-debugging-port 0 --user-data-dir",
             "--remote-debugging-port 0 about:blank about:blank",
             "--remote-debugging-port 0 --dump-dom -",
             "--remote-debugging-port 0 -- http://localhost/",
@@ -210,7 +237,7 @@ mod tests {
         }
         for form in FORMS {
             let args = form.usage(true).split_ascii_whitespace().map(OsString::from).collect::<Vec<_>>();
-            assert_eq!(parse(&args), Ok(form.command));
+            assert_eq!(parse(&args), Ok(form.command.clone()));
             assert!(help.contains(&form.usage(false)));
         }
     }

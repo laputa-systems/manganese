@@ -19,6 +19,8 @@ pub enum Error {
     InvalidVersion,
     InvalidString,
     DuplicateKey,
+    /// The area's item count or UTF-16 size exceeds the caller's read budget.
+    Limit,
     Clock,
 }
 
@@ -93,12 +95,18 @@ fn encode(value: &DomString) -> Vec<u8> {
     }
 }
 
-fn decode(value: &[u8]) -> Result<DomString> {
-    match value.split_first() {
-        Some((1, rest)) => Ok(DomString(rest.iter().map(|byte| u16::from(*byte)).collect())),
-        Some((0, rest)) if rest.len() % 2 == 0 => Ok(DomString(rest.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect())),
-        _ => Err(Error::InvalidString),
-    }
+fn decode(value: &[u8], remaining: &mut usize) -> Result<DomString> {
+    let (width, bytes) = match value.split_first() {
+        Some((1, rest)) => (1, rest),
+        Some((0, rest)) if rest.len() % 2 == 0 => (2, rest),
+        _ => return Err(Error::InvalidString),
+    };
+    *remaining = remaining.checked_sub(bytes.len() / width).ok_or(Error::Limit)?;
+    Ok(DomString(if width == 1 {
+        bytes.iter().map(|byte| u16::from(*byte)).collect()
+    } else {
+        bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
+    }))
 }
 
 /// A change applied within one synchronous storage transaction.
@@ -144,7 +152,8 @@ impl ProfileStorage {
         Ok(Self { db })
     }
 
-    fn rows(&mut self, area: &StorageKey) -> Result<Vec<(Vec<u8>, DomString, DomString, usize)>> {
+    fn rows(&mut self, area: &StorageKey, max_keys: usize, mut units: usize)
+        -> Result<Vec<(Vec<u8>, DomString, DomString, usize)>> {
         let prefix = area.prefix();
         let mut iter = self.db.new_iter_with_options(ReadOptions { verify_checksums: true, fill_cache: true })?;
         let mut rows = Vec::new();
@@ -153,9 +162,12 @@ impl ProfileStorage {
         while iter.valid() {
             let (key, value) = iter.current().expect("valid iterator");
             let Some(name) = key.strip_prefix(prefix.as_slice()) else { break };
-            let name = decode(name)?;
+            if rows.len() == max_keys { return Err(Error::Limit); }
+            let name = decode(name, &mut units)?;
             if !names.insert(name.clone()) { return Err(Error::DuplicateKey); }
-            rows.push((key.to_vec(), name, decode(&value)?, key.len() - prefix.len() + value.len()));
+            let size = key.len() - prefix.len() + value.len();
+            let value = decode(&value, &mut units)?;
+            rows.push((key.to_vec(), name, value, size));
             iter.advance();
         }
         iter.status()?;
@@ -163,11 +175,21 @@ impl ProfileStorage {
     }
 
     pub fn entries(&mut self, area: &StorageKey) -> Result<Vec<(DomString, DomString)>> {
-        Ok(self.rows(area)?.into_iter().map(|(_, name, value, _)| (name, value)).collect())
+        self.entries_bounded(area, usize::MAX, usize::MAX)
+    }
+
+    /// Load the complete area, charging both keys and values in UTF-16 code units.
+    ///
+    /// # Errors
+    /// Returns [`Error::Limit`] before decoding beyond either budget. Invalid data
+    /// or a database failure also rejects the entire read.
+    pub fn entries_bounded(&mut self, area: &StorageKey, max_keys: usize, max_units: usize)
+        -> Result<Vec<(DomString, DomString)>> {
+        Ok(self.rows(area, max_keys, max_units)?.into_iter().map(|(_, name, value, _)| (name, value)).collect())
     }
 
     pub fn get(&mut self, area: &StorageKey, name: &DomString) -> Result<Option<DomString>> {
-        Ok(self.rows(area)?.into_iter().find_map(|(_, key, value, _)| (key == *name).then_some(value)))
+        Ok(self.rows(area, usize::MAX, usize::MAX)?.into_iter().find_map(|(_, key, value, _)| (key == *name).then_some(value)))
     }
 
     pub fn set(&mut self, area: &StorageKey, name: &DomString, value: &DomString) -> Result<()> {
@@ -179,7 +201,7 @@ impl ProfileStorage {
     }
 
     pub fn apply(&mut self, area: &StorageKey, changes: &[Change<'_>]) -> Result<()> {
-        let rows = self.rows(area)?;
+        let rows = self.rows(area, usize::MAX, usize::MAX)?;
         let mut items: std::collections::BTreeMap<DomString, (Vec<u8>, usize)> = rows.into_iter()
             .map(|(key, name, _, size)| (name, (key, size))).collect();
         let mut batch = WriteBatch::default();
@@ -206,7 +228,7 @@ impl ProfileStorage {
     }
 
     pub fn clear(&mut self, area: &StorageKey) -> Result<()> {
-        let rows = self.rows(area)?;
+        let rows = self.rows(area, usize::MAX, usize::MAX)?;
         if rows.is_empty() { return Ok(()); }
         let mut batch = WriteBatch::default();
         for (key, _, _, _) in rows { batch.delete(&key); }

@@ -94,7 +94,28 @@ agent-admit --memory-max 1G --wait 10m -- cpu-slot run --cpus 1 -- \
 The browser writes its WebSocket URL to standard error. Port zero
 requests a free port. The listener accepts only IPv4 loopback. Anyone
 who can connect can control the browser. Use it on a trusted machine.
-No profile survives exit.
+Storage is in memory by default. To persist first-party local storage,
+give the DevTools command `--user-data-dir=DIR`. Specify a new directory
+under an existing parent or an existing private directory (mode 0700)
+owned by the running user. Use a dedicated location on a trusted disk.
+Only one browser can use it at a time. The browser locks the directory
+before opening DevTools and writes under `DIR/Manganese`. Cookies, cache
+and other browser state remain in memory.
+
+After navigation to an HTTP or HTTPS page, use
+`Storage.getStorageKeyForFrame` with the committed frame ID. Pass its
+`storageKey` and `isLocalStorage: true` together as `storageId` to
+`DOMStorage.getDOMStorageItems`, `setDOMStorageItem`,
+`removeDOMStorageItem` and `clear`. Use `DOMStorage.enable` for events.
+Only the current origin has access. A change is visible to all tabs
+with that origin. The browser rejects opaque origins and session storage.
+Page script access is still pending.
+
+The origin budget is 5,242,880 UTF-16 code units including keys and
+values, with up to 16,384 entries. The browser keeps at most 1,024
+nonempty areas, 131,072 entries and 33,554,432 code units loaded per
+session. A rejected write preserves the old value. An oversized or
+corrupt stored area fails the read. No key is omitted to fit a budget.
 
 Use `Target.getTargets` and `Target.attachToTarget` with `flatten` set
 to true. Send page commands with the returned `sessionId`. An attached

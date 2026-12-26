@@ -42,9 +42,12 @@ struct Client {
 }
 
 impl Client {
-    fn open() -> Self {
+    fn open() -> Self { Self::open_with(&[]) }
+
+    fn open_with(extra: &[&std::ffi::OsStr]) -> Self {
         let mut browser = Browser(Command::new(env!("CARGO_BIN_EXE_manganese"))
-            .args(["--headless", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port", "0", "about:blank"])
+            .args(["--headless", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port", "0"])
+            .args(extra).arg("about:blank")
             .stdin(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap());
         let mut line = String::new();
         BufReader::new(browser.0.stderr.as_mut().unwrap()).read_line(&mut line).unwrap();

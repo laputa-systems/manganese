@@ -20,6 +20,7 @@ img-png = { path = "../../vendor/img/codecs/png", default-features = false }
 js-engine.workspace = true
 libc = "=0.2.191"
 manganese-url = { path = "../url" }
+profile-local-storage = { path = "../profile-local-storage" }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "thread"] }
 sandbox = { path = "../sandbox" }
 smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
