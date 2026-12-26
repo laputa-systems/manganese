@@ -898,7 +898,10 @@ impl Handler {
                 let progress = sink.network.lock().expect("session network state is not poisoned").as_ref()
                     .ok_or(crate::document_body::STREAM_UNKNOWN).and_then(|network| network.stream_progress(&request));
                 let progress = match progress {
-                    Ok(progress) => progress,
+                    Ok(crate::document_body::ReadStream::Live(progress)) => progress,
+                    Ok(crate::document_body::ReadStream::FailedBeforeData) => {
+                        return Some(Answer { reply: crate::cdp::stream_reply(id, Ok(String::new())), enabled_network: false });
+                    }
                     Err(error) => return Some(Answer { reply: crate::cdp::stream_reply(id, Err(error)), enabled_network: false }),
                 };
                 let state = progress.lock().expect("document stream state is not poisoned");

@@ -795,10 +795,19 @@ fn overlapping_xhr_completes_by_serial_and_cancels_only_aborted_transfers() {
         event["method"] == "Network.loadingFailed" && event["params"]["requestId"] == sent["a"]
             && event["params"]["canceled"] == true
     ));
+    let aborted = json!({"requestId":sent["a"]});
+    let no_data = client.request(session, "Network.getResponseBody", aborted.clone());
+    assert_eq!(no_data["error"], json!({"code":-32000,"message":"No data found for resource with given identifier"}));
+    assert_eq!(client.call(session, "Network.streamResourceContent", aborted.clone()), json!({"bufferedData":""}));
     client.eval(session, "send('g')");
     accept_next(&mut sockets);
     client.call(session, "Page.navigate", json!({"url":"about:blank#fresh"}));
     for path in ["/d", "/g"] { assert_eq!(sockets.remove(path).unwrap().read(&mut [0]).unwrap(), 0); }
+    let expired = client.request(session, "Network.getResponseBody", aborted.clone());
+    assert_eq!(expired["error"]["message"], "No resource with given identifier found");
+    assert_eq!(client.request(session, "Network.streamResourceContent", aborted)["error"]["code"], -32602);
+    let old = client.request(session, "Network.getResponseBody", json!({"requestId":sent["f"]}));
+    assert_eq!(old["error"]["message"], "No resource with given identifier found");
     assert_eq!(client.eval(session, "typeof requests")["value"], "undefined");
     client.close();
 }

@@ -718,6 +718,17 @@ impl EventPublisher {
         self.observe(frame, request, request)
     }
 
+    /// Expire response bodies and streams when a local document replaces
+    /// the current loader without starting a network request.
+    pub fn commit_local_document(&self, frame: &str) {
+        let Some(handler) = self.0.upgrade() else { return; };
+        for sink in handler.subscribers(&Session::Page(frame.to_owned())) {
+            if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
+                network.commit_local();
+            }
+        }
+    }
+
     /// Observe a request on the current document. A request ID must be unique
     /// within the target and distinct from its loader for a subresource.
     /// A pending navigation can overlap up to [`MAX_ACTIVE_SUBRESOURCES`]
@@ -798,7 +809,7 @@ impl DocumentCapture {
 
     /// Forgets a load that produced no document, so that its body is unknown rather than pending.
     pub fn discard(&self) {
-        self.fail();
+        self.mark_failed();
         for sink in self.sessions.iter().filter_map(Weak::upgrade) {
             if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
                 network.discard(&self.request, &self.progress);
@@ -808,8 +819,19 @@ impl DocumentCapture {
 
     /// Marks an unsuccessful transfer while retaining any received bytes.
     pub fn fail(&self) {
+        if !self.mark_failed() { return; }
+        for sink in self.sessions.iter().filter_map(Weak::upgrade) {
+            if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
+                network.fail_before_data(&self.request, &self.progress);
+            }
+        }
+    }
+
+    fn mark_failed(&self) -> bool {
         let mut progress = self.progress.lock().expect("document stream state is not poisoned");
-        if progress.status == crate::document_body::StreamStatus::Loading { progress.status = crate::document_body::StreamStatus::Failed; }
+        if progress.status != crate::document_body::StreamStatus::Loading { return false; }
+        progress.status = crate::document_body::StreamStatus::Failed;
+        progress.bytes.as_ref().is_some_and(Vec::is_empty)
     }
 
     /// Discards the previous loader's retained response when this document commits.

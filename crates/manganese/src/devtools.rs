@@ -196,7 +196,9 @@ impl Browser {
             .ok_or_else(|| NavigationFailure::Failed("Execution context limit reached".into()))?;
         let (document, recv) = command.commit_rendered(&url, chain, &loader, title).ok_or(NavigationFailure::Stopped)?;
         page.committed();
-        observation.into_iter().for_each(crate::network::Navigation::commit);
+        observation.map_or_else(
+            || self.events.commit_local_document(frame), crate::network::Navigation::commit,
+        );
         let mut tab = Tab {
             agent: command.user_agent_override(),
             frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(),

@@ -6,6 +6,7 @@ use base64::Engine as _;
 const DEFAULT_RESOURCE_LIMIT: usize = 20_000_000;
 const DEFAULT_TOTAL_LIMIT: usize = 200_000_000;
 pub(crate) const UNKNOWN: &str = "No resource with given identifier found";
+const UNAVAILABLE: &str = "No data found for resource with given identifier";
 const EVICTED: &str = "Request content was evicted from inspector cache";
 pub(crate) const STREAM_UNKNOWN: &str = "Request with the provided ID does not exists";
 pub(crate) const STREAM_FINISHED: &str = "Request with the provided ID has already finished loading";
@@ -41,7 +42,14 @@ struct Retained {
     id: String,
     loader: String,
     size: usize,
-    body: Option<Arc<Body>>,
+    body: Stored,
+}
+
+enum Stored { Complete(Arc<Body>), Evicted, FailedBeforeData }
+
+pub(crate) enum ReadStream {
+    Live(Arc<Mutex<StreamProgress>>),
+    FailedBeforeData,
 }
 
 pub(crate) struct NetworkSession {
@@ -78,12 +86,15 @@ impl NetworkSession {
         });
     }
 
-    pub(crate) fn stream_progress(&self, id: &str) -> Result<Arc<Mutex<StreamProgress>>, &'static str> {
+    pub(crate) fn stream_progress(&self, id: &str) -> Result<ReadStream, &'static str> {
         if let Some(stream) = self.streams.iter().find(|stream| stream.id == id) {
-            return Ok(Arc::clone(&stream.progress));
+            return Ok(ReadStream::Live(Arc::clone(&stream.progress)));
         }
-        if self.completed.iter().any(|entry| entry.id == id) { return Err(STREAM_FINISHED); }
-        Err(STREAM_UNKNOWN)
+        match self.completed.iter().rev().find(|entry| entry.id == id) {
+            Some(Retained { body: Stored::FailedBeforeData, .. }) => Ok(ReadStream::FailedBeforeData),
+            Some(_) => Err(STREAM_FINISHED),
+            None => Err(STREAM_UNKNOWN),
+        }
     }
 
     pub(crate) fn stream(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>, data: &StreamProgress) -> Result<String, &'static str> {
@@ -117,7 +128,7 @@ impl NetworkSession {
                 }
                 available = 0;
             }
-            entry.body = None;
+            entry.body = Stored::Evicted;
             entry.size = 0;
         }
     }
@@ -130,6 +141,12 @@ impl NetworkSession {
         }
     }
 
+    pub(crate) fn commit_local(&mut self) {
+        self.pending_commit = Weak::new();
+        self.streams.clear();
+        self.completed.clear();
+    }
+
     pub(crate) fn discard(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>) {
         if self.pending_commit.ptr_eq(&Arc::downgrade(progress)) { self.pending_commit = Weak::new(); }
         self.streams.retain(|stream| stream.id != id || !Arc::ptr_eq(&stream.progress, progress));
@@ -137,18 +154,38 @@ impl NetworkSession {
 
     pub(crate) fn finish(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>,
         bytes: &[u8], make_body: impl FnOnce() -> Arc<Body>) {
+        let limit = self.limit;
+        self.retain(id, progress, |stream| {
+            if stream.evicted || bytes.len() > limit { Stored::Evicted } else { Stored::Complete(make_body()) }
+        });
+    }
+
+    pub(crate) fn fail_before_data(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>) {
+        if self.streams.iter().any(|stream| stream.id == id && stream.id != stream.loader) {
+            self.retain(id, progress, |_| Stored::FailedBeforeData);
+        }
+    }
+
+    fn retain(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>, store: impl FnOnce(&StreamSession) -> Stored) {
         let Some(index) = self.streams.iter().position(|s| s.id == id && Arc::ptr_eq(&s.progress, progress)) else { return; };
         let stream = self.streams.remove(index);
-        let body = (!stream.evicted && bytes.len() <= self.limit).then(make_body);
-        let size = body.as_ref().map_or(0, |body| body.storage_size());
+        let body = store(&stream);
+        let size = match &body {
+            Stored::Complete(body) => body.storage_size(),
+            Stored::Evicted | Stored::FailedBeforeData => 0,
+        };
         if self.completed.len() == MAX_RETAINED_REQUESTS { self.completed.pop_front(); }
         self.completed.push_back(Retained { id: stream.id, loader: stream.loader, size, body });
         self.trim();
     }
 
     pub(crate) fn get(&self, id: &str) -> Result<Arc<Body>, &'static str> {
-        if self.streams.iter().any(|stream| stream.id == id) { return Err("No data found for resource with given identifier"); }
-        self.completed.iter().rev().find(|entry| entry.id == id).ok_or(UNKNOWN)?.body.clone().ok_or(EVICTED)
+        if self.streams.iter().any(|stream| stream.id == id) { return Err(UNAVAILABLE); }
+        match &self.completed.iter().rev().find(|entry| entry.id == id).ok_or(UNKNOWN)?.body {
+            Stored::Complete(body) => Ok(Arc::clone(body)),
+            Stored::Evicted => Err(EVICTED),
+            Stored::FailedBeforeData => Err(UNAVAILABLE),
+        }
     }
 }
 

@@ -342,7 +342,10 @@ Each attached Network session retains completed response bodies for
 its current loader and separates up to four subresource streams from a
 pending navigation. A successful commit drops older loaders. The last
 4096 completed request IDs distinguish evicted bodies from unknown
-requests. Per-resource and total buffer limits apply to stored bodies,
+requests. If an XHR fails before any bytes arrive, DevTools can still
+read its empty stream but has no response body. A new document,
+including a local one, expires both active and retained requests.
+Per-resource and total buffer limits apply to stored bodies,
 with the newest responses retained first.
 `Fetch.enable` can pause the document before resolution. Continue, fail
 or fulfill it on the owning session. Include a supported Content-Type
