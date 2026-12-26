@@ -440,7 +440,9 @@ fn stop_loading_preempts_document_and_parser_io_but_keeps_the_current_page() {
     assert!(next["loaderId"].is_string(), "{next}");
     client.call(&session, "Page.stopLoading", json!({}));
     assert_eq!(client.eval(&session, "document.title")["value"], "Next");
+    let diagnostics = client.browser.0.stderr.take().unwrap();
     client.close();
+    assert_eq!(std::io::read_to_string(diagnostics).unwrap(), "");
 }
 
 #[test]

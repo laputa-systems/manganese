@@ -63,6 +63,24 @@ async fn next(requests: &NavigationReceiver, tabs: &mut [Tab]) -> Event {
     smol::future::or(async { Event::Page(requests.recv().await) }, smol::future::or(inspector, stop)).await
 }
 
+enum NavigationFailure {
+    Stopped,
+    Failed(String),
+}
+
+impl From<String> for NavigationFailure {
+    fn from(message: String) -> Self { Self::Failed(message) }
+}
+
+impl NavigationFailure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Stopped => "net::ERR_ABORTED",
+            Self::Failed(message) => message,
+        }
+    }
+}
+
 struct Browser {
     requests: Rc<NavigationReceiver>,
     tabs: Vec<Tab>,
@@ -72,12 +90,12 @@ struct Browser {
 }
 
 impl Browser {
-    fn commit(&mut self, command: &NavigationCommand) -> Result<String, String> {
+    fn commit(&mut self, command: &NavigationCommand) -> Result<String, NavigationFailure> {
         let frame = command.target_id();
         let existing = self.tabs.iter().position(|tab| tab.frame == frame);
-        if self.tabs.len() >= MAX_PAGES && existing.is_none() { return Err("Page limit reached".into()); }
+        if self.tabs.len() >= MAX_PAGES && existing.is_none() { return Err(NavigationFailure::Failed("Page limit reached".into())); }
         let stop = command.stop_signal();
-        if command.target_lifetime().is_closed() || stop.requested() { return Err("net::ERR_ABORTED".into()); }
+        if command.target_lifetime().is_closed() || stop.requested() { return Err(NavigationFailure::Stopped); }
         let scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
             .flat_map(|(_, entries)| entries.into_iter().map(|entry| entry.source))
             .chain(command.reload_script().map(str::to_owned))
@@ -92,7 +110,7 @@ impl Browser {
             scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"));
         let (url, path, html, chain) = if network {
             if command.referrer().is_some() || !command.extra_headers().is_empty() {
-                return Err("Unsupported custom navigation headers".into());
+                return Err(NavigationFailure::Failed("Unsupported custom navigation headers".into()));
             }
             let mut nav = crate::network::Navigation::start(&self.events, frame, &loader);
             let load = crate::network::document(requested, &mut nav, || target.closed()).map_err(|e| e.to_string())?;
@@ -102,14 +120,15 @@ impl Browser {
             target.base = Some(load.url);
             (url, path, load.body, load.chain)
         } else {
-            (requested.into(), "/".into(), crate::resources::document(requested)?, None)
+            (requested.into(), "/".into(), crate::resources::document(requested).map_err(str::to_owned)?, None)
         };
         let (mut page, _) = Page::load(path, &html, Some(target), &scripts).map_err(|error| error.to_string())?;
         let ready = monotonic_timestamp();
         let title = page.title().map_err(|error| error.to_string())?;
         let context = self.next_context;
-        self.next_context = context.checked_add(1).ok_or("Execution context limit reached")?;
-        let (document, recv) = command.commit_rendered(&url, chain, &loader, title).ok_or("net::ERR_ABORTED")?;
+        self.next_context = context.checked_add(1)
+            .ok_or_else(|| NavigationFailure::Failed("Execution context limit reached".into()))?;
+        let (document, recv) = command.commit_rendered(&url, chain, &loader, title).ok_or(NavigationFailure::Stopped)?;
         page.committed();
         if let Some(nav) = observation { nav.commit(); }
         let mut tab = Tab {
@@ -133,17 +152,17 @@ impl Browser {
         for client in &tab.runtime { tab.notify_context(client); }
         tab.dom.updated();
         if !self.events.publish_loaded(frame, &loader, [ready, monotonic_timestamp()]) {
-            return Err("net::ERR_ABORTED".into());
+            return Err(NavigationFailure::Stopped);
         }
         self.tabs.push(tab);
         Ok(loader)
     }
 
-    fn navigate(&mut self, mut command: NavigationCommand) -> Result<(), String> {
+    fn navigate(&mut self, mut command: NavigationCommand) -> Result<(), NavigationFailure> {
         command.start();
         let result = self.commit(&command).map_err(|reason| {
             if command.stop_signal().requested() || command.target_lifetime().is_closed() {
-                "net::ERR_ABORTED".to_owned()
+                NavigationFailure::Stopped
             } else {
                 reason
             }
@@ -151,7 +170,7 @@ impl Browser {
         let frame_id = command.target_id().to_owned();
         let reply = NavigationResult {
             frame_id, loader_id: result.as_ref().ok().cloned(),
-            error_text: result.as_ref().err().cloned(), is_download: false,
+            error_text: result.as_ref().err().map(|error| error.message().to_owned()), is_download: false,
         };
         command.respond(reply);
         result.map(drop)
@@ -162,7 +181,11 @@ impl Browser {
         let Some(PageCommand::Navigate(initial)) = self.requests.recv().await else {
             return Err(io::Error::other("missing startup page"));
         };
-        self.navigate(initial).map_err(io::Error::other)?;
+        match self.navigate(initial) {
+            Ok(()) => {}
+            Err(NavigationFailure::Stopped) => return Ok(()),
+            Err(NavigationFailure::Failed(reason)) => return Err(io::Error::other(reason)),
+        }
         eprintln!("DevTools listening on {}", endpoint.browser_url());
         loop {
             interrupt::checkpoint()?;
@@ -170,7 +193,7 @@ impl Browser {
                 Event::Page(None) => return Ok(()),
                 Event::Page(Some(PageCommand::StopLoading(stop))) => { stop.respond(); }
                 Event::Page(Some(PageCommand::Navigate(command))) => {
-                    if let Err(reason) = self.navigate(command) {
+                    if let Err(NavigationFailure::Failed(reason)) = self.navigate(command) {
                         eprintln!("manganese: navigation failed: {reason}");
                     }
                 }
