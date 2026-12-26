@@ -1,6 +1,7 @@
 import base64
 import errno
 import hashlib
+from io import StringIO
 from http.client import HTTPConnection
 import json
 import os
@@ -48,15 +49,38 @@ class LocalComparisonTest(unittest.TestCase):
             return subprocess.run([sys.executable, '-B', 'local.py', *args], cwd=ROOT,
                                   capture_output=True, text=True, timeout=5)
 
-        self.assertIn('--ladybird', invoke().stdout)
-        self.assertIn('Ctrl-C', invoke('--help').stdout)
-        self.assertIn('source sha256', invoke('--version').stdout)
+        usage = invoke('-h')
+        self.assertIn('local.py --browser ./manganese --ladybird ./ladybird', usage.stdout)
+        self.assertIn('Ctrl-C', usage.stdout)
+        self.assertIn('https://github.com/laputa-systems/manganese', usage.stdout)
+        for result in [usage, invoke(), invoke('--help')]:
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stderr, '')
+            self.assertEqual(result.stdout, usage.stdout)
+        for option in ['--version', '-v']:
+            version = invoke(option)
+            self.assertEqual(version.returncode, 0)
+            self.assertEqual(version.stderr, '')
+            self.assertRegex(version.stdout, r'^local\.py 1 \(source sha256 [0-9a-f]{12}\)\n$')
+        with patch('sys.argv', ['local.py', '--version']), patch('sys.stdout', new_callable=StringIO) as out:
+            with patch.object(out, 'isatty', return_value=True), self.assertRaises(SystemExit) as exit_status:
+                local.main()
+            self.assertEqual(exit_status.exception.code, 0)
+            self.assertIn('https://github.com/laputa-systems/manganese', out.getvalue())
         for flags in [['--browser'], ['--ladybird', 'src'], ['--browser', 'a', '--browser', 'b'],
                       ['--browser', 'a', '--ladybird', 'src', '--ladybird', 'src']]:
             result = invoke(*flags)
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, '')
             self.assertIn('local.py -h', result.stderr)
+
+    def test_malformed_contracts_are_rejected_before_replay(self):
+        row = {'name': 'page', 'markup': '', 'read': '1', 'expected': '1', 'required': True}
+        with tempfile.TemporaryDirectory() as directory:
+            for invalid in [[{}], [row | {'name': 1}], [row | {'required': 1}], [row, row],
+                            [row | {'read': None}], [row | {'disabled': True}], {'page': row}]:
+                with patch('local.json.loads', return_value=invalid), self.assertRaises(ValueError):
+                    local.fixtures(Path(directory))
 
     def test_disagreement_is_visible_and_a_missing_observation_is_fatal(self):
         expected = {'one.html': 'yes', 'two.html': 'yes'}
@@ -74,11 +98,13 @@ class LocalComparisonTest(unittest.TestCase):
             local.repeated('candidate', candidate, expected)
 
     def test_only_unsupported_navigation_is_a_scored_observation(self):
-        for message, detached in [('unsupported page feature', 'p'), ('failed', 'p'), ('unsupported page feature', 'stale')]:
+        for message, detached, unsupported in [('unsupported page feature', 'p', True), ('failed', 'p', False),
+                                                ('unsupported page feature', 'stale', False),
+                                                ('unknown', 'p', False), (None, 'p', False)]:
             client = Mock()
             client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {}, {'errorText': message}, {}]
             client.wait_event.return_value = {'sessionId': detached}
-            if message == 'failed' or detached != 'p':
+            if not unsupported:
                 with self.assertRaisesRegex(RuntimeError, 'could not navigate'):
                     local.read(client, 'http://localhost/a.html')
             else:

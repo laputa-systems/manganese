@@ -1,4 +1,4 @@
-"""Read regular WPT files from a Linux checkout without following links."""
+"""Linux file access, loopback setup and local browser dependencies for WPT replay."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -7,7 +7,9 @@ from http.client import HTTPException, parse_headers
 from io import BytesIO
 import os
 from pathlib import Path
+import socket
 import stat
+import subprocess
 import sys
 
 TYPES = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.css': 'text/css',
@@ -24,6 +26,19 @@ class InvalidPath(ValueError):
 def require_host() -> None:
     if sys.platform != 'linux' or not Path('/proc/self/fd').is_dir():
         raise RuntimeError('WPT replay requires Linux with /proc/self/fd')
+
+
+def prepare_loopback() -> None:
+    require_host()
+    if socket.gethostname() != 'threadripper' or {name for _, name in socket.if_nameindex()} != {'lo'}:
+        raise ValueError('use a loopback-only network namespace on Threadripper')
+    subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True, timeout=5)
+
+
+def ladybird_environment(source: Path) -> dict[str, str]:
+    lib = source / 'Build/release-deps/x64-linux-dynamic/lib'
+    return {**os.environ, 'LADYBIRD_SOURCE_DIR': str(source),
+            'LD_LIBRARY_PATH': f'{source}/Build/release/lib:{lib}'}
 
 
 def open_directory(name: Path | str, parent: int | None = None) -> int:

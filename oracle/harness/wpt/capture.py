@@ -5,7 +5,7 @@ import base64
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import csv
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 import hashlib
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -231,10 +231,20 @@ def results(report: object) -> Cases:
     return cases
 
 
+class NavigationFailure(StrEnum):
+    # Page.navigate exposes web_protocol::Failure in CDP's errorText field.
+    UNSUPPORTED = 'unsupported page feature'
+    FAILED = 'failed'
+
+
 class NavigationError(RuntimeError):
     def __init__(self, reply: dict[str, object]) -> None:
         super().__init__(f'could not navigate: {reply}')
-        self.reason = reply.get('errorText')
+        try:
+            self.kind = NavigationFailure(reply.get('errorText'))
+        except ValueError:
+            self.kind = NavigationFailure.FAILED
+        self.cleanup_failed = False
 
 
 @contextmanager
@@ -272,8 +282,10 @@ def visit(client: Cdp, url: str) -> Iterator[str]:
         except (OSError, RuntimeError, ValueError) as error:
             if failure is None:
                 raise
+            if isinstance(failure, NavigationError):
+                failure.cleanup_failed = True
             failure.add_note(f'closing page also failed: {error}')
-    client.events.clear()
+        client.events.clear()
 
 
 def document(client: Cdp, url: str) -> Cases:

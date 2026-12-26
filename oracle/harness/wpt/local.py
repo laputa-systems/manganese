@@ -9,13 +9,13 @@ import os
 from pathlib import Path
 import re
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 
 import capture
+from resources_linux import ladybird_environment, prepare_loopback
 
 HERE = Path(__file__).resolve().parent
 
@@ -28,18 +28,22 @@ def digest(binary: Path) -> str:
 def fixtures(root: Path) -> tuple[dict[str, str], set[str]]:
     required: set[str] = set()
     expected: dict[str, str] = {}
-    for case in json.loads((HERE / 'local.json').read_text(encoding='utf-8')):
-        name = case['name'] + '.html'
+    cases = json.loads((HERE / 'local.json').read_text(encoding='utf-8'))
+    if not isinstance(cases, list):
+        raise ValueError('expected a list of browser contracts')
+    for index, case in enumerate(cases, 1):
+        match case:
+            case {'name': str(stem), 'markup': str(body), 'read': str(expression),
+                  'expected': str(result), 'required': bool(blocking)} if len(case) == 5:
+                name = stem + '.html'
+            case _:
+                raise ValueError(f'invalid browser contract at row {index}')
         if name in expected or not re.fullmatch(r'[a-z0-9-]+\.html', name):
             raise ValueError(f'invalid fixture name: {name!r}')
-        if not all(isinstance(case[field], str) for field in ('markup', 'read', 'expected')):
-            raise ValueError(f'invalid fixture text: {name}')
-        expected[name] = case['expected']
-        if not isinstance(case['required'], bool):
-            raise ValueError(f'missing gate decision for {name}')
-        if case['required']:
+        expected[name] = result
+        if blocking:
             required.add(name)
-        markup = '<!doctype html><meta charset=utf-8><body>' + case['markup']
+        markup = '<!doctype html><meta charset=utf-8><body>' + body
         script = """
             var observed;
             window.addEventListener('load', function() {
@@ -51,7 +55,7 @@ def fixtures(root: Path) -> tuple[dict[str, str], set[str]]:
                 }
                 if (window.internals) window.internals.signalTestIsDone(observed);
             });
-        """.replace('EXPRESSION', case['read'])
+        """.replace('EXPRESSION', expression)
         (root / name).write_text(markup + '<script>' + script + '</script>', encoding='utf-8')
     if not required:
         raise ValueError('empty browser contract set')
@@ -67,12 +71,12 @@ def read(client: capture.Cdp, url: str) -> str | None:
                 raise ValueError(f'no observation for {url}: {result}')
             return text
     except capture.NavigationError as error:
-        if error.reason == 'unsupported page feature' and not getattr(error, '__notes__', None):
+        if error.kind is capture.NavigationFailure.UNSUPPORTED and not error.cleanup_failed:
             return None
         raise
 
 
-def endpoint(process: subprocess.Popen, fd: int) -> str:
+def endpoint(process: subprocess.Popen[bytes], fd: int) -> str:
     end = time.monotonic() + 10
     while time.monotonic() < end:
         line, newline, _ = os.pread(fd, 4096, 0).partition(b'\n')
@@ -104,9 +108,6 @@ def native(browser: Path, origin: str, names: list[str]) -> dict[str, str | None
                 process.wait()
 
 
-PIN = (HERE / 'ladybird.rev').read_text(encoding='ascii').strip()
-
-
 def bird_replay(source: Path, pages: Path, work: Path, names: list[str]) -> dict[str, str]:
     tree = work / 'tests'
     for kind in ['Accessibility', 'Layout', 'Ref', 'Crash', 'Screenshot']:
@@ -119,14 +120,11 @@ def bird_replay(source: Path, pages: Path, work: Path, names: list[str]) -> dict
         target.symlink_to((source / 'Tests/LibWeb' / directory).resolve(strict=True), target_is_directory=True)
     for name in names:
         (tree / 'Text/input' / name).write_bytes((pages / name).read_bytes())
-    env = os.environ.copy()
-    env['LADYBIRD_SOURCE_DIR'] = str(source)
+    env = ladybird_environment(source)
     for key in ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'TMPDIR']:
         directory = work / key
         directory.mkdir(mode=0o700)
         env[key] = str(directory)
-    lib = source / 'Build/release-deps/x64-linux-dynamic/lib'
-    env['LD_LIBRARY_PATH'] = f'{source}/Build/release/lib:{lib}'
     command = [source / 'Build/release/bin/test-web', '--test-path', tree, '--results-dir', work / 'results',
                '--test-concurrency', '1', '--rebaseline']
     with subprocess.Popen(command, env=env, cwd=source, start_new_session=True, stdin=subprocess.DEVNULL,
@@ -153,9 +151,10 @@ def repeated[T](engine: str, first: T, second: T) -> T:
 
 
 def ladybird(source: Path, root: Path, pages: Path, names: list[str]) -> dict[str, str]:
+    pin = (HERE / 'ladybird.rev').read_text(encoding='ascii').strip()
     revision = subprocess.check_output(['git', '-C', source, 'rev-parse', 'HEAD'], timeout=10).decode().strip()
-    if revision != PIN or subprocess.check_output(['git', '-C', source, 'status', '--porcelain'], timeout=30):
-        raise ValueError(f'expected clean Ladybird {PIN}')
+    if revision != pin or subprocess.check_output(['git', '-C', source, 'status', '--porcelain'], timeout=30):
+        raise ValueError(f'expected clean Ladybird {pin}')
     print('Ladybird', revision, digest(source / 'Build/release/bin/test-web'))
     return repeated('Ladybird', bird_replay(source, pages, root / 'bird1', names),
                     bird_replay(source, pages, root / 'bird2', names))
@@ -193,9 +192,7 @@ def report(expected: dict[str, str], required: set[str], engines: dict[str, dict
 
 
 def compare(manganese: Path, bird: Path | None) -> None:
-    if {name for _, name in socket.if_nameindex()} != {'lo'}:
-        raise ValueError('use a loopback-only network namespace')
-    subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True, timeout=5)
+    prepare_loopback()
     with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as staging:
         browser = capture.verified_root(capture.frozen_archive('hydrogen-r2-amd64', Path(staging))) / 'chromium'
     print('Hydrogen', capture.verify_browser(browser))
@@ -227,7 +224,7 @@ Ctrl-C stops the current replay, cleans up and exits by SIGINT (130 in a shell).
 A second Ctrl-C forces exit. Rerun from the beginning after interruption.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), HERE / 'local.json', HERE / 'ladybird.rev', HERE / 'capture.py')
+    modules = (Path(__file__), HERE / 'local.json', HERE / 'ladybird.rev', HERE / 'capture.py', HERE / 'resources_linux.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'
     parser.add_argument('-v', '--version', action='version',
