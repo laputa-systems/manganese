@@ -218,6 +218,9 @@ mod tests {
             "Cache-Control: max-age=90\r\nAge: 99999999999999999999999999".to_owned(),
             format!("Cache-Control: max-age=90\r\n{}", "X-Test: ok\r\n".repeat(MAX_FIELDS)),
             "Cache-Control: max-age=300\r\nVary: *".to_owned(),
+            "Cache-Control: max-age=300\r\nVary: Connection".to_owned(),
+            "Cache-Control: max-age=300\r\nVary: PrIoRiTy".to_owned(),
+            "Cache-Control: max-age=300\r\nVary: Invalid Field".to_owned(),
             format!("Cache-Control: max-age=300\r\nVary: {}x", "Cookie, ".repeat(MAX_VARY)),
         ] {
             let fresh = miss(&mut cache, &req, 1);
@@ -248,6 +251,22 @@ mod tests {
         cache.clear();
         assert_eq!(cache.bytes, 0);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn charge_includes_request_identity_metadata_and_the_certificate_chain() {
+        let mut cache = Cache::default();
+        let mut req = request();
+        req.cookie = "user=tea".to_owned();
+        let mut fresh = response("Cache-Control: max-age=300\r\nVary: Referer", "menu");
+        fresh.certificates = vec![vec![2; 32], vec![3; 53]];
+        let first = miss(&mut cache, &req, 1);
+        cache.finish(first, &fresh, 2);
+        let entry = cache.entries.front().unwrap();
+        let expected = 4 + 32 + 53 + entry.policy.metadata_length() + req.url.len() + req.cookie.len();
+        assert_eq!(cache.bytes, expected);
+        cache.clear();
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]
