@@ -1186,3 +1186,50 @@ fn local_storage_commands_are_correlated_and_published_after_reply() {
     assert!(event.contains(r#""key":"\ud800","newValue":"\udfff""#), "{event}");
     assert_eq!(next_message(&mut second), event);
 }
+
+#[test]
+fn bodies_share_a_loader_and_survive_a_failed_replacement_until_commit() {
+    let endpoint = endpoint();
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    send_command(&mut page, r#"{"id":1,"method":"Network.enable","params":{"maxTotalBufferSize":10}}"#);
+    next_message(&mut page);
+    let publisher = endpoint.event_publisher();
+    let first = publisher.observe_document(launch::PAGE_ID, "one");
+    first.finish(b"text/plain", b"doc");
+    first.commit();
+
+    let data = publisher.observe_resource(launch::PAGE_ID, "one", "stock");
+    let failed = publisher.observe_document(launch::PAGE_ID, "bad");
+    data.receive_chunk(b"tea", 1.0);
+    assert!(next_message(&mut page).contains(r#""requestId":"stock""#));
+    failed.discard();
+    data.finish(b"text/plain", b"tea");
+
+    let response = |socket: &mut TcpStream, request: &str| {
+        send_command(socket, &format!(r#"{{"id":2,"method":"Network.getResponseBody","params":{{"requestId":"{request}"}}}}"#));
+        next_message(socket)
+    };
+    for (id, text) in [("one", "doc"), ("stock", "tea")] {
+        assert_eq!(response(&mut page, id), format!(r#"{{"id":2,"result":{{"body":"{text}","base64Encoded":false}}}}"#));
+    }
+    assert!(response(&mut page, "bad").contains("No resource with given identifier found"));
+
+    let larger = publisher.observe_resource(launch::PAGE_ID, "one", "count");
+    larger.finish(b"text/plain", b"enough");
+    assert!(response(&mut page, "one").contains("Request content was evicted from inspector cache"));
+    assert!(response(&mut page, "stock").contains(r#""body":"tea""#));
+    send_command(&mut page, r#"{"id":3,"method":"Network.enable","params":{"maxTotalBufferSize":7}}"#);
+    next_message(&mut page);
+    assert!(response(&mut page, "stock").contains("Request content was evicted from inspector cache"));
+    assert!(response(&mut page, "count").contains(r#""body":"enough""#));
+
+    let stale = publisher.observe_resource(launch::PAGE_ID, "one", "late");
+    let next = publisher.observe_document(launch::PAGE_ID, "two");
+    next.commit();
+    next.finish(b"text/plain", b"next");
+    stale.finish(b"text/plain", b"oops");
+    for id in ["one", "stock", "count", "late"] {
+        assert!(response(&mut page, id).contains("No resource with given identifier found"));
+    }
+    assert!(response(&mut page, "two").contains(r#""body":"next""#));
+}

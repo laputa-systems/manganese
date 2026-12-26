@@ -30,84 +30,121 @@ impl StreamProgress {
 
 struct StreamSession {
     id: String,
+    loader: String,
     progress: Arc<Mutex<StreamProgress>>,
     active: bool,
     evicted: bool,
 }
 
-pub(crate) struct NetworkSession {
-    limit: usize,
-    loading: Option<String>,
-    completed: Option<(String, CapturedBody)>,
-    stream: Option<StreamSession>,
+struct Retained {
+    id: String,
+    loader: String,
+    size: usize,
+    body: Option<Arc<Body>>,
 }
 
-enum CapturedBody { Available(Arc<Body>), Evicted }
+pub(crate) struct NetworkSession {
+    limit: usize,
+    total: usize,
+    streams: Vec<StreamSession>,
+    completed: std::collections::VecDeque<Retained>,
+}
+
+const MAX_RETAINED_REQUESTS: usize = 4096;
 
 impl NetworkSession {
     pub(crate) fn new(resource: Option<i32>, total: Option<i32>) -> Self {
-        Self { limit: buffer_limit(resource, total), loading: None, completed: None, stream: None }
+        let (limit, total) = limits(resource, total);
+        Self { limit, total, streams: Vec::new(), completed: std::collections::VecDeque::new() }
     }
 
-    pub(crate) fn start(&mut self, id: &str, progress: Arc<Mutex<StreamProgress>>) {
-        self.loading = Some(id.to_owned());
-        self.stream = Some(StreamSession { id: id.to_owned(), progress, active: false, evicted: false });
+    pub(crate) fn start(&mut self, id: &str, loader: &str, progress: Arc<Mutex<StreamProgress>>) {
+        // One pending navigation may overlap one active request from the
+        // current page. A failed stream stays readable until its replacement.
+        self.streams.retain(|stream| (stream.id == stream.loader) != (id == loader) && stream.id != id);
+        self.completed.retain(|entry| entry.id != id);
+        self.streams.push(StreamSession {
+            id: id.to_owned(), loader: loader.to_owned(), progress, active: false, evicted: false,
+        });
     }
 
     pub(crate) fn stream_progress(&self, id: &str) -> Result<Arc<Mutex<StreamProgress>>, &'static str> {
-        if let Some(stream) = &self.stream && stream.id == id { return Ok(Arc::clone(&stream.progress)); }
-        if self.completed.as_ref().is_some_and(|(request, _)| request == id) { return Err(STREAM_FINISHED); }
+        if let Some(stream) = self.streams.iter().find(|stream| stream.id == id) {
+            return Ok(Arc::clone(&stream.progress));
+        }
+        if self.completed.iter().any(|entry| entry.id == id) { return Err(STREAM_FINISHED); }
         Err(STREAM_UNKNOWN)
     }
 
     pub(crate) fn stream(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>, data: &StreamProgress) -> Result<String, &'static str> {
-        let stream = self.stream.as_mut().filter(|stream| stream.id == id && Arc::ptr_eq(&stream.progress, progress)).ok_or(STREAM_UNKNOWN)?;
+        let stream = self.streams.iter_mut().find(|stream| stream.id == id && Arc::ptr_eq(&stream.progress, progress))
+            .ok_or(STREAM_UNKNOWN)?;
         if data.status == StreamStatus::Finished { return Err(STREAM_FINISHED); }
         if data.bytes.as_ref().is_none_or(|bytes| bytes.len() > self.limit) { stream.evicted = true; }
-        let bytes = data.bytes.as_ref().filter(|bytes| !stream.evicted && bytes.len() <= self.limit).ok_or(EVICTED)?;
+        let bytes = data.bytes.as_ref().filter(|_| !stream.evicted).ok_or(EVICTED)?;
         stream.active = true;
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
     pub(crate) fn receive(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>, data: &StreamProgress) -> Option<bool> {
-        let stream = self.stream.as_mut().filter(|stream| stream.id == id && Arc::ptr_eq(&stream.progress, progress))?;
+        let stream = self.streams.iter_mut().find(|stream| stream.id == id && Arc::ptr_eq(&stream.progress, progress))?;
         if data.bytes.as_ref().is_none_or(|bytes| bytes.len() > self.limit) { stream.evicted = true; }
         Some(stream.active)
     }
 
     pub(crate) fn configure(&mut self, resource: Option<i32>, total: Option<i32>) {
-        self.limit = buffer_limit(resource, total);
-        if let Some((_, retained)) = &mut self.completed && matches!(retained, CapturedBody::Available(body) if body.storage_size() > self.limit) {
-            *retained = CapturedBody::Evicted;
+        (self.limit, self.total) = limits(resource, total);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        let mut available = self.total;
+        for entry in self.completed.iter_mut().rev() {
+            if entry.size <= self.limit {
+                if entry.size <= available {
+                    available -= entry.size;
+                    continue;
+                }
+                available = 0;
+            }
+            entry.body = None;
+            entry.size = 0;
         }
     }
 
     pub(crate) fn commit(&mut self, request: &str) {
-        if self.loading.as_deref() == Some(request) { self.completed = None; }
+        let current = self.streams.iter().any(|s| s.id == request && s.loader == request)
+            || self.completed.iter().any(|entry| entry.id == request && entry.loader == request);
+        if current {
+            self.streams.retain(|stream| stream.loader == request);
+            self.completed.retain(|entry| entry.loader == request);
+        }
     }
 
-    pub(crate) fn discard(&mut self, id: &str) {
-        if self.loading.as_deref() == Some(id) { self.loading = None; }
+    pub(crate) fn discard(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>) {
+        self.streams.retain(|stream| stream.id != id || !Arc::ptr_eq(&stream.progress, progress));
     }
 
-    pub(crate) fn finish(&mut self, id: &str, bytes: &[u8], make_body: impl FnOnce() -> Arc<Body>) {
-        if self.loading.as_deref() != Some(id) { return; }
-        let id = self.loading.take().expect("the request matches the observed load");
-        let body = (bytes.len() <= self.limit).then(make_body).filter(|body| body.storage_size() <= self.limit);
-        self.completed = Some((id, body.map_or(CapturedBody::Evicted, CapturedBody::Available)));
+    pub(crate) fn finish(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>,
+        bytes: &[u8], make_body: impl FnOnce() -> Arc<Body>) {
+        let Some(index) = self.streams.iter().position(|s| s.id == id && Arc::ptr_eq(&s.progress, progress)) else { return; };
+        let stream = self.streams.swap_remove(index);
+        let body = (!stream.evicted && bytes.len() <= self.limit).then(make_body);
+        let size = body.as_ref().map_or(0, |body| body.storage_size());
+        if self.completed.len() == MAX_RETAINED_REQUESTS { self.completed.pop_front(); }
+        self.completed.push_back(Retained { id: stream.id, loader: stream.loader, size, body });
+        self.trim();
     }
 
     pub(crate) fn get(&self, id: &str) -> Result<Arc<Body>, &'static str> {
-        if self.loading.as_deref() == Some(id) { return Err("No data found for resource with given identifier"); }
-        match &self.completed.as_ref().filter(|(request, _)| request == id).ok_or(UNKNOWN)?.1 {
-            CapturedBody::Available(body) => Ok(Arc::clone(body)),
-            CapturedBody::Evicted => Err(EVICTED),
-        }
+        if self.streams.iter().any(|stream| stream.id == id) { return Err("No data found for resource with given identifier"); }
+        self.completed.iter().rev().find(|entry| entry.id == id).ok_or(UNKNOWN)?.body.clone().ok_or(EVICTED)
     }
 }
 
-fn buffer_limit(resource: Option<i32>, total: Option<i32>) -> usize {
-    resource.map_or(DEFAULT_RESOURCE_LIMIT, |size| size as usize).min(total.map_or(DEFAULT_TOTAL_LIMIT, |size| size as usize))
+fn limits(resource: Option<i32>, total: Option<i32>) -> (usize, usize) {
+    let total = total.map_or(DEFAULT_TOTAL_LIMIT, |size| size.max(0) as usize);
+    (resource.map_or(DEFAULT_RESOURCE_LIMIT, |size| size.max(0) as usize).min(total), total)
 }
 
 pub(crate) enum Body {

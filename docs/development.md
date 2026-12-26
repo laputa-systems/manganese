@@ -224,6 +224,12 @@ same origin across redirects and have a JavaScript or CSS media type.
 
 Use `Network.enable` for document events and `Network.getResponseBody`
 with the document request ID after `Network.loadingFinished`.
+Each attached Network session retains completed response bodies for
+its current loader and separates the active subresource stream from a
+pending navigation. A successful commit drops older loaders. The last
+4096 completed request IDs distinguish evicted bodies from unknown
+requests. Per-resource and total buffer limits apply to stored bodies,
+with the newest responses retained first.
 `Fetch.enable` can pause the document before resolution. Continue, fail
 or fulfill it on the owning session. Include a supported Content-Type
 when fulfilling a document. Authentication challenges, subresource

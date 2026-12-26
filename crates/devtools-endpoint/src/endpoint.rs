@@ -106,8 +106,8 @@ pub struct NavigationCommand {
     pub(crate) admission: Option<NavigationAdmission>,
 }
 
-/// Read-only cancellation signal for loads admitted before the next
-/// native Page.stopLoading on this target. It does not close the tab.
+/// Observe cancellation of pending loads on one native target.
+/// Page.stopLoading affects only earlier loads and leaves the tab open.
 #[derive(Clone, Debug, Default)]
 pub struct NavigationStop(Arc<AtomicBool>);
 
@@ -293,8 +293,8 @@ impl NavigationCommand {
     /// Releases the bounded queue slot when the consumer starts this navigation.
     pub fn start(&mut self) { self.admission.take(); }
 
-    /// Observe a stop request even while the consumer is waiting on a
-    /// network or parser operation. Ignore the signal after commit.
+    /// Observe a stop during network or parser operations.
+    /// Ignore the signal after commit.
     pub fn stop_signal(&self) -> NavigationStop { self.stop.clone() }
 
     /// The page target receiving the navigation.
@@ -679,12 +679,19 @@ impl EventPublisher {
 
     /// Begins response-body capture for the Network sessions observing this document request.
     pub fn observe_document(&self, frame: &str, request: &str) -> DocumentCapture {
+        self.observe_resource(frame, request, request)
+    }
+
+    /// Observe a request on the current document. A request ID must be unique
+    /// within the target and distinct from its loader for a subresource.
+    /// One subresource may be active while the next document is loading.
+    pub fn observe_resource(&self, frame: &str, loader: &str, request: &str) -> DocumentCapture {
         let mut sessions = Vec::new();
         let progress = Arc::new(Mutex::new(crate::document_body::StreamProgress::new()));
         if let Some(handler) = self.0.upgrade() {
             for sink in handler.subscribers(&Session::Page(frame.to_owned())) {
                 if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
-                    network.start(request, Arc::clone(&progress));
+                    network.start(request, loader, Arc::clone(&progress));
                     sessions.push(Arc::downgrade(&sink));
                 }
             }
@@ -703,7 +710,7 @@ impl EventPublisher {
     }
 }
 
-/// The observing sessions of one document request, across its redirects.
+/// The observing sessions of one request, across its redirects.
 #[derive(Clone)]
 pub struct DocumentCapture {
     request: String,
@@ -749,7 +756,7 @@ impl DocumentCapture {
         self.fail();
         for sink in self.sessions.iter().filter_map(Weak::upgrade) {
             if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
-                network.discard(&self.request);
+                network.discard(&self.request, &self.progress);
             }
         }
     }
@@ -779,7 +786,7 @@ impl DocumentCapture {
         let body = std::cell::OnceCell::new();
         for sink in self.sessions.iter().filter_map(Weak::upgrade) {
             if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
-                network.finish(&self.request, bytes, || Arc::clone(body.get_or_init(|| Arc::new(crate::document_body::Body::new(content_type, bytes)))));
+                network.finish(&self.request, &self.progress, bytes, || Arc::clone(body.get_or_init(|| Arc::new(crate::document_body::Body::new(content_type, bytes)))));
             }
         }
     }
