@@ -27,6 +27,14 @@ This is the single plan for this repository: all current and future work, and th
   awaiting contracts and five open units. Keep expanding the diagnostic
   inventory independently.
 
+- **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
+  All eleven required observations pass. The fifteen pages run twice
+  each in Hydrogen, Manganese and pinned Ladybird. Both controls match
+  all fifteen. Manganese reports unsupported navigation for active
+  formatting, foster parenting and Promise job order. `document.write`
+  throws TypeError. Keep the four diagnostics visible until verified
+  end to end and promote each with its fix.
+
 - **[HTML parser comparison](../oracle/harness/html-parser/README.md).**
   Both experimental hosts can pause for a script, write more input
   synchronously and resume with the same live Vanadium nodes. Both
@@ -896,7 +904,7 @@ describe assertions, not the number of independent capabilities.
 
 [Ladybird](https://github.com/LadybirdBrowser/ladybird) and Chrome give independent comparisons. The standard decides normative behavior. Use Hydrogen for the retained consumers and where the standard leaves room. Resolve a disagreement against the relevant algorithm and the client's actual need. Never decide by majority.
 
-- **Web standards.** From W1, compare matching documents and subtest names with [pinned reports](../oracle/harness/wpt/README.md#comparison). Keep timeouts, incomplete reports and unmatched cases visible. A Ladybird pass missing in Hydrogen is a reason to check the standard. Build pinned Ladybird `1f8ec02e` on Threadripper for targeted local comparisons now. Compare identical inputs, scripts and document state. Keep raw parser tests separate from browser runs.
+- **Web standards.** From W1, compare matching documents and subtest names with [pinned reports](../oracle/harness/wpt/README.md#comparison). Keep timeouts, incomplete reports and unmatched cases visible. A Ladybird pass missing in Hydrogen is a reason to check the standard. Use [the local replay](../oracle/harness/wpt/README.md#local-browser-contracts) with pinned Ladybird `1f8ec02e` on Threadripper. Compare identical inputs, scripts and document state. Keep raw parser tests separate from browser runs.
 - **Speed.** Use the pages of its [web-benchmarks](https://github.com/LadybirdBrowser/web-benchmarks), foremost MicroWeb (about 230 small tests of one operation each) and ReflowBench. Its runner already compares with Chromium without a compiler. Start when D1 can run them. Reserve performance qualification for P4 and use the same pinned build when practical.
 - **Benchmark licence.** Neither web-benchmarks nor js-benchmarks states one (checked 2026-12-26). Fetch them at a pinned commit into `.work/`, as the engine does with V8. Never commit their files.
 - **Tests.** Prefer tests that compare two pages of ours to stored screenshots. Web-platform-tests has thousands, so copy none from Ladybird.

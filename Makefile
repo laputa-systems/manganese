@@ -22,6 +22,10 @@ lint:
 native native-test native-release:
 	sh scripts/native $@
 
+.PHONY: native-contracts native-compare
+native-contracts native-compare: native
+	sh oracle/harness/wpt/linux/compare.sh $@
+
 .PHONY: test
 test: check
 

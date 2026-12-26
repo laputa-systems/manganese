@@ -231,6 +231,12 @@ def results(report: object) -> Cases:
     return cases
 
 
+class NavigationError(RuntimeError):
+    def __init__(self, reply: dict[str, object]) -> None:
+        super().__init__(f'could not navigate: {reply}')
+        self.reason = reply.get('errorText')
+
+
 @contextmanager
 def visit(client: Cdp, url: str) -> Iterator[str]:
     target = client.send('Target.createTarget', {'url': 'about:blank'})['targetId']
@@ -246,7 +252,7 @@ def visit(client: Cdp, url: str) -> Iterator[str]:
                     {'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False}, session=page)
         reply = client.send('Page.navigate', {'url': url}, session=page)
         if reply.get('errorText') or not reply.get('loaderId'):
-            raise RuntimeError(f'could not navigate: {reply}')
+            raise NavigationError(reply)
         deadline = time.monotonic() + 15
         while True:
             event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())

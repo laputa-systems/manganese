@@ -1,0 +1,17 @@
+[
+  {"name":"checkpoint","markup":"<p id=a>A</p><script>var held=document.getElementById('a'),first=document.getElementById('b')===null;held.setAttribute('title','early')</script><p id=b>B</p>","read":"first+'|'+(held===document.getElementById('a'))+'|'+held.getAttribute('title')+'|'+document.getElementById('b').textContent","expected":"true|true|early|B","required":true},
+  {"name":"character-references","markup":"<p id=a title='&amp=1'>&#65;&amp;&#x3c;&#128;</p>","read":"a.getAttribute('title')+'|'+a.textContent","expected":"&amp=1|A&<€","required":true},
+  {"name":"raw-text","markup":"<textarea id=a>\r\n&lt;<b>ok</b></textarea>","read":"a.textContent","expected":"<<b>ok</b>","required":true},
+  {"name":"attribute-first","markup":"<p ID=a id=b title='one' TITLE=two></p>","read":"a.getAttribute('title')+'|'+(document.getElementById('b')===null)","expected":"one|true","required":true},
+  {"name":"table-mode","markup":"<table id=a><tr><td>A<td>B<tr><td>C</table>","read":"a.firstChild.nodeName+'|'+a.querySelectorAll('td').length+'|'+a.textContent","expected":"TBODY|3|ABC","required":true},
+  {"name":"foster-parent","markup":"<div id=a><table>outside<tr><td>inside</table></div>","read":"a.firstChild.nodeName+'|'+a.firstChild.textContent","expected":"#text|outside","required":false},
+  {"name":"active-formatting","markup":"<p id=a><b>one<i>two</b>three</i>end</p>","read":"a.querySelectorAll('i').length+'|'+a.textContent","expected":"2|onetwothreeend","required":false},
+  {"name":"select-in-table","markup":"<table id=a><tr><td><select><option>A<option>B</select><td>C</table>","read":"a.querySelectorAll('option').length+'|'+a.querySelectorAll('td').length+'|'+a.textContent","expected":"2|2|ABC","required":true},
+  {"name":"script-write","markup":"<div id=a><script>document.write('<b id=w>written</b>')</script></div>","read":"a.querySelector('b').textContent","expected":"written","required":false},
+  {"name":"selector-syntax","markup":"<div id=a></div>","read":"(function(){try{a.matches('[');return 'silent'}catch(e){return e.name+'|'+e.code}})()","expected":"SyntaxError|12","required":true},
+  {"name":"selector-scope","markup":"<div id=a><span class=x>A</span><b>B</b><span>C</span></div>","read":"a.querySelectorAll('span:is(.x,:last-child)').length+'|'+a.querySelector('b + span').textContent","expected":"2|C","required":true},
+  {"name":"node-identity","markup":"<div id=a><i>hello</i></div><script>var n=document.getElementById('a').firstChild.firstChild;n.data='updated'</script>","read":"(n===a.firstChild.firstChild)+'|'+a.textContent","expected":"true|updated","required":true},
+  {"name":"microtask-order","markup":"<p id=a></p><script>var seq='a';queueMicrotask(function(){seq+='b'})</script><script>seq+='c'</script>","read":"seq","expected":"abc","required":true},
+  {"name":"script-order","markup":"<p id=a></p><script>var seq='a';Promise.resolve(1).then(function(){seq+='b'})</script><script>seq+='c'</script>","read":"seq","expected":"abc","required":false},
+  {"name":"url-identity","markup":"<p id=a></p>","read":"(location===window.location)+'|'+(document.location===location)+'|'+(document.URL===location.href)+'|'+(document.documentURI===String(location))","expected":"true|true|true|true","required":true}
+]

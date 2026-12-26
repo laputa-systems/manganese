@@ -54,6 +54,43 @@ Qualification rejects any open area unit or missing contract and
 repeats the protected run. Review each operation and its clients
 when landing a unit. The browser journeys remain separate checks.
 
+## Local browser contracts
+
+[local.json](local.json) contains small pages we own. Each entry keeps
+the markup, an expression to read at load, the expected string and an
+explicit decision about whether Manganese must match it. This catches
+integration errors even when a page cannot run upstream testharness.
+These cases have their own denominator and never enter the WPT score.
+
+Run from the Manganese root on Threadripper. Both commands build the
+debug static PIE and use the frozen Hydrogen archive. The second also
+needs a clean [pinned Ladybird](ladybird.rev) checkout with a built
+`Build/release/bin/test-web`.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 3 -- make native-contracts
+export LADYBIRD_ROOT="$TMPDIR/ladybird-1f8ec02"
+agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 3 -- make native-compare
+```
+
+The runner disables external networking, records executable digests
+and uses two fresh runs per browser. Hydrogen and Manganese visit a
+loopback server through CDP. Ladybird reads the same bytes in its
+Text harness. Its test server, origins and timing differ. Compare DOM
+observations here and use separate fixtures for network behavior.
+The Ladybird runner writes each observation into a new, empty scratch
+expected directory with `--rebaseline`. It cannot change the expected
+strings in this repository. A missing result, an unstable observation
+or a failed run invalidates the comparison.
+
+Read the per-page JSON before the totals. A null means explicit
+unsupported navigation. An exception from the expression has a named
+result. The gate fails on any missing required match in Manganese.
+An independent disagreement calls for review against the standard
+and consumer behavior. Promote an observation by reviewing the
+expected value and changing its `required` flag with the fix.
+
 ## Replay
 
 Use Threadripper. Put Vanadium beside this repository and run its

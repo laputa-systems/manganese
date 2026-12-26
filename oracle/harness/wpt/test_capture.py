@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 import zlib
 
+import local
 from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, standard_cases, verify_browser
 from references import Pair, Relation, encode_pairs, inventory, pair
 from resources_linux import require_host, resource
@@ -39,6 +40,50 @@ def interrupt_probe() -> None:
                         child.kill()
 
     run_interruptible(run, force_on_second=True)
+
+
+class LocalComparisonTest(unittest.TestCase):
+    def test_local_cli_requires_an_explicit_browser_and_accepts_one_comparison(self):
+        def invoke(*args):
+            return subprocess.run([sys.executable, '-B', 'local.py', *args], cwd=ROOT,
+                                  capture_output=True, text=True, timeout=5)
+
+        self.assertIn('--ladybird', invoke().stdout)
+        self.assertIn('Ctrl-C', invoke('--help').stdout)
+        self.assertIn('source sha256', invoke('--version').stdout)
+        for flags in [['--browser'], ['--ladybird', 'src'], ['--browser', 'a', '--browser', 'b'],
+                      ['--browser', 'a', '--ladybird', 'src', '--ladybird', 'src']]:
+            result = invoke(*flags)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, '')
+            self.assertIn('local.py -h', result.stderr)
+
+    def test_disagreement_is_visible_and_a_missing_observation_is_fatal(self):
+        expected = {'one.html': 'yes', 'two.html': 'yes'}
+        candidate = {'one.html': 'yes', 'two.html': None}
+        observations = {'manganese': candidate, 'hydrogen': dict(expected), 'ladybird': dict(candidate)}
+        with patch('builtins.print') as lines:
+            local.report(expected, {'one.html'}, observations)
+            self.assertEqual(json.loads(lines.call_args_list[1].args[0])['manganese'], None)
+            with self.assertRaisesRegex(ValueError, 'lost browser contracts.*two.html'):
+                local.report(expected, {'one.html', 'two.html'}, observations)
+            observations['ladybird'].pop('two.html')
+            with self.assertRaisesRegex(ValueError, 'incomplete.*ladybird'):
+                local.report(expected, {'one.html'}, observations)
+        with self.assertRaisesRegex(ValueError, 'changed across profiles'):
+            local.repeated('candidate', candidate, expected)
+
+    def test_only_unsupported_navigation_is_a_scored_observation(self):
+        for message, detached in [('unsupported page feature', 'p'), ('failed', 'p'), ('unsupported page feature', 'stale')]:
+            client = Mock()
+            client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {}, {'errorText': message}, {}]
+            client.wait_event.return_value = {'sessionId': detached}
+            if message == 'failed' or detached != 'p':
+                with self.assertRaisesRegex(RuntimeError, 'could not navigate'):
+                    local.read(client, 'http://localhost/a.html')
+            else:
+                self.assertIsNone(local.read(client, 'http://localhost/a.html'))
+            client.send.assert_called_with('Target.closeTarget', {'targetId': 'a'})
 
 
 class CaptureTest(unittest.TestCase):
