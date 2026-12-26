@@ -17,9 +17,9 @@ This is the single plan for this repository: all current and future work, and th
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
   requirements and 356 observations. Both targets are installed in
-  Vanadium. With the pinned face at `7a8b5c4`, 150 of the 177296
-  required cases passed, 55 more than at `99236c6` with none lost.
-  These are five CSS background tests and 145 CSS color tests. The
+  Vanadium. With the pinned face at `7dfb39f`, 173 of the 177296
+  required cases passed, 23 more than at `7a8b5c4` with none lost.
+  These are five CSS background tests and 168 CSS color tests. The
   shell can report testharness results. The upstream harness still
   needs unsupported JavaScript, including async functions. Extend both
   targets across the kept surface.
@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `0d5e049`, including the shared shaping and raster libraries. Filtered
+  `53f5b42`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -73,6 +73,9 @@ This is the single plan for this repository: all current and future work, and th
   in-memory cookie jar across tabs. Each redirect selects again.
   Network and Storage commands inspect and edit the same jar. Changes
   made during a Fetch pause apply when the request resumes.
+  Document scripts read and write the same jar through the browser.
+  Selection uses the final document URL. Scripts cannot read or
+  replace HttpOnly entries.
   A private memory cache serves fresh GETs for documents, scripts,
   styles and XHR. It checks outgoing cookies and Vary, preserves
   response bodies and honors reload and DevTools cache controls.
@@ -82,14 +85,15 @@ This is the single plan for this repository: all current and future work, and th
   Full PNG captures use the measured document extent without changing
   the scroll position or the layout viewport. The inline line breaker
   now accounts for a single 1/64 CSS pixel of rounding at the edge.
-  Continue with wheel input, document cookies,
+  Continue with wheel input, structured script results,
   persistent storage, isolated worlds, command-line bindings,
   text-node quads and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
   completed the local menu journey in repeated release runs. It checked
   all three readiness states and clicked a block. It checked a delayed stock request,
-  both response bodies, path-scoped HttpOnly cookies, live HTML,
+  both response bodies, path-scoped HttpOnly cookies, script writes
+  and deletions visible to another tab, live HTML,
   three distinct PNGs, nine other tabs,
   a blocked redirect, cancellation by click and on replacement,
   worker cleanup and reconnect. A second menu puts the button below
@@ -102,8 +106,11 @@ This is the single plan for this repository: all current and future work, and th
   ten across four release runs. Other observations were lower
   (9056 to 13056 and 45448 to 51444 KiB). The empty page sample
   varies too. Compare on one build under P4. Keep this passive crawler
-  journey separate from conformance. Instrumented sessions, the SDK,
-  render pool and Grab remain open.
+  journey separate from conformance. The same journey with instrumented
+  sessions stops at navigation. Loading Shadowdriver's generated
+  `document_start.js` in the page shell first needs JavaScript `Set`.
+  The readiness probe also needs object results from
+  `Runtime.evaluate`. The SDK, render pool and Grab remain open.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and

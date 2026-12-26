@@ -26,13 +26,14 @@ const MENU: &str = concat!(
     "tea.addEventListener('click', function(event){",
     "if (!event.isTrusted || event.detail!==1 || event.target!==tea) return;",
     "if (tea.className==='ordering'){xhr.abort();return}",
+    "document.cookie='order=spoof; Path=/stock';document.cookie='basket=tea; Path=/menu';",
     "tea.className='ordering';xhr=new XMLHttpRequest();",
     "xhr.onabort=function(){tea.className='open'};",
     "xhr.open('GET','/stock?item=tea');",
     "xhr.onload=function(){if (this.status===200 && this.responseText==='in stock'){",
     "const stock=document.getElementById('stock');stock.firstChild.data=this.responseText;",
     "stock.className='available';",
-    "queueMicrotask(()=>tea.className='served')}};",
+    "queueMicrotask(()=>{document.cookie='basket=; Path=/menu; Max-Age=0';tea.className='served'})}};",
     "xhr.onerror=function(){if(this.status===0)tea.className='unavailable'};xhr.send()});",
     "},{once:true})</script>",
 );
@@ -305,6 +306,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         tabs[0].human_click(20., 10.).await?;
         let release = ordered.recv_timeout(Duration::from_secs(5))?;
         let pending = capture(&tabs[0], Order::Ordering).await?;
+        assert_eq!(text(&tabs[9].evaluate("document.cookie").await?)?, "basket=tea");
         assert!(pending != expected, "click did not repaint");
         assert!(tabs[9].set_viewport(480, 300).await?);
         assert!(screenshot(&tabs[9], 480, 300).await? != expected);
@@ -318,6 +320,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
 
         assert_eq!(text(&tabs[0].evaluate("document.getElementById('tea').className").await?)?, "served");
         let served = capture(&tabs[0], Order::Served).await?;
+        assert_eq!(text(&tabs[9].evaluate("document.cookie").await?)?, "");
         assert!(served != pending && served != expected, "order response did not repaint");
         for other in &tabs[1..] {
             assert!(capture(other, Order::Open).await? == expected, "response leaked between tabs");

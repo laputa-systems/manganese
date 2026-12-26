@@ -1,3 +1,5 @@
+mod cookies;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -16,6 +18,8 @@ struct Resources<'a> {
 
 impl Host for Resources<'_> {
     type Bytes = Vec<u8>;
+
+    fn cookie_hooks(&self) -> Option<web_page::CookieHooks> { Some(cookies::HOOKS) }
 
     fn load(&mut self, _: &str, reference: &str, destination: web_page::Destination)
         -> Result<web_page::Resource<Self::Bytes>, Error> {
@@ -132,6 +136,7 @@ pub fn run() -> io::Result<()> {
         let id = request.id();
         if id.get() <= last { return Err(io::ErrorKind::InvalidData.into()); }
         last = id.get();
+        let _turn = cookies::Turn::begin(id)?;
         let reason = match request {
             ToPage::SetIdentity { identity, .. } => {
                 if let Some(page) = &mut page {
@@ -393,12 +398,16 @@ pub fn run() -> io::Result<()> {
                 } else {
                     evaluate(&cx, page, id, &source)
                 };
-                match result {
-                    Ok((message, bytes)) => {
-                        packet::reply(&socket, &message, bytes.as_deref())?;
-                        continue;
-                    }
-                    Err(reason) => reason,
+                match page.cookie_error() {
+                    Some(web_page::CookieError::Limit) => Failure::Limit,
+                    Some(web_page::CookieError::Internal) => Failure::Internal,
+                    Some(web_page::CookieError::Denied) | None => match result {
+                        Ok((message, bytes)) => {
+                            packet::reply(&socket, &message, bytes.as_deref())?;
+                            continue;
+                        }
+                        Err(reason) => reason,
+                    },
                 }
             }
             ToPage::Stop { .. } => return packet::reply(&socket, &FromPage::Stopped { id }, None),

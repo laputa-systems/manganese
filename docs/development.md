@@ -286,7 +286,10 @@ The menu installs its click handler at `DOMContentLoaded`.
 The crawler calls
 `human_click` on the first tab. Its click listener changes the display
 and requests stock. The server requires the menu's path-scoped HttpOnly
-cookie on this request. It holds the reply until the crawler
+cookie on this request, even after a script tries to replace it.
+Another tab reads the basket cookie set by the click handler and
+sees its deletion by the response microtask. The server holds
+the reply until the crawler
 captures the pending order, resizes another tab and clears that override.
 Both viewport metrics and PNG dimensions must follow the change. The
 order tab must retain its pixels. After release the
@@ -388,8 +391,20 @@ Use `Network.setCookie`, `Network.setCookies`, `Network.deleteCookies`,
 exists. Batches above 3000 cookies or 4 MiB are rejected.
 The browser can answer during a document interception pause. A resumed
 request selects cookies after that pause. Synchronous parser resource
-loads still occupy the page host. Script access to document cookies and
-persistent profiles remain open.
+loads still occupy the page host.
+
+The page uses the same jar through
+[`document.cookie`](https://html.spec.whatwg.org/multipage/dom.html#dom-document-cookie).
+Each read or assignment makes a synchronous request on the current
+page command. The browser selects the final document URL. The request
+carries no URL or cookie privileges. The browser excludes HttpOnly
+values and rejects script attempts to create, overwrite or delete
+them. Rejected cookie lines and accepted writes receive the same
+acknowledgement. Pages without a network origin get `SecurityError`.
+The browser checks command and sequence numbers independently of
+parser fetches. A command admits 1024 operations of at most 64 KiB
+each within its original deadline. Unpaired UTF-16 surrogates in
+assignments remain unsupported.
 
 After interception and cookie selection, a normal GET can reuse
 a fresh 200 response in the browser's private memory cache. It matches
@@ -488,8 +503,7 @@ and headers. Use an unencoded body with `Fetch.fulfillRequest`.
 
 The browser rejects credentials in URLs, secure-to-insecure redirects,
 cross-origin subresources and unsupported policy headers, including
-CSP and cross-origin isolation. Durable cookies, document cookies,
-persistent cache storage,
+CSP and cross-origin isolation. Durable cookies, persistent cache storage,
 SOCKS5 and security review remain open. Reproduce the loopback checks
 with `make native-test` under the
 same admission limits as above. The filtered TLS test worker trusts
@@ -507,8 +521,8 @@ packet. The page agent exits the process after dropping its context.
 Linux also kills it if the browser thread that launched it dies.
 Vanadium's `web-protocol` encodes each message. During a commit the
 browser checks the document ID, sequence number and resource destination
-for each blocking request. HTML, DOM, RGBA, resource bytes and UTF-16
-script sources and strings travel separately
+for each blocking request. HTML, DOM, RGBA, resource bytes, UTF-8
+cookie strings and UTF-16 script sources and results travel separately
 in non-executable [sealed memory](https://man7.org/linux/man-pages/man2/F_ADD_SEALS.2const.html).
 The receiver checks packet boundaries, descriptor count, seals and
 length before reading. The browser checks each reply against the

@@ -113,6 +113,46 @@ impl Budget {
     }
 }
 
+pub(crate) const COOKIE_OPERATIONS: u32 = (web_page::MAX_PAGE_BYTES / web_protocol::MAX_COOKIE) as u32;
+
+fn cookie(
+    parent: &ToPage, request: &FromPage, attachment: Option<OwnedFd>, serial: NonZeroU32,
+    document: Option<&crate::network::Document>,
+) -> io::Result<(ToPage, Option<Vec<u8>>)> {
+    use web_protocol::CookieFailure;
+
+    if serial.get() > COOKIE_OPERATIONS { return Err(invalid()); }
+    request.validate_cookie(parent, serial).map_err(protocol)?;
+    let data = read_attachment(attachment, request.attachment_len().map_err(protocol)?)?;
+    let id = parent.id();
+    let failed = |reason| (ToPage::CookieFailed { id, serial, reason }, None);
+    let (response, body) = match request {
+        FromPage::ReadCookie { .. } => match document {
+            Some(document) => {
+                let line = document.document_cookie();
+                if line.len() > web_protocol::MAX_COOKIE {
+                    failed(CookieFailure::Limit)
+                } else {
+                    (ToPage::CookieValue { id, serial, bytes: line.len() as u32 }, Some(line.into_bytes()))
+                }
+            }
+            None => failed(CookieFailure::Denied),
+        },
+        FromPage::WriteCookie { .. } => {
+            let line = request.cookie_text(data.as_deref().ok_or_else(invalid)?).map_err(protocol)?;
+            if let Some(document) = document {
+                document.set_document_cookie(line);
+                (ToPage::CookieWritten { id, serial }, None)
+            } else {
+                failed(CookieFailure::Denied)
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    response.validate_cookie_reply(request).map_err(protocol)?;
+    Ok((response, body))
+}
+
 pub fn exchange(
     socket: &impl AsFd,
     request: &ToPage,
@@ -125,6 +165,7 @@ pub fn exchange(
     crate::interrupt::wait(socket, rustix::event::PollFlags::OUT, Some(deadline), &cancelled)?;
     send(socket, &request.encode().map_err(protocol)?, request.attachment_len().map_err(protocol)?, body)?;
     let mut serial = NonZeroU32::MIN;
+    let mut cookie_serial = NonZeroU32::MIN;
     if let ToPage::Commit { bytes, .. } = request {
         budget.admit()?;
         if !budget.charge(*bytes as usize) { return Err(invalid()); }
@@ -134,6 +175,14 @@ pub fn exchange(
         crate::interrupt::wait(socket, rustix::event::PollFlags::IN, Some(deadline), &cancelled)?;
         let (len, attachment) = receive(socket, &mut packet)?;
         let reply = FromPage::decode(&packet[..len]).map_err(protocol)?;
+        if matches!(reply, FromPage::ReadCookie { .. } | FromPage::WriteCookie { .. }) {
+            let document = target.and_then(|target| target.base.as_ref());
+            let (response, data) = cookie(request, &reply, attachment, cookie_serial, document)?;
+            cookie_serial = cookie_serial.checked_add(1).ok_or_else(invalid)?;
+            crate::interrupt::wait(socket, rustix::event::PollFlags::OUT, Some(deadline), &cancelled)?;
+            send(socket, &response.encode().map_err(protocol)?, response.attachment_len().map_err(protocol)?, data.as_deref())?;
+            continue;
+        }
         let FromPage::Fetch { id, destination, ref reference, .. } = reply else {
             reply.validate_reply(request).map_err(protocol)?;
             let data = read_attachment(attachment, reply.attachment_len().map_err(protocol)?)?;
@@ -275,6 +324,79 @@ mod tests {
         assert!(exchange(&a, &title, None, deadline, None, &mut Budget::new()).is_err());
         send(&b, &fetch.encode().unwrap(), Some(0), Some(b"")).unwrap();
         assert!(exchange(&a, &commit, Some(b"x"), deadline, None, &mut Budget::new()).is_err());
+    }
+
+    #[test]
+    fn cookie_writes_require_authority_a_fresh_serial_and_one_valid_attachment() {
+        use crate::network::Session;
+        use devtools_endpoint::endpoint::CachePolicy;
+        use url_parser::Url;
+
+        let id = NonZeroU64::MIN;
+        let serial = NonZeroU32::MIN;
+        let parent = ToPage::Evaluate { id, bytes: 2 };
+        let url = Url::parse("https://example.test/list/1").unwrap();
+        let session = Session::new();
+        let document = session.bind(url, CachePolicy::Default);
+        let read = FromPage::ReadCookie { id, serial };
+        let empty = ToPage::CookieValue { id, serial, bytes: 0 };
+        assert_eq!(cookie(&parent, &read, None, serial, Some(&document)).unwrap(), (empty, Some(vec![])));
+        let write = FromPage::WriteCookie { id, serial, bytes: 3 };
+        let value = || Some(seal(b"n=1").unwrap().into());
+        let denied = ToPage::CookieFailed { id, serial, reason: web_protocol::CookieFailure::Denied };
+        assert_eq!(cookie(&parent, &write, value(), serial, None).unwrap(), (denied, None));
+        assert!(cookie(&parent, &write, None, serial, Some(&document)).is_err());
+        for bad in [b"n=".as_slice(), b"n=x2", b"n=\xff"] {
+            assert!(cookie(&parent, &write, Some(seal(bad).unwrap().into()), serial, Some(&document)).is_err());
+        }
+        assert!(cookie(&parent, &read, value(), serial, Some(&document)).is_err());
+        assert!(cookie(&parent, &write, value(), serial.checked_add(1).unwrap(), Some(&document)).is_err());
+        assert!(cookie(&ToPage::Title { id }, &write, value(), serial, Some(&document)).is_err());
+        let excess = NonZeroU32::new(COOKIE_OPERATIONS + 1).unwrap();
+        let last = FromPage::WriteCookie { id, serial: excess, bytes: 3 };
+        assert!(cookie(&parent, &last, value(), excess, Some(&document)).is_err());
+        assert_eq!(document.document_cookie(), "");
+        let ack = (ToPage::CookieWritten { id, serial }, None);
+        assert_eq!(cookie(&parent, &write, value(), serial, Some(&document)).unwrap(), ack);
+        assert_eq!(document.document_cookie(), "n=1");
+        for address in ["https://example.test/other", "https://other.test/list/1"] {
+            let other = session.bind(Url::parse(address).unwrap(), CachePolicy::Default);
+            assert_eq!(other.document_cookie(), "");
+        }
+        let rejected = FromPage::WriteCookie { id, serial, bytes: 13 };
+        let body = Some(seal(b"x=2; HttpOnly").unwrap().into());
+        assert_eq!(cookie(&parent, &rejected, body, serial, Some(&document)).unwrap(), ack);
+        assert_eq!(document.document_cookie(), "n=1");
+        for n in 0..18 { document.set_document_cookie(&format!("c{n}={}", "x".repeat(3900))); }
+        let limit = ToPage::CookieFailed { id, serial, reason: web_protocol::CookieFailure::Limit };
+        assert_eq!(cookie(&parent, &read, None, serial, Some(&document)).unwrap(), (limit, None));
+    }
+
+    #[test]
+    fn nested_cookies_do_not_consume_the_fetch_serial_or_complete_a_load() {
+        let (a, b) = sockets();
+        let id = NonZeroU64::MIN;
+        let serial = NonZeroU32::MIN;
+        let commit = ToPage::Commit { id, path: "/".into(), bytes: 1 };
+        let fetch = FromPage::Fetch {
+            id, serial, destination: web_protocol::Destination::Style, reference: "data:text/css,body%7B%7D".into(),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let read = FromPage::ReadCookie { id, serial };
+        let write = FromPage::WriteCookie { id, serial: serial.checked_add(1).unwrap(), bytes: 0 };
+        reply(&b, &read, None).unwrap();
+        reply(&b, &fetch, None).unwrap();
+        reply(&b, &write, Some(b"")).unwrap();
+        reply(&b, &read, None).unwrap();
+        let result = exchange(&a, &commit, Some(b"x"), deadline, None, &mut Budget::new());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(request(&b).unwrap(), (commit, Some(vec![b'x'])));
+        let denied = |serial| (ToPage::CookieFailed { id, serial, reason: web_protocol::CookieFailure::Denied }, None);
+        assert_eq!(request(&b).unwrap(), denied(serial));
+        let (response, data) = request(&b).unwrap();
+        response.validate_fetch_reply(&fetch).unwrap();
+        assert_eq!(data.as_deref(), Some(b"body{}".as_slice()));
+        assert_eq!(request(&b).unwrap(), denied(serial.checked_add(1).unwrap()));
     }
 
     #[test]

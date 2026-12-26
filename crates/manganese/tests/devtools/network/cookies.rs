@@ -211,3 +211,92 @@ fn debugger_rejects_invalid_cookie_batches_and_contexts_before_writing() {
     assert_eq!(client.call("", "Storage.getCookies", json!({})), json!({"cookies":[]}));
     client.close();
 }
+
+#[test]
+fn document_cookie_uses_the_final_document_url_during_load_and_live_script() {
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    with_peer(move || {
+        reply(expect(&listener, "/redirect", &[]), concat!(
+            "302 Found\r\nLocation: /app/home\r\nSet-Cookie: only=private; HttpOnly; Path=/",
+            "\r\nSet-Cookie: theme=light; Path=/app"
+        ), "");
+        reply(expect(&listener, "/app/home", &["theme=light", "only=private"]), "200 OK\r\nContent-Type: text/html",
+            "<!doctype html><script src='/app/main.js'></script><script>var parsed=document.cookie</script>");
+        reply(expect(&listener, "/app/main.js", &["theme=light", "pre=ok", "only=private"]),
+            "200 OK\r\nContent-Type: text/javascript\r\nSet-Cookie: theme=dark; Path=/app",
+            "document.cookie='only=public; Path=/';document.cookie='rejected=y; HttpOnly';");
+        reply(expect(&listener, "/app/live", &["pre=ok", "theme=dark", "live=x", "only=private"]),
+            "200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: answer=y; Path=/app", "ok");
+        reply(expect(&listener, "/other", &["only=private"]), "200 OK\r\nContent-Type: text/html", "<body>");
+    }, || {
+        let mut client = Client::open();
+        let first = &client.initial();
+        client.call(first, super::super::ADD, json!({"source":"var before=document.cookie;document.cookie='pre=ok';document.cookie='theme=light; Path=/app'"}));
+        navigate(&mut client, first, &format!("{origin}/redirect"));
+        assert_eq!(client.eval(first, "before")["value"], "theme=light");
+        assert_eq!(client.eval(first, "parsed")["value"], "pre=ok; theme=dark");
+        let script = concat!(
+            "document.cookie='only=; Max-Age=0; Path=/';document.cookie='live=x';",
+            "var state='waiting',r=new XMLHttpRequest(); r.open('GET','/app/live');",
+            "r.onload=function(){var initial=document.cookie;queueMicrotask(function(){",
+            "document.cookie='pre=; Max-Age=0';state=initial+'|'+document.cookie})};r.send()"
+        );
+        client.eval(first, script);
+        wait_for_state(&mut client, first, "pre=ok; theme=dark; live=x; answer=y|theme=dark; live=x; answer=y");
+        let created = client.call("", "Target.createTarget", json!({"url":"about:blank"}));
+        let second = &client.attach(&created["targetId"]);
+        navigate(&mut client, second, &format!("{origin}/other"));
+        assert_eq!(client.eval(second, "document.cookie")["value"], "");
+        assert_eq!(client.eval(second, "document.cookie='peer=z; Path=/';document.cookie")["value"], "peer=z");
+        assert_eq!(client.eval(first, "document.cookie")["value"], "theme=dark; live=x; answer=y; peer=z");
+        let all = client.call(first, "Network.getCookies", json!({}));
+        let private = all["cookies"].as_array().unwrap().iter().find(|entry| entry["name"] == "only").unwrap();
+        assert_eq!(private["value"], "private");
+        assert_eq!(private["httpOnly"], true);
+        client.call(second, "Network.clearBrowserCookies", json!({}));
+        assert_eq!(client.eval(first, "document.cookie")["value"], "");
+        client.close();
+    });
+}
+
+#[test]
+fn document_cookie_denies_both_operations_without_a_network_origin() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    navigate(&mut client, tab, "data:text/html,<body>");
+    for operation in ["document.cookie", "document.cookie='a=b'"] {
+        let script = format!("try {{{operation}}} catch(e) {{e.name+':'+e.code}}");
+        assert_eq!(client.eval(tab, &script)["value"], "SecurityError:18", "{operation}");
+    }
+    assert_eq!(client.call("", "Storage.getCookies", json!({})), json!({"cookies":[]}));
+    client.close();
+}
+
+#[test]
+fn document_cookie_counts_both_operations_and_resets_the_limit_on_each_turn() {
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    with_peer(move || {
+        reply(expect(&listener, "/", &[]), "200 OK\r\nContent-Type: text/html", "<!doctype html>");
+    }, || {
+        let mut client = Client::open();
+        let tab = &client.initial();
+        navigate(&mut client, tab, &format!("{origin}/"));
+        let limit = "document.cookie='flavor=tea';for(var i=0;i<1022;i++)document.cookie;document.cookie";
+        assert_eq!(client.eval(tab, limit)["value"], "flavor=tea");
+        let oversized = format!("document.cookie='name={}'", "x".repeat(65532));
+        for expression in [format!("{limit};document.cookie='late=hidden'"), oversized] {
+            let result = client.request(tab, "Runtime.evaluate", json!({"expression":expression}));
+            assert_eq!(result["error"]["code"], -32000, "{result}");
+            assert_eq!(result["error"]["message"], "page resource limit exceeded", "{result}");
+            assert_eq!(client.eval(tab, "document.cookie")["value"], "flavor=tea");
+        }
+        assert_eq!(client.eval(tab, "document.cookie='';document.cookie")["value"], "flavor=tea");
+        let script = r#"document.cookie='accent=嗨';document.cookie='a=a\r\nb=b';document.cookie"#;
+        assert_eq!(client.eval(tab, script)["value"], "flavor=tea; accent=嗨");
+        let boundary = format!("document.cookie='name={}';document.cookie", "x".repeat(65531));
+        assert_eq!(client.eval(tab, &boundary)["value"], "flavor=tea; accent=嗨");
+        client.close();
+    });
+}

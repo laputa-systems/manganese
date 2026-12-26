@@ -30,6 +30,16 @@ pub struct Document {
 }
 
 impl Document {
+    pub(crate) fn document_cookie(&self) -> String {
+        self.session.jar.borrow_mut().first_party_document_cookie(&self.url)
+    }
+
+    pub(crate) fn set_document_cookie(&self, line: &str) {
+        let mut jar = self.session.jar.borrow_mut();
+        jar.set_from_document(&self.url, line);
+        jar.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION);
+    }
+
     pub fn expire_idle_connection(&self) { self.connection.expire(std::time::Instant::now()); }
 }
 
