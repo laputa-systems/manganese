@@ -5,6 +5,34 @@ set -eu
 : "${TMPDIR:?set TMPDIR to the checkout scratch directory}"
 : "${WPT_ROOT:?set WPT_ROOT to the pinned WPT checkout}"
 test "$(hostname)" = threadripper
+out=$(mktemp -d "$TMPDIR/parser.XXXXXXXX")
+short="$HOME/.s/mhp-$$"
+job=
+cleanup() {
+    if [ "$(readlink "$short" || :)" = "$out" ]; then unlink "$short"; fi
+    rm -rf "$out"
+}
+interrupt() {
+    trap - HUP INT TERM EXIT
+    printf '%s\n' 'Interrupted. Run again for a fresh comparison.' >&2
+    if [ -n "$job" ]; then
+        kill -s TERM "-$job" 2>/dev/null || kill -s TERM "$job" 2>/dev/null || :
+        wait "$job" || :
+    fi
+    cleanup || printf '%s\n' 'Parser probe cleanup failed.' >&2
+    kill -s "$1" "$$"
+}
+trap cleanup EXIT
+trap 'interrupt HUP' HUP
+trap 'interrupt INT' INT
+trap 'interrupt TERM' TERM
+run_phase() {
+    setsid "$@" &
+    job=$!
+    wait "$job"
+    job=
+}
+
 test "$(git -C "$WPT_ROOT" rev-parse HEAD)" = ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc
 resources=html/syntax/parsing/resources
 changes=$(git -C "$WPT_ROOT" status --porcelain --untracked-files=all -- "$resources")
@@ -12,23 +40,23 @@ test -z "$changes"
 export LC_ALL=C PYTHONDONTWRITEBYTECODE=1 CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
 export CARGO_TARGET_DIR="$TMPDIR/html-target"
 cd "$(dirname "$0")"
-./sources.sh
+run_phase ./sources.sh
 export RUSTC_WRAPPER="$PWD/rustc-probe"
-cargo build --locked
-cargo build --locked --offline --release
+run_phase cargo build --locked
+run_phase cargo test --locked --offline --test cli
+run_phase cargo build --locked --offline --release
 
-out=$(mktemp -d "$TMPDIR/parser.XXXXXXXX")
 set -- "$WPT_ROOT/$resources/"*.dat
 test "$#" -eq 62
 for mode in debug release; do
     probe="$CARGO_TARGET_DIR/$mode/parser-probe"
-    "$probe" live >"$out/$mode.live"
-    "$probe" dat "$@" >"$out/$mode.tsv"
+    run_phase "$probe" live >"$out/$mode.live"
+    run_phase "$probe" dat "$@" >"$out/$mode.tsv"
 done
 cmp "$out/debug.live" "$out/release.live"
 cmp "$out/debug.tsv" "$out/release.tsv"
 cat "$out/release.live"
-sha256sum "$out/release.tsv"
+sha256sum < "$out/release.tsv"
 jaq -se --from tsv '
     length == 1973 and (unique_by(.[0]) | length == 1973)
     and (map(select(.[1]=="fragment" and length==2)) | length == 206)
@@ -45,19 +73,6 @@ jaq -s --from tsv '
 ' "$out/release.tsv"
 
 mkdir -p "$HOME/.s"
-short="$HOME/.s/mhp-$$"
-cleanup() {
-    if [ "$(readlink "$short" || :)" = "$out" ]; then unlink "$short"; fi
-}
-interrupt() {
-    trap - HUP INT TERM EXIT
-    cleanup
-    kill -s "$1" "$$"
-}
-trap cleanup EXIT
-trap 'interrupt HUP' HUP
-trap 'interrupt INT' INT
-trap 'interrupt TERM' TERM
 ln -s "$out" "$short"
 export TMPDIR="$short"
-timeout -k 5 180 unshare -Urnp --mount-proc --kill-child python3 -B compare.py "$CARGO_TARGET_DIR/release/parser-probe"
+run_phase timeout 180 unshare -Urnp --mount-proc --kill-child python3 -B compare.py "$CARGO_TARGET_DIR/release/parser-probe"

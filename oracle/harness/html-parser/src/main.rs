@@ -153,42 +153,66 @@ fn markup(cx: &Context, name: &str, source: &str) {
     println!();
 }
 
-const USAGE: &str = "Usage: parser-probe dat FILE... | dom FILE... | live
-  dat    Compare WPT tree-construction dumps
-  dom    Compare serialized HTML for local fixtures
-  live   Run built-in script checkpoint tests";
+type Reader = fn(&Context, &str, &str);
+
+struct Mode {
+    name: &'static str,
+    purpose: &'static str,
+    input: Option<(&'static str, usize, Reader)>,
+}
+
+const MODES: &[Mode] = &[
+    Mode { name: "dat", purpose: "Compare WPT tree-construction dumps (TSV)", input: Some(("tests1.dat", 64, parse_dat)) },
+    Mode { name: "dom", purpose: "Serialize local HTML documents as hex (TSV)", input: Some(("page.html", 16, markup)) },
+    Mode { name: "live", purpose: "Exercise built-in script checkpoints", input: None },
+];
+
+fn help() {
+    println!("Usage: parser-probe COMMAND [FILE...]\n\nOptions:\n  -h, --help  Print this help\n\nCommands:");
+    for mode in MODES {
+        let name = mode.name;
+        let arguments = if mode.input.is_some() { " FILE..." } else { "" };
+        println!("  parser-probe {name}{arguments}\n    {}", mode.purpose);
+        if let Some((example, _, _)) = mode.input {
+            println!("    FILE  One or more pinned UTF-8 fixtures, in report order");
+            println!("    Example: parser-probe {name} {example}");
+        } else {
+            println!("    Example: parser-probe {name}");
+        }
+    }
+}
+
+fn usage(message: &str) -> std::process::ExitCode {
+    eprintln!("parser-probe: {message}\nTry 'parser-probe -h' for help.");
+    std::process::ExitCode::from(2)
+}
 
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
-    let mut args = std::env::args_os().skip(1);
-    let mode = args.next();
-    let mut files = args.peekable();
-    let (limit, process): (usize, fn(&Context, &str, &str)) = match mode.as_ref().and_then(|s| s.to_str()) {
-        Some("-h" | "--help") => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Some("live") if files.peek().is_none() => {
-            live::test();
-            return ExitCode::SUCCESS;
-        }
-        Some("dat") if files.peek().is_some() => (64, parse_dat),
-        Some("dom") if files.peek().is_some() => (16, markup),
-        _ => {
-            eprintln!("parser-probe: invalid command or file count for {mode:?}\n{USAGE}");
-            return ExitCode::from(2);
-        }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.is_empty() || args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        help();
+        return ExitCode::SUCCESS;
+    }
+    let Some(mode) = MODES.iter().find(|mode| args[0] == mode.name) else {
+        return usage(&format!("unknown command {:?}", args[0]));
     };
-    let Ok(cx) = Context::new(limit << 20, false) else {
+    let files = &args[1..];
+    let Some((_, limit_mib, process)) = mode.input else {
+        if let Some(file) = files.first() { return usage(&format!("{} takes no files, got {file:?}", mode.name)); }
+        live::test();
+        return ExitCode::SUCCESS;
+    };
+    if files.is_empty() { return usage(&format!("{} requires at least one FILE", mode.name)); }
+    let Ok(cx) = Context::new(limit_mib << 20, false) else {
         eprintln!("parser-probe: failed to create JavaScript context");
         return ExitCode::FAILURE;
     };
     for file in files {
-        let path = Path::new(&file);
+        let path = Path::new(file);
         let Some(name) = path.file_name().and_then(|s| s.to_str()).filter(|s| !s.contains(['\n', '\r', '\t'])) else {
-            eprintln!("parser-probe: invalid TSV filename {file:?}");
-            return ExitCode::from(2);
+            return usage(&format!("invalid TSV filename {file:?}"));
         };
         match std::fs::read_to_string(path) {
             Ok(source) => process(&cx, name, &source),
