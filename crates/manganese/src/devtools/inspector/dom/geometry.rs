@@ -40,8 +40,8 @@ impl Tree<'_> {
                     && matches!(&node.kind, NodeKind::Element { tag, .. } if tag == "html")).ok_or_else(missing)?
             }
         };
-        let backend = self.backend + index as i32;
-        let frontend = if session.frontend(0) != 0 {
+        let backend = self.backend[index];
+        let frontend = if session.bindings.get(&self.nodes[0]) != 0 {
             format!(r#","nodeId":{}"#, self.reveal(session, 0, index)?)
         } else { String::new() };
         Ok(format!(r#"{{"backendNodeId":{backend},"frameId":{}{frontend}}}"#, quote(self.frame)))

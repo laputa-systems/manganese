@@ -181,6 +181,11 @@ on a miss and announces previously hidden ancestors with
 `DOM.describeNode`, `DOM.getAttributes` and `DOM.getOuterHTML` read the
 current document, including attribute, text and comment edits. `DOM.enable` takes
 `includeWhitespace` with values `none` (the default) and `all`.
+The browser assigns backend IDs by the document's stable creation keys.
+A snapshot's traversal indices are local to that snapshot. When the
+inspector observes a text node reduced to hidden whitespace it retires
+the frontend ID on that attachment. An attachment including all
+whitespace retains its ID. Automatic mutation events remain open.
 Committing a replacement invalidates both frontend and backend IDs and
 sends `DOM.documentUpdated` to active attachments. `DOM.disable`
 discards the attachment's bindings and subscription.

@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `30e2310`, including the shared shaping and raster libraries. Filtered
+  `ddff967`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -54,7 +54,10 @@ This is the single plan for this repository: all current and future work, and th
   3000-level live DOM, query scoped selectors and retrieve attributes
   and HTML. The page reports node and listener counts and JavaScript
   heap usage. DevTools can request collection between script turns.
-  Node IDs are scoped to one attachment and expire on reload.
+  Backend node IDs follow document-local keys. Frontend IDs belong
+  to an attachment and both kinds expire on reload. Send ordered
+  mutation events and retire frontend IDs on removal before enabling
+  subtree moves.
   Clients can inspect blocks and wrapped inline fragments before or
   after attaching the DOM inspector. Mouse events and location queries
   use the same fragments. A page retains its layout across scrolling,

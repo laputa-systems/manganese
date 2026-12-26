@@ -275,3 +275,41 @@ fn window_clicks_observe_the_target_and_retire_once_and_removed_listeners() {
     assert_eq!(client.eval(session, "trace")["value"], "t!t");
     client.close();
 }
+
+#[test]
+fn whitespace_filter_retires_only_the_affected_frontend_binding() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    let list = client.call("", "Target.getTargets", json!({}));
+    let other = &client.attach(&list["targetInfos"][0]["targetId"]);
+    client.call(session, "Page.navigate", json!({"url":DOCUMENT}));
+    client.call(other, "DOM.enable", json!({"includeWhitespace":"all"}));
+    let root = document(&mut client, session, -1);
+    let body = &root["children"][1]["children"][1];
+    let div = &body["children"][0];
+    let all = document(&mut client, other, -1);
+    let space = &all["children"][1]["children"][1]["children"][0];
+    let children = json!({"nodeId":body["nodeId"],"depth":1});
+
+    let publish = |client: &mut Client, next: &str| {
+        client.eval(session, &format!("document.body.firstChild.data='{next}'"));
+        client.call(session, "DOM.requestChildNodes", children.clone());
+        let result = client.call(session, "DOM.describeNode", children.clone());
+        let nodes = &result["node"]["children"];
+        assert_eq!(nodes[1]["nodeId"], div["nodeId"]);
+        assert_eq!(nodes[0]["backendNodeId"], space["backendNodeId"]);
+        assert_eq!(nodes[0]["nodeValue"], next);
+        let id = nodes[0]["nodeId"].as_i64().unwrap();
+        assert!(id > 0);
+        id
+    };
+    let first = publish(&mut client, "changed");
+    client.eval(session, "document.body.firstChild.data=' '");
+    let old = json!({"nodeId":first});
+    assert_eq!(client.request(session, "DOM.describeNode", old.clone())["error"]["code"], -32000);
+    let kept = client.call(other, "DOM.describeNode", json!({"nodeId":space["nodeId"]}));
+    assert_eq!(kept["node"]["nodeValue"], " ");
+    assert_ne!(publish(&mut client, "back"), first);
+    assert_eq!(client.request(session, "DOM.describeNode", old)["error"]["code"], -32000);
+    client.close();
+}

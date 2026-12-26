@@ -1,6 +1,8 @@
 mod geometry;
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use web_protocol::{Node, NodeKind};
@@ -47,62 +49,78 @@ enum Exposure { Bind, Describe }
 pub(in crate::devtools) struct NodeIds(Rc<Cell<i32>>);
 
 impl NodeIds {
-    fn reserve(&self, count: usize) -> Result<i32> {
-        let last = self.0.get();
-        let end = last.checked_add(count as i32)
+    fn next(&self) -> Result<i32> {
+        let next = self.0.get().checked_add(1)
             .ok_or_else(|| Error::Unavailable("Node ID limit reached".into()))?;
-        self.0.set(end);
-        Ok(last + 1)
+        self.0.set(next);
+        Ok(next)
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Binding { Hidden, Exposed, Expanded }
+struct Bindings {
+    pool: NodeIds,
+    assigned: Vec<i32>,
+}
+
+impl Bindings {
+    fn new(pool: NodeIds) -> Self { Self { pool, assigned: Vec::new() } }
+
+    fn bind(&mut self, key: NonZeroU32) -> Result<i32> {
+        let count = key.get() as usize;
+        if count > web_protocol::MAX_NODES { return Err(missing()); }
+        if count > self.assigned.len() { self.assigned.resize(count, 0); }
+        let id = &mut self.assigned[count - 1];
+        if *id == 0 { *id = self.pool.next()?; }
+        Ok(*id)
+    }
+
+    fn unbind(&mut self, key: NonZeroU32) {
+        if let Some(id) = self.assigned.get_mut(key.get() as usize - 1) { *id = 0; }
+    }
+
+    fn get(&self, node: &Node) -> i32 {
+        self.assigned.get(node.key.get() as usize - 1).copied().unwrap_or(0)
+    }
+
+    fn lookup(&self, nodes: &[Node], id: i32) -> Result<usize> {
+        if id <= 0 { return Err(missing()); }
+        nodes.iter().position(|node| self.get(node) == id).ok_or_else(missing)
+    }
+}
 
 struct Attachment {
     client: RendererClient,
     whitespace: bool,
-    start: i32,
-    bindings: Vec<Binding>,
+    bindings: Bindings,
+    expanded: BTreeSet<NonZeroU32>,
 }
 
 fn missing() -> Error { Error::Unavailable("Could not find node with given id".into()) }
 
 impl Attachment {
-    fn new(client: &RendererClient) -> Self {
-        Self { client: client.clone(), whitespace: false, start: 0, bindings: Vec::new() }
+    fn new(client: &RendererClient, ids: NodeIds) -> Self {
+        Self { client: client.clone(), whitespace: false, bindings: Bindings::new(ids), expanded: BTreeSet::new() }
     }
 
-    fn lookup(&self, id: i32) -> Result<usize> {
-        let index = id.checked_sub(self.start).ok_or_else(missing)? as usize;
-        match self.bindings.get(index) {
-            Some(Binding::Exposed | Binding::Expanded) => Ok(index),
-            _ => Err(missing()),
-        }
-    }
-
-    fn frontend(&self, index: usize) -> i32 {
-        match self.bindings.get(index) {
-            Some(Binding::Exposed | Binding::Expanded) => self.start + index as i32,
-            _ => 0,
-        }
+    fn reset(&mut self) {
+        self.bindings.assigned.clear();
+        self.expanded.clear();
     }
 }
 
 pub(in crate::devtools) struct Dom {
-    ids: NodeIds,
-    backend: Option<(i32, usize)>,
+    backend: Bindings,
     sessions: Vec<Attachment>,
 }
 
 impl Dom {
     pub(in crate::devtools) fn new(ids: NodeIds) -> Self {
-        Self { ids, backend: None, sessions: Vec::new() }
+        Self { backend: Bindings::new(ids), sessions: Vec::new() }
     }
 
     pub(in crate::devtools) fn inherit(&mut self, previous: Self) {
         self.sessions = previous.sessions.into_iter().filter(|entry| entry.client.is_active()).collect();
-        for session in &mut self.sessions { session.bindings.clear(); }
+        for session in &mut self.sessions { session.reset(); }
     }
 
     pub(in crate::devtools) fn updated(&self) {
@@ -115,25 +133,19 @@ impl Dom {
         if let Some(index) = self.sessions.iter().position(|s| client.same_session(&s.client)) {
             return &mut self.sessions[index];
         }
-        self.sessions.push(Attachment::new(client));
+        self.sessions.push(Attachment::new(client, self.backend.pool.clone()));
         self.sessions.last_mut().expect("just inserted the attachment")
     }
 
-    fn backend(&mut self, count: usize) -> Result<i32> {
-        if let Some((start, size)) = self.backend {
-            if size == count { return Ok(start); }
-            return Err(Error::Unavailable("Document structure changed".into()));
-        }
-        let start = self.ids.reserve(count)?;
-        self.backend = Some((start, count));
-        Ok(start)
+    fn backend(&mut self, nodes: &[Node]) -> Result<Vec<i32>> {
+        nodes.iter().map(|node| self.backend.bind(node.key)).collect()
     }
 }
 
 struct Tree<'a> {
     nodes: Vec<Node>,
     children: Vec<Vec<usize>>,
-    backend: i32,
+    backend: Vec<i32>,
     frame: &'a str,
     url: &'a str,
 }
@@ -155,10 +167,13 @@ fn attributes(pairs: &[(String, String)]) -> String {
 }
 
 impl<'a> Tree<'a> {
-    fn new(nodes: Vec<Node>, backend: i32, frame: &'a str, url: &'a str, include_space: bool) -> Self {
+    fn new(nodes: Vec<Node>, backend: Vec<i32>, frame: &'a str, url: &'a str, session: &mut Attachment) -> Self {
         let mut children = vec![Vec::new(); nodes.len()];
         for (index, node) in nodes.iter().enumerate().skip(1) {
-            if !include_space && matches!(&node.kind, NodeKind::Text(text) if whitespace(text)) { continue; }
+            if !session.whitespace && matches!(&node.kind, NodeKind::Text(text) if whitespace(text)) {
+                session.bindings.unbind(node.key);
+                continue;
+            }
             children[node.parent as usize].push(index);
         }
         Self { nodes, children, backend, frame, url }
@@ -170,10 +185,9 @@ impl<'a> Tree<'a> {
             optional("objectId", FieldKind::String),
         ])?;
         match (front, back, object) {
-            (Some(FieldValue::Int(id)), None, None) => session.lookup(id),
+            (Some(FieldValue::Int(id)), None, None) => session.bindings.lookup(&self.nodes, id),
             (None, Some(FieldValue::Int(id)), None) => {
-                let index = id.checked_sub(self.backend).ok_or_else(missing)? as usize;
-                if index < self.nodes.len() { Ok(index) } else { Err(missing()) }
+                self.backend.iter().position(|&value| value == id).ok_or_else(missing)
             }
             (None, None, Some(_)) => Err(Error::Unavailable("Remote objects are unsupported".into())),
             _ => Err(Error::Invalid("Specify exactly one of nodeId, backendNodeId or objectId".into())),
@@ -189,7 +203,7 @@ impl<'a> Tree<'a> {
             NodeKind::Text(text) => (3, "#text".into(), "", text.as_str()),
             NodeKind::Comment(text) => (8, "#comment".into(), "", text.as_str()),
         };
-        let backend = self.backend + index as i32;
+        let backend = self.backend[index];
         out.push_str(&format!(r#"{{"nodeId":{frontend},"backendNodeId":{backend},"nodeType":{ty},"nodeName":{},"localName":{},"nodeValue":"#, quote(&name), quote(local)));
         protocol_string(value, out);
         if let Some(id) = parent { out.push_str(&format!(r#","parentId":{id}"#)); }
@@ -229,15 +243,15 @@ impl<'a> Tree<'a> {
                 Part::Leave => out.push_str("]}"),
                 Part::Comma => out.push(','),
                 Part::Enter(index, depth, parent) => {
-                    if bind && session.bindings[index] == Binding::Hidden { session.bindings[index] = Binding::Exposed; }
-                    let id = session.frontend(index);
+                    let node = &self.nodes[index];
+                    let id = if bind { session.bindings.bind(node.key)? } else { session.bindings.get(node) };
                     self.header(&mut out, index, id, parent);
                     if matches!(self.nodes[index].kind, NodeKind::Document | NodeKind::Element { .. }) {
                         let children = &self.children[index];
                         out.push_str(&format!(r#","childNodeCount":{}"#, children.len()));
                         let text = matches!(children.as_slice(), [only] if matches!(self.nodes[*only].kind, NodeKind::Text(_)));
                         if depth > 0 || text {
-                            if bind { session.bindings[index] = Binding::Expanded; }
+                            if bind { session.expanded.insert(node.key); }
                             out.push_str(r#","children":["#);
                             stack.push(Part::Leave);
                             for (n, &child) in children.iter().enumerate().rev() {
@@ -258,13 +272,14 @@ impl<'a> Tree<'a> {
         let mut work = vec![(root, depth)];
         while let Some((index, depth)) = work.pop() {
             if depth == 0 || self.children[index].is_empty() { continue; }
-            if session.bindings[index] == Binding::Expanded {
+            if session.expanded.contains(&self.nodes[index].key)
+                && self.children[index].iter().all(|&child| session.bindings.get(&self.nodes[child]) != 0) {
                 if depth > 1 {
                     work.extend(self.children[index].iter().rev().map(|child| (*child, depth - 1)));
                 }
                 continue;
             }
-            let parent = session.frontend(index);
+            let parent = session.bindings.get(&self.nodes[index]);
             let mut event = format!(r#"{{"method":"DOM.setChildNodes","params":{{"parentId":{parent},"nodes":["#);
             for (n, &child) in self.children[index].iter().enumerate() {
                 if n > 0 { event.push(','); }
@@ -272,7 +287,7 @@ impl<'a> Tree<'a> {
             }
             event.push_str("]}}");
             session.client.notify(event.as_bytes());
-            session.bindings[index] = Binding::Expanded;
+            session.expanded.insert(self.nodes[index].key);
         }
         Ok(())
     }
@@ -286,11 +301,11 @@ impl<'a> Tree<'a> {
         while current != scope {
             if current == 0 { return Err(missing()); }
             let parent = self.nodes[current].parent as usize;
-            if session.frontend(current) == 0 { parents.push(parent); }
+            if session.bindings.get(&self.nodes[current]) == 0 { parents.push(parent); }
             current = parent;
         }
         for parent in parents.into_iter().rev() { self.expand(session, parent, 1)?; }
-        Ok(session.frontend(node))
+        Ok(session.bindings.get(&self.nodes[node]))
     }
 }
 
@@ -304,10 +319,10 @@ fn depth(params: Option<&[u8]>, default: usize) -> Result<usize> {
     }
 }
 
-fn frontend(session: &Attachment, params: Option<&[u8]>) -> Result<usize> {
+fn frontend(tree: &Tree<'_>, session: &Attachment, params: Option<&[u8]>) -> Result<usize> {
     let [id] = fields(params, [required("nodeId", FieldKind::Int)])?;
     let Some(FieldValue::Int(id)) = id else { return Err(Error::Invalid("nodeId".into())); };
-    session.lookup(id)
+    session.bindings.lookup(&tree.nodes, id)
 }
 
 impl Tab {
@@ -324,7 +339,7 @@ impl Tab {
                 };
                 let session = self.dom.session(client);
                 if session.whitespace != include {
-                    session.bindings.clear();
+                    session.reset();
                     session.whitespace = include;
                 }
                 return Ok("{}".into());
@@ -340,23 +355,20 @@ impl Tab {
             Command::Document => {
                 let depth = depth(params, 2)?;
                 let nodes = self.page.snapshot()?;
-                let count = nodes.len();
-                let backend = self.dom.backend(count)?;
-                let start = self.dom.ids.reserve(count)?;
+                let backend = self.dom.backend(&nodes)?;
                 let session = self.dom.session(client);
-                let tree = Tree::new(nodes, backend, &self.frame, self.document.url(), session.whitespace);
-                session.start = start;
-                session.bindings = vec![Binding::Hidden; count];
+                session.reset();
+                let tree = Tree::new(nodes, backend, &self.frame, self.document.url(), session);
                 let root = tree.subtree(session, 0, depth, Exposure::Bind, None)?;
                 return Ok(format!(r#"{{"root":{root}}}"#));
             }
             Command::Inspect(inspection) => inspection,
         };
         let nodes = self.page.snapshot()?;
-        let backend = self.dom.backend(nodes.len())?;
-        let mut transient = Attachment::new(client);
+        let backend = self.dom.backend(&nodes)?;
+        let mut transient = Attachment::new(client, self.dom.backend.pool.clone());
         let session = self.dom.sessions.iter_mut().find(|s| client.same_session(&s.client)).unwrap_or(&mut transient);
-        let tree = Tree::new(nodes, backend, &self.frame, self.document.url(), session.whitespace);
+        let tree = Tree::new(nodes, backend, &self.frame, self.document.url(), session);
         match inspection {
             Inspection::Describe => {
                 let index = tree.node(session, params)?;
@@ -364,14 +376,14 @@ impl Tab {
                 Ok(format!(r#"{{"node":{node}}}"#))
             }
             Inspection::Children => {
-                let index = frontend(session, params)?;
+                let index = frontend(&tree, session, params)?;
                 let depth = depth(params, 1)?;
                 if depth == 0 { return Err(Error::Invalid("Depth must be positive or -1".into())); }
                 tree.expand(session, index, depth)?;
                 Ok("{}".into())
             }
             Inspection::Query => {
-                let scope = frontend(session, params)?;
+                let scope = frontend(&tree, session, params)?;
                 let [value] = fields(params, [required("selector", FieldKind::Utf16)])?;
                 let Some(FieldValue::Utf16(selector)) = value else { return Err(Error::Invalid("selector".into())); };
                 if selector.len() > web_protocol::MAX_SELECTOR / 2 {
@@ -384,7 +396,7 @@ impl Tab {
                 Ok(format!(r#"{{"nodeId":{id}}}"#))
             }
             Inspection::Attributes => {
-                let index = frontend(session, params)?;
+                let index = frontend(&tree, session, params)?;
                 let NodeKind::Element { attributes: pairs, .. } = &tree.nodes[index].kind else {
                     return Err(Error::Unavailable("Node is not an element".into()));
                 };
@@ -400,4 +412,44 @@ impl Tab {
             }
         }
     }
+}
+
+#[test]
+fn bindings_follow_keys_and_never_resolve_a_missing_node() {
+    let snapshot = |keys: &[u32]| keys.iter().map(|&key| Node {
+        key: NonZeroU32::new(key).unwrap(), parent: 0,
+        kind: if key == 1 { NodeKind::Document } else { NodeKind::Text(key.to_string()) },
+    }).collect::<Vec<_>>();
+    let ids = NodeIds::default();
+    let mut backend = Bindings::new(ids.clone());
+    let mut front = Bindings::new(ids.clone());
+    let first = snapshot(&[1, 2, 3]);
+    let inserted = snapshot(&[1, 4, 2, 3]);
+    let removed = snapshot(&[1, 4, 3]);
+    let moved = snapshot(&[1, 3, 4, 2]);
+    let back = backend.bind(first[1].key).unwrap();
+    let id = front.bind(first[1].key).unwrap();
+    assert_ne!(back, id);
+    assert!(front.lookup(&first, back).is_err());
+    assert!(front.lookup(&first, 0).is_err());
+    for (bindings, handle) in [(&mut backend, back), (&mut front, id)] {
+        assert_eq!(bindings.lookup(&first, handle).unwrap(), 1);
+        assert_eq!(bindings.lookup(&inserted, handle).unwrap(), 2);
+        assert_eq!(bindings.get(&inserted[1]), 0);
+        assert_ne!(bindings.bind(inserted[1].key).unwrap(), handle);
+        assert!(bindings.lookup(&removed, handle).is_err());
+    }
+    front.unbind(first[1].key);
+    assert!(front.lookup(&moved, id).is_err());
+    assert_ne!(front.bind(moved[3].key).unwrap(), id);
+    assert_eq!(backend.lookup(&moved, back).unwrap(), 3);
+    assert_eq!(backend.bind(moved[3].key).unwrap(), back);
+    let limit = NonZeroU32::new(web_protocol::MAX_NODES as u32).unwrap();
+    let sparse = snapshot(&[1, limit.get(), 3]);
+    let last = front.bind(limit).unwrap();
+    assert_eq!(front.lookup(&sparse, last).unwrap(), 1);
+    assert!(front.bind(NonZeroU32::MAX).is_err());
+    ids.0.set(i32::MAX);
+    assert!(front.bind(first[0].key).is_err());
+    assert_eq!(front.bind(limit).unwrap(), last);
 }

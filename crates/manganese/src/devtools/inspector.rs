@@ -12,6 +12,7 @@ use crate::browser::Value;
 use crate::identity::PageIdentity;
 use super::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Evaluation, Tab};
 
+#[derive(Debug)]
 enum Error {
     Page(std::io::Error),
     Invalid(String),

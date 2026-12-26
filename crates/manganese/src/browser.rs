@@ -358,12 +358,13 @@ impl Page {
 
 #[test]
 fn a_box_must_reference_an_element_of_this_document() {
+    use std::num::NonZeroU32;
     use web_protocol::{BoxModel, Node, NodeKind, Rect, encode_boxes};
 
     let nodes = [
-        Node { parent: 0, kind: NodeKind::Document },
-        Node { parent: 0, kind: NodeKind::Element { tag: "html".into(), attributes: Vec::new() } },
-        Node { parent: 1, kind: NodeKind::Text("sample".into()) },
+        Node { key: NonZeroU32::new(1).unwrap(), parent: 0, kind: NodeKind::Document },
+        Node { key: NonZeroU32::new(2).unwrap(), parent: 0, kind: NodeKind::Element { tag: "html".into(), attributes: Vec::new() } },
+        Node { key: NonZeroU32::new(3).unwrap(), parent: 1, kind: NodeKind::Text("sample".into()) },
     ];
     let rect = Rect { x: 0., y: 0., width: 24., height: 12. };
     let bytes = |node| encode_boxes(&[BoxModel { node, content: rect, padding: rect, border: rect, margin: rect }]).unwrap();
