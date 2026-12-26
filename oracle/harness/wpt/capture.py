@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
 import csv
+from enum import IntEnum, StrEnum
 import hashlib
 from http.client import parse_headers
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +40,29 @@ window.__wptResult = new Promise(resolve => {
 """
 TYPES = {'.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css',
          '.xml': 'application/xml', '.xhtml': 'application/xhtml+xml', '.svg': 'image/svg+xml'}
+
+
+class Status(IntEnum):
+    PASS = 0
+    FAIL = 1
+    TIMEOUT = 2
+    NOTRUN = 3
+    PRECONDITION_FAILED = 4
+
+
+class Decision(StrEnum):
+    REQUIRE = 'require'
+    DEFER = 'defer'
+
+
+class Basis(StrEnum):
+    HYDROGEN = 'hydrogen'
+    STANDARD = 'standard'
+    OBSERVE = 'observe'
+
+
+Cases = dict[str, Status]
+Pages = dict[str, Cases]
 
 
 def pinned_tree(engine: Path) -> tuple[Path, str]:
@@ -77,10 +101,11 @@ def headers(file: Path) -> dict[str, str] | None:
         return None
     result = {'content-type': TYPES[file.suffix]}
     for base in (file.with_name('__dir__'), file):
-        if Path(str(base) + '.sub.headers').exists():
+        dynamic = Path(str(base) + '.sub.headers')
+        if dynamic.is_symlink() or dynamic.exists():
             return None
         sidecar = Path(str(base) + '.headers')
-        if sidecar.is_symlink():
+        if sidecar.is_symlink() or (sidecar.exists() and not sidecar.is_file()):
             return None
         if sidecar.is_file():
             with sidecar.open('rb') as stream:
@@ -136,23 +161,23 @@ def serve(tree: Path) -> Iterator[str]:
         raise ValueError(f'unsupported or missing WPT resource: {missing.get_nowait()}')
 
 
-def results(report: object) -> dict[str, int]:
+def results(report: object) -> Cases:
     if not isinstance(report, dict) or type(report.get('harness')) is not int or report['harness'] != 0:
         raise ValueError(f'incomplete WPT report: {str(report)[:200]}')
     if not isinstance(report.get('cases'), list) or not report['cases']:
         raise ValueError('empty or missing WPT cases')
-    cases = {}
+    cases: Cases = {}
     for row in report['cases']:
         if not isinstance(row, list) or len(row) != 2:
             raise ValueError('malformed WPT result')
         name, status = row
-        if not isinstance(name, str) or not name or name in cases or type(status) is not int or status not in range(5):
+        if not isinstance(name, str) or not name or name in cases or type(status) is not int:
             raise ValueError(f'invalid or duplicate WPT case: {name!r} {status!r}')
-        cases[name] = status
+        cases[name] = Status(status)
     return cases
 
 
-def document(client: Cdp, url: str) -> dict[str, int]:
+def document(client: Cdp, url: str) -> Cases:
     target = client.send('Target.createTarget', {'url': 'about:blank'})['targetId']
     page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
     client.send('Page.enable', session=page)
@@ -174,10 +199,10 @@ def document(client: Cdp, url: str) -> dict[str, int]:
     return cases
 
 
-def capture(browser: Path, profile: Path, origin: str, paths: list[str]) -> dict[str, dict[str, int]]:
+def capture(browser: Path, profile: Path, origin: str, paths: list[str]) -> Pages:
     process, client = start(browser, profile, False)
     try:
-        output = {}
+        output: Pages = {}
         for path in paths:
             try:
                 output[path] = document(client, origin + '/' + path)
@@ -200,38 +225,47 @@ def capture(browser: Path, profile: Path, origin: str, paths: list[str]) -> dict
                 process.wait()
 
 
-def encode(pin: str, digest: str, first: dict, second: dict, expected: str | None) -> str:
+def encode(pin: str, digest: str, first: Pages, second: Pages, expected: str | None,
+           *, decisions: Path | None = None) -> str:
     if first != second:
         paths = sorted(path for path in first.keys() | second.keys() if first.get(path) != second.get(path))
         raise ValueError(f'WPT results differed across fresh profiles: {", ".join(paths)}')
     report = {'wpt': pin, 'hydrogen': digest, 'documents': first}
     encoded = json.dumps(report, sort_keys=True, indent=2) + '\n'
-    if expected is not None and hashlib.sha256(encoded.encode()).hexdigest() != expected:
+    checksum = hashlib.sha256(encoded.encode()).hexdigest()
+    if expected is not None and checksum != expected:
         raise ValueError('WPT pin, browser or results changed')
-    return encoded
-
-
-def target(report: str, decisions: Path) -> str:
-    data = json.loads(report)
-    documents = data['documents']
-    required = set()
-    seen = set()
-    for row in decisions.read_text(encoding='utf-8').splitlines():
-        decision, path, name = row.split('\t')
-        key = path, name
-        if decision not in ('require', 'defer') or key in seen or documents.get(path, {}).get(name) != 1:
-            raise ValueError(f'invalid standard decision for {path}: {name}')
-        seen.add(key)
-        if decision == 'require':
-            required.add(key)
-    digest = hashlib.sha256(report.encode()).hexdigest()
-    rows = [f"wpt-v1\t{data['wpt']}\t{data['hydrogen']}\t{digest}\n"]
-    for path, cases in documents.items():
-        for name, status in cases.items():
-            basis = 'hydrogen' if status == 0 else 'standard' if (path, name) in required else 'observe'
+    if decisions is None:
+        return encoded
+    if expected is None:
+        raise ValueError('only a recorded result may become a target')
+    required = standard_cases(first, decisions)
+    rows = [f'wpt-v1\t{pin}\t{digest}\t{checksum}\n']
+    for path, cases in sorted(first.items()):
+        for name, status in sorted(cases.items()):
+            if status is Status.PASS:
+                basis = Basis.HYDROGEN
+            elif (path, name) in required:
+                basis = Basis.STANDARD
+            else:
+                basis = Basis.OBSERVE
             units = name.encode('utf-16-be', errors='surrogatepass').hex()
             rows.append(f'{path}\t{basis}\t{units}\n')
     return ''.join(rows)
+
+
+def standard_cases(pages: Pages, decisions: Path) -> set[tuple[str, str]]:
+    required: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str]] = set()
+    for row in decisions.read_text(encoding='utf-8').splitlines():
+        decision, path, name = row.split('\t')
+        key = path, name
+        if key in seen or pages.get(path, {}).get(name) is not Status.FAIL:
+            raise ValueError(f'invalid standard decision for {path}: {name}')
+        seen.add(key)
+        if Decision(decision) is Decision.REQUIRE:
+            required.add(key)
+    return required
 
 
 def documents(tree: Path, paths: list[str]) -> tuple[list[str], str | None]:
@@ -305,8 +339,8 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
     with serve(tree) as origin, tempfile.TemporaryDirectory() as scratch:
         first = capture(browser, Path(scratch) / 'first', origin, paths)
         second = capture(browser, Path(scratch) / 'second', origin, paths)
-    report = encode(pin, digest, first, second, expected)
-    sys.stdout.write(target(report, Path(__file__).with_name('standard.tsv')) if args.target else report)
+    decisions = Path(__file__).with_name('standard.tsv') if args.target else None
+    sys.stdout.write(encode(pin, digest, first, second, expected, decisions=decisions))
 
 
 if __name__ == '__main__':

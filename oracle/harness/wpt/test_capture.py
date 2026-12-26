@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from capture import REPORT, capture, document, documents, encode, results, run_interruptible, serve, target, verify_browser
+from capture import REPORT, Status, capture, document, documents, encode, results, run_interruptible, serve, verify_browser
 
 ROOT = Path(__file__).resolve().parent
 
@@ -68,8 +68,15 @@ class CaptureTest(unittest.TestCase):
             (tree / 'other.https.html').touch()
             (tree / 'dynamic.html').touch()
             (tree / 'dynamic.html.sub.headers').write_text('Origin: {{host}}')
+            (tree / 'broken.html').touch()
+            (tree / 'broken.html.sub.headers').symlink_to('missing')
+            (tree / 'linked.html').touch()
+            (tree / 'linked.html.headers').symlink_to('page.html')
+            (tree / 'directory.html').touch()
+            (tree / 'directory.html.headers').mkdir()
             self.assertEqual(documents(tree, ['page.html']), (['page.html'], None))
             for paths in (['page.html', 'page.html'], ['other.sub.html'], ['./page.html'],
+                          ['broken.html'], ['linked.html'], ['directory.html'],
                           ['other.https.html'], ['dynamic.html'], ['not-found.html'], [str(tree / 'page.html')]):
                 with self.subTest(paths=paths), self.assertRaises(ValueError):
                     documents(tree, paths)
@@ -117,7 +124,7 @@ class CaptureTest(unittest.TestCase):
                        {'harness': False, 'cases': [['a', 0]]}, {'harness': 0}):
             with self.subTest(report=report), self.assertRaises(ValueError):
                 results(report)
-        for cases in ([], ['a'], [['a']], [['', 0]], [['a', True]], [['a', 5]],
+        for cases in ([], ['a'], [['a']], [['', 0]], [['a', True]], [['a', 5]], [['a', -1]], [['a', 0.0]],
                       [['a', 0], ['a', 1]]):
             with self.subTest(cases=cases), self.assertRaises(ValueError):
                 results({'harness': 0, 'cases': cases})
@@ -125,12 +132,14 @@ class CaptureTest(unittest.TestCase):
     def test_replay_covers_failures_and_pins(self):
         cases = results({'harness': 0, 'cases': [['pass', 0], ['fail', 1]]})
         first = {'page.html': cases}
-        second = {'page.html': {'fail': 1, 'pass': 0}}
+        self.assertIs(cases['pass'], Status.PASS)
+        self.assertIs(cases['fail'], Status.FAIL)
+        second = {'page.html': {'fail': Status.FAIL, 'pass': Status.PASS}}
         encoded = encode('revision', 'browser', first, second, None)
         self.assertEqual(json.loads(encoded)['documents'], second)
         digest = hashlib.sha256(encoded.encode()).hexdigest()
         self.assertEqual(encode('revision', 'browser', second, first, digest), encoded)
-        changed = {'page.html': {'pass': 0}}
+        changed = {'page.html': {'pass': Status.PASS}}
         with self.assertRaisesRegex(ValueError, 'fresh profiles: page.html'):
             encode('revision', 'browser', first, changed, None)
         for pin, browser, data in [('new', 'browser', first), ('revision', 'new', first),
@@ -143,13 +152,18 @@ class CaptureTest(unittest.TestCase):
             verify_browser(Path(__file__))
 
     def test_target_preserves_code_units_and_distinguishes_requirements(self):
-        cases = {'a.html': {'a\t\n😀': 0, 'b': 1, 'c': 1, 'd': 1, 'e': 2, '\ud800': 0}}
+        cases = {'a.html': {'e': Status.TIMEOUT, 'a\t\n😀': Status.PASS, 'b': Status.FAIL, 'c': Status.FAIL,
+                            'd': Status.FAIL, '\ud800': Status.PASS}}
         report = encode('pin', 'browser', cases, cases, None)
         with tempfile.TemporaryDirectory() as scratch:
             decisions = Path(scratch) / 'standard.tsv'
             decisions.write_text('require\ta.html\tb\ndefer\ta.html\tc\n')
-            lines = target(report, decisions).splitlines()
             digest = hashlib.sha256(report.encode()).hexdigest()
+            with self.assertRaisesRegex(ValueError, 'only a recorded result'):
+                encode('pin', 'browser', cases, cases, None, decisions=decisions)
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                encode('pin', 'other', cases, cases, digest, decisions=decisions)
+            lines = encode('pin', 'browser', cases, cases, digest, decisions=decisions).splitlines()
             self.assertEqual(lines, [f'wpt-v1\tpin\tbrowser\t{digest}', 'a.html\thydrogen\t00610009000ad83dde00',
                                      'a.html\tstandard\t0062', 'a.html\tobserve\t0063', 'a.html\tobserve\t0064',
                                      'a.html\tobserve\t0065', 'a.html\thydrogen\td800'])
@@ -157,7 +171,7 @@ class CaptureTest(unittest.TestCase):
                          'require\ta.html\tb\ndefer\ta.html\tb', 'require\ta.html\ta', 'require\tother\tc'):
                 decisions.write_text(line)
                 with self.subTest(line=line), self.assertRaises(ValueError):
-                    target(report, decisions)
+                    encode('pin', 'browser', cases, cases, digest, decisions=decisions)
 
     def test_static_response_headers_follow_the_pinned_files(self):
         with tempfile.TemporaryDirectory() as scratch:
