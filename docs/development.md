@@ -358,13 +358,29 @@ suite to exercise hit, miss, interception and clear during a stalled load.
 The browser checks the [Fetch port list](https://fetch.spec.whatwg.org/#port-blocking),
 redirects, origin, response policy and type. It resolves a name and
 connects directly. A separate filtered process receives one connected
-TCP stream and one request. It uses HTTP/1.1 on cleartext streams.
+TCP stream. It uses HTTP/1.1 on cleartext streams.
 For HTTPS the worker verifies the peer with the embedded Chrome Root
 Store and offers `h2` and `http/1.1` through ALPN. Without ALPN it
 uses HTTP/1.1. The HTTP/2 path uses the existing `h2-client` settings,
 omits connection-specific fields and checks the encoded length before
 decoding. The browser validates the sealed response again. DevTools
 reports `h2` for that protocol. See [HTTP/2 message framing](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1).
+
+Each document can keep one idle HTTP/2 connection for the same HTTPS
+authority, including the port. Redirects, scripts, styles and XHR
+use the same browser checks on each request. The browser takes the
+connection out of the document while the request is pending. Dropping
+the transfer reaps its worker. The worker checks the authority again
+and accepts only sequential requests. MN6 numbers both directions from
+1 through 32. The browser closes idle connections after 20 seconds
+when it services tabs, or when their document closes. HTTP/1.1 workers
+exit after one reply. DevTools reports the browser connection ID and
+whether the request reused it.
+
+If a reused stream cannot start because the HTTP/2 connection closed or
+the peer sent GOAWAY, retry the GET once on a new connection under the
+original deadline. Never retry a partial response this way. See
+[request reliability](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.7).
 
 The worker cannot open another socket, connect,
 start a process or map executable memory. The browser checks the sealed
@@ -383,8 +399,8 @@ and headers. Use an unencoded body with `Fetch.fulfillRequest`.
 
 The browser rejects credentials in URLs, secure-to-insecure redirects,
 cross-origin subresources and unsupported policy headers, including
-CSP and cross-origin isolation. Connection reuse, simultaneous HTTP/2
-streams, durable cookies, document cookies, persistent cache storage,
+CSP and cross-origin isolation. Simultaneous HTTP/2 streams, durable
+cookies, document cookies, persistent cache storage,
 SOCKS5 and security review remain open. Reproduce the loopback checks
 with `make native-test` under the
 same admission limits as above. The filtered TLS test worker trusts

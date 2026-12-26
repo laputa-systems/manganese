@@ -16,22 +16,34 @@ pub(super) const MAX_REPLY: usize = MAX_RESOURCE + HEAD + CERTIFICATES + 16;
 pub(super) const COOKIE: usize = 64 << 10;
 const REQUEST: usize = MAX_PATH * 2 + COOKIE + Validators::MAX_ETAG + Validators::MAX_MODIFIED + 21;
 const REQUEST_TAG: u8 = 0x80;
-const VERSION: &[u8; 3] = b"MN\x05";
+const VERSION: &[u8; 3] = b"MN\x06";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Turn(u8);
+
+impl Turn {
+    pub(super) const FIRST: Self = Self(1);
+
+    pub(super) fn next(self) -> Option<Self> {
+        (self.0 < 32).then(|| Self(self.0 + 1))
+    }
+}
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid network message") }
 
-fn send(socket: &impl AsFd, code: u8, body: &[u8]) -> io::Result<()> {
-    let mut packet = [0; 8];
+fn send(socket: &impl AsFd, turn: Turn, code: u8, body: &[u8]) -> io::Result<()> {
+    let mut packet = [0; 9];
     packet[..3].copy_from_slice(VERSION);
     packet[3] = code;
-    packet[4..].copy_from_slice(&u32::try_from(body.len()).map_err(|_| invalid())?.to_le_bytes());
+    packet[4..8].copy_from_slice(&u32::try_from(body.len()).map_err(|_| invalid())?.to_le_bytes());
+    packet[8] = turn.0;
     packet::send(socket, &packet, Some(body.len()), Some(body))
 }
 
-fn receive(socket: &impl AsFd, limit: usize) -> io::Result<(u8, Vec<u8>)> {
+fn receive(socket: &impl AsFd, turn: Turn, limit: usize) -> io::Result<(u8, Vec<u8>)> {
     let mut packet = [0; web_protocol::MAX_PACKET];
     let (n, handle) = packet::receive(socket, &mut packet)?;
-    if n != 8 || &packet[..3] != VERSION { return Err(invalid()); }
+    if n != 9 || &packet[..3] != VERSION || packet[8] != turn.0 { return Err(invalid()); }
     let size = u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize;
     if size > limit { return Err(invalid()); }
     Ok((packet[3], packet::read_attachment(handle, Some(size))?.ok_or_else(invalid)?))
@@ -49,7 +61,7 @@ fn take<'a>(cursor: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
     cursor.split_off(..size).ok_or_else(invalid)
 }
 
-pub(super) fn start(socket: &impl AsFd, request: &Request) -> io::Result<()> {
+pub(super) fn start(socket: &impl AsFd, turn: Turn, request: &Request) -> io::Result<()> {
     if request.url.len() > MAX_PATH || request.referer.len() > MAX_PATH
         || request.cache_load == CacheLoad::BypassCache && request.validators.present()
         || request.cookie.len() > COOKIE || !is_valid_header_value(request.cookie.as_bytes()) {
@@ -63,11 +75,11 @@ pub(super) fn start(socket: &impl AsFd, request: &Request) -> io::Result<()> {
     put(&mut data, request.cookie.as_bytes())?;
     for (_, value) in request.validators.fields() { put(&mut data, value)?; }
     let code = match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4 };
-    send(socket, REQUEST_TAG | code, &data)
+    send(socket, turn, REQUEST_TAG | code, &data)
 }
 
-pub(super) fn request(socket: &impl AsFd) -> io::Result<Request> {
-    let (code, data) = receive(socket, REQUEST)?;
+pub(super) fn request(socket: &impl AsFd, turn: Turn) -> io::Result<Request> {
+    let (code, data) = receive(socket, turn, REQUEST)?;
     let kind = match code ^ REQUEST_TAG {
         1 => Kind::Document,
         2 => Kind::Script,
@@ -107,15 +119,16 @@ fn headers(head: &HttpResponseHeaders) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn finish(socket: &impl AsFd, result: io::Result<Response>) -> io::Result<()> {
+pub(super) fn finish(socket: &impl AsFd, turn: Turn, result: io::Result<Response>) -> io::Result<()> {
     let response = match result {
         Ok(response) => response,
         Err(error) => {
             if let Some(tls_client::TlsFailure::Certificate(failure)) =
                 error.get_ref().and_then(|error| error.downcast_ref::<tls_client::TlsFailure>()) {
-                return send(socket, 8, &failure.net_error.to_le_bytes());
+                return send(socket, turn, 8, &failure.net_error.to_le_bytes());
             }
-            return send(socket, match error.kind() {
+            return send(socket, turn, match error.kind() {
+                io::ErrorKind::NotConnected if turn != Turn::FIRST => 10,
                 io::ErrorKind::PermissionDenied => 5,
                 io::ErrorKind::FileTooLarge => 6,
                 _ if error.get_ref().is_some_and(|cause| cause.is::<http_content_decoding::DecodeError>()) => 9,
@@ -136,13 +149,14 @@ pub(super) fn finish(socket: &impl AsFd, result: io::Result<Response>) -> io::Re
     data.extend_from_slice(&length.to_le_bytes());
     data.extend_from_slice(&response.body);
     if data.len() > MAX_REPLY { return Err(invalid()); }
-    send(socket, 4, &data)
+    send(socket, turn, 4, &data)
 }
 
-pub(super) fn response(socket: &impl AsFd, kind: Kind, secure: bool) -> io::Result<Response> {
-    let (code, bytes) = receive(socket, MAX_REPLY)?;
+pub(super) fn response(socket: &impl AsFd, turn: Turn, kind: Kind, secure: bool) -> io::Result<Response> {
+    let (code, bytes) = receive(socket, turn, MAX_REPLY)?;
     match (code, bytes.is_empty()) {
         (4, false) => (),
+        (10, true) if secure && turn != Turn::FIRST => return Err(io::ErrorKind::NotConnected.into()),
         (5, true) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "net::ERR_SSL_PROTOCOL_ERROR")),
         (6, true) => return Err(io::Error::new(io::ErrorKind::FileTooLarge, "net::ERR_FILE_TOO_BIG")),
         (9, true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "net::ERR_CONTENT_DECODING_FAILED")),
@@ -158,7 +172,7 @@ pub(super) fn response(socket: &impl AsFd, kind: Kind, secure: bool) -> io::Resu
     let raw = take(&mut data, HEAD)?;
     let head = HttpResponseHeaders::from_mojo(raw).ok_or_else(invalid)?;
     if !(200..=599).contains(&head.response_code()) || headers(&head)? != raw
-        || (head.version().major == 2 && !secure) { return Err(invalid()); }
+        || (head.version().major == 2 && !secure) || (turn != Turn::FIRST && head.version().major != 2) { return Err(invalid()); }
     let mut chain = take(&mut data, CERTIFICATES)?;
     let prefix = data.split_off(..4).ok_or_else(invalid)?;
     let encoded_len = u32::from_le_bytes(prefix.try_into().unwrap()) as usize;
@@ -198,23 +212,23 @@ mod tests {
             validators: Validators::default(),
             referer: "https://example.test/menu".into(), cookie: "x".repeat(COOKIE),
         };
-        start(&a, &outgoing).unwrap();
-        let decoded = request(&b).unwrap();
+        start(&a, Turn::FIRST, &outgoing).unwrap();
+        let decoded = request(&b, Turn::FIRST).unwrap();
         assert_eq!(decoded.kind, outgoing.kind);
         assert_eq!(decoded.cookie, outgoing.cookie);
         assert_eq!(decoded.cache_load, CacheLoad::Normal);
         for mode in [CacheLoad::ValidateCache, CacheLoad::BypassCache] {
             outgoing.cache_load = mode;
-            start(&a, &outgoing).unwrap();
-            assert_eq!(request(&b).unwrap().cache_load, mode);
+            start(&a, Turn::FIRST, &outgoing).unwrap();
+            assert_eq!(request(&b, Turn::FIRST).unwrap().cache_load, mode);
         }
         let mut invalid_mode = vec![3];
         for field in [outgoing.url.as_bytes(), b"", b"", b"", b""] { put(&mut invalid_mode, field).unwrap(); }
-        send(&a, REQUEST_TAG | 4, &invalid_mode).unwrap();
-        assert!(request(&b).is_err());
+        send(&a, Turn::FIRST, REQUEST_TAG | 4, &invalid_mode).unwrap();
+        assert!(request(&b, Turn::FIRST).is_err());
         assert_eq!(decoded.referer, outgoing.referer);
-        start(&a, &outgoing).unwrap();
-        assert!(response(&b, Kind::Xhr, false).is_err());
+        start(&a, Turn::FIRST, &outgoing).unwrap();
+        assert!(response(&b, Turn::FIRST, Kind::Xhr, false).is_err());
         for field in [vec![b'a'; COOKIE + 1], b"x=y\r\nInjected: foo".to_vec(), vec![0], vec![255]] {
             let mut data = vec![0];
             put(&mut data, outgoing.url.as_bytes()).unwrap();
@@ -222,11 +236,11 @@ mod tests {
             put(&mut data, &field).unwrap();
             put(&mut data, b"").unwrap();
             put(&mut data, b"").unwrap();
-            send(&a, REQUEST_TAG | 4, &data).unwrap();
-            assert!(request(&b).is_err());
+            send(&a, Turn::FIRST, REQUEST_TAG | 4, &data).unwrap();
+            assert!(request(&b, Turn::FIRST).is_err());
             if let Ok(cookie) = String::from_utf8(field) {
                 outgoing.cookie = cookie;
-                assert!(start(&a, &outgoing).is_err());
+                assert!(start(&a, Turn::FIRST, &outgoing).is_err());
             }
         }
     }
@@ -240,10 +254,10 @@ mod tests {
             cookie: String::new(), cache_load: CacheLoad::ValidateCache,
             validators: Validators::new(b"W/\"a,b\"", date).unwrap(),
         };
-        start(&a, &outgoing).unwrap();
-        assert!(request(&b).unwrap().validators == outgoing.validators);
+        start(&a, Turn::FIRST, &outgoing).unwrap();
+        assert!(request(&b, Turn::FIRST).unwrap().validators == outgoing.validators);
         outgoing.cache_load = CacheLoad::BypassCache;
-        assert!(start(&a, &outgoing).is_err());
+        assert!(start(&a, Turn::FIRST, &outgoing).is_err());
         for (mode, etag, modified) in [
             (0, b"*".as_slice(), b"".as_slice()),
             (0, b"\"ok\"\r\nOther: 1", b""),
@@ -254,8 +268,8 @@ mod tests {
         ] {
             let mut bytes = vec![mode];
             for field in [outgoing.url.as_bytes(), b"", b"", etag, modified] { put(&mut bytes, field).unwrap(); }
-            send(&a, REQUEST_TAG | 1, &bytes).unwrap();
-            assert!(request(&b).is_err(), "mode={mode}, etag={etag:?}, date={modified:?}");
+            send(&a, Turn::FIRST, REQUEST_TAG | 1, &bytes).unwrap();
+            assert!(request(&b, Turn::FIRST).is_err(), "mode={mode}, etag={etag:?}, date={modified:?}");
         }
         assert!(Validators::new(format!("\"{}\"", "a".repeat(Validators::MAX_ETAG)).as_bytes(), date).is_none());
     }
@@ -268,8 +282,8 @@ mod tests {
                 let raw = format!("{version} 304\0content-length: 8192\0content-encoding: gzip\0\0");
                 let head = HttpResponseHeaders::from_mojo(raw.as_bytes()).unwrap();
                 let certificates = if secure { vec![vec![1]] } else { Vec::new() };
-                finish(&a, Ok(Response { head, certificates, encoded_len, body: body.to_vec() })).unwrap();
-                assert_eq!(response(&b, Kind::Document, secure).is_ok(), encoded_len == 0 && body.is_empty(),
+                finish(&a, Turn::FIRST, Ok(Response { head, certificates, encoded_len, body: body.to_vec() })).unwrap();
+                assert_eq!(response(&b, Turn::FIRST, Kind::Document, secure).is_ok(), encoded_len == 0 && body.is_empty(),
                     "{version} length {encoded_len} body {body:?}");
             }
         }
@@ -282,13 +296,40 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Type: text/html\r\n\r\n"
         ).unwrap();
         let certificates = vec![vec![3; 4], vec![5; 300]];
-        finish(&a, Ok(Response { head, encoded_len: 4, body: b"page".to_vec(), certificates: certificates.clone() })).unwrap();
-        let received = response(&b, Kind::Document, true).unwrap();
+        finish(&a, Turn::FIRST, Ok(Response { head, encoded_len: 4, body: b"page".to_vec(), certificates: certificates.clone() })).unwrap();
+        let received = response(&b, Turn::FIRST, Kind::Document, true).unwrap();
         assert_eq!(received.certificates, certificates);
         assert_eq!(received.body, b"page");
         assert_eq!(received.encoded_len, 4);
         let entries: Vec<_> = received.head.enumerate_header(b"Set-Cookie").collect();
         assert_eq!(entries, [b"a=1", b"b=2"]);
+    }
+
+    #[test]
+    fn later_exchanges_require_both_their_own_turn_and_http2() {
+        let (a, b) = sockets();
+        let first = Turn::FIRST;
+        let next = first.next().unwrap();
+        let mut turn = first;
+        for _ in 1..32 { turn = turn.next().unwrap(); }
+        assert_eq!(turn.next(), None);
+        let request_data = Request {
+            kind: Kind::Xhr, url: "https://example.test/".into(), referer: String::new(), cookie: String::new(),
+            cache_load: CacheLoad::Normal, validators: Default::default(),
+        };
+        start(&a, first, &request_data).unwrap();
+        assert!(request(&b, next).is_err());
+        for (number, version, accepted) in [(first, "2.0", false), (next, "1.1", false), (next, "2.0", true)] {
+            let head = HttpResponseHeaders::from_mojo(format!("HTTP/{version} 200 OK\0\0").as_bytes()).unwrap();
+            let certificates = vec![vec![1]];
+            finish(&a, number, Ok(Response { head, certificates, encoded_len: 0, body: Vec::new() })).unwrap();
+            assert_eq!(response(&b, next, Kind::Xhr, true).is_ok(), accepted);
+        }
+        for (number, secure) in [(first, true), (next, false), (next, true)] {
+            send(&a, number, 10, &[]).unwrap();
+            let error = response(&b, number, Kind::Xhr, secure).err().unwrap();
+            assert_eq!(error.kind() == io::ErrorKind::NotConnected, number == next && secure);
+        }
     }
 
     #[test]
@@ -298,21 +339,21 @@ mod tests {
         put(&mut data, b"HTTP/1.1 200 OK\0\0").unwrap();
         put(&mut data, b"").unwrap();
         data.extend_from_slice(&0u32.to_le_bytes());
-        send(&a, 4, &data).unwrap();
-        assert!(response(&b, Kind::Document, true).is_err());
-        send(&a, 4, &data).unwrap();
-        assert!(request(&b).is_err());
-        send(&a, 4, &data).unwrap();
-        assert!(response(&b, Kind::Style, false).unwrap().body.is_empty());
+        send(&a, Turn::FIRST, 4, &data).unwrap();
+        assert!(response(&b, Turn::FIRST, Kind::Document, true).is_err());
+        send(&a, Turn::FIRST, 4, &data).unwrap();
+        assert!(request(&b, Turn::FIRST).is_err());
+        send(&a, Turn::FIRST, 4, &data).unwrap();
+        assert!(response(&b, Turn::FIRST, Kind::Style, false).unwrap().body.is_empty());
         data.resize(data.len() + web_protocol::MAX_HTML + 1, b'.');
-        send(&a, 4, &data).unwrap();
-        assert!(response(&b, Kind::Document, false).is_err());
-        send(&a, 5, b"junk").unwrap();
-        let error = response(&b, Kind::Document, true).err().unwrap();
+        send(&a, Turn::FIRST, 4, &data).unwrap();
+        assert!(response(&b, Turn::FIRST, Kind::Document, false).is_err());
+        send(&a, Turn::FIRST, 5, b"junk").unwrap();
+        let error = response(&b, Turn::FIRST, Kind::Document, true).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         for code in [0i32, -1, -3, -200] {
-            send(&a, 8, &code.to_le_bytes()).unwrap();
-            let error = response(&b, Kind::Document, false).err().unwrap();
+            send(&a, Turn::FIRST, 8, &code.to_le_bytes()).unwrap();
+            let error = response(&b, Turn::FIRST, Kind::Document, false).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
     }
@@ -327,8 +368,8 @@ mod tests {
             let bytes = format!("HTTP/2.0 200\0{field}\0\0");
             let head = HttpResponseHeaders::from_mojo(bytes.as_bytes()).unwrap();
             let certificates = if secure { vec![vec![1]] } else { Vec::new() };
-            finish(&a, Ok(Response { head, certificates, encoded_len: 4, body: b"page".to_vec() })).unwrap();
-            assert!(response(&b, Kind::Document, secure).is_err(), "accepted {field}");
+            finish(&a, Turn::FIRST, Ok(Response { head, certificates, encoded_len: 4, body: b"page".to_vec() })).unwrap();
+            assert!(response(&b, Turn::FIRST, Kind::Document, secure).is_err(), "accepted {field}");
         }
     }
 
@@ -346,8 +387,8 @@ mod tests {
             put(&mut data, b"").unwrap();
             data.extend_from_slice(&length.to_le_bytes());
             data.push(b'a');
-            send(&a, 4, &data).unwrap();
-            assert!(response(&b, Kind::Document, false).is_err());
+            send(&a, Turn::FIRST, 4, &data).unwrap();
+            assert!(response(&b, Turn::FIRST, Kind::Document, false).is_err());
         }
     }
 
@@ -359,21 +400,21 @@ mod tests {
             let mut data = Vec::new();
             put(&mut data, head).unwrap();
             put(&mut data, &[]).unwrap();
-            send(&a, 4, &data).unwrap();
-            assert!(response(&b, Kind::Document, false).is_err());
+            send(&a, Turn::FIRST, 4, &data).unwrap();
+            assert!(response(&b, Turn::FIRST, Kind::Document, false).is_err());
         }
         for chain in [b"\x04\0\0\0x".as_slice(), &[0; 4], &[255; 4]] {
             let mut data = Vec::new();
             put(&mut data, b"HTTP/1.1 200 OK\0\0").unwrap();
             put(&mut data, chain).unwrap();
             data.extend_from_slice(&0u32.to_le_bytes());
-            send(&a, 4, &data).unwrap();
-            assert!(response(&b, Kind::Document, true).is_err());
+            send(&a, Turn::FIRST, 4, &data).unwrap();
+            assert!(response(&b, Turn::FIRST, Kind::Document, true).is_err());
         }
         for packet in [b"MN\x01\x04\x00".as_slice(), b"MN\x01\x04\xff\xff\xff\xff",
             b"MN\x01\x04\x00\x00\x00\x00", b"MN\x02\x04\x00\x00\x00\x00"] {
             packet::send(&a, packet, None, None).unwrap();
-            assert!(receive(&b, MAX_REPLY).is_err());
+            assert!(receive(&b, Turn::FIRST, MAX_REPLY).is_err());
         }
     }
 }

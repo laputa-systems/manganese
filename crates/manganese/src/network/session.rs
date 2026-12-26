@@ -25,6 +25,11 @@ pub struct Document {
     pub url: Url,
     pub(super) session: Session,
     pub(super) policy: CachePolicy,
+    pub(super) connection: super::connection::Slot,
+}
+
+impl Document {
+    pub fn expire_idle_connection(&self) { self.connection.expire(); }
 }
 
 impl fmt::Debug for Session {
@@ -45,7 +50,7 @@ impl Session {
     }
 
     pub fn bind(&self, url: Url, policy: CachePolicy) -> Document {
-        Document { url, session: self.clone(), policy }
+        Document { url, session: self.clone(), policy, connection: Default::default() }
     }
 
     pub async fn evict(&self, requests: CacheEvictions) -> io::Result<()> {

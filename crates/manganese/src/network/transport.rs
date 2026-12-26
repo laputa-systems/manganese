@@ -129,8 +129,27 @@ async fn decode(
     Ok(Response { head, encoded_len, body, certificates })
 }
 
+struct Http2 {
+    authority: String,
+    client: h2_client::Client,
+    driver: smol::Task<Result<(), h2_client::Error>>,
+    chain: Vec<Vec<u8>>,
+}
+
+impl Http2 {
+    async fn read(&self, info: &RequestInfo, kind: Kind) -> io::Result<Response> {
+        if !info.url.is_cryptographic() || info.url.host_and_optional_port() != self.authority {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if self.driver.is_finished() { return Err(io::ErrorKind::NotConnected.into()); }
+        let (head, body) = super::h2::read(&self.client, info, kind).await?;
+        decode(head, body, kind.limit(), self.chain.clone()).await
+    }
+}
+
 async fn fetch(
     executor: &LocalExecutor<'_>, stream: Async<TcpStream>, probe: Probe, request: Request, certificates: CertificatePolicy,
+    session: &mut Option<Http2>,
 ) -> io::Result<Response> {
     let url = RequestUrl::parse(&request.url).map_err(|_| io::ErrorKind::InvalidInput)?;
     let kind = request.kind;
@@ -146,8 +165,11 @@ async fn fetch(
         .ok_or(io::ErrorKind::PermissionDenied)?.to_vec();
     match stream.negotiated_protocol() {
         Some(NextProto::Http2) => {
-            let (head, body) = super::h2::read(executor, stream, &info, kind).await?;
-            decode(head, body, kind.limit(), chain).await
+            let (client, connection) = h2_client::connect(stream).await.map_err(io::Error::other)?;
+            let active = session.insert(Http2 {
+                authority: info.url.host_and_optional_port(), client, driver: executor.spawn(connection), chain,
+            });
+            active.read(&info, kind).await
         }
         Some(NextProto::Http11) | None => read(executor, stream, probe, prepared()?, kind.limit(), chain).await,
     }
@@ -166,7 +188,23 @@ fn serve(stream: TcpStream, certificates: CertificatePolicy) -> io::Result<()> {
     let stream = Async::new(stream)?;
     let executor = LocalExecutor::new();
     child::restrict(sandbox::native_network_filter(), 24, wire::MAX_REPLY as u64)?;
-    let request = wire::request(&socket)?;
-    let result = smol::block_on(executor.run(fetch(&executor, stream, probe, request, certificates)));
-    wire::finish(&socket, result)
+    let mut turn = wire::Turn::FIRST;
+    let request = wire::request(&socket, turn)?;
+    let mut session = None;
+    let mut result = smol::block_on(executor.run(fetch(&executor, stream, probe, request, certificates, &mut session)));
+    loop {
+        let success = result.is_ok();
+        wire::finish(&socket, turn, result)?;
+        let (true, Some(active), Some(next)) = (success, &session, turn.next()) else { break; };
+        turn = next;
+        let request = match wire::request(&socket, turn) {
+            Ok(request) => request,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
+        };
+        let url = RequestUrl::parse(&request.url).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let kind = request.kind;
+        result = smol::block_on(executor.run(active.read(&prepare(request, url), kind)));
+    }
+    Ok(())
 }

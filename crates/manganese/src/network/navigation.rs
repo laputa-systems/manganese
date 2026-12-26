@@ -46,7 +46,10 @@ fn headers(fields: &[(&[u8], &[u8])]) -> String {
     pretty(&Json::Dict(result.into_iter().map(|(name, value)| (name, Json::Str(value))).collect()))
 }
 
-fn response_info(url: &Url, head: &HttpResponseHeaders, mime: &[u8], size: usize) -> String {
+fn response_info(
+    url: &Url, head: &HttpResponseHeaders, mime: &[u8], size: usize, transfer: Option<super::connection::Transfer>,
+) -> String {
+    let (id, reused) = transfer.map_or((0, false), |link| (link.id, link.reused));
     let version = head.version();
     let protocol = if version.major == 2 { "h2".to_owned() } else { format!("http/{}.{}", version.major, version.minor) };
     let status = head.response_code();
@@ -54,7 +57,7 @@ fn response_info(url: &Url, head: &HttpResponseHeaders, mime: &[u8], size: usize
     let essence = mime.split(|&c| c == b';').next().unwrap_or_default();
     let security = if url.scheme() == "https" { "secure" } else { "insecure" };
     format!(
-        r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":false,"connectionId":0,"fromDiskCache":false,"encodedDataLength":{size},"protocol":"{protocol}","securityState":"{security}"}}"#,
+        r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":{reused},"connectionId":{id},"fromDiskCache":false,"encodedDataLength":{size},"protocol":"{protocol}","securityState":"{security}"}}"#,
         string(&url[..Position::AfterQuery]), string(&String::from_utf8_lossy(phrase)),
         headers(&head.header_lines()), string(&String::from_utf8_lossy(essence))
     )
@@ -166,10 +169,10 @@ impl<'a> Navigation<'a> {
         ));
     }
 
-    pub(super) fn received(&mut self, url: &Url, response: &Response) {
+    pub(super) fn received(&mut self, url: &Url, response: &Response, transfer: Option<super::connection::Transfer>) {
         let mime = response.head.normalized_header(b"Content-Type").unwrap_or_default();
         let size = response.encoded_len;
-        let info = response_info(url, &response.head, &mime, size);
+        let info = response_info(url, &response.head, &mime, size, transfer);
         if http1::redirect::is_redirect_status(response.head.response_code()) {
             self.redirect = Some(info);
             return;
@@ -214,9 +217,12 @@ fn response_metadata_uses_the_negotiated_protocol_and_omits_cookies() {
         let raw = format!("HTTP/{version} 200 OK\0set-cookie: sid=private\0server: local\0\0");
         let head = HttpResponseHeaders::from_mojo(raw.as_bytes()).unwrap();
         let url = Url::parse("https://example.test/doc#part").unwrap();
-        let data = response_info(&url, &head, b"text/html; charset=UTF-8", 41);
+        let transfer = super::connection::Transfer { id: 34, reused: expected == "h2" };
+        let data = response_info(&url, &head, b"text/html; charset=UTF-8", 41, Some(transfer));
         let v: serde_json::Value = serde_json::from_str(&data).unwrap();
         assert_eq!(v["protocol"], expected);
+        assert_eq!(v["connectionId"], 34);
+        assert_eq!(v["connectionReused"], expected == "h2");
         assert_eq!(v["headers"], serde_json::json!({"server":"local"}));
         assert_eq!(v["url"], "https://example.test/doc");
         assert_eq!(v["encodedDataLength"], 41);

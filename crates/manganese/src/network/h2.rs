@@ -5,7 +5,6 @@ use http1::http_util::{is_valid_header_name, is_valid_header_value, trim_lws};
 use http1::redirect::is_redirect_status;
 use http1::request::RequestInfo;
 use http1::response_headers::HttpResponseHeaders;
-use smol::LocalExecutor;
 
 use super::{Kind, wire};
 
@@ -65,29 +64,28 @@ fn headers(status: u16, fields: &http::HeaderMap) -> io::Result<HttpResponseHead
     HttpResponseHeaders::from_mojo(&bytes).ok_or(io::ErrorKind::InvalidData.into())
 }
 
-pub(super) async fn read<S>(
-    executor: &LocalExecutor<'_>, stream: S, info: &RequestInfo, kind: Kind,
-) -> io::Result<(HttpResponseHeaders, Vec<u8>)>
-where S: smol::io::AsyncRead + smol::io::AsyncWrite + Unpin + 'static {
+pub(super) async fn read(
+    client: &h2_client::Client, info: &RequestInfo, kind: Kind,
+) -> io::Result<(HttpResponseHeaders, Vec<u8>)> {
     let (request, priority) = request(info, kind)?;
-    let (client, connection) = h2_client::connect(stream).await.map_err(io::Error::other)?;
-    let task = executor.spawn(connection);
-    let result = async {
-        let mut response = client.request_with_priority(request, priority).await.map_err(io::Error::other)?;
-        let head = headers(response.status(), response.headers())?;
-        let mut body = Vec::new();
-        if !is_redirect_status(head.response_code()) {
-            while let Some(chunk) = response.next_chunk().await {
-                let chunk = chunk.map_err(io::Error::other)?;
-                if chunk.len() > kind.limit() - body.len() { return Err(io::ErrorKind::FileTooLarge.into()); }
-                body.extend_from_slice(&chunk);
-            }
+    let mut response = client.request_with_priority(request, priority).await.map_err(|error| {
+        use h2_client::ErrorKind;
+        match error.kind() {
+            ErrorKind::Closed | ErrorKind::GoAway => io::Error::new(io::ErrorKind::NotConnected, error),
+            _ => io::Error::other(error),
         }
-        validate(&head, body.len())?;
-        Ok((head, body))
-    }.await;
-    task.cancel().await;
-    result
+    })?;
+    let head = headers(response.status(), response.headers())?;
+    let mut body = Vec::new();
+    if !is_redirect_status(head.response_code()) {
+        while let Some(chunk) = response.next_chunk().await {
+            let chunk = chunk.map_err(io::Error::other)?;
+            if chunk.len() > kind.limit() - body.len() { return Err(io::ErrorKind::FileTooLarge.into()); }
+            body.extend_from_slice(&chunk);
+        }
+    }
+    validate(&head, body.len())?;
+    Ok((head, body))
 }
 
 #[cfg(test)]

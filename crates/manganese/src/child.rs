@@ -31,6 +31,13 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub fn network_fixture(socket: OwnedFd, child: Child) -> Self {
+        let worker = Self { socket, child, role: "--network" };
+        rustix::io::ioctl_fionbio(&worker.socket, true).unwrap();
+        worker
+    }
+
     pub fn terminate(&mut self) {
         if let Err(error) = self.child.kill() {
             eprintln!("manganese: failed to stop {} {}: {error}", self.role, self.child.id());

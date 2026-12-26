@@ -20,14 +20,13 @@ const KEY: &[u8] = include_bytes!("../../../../asm-headless-fetch/data/leaf.key.
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const TIMEOUT: Duration = Duration::from_secs(8);
 
-fn received_headers(plain: &[u8]) -> bool {
+fn received_headers(plain: &[u8], stream: u32) -> bool {
     if plain.len() < PREFACE.len() { return false; }
     let mut frames = plain.strip_prefix(PREFACE).expect("expected the HTTP/2 client preface");
     while frames.len() >= 9 {
         let length = u32::from_be_bytes([0, frames[0], frames[1], frames[2]]) as usize;
         if frames.len() < length + 9 { return false; }
-        if frames[3] == 1 {
-            assert_eq!(&frames[5..9], &1u32.to_be_bytes());
+        if frames[3] == 1 && frames[5..9] == stream.to_be_bytes() {
             assert_eq!(frames[4] & 5, 5);
             return true;
         }
@@ -36,20 +35,20 @@ fn received_headers(plain: &[u8]) -> bool {
     false
 }
 
-fn frame(output: &mut Vec<u8>, kind: u8, flags: u8, payload: &[u8]) {
+fn frame(output: &mut Vec<u8>, stream: u8, kind: u8, flags: u8, payload: &[u8]) {
     let length = u8::try_from(payload.len()).unwrap();
-    output.extend_from_slice(&[0, 0, length, kind, flags, 0, 0, 0, 1]);
+    output.extend_from_slice(&[0, 0, length, kind, flags, 0, 0, 0, stream]);
     output.extend_from_slice(payload);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Exchange { Http11, NoAlpn, H2, Compressed, ShortBody }
+enum Exchange { Http11, NoAlpn, H2, Compressed, ShortBody, Reuse, GoAway }
 
 fn origin(mut peer: TcpStream, case: Exchange) -> usize {
     let protocol = match case {
         Exchange::Http11 => Some(ApplicationProtocol::Http11),
         Exchange::NoAlpn => None,
-        Exchange::H2 | Exchange::Compressed | Exchange::ShortBody => Some(ApplicationProtocol::Http2),
+        Exchange::H2 | Exchange::Compressed | Exchange::ShortBody | Exchange::Reuse | Exchange::GoAway => Some(ApplicationProtocol::Http2),
     };
     peer.set_read_timeout(Some(TIMEOUT)).unwrap();
     peer.set_write_timeout(Some(TIMEOUT)).unwrap();
@@ -64,7 +63,7 @@ fn origin(mut peer: TcpStream, case: Exchange) -> usize {
     let mut input = VecInput::default();
     let mut plain = Vec::new();
     let h2 = protocol == Some(ApplicationProtocol::Http2);
-    loop {
+    let mut receive = |peer: &mut TcpStream, tls: &mut Connection<ServerSide, Tcp>, stream| loop {
         let mut buffer = [0; 8192];
         let count = peer.read(&mut buffer).unwrap();
         assert_ne!(count, 0, "network worker closed early");
@@ -73,9 +72,13 @@ fn origin(mut peer: TcpStream, case: Exchange) -> usize {
         let mut output = Vec::new();
         tls.read_tls(&mut input, &mut output).handle_all(&mut plain).unwrap();
         peer.write_all(&output).unwrap();
-        let sent = if h2 { received_headers(&plain) } else { plain.ends_with(b"\r\n\r\n") };
-        if sent { break; }
-    }
+        let sent = if h2 { received_headers(&plain, stream) } else { plain.ends_with(b"\r\n\r\n") };
+        if sent {
+            if !h2 { assert!(plain.starts_with(b"GET /test?x=1 HTTP/1.1\r\n")); }
+            break;
+        }
+    };
+    receive(&mut peer, &mut tls, 1);
     assert_eq!(tls.alpn_protocol(), protocol.as_ref());
     let mut reply = Vec::new();
     let mut body = b"page".to_vec();
@@ -96,16 +99,27 @@ fn origin(mut peer: TcpStream, case: Exchange) -> usize {
         let length = (body.len() + usize::from(case == Exchange::ShortBody)).to_string();
         fields.extend_from_slice(&[0x0f, 0x0d, length.len() as u8]);
         fields.extend_from_slice(length.as_bytes());
-        frame(&mut reply, 1, 4, &fields);
-        frame(&mut reply, 0, 0, &body[..2]);
-        frame(&mut reply, 0, 1, &body[2..]);
+        frame(&mut reply, 1, 1, 4, &fields);
+        frame(&mut reply, 1, 0, 0, &body[..2]);
+        frame(&mut reply, 1, 0, 1, &body[2..]);
+        if case == Exchange::GoAway { frame(&mut reply, 0, 7, 0, &[0, 0, 0, 1, 0, 0, 0, 0]); }
     } else {
-        assert!(plain.starts_with(b"GET /test?x=1 HTTP/1.1\r\n"));
         reply.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4\r\n\r\npage");
     }
     let mut output = Vec::new();
     tls.write(rustls::crypto::cipher::OutboundPlain::from(reply.as_slice()), &mut output).unwrap();
     peer.write_all(&output).unwrap();
+    if case == Exchange::Reuse {
+        for (stream, data) in [(3, b"style".as_slice()), (5, b"script"), (7, b"xhr")] {
+            receive(&mut peer, &mut tls, u32::from(stream));
+            let mut reply = Vec::new();
+            frame(&mut reply, stream, 1, 4, b"\x88");
+            frame(&mut reply, stream, 0, 1, data);
+            let mut output = Vec::new();
+            tls.write(rustls::crypto::cipher::OutboundPlain::from(reply.as_slice()), &mut output).unwrap();
+            peer.write_all(&output).unwrap();
+        }
+    }
     body.len()
 }
 
@@ -128,28 +142,67 @@ fn negotiate_verified_https() {
         let stream = TcpStream::from(rustix::io::dup(io::stderr()).unwrap());
         std::process::exit(if serve(stream, policy).is_ok() { 0 } else { 1 });
     }
-    for case in [Exchange::Http11, Exchange::NoAlpn, Exchange::H2, Exchange::Compressed, Exchange::ShortBody] {
+    for case in [Exchange::Reuse, Exchange::Http11, Exchange::NoAlpn, Exchange::H2, Exchange::Compressed, Exchange::ShortBody, Exchange::GoAway] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let peer = listener.accept().unwrap().0;
         let (control, child) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap();
-        let mut worker = Running(Command::new(std::env::current_exe().unwrap())
+        let worker = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "network::transport::tests::negotiate_verified_https"])
             .stdin(Stdio::from(child)).stderr(Stdio::from(OwnedFd::from(client))).stdout(Stdio::null())
-            .env_clear().env(CHILD, "1").spawn().unwrap());
-        wire::start(&control, &Request {
+            .env_clear().env(CHILD, "1").spawn().unwrap();
+        let mut request = Request {
             kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
             cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
-        }).unwrap();
+        };
+        if case == Exchange::Reuse {
+            let slot = crate::network::connection::Slot::default();
+            let pid = pidfd_open(Pid::from_raw(worker.id() as i32).unwrap(), PidfdFlags::empty()).unwrap();
+            let worker = child::Worker::network_fixture(control, worker);
+            std::thread::scope(|scope| {
+                scope.spawn(move || origin(peer, case));
+                let deadline = Instant::now() + TIMEOUT;
+                let parsed = RequestUrl::parse(&request.url).unwrap();
+                let first = slot.send(worker, 12, wire::Turn::FIRST, &parsed, &request, deadline);
+                let (response, transfer) = smol::block_on(first).unwrap();
+                assert_eq!(response.body, b"page");
+                assert!(!transfer.reused);
+                for (kind, name) in [(Kind::Style, "style"), (Kind::Script, "script"), (Kind::Xhr, "xhr")] {
+                    request.kind = kind;
+                    request.url = format!("https://verified.https.test/{name}");
+                    request.cookie = format!("turn={name}");
+                    let parsed = RequestUrl::parse(&request.url).unwrap();
+                    let (response, link) = smol::block_on(slot.exchange(&parsed, &request, deadline, &|| false)).unwrap();
+                    assert_eq!(link.id, transfer.id);
+                    assert!(link.reused);
+                    assert_eq!(response.certificates[0], LEAF);
+                    assert_eq!(response.body, name.as_bytes());
+                }
+            });
+            let checks = std::cell::Cell::new(0);
+            let stopped = || {
+                checks.set(checks.get() + 1);
+                checks.get() > 1
+            };
+            let parsed = RequestUrl::parse(&request.url).unwrap();
+            let retry = slot.exchange(&parsed, &request, Instant::now() + TIMEOUT, &stopped);
+            let error = smol::block_on(retry).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            assert_eq!(checks.get(), 2);
+            crate::interrupt::wait(&pid, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
+            continue;
+        }
+        let mut worker = Running(worker);
+        wire::start(&control, wire::Turn::FIRST, &request).unwrap();
         let pid = pidfd_open(Pid::from_raw(worker.0.id() as i32).unwrap(), PidfdFlags::empty()).unwrap();
         let encoded_len = origin(peer, case);
         crate::interrupt::wait(&control, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
-        let response = wire::response(&control, Kind::Document, true);
+        let response = wire::response(&control, wire::Turn::FIRST, Kind::Document, true);
         if case == Exchange::ShortBody {
             assert_eq!(response.err().unwrap().to_string(), "net::ERR_INVALID_RESPONSE");
         } else {
             let response = response.unwrap();
-            let h2 = matches!(case, Exchange::H2 | Exchange::Compressed);
+            let h2 = matches!(case, Exchange::H2 | Exchange::Compressed | Exchange::GoAway);
             assert_eq!(response.head.version().major, if h2 { 2 } else { 1 });
             assert_eq!(response.head.response_code(), 200);
             assert_eq!(response.head.normalized_header(b"Content-Type").unwrap(), b"text/html");
@@ -157,6 +210,19 @@ fn negotiate_verified_https() {
             assert_eq!(response.encoded_len, encoded_len);
             assert_eq!(response.certificates[0], LEAF);
         }
+        if matches!(case, Exchange::H2 | Exchange::Compressed | Exchange::GoAway) {
+            let next = wire::Turn::FIRST.next().unwrap();
+            if case == Exchange::Compressed { request.url = "https://other.https.test/script".into(); }
+            wire::start(&control, next, &request).unwrap();
+            crate::interrupt::wait(&control, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
+            let failure = wire::response(&control, next, Kind::Document, true).err().unwrap();
+            if case == Exchange::Compressed {
+                assert_eq!(failure.to_string(), "net::ERR_INVALID_RESPONSE");
+            } else {
+                assert_eq!(failure.kind(), io::ErrorKind::NotConnected, "{failure}");
+            }
+        }
+        drop(control);
         crate::interrupt::wait(&pid, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
         assert!(worker.0.wait().unwrap().success());
     }

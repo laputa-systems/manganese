@@ -35,9 +35,11 @@ This is the single plan for this repository: all current and future work, and th
   requests. Default Roman text at scale one matched Hydrogen in ten full
   frames, including colored ink, wrapping and fractional positions.
   A [network worker](development.md#network-navigation) now runs HTTP/1.1
-  and negotiated HTTP/2 on one browser-connected stream per request.
-  A filtered test worker verifies a local TLS peer and exercises both
-  protocols, no ALPN, compressed DATA and a short body. Loopback tests
+  and negotiated HTTP/2 on a browser-connected socket. A document can
+  reuse one HTTP/2 connection for the same authority. A filtered test
+  worker verifies a local TLS peer, uses four streams in order and tests
+  GOAWAY, peer closure, a change of authority, HTTP/1.1, no ALPN,
+  compressed DATA and a short body. Loopback tests
   cover document interception, redirects, same-origin scripts and styles,
   response bodies, certificate rejection and cancellation.
   `Page.stopLoading` releases
@@ -63,7 +65,7 @@ This is the single plan for this repository: all current and future work, and th
   A clear also blocks writes from requests already in flight.
   Stale responses with validators can reuse the body on a matching
   304. A missing or replaced entry forces an unconditional retry.
-  Continue with scrolling, HTTP/2 connection reuse, document cookies,
+  Continue with scrolling, simultaneous HTTP/2 streams, document cookies,
   persistent storage, isolated worlds, command-line bindings,
   text-node quads, exact wrapping thresholds and font fallback.
   The initial process tests do not complete the sandbox or its security

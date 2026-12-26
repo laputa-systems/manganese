@@ -86,6 +86,7 @@ enum Event {
 async fn next(requests: &NavigationReceiver, tabs: &mut [Tab]) -> Event {
     let inspector = poll_fn(|cx| {
         for (index, tab) in tabs.iter_mut().enumerate() {
+            if let Some(document) = tab.page.network_document() { document.expire_idle_connection(); }
             if tab.document.is_closed() { return Poll::Ready(Event::Inspect(index, None)); }
             if let Some(pending) = &mut tab.pending
                 && let Poll::Ready(result) = pending.transfer.as_mut().poll(cx) {
@@ -155,12 +156,12 @@ impl Browser {
                 return Err(NavigationFailure::Failed("Unsupported custom navigation headers".into()));
             }
             let mut nav = crate::network::Navigation::start(&self.events, frame, &loader);
-            let load = crate::network::document(&self.network, requested, command.cache_policy(), &mut nav, || target.closed()).await
+            let (load, document) = crate::network::document(&self.network, requested, command.cache_policy(), &mut nav, || target.closed()).await
                 .map_err(|e| e.to_string())?;
             observation = Some(nav);
             let url = load.url.as_str().to_owned();
             let path = load.url.path().to_owned();
-            target.base = Some(self.network.bind(load.url, command.cache_policy()));
+            target.base = Some(document);
             (url, path, load.body, load.chain)
         } else {
             (requested.into(), "/".into(), crate::resources::document(requested).map_err(str::to_owned)?, None)
