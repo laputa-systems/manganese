@@ -114,8 +114,11 @@ Page script access is still pending.
 The origin budget is 5,242,880 UTF-16 code units including keys and
 values, with up to 16,384 entries. The browser keeps at most 1,024
 nonempty areas, 131,072 entries and 33,554,432 code units loaded per
-session. A rejected write preserves the old value. An oversized or
-corrupt stored area fails the read. No key is omitted to fit a budget.
+session. A rejected write preserves the old value. As in Hydrogen,
+a DevTools set beyond the origin byte quota returns an empty success
+response without changing the value or emitting an event. Read back
+the item to confirm it. An oversized or corrupt stored area fails the
+read. No key is omitted to fit a budget.
 
 Use `Target.getTargets` and `Target.attachToTarget` with `flatten` set
 to true. Send page commands with the returned `sessionId`. An attached

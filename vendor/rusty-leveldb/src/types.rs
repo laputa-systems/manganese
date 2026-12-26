@@ -193,7 +193,9 @@ pub enum FileType {
 }
 
 pub fn parse_file_name<P: AsRef<Path>>(ff: P) -> Result<(FileNum, FileType)> {
-    let f = ff.as_ref().to_str().unwrap();
+    let Some(f) = ff.as_ref().to_str() else {
+        return err(StatusCode::InvalidArgument, "invalid database file name");
+    };
     if f == "CURRENT" {
         return Ok((0, FileType::Current));
     } else if f == "LOCK" {
@@ -252,6 +254,11 @@ mod tests {
             ("001122.dbtmp", (1122, FileType::Temp)),
         ] {
             assert_eq!(parse_file_name(c.0).unwrap(), c.1);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(parse_file_name(std::ffi::OsStr::from_bytes(b"\xff.ldb")).is_err());
         }
         assert!(parse_file_name("xyz.LOCK").is_err());
         assert!(parse_file_name("01a.sst").is_err());

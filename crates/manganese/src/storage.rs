@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io;
+use std::{fmt, io};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -70,8 +70,21 @@ struct Area {
     units: usize,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum Error { Quota, Limit, Database }
+#[derive(Debug)]
+enum Error { Quota, Limit, Database(profile_local_storage::Error) }
+
+#[derive(Debug)]
+struct OpenProfile(io::Error);
+
+impl fmt::Display for OpenProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot open --user-data-dir: {}", self.0)
+    }
+}
+
+impl std::error::Error for OpenProfile {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+}
 
 pub struct Storage {
     profile: Option<Profile>,
@@ -83,7 +96,7 @@ pub struct Storage {
 impl Storage {
     pub fn open(path: Option<&Path>) -> io::Result<Self> {
         let profile = path.map(Profile::open).transpose()
-            .map_err(|e| io::Error::new(e.kind(), format!("cannot open --user-data-dir: {e}")))?;
+            .map_err(|e| io::Error::new(e.kind(), OpenProfile(e)))?;
         Ok(Self { profile, areas: HashMap::new(), units: 0, keys: 0 })
     }
 
@@ -99,7 +112,7 @@ impl Storage {
         let mut area = Area::default();
         if let Some(profile) = &mut self.profile {
             let entries = profile.database.entries_bounded(key, AREA_KEYS.min(SESSION_KEYS - self.keys),
-                AREA_UNITS.min(SESSION_UNITS - self.units)).map_err(|_| Error::Database)?;
+                AREA_UNITS.min(SESSION_UNITS - self.units)).map_err(Error::Database)?;
             for (name, value) in entries {
                 area.units += name.0.len() + value.0.len();
                 area.order.insert(&name);
@@ -113,7 +126,7 @@ impl Storage {
     }
 
     fn execute(&mut self, origin: &str, operation: &Operation) -> Result<Outcome, Error> {
-        let key = StorageKey::first_party_origin(origin).map_err(|_| Error::Database)?;
+        let key = StorageKey::first_party_origin(origin).map_err(Error::Database)?;
         let mut area = self.load(&key)?;
         let result = self.apply(&key, &mut area, operation);
         if !area.values.is_empty() { self.areas.insert(key, area); }
@@ -135,16 +148,15 @@ impl Storage {
                 if old.is_some_and(|v| v.0 == *value) { return Ok(Outcome::Mutation(None)); }
                 let removed = old.map_or(0, |v| name.0.len() + v.0.len());
                 let units = area.units - removed + size;
-                if units > AREA_UNITS || old.is_none() && area.values.len() == AREA_KEYS {
-                    return Err(Error::Quota);
-                }
+                if units > AREA_UNITS { return Err(Error::Quota); }
+                if old.is_none() && area.values.len() == AREA_KEYS { return Err(Error::Limit); }
                 if self.units - removed + size > SESSION_UNITS || self.areas.len() == SESSION_AREAS
                     || old.is_none() && self.keys == SESSION_KEYS {
                     return Err(Error::Limit);
                 }
                 let value = DomString(value.clone());
                 if let Some(profile) = &mut self.profile {
-                    profile.database.set(key, &name, &value).map_err(|_| Error::Database)?;
+                    profile.database.set(key, &name, &value).map_err(Error::Database)?;
                 }
                 self.units = self.units - removed + size;
                 area.units = units;
@@ -163,7 +175,7 @@ impl Storage {
                 let Some(value) = area.values.get(&name) else { return Ok(Outcome::Mutation(None)); };
                 let size = name.0.len() + value.0.len();
                 if let Some(profile) = &mut self.profile {
-                    profile.database.remove(key, &name).map_err(|_| Error::Database)?;
+                    profile.database.remove(key, &name).map_err(Error::Database)?;
                 }
                 self.units -= size;
                 self.keys -= 1;
@@ -175,7 +187,7 @@ impl Storage {
             Operation::Clear => {
                 if area.values.is_empty() { return Ok(Outcome::Mutation(None)); }
                 if let Some(profile) = &mut self.profile {
-                    profile.database.clear(key).map_err(|_| Error::Database)?;
+                    profile.database.clear(key).map_err(Error::Database)?;
                 }
                 self.units -= area.units;
                 self.keys -= area.values.len();
@@ -191,8 +203,16 @@ impl Storage {
             let result = if !request.is_current() { Err(LocalStorageError::TargetGone) }
             else if !request.is_local() { Err(LocalStorageError::Unavailable) }
             else {
-                self.execute(request.storage_origin(), request.operation())
-                    .map_err(|_| LocalStorageError::Unavailable)
+                match self.execute(request.storage_origin(), request.operation()) {
+                    Ok(outcome) => Ok(outcome),
+                    // Hydrogen acknowledges an over-quota CDP set without a mutation or event.
+                    Err(Error::Quota) => Ok(Outcome::Mutation(None)),
+                    Err(Error::Limit) => Err(LocalStorageError::Unavailable),
+                    Err(Error::Database(error)) => {
+                        eprintln!("manganese: local storage operation failed: {error}");
+                        Err(LocalStorageError::Unavailable)
+                    }
+                }
             };
             request.complete(result);
             smol::future::yield_now().await;
@@ -214,9 +234,9 @@ mod tests {
         storage.execute(ORIGIN, &set(1)).unwrap();
         storage.execute(ORIGIN, &set(AREA_UNITS - 1)).unwrap();
         assert_eq!(storage.units, AREA_UNITS);
-        assert_eq!(storage.execute(ORIGIN, &set(AREA_UNITS)).unwrap_err(), Error::Quota);
+        assert!(matches!(storage.execute(ORIGIN, &set(AREA_UNITS)), Err(Error::Quota)));
         let extra = Operation::Set { name: vec![], value: vec![0] };
-        assert_eq!(storage.execute(ORIGIN, &extra).unwrap_err(), Error::Quota);
+        assert!(matches!(storage.execute(ORIGIN, &extra), Err(Error::Quota)));
         let Outcome::Items(items) = storage.execute(ORIGIN, &Operation::GetItems).unwrap() else { panic!() };
         assert_eq!(items, [(vec![0xd800], vec![0xdc00; AREA_UNITS - 1])]);
         storage.execute(ORIGIN, &set(0)).unwrap();
@@ -231,7 +251,7 @@ mod tests {
         let mut storage = Storage::open(None).unwrap();
         let set = |i| Operation::Set { name: vec![i], value: vec![i] };
         for i in 0..AREA_KEYS { storage.execute(ORIGIN, &set(i as u16)).unwrap(); }
-        assert_eq!(storage.execute(ORIGIN, &set(AREA_KEYS as u16)).unwrap_err(), Error::Quota);
+        assert!(matches!(storage.execute(ORIGIN, &set(AREA_KEYS as u16)), Err(Error::Limit)));
         storage.execute(ORIGIN, &Operation::Set { name: vec![0], value: vec![3] }).unwrap();
         storage.execute(ORIGIN, &Operation::Remove { name: vec![0] }).unwrap();
         storage.execute(ORIGIN, &set(AREA_KEYS as u16)).unwrap();
@@ -250,7 +270,7 @@ mod tests {
         }
         let Outcome::Items(items) = storage.execute("https://0.test", &Operation::GetItems).unwrap() else { panic!() };
         assert_eq!(items, [(vec![], vec![])]);
-        assert_eq!(storage.execute(ORIGIN, &item).unwrap_err(), Error::Limit);
+        assert!(matches!(storage.execute(ORIGIN, &item), Err(Error::Limit)));
         storage.execute("https://0.test", &Operation::Clear).unwrap();
         storage.execute(ORIGIN, &item).unwrap();
         assert_eq!(storage.areas.len(), SESSION_AREAS);

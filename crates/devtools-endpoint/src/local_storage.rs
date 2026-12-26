@@ -84,7 +84,8 @@ impl LocalStorageCommand {
     /// Whether the original target and committed document are still current.
     pub fn is_current(&self) -> bool { !self.target_closed.is_closed() && !self.document_replaced.is_closed() }
 
-    /// Completes the request and publishes any mutation after the reply.
+    /// Selects subscribed sessions before acknowledging a mutation, then publishes
+    /// to them after the reply. Subscriptions made in response apply to later writes.
     pub fn complete(mut self, result: Result<LocalStorageOutcome, LocalStorageError>) {
         let current = self.is_current();
         self.answered = true;
@@ -100,29 +101,34 @@ impl LocalStorageCommand {
             Ok(_) | Err(LocalStorageError::Unavailable) => (error(self.id, -32000, self.unavailable_message(), None), None),
             Err(LocalStorageError::TargetGone) => (error(self.id, -32000, FRAME_MISSING, None), None),
         }};
+        let change = event.map(|event| {
+            let recipients = self.recipients((!current).then_some(self.target_id.as_str()));
+            (event, recipients)
+        });
         if let Some(sink) = self.sink.upgrade() { sink.push(&reply); }
-        if let Some(event) = event { self.publish(&event, (!current).then_some(self.target_id.as_str())); }
+        if let Some((event, recipients)) = change && !recipients.is_empty() {
+            let message = event_message(&self.origin, self.is_local, &event);
+            for sink in recipients { sink.push(&message); }
+        }
     }
 
     fn unavailable_message(&self) -> &'static str {
         if self.is_local { "Local storage unavailable" } else { "Session storage unavailable" }
     }
 
-    fn publish(&self, event: &LocalStorageEvent, exclude: Option<&str>) {
-        let (Some(registry), Some(sessions)) = (self.registry.upgrade(), self.sessions.upgrade()) else { return };
+    fn recipients(&self, exclude: Option<&str>) -> Vec<Arc<SessionSink>> {
+        let (Some(registry), Some(sessions)) = (self.registry.upgrade(), self.sessions.upgrade()) else {
+            return Vec::new();
+        };
         let registry = registry.lock().expect("target registry is not poisoned");
         let sessions = sessions.lock().expect("session registry is not poisoned");
-        let recipients: Vec<_> = sessions.iter().filter_map(|(session, sink)| {
+        sessions.iter().filter_map(|(session, sink)| {
             let Session::Page(id) = session else { return None };
             if exclude == Some(id.as_str()) || (!self.is_local && id != &self.target_id) { return None; }
             let target = registry.get(id)?;
             if origin(&target.url).as_deref() != Some(&self.origin) { return None; }
             sink.upgrade().filter(|sink| sink.is_active() && sink.local_storage_enabled.load(Ordering::SeqCst))
-        }).collect();
-        drop(sessions);
-        drop(registry);
-        let message = event_message(&self.origin, self.is_local, event);
-        for sink in recipients { sink.push(&message); }
+        }).collect()
     }
 }
 impl Drop for LocalStorageCommand {

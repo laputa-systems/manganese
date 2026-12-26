@@ -1,4 +1,4 @@
-use crate::env::{path_to_str, Env, FileLock, Logger, RandomAccess, WritableFile};
+use crate::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
 use crate::env_common::{micros, sleep_for};
 use crate::error::{err, Result, Status, StatusCode};
 use crate::types::{share, Shared};
@@ -105,7 +105,7 @@ impl PosixDiskEnv {
 /// map_err_with_name annotates an io::Error with information about the operation and the file.
 fn map_err_with_name(method: &'static str, f: &Path, e: io::Error) -> Status {
     let mut s = Status::from(e);
-    s.err = format!("{}: {}: {}", method, s.err, path_to_str(f));
+    s.err = format!("{}: {}: {}", method, s.err, f.display());
     s
 }
 
@@ -207,9 +207,10 @@ impl Env for PosixDiskEnv {
     fn lock(&self, p: &Path) -> Result<FileLock> {
         let mut locks = self.locks.borrow_mut();
 
-        if let std::collections::hash_map::Entry::Vacant(e) =
-            locks.entry(p.to_str().unwrap().to_string())
-        {
+        // FileLock carries an opaque String. Escape the original bytes so distinct
+        // non-Unicode paths never share an identifier. All I/O uses the Path.
+        let id = p.as_os_str().as_encoded_bytes().escape_ascii().to_string();
+        if let std::collections::hash_map::Entry::Vacant(e) = locks.entry(id.clone()) {
             let mut process = process_locks().lock().unwrap_or_else(|e| e.into_inner());
             if let Ok(metadata) = fs::metadata(p) {
                 let identity = lock_identity(p, &metadata).map_err(|error| map_lock_error(p, error))?;
@@ -233,10 +234,7 @@ impl Env for PosixDiskEnv {
             set_file_lock(&f, true).map_err(|error| map_lock_error(p, error))?;
             process.insert(identity.clone(), vec![f]);
             e.insert(DiskLock(Some(identity)));
-            let lock = FileLock {
-                id: p.to_str().unwrap().to_string(),
-            };
-            Ok(lock)
+            Ok(FileLock { id })
         } else {
             Err(Status::new(StatusCode::AlreadyExists, "Lock is held"))
         }

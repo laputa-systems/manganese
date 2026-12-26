@@ -318,5 +318,13 @@ pub fn serve(port: u16, profile: Option<&std::path::Path>) -> io::Result<()> {
     let controls = smol::future::or(network.serve(cookies), network.evict(cache));
     let controls = smol::future::or(controls, storage.serve(local));
     let result = smol::block_on(smol::future::or(browser.run(&endpoint), controls));
-    result.and(storage.close())
+    match (result, storage.close()) {
+        (Ok(()), closed) => closed,
+        (Err(error), closed) => {
+            if let Err(secondary) = closed {
+                eprintln!("manganese: failed to close local storage: {secondary}");
+            }
+            Err(error)
+        }
+    }
 }

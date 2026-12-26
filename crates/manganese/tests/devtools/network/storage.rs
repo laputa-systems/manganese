@@ -150,7 +150,7 @@ fn profile_is_private_exclusive_and_survives_browser_restart() {
 }
 
 #[test]
-fn unsafe_directories_are_rejected_before_binding_devtools() {
+fn unsafe_directories_are_rejected_before_announcing_devtools() {
     let base = Temp::new("paths");
     let other = Temp::new("other");
     fs::set_permissions(&base.0, fs::Permissions::from_mode(0o755)).unwrap();
@@ -161,4 +161,58 @@ fn unsafe_directories_are_rejected_before_binding_devtools() {
     rejected(&base.0);
     rejected(&link);
     assert!(other.0.read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn interrupt_releases_a_new_profile_and_preserves_committed_writes() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::ExitStatusExt;
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let root = Temp::new("interrupt");
+    let path = root.0.join(std::ffi::OsStr::from_bytes(b"create-\xff"));
+    let open = || Client::open_with(&["--user-data-dir".as_ref(), path.as_os_str()]);
+    let listener = server();
+    let id = storage_id(&listener);
+    let mut client = open();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+    let tab = &client.initial();
+    local_page(&mut client, tab, &listener, "<p>commit</p>");
+    client.call(tab, SET, json!({"storageId":id,"key":"saved","value":"order #3"}));
+    let pid = client.browser.0.id();
+    kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::INT).unwrap();
+    assert!(ready(&process_fd(pid), Duration::from_secs(3)));
+    assert_eq!(client.browser.0.wait().unwrap().signal(), Some(libc::SIGINT));
+    drop(client);
+
+    let mut reopened = open();
+    let tab = &reopened.initial();
+    local_page(&mut reopened, tab, &listener, "<p>reopen</p>");
+    assert_eq!(items(&mut reopened, tab, &id), json!([["saved","order #3"]]));
+    reopened.close();
+
+    let file = root.0.join("protected");
+    fs::write(&file, "unchanged").unwrap();
+    fs::hard_link(&file, path.join("Manganese/Default/Local Storage/leveldb/extra")).unwrap();
+    assert!(rejected(&path).contains("unexpected file"));
+    assert_eq!(fs::read_to_string(file).unwrap(), "unchanged");
+}
+
+#[test]
+fn cdp_acknowledges_over_quota_without_changing_the_item_or_sending_an_event() {
+    let listener = server();
+    let id = storage_id(&listener);
+    let mut client = Client::open();
+    let tab = &client.initial();
+    local_page(&mut client, tab, &listener, "<p>limit</p>");
+    client.call(tab, SET, json!({"storageId":id,"key":"k","value":"old"}));
+    client.call(tab, "DOMStorage.enable", json!({}));
+    let before = client.events.len();
+    assert_eq!(client.call(tab, SET, json!({"storageId":id,"key":"k","value":"x".repeat(5242880)})), json!({}));
+    assert_eq!(items(&mut client, tab, &id), json!([["k","old"]]));
+    for event in &client.events[before..] {
+        assert!(!event["method"].as_str().unwrap().starts_with("DOMStorage."),
+            "unexpected {} for {}", event["method"], event["params"]["key"]);
+    }
+    client.close();
 }

@@ -1,5 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,7 +44,7 @@ const ADDRESS: Argument = Argument {
 };
 const PROFILE: Argument = Argument {
     names: &["--user-data-dir"], value: Some("DIR"),
-    description: "Keep localStorage in a private directory (default: memory only).",
+    description: "Persist localStorage only (default: memory only). Create DIR in an existing parent or use your own private 0700 directory. One browser at a time.",
 };
 pub const BLANK: &str = "about:blank";
 const START: Argument = literal(&[BLANK], "Optional starting page for DevTools (default).");
@@ -116,6 +117,14 @@ fn option(arg: &OsStr) -> Option<Command> {
     FORMS.iter().find(|flag| flag.action.matches(arg)).map(|flag| flag.command.clone())
 }
 
+fn split_option(arg: &OsStr) -> Option<(&str, Option<&OsStr>)> {
+    let bytes = arg.as_bytes();
+    match bytes.iter().position(|&byte| byte == b'=') {
+        Some(i) => Some((str::from_utf8(&bytes[..i]).ok()?, Some(OsStr::from_bytes(&bytes[i+1..])))),
+        None => Some((arg.to_str()?, None)),
+    }
+}
+
 fn is_debugger(name: &str) -> bool {
     [PORT, ADDRESS, PROFILE].iter().any(|flag| flag.matches(name.as_ref()))
 }
@@ -132,17 +141,14 @@ fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String>
             if let Some(extra) = args.next() { return Err(format!("unexpected argument {extra:?}")); }
             break;
         }
-        let Some(arg) = arg.to_str() else { return Err(format!("invalid argument {arg:?}")); };
-        let (key, raw) = match arg.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (arg, None),
-        };
+        let Some((key, raw)) = split_option(arg) else { return Err(format!("invalid argument {arg:?}")); };
         let mut value = || {
-            raw.or_else(|| args.next()?.to_str()).ok_or_else(|| format!("missing value after {key}"))
+            raw.or_else(|| args.next().map(OsString::as_os_str)).ok_or_else(|| format!("missing value after {key}"))
         };
         match key {
             key if PORT.matches(key.as_ref()) && port.is_none() => {
-                let text = value()?;
+                let value = value()?;
+                let text = value.to_str().ok_or_else(|| format!("invalid {key} {value:?}"))?;
                 if !text.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(format!("invalid {key} {text:?}"));
                 }
@@ -150,12 +156,12 @@ fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String>
             }
             key if ADDRESS.matches(key.as_ref()) && address.is_none() => {
                 let text = value()?;
-                if ADDRESS.value != Some(text) { return Err(format!("expected {}, got {text:?}", ADDRESS.syntax())); }
+                if ADDRESS.value != text.to_str() { return Err(format!("expected {}, got {text:?}", ADDRESS.syntax())); }
                 address = Some(text);
             }
             key if PROFILE.matches(key.as_ref()) && profile.is_none() => {
                 let directory = value()?;
-                if directory.is_empty() || directory.starts_with("--") {
+                if directory.is_empty() || directory.as_bytes().starts_with(b"--") {
                     return Err(format!("expected {}, got {directory:?}", PROFILE.syntax()));
                 }
                 profile = Some(PathBuf::from(directory));
@@ -175,8 +181,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut args = args.iter();
     let head = args.next().unwrap();
     if !HEADLESS.matches(head) { return Err(format!("expected {}, got {head:?}", HEADLESS.name())); }
-    if let Some(name) = args.as_slice().first().and_then(|arg| arg.to_str())
-        && name.split('=').next().is_some_and(is_debugger) {
+    if let Some((name, _)) = args.as_slice().first().and_then(|arg| split_option(arg))
+        && is_debugger(name) {
         return debugger(args);
     }
     let action = args.next().ok_or_else(|| format!("missing action after {}", HEADLESS.name()))?;
@@ -223,6 +229,19 @@ mod tests {
             "--remote-debugging-port 0 -- http://localhost/",
         ] {
             assert!(check(&format!("--headless {flags}")).is_err(), "{flags}");
+        }
+    }
+
+    #[test]
+    fn both_profile_forms_preserve_non_utf8_paths() {
+        let path = OsStr::from_bytes(b"test-\xff=a");
+        let mut joined = OsString::from("--user-data-dir=");
+        joined.push(path);
+        for option in [vec![joined], vec!["--user-data-dir".into(), path.to_owned()]] {
+            let mut args = vec!["--headless".into()];
+            args.extend(option);
+            args.push("--remote-debugging-port=0".into());
+            assert_eq!(parse(&args), Ok(Command::DevTools { port: 0, profile: Some(path.into()) }));
         }
     }
 

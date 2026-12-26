@@ -23,3 +23,8 @@ Tables are written as LevelDB writes them. A data block is flushed once it reach
 Memtables account memory as LevelDB's arena does, so they fill at the same writes. Writes, recovery and compactions allocate file numbers, switch logs, choose levels (including boundary inputs and level-0 overlap), drop entries, split outputs, and keep files after a background error as LevelDB does. `compact_key_range` treats an absent bound as unbounded and compacts every level above the deepest overlapping level. Background work runs inline by default. With `BackgroundWork::Deferred` it runs only when an operation must wait for it or `DB::flush_background_work` is called, and work still pending when the database is dropped is abandoned, as at LevelDB shutdown.
 
 Opening decides `create_if_missing` and `error_if_exists` by the CURRENT file, a descriptor that does not exist is corruption, and a comparator name other than the options' is an invalid argument. The oldest snapshot is the smallest live sequence number. Deleted files in a version edit are encoded in order. `Table`, `TableIterator`, `LogReader` and `WriteBatch::try_for_each` are public so that individual files can be read.
+
+The vendored disk environment also accepts native profile paths
+containing non-UTF-8 bytes. It uses a lossless escaped key in the
+string lock table. Invalid directory entry names return an error to
+the file classifier. This change is local to Manganese.
