@@ -103,8 +103,12 @@ fn set_accept_encoding_if_missing(headers: &mut HttpRequestHeaders, url: &Reques
     if headers.has(b"Range") {
         return headers.set(b"Accept-Encoding", b"identity");
     }
-    let value: &[u8] = if url.is_cryptographic() || url.is_localhost() { b"gzip, deflate, br, zstd" } else { b"gzip, deflate" };
-    headers.set(b"Accept-Encoding", value)
+    headers.set(b"Accept-Encoding", accept_encoding(url).as_bytes())
+}
+
+/// The default Accept-Encoding value for a request without a Range header.
+pub fn accept_encoding(url: &RequestUrl) -> &'static str {
+    if url.is_cryptographic() || url.is_localhost() { "gzip, deflate, br, zstd" } else { "gzip, deflate" }
 }
 
 fn chunks(pieces: &[Vec<u8>]) -> Vec<Vec<u8>> {

@@ -13,11 +13,13 @@ const CERTIFICATES: usize = 1 << 20;
 const CHAIN: usize = 32;
 pub(super) const MAX_REPLY: usize = MAX_RESOURCE + HEAD + CERTIFICATES + 16;
 const REQUEST: usize = MAX_PATH * 2 + 8;
+const VERSION: &[u8; 3] = b"MN\x02";
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid network message") }
 
 fn send(socket: &impl AsFd, code: u8, body: &[u8]) -> io::Result<()> {
-    let mut packet = *b"MN\x01\0\0\0\0\0";
+    let mut packet = [0; 8];
+    packet[..3].copy_from_slice(VERSION);
     packet[3] = code;
     packet[4..].copy_from_slice(&u32::try_from(body.len()).map_err(|_| invalid())?.to_le_bytes());
     packet::send(socket, &packet, Some(body.len()), Some(body))
@@ -26,7 +28,7 @@ fn send(socket: &impl AsFd, code: u8, body: &[u8]) -> io::Result<()> {
 fn receive(socket: &impl AsFd, limit: usize) -> io::Result<(u8, Vec<u8>)> {
     let mut packet = [0; web_protocol::MAX_PACKET];
     let (n, handle) = packet::receive(socket, &mut packet)?;
-    if n != 8 || &packet[..3] != b"MN\x01" { return Err(invalid()); }
+    if n != 8 || &packet[..3] != VERSION { return Err(invalid()); }
     let size = u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize;
     if size > limit { return Err(invalid()); }
     Ok((packet[3], packet::read_attachment(handle, Some(size))?.ok_or_else(invalid)?))
@@ -93,6 +95,7 @@ pub(super) fn finish(socket: &impl AsFd, result: io::Result<Response>) -> io::Re
             return send(socket, match error.kind() {
                 io::ErrorKind::PermissionDenied => 5,
                 io::ErrorKind::FileTooLarge => 6,
+                _ if error.get_ref().is_some_and(|cause| cause.is::<http_content_decoding::DecodeError>()) => 9,
                 _ => 7,
             }, &[]);
         }
@@ -106,6 +109,8 @@ pub(super) fn finish(socket: &impl AsFd, result: io::Result<Response>) -> io::Re
         if der.is_empty() || chain.len() > CERTIFICATES { return Err(invalid()); }
     }
     put(&mut data, &chain)?;
+    let length = u32::try_from(response.encoded_len).map_err(|_| invalid())?;
+    data.extend_from_slice(&length.to_le_bytes());
     data.extend_from_slice(&response.body);
     if data.len() > MAX_REPLY { return Err(invalid()); }
     send(socket, 4, &data)
@@ -116,7 +121,8 @@ pub(super) fn response(socket: &impl AsFd, kind: Kind, secure: bool) -> io::Resu
     match (code, bytes.is_empty()) {
         (4, false) => (),
         (5, true) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "net::ERR_SSL_PROTOCOL_ERROR")),
-        (6, true) => return Err(io::ErrorKind::FileTooLarge.into()),
+        (6, true) => return Err(io::Error::new(io::ErrorKind::FileTooLarge, "net::ERR_FILE_TOO_BIG")),
+        (9, true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "net::ERR_CONTENT_DECODING_FAILED")),
         (7, true) => return Err(io::Error::other("net::ERR_INVALID_RESPONSE")),
         (8, false) if secure => {
             let code = i32::from_le_bytes(bytes.try_into().map_err(|_| invalid())?);
@@ -130,14 +136,23 @@ pub(super) fn response(socket: &impl AsFd, kind: Kind, secure: bool) -> io::Resu
     let head = HttpResponseHeaders::from_mojo(raw).ok_or_else(invalid)?;
     if !(200..=599).contains(&head.response_code()) || headers(&head)? != raw { return Err(invalid()); }
     let mut chain = take(&mut data, CERTIFICATES)?;
-    if secure == chain.is_empty() || data.len() > kind.limit() { return Err(invalid()); }
+    let prefix = data.split_off(..4).ok_or_else(invalid)?;
+    let encoded_len = u32::from_le_bytes(prefix.try_into().unwrap()) as usize;
+    if secure == chain.is_empty() || data.len() > kind.limit() || encoded_len > kind.limit() {
+        return Err(invalid());
+    }
+    if http1::redirect::is_redirect_status(head.response_code()) {
+        if encoded_len != 0 || !data.is_empty() { return Err(invalid()); }
+    } else if super::codings(&head)?.is_empty() && encoded_len != data.len() {
+        return Err(invalid());
+    }
     let mut certificates = Vec::new();
     while !chain.is_empty() {
         let der = take(&mut chain, CERTIFICATES)?;
         if certificates.len() >= CHAIN || der.is_empty() { return Err(invalid()); }
         certificates.push(der.to_vec());
     }
-    Ok(Response { head, certificates, body: data.to_vec() })
+    Ok(Response { head, certificates, encoded_len, body: data.to_vec() })
 }
 
 #[cfg(test)]
@@ -157,10 +172,11 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Type: text/html\r\n\r\n"
         ).unwrap();
         let certificates = vec![vec![3; 4], vec![5; 300]];
-        finish(&a, Ok(Response { head, body: b"page".to_vec(), certificates: certificates.clone() })).unwrap();
+        finish(&a, Ok(Response { head, encoded_len: 4, body: b"page".to_vec(), certificates: certificates.clone() })).unwrap();
         let received = response(&b, Kind::Document, true).unwrap();
         assert_eq!(received.certificates, certificates);
         assert_eq!(received.body, b"page");
+        assert_eq!(received.encoded_len, 4);
         let entries: Vec<_> = received.head.enumerate_header(b"Set-Cookie").collect();
         assert_eq!(entries, [b"a=1", b"b=2"]);
     }
@@ -171,6 +187,7 @@ mod tests {
         let mut data = Vec::new();
         put(&mut data, b"HTTP/1.1 200 OK\0\0").unwrap();
         put(&mut data, b"").unwrap();
+        data.extend_from_slice(&0u32.to_le_bytes());
         send(&a, 4, &data).unwrap();
         assert!(response(&b, Kind::Document, true).is_err());
         send(&a, 4, &data).unwrap();
@@ -191,6 +208,25 @@ mod tests {
     }
 
     #[test]
+    fn response_lengths_must_match_the_delivered_representation() {
+        let (a, b) = sockets();
+        for (headers, length) in [
+            (b"HTTP/1.1 200 OK\0\0".as_slice(), 7),
+            (b"HTTP/1.1 200 OK\0Content-Encoding: gzip\0\0", web_protocol::MAX_HTML as u32 + 1),
+            (b"HTTP/1.1 200 OK\0Content-Encoding: unknown\0\0", 1),
+            (b"HTTP/1.1 302 Found\0Location: /\0\0", 1),
+        ] {
+            let mut data = Vec::new();
+            put(&mut data, headers).unwrap();
+            put(&mut data, b"").unwrap();
+            data.extend_from_slice(&length.to_le_bytes());
+            data.push(b'a');
+            send(&a, 4, &data).unwrap();
+            assert!(response(&b, Kind::Document, false).is_err());
+        }
+    }
+
+    #[test]
     fn corrupt_envelopes_lengths_and_chains_are_rejected() {
         let (a, b) = sockets();
         for head in [b"\0x\0".as_slice(), b"HTTP/1.1 100 Continue\0\0", b"HTTP/1.1 200 OK\0Bad: value\nX\0\0",
@@ -205,6 +241,7 @@ mod tests {
             let mut data = Vec::new();
             put(&mut data, b"HTTP/1.1 200 OK\0\0").unwrap();
             put(&mut data, chain).unwrap();
+            data.extend_from_slice(&0u32.to_le_bytes());
             send(&a, 4, &data).unwrap();
             assert!(response(&b, Kind::Document, true).is_err());
         }

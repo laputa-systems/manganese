@@ -110,6 +110,19 @@ fn attempt(
     response
 }
 
+fn decode_error(error: http_content_decoding::DecodeError) -> io::Error {
+    use http_content_decoding::DecodeError;
+    let kind = match error {
+        DecodeError::Limit | DecodeError::Allocation(_) => io::ErrorKind::FileTooLarge,
+        _ => io::ErrorKind::InvalidData,
+    };
+    io::Error::new(kind, error)
+}
+
+fn codings(head: &HttpResponseHeaders) -> io::Result<Vec<http_content_decoding::Coding>> {
+    http_content_decoding::codings(&head.header_lines(), 4).map_err(decode_error)
+}
+
 fn delivery(head: &HttpResponseHeaders, kind: Kind) -> io::Result<()> {
     let unsupported = [
         "Content-Security-Policy", "Cross-Origin-Embedder-Policy",
@@ -121,9 +134,6 @@ fn delivery(head: &HttpResponseHeaders, kind: Kind) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported response policy"));
     }
     if http1::redirect::is_redirect_status(head.response_code()) { return Ok(()); }
-    if head.normalized_header(b"Content-Encoding").is_some_and(|encoding| !encoding.eq_ignore_ascii_case(b"identity")) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "net::ERR_CONTENT_DECODING_FAILED"));
-    }
     if matches!(head.response_code(), 204 | 205 | 206 | 300..=399)
         || (kind != Kind::Document && !(200..300).contains(&head.response_code())) {
         return Err(io::Error::other("net::ERR_INVALID_RESPONSE"));
@@ -210,6 +220,7 @@ struct Request {
 
 struct Response {
     head: HttpResponseHeaders,
+    encoded_len: usize,
     body: Vec<u8>,
     certificates: Vec<Vec<u8>>,
 }

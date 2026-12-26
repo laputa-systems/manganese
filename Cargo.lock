@@ -259,9 +259,9 @@ dependencies = [
  "h2-client",
  "http",
  "http-cache",
+ "http-content-decoding",
  "http1",
  "img-png",
- "laputa-brotli",
  "laputa-h2-futures-lite",
  "laputa-smol",
  "libc",
@@ -279,7 +279,6 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-graviola",
- "ruzstd",
  "sandbox",
  "serde",
  "serde_json_lenient",
@@ -1658,6 +1657,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-content-decoding"
+version = "0.1.0"
+dependencies = [
+ "laputa-brotli",
+ "laputa-smol",
+ "ruzstd",
+ "zlib-rs 0.6.8",
+]
+
+[[package]]
 name = "http1"
 version = "0.1.0"
 dependencies = [
@@ -2845,6 +2854,7 @@ dependencies = [
  "data-url",
  "devtools-endpoint",
  "font-match",
+ "http-content-decoding",
  "http1",
  "img-png",
  "js-engine",
@@ -2862,6 +2872,7 @@ dependencies = [
  "web-font",
  "web-page",
  "web-protocol",
+ "zlib-rs 0.6.8",
 ]
 
 [[package]]

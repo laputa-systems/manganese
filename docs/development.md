@@ -181,10 +181,18 @@ navigation allows 16 redirects in 15 seconds. HTML is limited to 1 MiB
 and each resource to 16 MiB. Closing the browser stops an outstanding
 transfer and reaps the process.
 
-This path requests identity encoding. It rejects credentials in URLs,
-secure-to-insecure redirects, cross-origin subresources and unsupported
-policy headers, including CSP and cross-origin isolation. HTTP/2,
-compression, connection reuse, cookies, cache, SOCKS5 and the browser
+The worker advertises gzip and deflate, plus Brotli and Zstandard
+for HTTPS and localhost. It undoes up to four content codings in
+reverse order. The same size limit applies on the wire, after each
+layer and on delivery. The browser rejects unsupported encodings.
+`Network.getResponseBody` returns decoded bytes.
+`Network.loadingFinished` counts encoded body bytes, excluding framing
+and headers. Use an unencoded body with `Fetch.fulfillRequest`.
+
+The browser rejects credentials in URLs, secure-to-insecure redirects,
+cross-origin subresources and unsupported policy headers, including
+CSP and cross-origin isolation. HTTP/2, connection reuse, cookies,
+cache, SOCKS5 and the browser
 security review remain open. Reproduce the loopback checks with
 `make native-test` under the same admission limits as above.
 

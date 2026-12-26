@@ -15,7 +15,12 @@ const OUTPUT_BYTES: usize = 32 * 1024;
 const ZSTD_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 const ZSTD_BLOCK_BYTES: usize = 128 * 1024;
 
-pub(crate) async fn decode_stream(codings: &[Coding], source: Receiver<Vec<u8>>, output: Sender<Vec<u8>>) -> io::Result<()> {
+/// Stream one channel of encoded chunks to another in reverse coding
+/// order. Stop every layer on the first error or receiver closure.
+///
+/// # Errors
+/// Reports malformed streams and closed output channels.
+pub async fn decode_stream(codings: &[Coding], source: Receiver<Vec<u8>>, output: Sender<Vec<u8>>) -> io::Result<()> {
     if codings.is_empty() {
         while let Ok(bytes) = source.recv().await { output.send(bytes).await.map_err(|_| io::ErrorKind::BrokenPipe)?; }
         return Ok(());
@@ -268,7 +273,7 @@ mod tests {
 
     #[test]
     fn invalid_inner_coding_cancels_an_open_outer_stream() {
-        let row = include_str!("../../../../oracle/harness/event-source/compressed-fixtures.tsv").lines().next().unwrap();
+        let row = include_str!("../../../oracle/harness/event-source/compressed-fixtures.tsv").lines().next().unwrap();
         let hex = row.split_ascii_whitespace().nth(1).unwrap().as_bytes();
         let bytes = hex.chunks_exact(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect();
         let (send, source) = smol::channel::bounded(1);

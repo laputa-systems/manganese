@@ -53,9 +53,10 @@ h12tiny-core = { path = "../../vendor/smolith/crates/h12tiny-core" }
 socks-egress = { path = "../socks-egress" }
 smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
 futures-io = "0.3.34"
-zlib-rs = { path = "../../vendor/zlib-rs", features = ["chromium-compat"] }
-brotli = { package = "laputa-brotli", path = "../../vendor/rust-brotli" }
-ruzstd = { path = "../../vendor/ruzstd" }
+http-content-decoding = { path = "../http-content-decoding" }
 tls-client = { path = "../tls-client" }
 rustls.workspace = true
 rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "79dee399cca98e126ca2cd1f81f517a887af639e", features = ["tls12-cbc"] }
+
+[dev-dependencies]
+zlib-rs = { path = "../../vendor/zlib-rs", features = ["chromium-compat"] }

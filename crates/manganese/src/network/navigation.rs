@@ -56,7 +56,10 @@ fn fulfill(input: FulfilledDocument) -> io::Result<Response> {
     raw.push(0);
     if raw.len() > super::wire::HEAD { return Err(io::ErrorKind::InvalidData.into()); }
     let head = HttpResponseHeaders::from_mojo(&raw).ok_or(io::ErrorKind::InvalidData)?;
-    Ok(Response { body: input.body, head, certificates: Vec::new() })
+    if !super::codings(&head)?.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "net::ERR_CONTENT_DECODING_FAILED"));
+    }
+    Ok(Response { encoded_len: input.body.len(), body: input.body, head, certificates: Vec::new() })
 }
 
 fn rejected(code: i32) -> io::Error {
@@ -127,7 +130,7 @@ impl<'a> Navigation<'a> {
         let phrase = head.status_line().splitn(3, |&c| c == b' ').nth(2).unwrap_or_default();
         let mime = head.normalized_header(b"Content-Type").unwrap_or_default();
         let essence = mime.split(|&c| c == b';').next().unwrap_or_default();
-        let size = response.body.len();
+        let size = response.encoded_len;
         let security = if url.scheme() == "https" { "secure" } else { "insecure" };
         let info = format!(
             r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":false,"connectionId":0,"encodedDataLength":{size},"protocol":"http/{}.{}","securityState":"{security}"}}"#,
@@ -143,7 +146,7 @@ impl<'a> Navigation<'a> {
             self.loader, self.frame
         ));
         let capture = self.capture.as_ref().expect("a document response follows its request");
-        if size > 0 { capture.receive_chunk(&response.body, monotonic_timestamp()); }
+        capture.receive_chunk(&response.body, monotonic_timestamp());
         capture.finish(&mime, &response.body);
         self.publish("loadingFinished", &format!(r#""encodedDataLength":{size}"#));
     }

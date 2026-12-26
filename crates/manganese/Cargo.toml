@@ -10,6 +10,7 @@ data-url = "=0.3.2"
 devtools-endpoint = { path = "../devtools-endpoint" }
 font-match = { path = "../font-match", features = ["embedded-fonts"] }
 http1 = { path = "../http1" }
+http-content-decoding = { path = "../http-content-decoding" }
 img-png = { path = "../../vendor/img/codecs/png", default-features = false }
 js-engine.workspace = true
 libc = "=0.2.191"
@@ -28,3 +29,4 @@ url-parser = { package = "url", version = "=2.5.8" }
 rustls.workspace = true
 rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "79dee399cca98e126ca2cd1f81f517a887af639e", features = ["tls12-cbc"] }
 serde_json = "=1.0.157"
+zlib-rs = { path = "../../vendor/zlib-rs", features = ["chromium-compat"] }

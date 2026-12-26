@@ -436,18 +436,25 @@ fn navigation_changes_the_frame_and_screenshot_and_failure_keeps_the_page() {
     let error = client.call(session, "Page.navigate", json!({"url":"file:///etc/passwd"}));
     assert!(error["errorText"].is_string());
     assert_eq!(client.eval(session, "document.getElementById('t').id")["value"], "t");
+    check_pixels(&mut client, session, (64, 24), |x, y| {
+        if x < 37 && y < 16 { [0, 255, 0, 255] } else { [255; 4] }
+    });
+    client.close();
+}
+
+fn check_pixels(client: &mut Client, session: &str, size: (u32, u32), expected: impl Fn(usize, u32) -> [u8; 4]) {
     let capture = client.call(session, "Page.captureScreenshot", json!({}));
     let png = base64::engine::general_purpose::STANDARD.decode(capture["data"].as_str().unwrap()).unwrap();
-    let mut decoder = img_png::Decoder::new(1 << 20);
+    let mut decoder = img_png::Decoder::new(8 << 20);
     decoder.push(&png).unwrap();
     decoder.finish();
     let img_png::Event::Header(info) = decoder.next_event().unwrap() else { panic!("missing header") };
-    assert_eq!((info.width, info.height), (64, 24));
-    for y in 0..24 {
+    assert_eq!((info.width, info.height), size);
+    for y in 0..size.1 {
         let img_png::Event::Row { data, .. } = decoder.next_event().unwrap() else { panic!("missing row {y}") };
+        assert_eq!(data.len(), size.0 as usize * 4);
         for (x, pixel) in data.chunks_exact(4).enumerate() {
-            assert_eq!(pixel, if x < 37 && y < 16 { [0, 255, 0, 255] } else { [255; 4] }, "{x},{y}");
+            assert_eq!(pixel, expected(x, y), "{x},{y}");
         }
     }
-    client.close();
 }

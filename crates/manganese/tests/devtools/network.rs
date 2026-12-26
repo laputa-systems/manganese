@@ -258,3 +258,121 @@ fn fetch_can_fail_or_fulfill_without_dialing_and_network_retains_the_body() {
     assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     client.close();
 }
+
+fn compressed(input: &[u8], gzip: bool) -> Vec<u8> {
+    use zlib_rs::{Deflate, DeflateFlush, Status};
+    let mut codec = Deflate::new(6, true, if gzip { 31 } else { 15 });
+    let mut bytes = vec![0; input.len() + 128];
+    assert_eq!(codec.compress(input, &mut bytes, DeflateFlush::Finish).unwrap(), Status::StreamEnd);
+    bytes.truncate(codec.total_out() as usize);
+    bytes
+}
+
+fn encoded_reply(mut socket: TcpStream, content_type: &str, encoding: &str, body: &[u8]) {
+    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+    socket.write_all(body).unwrap();
+}
+
+#[test]
+fn compressed_documents_have_wire_lengths_and_decoded_response_bodies() {
+    use base64::Engine as _;
+    const HTML: &str = "<!doctype html><title>Decoded</title><body>ok</body>";
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let gzip = compressed(HTML.as_bytes(), true);
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let responses = [
+        ("gzip", gzip.clone()),
+        ("deflate", compressed(HTML.as_bytes(), false)),
+        ("br", base64.decode("oZgBgGKcLPe7FCNUer+Qla1JHqI32IADlwKZt8mOkBbAEBnyZKSqgK89BA==").unwrap()),
+        ("zstd", base64.decode("KLUv/SQ0oQEAPCFkb2N0eXBlIGh0bWw+PHRpdGxlPkRlY29kZWQ8L3RpdGxlPjxib2R5Pm9rPC9ib2R5PhegEV8=").unwrap()),
+        ("x-gzip, deflate", compressed(&gzip, false)),
+    ];
+    let sizes = responses.each_ref().map(|(_, bytes)| bytes.len());
+    let peer = std::thread::spawn(move || {
+        for (encoding, bytes) in responses {
+            let (socket, head) = request(&listener);
+            assert!(head.contains("\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n"), "{head}");
+            encoded_reply(socket, "text/html", encoding, &bytes);
+        }
+    });
+    let mut client = Client::open();
+    let session = &client.initial();
+    client.call(session, "Network.enable", json!({}));
+    for (n, size) in sizes.into_iter().enumerate() {
+        client.events.clear();
+        let result = client.call(session, "Page.navigate", json!({"url":format!("{origin}/decode/{n}")}));
+        assert!(result["loaderId"].is_string(), "{n}: {result}");
+        let id = &result["loaderId"];
+        let body = client.call(session, "Network.getResponseBody", json!({"requestId":id}));
+        assert_eq!(body, json!({"base64Encoded":false, "body":HTML}));
+        assert_eq!(client.eval(session, "document.title")["value"], "Decoded");
+        let params = |method| &client.events.iter().find(|e| e["method"] == method && e["params"]["requestId"] == *id)
+            .unwrap()["params"];
+        assert_eq!(params("Network.dataReceived")["dataLength"], HTML.len());
+        assert_eq!(params("Network.loadingFinished")["encodedDataLength"], size);
+    }
+    peer.join().unwrap();
+    client.close();
+}
+
+#[test]
+fn decoding_fails_closed_without_replacing_the_current_page() {
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        let bomb = compressed(&vec![b'x'; web_protocol::MAX_HTML + 1], true);
+        assert!(bomb.len() < 8192);
+        for (encoding, bytes) in [
+            ("gzip", b"malformed".as_slice()),
+            ("custom", b"<title>untrusted</title>"),
+            ("deflate, custom", b""),
+            ("gzip, br, deflate, gzip, x-gzip", b""),
+            ("gzip", &bomb),
+        ] {
+            let (socket, _) = request(&listener);
+            encoded_reply(socket, "text/html", encoding, bytes);
+        }
+    });
+    let mut client = Client::open();
+    let session = &client.initial();
+    client.call(session, "Network.enable", json!({}));
+    client.eval(session, "var retained = 42");
+    for n in 0..5 {
+        client.events.clear();
+        let result = client.call(session, "Page.navigate", json!({"url":format!("{origin}/bad/{n}")}));
+        let error = if n < 4 { "net::ERR_CONTENT_DECODING_FAILED" } else { "net::ERR_FILE_TOO_BIG" };
+        assert_eq!(result["errorText"], error, "{n}: {result}");
+        assert!(client.events.iter().any(|e| e["method"] == "Network.loadingFailed" && e["params"]["errorText"] == error));
+        assert!(!client.events.iter().any(|e| e["method"] == "Network.loadingFinished"));
+        assert_eq!(client.eval(session, "retained")["value"], 42);
+    }
+    peer.join().unwrap();
+    client.close();
+}
+
+#[test]
+fn compressed_resources_keep_parser_order_and_apply_the_style_sheet() {
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        let (socket, _) = request(&listener);
+        let html = b"<!doctype html><link rel=stylesheet href=page.css><body><script>var sequence=1</script>\
+            <script src=page.js></script><script>sequence=sequence*10+3</script>";
+        encoded_reply(socket, "text/html", "gzip", &compressed(html, true));
+        let (socket, head) = request(&listener);
+        assert!(head.starts_with("GET /page.css "));
+        encoded_reply(socket, "text/css", "deflate", &compressed(b"body{background:lime}", false));
+        let (socket, head) = request(&listener);
+        assert!(head.starts_with("GET /page.js "));
+        encoded_reply(socket, "text/javascript", "gzip", &compressed(b"sequence=sequence*10+2", true));
+    });
+    let mut client = Client::open();
+    let session = &client.initial();
+    let result = client.call(session, "Page.navigate", json!({"url":origin}));
+    assert!(result["loaderId"].is_string(), "{result}");
+    peer.join().unwrap();
+    assert_eq!(client.eval(session, "sequence")["value"], 123);
+    super::check_pixels(&mut client, session, (800, 600), |_, _| [0, 255, 0, 255]);
+    client.close();
+}

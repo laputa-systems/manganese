@@ -60,7 +60,7 @@ pub(super) fn headers(kind: Kind, url: &RequestUrl) -> Vec<(Vec<u8>, Vec<u8>)> {
             add("Sec-Fetch-Dest", if kind == Kind::Style { "style" } else { "script" });
         }
     }
-    add("Accept-Encoding", "identity");
+    add("Accept-Encoding", http1::request::accept_encoding(url));
     headers
 }
 
@@ -88,8 +88,9 @@ where S: smol::io::AsyncRead + smol::io::AsyncWrite + Unpin + 'static {
     let connected = Connected {
         stream, liveness: Arc::new(probe), verdict: Arc::new(ConnectionVerdict::default()),
     };
+    let tasks = std::cell::RefCell::new(Vec::new());
     let attempt = send_attempt(&request, connected, Misdirection::Accept, &|task| {
-        executor.spawn(task).detach();
+        tasks.borrow_mut().push(executor.spawn(task));
     }).await.map_err(|_| io::ErrorKind::InvalidData)?;
     let Attempt::Response(mut response) = attempt else { return Err(io::ErrorKind::InvalidData.into()); };
     let mut body = Vec::new();
@@ -100,7 +101,13 @@ where S: smol::io::AsyncRead + smol::io::AsyncWrite + Unpin + 'static {
             body.extend_from_slice(&bytes);
         }
     }
-    Ok(Response { head: response.headers, body, certificates })
+    for task in tasks.into_inner() { task.cancel().await; }
+    let encoded_len = body.len();
+    if !is_redirect_status(response.headers.response_code()) {
+        let layers = super::codings(&response.headers)?;
+        body = http_content_decoding::decode_codings(&layers, body, limit).await.map_err(super::decode_error)?;
+    }
+    Ok(Response { head: response.headers, encoded_len, body, certificates })
 }
 
 async fn fetch(

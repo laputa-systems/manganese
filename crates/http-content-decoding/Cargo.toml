@@ -1,0 +1,11 @@
+[package]
+name = "http-content-decoding"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+brotli = { package = "laputa-brotli", path = "../../vendor/rust-brotli" }
+ruzstd = { path = "../../vendor/ruzstd" }
+smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
+zlib-rs = { path = "../../vendor/zlib-rs", features = ["chromium-compat"] }
