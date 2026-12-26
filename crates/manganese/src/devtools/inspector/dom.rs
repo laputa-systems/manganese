@@ -427,6 +427,18 @@ fn bindings_follow_keys_and_never_resolve_a_missing_node() {
     let inserted = snapshot(&[1, 4, 2, 3]);
     let removed = snapshot(&[1, 4, 3]);
     let moved = snapshot(&[1, 3, 4, 2]);
+    let mut dom = Dom::new(ids.clone());
+    let original = dom.backend(&first).unwrap();
+    let expanded = dom.backend(&inserted).unwrap();
+    let late = expanded[1];
+    assert!(!original.contains(&late));
+    assert_eq!(expanded, [original[0], late, original[1], original[2]]);
+    assert_eq!(dom.backend(&removed).unwrap(), [original[0], late, original[2]]);
+    assert_eq!(dom.backend(&moved).unwrap(), [original[0], original[2], late, original[1]]);
+    let mut replacement = Dom::new(ids.clone());
+    replacement.inherit(dom);
+    let fresh = replacement.backend(&first).unwrap();
+    assert!(fresh.iter().all(|handle| !expanded.contains(handle)));
     let back = backend.bind(first[1].key).unwrap();
     let id = front.bind(first[1].key).unwrap();
     assert_ne!(back, id);
