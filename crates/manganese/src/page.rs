@@ -59,7 +59,8 @@ fn failure(error: Error) -> Failure {
         Error::Limit => Failure::Limit,
         Error::Unsupported(_) => Failure::Unsupported,
         Error::Unavailable(_) => Failure::Resource,
-        Error::Failed(_) | Error::Interrupted => Failure::Internal,
+        Error::Interrupted => Failure::Interrupted,
+        Error::Failed(_) => Failure::Internal,
     }
 }
 
@@ -67,7 +68,7 @@ fn script_failure(cx: &Context) -> Failure {
     match cx.take_stop() {
         Some(Stop::Memory) => Failure::Limit,
         Some(Stop::Unsupported(_)) => Failure::Unsupported,
-        Some(Stop::Terminated) => Failure::Internal,
+        Some(Stop::Terminated) => Failure::Interrupted,
         None => Failure::Exception,
     }
 }
@@ -115,7 +116,10 @@ pub fn run() -> io::Result<()> {
     let cx = Context::new(32 << 20, false).map_err(|_| io::Error::other("page heap"))?;
     let file_size = web_protocol::MAX_DOM.max(4 * web_protocol::MAX_PIXELS);
     crate::child::restrict(sandbox::page_filter(), 12, file_size as u64)?;
-    let fonts = crate::fonts::Fonts::load().map_err(|_| io::Error::other("page fonts"))?;
+    let matched = font_match::match_family("Noto Sans", font_match::Style::REGULAR)
+        .ok_or_else(|| io::Error::other("missing default font"))?;
+    let fonts = web_font::Fonts::new(matched.bytes(), matched.face_index())
+        .map_err(|_| io::Error::other("invalid default font"))?;
     let mut page: Option<Page<'_>> = None;
     let mut last = 0;
     let mut preloads = Vec::new();

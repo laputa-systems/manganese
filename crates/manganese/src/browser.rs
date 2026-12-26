@@ -42,6 +42,7 @@ impl Process {
         match reply {
             FromPage::Failed { reason: Failure::Exception, .. } => Ok((reply, None)),
             FromPage::Failed { reason, .. } => Err(match reason {
+                Failure::Interrupted => io::Error::new(io::ErrorKind::Interrupted, reason),
                 Failure::Unsupported => io::Error::new(io::ErrorKind::Unsupported, reason),
                 _ => io::Error::other(reason),
             }),

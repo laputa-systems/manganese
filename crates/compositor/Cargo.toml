@@ -5,5 +5,5 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-raster-2d = { path = "../raster-2d" }
+raster-2d.workspace = true
 tiny-skia = { git = "https://github.com/laputa-systems/tiny-skia", rev = "5d1e693400eac5b0812308a77df12fca915aad54", default-features = false, features = ["std", "simd"] }

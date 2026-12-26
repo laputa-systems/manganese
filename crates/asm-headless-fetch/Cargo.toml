@@ -15,10 +15,10 @@ required-features = ["test-support"]
 
 [dependencies]
 compositor = { path = "../compositor", optional = true }
-raster-2d = { path = "../raster-2d", optional = true }
+raster-2d = { workspace = true, optional = true }
 img-png = { path = "../../vendor/img/codecs/png", optional = true }
-glyph-masks = { path = "../glyph-masks", optional = true }
-glyph-outlines = { path = "../glyph-outlines", optional = true }
+glyph-masks = { workspace = true, optional = true }
+glyph-outlines = { workspace = true, optional = true }
 base64 = "=0.22.1"
 graviola = { git = "https://github.com/laputa-systems/graviola", rev = "79dee399cca98e126ca2cd1f81f517a887af639e" }
 percent-encoding = "2.3.2"

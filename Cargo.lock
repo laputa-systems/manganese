@@ -254,8 +254,6 @@ dependencies = [
  "event-source",
  "fetch",
  "futures-io",
- "glyph-masks",
- "glyph-outlines",
  "graviola",
  "h12tiny-core",
  "h2-client",
@@ -277,7 +275,6 @@ dependencies = [
  "profile-local-storage",
  "profile-preferences",
  "profile-sessions",
- "raster-2d",
  "runtime",
  "rustix",
  "rustls",
@@ -290,6 +287,9 @@ dependencies = [
  "socks-egress",
  "tls-client",
  "url",
+ "web-glyph-masks",
+ "web-glyph-outlines",
+ "web-raster-2d",
  "zlib-rs 0.6.8",
 ]
 
@@ -640,8 +640,8 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 name = "compositor"
 version = "0.1.0"
 dependencies = [
- "raster-2d",
  "tiny-skia",
+ "web-raster-2d",
 ]
 
 [[package]]
@@ -1432,15 +1432,15 @@ dependencies = [
 name = "glyph-masks"
 version = "0.1.0"
 dependencies = [
- "glyph-outlines",
- "raster-2d",
+ "web-glyph-masks",
+ "web-glyph-outlines",
 ]
 
 [[package]]
 name = "glyph-outlines"
 version = "0.1.0"
 dependencies = [
- "skrifa 0.46.2",
+ "web-glyph-outlines",
 ]
 
 [[package]]
@@ -2057,7 +2057,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-array"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2068,7 +2068,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-array-buffer"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2079,7 +2079,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-collections"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2090,7 +2090,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-date"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2101,7 +2101,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-disposal"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2112,7 +2112,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-errors"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2123,7 +2123,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-function"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2134,7 +2134,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-iterator"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2145,7 +2145,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-json"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2156,7 +2156,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-math"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2167,7 +2167,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-number"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2178,7 +2178,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-object"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2189,7 +2189,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-promise"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2200,7 +2200,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-proxy"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2211,7 +2211,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-regexp"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2222,7 +2222,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-string"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2233,7 +2233,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-symbol"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2244,7 +2244,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-temporal"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2255,7 +2255,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-typed-array"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2266,7 +2266,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-uri"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2277,7 +2277,7 @@ dependencies = [
 [[package]]
 name = "js-builtins-weak-refs"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2288,7 +2288,7 @@ dependencies = [
 [[package]]
 name = "js-engine"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-builtins-array",
  "js-builtins-array-buffer",
@@ -2320,12 +2320,12 @@ dependencies = [
 [[package]]
 name = "js-heap"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 
 [[package]]
 name = "js-interpreter"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2336,12 +2336,12 @@ dependencies = [
 [[package]]
 name = "js-numbers"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 
 [[package]]
 name = "js-parser"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-numbers",
 ]
@@ -2349,12 +2349,12 @@ dependencies = [
 [[package]]
 name = "js-regexp"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 
 [[package]]
 name = "js-runtime"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-heap",
  "js-numbers",
@@ -2845,8 +2845,6 @@ dependencies = [
  "data-url",
  "devtools-endpoint",
  "font-match",
- "glyph-masks",
- "glyph-outlines",
  "http1",
  "img-png",
  "js-engine",
@@ -2858,10 +2856,10 @@ dependencies = [
  "rustls-graviola",
  "sandbox",
  "serde_json",
- "shaping",
  "shell-interrupt",
  "tls-client",
  "url",
+ "web-font",
  "web-page",
  "web-protocol",
 ]
@@ -3780,7 +3778,7 @@ version = "0.1.0"
 dependencies = [
  "png 0.18.1",
  "serde_json",
- "tiny-skia",
+ "web-raster-2d",
 ]
 
 [[package]]
@@ -4350,8 +4348,7 @@ name = "shaping"
 version = "0.1.0"
 dependencies = [
  "harfrust",
- "read-fonts 0.43.3",
- "skrifa 0.46.2",
+ "web-shaping",
 ]
 
 [[package]]
@@ -4366,7 +4363,7 @@ dependencies = [
 [[package]]
 name = "shell-interrupt"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "signal-hook",
 ]
@@ -5514,7 +5511,7 @@ dependencies = [
 [[package]]
 name = "web-api-dom"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-engine",
  "web-css",
@@ -5550,7 +5547,7 @@ dependencies = [
 [[package]]
 name = "web-css"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "web-dom",
 ]
@@ -5558,15 +5555,45 @@ dependencies = [
 [[package]]
 name = "web-dom"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-engine",
 ]
 
 [[package]]
+name = "web-font"
+version = "0.0.0"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
+dependencies = [
+ "web-dom",
+ "web-glyph-masks",
+ "web-glyph-outlines",
+ "web-layout",
+ "web-paint",
+ "web-shaping",
+]
+
+[[package]]
+name = "web-glyph-masks"
+version = "0.1.0"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
+dependencies = [
+ "web-glyph-outlines",
+ "web-raster-2d",
+]
+
+[[package]]
+name = "web-glyph-outlines"
+version = "0.1.0"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
+dependencies = [
+ "skrifa 0.46.2",
+]
+
+[[package]]
 name = "web-html"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-engine",
  "web-dom",
@@ -5575,7 +5602,7 @@ dependencies = [
 [[package]]
 name = "web-layout"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "web-css",
  "web-dom",
@@ -5584,7 +5611,7 @@ dependencies = [
 [[package]]
 name = "web-page"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "js-engine",
  "web-api-dom",
@@ -5599,7 +5626,7 @@ dependencies = [
 [[package]]
 name = "web-paint"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
 dependencies = [
  "web-css",
  "web-dom",
@@ -5609,7 +5636,25 @@ dependencies = [
 [[package]]
 name = "web-protocol"
 version = "0.0.0"
-source = "git+https://github.com/laputa-systems/vanadium?rev=30b82c030fd2bbbf509091e5bd9c5b9873c21e5a#30b82c030fd2bbbf509091e5bd9c5b9873c21e5a"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
+
+[[package]]
+name = "web-raster-2d"
+version = "0.1.0"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
+dependencies = [
+ "tiny-skia",
+]
+
+[[package]]
+name = "web-shaping"
+version = "0.1.0"
+source = "git+https://github.com/laputa-systems/vanadium?rev=22b72aa161176f1c42195d075fc0188076570c51#22b72aa161176f1c42195d075fc0188076570c51"
+dependencies = [
+ "harfrust",
+ "read-fonts 0.43.3",
+ "skrifa 0.46.2",
+]
 
 [[package]]
 name = "webgl"

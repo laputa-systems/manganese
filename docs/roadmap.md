@@ -24,7 +24,8 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `30b82c0`. Filtered page processes run classic scripts and render
+  `22b72aa`, including the shared shaping and raster libraries. Filtered
+  page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
   and capture PNGs. The browser resolves embedded script and style

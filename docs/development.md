@@ -31,7 +31,23 @@ PIE and leave the appliance link flags alone. On the first build after
 a pin change, fetch the locked sources under the same admission limits.
 The first native build also stages verified fonts from the frozen Hydrogen
 archive under `.work/tmp/font-match/assets`. The `font-match` build checks
-the font digests before embedding them. No page process opens a font file.
+the font digests before embedding them. A successful staging run writes
+a completion marker. An interrupted first run repeats staging on the next
+build. No page process opens a font file.
+
+The workspace pins all Vanadium packages together in `Cargo.toml`.
+Vanadium supplies the raster, shaping, glyph outline and mask libraries
+and the font adapter. Manganese owns font selection, the three binary
+oracle adapters and the raster comparison tests. Use the same checkout
+and admission limits for these checks.
+
+```sh
+export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie -C link-arg=-fuse-ld=mold -L native=/usr/local/lib/manganese/static-unwind"
+agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 3 -- \
+    env CARGO_BUILD_JOBS=3 RUSTC_WRAPPER=kache CARGO_TARGET_DIR="$TMPDIR/target" \
+    cargo test --locked --offline --target x86_64-unknown-linux-musl \
+    -p compositor -p raster-2d -p glyph-outlines -p glyph-masks -p shaping
+```
 
 ```sh
 export TMPDIR="$PWD/.work/tmp"

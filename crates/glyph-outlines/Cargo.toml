@@ -5,4 +5,4 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-skrifa = "=0.46.2"
+glyph-outlines.workspace = true

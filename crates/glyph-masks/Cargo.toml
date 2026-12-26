@@ -5,5 +5,5 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-glyph-outlines = { path = "../glyph-outlines" }
-raster-2d = { path = "../raster-2d" }
+glyph-outlines.workspace = true
+glyph-masks.workspace = true
