@@ -145,8 +145,13 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
 fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
     let (order, ordered) = mpsc::sync_channel(1);
     let server = LocalHttpServer::bind_handler(move |request: &Request| match request.target.as_str() {
-        "/menu" if request.method == "GET" => Response::ok("text/html", MENU),
+        "/menu" if request.method == "GET" => Response::ok("text/html", MENU)
+            .with_header("Set-Cookie", "order=tea; Path=/stock; HttpOnly; SameSite=Strict"),
         "/stock?item=tea" if request.method == "GET" => {
+            let mut cookies = request.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+            if !matches!(cookies.next(), Some((_, value)) if value == "order=tea") || cookies.next().is_some() {
+                return Response::not_found();
+            }
             let (reply, wait) = mpsc::sync_channel(1);
             if order.try_send(reply).is_err() { return Response::not_found(); }
             wait.recv_timeout(Duration::from_secs(8)).unwrap_or_else(|_| Response::not_found())

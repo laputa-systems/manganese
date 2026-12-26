@@ -160,6 +160,7 @@ impl CanonicalCookie {
     }
 }
 
+#[cfg(feature = "storage")]
 pub const fn validate_source_port(port: i64) -> i32 {
     if (port >= 0 && port <= 65535) || port == PORT_UNSPECIFIED as i64 { port as i32 } else { PORT_INVALID }
 }

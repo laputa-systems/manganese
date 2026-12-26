@@ -1,13 +1,17 @@
 //! A cookie jar over an HTTP client's response and request boundary.
 
+#[cfg(feature = "storage")]
 use std::path::Path;
 use std::time::SystemTime;
 
-use profile_cookies::{CanonicalCookie, ChromeTime, PartitionKey, SourceType, StoreConfig};
+use profile_cookies::{CanonicalCookie, ChromeTime, PartitionKey, SourceType};
+#[cfg(feature = "storage")]
+use profile_cookies::StoreConfig;
 use url_parser::Url;
 
 use crate::cookie::{AccessResult, ContextType, CookieOptions, create};
 use crate::jar::{Jar, PartitionCollection};
+#[cfg(feature = "storage")]
 use crate::store::PersistentStore;
 
 /// A `CookieMonster`-shaped jar over a `profile-cookies` store.
@@ -44,6 +48,7 @@ impl ResourceCookieContext {
     }
 }
 
+#[cfg(feature = "storage")]
 impl CookieJar {
     /// Opens the profile directory that holds `Cookies`, using the current wall clock.
     /// Returns `None` when the store cannot be created.
@@ -63,14 +68,21 @@ impl CookieJar {
     /// Returns `None` when the store cannot be created.
     pub fn open_at(directory: &Path, now: i64, config: StoreConfig) -> Option<Self> {
         let store = PersistentStore::at(directory, config)?;
-        let mut jar = Jar::new(Some(store), now);
+        let mut jar = Jar::from_open_store(store, Vec::new(), now);
         jar.reopen();
         Some(Self { jar })
     }
 
+    /// Discards the in-memory list and reloads the persistent store.
+    pub fn reopen(&mut self) -> usize {
+        self.jar.reopen()
+    }
+}
+
+impl CookieJar {
     /// Creates a private jar whose cookies live until this jar is dropped.
     pub fn in_memory() -> Self {
-        Self { jar: Jar::new(None, ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros()) }
+        Self { jar: Jar::in_memory(ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros()) }
     }
 
     pub fn now(&self) -> i64 {
@@ -85,7 +97,9 @@ impl CookieJar {
     /// Returns `None` when the URL or the line cannot be parsed into a cookie.
     pub fn set(&mut self, url: &str, line: &str, source: SourceType, partition: Option<PartitionKey>) -> Option<AccessResult> {
         let url = Url::parse(url).ok()?;
-        let cookie = create(&url, line, self.jar.now(), partition, source).cookie?;
+        let parsed = create(&url, line, self.jar.now(), partition, source);
+        let cookie = parsed.cookie?;
+        debug_assert!(parsed.status.is_include());
         Some(self.jar.set(cookie, &url, &first_party()))
     }
 
@@ -105,6 +119,22 @@ impl CookieJar {
         self.refresh_time();
         let key = PartitionKey { top_level_site: crate::cookie::schemeful_site(url), has_cross_site_ancestor: false };
         self.cookie_header_for_partition(url, &key)
+    }
+
+    /// Select HTTP cookies for a browser navigation or same-origin request and record access.
+    pub fn first_party_header(&mut self, url: &Url) -> String {
+        self.refresh_time();
+        let key = PartitionKey { top_level_site: crate::cookie::schemeful_site(url.as_str()), has_cross_site_ancestor: false };
+        let options = CookieOptions { update_access_time: true, ..first_party() };
+        let (included, _) = self.jar.get(url, &options, PartitionCollection::One(Some(key)));
+        self.jar.line(&included)
+    }
+
+    /// Evict expired cookies, then enforce domain and total limits in last-access order.
+    /// Domain eviction removes nonsecure cookies first.
+    pub fn enforce_limits(&mut self, per_domain: usize, total: usize) {
+        self.refresh_time();
+        self.jar.enforce_limits(per_domain, total);
     }
 
     /// Applies one Set-Cookie field at the top-level document response URL.
@@ -172,11 +202,6 @@ impl CookieJar {
     pub fn cookie_list(&mut self, url: &Url, options: &CookieOptions, partitions: PartitionCollection) -> crate::CookieList {
         self.refresh_time();
         self.jar.get(url, options, partitions)
-    }
-
-    /// Discards the in-memory list and reloads the persistent store.
-    pub fn reopen(&mut self) -> usize {
-        self.jar.reopen()
     }
 
     fn header(&mut self, url: &str, exclude_httponly: bool, partition: Option<&PartitionKey>) -> String {
@@ -268,5 +293,67 @@ mod resource_tests {
         assert_eq!(jar.resource_header(url, &ancestor), "p=ancestor; shared=1");
         let no_partition = ResourceCookieContext { same_site: ResourceSameSite::CrossSite, partition: None, partitioned_only: false };
         assert_eq!(jar.resource_header(url, &no_partition), "shared=1");
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use profile_cookies::SourceType::Http;
+
+    fn put(jar: &mut CookieJar, url: &str, line: &str) {
+        assert!(jar.set(url, line, Http, None).unwrap().status.is_include());
+        jar.advance(1_000);
+    }
+
+    #[test]
+    fn evict_expired_then_insecure_for_a_domain_then_oldest_overall() {
+        let mut jar = CookieJar::in_memory();
+        let url = "https://example.com/";
+        let other = "https://elsewhere.test/";
+        put(&mut jar, url, "secure=one; Secure");
+        put(&mut jar, url, "expired=one; Secure; Max-Age=1");
+        put(&mut jar, url, "old=two");
+        put(&mut jar, url, "new=three; Domain=example.com");
+        put(&mut jar, other, "other=four");
+        jar.advance(2_000_000);
+        jar.jar.enforce_limits(2, 3);
+        assert_eq!(jar.cookie_header(url), "secure=one; new=three");
+        assert_eq!(jar.cookie_header(other), "other=four");
+        jar.jar.enforce_limits(2, 2);
+        assert_eq!(jar.cookie_header(url), "new=three");
+        assert_eq!(jar.cookie_header(other), "other=four");
+        jar.enforce_limits(0, 0);
+        assert!(jar.cookies().is_empty());
+    }
+
+    #[test]
+    fn equal_path_and_time_keep_unpartitioned_then_partition_order() {
+        let mut jar = CookieJar::in_memory();
+        let url = Url::parse("https://embed.test/").unwrap();
+        for label in ["z", "a", "plain"] {
+            let partition = (label != "plain").then(|| PartitionKey {
+                top_level_site: format!("https://{label}.test"), has_cross_site_ancestor: true,
+            });
+            let line = format!("c={label}; Secure; Partitioned; Path=/");
+            assert!(jar.set(url.as_str(), &line, Http, partition).unwrap().status.is_include());
+        }
+        let (selected, _) = jar.cookie_list(&url, &first_party(), PartitionCollection::All);
+        assert_eq!(jar.jar.line(&selected), "c=plain; c=a; c=z");
+        assert_eq!(jar.first_party_header(&url), "c=plain");
+    }
+
+    #[test]
+    fn http_access_refreshes_only_selected_cookies_before_eviction() {
+        let mut jar = CookieJar::in_memory();
+        let url = "https://example.org/";
+        jar.advance(-120_000_000);
+        put(&mut jar, url, "a=one; HttpOnly; Path=/read");
+        put(&mut jar, url, "b=two; Path=/other");
+        assert_eq!(jar.first_party_header(&Url::parse("https://example.org/read").unwrap()), "a=one");
+        jar.enforce_limits(1, 10);
+        assert_eq!(jar.first_party_header(&Url::parse("https://example.org/read").unwrap()), "a=one");
+        assert!(jar.document_cookie("https://example.org/read").is_empty());
+        assert!(jar.navigation_header("https://example.org/other").is_empty());
     }
 }

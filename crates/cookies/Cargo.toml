@@ -10,8 +10,13 @@ path = "src/lib.rs"
 [[bin]]
 name = "cookies"
 path = "src/main.rs"
+required-features = ["storage"]
+
+[features]
+default = ["storage"]
+storage = ["profile-cookies/storage"]
 
 [dependencies]
 manganese-url = { path = "../url" }
-profile-cookies = { path = "../profile-cookies" }
+profile-cookies = { path = "../profile-cookies", default-features = false }
 url-parser = { package = "url", version = "=2.5.8" }

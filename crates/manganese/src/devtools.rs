@@ -51,7 +51,7 @@ impl Tab {
         if self.pending.is_some() || self.document.is_closed() { return Ok(()); }
         let Some((serial, reference)) = self.page.take_request()? else { return Ok(()); };
         let transfer = crate::network::xhr(events.clone(), self.frame.clone(), self.loader.clone(),
-            self.page.base().cloned(), reference);
+            self.page.network_document().cloned(), reference);
         self.pending = Some(Pending { serial, transfer: Box::pin(transfer) });
         Ok(())
     }
@@ -111,6 +111,7 @@ impl NavigationFailure {
 }
 
 struct Browser {
+    network: crate::network::Session,
     requests: Rc<NavigationReceiver>,
     tabs: Vec<Tab>,
     events: EventPublisher,
@@ -142,11 +143,12 @@ impl Browser {
                 return Err(NavigationFailure::Failed("Unsupported custom navigation headers".into()));
             }
             let mut nav = crate::network::Navigation::start(&self.events, frame, &loader);
-            let load = crate::network::document(requested, &mut nav, || target.closed()).map_err(|e| e.to_string())?;
+            let load = crate::network::document(&self.network, requested, &mut nav, || target.closed())
+                .map_err(|e| e.to_string())?;
             observation = Some(nav);
             let url = load.url.as_str().to_owned();
             let path = load.url.path().to_owned();
-            target.base = Some(load.url);
+            target.base = Some(self.network.bind(load.url));
             (url, path, load.body, load.chain)
         } else {
             (requested.into(), "/".into(), crate::resources::document(requested).map_err(str::to_owned)?, None)
@@ -263,6 +265,7 @@ pub fn serve(port: u16) -> io::Result<()> {
     let registry = Registry::new(Box::new(RandomIds), None, vec![initial]);
     let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry)?;
     let browser = Browser {
+        network: crate::network::Session::new(),
         requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
         nodes: inspector::NodeIds::default(),
     };

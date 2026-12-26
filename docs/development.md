@@ -212,7 +212,8 @@ The Rust crawler attaches to the browser's local WebSocket with passive
 instrumentation. It waits for document readiness on ten local menu
 tabs and verifies the document bytes in each. The crawler calls
 `human_click` on the first tab. Its click listener changes the display
-and requests stock. The server holds the reply until the crawler
+and requests stock. The server requires the menu's path-scoped HttpOnly
+cookie on this request. It holds the reply until the crawler
 captures the pending order and checks another tab. After release the
 crawler verifies the XHR bytes and the change made by the load
 handler's microtask. Each capture checks script state, one live click
@@ -247,8 +248,9 @@ text. The browser resolves the URL and requires the document origin on
 every hop. HTTP errors such as 404 reach `onload` with their status.
 A failed transfer invokes `onerror` with status zero. Other commands can
 inspect the page during the transfer. Each tab starts one transfer at a
-time. `abort()` suppresses delivery but an active transfer still drains
-or times out before the next one starts. Replacing or closing the tab
+time. `abort()` suppresses script delivery but an active transfer can
+still set cookies and drains or times out before the next one starts.
+Replacing or closing the tab
 cancels the transfer and reaps its worker. A one-shot command rejects a
 page that still has a pending request.
 
@@ -265,6 +267,21 @@ or fulfill it on the owning session. Include a supported Content-Type
 when fulfilling a document. Authentication challenges, parser
 resource events, subresource interception, request overrides and
 response-stage interception remain open.
+
+The browser shares a private in-memory cookie jar across its tabs.
+It selects first-party cookies after the URL and origin checks on
+each hop. Only the selected field crosses to the network worker.
+The browser applies individual Set-Cookie fields on accepted responses,
+including redirects and fulfilled documents. These fields stay out of
+the ordinary request and response events. An oversized field set
+(over 128 lines) or outbound Cookie value (over 64 KiB) fails the
+transfer. The jar keeps at most 180 entries per domain and 3000
+overall. [Eviction](https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.7)
+removes expired cookies first, then favors secure entries within a
+domain and recent access within each group. Exit drops the jar.
+The native target builds the canonical cookie types and jar without
+the optional `storage` feature. Existing profile users retain the
+default disk store.
 
 The browser checks the [Fetch port list](https://fetch.spec.whatwg.org/#port-blocking),
 redirects, origin, response policy and type. It resolves a name and
@@ -295,7 +312,7 @@ and headers. Use an unencoded body with `Fetch.fulfillRequest`.
 The browser rejects credentials in URLs, secure-to-insecure redirects,
 cross-origin subresources and unsupported policy headers, including
 CSP and cross-origin isolation. Connection reuse, simultaneous HTTP/2
-streams, cookies, cache, SOCKS5 and the browser security review remain
+streams, durable cookies, cookie APIs, cache, SOCKS5 and security review remain
 open. Reproduce the loopback checks with `make native-test` under the
 same admission limits as above. The filtered TLS test worker trusts
 a fixture root at a fixed time. Neither override is available to the

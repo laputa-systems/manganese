@@ -2,10 +2,10 @@ use profile_cookies::{CanonicalCookie, ChromeTime, PartitionKey};
 use url_parser::Url;
 
 use crate::cookie::{
-    AccessResult, CookieOptions, DEFAULT_COOKIEABLE_SCHEMES, build_cookie_line, describe, get_key, include_for_request_url,
-    is_equivalent_for_secure_cookie_matching, is_expired, is_persistent, is_set_permitted_in_context, ref_unique_key,
+    AccessResult, CookieOptions, DEFAULT_COOKIEABLE_SCHEMES, build_cookie_line, get_key, include_for_request_url,
+    is_equivalent, is_equivalent_for_secure_cookie_matching, is_expired, is_persistent, is_set_permitted_in_context,
 };
-use crate::status::{InclusionStatus, exclusion, warning};
+use crate::status::{exclusion, warning};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartitionCollection {
@@ -21,10 +21,11 @@ pub struct Jar {
 }
 
 impl Jar {
-    pub fn new(store: Option<crate::store::PersistentStore>, now: i64) -> Self {
-        Self { cookies: Vec::new(), store: store.map(crate::store::Persistence::Local), now }
+    pub(crate) fn in_memory(now: i64) -> Self {
+        Self { cookies: Vec::new(), store: None, now }
     }
 
+    #[cfg(feature = "storage")]
     pub(crate) fn from_open_store(store: crate::store::PersistentStore, cookies: Vec<CanonicalCookie>, now: i64) -> Self {
         Self { cookies, store: Some(crate::store::Persistence::Local(store)), now }
     }
@@ -50,20 +51,42 @@ impl Jar {
     }
 
     fn garbage_collect_expired(&mut self, current: i64) {
-        let mut removed = Vec::new();
-        self.cookies.retain(|cookie| {
-            if is_expired(cookie, current) {
-                removed.push(cookie.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for cookie in removed {
-            if let Some(store) = &mut self.store && is_persistent(&cookie) {
-                store.delete(&cookie);
+        self.delete_matching(usize::MAX, |cookie| is_expired(cookie, current));
+    }
+
+    pub(crate) fn enforce_limits(&mut self, per_domain: usize, total: usize) {
+        self.garbage_collect_expired(self.now);
+        let mut remaining = self.cookies.len();
+        if remaining <= per_domain.min(total) { return; }
+        let mut counts = std::collections::BTreeMap::new();
+        let mut order = Vec::with_capacity(remaining);
+        for (i, cookie) in self.cookies.iter().enumerate() {
+            let domain = cookie.domain.trim_start_matches('.');
+            *counts.entry(domain).or_insert(0usize) += 1;
+            order.push((cookie.secure, cookie.last_access, i, domain));
+        }
+        let mut evicted = vec![false; remaining];
+        order.sort_unstable();
+        for &(_, _, i, domain) in &order {
+            let count = counts.get_mut(domain).expect("counted every cookie");
+            if *count > per_domain {
+                *count -= 1;
+                remaining -= 1;
+                evicted[i] = true;
             }
         }
+        if remaining > total {
+            order.sort_unstable_by_key(|&(_, access, i, _)| (access, i));
+            for (_, _, i, _) in order {
+                if remaining <= total { break; }
+                if !evicted[i] {
+                    remaining -= 1;
+                    evicted[i] = true;
+                }
+            }
+        }
+        let mut selected = evicted.into_iter();
+        self.delete_matching(usize::MAX, |_| selected.next().expect("one decision per cookie"));
     }
 
     pub fn all(&mut self, current: i64) -> Vec<CanonicalCookie> {
@@ -115,29 +138,19 @@ impl Jar {
         cookie.creation = creation;
         let already_expired = is_expired(&cookie, creation.windows_epoch_micros());
 
-        let key = self.key(&cookie);
-        let partition_present = cookie.partition_key.as_ref().is_none_or(|partition| {
-            self.cookies.iter().any(|existing| existing.partition_key.as_ref() == Some(partition))
-        });
         let mut creation_to_inherit: Option<ChromeTime> = None;
         let mut deletion_candidate: Option<usize> = None;
-        if partition_present {
-            for (index, existing) in self.cookies.iter().enumerate() {
-                if self.key(existing) != key {
-                    continue;
-                }
-                if existing.partition_key != cookie.partition_key {
-                    continue;
-                }
-                if existing.secure && !access.allowed_to_access_secure_cookies && is_equivalent_for_secure_cookie_matching(&cookie, existing) {
-                    access.status.add_exclusion(exclusion::OVERWRITE_SECURE);
-                }
-                if ref_unique_key(&cookie) == ref_unique_key(existing) {
-                    if options.exclude_httponly && existing.http_only {
-                        access.status.add_exclusion(exclusion::OVERWRITE_HTTP_ONLY);
-                    } else {
-                        deletion_candidate = Some(index);
-                    }
+        for (index, existing) in self.cookies.iter().enumerate() {
+            if existing.name != cookie.name || existing.partition_key != cookie.partition_key { continue; }
+            if existing.secure && !access.allowed_to_access_secure_cookies && self.key(&cookie) == self.key(existing)
+                && is_equivalent_for_secure_cookie_matching(&cookie, existing) {
+                access.status.add_exclusion(exclusion::OVERWRITE_SECURE);
+            }
+            if is_equivalent(&cookie, existing) {
+                if options.exclude_httponly && existing.http_only {
+                    access.status.add_exclusion(exclusion::OVERWRITE_HTTP_ONLY);
+                } else {
+                    deletion_candidate = Some(index);
                 }
             }
         }
@@ -172,56 +185,29 @@ impl Jar {
         let current = self.now();
         let Some(host) = url.host_str() else { return (Vec::new(), Vec::new()) };
         let key = get_key(host);
-        let mut expired = Vec::new();
+        let mut candidates = Vec::new();
         self.cookies.retain(|cookie| {
-            if get_key(&cookie.domain) != key {
-                return true;
-            }
-            let selected = if cookie.partition_key.is_some() {
+            if cookie.partition_key.is_some() {
                 match &collection {
-                    PartitionCollection::Empty => false,
-                    PartitionCollection::All => true,
-                    PartitionCollection::One(partition) => cookie.partition_key.as_ref() == partition.as_ref(),
+                    PartitionCollection::Empty => return true,
+                    PartitionCollection::One(partition) if *partition != cookie.partition_key => return true,
+                    _ => {}
                 }
-            } else {
-                true
-            };
-            if selected && is_expired(cookie, current) {
-                expired.push(cookie.clone());
-                false
-            } else {
-                true
             }
+            if get_key(&cookie.domain) != key { return true; }
+            if is_expired(cookie, current) {
+                if let Some(store) = &mut self.store && is_persistent(cookie) { store.delete(cookie); }
+                return false;
+            }
+            candidates.push(cookie.clone());
+            true
         });
-        for cookie in expired {
-            if let Some(store) = &mut self.store && is_persistent(&cookie) {
-                store.delete(&cookie);
-            }
-        }
-        let mut candidates: Vec<CanonicalCookie> = self
-            .ordered()
-            .into_iter()
-            .filter(|cookie| {
-                if self.key(cookie) != key {
-                    return false;
-                }
-                if cookie.partition_key.is_some() {
-                    match &collection {
-                        PartitionCollection::Empty => false,
-                        PartitionCollection::All => true,
-                        PartitionCollection::One(partition) => cookie.partition_key.as_ref() == partition.as_ref(),
-                    }
-                } else {
-                    true
-                }
-            })
-            .collect();
-        candidates.sort_by(compare_cookies);
+        candidates.sort_by(|a, b| compare_cookies(a, b).then_with(|| a.partition_key.cmp(&b.partition_key)));
 
         let mut results: Vec<(CanonicalCookie, AccessResult)> = Vec::new();
         let mut origin_cookie_names = std::collections::BTreeSet::new();
-        for cookie in &candidates {
-            let access = include_for_request_url(cookie, url, options, current);
+        for cookie in candidates {
+            let access = include_for_request_url(&cookie, url, options, current);
             let mut status_copy = access.status;
             status_copy.remove_exclusion(exclusion::NOT_ON_PATH);
             let exclusion_or_warning = !status_copy.is_include()
@@ -230,7 +216,7 @@ impl Jar {
             if !exclusion_or_warning && !cookie.domain.starts_with('.') {
                 origin_cookie_names.insert(cookie.name.clone());
             }
-            results.push((cookie.clone(), access));
+            results.push((cookie, access));
         }
         let mut included = Vec::new();
         let mut excluded = Vec::new();
@@ -247,7 +233,7 @@ impl Jar {
             }
             if options.update_access_time && current.saturating_sub(cookie.last_access.windows_epoch_micros()) >= 60_000_000 {
                 cookie.last_access = ChromeTime::from_windows_epoch_micros(current);
-                if let Some(existing) = self.cookies.iter_mut().find(|existing| ref_unique_key(existing) == ref_unique_key(&cookie)) {
+                if let Some(existing) = self.cookies.iter_mut().find(|existing| is_equivalent(existing, &cookie)) {
                     existing.last_access = cookie.last_access;
                     let updated = existing.clone();
                     if let Some(store) = &mut self.store && is_persistent(&updated) {
@@ -265,6 +251,7 @@ impl Jar {
         build_cookie_line(&cookies)
     }
 
+    #[cfg(feature = "storage")]
     pub fn delete(&mut self, name: &str, domain: &str, path: &str, _port: i32, _scheme: i32, value: &str, partition: Option<&PartitionKey>) -> u32 {
         let found = self.cookies.iter().position(|cookie| {
             cookie.name == name
@@ -285,6 +272,7 @@ impl Jar {
         }
     }
 
+    #[cfg(feature = "storage")]
     pub fn delete_all(&mut self) -> u32 {
         let removed = std::mem::take(&mut self.cookies);
         let count = removed.len() as u32;
@@ -307,6 +295,7 @@ impl Jar {
         removed
     }
 
+    #[cfg(feature = "storage")]
     pub fn reopen(&mut self) -> usize {
         let loaded = self.store.as_mut().map(|store| store.reopen()).unwrap_or_default();
         self.cookies = loaded;
@@ -320,17 +309,4 @@ fn compare_cookies(a: &CanonicalCookie, b: &CanonicalCookie) -> std::cmp::Orderi
         return path_length;
     }
     a.creation.windows_epoch_micros().cmp(&b.creation.windows_epoch_micros())
-}
-
-pub fn describe_all(cookies: &[CanonicalCookie]) -> String {
-    let mut out = String::new();
-    for cookie in cookies {
-        out.push_str(&describe(cookie));
-        out.push('\n');
-    }
-    out
-}
-
-pub fn empty_status() -> InclusionStatus {
-    InclusionStatus::default()
 }

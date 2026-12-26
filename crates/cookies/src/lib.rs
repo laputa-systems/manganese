@@ -4,6 +4,7 @@ mod client;
 mod cookie;
 mod jar;
 mod parsed;
+#[cfg(feature = "storage")]
 mod session;
 mod status;
 mod store;
@@ -23,6 +24,7 @@ pub use staged::{PendingCookieOperation, StagedCookieError, StagedCookieJar};
 pub use status::InclusionStatus;
 #[doc(inline)]
 pub use store::CookieChange;
+#[cfg(feature = "storage")]
 #[doc(inline)]
 pub use session::Session;
 

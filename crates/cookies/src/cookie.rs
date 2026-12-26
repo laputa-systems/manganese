@@ -118,6 +118,7 @@ pub struct CreateResult {
     pub status: InclusionStatus,
 }
 
+#[cfg(feature = "storage")]
 pub fn describe(cookie: &CanonicalCookie) -> String {
     let mut out = String::new();
     out.push_str(&format!("name={}", hex(cookie.name.as_bytes())));
@@ -146,6 +147,7 @@ pub fn describe(cookie: &CanonicalCookie) -> String {
     out
 }
 
+#[cfg(feature = "storage")]
 fn db_same_site_numeric(same_site: DbSameSite) -> i32 {
     match same_site {
         DbSameSite::Unspecified => -1,
@@ -155,6 +157,7 @@ fn db_same_site_numeric(same_site: DbSameSite) -> i32 {
     }
 }
 
+#[cfg(feature = "storage")]
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -182,6 +185,7 @@ fn db_priority(priority: Priority) -> DbPriority {
     }
 }
 
+#[cfg(feature = "storage")]
 pub fn source_type(value: u8) -> SourceType {
     match value {
         1 => SourceType::Http,
@@ -951,12 +955,8 @@ pub fn get_key(domain: &str) -> String {
     if effective.is_empty() { cookie_domain_as_host(domain) } else { cookie_domain_as_host(&effective) }
 }
 
-pub fn ref_unique_key(cookie: &CanonicalCookie) -> (Option<PartitionKey>, String, String, String) {
-    (cookie.partition_key.clone(), cookie.name.clone(), cookie.domain.clone(), cookie.path.clone())
-}
-
 pub fn is_equivalent(a: &CanonicalCookie, b: &CanonicalCookie) -> bool {
-    ref_unique_key(a) == ref_unique_key(b)
+    a.partition_key == b.partition_key && a.name == b.name && a.domain == b.domain && a.path == b.path
 }
 
 pub fn is_equivalent_for_secure_cookie_matching(new_cookie: &CanonicalCookie, secure_cookie: &CanonicalCookie) -> bool {

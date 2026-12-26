@@ -16,7 +16,7 @@ pub struct Target {
     pub browser: Rc<NavigationReceiver>,
     pub tab: TargetLifetime,
     pub loading: Option<NavigationStop>,
-    pub base: Option<url_parser::Url>,
+    pub base: Option<crate::network::Document>,
 }
 
 impl Target {
@@ -99,8 +99,12 @@ impl Page {
         if let Some(target) = &mut self.process.target { target.loading = None; }
     }
 
-    pub fn base(&self) -> Option<&url_parser::Url> {
+    pub fn network_document(&self) -> Option<&crate::network::Document> {
         self.process.target.as_ref()?.base.as_ref()
+    }
+
+    pub fn base(&self) -> Option<&url_parser::Url> {
+        Some(&self.network_document()?.url)
     }
 
     pub fn load(path: String, html: &[u8], target: Option<Target>, scripts: &[String]) -> io::Result<(Self, String)> {

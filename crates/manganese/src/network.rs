@@ -1,5 +1,6 @@
 mod h2;
 mod navigation;
+mod session;
 mod transport;
 mod wire;
 
@@ -16,10 +17,18 @@ use crate::child::{Role, Worker};
 use crate::interrupt;
 
 pub use navigation::Navigation;
+pub use session::{Document, Session};
 pub use transport::run;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind { Document, Script, Style, Xhr }
+
+#[derive(Clone, Copy)]
+struct Fetch<'a> {
+    kind: Kind,
+    source: Option<&'a Url>,
+    session: &'a Session,
+}
 
 impl Kind {
     fn limit(self) -> usize {
@@ -83,20 +92,22 @@ async fn connect(url: &RequestUrl, deadline: Instant, closed: &impl Fn() -> bool
 }
 
 async fn attempt(
-    url: &Url, kind: Kind, source: Option<&Url>, deadline: Instant, closed: &impl Fn() -> bool,
+    url: &Url, fetch: Fetch<'_>, deadline: Instant, closed: &impl Fn() -> bool,
     navigation: Option<&mut Navigation<'_>>,
 ) -> io::Result<Response> {
+    let Fetch { kind, source, session } = fetch;
     let parsed = policy(url, source)?;
     checkpoint(deadline, closed)?;
     if let Some(nav) = navigation && let Some(response) = nav.intercept(url, &parsed).await? {
         return Ok(response);
     }
     checkpoint(deadline, closed)?;
+    let cookie = session.header(url)?;
     let stream = connect(&parsed, deadline, closed).await?;
     checkpoint(deadline, closed)?;
     let worker = Worker::spawn(Role::Network(stream))?;
     let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
-    let request = Request { kind, url: url.as_str().to_owned(), referer };
+    let request = Request { kind, url: url.as_str().to_owned(), referer, cookie };
     let response = {
         let socket = smol::Async::new_nonblocking(&worker.socket)?;
         socket.write_with(|fd| wire::start(fd, &request)).await?;
@@ -161,7 +172,7 @@ pub struct Load {
 }
 
 async fn load(
-    url: Url, kind: Kind, source: Option<&Url>, deadline: Instant, closed: impl Fn() -> bool,
+    url: Url, fetch: Fetch<'_>, deadline: Instant, closed: impl Fn() -> bool,
     navigation: Option<&mut Navigation<'_>>,
 ) -> io::Result<Load> {
     let canceled = async {
@@ -170,19 +181,20 @@ async fn load(
             smol::Timer::after(Duration::from_millis(25)).await;
         }
     };
-    smol::future::or(redirects(url, kind, source, deadline, &closed, navigation), canceled).await
+    smol::future::or(redirects(url, fetch, deadline, &closed, navigation), canceled).await
 }
 
 async fn redirects(
-    mut url: Url, kind: Kind, source: Option<&Url>, deadline: Instant, closed: &impl Fn() -> bool,
+    mut url: Url, fetch: Fetch<'_>, deadline: Instant, closed: &impl Fn() -> bool,
     mut navigation: Option<&mut Navigation<'_>>,
 ) -> io::Result<Load> {
     for _ in 0..=16 {
-        let response = attempt(&url, kind, source, deadline, closed, navigation.as_deref_mut()).await?;
+        let response = attempt(&url, fetch, deadline, closed, navigation.as_deref_mut()).await?;
         checkpoint(deadline, closed)?;
-        delivery(&response.head, kind)?;
+        delivery(&response.head, fetch.kind)?;
         if !http1::redirect::is_redirect_status(response.head.response_code()) {
             str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
+            fetch.session.receive(&url, &response.head)?;
             if let Some(nav) = navigation { nav.received(&url, &response); }
             return Ok(Load {
                 url, status: u16::try_from(response.head.response_code()).map_err(|_| io::ErrorKind::InvalidData)?,
@@ -190,7 +202,6 @@ async fn redirects(
                 chain: (!response.certificates.is_empty()).then_some(response.certificates),
             });
         }
-        if let Some(nav) = navigation.as_deref_mut() { nav.received(&url, &response); }
         let mut locations = response.head.enumerate_header(b"Location");
         let location = locations.next().filter(|value| !value.is_empty()).ok_or(io::ErrorKind::InvalidData)?;
         if locations.next().is_some() { return Err(io::ErrorKind::InvalidData.into()); }
@@ -199,40 +210,45 @@ async fn redirects(
         if url.scheme() == "https" && next.scheme() != "https" {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "net::ERR_UNSAFE_REDIRECT"));
         }
+        fetch.session.receive(&url, &response.head)?;
+        if let Some(nav) = navigation.as_deref_mut() { nav.received(&url, &response); }
         url = next;
     }
     Err(io::Error::other("net::ERR_TOO_MANY_REDIRECTS"))
 }
 
-pub fn document(url: &str, navigation: &mut Navigation<'_>, closed: impl Fn() -> bool) -> io::Result<Load> {
+pub fn document(session: &Session, url: &str, navigation: &mut Navigation<'_>, closed: impl Fn() -> bool) -> io::Result<Load> {
     let parsed = Url::parse(url).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "net::ERR_INVALID_URL"))?;
-    smol::block_on(load(parsed, Kind::Document, None, Instant::now() + Duration::from_secs(15), closed, Some(navigation)))
+    let fetch = Fetch { kind: Kind::Document, source: None, session };
+    smol::block_on(load(parsed, fetch, Instant::now() + Duration::from_secs(15), closed, Some(navigation)))
         .inspect_err(|error| navigation.failed(error))
 }
 
 pub async fn xhr(
-    events: devtools_endpoint::endpoint::EventPublisher, frame: String, loader: String, base: Option<Url>, reference: String,
+    events: devtools_endpoint::endpoint::EventPublisher, frame: String, loader: String, base: Option<Document>, reference: String,
 ) -> io::Result<Load> {
     use devtools_endpoint::registry::{IdSource, RandomIds};
 
-    let base = base.ok_or(io::ErrorKind::PermissionDenied)?;
+    let Document { url: base, session } = base.ok_or(io::ErrorKind::PermissionDenied)?;
     let url = base.join(&reference).map_err(|_| io::ErrorKind::InvalidInput)?;
     let id = RandomIds.target_id();
     let mut observation = Navigation::xhr(&events, &frame, &loader, &id, &base);
     let deadline = Instant::now() + Duration::from_secs(15);
-    load(url, Kind::Xhr, Some(&base), deadline, || false, Some(&mut observation)).await
+    let fetch = Fetch { kind: Kind::Xhr, source: Some(&base), session: &session };
+    load(url, fetch, deadline, || false, Some(&mut observation)).await
         .inspect_err(|error| observation.failed(error))
 }
 
 pub fn resource(
-    base: &Url, reference: &str, destination: web_protocol::Destination, deadline: Instant, closed: impl Fn() -> bool,
+    base: &Document, reference: &str, destination: web_protocol::Destination, deadline: Instant, closed: impl Fn() -> bool,
 ) -> io::Result<(String, Vec<u8>)> {
     let kind = match destination {
         web_protocol::Destination::ClassicScript => Kind::Script,
         web_protocol::Destination::Style => Kind::Style,
     };
-    let url = base.join(reference).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let resource = smol::block_on(load(url, kind, Some(base), deadline, closed, None))?;
+    let url = base.url.join(reference).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let fetch = Fetch { kind, source: Some(&base.url), session: &base.session };
+    let resource = smol::block_on(load(url, fetch, deadline, closed, None))?;
     Ok((resource.url.path().into(), resource.body))
 }
 
@@ -240,6 +256,7 @@ struct Request {
     kind: Kind,
     url: String,
     referer: String,
+    cookie: String,
 }
 
 struct Response {

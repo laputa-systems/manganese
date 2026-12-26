@@ -1,11 +1,9 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use profile_cookies::CanonicalCookie;
 
-use profile_cookies::{CanonicalCookie, CookieCrypto, CookieStore, SessionCookies, StoreConfig};
-
-static NEXT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "storage")]
+mod local;
+#[cfg(feature = "storage")]
+pub(crate) use local::PersistentStore;
 
 const MAX_JOURNAL_CHANGES: usize = 1024;
 const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
@@ -27,6 +25,7 @@ impl std::fmt::Debug for CookieChange {
     }
 }
 
+#[cfg(feature = "storage")]
 impl CookieChange {
     /// Borrows this change for an atomic profile-store transaction.
     pub fn as_mutation(&self) -> profile_cookies::CookieMutation<'_> {
@@ -39,15 +38,21 @@ impl CookieChange {
 }
 
 pub(crate) enum Persistence {
+    #[cfg(feature = "storage")]
     Local(PersistentStore),
-    Journal { changes: Vec<CookieChange>, bytes: usize, overflow: bool },
+    Journal(Journal),
 }
 
-impl Persistence {
-    pub(crate) fn journal() -> Self { Self::Journal { changes: Vec::new(), bytes: 0, overflow: false } }
+#[derive(Default)]
+pub(crate) struct Journal {
+    changes: Vec<CookieChange>,
+    bytes: usize,
+    overflow: bool,
+}
 
+impl Journal {
     fn record(&mut self, cookie: &CanonicalCookie, change: fn(CanonicalCookie) -> CookieChange) {
-        let Self::Journal { changes, bytes, overflow } = self else { unreachable!("journal operation") };
+        let Self { changes, bytes, overflow } = self;
         let length = cookie.name.len().checked_add(cookie.value.len()).and_then(|n| n.checked_add(cookie.domain.len()))
             .and_then(|n| n.checked_add(cookie.path.len())).and_then(|n| n.checked_add(cookie.partition_key.as_ref().map_or(0, |key| key.top_level_site.len())))
             .and_then(|n| n.checked_add(256)).and_then(|n| bytes.checked_add(n));
@@ -58,113 +63,47 @@ impl Persistence {
         *bytes = length;
         changes.push(change(cookie.clone()));
     }
+}
+
+impl Persistence {
+    pub(crate) fn journal() -> Self { Self::Journal(Journal::default()) }
 
     pub(crate) fn add(&mut self, cookie: &CanonicalCookie) {
-        match self { Self::Local(store) => store.add(cookie), Self::Journal { .. } => self.record(cookie, CookieChange::Add) }
+        match self {
+            #[cfg(feature = "storage")]
+            Self::Local(store) => store.add(cookie),
+            Self::Journal(journal) => journal.record(cookie, CookieChange::Add),
+        }
     }
+
     pub(crate) fn delete(&mut self, cookie: &CanonicalCookie) {
-        match self { Self::Local(store) => store.delete(cookie), Self::Journal { .. } => self.record(cookie, CookieChange::Delete) }
+        match self {
+            #[cfg(feature = "storage")]
+            Self::Local(store) => store.delete(cookie),
+            Self::Journal(journal) => journal.record(cookie, CookieChange::Delete),
+        }
     }
+
     pub(crate) fn update_access(&mut self, cookie: &CanonicalCookie) {
-        match self { Self::Local(store) => store.update_access(cookie), Self::Journal { .. } => self.record(cookie, CookieChange::UpdateAccess) }
+        match self {
+            #[cfg(feature = "storage")]
+            Self::Local(store) => store.update_access(cookie),
+            Self::Journal(journal) => journal.record(cookie, CookieChange::UpdateAccess),
+        }
     }
+
+    #[cfg(feature = "storage")]
     pub(crate) fn reopen(&mut self) -> Vec<CanonicalCookie> {
-        match self { Self::Local(store) => store.reopen(), Self::Journal { .. } => Vec::new() }
+        match self { Self::Local(store) => store.reopen(), Self::Journal(_) => Vec::new() }
     }
+
     pub(crate) fn take_changes(&mut self) -> Option<Vec<CookieChange>> {
-        let Self::Journal { changes, bytes, overflow } = self else { return None };
-        if *overflow { return None; }
-        *bytes = 0;
-        Some(std::mem::take(changes))
-    }
-}
-
-pub struct PersistentStore {
-    directory: PathBuf,
-    store: Option<CookieStore>,
-    config: StoreConfig,
-    owned: bool,
-}
-
-impl PersistentStore {
-    pub fn open() -> Option<Self> {
-        let base = std::env::var_os("GOLDENS_SCRATCH")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("TMPDIR").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(".work/tmp"));
-        let base = if base.is_absolute() { base } else { std::env::current_dir().ok()?.join(base) };
-        let directory = base.join(format!(
-            "manganese-cookies-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&directory).ok()?;
-        Self::scratch_at(&directory, StoreConfig::new(SessionCookies::Restore, Some(CookieCrypto::posix())))
-    }
-
-    pub fn at(directory: &Path, config: StoreConfig) -> Option<Self> {
-        Self::open_at(directory, config, false)
-    }
-
-    pub(crate) fn at_until(directory: &Path, config: StoreConfig, deadline: Instant) -> Option<(Self, Vec<CanonicalCookie>)> {
-        let (store, loaded) = CookieStore::open_and_load_until(&database(directory), config.clone(), deadline).ok()?;
-        Some((Self { directory: directory.to_path_buf(), store: Some(store), config, owned: false }, loaded.cookies))
-    }
-
-    fn scratch_at(directory: &Path, config: StoreConfig) -> Option<Self> {
-        Self::open_at(directory, config, true)
-    }
-
-    fn open_at(directory: &Path, config: StoreConfig, owned: bool) -> Option<Self> {
-        fs::create_dir_all(directory).ok()?;
-        let store = CookieStore::open(&database(directory), config.clone()).ok()?;
-        Some(Self { directory: directory.to_path_buf(), store: Some(store), config, owned })
-    }
-    pub fn add(&mut self, cookie: &CanonicalCookie) {
-        if let Some(store) = self.store.as_mut() {
-            let _ = store.add(cookie);
-            let _ = store.flush();
+        match self {
+            Self::Journal(journal) if !journal.overflow => {
+                journal.bytes = 0;
+                Some(std::mem::take(&mut journal.changes))
+            }
+            _ => None,
         }
     }
-
-    pub fn update_access(&mut self, cookie: &CanonicalCookie) {
-        if let Some(store) = self.store.as_mut() {
-            let _ = store.update_access_time(cookie);
-            let _ = store.flush();
-        }
-    }
-
-    pub fn delete(&mut self, cookie: &CanonicalCookie) {
-        if let Some(store) = self.store.as_mut() {
-            let _ = store.delete(cookie);
-            let _ = store.flush();
-        }
-    }
-
-    pub fn reopen(&mut self) -> Vec<CanonicalCookie> {
-        if let Some(store) = self.store.take() {
-            let _ = store.close();
-        }
-        let Ok(mut store) = CookieStore::open(&database(&self.directory), self.config.clone()) else {
-            return Vec::new();
-        };
-        let loaded = store.load().map(|loaded| loaded.cookies).unwrap_or_default();
-        self.store = Some(store);
-        loaded
-    }
-}
-
-impl Drop for PersistentStore {
-    fn drop(&mut self) {
-        if let Some(store) = self.store.take() {
-            let _ = store.close();
-        }
-        if self.owned {
-            let _ = fs::remove_dir_all(&self.directory);
-        }
-    }
-}
-
-fn database(directory: &Path) -> PathBuf {
-    directory.join("Cookies")
 }

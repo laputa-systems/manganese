@@ -139,6 +139,7 @@ fn negotiate_verified_https() {
             .env_clear().env(CHILD, "1").spawn().unwrap());
         wire::start(&control, &Request {
             kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
+            cookie: String::new(),
         }).unwrap();
         let pid = pidfd_open(Pid::from_raw(worker.0.id() as i32).unwrap(), PidfdFlags::empty()).unwrap();
         let encoded_len = origin(peer, case);

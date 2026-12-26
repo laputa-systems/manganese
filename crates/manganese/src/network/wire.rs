@@ -12,8 +12,10 @@ pub(super) const HEAD: usize = 256 << 10;
 const CERTIFICATES: usize = 1 << 20;
 const CHAIN: usize = 32;
 pub(super) const MAX_REPLY: usize = MAX_RESOURCE + HEAD + CERTIFICATES + 16;
-const REQUEST: usize = MAX_PATH * 2 + 8;
-const VERSION: &[u8; 3] = b"MN\x02";
+pub(super) const COOKIE: usize = 64 << 10;
+const REQUEST: usize = MAX_PATH * 2 + COOKIE + 12;
+const REQUEST_TAG: u8 = 0x80;
+const VERSION: &[u8; 3] = b"MN\x03";
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid network message") }
 
@@ -47,16 +49,21 @@ fn take<'a>(cursor: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
 }
 
 pub(super) fn start(socket: &impl AsFd, request: &Request) -> io::Result<()> {
+    if request.url.len() > MAX_PATH || request.referer.len() > MAX_PATH
+        || request.cookie.len() > COOKIE || !is_valid_header_value(request.cookie.as_bytes()) {
+        return Err(invalid());
+    }
     let mut data = Vec::new();
     put(&mut data, request.url.as_bytes())?;
     put(&mut data, request.referer.as_bytes())?;
-    if data.len() > REQUEST { return Err(invalid()); }
-    send(socket, match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4 }, &data)
+    put(&mut data, request.cookie.as_bytes())?;
+    let code = match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4 };
+    send(socket, REQUEST_TAG | code, &data)
 }
 
 pub(super) fn request(socket: &impl AsFd) -> io::Result<Request> {
     let (code, data) = receive(socket, REQUEST)?;
-    let kind = match code {
+    let kind = match code ^ REQUEST_TAG {
         1 => Kind::Document,
         2 => Kind::Script,
         3 => Kind::Style,
@@ -66,8 +73,11 @@ pub(super) fn request(socket: &impl AsFd) -> io::Result<Request> {
     let mut fields = data.as_slice();
     let url = str::from_utf8(take(&mut fields, MAX_PATH)?).map_err(|_| invalid())?.to_owned();
     let referer = str::from_utf8(take(&mut fields, MAX_PATH)?).map_err(|_| invalid())?.to_owned();
-    if !fields.is_empty() || !is_valid_header_value(referer.as_bytes()) { return Err(invalid()); }
-    Ok(Request { kind, url, referer })
+    let cookie = str::from_utf8(take(&mut fields, COOKIE)?).map_err(|_| invalid())?.to_owned();
+    if !fields.is_empty() || !is_valid_header_value(referer.as_bytes()) || !is_valid_header_value(cookie.as_bytes()) {
+        return Err(invalid());
+    }
+    Ok(Request { kind, url, referer, cookie })
 }
 
 fn headers(head: &HttpResponseHeaders) -> io::Result<Vec<u8>> {
@@ -166,6 +176,34 @@ mod tests {
 
     fn sockets() -> (OwnedFd, OwnedFd) {
         socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap()
+    }
+
+    #[test]
+    fn request_binds_a_single_bounded_cookie_field() {
+        let (a, b) = sockets();
+        let mut outgoing = Request {
+            kind: Kind::Xhr, url: "https://example.test/stock".into(),
+            referer: "https://example.test/menu".into(), cookie: "x".repeat(COOKIE),
+        };
+        start(&a, &outgoing).unwrap();
+        let decoded = request(&b).unwrap();
+        assert_eq!(decoded.kind, outgoing.kind);
+        assert_eq!(decoded.cookie, outgoing.cookie);
+        assert_eq!(decoded.referer, outgoing.referer);
+        start(&a, &outgoing).unwrap();
+        assert!(response(&b, Kind::Xhr, false).is_err());
+        for field in [vec![b'a'; COOKIE + 1], b"x=y\r\nInjected: foo".to_vec(), vec![0], vec![255]] {
+            let mut data = Vec::new();
+            put(&mut data, outgoing.url.as_bytes()).unwrap();
+            put(&mut data, outgoing.referer.as_bytes()).unwrap();
+            put(&mut data, &field).unwrap();
+            send(&a, REQUEST_TAG | 4, &data).unwrap();
+            assert!(request(&b).is_err());
+            if let Ok(cookie) = String::from_utf8(field) {
+                outgoing.cookie = cookie;
+                assert!(start(&a, &outgoing).is_err());
+            }
+        }
     }
 
     #[test]

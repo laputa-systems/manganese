@@ -79,7 +79,7 @@ pub(super) fn prepare(request: Request, url: RequestUrl) -> RequestInfo {
         referrer: (!request.referer.is_empty()).then_some(request.referer),
         user_agent: HEADLESS_USER_AGENT.as_bytes().to_vec(),
         accept_language: b"en-US,en;q=0.9".to_vec(),
-        cookie_line: Vec::new(),
+        cookie_line: request.cookie.into_bytes(),
     }
 }
 

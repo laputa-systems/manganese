@@ -46,6 +46,20 @@ fn headers(fields: &[(&[u8], &[u8])]) -> String {
     pretty(&Json::Dict(result.into_iter().map(|(name, value)| (name, Json::Str(value))).collect()))
 }
 
+fn response_info(url: &Url, head: &HttpResponseHeaders, mime: &[u8], size: usize) -> String {
+    let version = head.version();
+    let protocol = if version.major == 2 { "h2".to_owned() } else { format!("http/{}.{}", version.major, version.minor) };
+    let status = head.response_code();
+    let phrase = head.status_line().splitn(3, |&c| c == b' ').nth(2).unwrap_or_default();
+    let essence = mime.split(|&c| c == b';').next().unwrap_or_default();
+    let security = if url.scheme() == "https" { "secure" } else { "insecure" };
+    format!(
+        r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":false,"connectionId":0,"encodedDataLength":{size},"protocol":"{protocol}","securityState":"{security}"}}"#,
+        string(&url[..Position::AfterQuery]), string(&String::from_utf8_lossy(phrase)),
+        headers(&head.header_lines()), string(&String::from_utf8_lossy(essence))
+    )
+}
+
 fn fulfill(input: FulfilledDocument) -> io::Result<Response> {
     if !(200..=599).contains(&input.status) || !is_valid_header_value(input.phrase.as_bytes())
         || input.body.len() > MAX_HTML { return Err(io::ErrorKind::InvalidData.into()); }
@@ -145,21 +159,10 @@ impl<'a> Navigation<'a> {
     }
 
     pub(super) fn received(&mut self, url: &Url, response: &Response) {
-        let head = &response.head;
-        let version = head.version();
-        let protocol = if version.major == 2 { "h2".to_owned() } else { format!("http/{}.{}", version.major, version.minor) };
-        let status = head.response_code();
-        let phrase = head.status_line().splitn(3, |&c| c == b' ').nth(2).unwrap_or_default();
-        let mime = head.normalized_header(b"Content-Type").unwrap_or_default();
-        let essence = mime.split(|&c| c == b';').next().unwrap_or_default();
+        let mime = response.head.normalized_header(b"Content-Type").unwrap_or_default();
         let size = response.encoded_len;
-        let security = if url.scheme() == "https" { "secure" } else { "insecure" };
-        let info = format!(
-            r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":false,"connectionId":0,"encodedDataLength":{size},"protocol":"{protocol}","securityState":"{security}"}}"#,
-            string(&url[..Position::AfterQuery]), string(&String::from_utf8_lossy(phrase)),
-            headers(&head.header_lines()), string(&String::from_utf8_lossy(essence))
-        );
-        if http1::redirect::is_redirect_status(status) {
+        let info = response_info(url, &response.head, &mime, size);
+        if http1::redirect::is_redirect_status(response.head.response_code()) {
             self.redirect = Some(info);
             return;
         }
@@ -194,5 +197,20 @@ impl Drop for Navigation<'_> {
         if self.xhr.is_some() && self.capture.is_some() {
             self.failed(&io::ErrorKind::ConnectionAborted.into());
         }
+    }
+}
+
+#[test]
+fn response_metadata_uses_the_negotiated_protocol_and_omits_cookies() {
+    for (version, expected) in [("1.0", "http/1.0"), ("1.1", "http/1.1"), ("2.0", "h2")] {
+        let raw = format!("HTTP/{version} 200 OK\0set-cookie: sid=private\0server: local\0\0");
+        let head = HttpResponseHeaders::from_mojo(raw.as_bytes()).unwrap();
+        let url = Url::parse("https://example.test/doc#part").unwrap();
+        let data = response_info(&url, &head, b"text/html; charset=UTF-8", 41);
+        let v: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(v["protocol"], expected);
+        assert_eq!(v["headers"], serde_json::json!({"server":"local"}));
+        assert_eq!(v["url"], "https://example.test/doc");
+        assert_eq!(v["encodedDataLength"], 41);
     }
 }
