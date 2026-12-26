@@ -73,11 +73,14 @@ fn failure(error: Error) -> Failure {
 }
 
 fn script_failure(cx: &Context) -> Failure {
-    match cx.take_stop() {
-        Some(Stop::Memory) => Failure::Limit,
-        Some(Stop::Unsupported(_)) => Failure::Unsupported,
-        Some(Stop::Terminated) => Failure::Interrupted,
-        None => Failure::Exception,
+    cx.take_stop().map_or(Failure::Exception, stopped)
+}
+
+fn stopped(reason: Stop) -> Failure {
+    match reason {
+        Stop::Memory => Failure::Limit,
+        Stop::Unsupported(_) => Failure::Unsupported,
+        Stop::Terminated => Failure::Interrupted,
     }
 }
 
@@ -100,13 +103,24 @@ fn primitive(cx: &Context, result: Value) -> Result<(Primitive, Option<Vec<u8>>)
     Ok((primitive, None))
 }
 
-fn evaluate(cx: &Context, page: &Page<'_>, id: NonZeroU64, source: &[u16])
+fn evaluate(cx: &Context, page: &Page<'_>, id: NonZeroU64, source: &[u16], by_value: bool)
     -> Result<(FromPage, Option<Vec<u8>>), Failure> {
     match page.evaluate(source) {
-        Ok(result) => {
-            let (value, data) = primitive(cx, result)?;
-            Ok((FromPage::Evaluated { id, value }, data))
-        }
+        Ok(result) => match primitive(cx, result) {
+            Ok((value, data)) => Ok((FromPage::Evaluated { id, value }, data)),
+            Err(Failure::Unsupported) if by_value => {
+                let inspected = page.inspect_value(result);
+                if let Some(reason) = cx.take_stop() { return Err(stopped(reason)); }
+                match inspected {
+                    Ok(value) => {
+                        let data = web_protocol::encode_value(&value).map_err(|_| Failure::Internal)?;
+                        Ok((FromPage::ByValue { id, bytes: data.len() as u32 }, Some(data)))
+                    }
+                    Err(reason) => Ok((FromPage::ValueError { id, reason }, None)),
+                }
+            }
+            Err(reason) => Err(reason),
+        },
         Err(EvaluationError::Runtime(error)) => {
             let thrown = error.exception().map_err(|_| script_failure(cx))?;
             let (value, data) = match primitive(cx, thrown) {
@@ -405,7 +419,7 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
-            ToPage::Evaluate { .. } | ToPage::Execute { .. } => {
+            ToPage::Evaluate { .. } | ToPage::EvaluateByValue { .. } | ToPage::Execute { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
                 let source = Utf16::Script.decode(&data.ok_or(io::ErrorKind::InvalidData)?)
                     .map_err(|_| io::ErrorKind::InvalidData)?;
@@ -413,7 +427,7 @@ pub fn run() -> io::Result<()> {
                     page.evaluate(&source).map(|_| (FromPage::Executed { id }, None))
                         .map_err(|_| script_failure(&cx))
                 } else {
-                    evaluate(&cx, page, id, &source)
+                    evaluate(&cx, page, id, &source, matches!(request, ToPage::EvaluateByValue { .. }))
                 };
                 match page.cookie_error() {
                     Some(web_page::CookieError::Limit) => Failure::Limit,

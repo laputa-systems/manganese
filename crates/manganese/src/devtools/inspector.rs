@@ -8,6 +8,8 @@ use devtools_endpoint::endpoint::{EventPublisher, RendererClient, RendererComman
 use devtools_endpoint::json::{protocol_string, protocol_utf16};
 use devtools_endpoint::json_parser::to_cbor;
 
+use web_protocol::{InspectorValue, ValueFailure};
+
 use crate::browser::Value;
 use crate::identity::PageIdentity;
 use super::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Evaluation, Tab};
@@ -15,6 +17,7 @@ use super::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Evaluation, Tab};
 #[derive(Debug)]
 enum Error {
     Page(std::io::Error),
+    Copy(ValueFailure),
     Invalid(String),
     Unavailable(String),
     Unknown,
@@ -39,6 +42,35 @@ fn optional(name: &'static str, kind: FieldKind) -> Field { Field { name, kind, 
 fn fields<const N: usize>(params: Option<&[u8]>, spec: [Field; N]) -> Result<[Option<FieldValue>; N]> {
     deserialize_params(params, &spec).map_err(Error::Invalid)?.try_into()
         .map_err(|_| Error::Unavailable("Invalid parameter descriptor".into()))
+}
+
+fn write_value(value: &InspectorValue, out: &mut String) {
+    use std::fmt::Write;
+
+    match value {
+        InspectorValue::Null => out.push_str("null"),
+        InspectorValue::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        InspectorValue::Number(n) => { let _ = write!(out, "{n}"); }
+        InspectorValue::String(units) => protocol_utf16(units, out),
+        InspectorValue::Array(entries) => {
+            out.push('[');
+            for (i, entry) in entries.iter().enumerate() {
+                if i != 0 { out.push(','); }
+                write_value(entry, out);
+            }
+            out.push(']');
+        }
+        InspectorValue::Object(entries) => {
+            out.push('{');
+            for (i, (key, entry)) in entries.iter().enumerate() {
+                if i != 0 { out.push(','); }
+                protocol_utf16(key, out);
+                out.push(':');
+                write_value(entry, out);
+            }
+            out.push('}');
+        }
+    }
 }
 
 fn remote_object(value: Value) -> String {
@@ -96,10 +128,11 @@ impl Tab {
 
     fn evaluate(&mut self, params: Option<&[u8]>) -> Result<String> {
         use FieldKind::{Bool, Double, Int, Object, String as Text, Utf16};
-        let [source, id, unique, command_line, gesture, side_effect, timeout, repl, options] = fields(params, [
+        let [source, id, unique, command_line, gesture, side_effect, timeout, repl, options, by_value] = fields(params, [
             required("expression", Utf16), optional("contextId", Int), optional("uniqueContextId", Text),
             optional("includeCommandLineAPI", Bool), optional("userGesture", Bool), optional("throwOnSideEffect", Bool),
             optional("timeout", Double), optional("replMode", Bool), optional("serializationOptions", Object),
+            optional("returnByValue", Bool),
         ])?;
         let Some(FieldValue::Utf16(source)) = source else { return Err(Error::Invalid("expression".into())); };
         if id.is_some() && unique.is_some() {
@@ -116,7 +149,15 @@ impl Tab {
         if source.len() > web_protocol::MAX_SCRIPT / 2 {
             return Err(Error::Invalid("Script exceeds 1 MiB".into()));
         }
-        match self.page.evaluate(&source)? {
+        let by_value = matches!(by_value, Some(FieldValue::Bool(true)));
+        match self.page.evaluate(&source, by_value)? {
+            Evaluation::ByValue(value) => {
+                let mut reply = String::from(r#"{"result":{"type":"object","value":"#);
+                write_value(&value, &mut reply);
+                reply.push_str("}}");
+                Ok(reply)
+            }
+            Evaluation::ValueError(reason) => Err(Error::Copy(reason)),
             Evaluation::Returned(value) => {
                 let object = remote_object(value);
                 Ok(format!(r#"{{"result":{object}}}"#))
@@ -338,6 +379,9 @@ impl Error {
             Self::Invalid(text) => (-32602, text.into()),
             Self::Unavailable(text) => (-32000, text.into()),
             Self::Page(error) => (-32000, error.to_string().into()),
+            Self::Copy(ValueFailure::Chain) => (-32000, "Object reference chain is too long".into()),
+            Self::Copy(ValueFailure::Unsupported) => (-32000, "Object couldn't be returned by value".into()),
+            Self::Copy(ValueFailure::Internal) => (-32603, "Internal error".into()),
             Self::Unknown => (-32601, "Method not found".into()),
         }
     }

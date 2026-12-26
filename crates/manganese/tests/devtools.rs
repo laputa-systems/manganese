@@ -272,6 +272,72 @@ fn script_results_distinguish_empty_completion_from_undefined() {
 }
 
 #[test]
+fn evaluation_copies_a_bounded_snapshot_after_the_job_checkpoint() {
+    let mut client = Client::open();
+    let page = &client.initial();
+    let copy = client.eval(page, r#"
+        var evaluations = 0, reads = 0, state = '';
+        function observe() {
+            evaluations++;
+            let shared = {label: 'hi💎', missing: undefined};
+            queueMicrotask(() => state += 'turn');
+            return {get first() {
+                reads++;
+                queueMicrotask(() => state += 'getter');
+                return state;
+            }, get second() { return state; }, nested: [3.5, true, shared, shared, , undefined, -0, NaN, Infinity],
+            toJSON() { return 42; }};
+        }
+        observe()
+    "#);
+    assert_eq!(copy, json!({"type":"object","value":{
+        "first":"turn","second":"turn","nested":[3.5,true,{"label":"hi💎"},{"label":"hi💎"},null,null,0,null,null],
+        "toJSON":{}
+    }}));
+    assert_eq!(client.eval(page, "[evaluations,reads,state]")["value"], json!([1,1,"turngetter"]));
+    let wrong = client.request(page, "Runtime.evaluate", json!({"expression":"observe()","returnByValue":"yes"}));
+    assert_eq!(wrong["error"]["code"], -32602);
+    for options in [json!({"expression":"observe()"}), json!({"expression":"observe()","returnByValue":false})] {
+        assert_eq!(client.request(page, "Runtime.evaluate", options)["error"]["code"], -32000);
+    }
+    assert_eq!(client.eval(page, "[evaluations,reads]")["value"], json!([3,1]));
+    client.close();
+}
+
+#[test]
+fn evaluation_copy_errors_do_not_poison_the_session() {
+    let mut client = Client::open();
+    let page = &client.initial();
+    for (expression, code, message) in [
+        ("var x={};x.circular=x;x", -32000, "Object reference chain is too long"),
+        ("({get a(){queueMicrotask(()=>x.ran=true);throw 7}})", -32603, "Internal error"),
+        ("({n:1n})", -32000, "Object couldn't be returned by value"),
+    ] {
+        let reply = client.request(page, "Runtime.evaluate", json!({"expression":expression,"returnByValue":true}));
+        assert_eq!(reply["error"], json!({"code":code,"message":message}), "{expression}: {reply}");
+    }
+    client.call(page, "HeapProfiler.collectGarbage", json!({}));
+    assert_eq!(client.eval(page, "({ran:x.ran,ok:x===x.circular})")["value"], json!({"ran":true,"ok":true}));
+    let thrown = client.call(page, "Runtime.evaluate", json!({"expression":"throw 7","returnByValue":true}));
+    assert_eq!(thrown["exceptionDetails"]["exception"]["value"], 7);
+    client.close();
+}
+
+#[test]
+fn evaluation_copies_utf16_member_names_and_values_in_own_key_order() {
+    let mut client = Client::open();
+    let page = &client.initial();
+    client.send(&serde_json::to_vec(&json!({
+        "id":client.next, "method":"Runtime.evaluate", "sessionId":page,
+        "params":{"expression":r#"({z:1,["__proto__"]:2,["\ud800x"]:"\udf03",a:"\0"})"#,"returnByValue":true}
+    })).unwrap());
+    let text = String::from_utf8(client.receive()).unwrap();
+    assert!(text.to_ascii_lowercase().contains(r#""value":{"z":1,"__proto__":2,"\ud800x":"\udf03","a":"\u0000"}"#), "{text}");
+    client.next += 1;
+    client.close();
+}
+
+#[test]
 fn page_identity_jobs_and_primitives_survive_across_commands() {
     let mut client = Client::open();
     let version = client.call("", "Browser.getVersion", json!({}));

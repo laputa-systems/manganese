@@ -221,6 +221,11 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
     let request_id = text(field(&completed, "requestId")?)?;
     assert_eq!(tab.response_body(request_id, 4096).await?, menu().as_bytes());
     assert_eq!(text(&tab.evaluate("readiness").await?)?, "loadinginteractivecomplete");
+    let snapshot = tab.evaluate(include_str!("../ts/browser/generated/crawler/tab_readiness.js")).await?;
+    assert!(matches!(field(&snapshot, "documentReady")?, Value::Bool(true)));
+    for name in ["lastMutation", "pendingAnimationFrames", "pendingNetwork", "pendingTimers", "pendingXhr"] {
+        assert_eq!(integer(field(&snapshot, name)?)?, 0, "{name}");
+    }
     assert_eq!(text(&tab.evaluate("document.getElementById('tea').className").await?)?, "open");
     Ok(tab)
 }

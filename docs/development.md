@@ -184,7 +184,16 @@ globals and DOM wrappers with page scripts. It returns the script's
 primitive completion value and reports thrown primitives in
 `exceptionDetails`. A declaration leaves the previous value intact,
 so `4; var b = 3` returns 4. A declaration alone returns undefined.
-Object handles, stack traces and accurate exception locations are pending.
+With `returnByValue: true`, an object result is copied once after the
+evaluation's microtask checkpoint. Arrays retain their length. Holes,
+undefined array entries and nested nonfinite numbers become null.
+Undefined object members are omitted. Enumerable own string keys keep
+their order. Getters run in the page and can throw. A method named
+`toJSON` receives no special treatment. The renderer sends a typed tree,
+bounded to 64 levels, 16,384 nodes and 1 MiB. The browser verifies the
+tree before writing JSON. Cycles and unsupported values return command
+errors. Object handles, stack traces and accurate exception locations
+are pending.
 `Page.captureScreenshot` returns the current viewport as a PNG. Set
 `captureBeyondViewport` to true to capture the entire document at
 `cssContentSize` without scrollbars. The browser measures and the
@@ -324,6 +333,10 @@ agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
 The Rust crawler attaches to the browser's local WebSocket with passive
 instrumentation. It waits for document readiness on ten local menu
 tabs and verifies the document bytes and all three readiness states.
+In every tab it evaluates Shadowdriver's generated `tab_readiness.js`
+unchanged and checks each field of the object returned by value.
+The passive session has no instrumentation counters. Their zeros
+exercise the script's fallback. They cannot establish network idleness.
 The menu installs its click handler at `DOMContentLoaded`.
 The crawler calls
 `human_click` on the first tab. Its click listener changes the display

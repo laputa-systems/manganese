@@ -76,6 +76,8 @@ impl Process {
 #[derive(Debug, PartialEq)]
 pub enum Evaluation {
     Returned(Value),
+    ByValue(web_protocol::InspectorValue),
+    ValueError(web_protocol::ValueFailure),
     Thrown(Option<Value>),
 }
 
@@ -349,10 +351,17 @@ impl Page {
         }
     }
 
-    pub fn evaluate(&mut self, source: &[u16]) -> io::Result<Evaluation> {
+    pub fn evaluate(&mut self, source: &[u16], by_value: bool) -> io::Result<Evaluation> {
         let data = Utf16::Script.encode(source).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let request = ToPage::Evaluate { id: self.process.next, bytes: data.len() as u32 };
+        let id = self.process.next;
+        let bytes = data.len() as u32;
+        let request = if by_value { ToPage::EvaluateByValue { id, bytes } } else { ToPage::Evaluate { id, bytes } };
         let (reply, data) = self.process.call(request, Some(&data))?;
+        if let FromPage::ByValue { .. } = reply {
+            return data.as_deref().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+                .and_then(|bytes| web_protocol::decode_value(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+                .map(Evaluation::ByValue).inspect_err(|_| self.process.worker.terminate());
+        }
         let decode = |value| -> io::Result<Value> {
             Ok(match value {
                 Primitive::Undefined => Value::Undefined,
@@ -364,6 +373,7 @@ impl Page {
         };
         match reply {
             FromPage::Evaluated { value, .. } => Ok(Evaluation::Returned(decode(value)?)),
+            FromPage::ValueError { reason, .. } => Ok(Evaluation::ValueError(reason)),
             FromPage::Thrown { value, .. } => Ok(Evaluation::Thrown(Some(decode(value)?))),
             FromPage::Failed { reason: Failure::Exception, .. } => Ok(Evaluation::Thrown(None)),
             _ => Err(io::ErrorKind::InvalidData.into()),
