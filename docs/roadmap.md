@@ -34,8 +34,11 @@ This is the single plan for this repository: all current and future work, and th
   A [network worker](development.md#network-navigation) now runs HTTP/1.1
   and TLS on one browser-connected stream. Loopback tests cover document
   interception, redirects, same-origin scripts and styles, response bodies,
-  certificate rejection and cancellation. Continue with DOM inspection,
-  HTTP/2, compression, cookies and cache, isolated worlds, command-line
+  certificate rejection and cancellation. DevTools can now inspect a
+  3000-level live DOM, query scoped selectors and retrieve attributes
+  and HTML. Node IDs are scoped to one attachment and expire on reload.
+  Continue with box geometry, HTTP/2, compression, cookies and cache,
+  isolated worlds, command-line
   bindings, inline formatting and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. Shadowdriver qualification remains open.

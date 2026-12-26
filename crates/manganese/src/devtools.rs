@@ -35,6 +35,7 @@ struct Tab {
     exception_id: u32,
     unique: String,
     runtime: Vec<RendererClient>,
+    dom: inspector::Dom,
     width: u32,
     height: u32,
 }
@@ -67,6 +68,7 @@ struct Browser {
     tabs: Vec<Tab>,
     events: EventPublisher,
     next_context: i32,
+    nodes: inspector::NodeIds,
 }
 
 impl Browser {
@@ -112,11 +114,12 @@ impl Browser {
         let mut tab = Tab {
             frame: frame.to_owned(), loader: loader.clone(), page, document,
             commands: Box::pin(recv), context, exception_id: 0, unique: RandomIds.target_id(), runtime: Vec::new(),
-            width: 800, height: 600,
+            width: 800, height: 600, dom: inspector::Dom::new(self.nodes.clone()),
         };
         if let Some(index) = existing {
             let old = self.tabs.swap_remove(index);
             tab.runtime = old.runtime;
+            tab.dom.inherit(old.dom);
             for client in &tab.runtime {
                 client.notify(br#"{"method":"Runtime.executionContextsCleared","params":{}}"#);
             }
@@ -127,6 +130,7 @@ impl Browser {
             r#"{{"method":"Page.frameNavigated","params":{{"frame":{},"type":"Navigation"}}}}"#, tab.frame_info(),
         ));
         for client in &tab.runtime { tab.notify_context(client); }
+        tab.dom.updated();
         if !self.events.publish_loaded(frame, &loader, [ready, monotonic_timestamp()]) {
             return Err("net::ERR_ABORTED".into());
         }
@@ -188,6 +192,7 @@ pub fn serve(port: u16) -> io::Result<()> {
     let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry)?;
     let browser = Browser {
         requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
+        nodes: inspector::NodeIds::default(),
     };
     smol::block_on(browser.run(&endpoint))
 }

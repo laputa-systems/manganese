@@ -1,3 +1,7 @@
+mod dom;
+
+pub(super) use dom::{Dom, NodeIds};
+
 use base64::Engine as _;
 use devtools_endpoint::dispatchable::{Dispatchable, Field, FieldKind, FieldValue, deserialize_params};
 use devtools_endpoint::endpoint::{EventPublisher, RendererClient, RendererCommand, RendererRequest};
@@ -199,6 +203,8 @@ impl Tab {
         let command = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid command".into()))?;
         let params = command.params();
         match method.as_str() {
+            method if method.starts_with("DOM.") || method == "Memory.getDOMCounters" =>
+                return self.dom_command(&request.client(), method, params),
             "Runtime.evaluate" => return self.evaluate(params),
             "Runtime.enable" => {
                 let client = request.client();

@@ -1,3 +1,5 @@
+#[path = "devtools/dom.rs"]
+mod dom;
 #[path = "devtools/network.rs"]
 mod network;
 

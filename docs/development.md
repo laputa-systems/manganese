@@ -127,6 +127,27 @@ handles, stack traces and accurate exception locations are pending.
 `Emulation.setDeviceMetricsOverride` supports desktop dimensions at
 scale one, up to 2097152 pixels. The default is 800 by 600.
 
+The DOM inspector reads the page tree without evaluating script.
+`DOM.getDocument` assigns fresh node IDs to one attachment and defaults
+to two levels. Use a depth of -1 to inspect the whole tree.
+`DOM.querySelector` searches within the supplied node. It returns zero
+on a miss and announces previously hidden ancestors with
+`DOM.setChildNodes`. `DOM.requestChildNodes` also expands a subtree.
+`DOM.describeNode`, `DOM.getAttributes` and `DOM.getOuterHTML` read the
+current document, including attribute edits. `DOM.enable` takes
+`includeWhitespace` with values `none` (the default) and `all`.
+Committing a replacement invalidates both frontend and backend IDs and
+sends `DOM.documentUpdated` to active attachments. `DOM.disable`
+discards the attachment's bindings and subscription.
+
+The page keeps a fixed tree after parsing. Inspector snapshots therefore
+use the document's preorder indices internally. Adding structural edits
+requires stable page identifiers and change notifications.
+`Memory.getDOMCounters` reports the one live document in this page
+process, all its nodes including whitespace, and zero registered script
+listeners. Event handler attributes and listener registration remain
+unsupported.
+
 The browser admits 16 live tabs and one page operation at a time.
 A page operation has a ten-second deadline. Use `Target.closeTarget`
 to discard a tab or `Browser.close` to stop the browser. Closing the

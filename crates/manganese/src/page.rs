@@ -174,9 +174,38 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
-            ToPage::Serialize { .. } => {
+            ToPage::Snapshot { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-                match page.serialize() {
+                match page.snapshot().and_then(|nodes| {
+                    web_protocol::encode_snapshot(nodes.as_slice()).map_err(|_| Error::Limit)
+                }) {
+                    Ok(data) => {
+                        let bytes = data.len() as u32;
+                        packet::reply(&socket, &FromPage::Snapshot { id, bytes }, Some(&data))?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
+            ToPage::Query { scope, .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                let selector = Utf16::Selector.decode(&data.ok_or(io::ErrorKind::InvalidData)?)
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                match page.query_selector(scope, &selector) {
+                    Ok(node) => {
+                        packet::reply(&socket, &FromPage::Selected { id, node }, None)?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
+            ToPage::Serialize { .. } | ToPage::OuterHtml { .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                let result = match request {
+                    ToPage::OuterHtml { node, .. } => page.outer_html(node),
+                    _ => page.serialize(),
+                };
+                match result {
                     Ok(dom) if dom.len() <= web_protocol::MAX_DOM => {
                         let bytes = dom.len() as u32;
                         packet::reply(&socket, &FromPage::Serialized { id, bytes }, Some(dom.as_bytes()))?;

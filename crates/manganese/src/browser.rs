@@ -105,6 +105,26 @@ impl Page {
         Ok((Self { process }, dom))
     }
 
+    pub fn snapshot(&mut self) -> io::Result<Vec<web_protocol::Node>> {
+        let (_, bytes) = self.process.call(ToPage::Snapshot { id: self.process.next }, None)?;
+        web_protocol::decode_snapshot(&bytes.ok_or(io::ErrorKind::InvalidData)?)
+            .map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    pub fn query_selector(&mut self, scope: u32, selector: &[u16]) -> io::Result<Option<u32>> {
+        let data = Utf16::Selector.encode(selector).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let command = ToPage::Query { id: self.process.next, scope, bytes: data.len() as u32 };
+        match self.process.call(command, Some(&data))?.0 {
+            FromPage::Selected { node, .. } => Ok(node.map(|id| id.get())),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    pub fn outer_html(&mut self, node: u32) -> io::Result<String> {
+        let (_, bytes) = self.process.call(ToPage::OuterHtml { id: self.process.next, node }, None)?;
+        String::from_utf8(bytes.ok_or(io::ErrorKind::InvalidData)?).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
     pub fn title(&mut self) -> io::Result<String> {
         let reply = self.process.call(ToPage::Title { id: self.process.next }, None)?;
         let units = decode_string(reply.1)?;
