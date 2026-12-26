@@ -27,6 +27,7 @@ pub use crate::lifecycle::timestamp as monotonic_timestamp;
 
 const READ_LIMIT: usize = 256 * 1024;
 const NAVIGATION_CAPACITY: usize = 32;
+pub(crate) const RENDERER_CAPACITY: usize = 32;
 const CONNECTION_CAPACITY: usize = 128;
 
 /// Attachment handling for the appliance's default browser context.
@@ -183,6 +184,7 @@ pub(crate) enum NavigationReply {
     Command { id: i32, sink: Weak<SessionSink> },
     PageControl { id: i32, sink: Weak<SessionSink> },
     Initial,
+    Local { commands: Arc<Sender<RendererCommand>>, input: Receiver<RendererCommand> },
 }
 
 /// Delivers eviction requests to the single owner of the browser HTTP cache.
@@ -314,11 +316,26 @@ impl NavigationCommand {
         self.install(url, chain, loader, None).is_some()
     }
 
+    /// Obtain the bounded renderer channel for this navigation. For a fresh
+    /// native target it already accepts inspector requests during first load.
+    /// Keep the receiver with the document and pass the sender to
+    /// [Self::commit_rendered]. Replacing a document uses a fresh channel.
+    pub fn renderer_commands(&self) -> (Sender<RendererCommand>, Receiver<RendererCommand>) {
+        if let Some(NavigationReply::Local { commands, input }) = &self.reply {
+            (commands.as_ref().clone(), input.clone())
+        } else {
+            smol::channel::bounded(RENDERER_CAPACITY)
+        }
+    }
+
     /// Commits the URL, history, title and renderer under the target lock.
+    /// For a fresh native target, only the channel from [Self::renderer_commands] is valid.
     /// A closed target or obsolete history entry leaves the previous loader intact.
     /// Publish load events after announcing the frame and its execution context.
     pub fn commit_rendered(&self, url: &str, chain: Option<Vec<Vec<u8>>>, loader: &str,
         commands: Sender<RendererCommand>, title: String) -> Option<CommittedDocument> {
+        if let Some(NavigationReply::Local { commands: initial, .. }) = &self.reply
+            && !commands.same_channel(initial) { return None; }
         self.install(url, chain, loader, Some((commands, title)))
     }
 
@@ -350,7 +367,7 @@ impl NavigationCommand {
         match self.reply.take().expect("a navigation can only be answered once") {
             NavigationReply::Command { id, sink } => sink.upgrade().is_some_and(|sink| sink.push(&crate::cdp::navigation_result(id, &result))),
             NavigationReply::PageControl { id, sink } => sink.upgrade().is_some_and(|sink| sink.push(&crate::cdp::discovery_reply(id))),
-            NavigationReply::Initial => !self.target_closed.is_closed(),
+            NavigationReply::Initial | NavigationReply::Local { .. } => !self.target_closed.is_closed(),
         }
     }
 }

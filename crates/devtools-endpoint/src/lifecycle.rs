@@ -12,6 +12,7 @@ pub fn timestamp() -> f64 {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Lifecycle {
     document: Option<Document>,
+    starting: Weak<smol::channel::Sender<crate::endpoint::RendererCommand>>,
     subscribers: Vec<Weak<SessionSink>>,
 }
 
@@ -35,8 +36,13 @@ impl Document {
 impl Lifecycle {
     pub(crate) fn loader(&self) -> Option<&str> { Some(&self.document.as_ref()?.loader) }
 
-    pub(crate) fn renderer(&self) -> Option<&smol::channel::Sender<crate::endpoint::RendererCommand>> {
-        self.document.as_ref()?.renderer.as_ref()
+    pub(crate) fn start(&mut self, commands: &Arc<smol::channel::Sender<crate::endpoint::RendererCommand>>) {
+        self.starting = Arc::downgrade(commands);
+    }
+
+    pub(crate) fn renderer(&self) -> Option<smol::channel::Sender<crate::endpoint::RendererCommand>> {
+        self.document.as_ref().and_then(|doc| doc.renderer.clone())
+            .or_else(|| self.starting.upgrade().map(|sender| sender.as_ref().clone()))
     }
 
     pub(crate) fn install(&mut self, loader: &str, renderer: smol::channel::Sender<crate::endpoint::RendererCommand>) -> bool {
@@ -59,7 +65,7 @@ impl Lifecycle {
     }
 
     pub(crate) fn new(loader: Option<String>) -> Self {
-        Self { document: loader.map(Document::new), subscribers: Vec::new() }
+        Self { document: loader.map(Document::new), ..Self::default() }
     }
 
     pub(crate) fn current_document(&self) -> Option<smol::channel::Receiver<()>> {
@@ -86,6 +92,7 @@ impl Lifecycle {
         -> (smol::channel::Receiver<()>, Vec<Arc<SessionSink>>) {
         let mut document = Document::new(loader.to_owned());
         document.renderer = renderer;
+        self.starting = Weak::new();
         let replaced = document.replaced.clone();
         let time = document.committed_at;
         if let Some(previous) = self.document.replace(document) { previous.end.close(); }

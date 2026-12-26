@@ -97,7 +97,10 @@ who can connect can control the browser. Use it on a trusted machine.
 No profile survives exit.
 
 Use `Target.getTargets` and `Target.attachToTarget` with `flatten` set
-to true. Send page commands with the returned `sessionId`.
+to true. Send page commands with the returned `sessionId`. An attached
+client can send `Runtime.enable` immediately after `Target.createTarget`.
+Up to 32 commands wait for the initial renderer. They stay with that
+document. Failed startup rejects them and later loads get a new queue.
 `Page.navigate` accepts `about:blank`, `data:text/html` and a subset of
 [HTTP and HTTPS](#network-navigation) pages. A successful
 navigation replaces the document, loader and JavaScript context. A

@@ -218,3 +218,47 @@ fn http_target_creation_admits_the_document_before_returning_its_descriptor() {
     drop(receiver);
     assert!(request().starts_with("HTTP/1.1 503"));
 }
+
+fn start_attached_tab() -> (Endpoint, TcpStream, NavigationCommand, String) {
+    let (endpoint, receiver) = Endpoint::start_browser_with_local_pages(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut socket = browser(&endpoint);
+    send(&mut socket, r#"{"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    let target = target(&recv(&mut socket)).to_owned();
+    let navigation = smol::block_on(next_navigation(&receiver)).unwrap();
+    assert_eq!(navigation.target_id(), target);
+    send(&mut socket, &format!(r#"{{"id":2,"method":"Target.attachToTarget","params":{{"targetId":"{target}","flatten":true}}}}"#));
+    assert!(recv(&mut socket).contains("Target.attachedToTarget"));
+    let attached = recv(&mut socket);
+    let session = attached.split_once("\"sessionId\":\"").unwrap().1.split('"').next().unwrap().to_owned();
+    send(&mut socket, &format!(r#"{{"id":3,"method":"Runtime.enable","sessionId":"{session}"}}"#));
+    send(&mut socket, r#"{"id":4,"method":"Browser.getVersion"}"#);
+    let response = recv(&mut socket);
+    assert!(response.starts_with(r#"{"id":4,"result":"#), "{response}");
+    (endpoint, socket, navigation, session)
+}
+
+#[test]
+fn new_tab_keeps_early_commands_on_the_initial_renderer_only() {
+    let (_endpoint, mut socket, navigation, session) = start_attached_tab();
+    let (wrong, _) = smol::channel::bounded(1);
+    assert!(navigation.commit_rendered("about:blank", None, "other", wrong, String::new()).is_none());
+    let (tx, rx) = navigation.renderer_commands();
+    let document = navigation.commit_rendered("about:blank", None, "first", tx, String::new()).unwrap();
+    assert!(!document.is_closed());
+    drop(navigation);
+    let request = rx.try_recv().unwrap();
+    assert_eq!(request.id, 3);
+    request.respond(br#"{"id":3,"result":{}}"#);
+    assert_eq!(recv(&mut socket), format!(r#"{{"id":3,"result":{{}},"sessionId":"{session}"}}"#));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn failed_initial_load_finishes_pending_commands_without_a_renderer() {
+    let (_endpoint, mut socket, navigation, session) = start_attached_tab();
+    drop(navigation);
+    let reply = recv(&mut socket);
+    assert!(reply.contains("\"id\":3") && reply.contains("Renderer unavailable") && reply.contains(&session), "{reply}");
+}

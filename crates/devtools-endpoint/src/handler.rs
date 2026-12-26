@@ -592,10 +592,17 @@ impl Handler {
         if let Some(sender) = &self.navigation
             && sender.needs_navigation(&target.url)
         {
+            let reply = if sender.native() {
+                let (commands, input) = smol::channel::bounded(crate::endpoint::RENDERER_CAPACITY);
+                let commands = Arc::new(commands);
+                let Some(page) = registry.get_mut(&target.id) else { return false; };
+                page.lifecycle.start(&commands);
+                NavigationReply::Local { commands, input }
+            } else { NavigationReply::Initial };
             let command = NavigationCommand { target_id: target.id.clone(), kind: crate::registry::NavigationKind::Initial(target.history.entries[target.history.current].id),
                 reload_script: None,
                 url: target.url.clone(), referrer: None, cache_policy: crate::endpoint::CachePolicy::Default, extra_headers: Vec::new(),
-                reply: Some(NavigationReply::Initial), target_closed: target.closed(),
+                reply: Some(reply), target_closed: target.closed(),
                 registry: Arc::downgrade(&self.registry), admission: None };
             if !sender.try_send(PageCommand::Navigate(command)) {
                 registry.close(&target.id);
@@ -767,7 +774,7 @@ impl Handler {
         }
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
-        let renderer = self.registry().get(target)?.lifecycle.renderer().cloned();
+        let renderer = self.registry().get(target)?.lifecycle.renderer();
         if let Some(result) = crate::cdp::device_metrics_command(message, sink.session_id.is_some()) {
             let reply = match result {
                 Ok(id) => {
@@ -1019,7 +1026,7 @@ impl Handler {
         let peers;
         let registry = self.registry();
         let Some(target) = registry.get(frame) else { return history_invalid(id, "Target closed"); };
-        let renderer = target.lifecycle.renderer().filter(|_| immediate).cloned();
+        let renderer = target.lifecycle.renderer().filter(|_| immediate);
         let fits = if native {
             peers = self.subscribers(&Session::Page(frame.to_owned()));
             DocumentScripts::fits(peers.iter(), bytes)

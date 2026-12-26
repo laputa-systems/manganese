@@ -108,7 +108,7 @@ impl Browser {
         let title = page.title().map_err(|error| error.to_string())?;
         let context = self.next_context;
         self.next_context = context.checked_add(1).ok_or("Execution context limit reached")?;
-        let (send, recv) = smol::channel::bounded(32);
+        let (send, recv) = command.renderer_commands();
         let document = command.commit_rendered(&url, chain, &loader, send, title).ok_or("net::ERR_ABORTED")?;
         if let Some(nav) = observation { nav.commit(); }
         let mut tab = Tab {
