@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use devtools_endpoint::cdp::Identity;
+use devtools_endpoint::cdp::{Identity, UserAgentOverride};
 use devtools_endpoint::endpoint::{
     CommittedDocument, Endpoint, EventPublisher, MAX_ACTIVE_SUBRESOURCES, NavigationCommand, NavigationReceiver, NavigationResult,
-    PageCommand, RendererClient, RendererCommand, UserAgentOverride, monotonic_timestamp,
+    PageCommand, RendererClient, RendererCommand, monotonic_timestamp,
 };
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;

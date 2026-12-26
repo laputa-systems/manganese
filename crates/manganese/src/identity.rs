@@ -1,4 +1,5 @@
-use devtools_endpoint::endpoint::{NavigationCommand, UserAgentOverride};
+use devtools_endpoint::cdp::UserAgentOverride;
+use devtools_endpoint::endpoint::NavigationCommand;
 use web_protocol::Identity;
 
 use crate::network::AgentHeaders;

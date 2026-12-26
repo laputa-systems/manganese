@@ -108,3 +108,27 @@ fn detach_restores_the_next_active_identity_on_the_live_page() {
     assert_eq!(client.eval(&next, "initial")["value"], "B");
     client.close();
 }
+
+#[test]
+fn a_redirect_keeps_the_started_request_identity_after_a_live_override() {
+    let listener = server();
+    let mut client = Client::open();
+    let tab = &client.initial();
+    super::local_page(&mut client, tab, &listener, "<!doctype html><title>Stock</title>");
+    client.call(tab, AGENT, json!({"userAgent":"First","acceptLanguage":"it"}));
+    client.eval(tab, "var state='waiting', x=new XMLHttpRequest();x.open('GET','/stock');\
+        x.onload=function(){state=this.responseText+'|'+navigator.userAgent};x.send()");
+    let (first, headers) = request(&listener);
+    assert!(headers.starts_with("GET /stock HTTP/1.1\r\n"), "{headers}");
+    assert!(headers.contains("\r\nUser-Agent: First\r\n"), "{headers}");
+    client.call(tab, AGENT, json!({"userAgent":"Second","acceptLanguage":"es"}));
+    assert_eq!(client.eval(tab, "navigator.language")["value"], "es");
+    reply(first, "302 Found\r\nLocation: /inventory", "");
+    let (second, headers) = request(&listener);
+    assert!(headers.starts_with("GET /inventory HTTP/1.1\r\n"), "{headers}");
+    assert!(headers.contains("\r\nUser-Agent: First\r\n"), "{headers}");
+    assert!(headers.contains("\r\nAccept-Language: it\r\n"), "{headers}");
+    reply(second, "200 OK\r\nContent-Type: text/plain", "here");
+    wait_for_state(&mut client, tab, "here|Second");
+    client.close();
+}

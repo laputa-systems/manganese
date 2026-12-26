@@ -14,7 +14,7 @@ use smol::channel::Receiver;
 use rustix::net::{self, AddressFamily, SocketType, ipproto};
 use smol::Async;
 
-pub use crate::cdp::UserAgentOverride;
+use crate::cdp::UserAgentOverride;
 pub use crate::downloads::DownloadCancellation;
 pub use crate::fetch_interception::{AuthenticationResponse, AuthenticationScheme, DocumentDecision, DocumentInterception, DocumentRequest, FulfilledDocument};
 use crate::connection::Connection;

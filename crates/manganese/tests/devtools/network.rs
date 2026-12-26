@@ -35,6 +35,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
     socket
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn https_rejects_an_untrusted_chain_before_sending_http() {
     use std::sync::Arc;
