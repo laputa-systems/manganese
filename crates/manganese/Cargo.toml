@@ -6,9 +6,10 @@ publish = false
 
 [dependencies]
 img-png = { path = "../../vendor/img/codecs/png", default-features = false }
-js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "fb3aa7861a1663cb36c26870045acff3808a5072" }
+js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "5d6f92180e7f4709d57487118286346bd29a5a18" }
 libc = "=0.2.191"
-rustix = { version = "1.1.6", features = ["fs", "net", "process", "thread"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "thread"] }
 sandbox = { path = "../sandbox" }
-web-page = { git = "https://github.com/laputa-systems/vanadium", rev = "fb3aa7861a1663cb36c26870045acff3808a5072" }
-web-protocol = { git = "https://github.com/laputa-systems/vanadium", rev = "fb3aa7861a1663cb36c26870045acff3808a5072" }
+shell-interrupt = { git = "https://github.com/laputa-systems/vanadium", rev = "5d6f92180e7f4709d57487118286346bd29a5a18" }
+web-page = { git = "https://github.com/laputa-systems/vanadium", rev = "5d6f92180e7f4709d57487118286346bd29a5a18" }
+web-protocol = { git = "https://github.com/laputa-systems/vanadium", rev = "5d6f92180e7f4709d57487118286346bd29a5a18" }

@@ -1,7 +1,10 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname "$0")/.."
+directory=$(dirname "$0")
+cd "$directory/.."
+MANGANESE_REVISION=$(git rev-parse --short=12 HEAD)
+export MANGANESE_REVISION
 export TMPDIR="$PWD/.work/tmp"
 mkdir -p "$TMPDIR"
 export CARGO_TARGET_DIR="$TMPDIR/target"

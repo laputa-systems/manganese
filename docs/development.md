@@ -45,9 +45,14 @@ agent-admit --memory-max 1G --wait 10m -- cpu-slot run --cpus 1 -- \
     "$bin" --headless --screenshot - <"$TMPDIR/example.html" >"$TMPDIR/example.png"
 ```
 
+Run `manganese`, `manganese -h` or `manganese --help` for the command
+reference. `-v` and `--version` print the package version and the Git
+revision recorded by the build. Neither command starts a page.
 The final dash reads up to 1 MiB of UTF-8 HTML from standard input.
 Standard output carries one complete DOM serialization or one 800 by 600
-PNG. Exit 3 means an unsupported feature. Discard output on any error.
+PNG. Invalid arguments exit 2. Unsupported features exit 3. Other failures
+exit 1. After an interrupt the browser stops its page and re-raises the
+signal. Discard partial output and repeat the invocation.
 The first version handles blocks with inline or embedded styles. It
 cannot run page scripts, load external resources, lay out visible text
 or paint scrollbars.

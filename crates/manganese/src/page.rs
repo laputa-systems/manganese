@@ -155,21 +155,25 @@ mod tests {
         let denied = |error: io::Error| assert_eq!(error.raw_os_error(), Some(libc::EPERM));
         denied(std::fs::File::open("/proc/self/status").unwrap_err());
         denied(std::net::TcpListener::bind("127.0.0.1:0").unwrap_err());
-        // SAFETY: each probe has scalar arguments or references an anonymous mapping we own.
-        unsafe {
-            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-            let rw = libc::PROT_READ | libc::PROT_WRITE;
-            let area = libc::mmap(std::ptr::null_mut(), 4096, rw, flags, -1, 0);
-            assert_ne!(area, libc::MAP_FAILED);
-            assert_eq!(libc::mprotect(area, 4096, libc::PROT_EXEC | libc::PROT_READ), -1);
-            denied(io::Error::last_os_error());
-            assert_eq!(libc::munmap(area, 4096), 0);
-            let executable = libc::syscall(libc::SYS_mmap, 0, 4096, rw | libc::PROT_EXEC, flags, -1, 0);
-            assert_eq!(executable, -1);
-            denied(io::Error::last_os_error());
-            assert_eq!(libc::syscall(libc::SYS_clone3, 0, 0), -1);
-            denied(io::Error::last_os_error());
-            libc::_exit(42);
-        }
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: the kernel picks a fresh anonymous page and ignores the descriptor.
+        let area = unsafe { libc::mmap(std::ptr::null_mut(), 4096, rw, flags, -1, 0) };
+        assert_ne!(area, libc::MAP_FAILED);
+        // SAFETY: area is our entire live page, with no outstanding references.
+        assert_eq!(unsafe { libc::mprotect(area, 4096, libc::PROT_EXEC | libc::PROT_READ) }, -1);
+        denied(io::Error::last_os_error());
+        // SAFETY: area is still mapped, and nothing uses it after this call.
+        assert_eq!(unsafe { libc::munmap(area, 4096) }, 0);
+        // SAFETY: request a new anonymous page. Read the kernel error directly
+        // because musl can translate EPERM to ENOMEM for anonymous mmap.
+        let executable = unsafe { libc::syscall(libc::SYS_mmap, 0, 4096, rw | libc::PROT_EXEC, flags, -1, 0) };
+        assert_eq!(executable, -1);
+        denied(io::Error::last_os_error());
+        // SAFETY: a null argument with size zero cannot create a child.
+        assert_eq!(unsafe { libc::syscall(libc::SYS_clone3, 0, 0) }, -1);
+        denied(io::Error::last_os_error());
+        // SAFETY: only this disposable subprocess exits. The parent checks its status.
+        unsafe { libc::_exit(42); }
     }
 }

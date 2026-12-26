@@ -86,9 +86,12 @@ pub fn exchange(
     socket: &impl AsFd,
     request: &ToPage,
     body: Option<&[u8]>,
+    deadline: std::time::Instant,
 ) -> io::Result<(FromPage, Option<Vec<u8>>)> {
+    crate::interrupt::checkpoint()?;
     send(socket, &request.encode().map_err(protocol)?, request.attachment_len().map_err(protocol)?, body)?;
     let mut packet = [0; MAX_PACKET];
+    crate::interrupt::wait(socket, rustix::event::PollFlags::IN, Some(deadline))?;
     let (len, attachment) = receive(socket, &mut packet)?;
     let reply = FromPage::decode(&packet[..len]).map_err(protocol)?;
     reply.validate_reply(request).map_err(protocol)?;
@@ -113,6 +116,14 @@ mod tests {
     use super::*;
     use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use std::num::NonZeroU64;
+
+    #[test]
+    fn expired_page_operation_does_not_wait_for_a_reply() {
+        let (a, _b) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap();
+        let stop = ToPage::Stop { id: NonZeroU64::MIN };
+        let error = exchange(&a, &stop, None, std::time::Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 
     fn sockets() -> (OwnedFd, OwnedFd) {
         socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap()
@@ -179,7 +190,8 @@ mod tests {
             let bytes = [255; 8];
             let len = response.attachment_len().unwrap().unwrap();
             reply(&b, response, Some(&bytes[..len])).unwrap();
-            assert!(exchange(&a, &render, None).is_err());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            assert!(exchange(&a, &render, None, deadline).is_err());
             assert_eq!(request(&b).unwrap(), (render.clone(), None));
         }
     }

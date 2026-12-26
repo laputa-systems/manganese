@@ -23,7 +23,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `fb3aa78`, including the first typed page protocol. A separate filtered
+  `5d6f921`, including the first typed page protocol. A separate filtered
   page process returns DOM and pixels to the browser. The executable
   accepts HTML on standard input. Continue with real navigation and CDP,
   alongside the document, script and rendering units. The initial
