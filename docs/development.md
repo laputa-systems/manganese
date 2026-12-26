@@ -161,6 +161,12 @@ process, all its nodes including whitespace, and zero registered script
 listeners. Event handler attributes and listener registration remain
 unsupported.
 
+The first navigation can receive inspector commands before it finishes.
+`NavigationCommand::commit_rendered` returns the committed document
+and its command receiver together. On the first native load that
+receiver includes commands already admitted for the new target.
+Replacement pages start with a fresh receiver.
+
 The browser admits 16 live tabs and one page operation at a time.
 A page operation has a ten-second deadline. Use `Target.closeTarget`
 to discard a tab or `Browser.close` to stop the browser. Closing the

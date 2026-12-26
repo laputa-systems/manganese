@@ -335,27 +335,19 @@ impl NavigationCommand {
         self.install(url, chain, loader, None).is_some()
     }
 
-    /// Obtain the bounded renderer channel for this navigation. For a fresh
-    /// native target it already accepts inspector requests during first load.
-    /// Keep the receiver with the document and pass the sender to
-    /// [Self::commit_rendered]. Replacing a document uses a fresh channel.
-    pub fn renderer_commands(&self) -> (Sender<RendererCommand>, Receiver<RendererCommand>) {
-        if let Some(NavigationReply::Local { commands, input }) = &self.reply {
-            (commands.as_ref().clone(), input.clone())
-        } else {
-            smol::channel::bounded(RENDERER_CAPACITY)
-        }
-    }
-
-    /// Commits the URL, history, title and renderer under the target lock.
-    /// For a fresh native target, only the channel from [Self::renderer_commands] is valid.
-    /// A closed target or obsolete history entry leaves the previous loader intact.
-    /// Publish load events after announcing the frame and its execution context.
+    /// Commit the URL, history, title and renderer under the target lock.
+    /// The returned receiver includes commands admitted during the first
+    /// native load. Replacements receive a fresh channel. A stopped load,
+    /// closed target or obsolete history entry leaves the previous loader
+    /// intact. Publish load events after the frame and its execution context.
     pub fn commit_rendered(&self, url: &str, chain: Option<Vec<Vec<u8>>>, loader: &str,
-        commands: Sender<RendererCommand>, title: String) -> Option<CommittedDocument> {
-        if let Some(NavigationReply::Local { commands: initial, .. }) = &self.reply
-            && !commands.same_channel(initial) { return None; }
-        self.install(url, chain, loader, Some((commands, title)))
+        title: String) -> Option<(CommittedDocument, Receiver<RendererCommand>)> {
+        let (send, receive) = match &self.reply {
+            Some(NavigationReply::Local { commands, input }) => (commands.as_ref().clone(), input.clone()),
+            _ => smol::channel::bounded(RENDERER_CAPACITY),
+        };
+        let document = self.install(url, chain, loader, Some((send, title)))?;
+        Some((document, receive))
     }
 
     fn install(&self, url: &str, chain: Option<Vec<Vec<u8>>>, loader: &str,

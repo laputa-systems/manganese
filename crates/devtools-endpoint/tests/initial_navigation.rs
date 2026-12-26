@@ -59,9 +59,8 @@ fn rendered_commit_installs_one_loader_and_rejects_stale_load_events() {
     send(&mut socket, r#"{"id":1,"method":"Target.createTarget","params":{"url":"http://example.test/"}}"#);
     let target = target(&recv(&mut socket)).to_owned();
     let navigation = smol::block_on(next_navigation(&receiver)).unwrap();
-    let (tx, rx) = smol::channel::bounded(1);
     let url = "https://final.test/";
-    let doc = navigation.commit_rendered(url, None, "ready", tx, "new".into()).unwrap();
+    let (doc, rx) = navigation.commit_rendered(url, None, "ready", "new".into()).unwrap();
     assert_eq!(doc.url(), url);
     assert!(!doc.is_closed());
     assert!(!rx.is_closed());
@@ -113,9 +112,7 @@ fn closing_the_created_target_cancels_initial_navigation() {
     send(&mut socket, &format!(r#"{{"id":5,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#));
     assert_eq!(recv(&mut socket), r#"{"id":5,"result":{"success":true}}"#);
     assert!(lifetime.is_closed());
-    let (tx, rx) = smol::channel::bounded(1);
-    assert!(navigation.commit_rendered("https://final.test/", None, "closed", tx, "late".into()).is_none());
-    assert!(rx.is_closed());
+    assert!(navigation.commit_rendered("https://final.test/", None, "closed", "late".into()).is_none());
     assert!(endpoint.committed_document(&target, "closed").is_none());
     assert!(!navigation.respond(NavigationResult { frame_id: target, loader_id: None, error_text: None, is_download: false }));
 }
@@ -242,10 +239,7 @@ fn start_attached_tab() -> (Endpoint, TcpStream, NavigationCommand, String) {
 #[test]
 fn new_tab_keeps_early_commands_on_the_initial_renderer_only() {
     let (_endpoint, mut socket, navigation, session) = start_attached_tab();
-    let (wrong, _) = smol::channel::bounded(1);
-    assert!(navigation.commit_rendered("about:blank", None, "other", wrong, String::new()).is_none());
-    let (tx, rx) = navigation.renderer_commands();
-    let document = navigation.commit_rendered("about:blank", None, "first", tx, String::new()).unwrap();
+    let (document, rx) = navigation.commit_rendered("about:blank", None, "first", String::new()).unwrap();
     assert!(!document.is_closed());
     drop(navigation);
     let request = rx.try_recv().unwrap();
@@ -260,5 +254,7 @@ fn failed_initial_load_finishes_pending_commands_without_a_renderer() {
     let (_endpoint, mut socket, navigation, session) = start_attached_tab();
     drop(navigation);
     let reply = recv(&mut socket);
-    assert!(reply.contains("\"id\":3") && reply.contains("Renderer unavailable") && reply.contains(&session), "{reply}");
+    assert_eq!(reply, format!(
+        r#"{{"id":3,"error":{{"code":-32000,"message":"Renderer unavailable"}},"sessionId":"{session}"}}"#
+    ));
 }
