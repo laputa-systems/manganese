@@ -3,11 +3,12 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 import errno
-from http.client import parse_headers
+from http.client import HTTPException, parse_headers
 from io import BytesIO
 import os
 from pathlib import Path
 import stat
+import sys
 
 TYPES = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.css': 'text/css',
          '.ttf': 'font/ttf', '.woff': 'font/woff', '.woff2': 'font/woff2',
@@ -18,6 +19,11 @@ TYPES = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/htm
 
 class InvalidPath(ValueError):
     pass
+
+
+def require_host() -> None:
+    if sys.platform != 'linux' or not Path('/proc/self/fd').is_dir():
+        raise RuntimeError('WPT replay requires Linux with /proc/self/fd')
 
 
 def open_directory(name: Path | str, parent: int | None = None) -> int:
@@ -84,7 +90,10 @@ def headers(parent: int, name: str) -> dict[str, str] | None:
             stream = BytesIO(read_at(parent, base + '.headers'))
         except FileNotFoundError:
             continue
-        fields = parse_headers(stream)
+        try:
+            fields = parse_headers(stream)
+        except HTTPException:
+            return None
         if fields.defects or stream.read(1):
             return None
         for key, value in fields.items():

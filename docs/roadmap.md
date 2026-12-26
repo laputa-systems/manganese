@@ -10,10 +10,10 @@ This is the single plan for this repository: all current and future work, and th
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
-  script target covers 1168 documents, with 115225 Hydrogen passes
-  and 1615 additional requirements. The
+  script target covers 1699 documents, with 172098 Hydrogen passes
+  and 1706 additional requirements. The
   [comparison](../oracle/harness/wpt/README.md#comparison) accounts for
-  all 119519 names, including 2679 observations. The
+  all 176585 names, including 2781 observations. The
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
   requirements and 356 observations. Vanadium `5fb1261` includes both

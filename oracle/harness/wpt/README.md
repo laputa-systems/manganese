@@ -87,9 +87,9 @@ path, the basis for grading and the case name in lowercase hex, four
 digits per UTF-16 code unit. This preserves line breaks and unpaired
 surrogates.
 
-Require the 115,225 `hydrogen` passes and 1,615 `standard` cases. Keep
-the other 2,679 names as `observe` so that missing results are visible.
-The target has 116,840 required cases. Two other documents in
+Require the 172,098 `hydrogen` passes and 1,706 `standard` cases. Keep
+the other 2,781 names as `observe` so that missing results are visible.
+The target has 173,804 required cases. Two other documents in
 `dom/nodes/moveBefore/` crashed a Hydrogen renderer even when run
 alone, `dialog-moveBefore-shadow-root.html` and
 `moveBefore-display-contents-detach.html`. Neither has a complete
@@ -163,16 +163,20 @@ The last column counts extra requirements that Hydrogen failed.
 | Selection | 68 | 33818 | 33793 | 33747 | 33793 | 1 |
 | Intersection observer | 148 | 363 | 342 | 249 | 328 | 2 |
 | Resize observer | 34 | 80 | 75 | 62 | 75 | 0 |
-| Total | 1168 | 119519 | 115225 | 116571 | 117600 | 1615 |
+| HTML DOM | 186 | 53102 | 52978 | 53064 | 52978 | 63 |
+| Forms | 313 | 3801 | 3732 | 3694 | 3745 | 28 |
+| Tabular data | 32 | 163 | 163 | 163 | 163 | 0 |
+| Total | 1699 | 176585 | 172098 | 173492 | 174486 | 1706 |
 
 For each run fetch its `raw_results_url` with `curl --compressed`. Join
 `results[].test` without the leading slash and `subtests[].name` to
 the replay's document and case names. Count a pass only for a unique
 matching name with a PASS result and OK harness. All Chrome names
-matched. Five Ladybird harness errors and one timeout get no credit.
+matched. Five Ladybird harness errors, eight Ladybird timeouts and
+one Chrome timeout get no credit.
 One further Ladybird result, `intersection-observer/target-in-detached-document.html`,
 lacks one of three names. Count only its reported pass. Of the Hydrogen
-failures, Ladybird passed 2,518 and Chrome passed 2,427.
+failures, Ladybird passed 2,645 and Chrome passed 2,440.
 
 [The decisions](standard.tsv) identify each reviewed failure. The
 fields are the decision, document, positions and SHA-256 of the selected
@@ -261,9 +265,42 @@ and a visibility animation sets a wall-clock deadline. The two
 fractional zoom tests require more [numeric precision](https://drafts.csswg.org/css-values-4/#numeric-types)
 than the CSS rules guarantee.
 
+### Additional HTML requirements
+
+Require 91 of the 127 additional Ladybird passes in HTML DOM and forms.
+
+- The [input interface](https://html.spec.whatwg.org/multipage/input.html#the-input-element)
+  reflects the boolean `switch` attribute. The enumerated
+  [link destination](https://html.spec.whatwg.org/multipage/semantics.html#attr-link-as)
+  includes [module preload destinations](https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload).
+  The [script-like destinations](https://fetch.spec.whatwg.org/#request-destination-script-like)
+  include worker and sharedworker. Keep the eight corresponding cases.
+  The other 32 results would admit destinations outside either set.
+- Keep the [ARIA ownership](https://w3c.github.io/aria/#aria-owns)
+  reflection case, updates to [named properties](https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem)
+  after adoption and the [dataset](https://html.spec.whatwg.org/multipage/dom.html#dom-dataset)
+  namespace and ASCII case restrictions. Exclude never-rendered SVG descendants
+  from [rendered text](https://html.spec.whatwg.org/multipage/dom.html#the-innertext-idl-attribute).
+  `layer` and `nolayer` are [unknown elements](https://html.spec.whatwg.org/multipage/dom.html#htmlunknownelement).
+- Require all 28 form cases. Follow [selected content](https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element)
+  for cloning and updates and [select](https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element)
+  for placeholder eligibility, dirtiness and validity after descendant changes.
+  Also include [form ownership](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#association-of-controls-and-forms),
+  the [reset event](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#resetting-a-form)
+  in the target's realm and [system colors](https://drafts.csswg.org/css-color-4/#css-system-colors)
+  in color input.
+
+Observe the 32 other link cases and four more results. In `access-key-label`,
+`s 0` supplies two valid candidates. The user agent can decline to assign
+an [access key](https://html.spec.whatwg.org/multipage/interaction.html#access-keys).
+Render-blocking cases 030, 032 and 044 depend on the timing of the
+[first frame](https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity).
+[Blocking rendering](https://html.spec.whatwg.org/multipage/dom.html#render-blocking-mechanism)
+does not guarantee a rendering opportunity before a particular element.
+
 ### Documents awaiting a complete run
 
-Besides the two original renderer crashes, eleven attempted documents
+Besides the two original renderer crashes, 39 attempted documents
 still lack a valid report. Reproduce with the indicated directory and
 basename, adding `.html` to each.
 
@@ -277,6 +314,17 @@ basename, adding `.html` to each.
 | editing/other | restoration | Missing a |
 | editing/run | createlink-with-selecting-img, insertimage, removeformat | Missing images or link targets |
 | intersection-observer/v2 | content-visibility-changes, gap-decorations-dynamic-occlusion | Harness timeout |
+| html/dom | reflection-embedded | Missing test-valueOf |
+| html/dom/elements/images | bypass-cache-revalidation | Harness timeout |
+| html/dom/partial-updates/tentative/fragment | sanitize-default, sanitize-unsafe, src-mime-type, src-non-html-target, src-parser-blocking, src-streaming | Harness timeout |
+| html/semantics/forms | historical | Missing isindex-support.txt |
+| html/semantics/forms/form-submission-0 | action-encoding, form-data-set-usv, submit-entity-body | Unsupported POST |
+| html/semantics/forms/form-submission-0 | form-double-submit, form-double-submit-2, form-double-submit-3, form-double-submit-multiple-targets, form-submit-action, jsurl-navigation-then-form-submit | Missing navigation target |
+| html/semantics/forms/form-submission-target | form-target-iframe | Unsupported POST |
+| html/semantics/forms/form-submission-target | form-target-request-header, rel-button-target, rel-form-target | Harness timeout |
+| html/semantics/forms/the-button-element | button-submit-children, button-submit-remove-children-jssubmit, button-submit-remove-children, button-submit-remove-jssubmit | Missing does_not_exist.html |
+| html/semantics/forms/the-input-element | input-submit-remove-jssubmit | Missing does_not_exist.html |
+| html/semantics/forms/the-input-element | image-width-height | Profile disagreement |
 
 ## CSS comparison
 

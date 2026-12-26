@@ -24,7 +24,7 @@ import time
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from references import Basis, Decision, encode_pairs, inventory
-from resources_linux import resource
+from resources_linux import require_host, resource
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
@@ -459,14 +459,13 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
     parser.add_argument('documents', nargs='*',
                         help='WPT paths or CSS directories with --references, omit to verify the recorded set')
     args = parser.parse_args(sys.argv[1:] or ['-h'])
-    if sys.platform != 'linux' or not Path('/proc/self/fd').is_dir():
-        parser.error('WPT replay requires Linux with /proc/self/fd')
     if len(args.engine) != 1:
         parser.error('--engine must be provided exactly once')
     if args.target > 1 or (args.target and args.documents):
         parser.error('--target may be given once and only without document arguments')
     if args.references > 1:
         parser.error('--references may be given only once')
+    require_host()
     try:
         tree, pin = pinned_tree(args.engine[0])
     except (ValueError, OSError, subprocess.CalledProcessError) as error:

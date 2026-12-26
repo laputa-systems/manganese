@@ -18,7 +18,7 @@ import zlib
 
 from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, standard_cases, verify_browser
 from references import Pair, Relation, encode_pairs, inventory, pair
-from resources_linux import resource
+from resources_linux import require_host, resource
 
 ROOT = Path(__file__).resolve().parent
 
@@ -379,6 +379,11 @@ class CaptureTest(unittest.TestCase):
                     finally:
                         client.close()
 
+    def test_resource_host(self):
+        with patch('resources_linux.sys.platform', 'darwin'):
+            with self.assertRaisesRegex(RuntimeError, 'requires Linux'):
+                require_host()
+
     def test_font_headers_and_media_types(self):
         with tempfile.TemporaryDirectory() as scratch:
             tree = Path(scratch)
@@ -396,6 +401,10 @@ class CaptureTest(unittest.TestCase):
                 for lines in (f'{field}: *\n{field}: *\n', f'{field}: https://example.test\n'):
                     sidecar.write_text(lines)
                     self.assertIsNone(resource(tree, 'font.woff'))
+
+            for data in ('Content-Type: ' + 'x' * 65536, 'Cache-Control: private\n' * 102):
+                sidecar.write_text(data)
+                self.assertIsNone(resource(tree, 'font.woff'))
 
     def test_file_reads_keep_the_directory_open_across_replacement(self):
         with tempfile.TemporaryDirectory() as scratch:
