@@ -27,6 +27,7 @@ const MAX_PAGES: usize = 16;
 
 struct Tab {
     page: Page,
+    pending: Option<Pending>,
     frame: String,
     loader: String,
     document: CommittedDocument,
@@ -40,7 +41,31 @@ struct Tab {
     height: u32,
 }
 
+struct Pending {
+    serial: std::num::NonZeroU64,
+    transfer: Pin<Box<dyn std::future::Future<Output = io::Result<crate::network::Load>>>>,
+}
+
+impl Tab {
+    fn start_request(&mut self, events: &EventPublisher) -> io::Result<()> {
+        if self.pending.is_some() || self.document.is_closed() { return Ok(()); }
+        let Some((serial, reference)) = self.page.take_request()? else { return Ok(()); };
+        let transfer = crate::network::xhr(events.clone(), self.frame.clone(), self.loader.clone(),
+            self.page.base().cloned(), reference);
+        self.pending = Some(Pending { serial, transfer: Box::pin(transfer) });
+        Ok(())
+    }
+
+    fn complete(&mut self, result: io::Result<crate::network::Load>, events: &EventPublisher) -> io::Result<()> {
+        let pending = self.pending.take().expect("only an active request can complete");
+        if self.document.is_closed() { return Ok(()); }
+        self.page.complete_request(pending.serial, result)?;
+        self.start_request(events)
+    }
+}
+
 enum Event {
+    Response(usize, io::Result<crate::network::Load>),
     Page(Option<PageCommand>),
     Inspect(usize, Option<RendererCommand>),
     Checkpoint,
@@ -50,6 +75,10 @@ async fn next(requests: &NavigationReceiver, tabs: &mut [Tab]) -> Event {
     let inspector = poll_fn(|cx| {
         for (index, tab) in tabs.iter_mut().enumerate() {
             if tab.document.is_closed() { return Poll::Ready(Event::Inspect(index, None)); }
+            if let Some(pending) = &mut tab.pending
+                && let Poll::Ready(result) = pending.transfer.as_mut().poll(cx) {
+                return Poll::Ready(Event::Response(index, result));
+            }
             if let Poll::Ready(command) = tab.commands.as_mut().poll_next(cx) {
                 return Poll::Ready(Event::Inspect(index, command));
             }
@@ -130,9 +159,9 @@ impl Browser {
             .ok_or_else(|| NavigationFailure::Failed("Execution context limit reached".into()))?;
         let (document, recv) = command.commit_rendered(&url, chain, &loader, title).ok_or(NavigationFailure::Stopped)?;
         page.committed();
-        if let Some(nav) = observation { nav.commit(); }
+        observation.into_iter().for_each(crate::network::Navigation::commit);
         let mut tab = Tab {
-            frame: frame.to_owned(), loader: loader.clone(), page, document,
+            frame: frame.to_owned(), loader: loader.clone(), page, document, pending: None,
             commands: Box::pin(recv), context, exception_id: 0, unique: RandomIds.target_id(), runtime: Vec::new(),
             width: 800, height: 600, dom: inspector::Dom::new(self.nodes.clone()),
         };
@@ -153,6 +182,9 @@ impl Browser {
         tab.dom.updated();
         if !self.events.publish_loaded(frame, &loader, [ready, monotonic_timestamp()]) {
             return Err(NavigationFailure::Stopped);
+        }
+        if let Err(error) = tab.start_request(&self.events) {
+            eprintln!("manganese: failed to read requests from the new page: {error}");
         }
         self.tabs.push(tab);
         Ok(loader)
@@ -197,8 +229,14 @@ impl Browser {
                         eprintln!("manganese: navigation failed: {reason}");
                     }
                 }
+                Event::Response(index, result) => {
+                    if let Err(error) = self.tabs[index].complete(result, &self.events) {
+                        eprintln!("manganese: failed to deliver a response: {error}");
+                    }
+                    self.tabs.rotate_left(index + 1);
+                }
                 Event::Inspect(index, Some(command)) => {
-                    self.tabs[index].inspect(command);
+                    self.tabs[index].inspect(command, &self.events);
                     self.tabs.rotate_left(index + 1);
                 }
                 Event::Inspect(index, None) => { self.tabs.swap_remove(index); }

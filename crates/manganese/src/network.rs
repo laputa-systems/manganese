@@ -18,13 +18,13 @@ pub use navigation::Navigation;
 pub use transport::run;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Kind { Document, Script, Style }
+enum Kind { Document, Script, Style, Xhr }
 
 impl Kind {
     fn limit(self) -> usize {
         match self {
             Self::Document => MAX_HTML,
-            Self::Script | Self::Style => MAX_RESOURCE,
+            Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
         }
     }
 }
@@ -129,14 +129,18 @@ fn delivery(head: &HttpResponseHeaders, kind: Kind) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported response policy"));
     }
     if http1::redirect::is_redirect_status(head.response_code()) { return Ok(()); }
+    if kind == Kind::Xhr && matches!(head.response_code(), 204 | 205) { return Ok(()); }
     if matches!(head.response_code(), 204 | 205 | 206 | 300..=399)
-        || (kind != Kind::Document && !(200..300).contains(&head.response_code())) {
+        || (matches!(kind, Kind::Style | Kind::Script) && !(200..300).contains(&head.response_code())) {
         return Err(io::Error::other("net::ERR_INVALID_RESPONSE"));
     }
-    let content = head.normalized_header(b"Content-Type").ok_or_else(|| io::Error::other("Missing Content-Type"))?;
+    let Some(content) = head.normalized_header(b"Content-Type") else {
+        return if kind == Kind::Xhr { Ok(()) } else { Err(io::Error::other("Missing Content-Type")) };
+    };
     let mut parts = content.split(|&c| c == b';').map(http1::http_util::trim_lws);
     let mime = parts.next().unwrap_or_default();
     let valid = match kind {
+        Kind::Xhr => true,
         Kind::Document => mime.eq_ignore_ascii_case(b"text/html"),
         Kind::Style => mime.eq_ignore_ascii_case(b"text/css"),
         Kind::Script => mime.eq_ignore_ascii_case(b"text/javascript") || mime.eq_ignore_ascii_case(b"application/javascript"),
@@ -150,6 +154,7 @@ fn delivery(head: &HttpResponseHeaders, kind: Kind) -> io::Result<()> {
 
 pub struct Load {
     pub url: Url,
+    pub status: u16,
     pub body: Vec<u8>,
     pub chain: Option<Vec<Vec<u8>>>,
 }
@@ -179,7 +184,8 @@ async fn redirects(
             str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
             if let Some(nav) = navigation { nav.received(&url, &response); }
             return Ok(Load {
-                url, body: response.body,
+                url, status: u16::try_from(response.head.response_code()).map_err(|_| io::ErrorKind::InvalidData)?,
+                body: response.body,
                 chain: (!response.certificates.is_empty()).then_some(response.certificates),
             });
         }
@@ -201,6 +207,20 @@ pub fn document(url: &str, navigation: &mut Navigation<'_>, closed: impl Fn() ->
     let parsed = Url::parse(url).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "net::ERR_INVALID_URL"))?;
     smol::block_on(load(parsed, Kind::Document, None, Instant::now() + Duration::from_secs(15), closed, Some(navigation)))
         .inspect_err(|error| navigation.failed(error))
+}
+
+pub async fn xhr(
+    events: devtools_endpoint::endpoint::EventPublisher, frame: String, loader: String, base: Option<Url>, reference: String,
+) -> io::Result<Load> {
+    use devtools_endpoint::registry::{IdSource, RandomIds};
+
+    let base = base.ok_or(io::ErrorKind::PermissionDenied)?;
+    let url = base.join(&reference).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let id = RandomIds.target_id();
+    let mut observation = Navigation::xhr(&events, &frame, &loader, &id, &base);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    load(url, Kind::Xhr, Some(&base), deadline, || false, Some(&mut observation)).await
+        .inspect_err(|error| observation.failed(error))
 }
 
 pub fn resource(

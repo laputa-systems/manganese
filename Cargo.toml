@@ -9,15 +9,15 @@ exclude = ["vendor/zlib-rs", "vendor/rawzip", "vendor/rust-brotli", "vendor/ruzs
 edition = "2024"
 
 [workspace.dependencies]
-glyph-masks = { package = "web-glyph-masks", git = "https://github.com/laputa-systems/vanadium", rev = "abc348956673d71cbd5d8ebd8a619054060ab1c1" }
-glyph-outlines = { package = "web-glyph-outlines", git = "https://github.com/laputa-systems/vanadium", rev = "abc348956673d71cbd5d8ebd8a619054060ab1c1" }
-js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "abc348956673d71cbd5d8ebd8a619054060ab1c1" }
-raster-2d = { package = "web-raster-2d", git = "https://github.com/laputa-systems/vanadium", rev = "abc348956673d71cbd5d8ebd8a619054060ab1c1" }
-shaping = { package = "web-shaping", git = "https://github.com/laputa-systems/vanadium", rev = "abc348956673d71cbd5d8ebd8a619054060ab1c1" }
-shell-interrupt = { git = "https://github.com/laputa-systems/vanadium", rev = "abc348956673d71cbd5d8ebd8a619054060ab1c1" }
-web-font = { git = "https://github.com/laputa-systems/vanadium", rev = "abc348956673d71cbd5d8ebd8a619054060ab1c1" }
-web-page = { git = "https://github.com/laputa-systems/vanadium", rev = "abc348956673d71cbd5d8ebd8a619054060ab1c1" }
-web-protocol = { git = "https://github.com/laputa-systems/vanadium", rev = "abc348956673d71cbd5d8ebd8a619054060ab1c1" }
+glyph-masks = { package = "web-glyph-masks", git = "https://github.com/laputa-systems/vanadium", rev = "5c024b728c606c11ecb51ab9637436ec6eb2976d" }
+glyph-outlines = { package = "web-glyph-outlines", git = "https://github.com/laputa-systems/vanadium", rev = "5c024b728c606c11ecb51ab9637436ec6eb2976d" }
+js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "5c024b728c606c11ecb51ab9637436ec6eb2976d" }
+raster-2d = { package = "web-raster-2d", git = "https://github.com/laputa-systems/vanadium", rev = "5c024b728c606c11ecb51ab9637436ec6eb2976d" }
+shaping = { package = "web-shaping", git = "https://github.com/laputa-systems/vanadium", rev = "5c024b728c606c11ecb51ab9637436ec6eb2976d" }
+shell-interrupt = { git = "https://github.com/laputa-systems/vanadium", rev = "5c024b728c606c11ecb51ab9637436ec6eb2976d" }
+web-font = { git = "https://github.com/laputa-systems/vanadium", rev = "5c024b728c606c11ecb51ab9637436ec6eb2976d" }
+web-page = { git = "https://github.com/laputa-systems/vanadium", rev = "5c024b728c606c11ecb51ab9637436ec6eb2976d" }
+web-protocol = { git = "https://github.com/laputa-systems/vanadium", rev = "5c024b728c606c11ecb51ab9637436ec6eb2976d" }
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std"] }
 
 [patch.crates-io]

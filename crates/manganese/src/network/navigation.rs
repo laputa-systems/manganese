@@ -13,7 +13,13 @@ use web_protocol::MAX_HTML;
 
 use super::{Kind, Response, transport};
 
+struct Xhr<'a> {
+    id: &'a str,
+    document: &'a Url,
+}
+
 pub struct Navigation<'a> {
+    xhr: Option<Xhr<'a>>,
     events: &'a EventPublisher,
     frame: &'a str,
     loader: &'a str,
@@ -81,30 +87,55 @@ fn rejected(code: i32) -> io::Error {
 
 impl<'a> Navigation<'a> {
     pub fn start(events: &'a EventPublisher, frame: &'a str, loader: &'a str) -> Self {
-        Self { events, frame, loader, capture: None, redirect: None }
+        Self { events, frame, loader, capture: None, redirect: None, xhr: None }
+    }
+
+    pub(super) fn xhr(events: &'a EventPublisher, frame: &'a str, loader: &'a str, id: &'a str,
+        document: &'a Url) -> Self {
+        let mut observation = Self::start(events, frame, loader);
+        observation.xhr = Some(Xhr { id, document });
+        observation
+    }
+
+    fn request_id(&self) -> &str {
+        self.xhr.as_ref().map_or(self.loader, |xhr| xhr.id)
+    }
+
+    fn resource_type(&self) -> &'static str {
+        if self.xhr.is_some() { "XHR" } else { "Document" }
     }
 
     fn publish(&self, method: &str, extra: &str) {
         let event = format!(
             r#"{{"method":"Network.{method}","params":{{"requestId":"{}","timestamp":{},{} }}}}"#,
-            self.loader, monotonic_timestamp(), extra
+            self.request_id(), monotonic_timestamp(), extra
         );
         self.events.publish(&Session::Page(self.frame.to_owned()), &event);
     }
 
     pub(super) async fn intercept(&mut self, url: &Url, parsed: &RequestUrl) -> io::Result<Option<Response>> {
-        let fields = transport::headers(Kind::Document, parsed);
+        let url = &url[..Position::AfterQuery];
+        let (kind, document, initiator, priority) = match &self.xhr {
+            Some(xhr) => (Kind::Xhr, &xhr.document[..Position::AfterQuery], "script", "High"),
+            None => (Kind::Document, url, "other", "VeryHigh"),
+        };
+        let mut fields = transport::headers(kind, parsed);
+        if self.xhr.is_some() { fields.push((b"Referer".to_vec(), document.as_bytes().to_vec())); }
         let fields: Vec<_> = fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs_f64();
-        let url = &url[..Position::AfterQuery];
-        let request = DocumentRequest { frame: self.frame, loader: self.loader, url, headers: &fields };
         let redirect = self.redirect.take().map_or_else(String::new, |prior| format!(r#","redirectResponse":{prior}"#));
-        let quoted = string(url);
-        self.capture.get_or_insert_with(|| self.events.observe_document(self.frame, self.loader));
+        if self.capture.is_none() {
+            self.capture = Some(match &self.xhr {
+                Some(xhr) => self.events.observe_resource(self.frame, self.loader, xhr.id)?,
+                None => self.events.observe_document(self.frame, self.loader),
+            });
+        }
         self.publish("requestWillBeSent", &format!(
-            r#""loaderId":"{}","frameId":"{}","type":"Document","documentURL":{quoted},"wallTime":{wall},"request":{{"url":{quoted},"method":"GET","headers":{},"initialPriority":"VeryHigh","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{{"type":"other"}},"redirectHasExtraInfo":false{redirect}"#,
-            self.loader, self.frame, headers(&fields)
+            r#""loaderId":"{}","frameId":"{}","type":"{}","documentURL":{},"wallTime":{wall},"request":{{"url":{},"method":"GET","headers":{},"initialPriority":"{priority}","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{{"type":"{initiator}"}},"redirectHasExtraInfo":false{redirect}"#,
+            self.loader, self.frame, self.resource_type(), string(document), string(url), headers(&fields)
         ));
+        if self.xhr.is_some() { return Ok(None); }
+        let request = DocumentRequest { frame: self.frame, loader: self.loader, url, headers: &fields };
         let action = self.events.pause_document_request(request).await;
         match action {
             DocumentDecision::Fulfill(input) => fulfill(input).map(Some),
@@ -132,26 +163,35 @@ impl<'a> Navigation<'a> {
             return;
         }
         self.publish("responseReceived", &format!(
-            r#""loaderId":"{}","frameId":"{}","type":"Document","hasExtraInfo":false,"response":{info}"#,
-            self.loader, self.frame
+            r#""loaderId":"{}","frameId":"{}","type":"{}","hasExtraInfo":false,"response":{info}"#,
+            self.loader, self.frame, self.resource_type()
         ));
         let capture = self.capture.as_ref().expect("a document response follows its request");
         capture.receive_chunk(&response.body, monotonic_timestamp());
         capture.finish(&mime, &response.body);
         self.publish("loadingFinished", &format!(r#""encodedDataLength":{size}"#));
+        if self.xhr.is_some() { self.capture = None; }
     }
 
-    pub(super) fn failed(&self, error: &io::Error) {
-        let Some(capture) = &self.capture else { return; };
+    pub(super) fn failed(&mut self, error: &io::Error) {
+        let Some(capture) = self.capture.take() else { return; };
         capture.fail();
         let canceled = matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted);
         let message = if canceled { "net::ERR_ABORTED".into() } else { error.to_string() };
         self.publish("loadingFailed", &format!(
-            r#""type":"Document","errorText":{},"canceled":{canceled}"#, string(&message)
+            r#""type":"{}","errorText":{},"canceled":{canceled}"#, self.resource_type(), string(&message)
         ));
     }
 
-    pub fn commit(self) {
-        if let Some(capture) = self.capture { capture.commit(); }
+    pub fn commit(mut self) {
+        if let Some(capture) = self.capture.take() { capture.commit(); }
+    }
+}
+
+impl Drop for Navigation<'_> {
+    fn drop(&mut self) {
+        if self.xhr.is_some() && self.capture.is_some() {
+            self.failed(&io::ErrorKind::ConnectionAborted.into());
+        }
     }
 }

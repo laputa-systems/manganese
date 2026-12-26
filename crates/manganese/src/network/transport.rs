@@ -45,20 +45,20 @@ pub(super) fn headers(kind: Kind, url: &RequestUrl) -> Vec<(Vec<u8>, Vec<u8>)> {
     add("User-Agent", HEADLESS_USER_AGENT);
     add("Accept", match kind {
         Kind::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-        Kind::Script => "*/*",
+        Kind::Script | Kind::Xhr => "*/*",
         Kind::Style => "text/css,*/*;q=0.1",
     });
     if trustworthy {
-        if kind == Kind::Document {
-            add("Sec-Fetch-Site", "none");
-            add("Sec-Fetch-Mode", "navigate");
-            add("Sec-Fetch-User", "?1");
-            add("Sec-Fetch-Dest", "document");
-        } else {
-            add("Sec-Fetch-Site", "same-origin");
-            add("Sec-Fetch-Mode", "no-cors");
-            add("Sec-Fetch-Dest", if kind == Kind::Style { "style" } else { "script" });
-        }
+        let (site, mode, destination) = match kind {
+            Kind::Document => ("none", "navigate", "document"),
+            Kind::Xhr => ("same-origin", "cors", "empty"),
+            Kind::Style => ("same-origin", "no-cors", "style"),
+            Kind::Script => ("same-origin", "no-cors", "script"),
+        };
+        add("Sec-Fetch-Site", site);
+        add("Sec-Fetch-Mode", mode);
+        if kind == Kind::Document { add("Sec-Fetch-User", "?1"); }
+        add("Sec-Fetch-Dest", destination);
     }
     add("Accept-Encoding", http1::request::accept_encoding(url));
     headers

@@ -83,18 +83,52 @@ pub(crate) fn receive(socket: &impl AsFd, packet: &mut [u8; MAX_PACKET]) -> io::
     Ok((msg.bytes, attachment))
 }
 
+pub struct Budget {
+    requests: usize,
+    bytes: usize,
+    last_serial: u64,
+}
+
+impl Budget {
+    pub fn new() -> Self {
+        Self { requests: web_page::MAX_REQUESTS, bytes: web_page::MAX_PAGE_BYTES, last_serial: 0 }
+    }
+
+    fn admit(&mut self) -> io::Result<()> {
+        self.requests = self.requests.checked_sub(1).ok_or_else(invalid)?;
+        Ok(())
+    }
+
+    pub fn charge(&mut self, len: usize) -> bool {
+        let Some(bytes) = self.bytes.checked_sub(len) else { return false };
+        self.bytes = bytes;
+        true
+    }
+
+    fn take(&mut self, serial: std::num::NonZeroU64) -> io::Result<()> {
+        if serial.get() <= self.last_serial { return Err(invalid()); }
+        self.admit()?;
+        self.last_serial = serial.get();
+        Ok(())
+    }
+}
+
 pub fn exchange(
     socket: &impl AsFd,
     request: &ToPage,
     body: Option<&[u8]>,
     deadline: std::time::Instant,
     target: Option<&crate::browser::Target>,
+    budget: &mut Budget,
 ) -> io::Result<(FromPage, Option<Vec<u8>>)> {
     let cancelled = || target.is_some_and(crate::browser::Target::closed);
     crate::interrupt::wait(socket, rustix::event::PollFlags::OUT, Some(deadline), &cancelled)?;
     send(socket, &request.encode().map_err(protocol)?, request.attachment_len().map_err(protocol)?, body)?;
     let mut serial = NonZeroU32::MIN;
-    let mut remaining = web_page::MAX_PAGE_BYTES.checked_sub(body.map_or(0, <[u8]>::len)).ok_or_else(invalid)?;
+    if let ToPage::Commit { bytes, .. } = request {
+        budget.admit()?;
+        if !budget.charge(*bytes as usize) { return Err(invalid()); }
+    }
     let mut packet = [0; MAX_PACKET];
     loop {
         crate::interrupt::wait(socket, rustix::event::PollFlags::IN, Some(deadline), &cancelled)?;
@@ -103,12 +137,12 @@ pub fn exchange(
         let FromPage::Fetch { id, destination, ref reference, .. } = reply else {
             reply.validate_reply(request).map_err(protocol)?;
             let data = read_attachment(attachment, reply.attachment_len().map_err(protocol)?)?;
+            if let FromPage::Request { serial, .. } = reply { budget.take(serial)?; }
             return Ok((reply, data));
         };
         reply.validate_fetch(request, serial).map_err(protocol)?;
-        if attachment.is_some() || serial.get() as usize >= web_page::MAX_REQUESTS {
-            return Err(invalid());
-        }
+        if attachment.is_some() { return Err(invalid()); }
+        budget.admit()?;
         let resource = match target.and_then(|target| target.base.as_ref()) {
             Some(base) if !reference.starts_with("data:") => {
                 use web_protocol::FetchFailure;
@@ -125,8 +159,7 @@ pub fn exchange(
             _ => crate::resources::load(reference, destination).map(|body| ("/".to_owned(), body)),
         };
         let (response, data) = match resource {
-            Ok((path, bytes)) if bytes.len() <= remaining => {
-                remaining -= bytes.len();
+            Ok((path, bytes)) if budget.charge(bytes.len()) => {
                 (ToPage::Fetched { id, serial, path, bytes: bytes.len() as u32 }, Some(bytes))
             }
             Ok(_) => (ToPage::FetchFailed { id, serial, reason: web_protocol::FetchFailure::Limit }, None),
@@ -161,7 +194,7 @@ mod tests {
     fn expired_page_operation_does_not_wait_for_a_reply() {
         let (a, _b) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap();
         let stop = ToPage::Stop { id: NonZeroU64::MIN };
-        let error = exchange(&a, &stop, None, std::time::Instant::now(), None).unwrap_err();
+        let error = exchange(&a, &stop, None, std::time::Instant::now(), None, &mut Budget::new()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
@@ -229,7 +262,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         reply(&b, &fetch, None).unwrap();
         reply(&b, &fetch, None).unwrap();
-        let result = exchange(&a, &commit, Some(b"x"), deadline, None);
+        let result = exchange(&a, &commit, Some(b"x"), deadline, None, &mut Budget::new());
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(request(&b).unwrap(), (commit.clone(), Some(vec![b'x'])));
         let (response, data) = request(&b).unwrap();
@@ -239,9 +272,34 @@ mod tests {
         let (a, b) = sockets();
         let title = ToPage::Title { id };
         reply(&b, &fetch, None).unwrap();
-        assert!(exchange(&a, &title, None, deadline, None).is_err());
+        assert!(exchange(&a, &title, None, deadline, None, &mut Budget::new()).is_err());
         send(&b, &fetch.encode().unwrap(), Some(0), Some(b"")).unwrap();
-        assert!(exchange(&a, &commit, Some(b"x"), deadline, None).is_err());
+        assert!(exchange(&a, &commit, Some(b"x"), deadline, None, &mut Budget::new()).is_err());
+    }
+
+    #[test]
+    fn queued_requests_share_the_parser_budget_and_reject_replays() {
+        let id = NonZeroU64::MIN;
+        let mut budget = Budget { bytes: 4, requests: 2, last_serial: 0 };
+        budget.admit().unwrap();
+        assert!(budget.charge(1));
+        budget.take(id).unwrap();
+        assert!(!budget.charge(4));
+        assert!(budget.charge(3));
+        assert!(budget.take(id.checked_add(1).unwrap()).is_err());
+
+        let (a, b) = sockets();
+        let mut budget = Budget::new();
+        for n in [1, 2] {
+            let id = NonZeroU64::new(n).unwrap();
+            let command = ToPage::TakeRequest { id };
+            let request = FromPage::Request { id, serial: NonZeroU64::MIN, reference: "/tea".into() };
+            reply(&b, &request, None).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let result = exchange(&a, &command, None, deadline, None, &mut budget);
+            if n == 1 { assert_eq!(result.unwrap().0, request); }
+            else { assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData); }
+        }
     }
 
     #[test]
@@ -258,7 +316,7 @@ mod tests {
             let len = response.attachment_len().unwrap().unwrap();
             reply(&b, &response, Some(&bytes[..len])).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            assert!(exchange(&a, &render, None, deadline, None).is_err());
+            assert!(exchange(&a, &render, None, deadline, None, &mut Budget::new()).is_err());
             assert_eq!(request(&b).unwrap(), (render.clone(), None));
         }
     }

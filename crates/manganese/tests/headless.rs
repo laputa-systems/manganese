@@ -153,3 +153,10 @@ fn invalid_page_sessions_die_without_affecting_other_pages() {
     let healthy = run("--dump-dom", HTML.as_bytes());
     assert!(healthy.status.success(), "{healthy:?}");
 }
+
+#[test]
+fn a_one_shot_dump_does_not_claim_a_pending_request_completed() {
+    let output = run("--dump-dom", b"<script>let x=new XMLHttpRequest();x.open('GET','/never');x.send()</script>");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(output.stdout.is_empty());
+}

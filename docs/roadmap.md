@@ -17,16 +17,17 @@ This is the single plan for this repository: all current and future work, and th
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
   requirements and 356 observations. Both targets are installed in
-  Vanadium. With the pinned face at `abc3489`, 58 of the 177296
-  required cases passed, up from four with none lost. These are five
-  CSS background tests and 53 CSS color tests. The paint control
-  passed. The shell still needs testharness reporting. Extend both
+  Vanadium. With the pinned face at `f09d148`, 59 of the 177296
+  required cases passed, one more than at `abc3489` with none lost.
+  These are five CSS background tests and 54 CSS color tests. The
+  shell can report testharness results. The upstream harness still
+  needs unsupported JavaScript, including async functions. Extend both
   targets across the kept surface.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `abc3489`, including the shared shaping and raster libraries. Filtered
+  `5c024b7`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -39,7 +40,9 @@ This is the single plan for this repository: all current and future work, and th
   certificate rejection and cancellation. `Page.stopLoading` releases
   paused requests and stalled parser reads without replacing the
   current document. The filtered worker decodes
-  gzip, deflate, Brotli and Zstandard. DevTools can now inspect a
+  gzip, deflate, Brotli and Zstandard. Asynchronous same-origin XHR
+  GETs return UTF-8 text to page scripts. DevTools can inspect the
+  pending page and retrieve both response bodies. It can inspect a
   3000-level live DOM, query scoped selectors and retrieve attributes
   and HTML. Node IDs are scoped to one attachment and expire on reload.
   Clients can retrieve block geometry and hit-test a CSS pixel before

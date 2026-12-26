@@ -122,6 +122,7 @@ pub fn run() -> io::Result<()> {
         .map_err(|_| io::Error::other("invalid default font"))?;
     let mut page: Option<Page<'_>> = None;
     let mut last = 0;
+    let mut pending = None;
     let mut preloads = Vec::new();
     let mut remaining = web_protocol::MAX_SCRIPT;
     loop {
@@ -174,6 +175,41 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
+            ToPage::TakeRequest { .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                if pending.is_some() { return Err(io::ErrorKind::InvalidData.into()); }
+                match page.take_request() {
+                    Ok(Some(request)) => {
+                        let message = FromPage::Request { id, serial: request.serial, reference: request.reference };
+                        packet::reply(&socket, &message, None)?;
+                        pending = Some(message);
+                        continue;
+                    }
+                    Ok(None) => {
+                        packet::reply(&socket, &FromPage::Idle { id }, None)?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
+            ToPage::Response { serial, .. } | ToPage::NetworkError { serial, .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                let queued = pending.take().ok_or(io::ErrorKind::InvalidData)?;
+                request.validate_completion(&queued).map_err(|_| io::ErrorKind::InvalidData)?;
+                let response = if let ToPage::Response { status, .. } = request {
+                    let body = data.as_deref().ok_or(io::ErrorKind::InvalidData)?;
+                    let text = request.response_text(body).map_err(|_| io::ErrorKind::InvalidData)?;
+                    Ok(web_page::TextResponse { status, text })
+                } else { Err(web_page::NetworkError) };
+                match page.complete_request(serial, response) {
+                    Ok(()) => {
+                        packet::reply(&socket, &FromPage::Completed { id }, None)?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
+            ToPage::Mouse { .. } => Failure::Unsupported,
             ToPage::Snapshot { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
                 match page.snapshot().and_then(|nodes| {

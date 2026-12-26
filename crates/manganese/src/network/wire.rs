@@ -51,7 +51,7 @@ pub(super) fn start(socket: &impl AsFd, request: &Request) -> io::Result<()> {
     put(&mut data, request.url.as_bytes())?;
     put(&mut data, request.referer.as_bytes())?;
     if data.len() > REQUEST { return Err(invalid()); }
-    send(socket, match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3 }, &data)
+    send(socket, match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4 }, &data)
 }
 
 pub(super) fn request(socket: &impl AsFd) -> io::Result<Request> {
@@ -60,6 +60,7 @@ pub(super) fn request(socket: &impl AsFd) -> io::Result<Request> {
         1 => Kind::Document,
         2 => Kind::Script,
         3 => Kind::Style,
+        4 => Kind::Xhr,
         _ => return Err(invalid()),
     };
     let mut fields = data.as_slice();

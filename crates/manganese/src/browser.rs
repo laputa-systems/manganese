@@ -29,18 +29,20 @@ struct Process {
     target: Option<Target>,
     worker: Worker,
     next: NonZeroU64,
+    budget: packet::Budget,
 }
 
 impl Process {
     fn spawn(target: Option<Target>) -> io::Result<Self> {
         interrupt::checkpoint()?;
         if target.as_ref().is_some_and(Target::closed) { return Err(io::ErrorKind::ConnectionAborted.into()); }
-        Ok(Self { worker: Worker::spawn(Role::Page)?, target, next: NonZeroU64::MIN })
+        Ok(Self { worker: Worker::spawn(Role::Page)?, target, next: NonZeroU64::MIN, budget: packet::Budget::new() })
     }
 
     fn call(&mut self, request: ToPage, body: Option<&[u8]>) -> io::Result<(FromPage, Option<Vec<u8>>)> {
         self.next = self.next.checked_add(1).ok_or_else(|| io::Error::other("page request limit"))?;
-        let (reply, bytes) = packet::exchange(&self.worker.socket, &request, body, Instant::now() + TIMEOUT, self.target.as_ref())
+        let (reply, bytes) = packet::exchange(&self.worker.socket, &request, body, Instant::now() + TIMEOUT,
+            self.target.as_ref(), &mut self.budget)
             .inspect_err(|_| self.worker.terminate())?;
         match reply {
             FromPage::Failed { reason: Failure::Exception, .. } => Ok((reply, None)),
@@ -119,6 +121,31 @@ impl Page {
         let dom = process.call(commit, Some(html))?.1.ok_or(io::ErrorKind::InvalidData)?;
         let dom = String::from_utf8(dom).map_err(|_| io::ErrorKind::InvalidData)?;
         Ok((Self { process }, dom))
+    }
+
+    pub fn take_request(&mut self) -> io::Result<Option<(NonZeroU64, String)>> {
+        let (reply, _) = self.process.call(ToPage::TakeRequest { id: self.process.next }, None)?;
+        match reply {
+            FromPage::Idle { .. } => Ok(None),
+            FromPage::Request { serial, reference, .. } => Ok(Some((serial, reference))),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    pub fn complete_request(&mut self, serial: NonZeroU64, result: io::Result<crate::network::Load>) -> io::Result<()> {
+        let id = self.process.next;
+        let (message, data) = match &result {
+            Ok(load) if self.process.budget.charge(load.body.len()) => {
+                let status = load.status;
+                let bytes = u32::try_from(load.body.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+                (ToPage::Response { id, serial, status, bytes }, Some(load.body.as_slice()))
+            }
+            _ => (ToPage::NetworkError { id, serial }, None),
+        };
+        match self.process.call(message, data)?.0 {
+            FromPage::Completed { .. } => Ok(()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
     }
 
     pub fn snapshot(&mut self) -> io::Result<Vec<web_protocol::Node>> {

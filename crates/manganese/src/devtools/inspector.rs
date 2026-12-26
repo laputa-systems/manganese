@@ -221,10 +221,18 @@ impl Tab {
         Ok("{}".into())
     }
 
-    pub(super) fn inspect(&mut self, request: RendererCommand) {
+    pub(super) fn inspect(&mut self, request: RendererCommand, events: &EventPublisher) {
         if !request.client().is_active() { return; }
         let id = request.id;
-        match self.handle(&request) {
+        let runs_script = match &request.request {
+            RendererRequest::AddScript(_) => true,
+            RendererRequest::Protocol { method, .. } => method == "Runtime.evaluate",
+        };
+        let result = self.handle(&request);
+        if runs_script && let Err(error) = self.start_request(events) {
+            eprintln!("manganese: failed to read page requests: {error}");
+        }
+        match result {
             Ok(value) => request.respond(format!(r#"{{"id":{id},"result":{value}}}"#).as_bytes()),
             Err(error) => {
                 let (code, text) = error.message();

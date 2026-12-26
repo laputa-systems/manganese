@@ -157,9 +157,9 @@ The page keeps a fixed tree after parsing. Inspector snapshots therefore
 use the document's preorder indices internally. Adding structural edits
 requires stable page identifiers and change notifications.
 `Memory.getDOMCounters` reports the one live document in this page
-process, all its nodes including whitespace, and zero registered script
-listeners. Event handler attributes and listener registration remain
-unsupported.
+process and all its nodes including whitespace. The listener field
+still reports zero even when a script has registered DOM listeners.
+Event handler attributes remain unsupported.
 
 The first navigation can receive inspector commands before it finishes.
 `NavigationCommand::commit_rendered` returns the committed document
@@ -222,8 +222,18 @@ sheets resolve against the final document URL. They must stay on the
 same origin across redirects and have a JavaScript or CSS media type.
 `Page.getFrameTree` reports the final URL, fragment and security origin.
 
-Use `Network.enable` for document events and `Network.getResponseBody`
-with the document request ID after `Network.loadingFinished`.
+An attached tab can issue asynchronous `XMLHttpRequest` GETs for UTF-8
+text. The browser resolves the URL and requires the document origin on
+every hop. HTTP errors such as 404 reach `onload` with their status.
+A failed transfer invokes `onerror` with status zero. Other commands can
+inspect the page during the transfer. Each tab starts one transfer at a
+time. `abort()` suppresses delivery but an active transfer still drains
+or times out before the next one starts. Replacing or closing the tab
+cancels the transfer and reaps its worker. A one-shot command rejects a
+page that still has a pending request.
+
+Use `Network.enable` for document and XHR events and `Network.getResponseBody`
+with the corresponding request ID after `Network.loadingFinished`.
 Each attached Network session retains completed response bodies for
 its current loader and separates the active subresource stream from a
 pending navigation. A successful commit drops older loaders. The last
@@ -232,8 +242,9 @@ requests. Per-resource and total buffer limits apply to stored bodies,
 with the newest responses retained first.
 `Fetch.enable` can pause the document before resolution. Continue, fail
 or fulfill it on the owning session. Include a supported Content-Type
-when fulfilling a document. Authentication challenges, subresource
-events, request overrides and response-stage interception remain open.
+when fulfilling a document. Authentication challenges, parser
+resource events, subresource interception, request overrides and
+response-stage interception remain open.
 
 The browser checks the [Fetch port list](https://fetch.spec.whatwg.org/#port-blocking),
 redirects, origin, response policy and type. It resolves a name and

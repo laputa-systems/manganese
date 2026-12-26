@@ -474,3 +474,151 @@ fn stop_loading_invalidates_paused_requests_and_next_navigation_can_continue() {
         client.close();
     });
 }
+
+fn local_page(client: &mut Client, session: &str, listener: &TcpListener, body: &str) -> serde_json::Value {
+    let url = format!("http://{}/app", listener.local_addr().unwrap());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (socket, line) = request(listener);
+            assert!(line.starts_with("GET /app HTTP/1.1"));
+            reply(socket, "200 OK\r\nContent-Type: text/html", body);
+        });
+        let result = client.call(session, "Page.navigate", json!({"url":url}));
+        assert!(result["loaderId"].is_string(), "{result}");
+        result
+    })
+}
+
+fn wait_for_state(client: &mut Client, session: &str, expected: &str) {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = client.eval(session, "state");
+        if state["value"] == expected { break; }
+        assert!(std::time::Instant::now() < until, "waiting for {expected:?}, got {state}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn delayed_xhr_keeps_inspection_live_and_captures_both_bodies() {
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut client = Client::open();
+    let session = client.initial();
+    client.call(&session, "Network.enable", json!({}));
+    let body = concat!("<!doctype html><body><div id=tea>Tea</div><script>",
+        "var state='starting', xhr=new XMLHttpRequest(); xhr.open('GET', 'stock?item=tea');",
+        "xhr.onload=function(){document.body.id='done';state=this.status+':'+this.responseText;",
+        "queueMicrotask(()=>state+='!')}; xhr.send();state='pending'</script>");
+    let nav = local_page(&mut client, &session, &listener, body);
+    let (socket, start) = request(&listener);
+    assert!(start.starts_with("GET /stock?item=tea HTTP/1.1\r\n"), "{start}");
+    for header in ["Sec-Fetch-Mode: cors", "Sec-Fetch-Dest: empty", "Sec-Fetch-Site: same-origin", "Accept: */*"] {
+        assert!(start.contains(&format!("\r\n{header}\r\n")), "{start}");
+    }
+    assert!(start.contains(&format!("\r\nReferer: {origin}/app\r\n")), "{start}");
+    assert_eq!(client.eval(&session, "state")["value"], "pending");
+    assert_eq!(client.eval(&session, "xhr.readyState")["value"], 1);
+    let sent = client.events.iter().find(|event|
+        event["method"] == "Network.requestWillBeSent" && event["params"]["type"] == "XHR").unwrap();
+    let id = sent["params"]["requestId"].clone();
+    assert_ne!(id, nav["loaderId"]);
+    assert_eq!(sent["params"]["loaderId"], nav["loaderId"]);
+    assert_eq!(sent["params"]["documentURL"], format!("{origin}/app"));
+    assert_eq!(sent["params"]["request"]["url"], format!("{origin}/stock?item=tea"));
+    reply(socket, "302 Found\r\nLocation: /answer", "");
+    let (socket, redirected) = request(&listener);
+    assert!(redirected.starts_with("GET /answer HTTP/1.1"));
+    let text = "ready 🍵";
+    reply(socket, "404 Not Found\r\nContent-Type: text/plain; charset=utf-8", text);
+    wait_for_state(&mut client, &session, &format!("404:{text}!"));
+    assert_eq!(client.eval(&session, "document.body.id")["value"], "done");
+    let events: Vec<_> = client.events.iter().filter(|event| event["params"]["requestId"] == id).collect();
+    let methods: Vec<_> = events.iter().map(|event| event["method"].as_str().unwrap()).collect();
+    assert_eq!(methods, ["Network.requestWillBeSent", "Network.requestWillBeSent", "Network.responseReceived",
+        "Network.dataReceived", "Network.loadingFinished"]);
+    assert_eq!(events[1]["params"]["redirectResponse"]["status"], 302);
+    assert_eq!(events[2]["params"]["response"]["status"], 404);
+    assert_eq!(events[2]["params"]["type"], "XHR");
+    for (request, content) in [(&nav["loaderId"], body), (&id, text)] {
+        let got = client.call(&session, "Network.getResponseBody", json!({"requestId":request}));
+        assert_eq!(got, json!({"body":content, "base64Encoded":false}));
+    }
+    client.close();
+}
+
+#[test]
+fn xhr_after_evaluation_denies_cross_origin_and_opaque_pages_before_dialing() {
+    let listener = server();
+    let foreign = server();
+    let forbidden = format!("http://{}/other", foreign.local_addr().unwrap());
+    let mut client = Client::open();
+    let session = client.initial();
+    let send = |client: &mut Client, path: &str| {
+        let source = format!("var state='waiting', x=new XMLHttpRequest();x.open('GET','{path}');\
+            x.onload=function(){{state='leaked'}};x.onerror=function(){{state='blocked:'+x.status}};x.send()");
+        client.eval(&session, &source);
+    };
+    send(&mut client, &forbidden);
+    wait_for_state(&mut client, &session, "blocked:0");
+    local_page(&mut client, &session, &listener, "<body>Current");
+    send(&mut client, &forbidden);
+    wait_for_state(&mut client, &session, "blocked:0");
+    send(&mut client, "/hop");
+    let (socket, start) = request(&listener);
+    assert!(start.starts_with("GET /hop HTTP/1.1"));
+    reply(socket, &format!("302 Found\r\nLocation: {forbidden}"), "");
+    wait_for_state(&mut client, &session, "blocked:0");
+    foreign.set_nonblocking(true).unwrap();
+    assert_eq!(foreign.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    client.close();
+}
+
+#[test]
+fn replacement_reaps_an_outstanding_xhr_without_delivery_to_the_next_page() {
+    let listener = server();
+    let mut client = Client::open();
+    let session = client.initial();
+    client.call(&session, "Network.enable", json!({}));
+    local_page(&mut client, &session, &listener,
+        "<body><script>var state='old', x=new XMLHttpRequest();x.open('GET','/stall');\
+        x.onload=x.onerror=function(){state='leaked'};x.send()</script>");
+    let (mut stalled, _) = request(&listener);
+    assert_eq!(client.eval(&session, "state")["value"], "old");
+    let sent = client.events.iter().find(|e| e["method"] == "Network.requestWillBeSent" && e["params"]["type"] == "XHR").unwrap();
+    let id = sent["params"]["requestId"].clone();
+    let next = client.call(&session, "Page.navigate", json!({"url":"data:text/html,<script>var state='new'</script>"}));
+    assert!(next["loaderId"].is_string(), "{next}");
+    assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
+    assert_eq!(client.eval(&session, "state")["value"], "new");
+    let event = client.events.iter().find(|e| e["method"] == "Network.loadingFailed" && e["params"]["requestId"] == id).unwrap();
+    assert_eq!(event["params"]["canceled"], true);
+    assert_eq!(event["params"]["errorText"], "net::ERR_ABORTED");
+    client.close();
+}
+
+#[test]
+fn xhr_abort_and_reopen_deliver_only_the_fresh_response() {
+    let listener = server();
+    let mut client = Client::open();
+    let session = client.initial();
+    local_page(&mut client, &session, &listener,
+        "<body><script>var state='', x=new XMLHttpRequest();x.open('GET','/first');\
+        x.onabort=function(){state+='abort;'};x.onerror=function(){state+='error;'};\
+        x.onload=function(){state+=x.responseText};x.send()</script>");
+    let (socket, first) = request(&listener);
+    assert!(first.starts_with("GET /first HTTP/1.1"));
+    let reopened = client.eval(&session, "x.abort();x.open('GET','/again');x.send();state");
+    assert_eq!(reopened["value"], "abort;");
+    reply(socket, "200 OK\r\nContent-Type: text/plain", "stale");
+    let (socket, second) = request(&listener);
+    assert!(second.starts_with("GET /again HTTP/1.1"));
+    assert_eq!(client.eval(&session, "state")["value"], "abort;");
+    encoded_reply(socket, "text/plain", "gzip", &compressed("fresh 🍵".as_bytes(), true));
+    wait_for_state(&mut client, &session, "abort;fresh 🍵");
+    client.eval(&session, "x.open('GET','/stall');x.send()");
+    let (mut stalled, last) = request(&listener);
+    assert!(last.starts_with("GET /stall HTTP/1.1"));
+    client.close();
+    assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
+}
