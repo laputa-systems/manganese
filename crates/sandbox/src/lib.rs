@@ -141,7 +141,7 @@ impl Grant<'_> {
 }
 
 mod compiler;
-pub use compiler::page_filter;
+pub use compiler::{native_network_filter, page_filter};
 
 #[cfg(test)]
 mod tests {

@@ -62,18 +62,29 @@ fn remote_object(value: Value) -> String {
 }
 
 impl Tab {
+    fn origin(&self) -> String {
+        self.page.base().map_or_else(|| "null".into(), |url| url.origin().ascii_serialization())
+    }
+
     pub(super) fn frame_info(&self) -> String {
-        let url = quote(self.document.url());
+        let (url, fragment) = self.document.url().split_once('#').map_or((self.document.url(), String::new()),
+            |(url, fragment)| (url, format!(r#","urlFragment":{}"#, quote(&format!("#{fragment}")))));
+        let base = self.page.base();
+        let domain = base.and_then(|url| url.host_str()).map(manganese_url::private_domain_and_registry).unwrap_or("");
+        let local = base.is_some_and(|url| http1::request_url::RequestUrl::parse(url.as_str()).is_ok_and(|u| u.is_localhost()));
+        let security = if base.is_some_and(|url| url.scheme() == "https") {
+            "Secure"
+        } else if local { "SecureLocalhost" } else { "InsecureScheme" };
         format!(
-            r#"{{"id":"{}","loaderId":"{}","url":{url},"domainAndRegistry":"","securityOrigin":"null","mimeType":"text/html","secureContextType":"InsecureScheme","crossOriginIsolatedContextType":"NotIsolated","gatedAPIFeatures":[]}}"#,
-            self.frame, self.loader,
+            r#"{{"id":"{}","loaderId":"{}","url":{}{fragment},"domainAndRegistry":{},"securityOrigin":{},"securityOriginDetails":{{"isLocalhost":{local}}},"mimeType":"text/html","secureContextType":"{security}","crossOriginIsolatedContextType":"NotIsolated","gatedAPIFeatures":[]}}"#,
+            self.frame, self.loader, quote(url), quote(domain), quote(&self.origin()),
         )
     }
 
     pub(super) fn notify_context(&self, client: &RendererClient) {
         client.notify(format!(
-            r#"{{"method":"Runtime.executionContextCreated","params":{{"context":{{"id":{},"origin":"null","name":"","uniqueId":"{}","auxData":{{"isDefault":true,"type":"default","frameId":"{}"}}}}}}}}"#,
-            self.context, self.unique, self.frame,
+            r#"{{"method":"Runtime.executionContextCreated","params":{{"context":{{"id":{},"origin":{},"name":"","uniqueId":"{}","auxData":{{"isDefault":true,"type":"default","frameId":"{}"}}}}}}}}"#,
+            self.context, quote(&self.origin()), self.unique, self.frame,
         ).as_bytes());
     }
 

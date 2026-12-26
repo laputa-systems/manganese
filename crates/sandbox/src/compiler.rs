@@ -121,6 +121,22 @@ impl Compiler {
 /// The native page agent and its launcher share one socket on descriptor zero.
 /// Install with TSYNC after initializing the heap and before reading browser messages.
 pub fn page_filter() -> Vec<sock_filter> {
+    native_filter(&[])
+}
+
+/// One connected stream, a preinitialized executor and the browser channel.
+/// The browser retains authority to resolve names and open new connections.
+pub fn native_network_filter() -> Vec<sock_filter> {
+    native_filter(&[
+        bpf::SYS_read, bpf::SYS_readv, bpf::SYS_write, bpf::SYS_writev,
+        bpf::SYS_recvfrom, bpf::SYS_sendto, bpf::SYS_shutdown,
+        bpf::SYS_epoll_ctl, bpf::SYS_epoll_wait, bpf::SYS_epoll_pwait,
+        bpf::SYS_epoll_pwait2, bpf::SYS_futex, bpf::SYS_clock_gettime,
+        bpf::SYS_getrandom,
+    ])
+}
+
+fn native_filter(extra: &[bpf::c_long]) -> Vec<sock_filter> {
     let mut code = Compiler::default();
     code.load(offset_of!(seccomp_data, arch));
     code.branch(bpf::BPF_JEQ, AUDIT_ARCH_X86_64, 1, 0);
@@ -130,7 +146,7 @@ pub fn page_filter() -> Vec<sock_filter> {
         bpf::SYS_exit, bpf::SYS_exit_group, bpf::SYS_rt_sigreturn,
         bpf::SYS_brk, bpf::SYS_munmap, bpf::SYS_mremap, bpf::SYS_madvise,
         bpf::SYS_close, bpf::SYS_fstat, bpf::SYS_pread64, bpf::SYS_pwrite64,
-    ] {
+    ].into_iter().chain(extra.iter().copied()) {
         code.branch(bpf::BPF_JEQ, call as u32, 0, 1);
         code.finish(bpf::SECCOMP_RET_ALLOW);
     }

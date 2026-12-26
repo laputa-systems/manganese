@@ -79,17 +79,36 @@ impl Browser {
             .flat_map(|(_, entries)| entries.into_iter().map(|entry| entry.source))
             .chain(command.reload_script().map(str::to_owned))
             .collect();
-        let url = command.url();
-        let html = crate::resources::document(url)?;
-        let target = crate::browser::Target { tab: command.target_lifetime(), browser: self.requests.clone() };
-        let (mut page, _) = Page::load("/".into(), &html, Some(target), &scripts).map_err(|error| error.to_string())?;
+        let mut target = crate::browser::Target {
+            tab: command.target_lifetime(), browser: self.requests.clone(), base: None,
+        };
+        let loader = RandomIds.target_id();
+        let mut observation = None;
+        let requested = command.url();
+        let network = requested.split_once(':').is_some_and(|(scheme, _)|
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"));
+        let (url, path, html, chain) = if network {
+            if command.referrer().is_some() || !command.extra_headers().is_empty() {
+                return Err("Unsupported custom navigation headers".into());
+            }
+            let mut nav = crate::network::Navigation::start(&self.events, frame, &loader);
+            let load = crate::network::document(requested, &mut nav, || target.closed()).map_err(|e| e.to_string())?;
+            observation = Some(nav);
+            let url = load.url.as_str().to_owned();
+            let path = load.url.path().to_owned();
+            target.base = Some(load.url);
+            (url, path, load.body, load.chain)
+        } else {
+            (requested.into(), "/".into(), crate::resources::document(requested)?, None)
+        };
+        let (mut page, _) = Page::load(path, &html, Some(target), &scripts).map_err(|error| error.to_string())?;
         let ready = monotonic_timestamp();
         let title = page.title().map_err(|error| error.to_string())?;
         let context = self.next_context;
         self.next_context = context.checked_add(1).ok_or("Execution context limit reached")?;
-        let loader = RandomIds.target_id();
         let (send, recv) = smol::channel::bounded(32);
-        let document = command.commit_rendered(url, None, &loader, send, title).ok_or("net::ERR_ABORTED")?;
+        let document = command.commit_rendered(&url, chain, &loader, send, title).ok_or("net::ERR_ABORTED")?;
+        if let Some(nav) = observation { nav.commit(); }
         let mut tab = Tab {
             frame: frame.to_owned(), loader: loader.clone(), page, document,
             commands: Box::pin(recv), context, exception_id: 0, unique: RandomIds.target_id(), runtime: Vec::new(),

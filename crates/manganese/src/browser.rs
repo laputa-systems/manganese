@@ -1,14 +1,11 @@
 use std::io;
 use std::num::NonZeroU64;
-use std::os::fd::OwnedFd;
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use devtools_endpoint::endpoint::{NavigationReceiver, TargetLifetime};
 
-use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use crate::child::{Role, Worker};
 use web_protocol::{Failure, FromPage, Primitive, ToPage, Utf16};
 
 use crate::{interrupt, packet};
@@ -18,70 +15,30 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Target {
     pub browser: Rc<NavigationReceiver>,
     pub tab: TargetLifetime,
+    pub base: Option<url_parser::Url>,
 }
 
 impl Target {
-    fn closed(&self) -> bool { self.browser.is_shutdown() || self.tab.is_closed() }
+    pub fn closed(&self) -> bool { self.browser.is_shutdown() || self.tab.is_closed() }
 }
 
 struct Process {
     target: Option<Target>,
-    socket: OwnedFd,
-    child: Child,
+    worker: Worker,
     next: NonZeroU64,
 }
 
-impl Drop for Process {
-    fn drop(&mut self) {
-        self.terminate();
-        if let Err(error) = self.child.wait() {
-            eprintln!("manganese: failed to reap page {}: {error}", self.child.id());
-        }
-    }
-}
-
 impl Process {
-    fn terminate(&mut self) {
-        if let Err(error) = self.child.kill() {
-            eprintln!("manganese: failed to stop page {}: {error}", self.child.id());
-        }
-    }
-
     fn spawn(target: Option<Target>) -> io::Result<Self> {
         interrupt::checkpoint()?;
         if target.as_ref().is_some_and(Target::closed) { return Err(io::ErrorKind::ConnectionAborted.into()); }
-        let (socket, remote) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
-        rustix::io::ioctl_fionbio(&socket, true)?;
-        // Linux keeps this link bound to the running binary across upgrades.
-        let mut command = Command::new("/proc/self/exe");
-        command.arg("--page").env_clear().current_dir("/")
-            .stdin(Stdio::from(remote)).stdout(Stdio::null()).stderr(Stdio::null());
-        let parent = std::process::id();
-        // SAFETY: only raw syscalls, errno access and OS error codes run between fork and exec.
-        // The spawn error pipe must remain open until the exec succeeds.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::syscall(libc::SYS_prctl, libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::syscall(libc::SYS_getppid) != libc::c_long::from(parent) {
-                    return Err(io::Error::from_raw_os_error(libc::ECHILD));
-                }
-                if libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn()?;
-        Ok(Self { socket, child, target, next: NonZeroU64::MIN })
+        Ok(Self { worker: Worker::spawn(Role::Page)?, target, next: NonZeroU64::MIN })
     }
 
     fn call(&mut self, request: ToPage, body: Option<&[u8]>) -> io::Result<(FromPage, Option<Vec<u8>>)> {
         self.next = self.next.checked_add(1).ok_or_else(|| io::Error::other("page request limit"))?;
-        let cancelled = || self.target.as_ref().is_some_and(Target::closed);
-        let (reply, bytes) = packet::exchange(&self.socket, &request, body, Instant::now() + TIMEOUT, cancelled)
-            .inspect_err(|_| self.terminate())?;
+        let (reply, bytes) = packet::exchange(&self.worker.socket, &request, body, Instant::now() + TIMEOUT, self.target.as_ref())
+            .inspect_err(|_| self.worker.terminate())?;
         match reply {
             FromPage::Failed { reason: Failure::Exception, .. } => Ok((reply, None)),
             FromPage::Failed { reason, .. } => Err(match reason {
@@ -94,15 +51,7 @@ impl Process {
 
     fn stop(mut self) -> io::Result<()> {
         self.call(ToPage::Stop { id: self.next }, None)?;
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            interrupt::checkpoint()?;
-            if let Some(status) = self.child.try_wait()? {
-                return if status.success() { Ok(()) } else { Err(io::Error::other(format!("page exited with {status}"))) };
-            }
-            if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        self.worker.finish(Instant::now() + TIMEOUT)
     }
 }
 
@@ -131,6 +80,10 @@ fn decode_string(data: Option<Vec<u8>>) -> io::Result<Vec<u16>> {
 }
 
 impl Page {
+    pub fn base(&self) -> Option<&url_parser::Url> {
+        self.process.target.as_ref()?.base.as_ref()
+    }
+
     pub fn load(path: String, html: &[u8], target: Option<Target>, scripts: &[String]) -> io::Result<(Self, String)> {
         if html.len() > web_protocol::MAX_HTML { return Err(io::ErrorKind::InvalidInput.into()); }
         if scripts.len() > web_protocol::MAX_PRELOADS {
@@ -161,7 +114,7 @@ impl Page {
         let request = ToPage::Render { id: self.process.next, width, height };
         let pixels = self.process.call(request, None)?.1.ok_or(io::ErrorKind::InvalidData)?;
         if !pixels.chunks_exact(4).all(|p| p[3] == 255) {
-            self.process.terminate();
+            self.process.worker.terminate();
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(pixels)

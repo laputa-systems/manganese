@@ -1,0 +1,163 @@
+use std::io;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use devtools_endpoint::endpoint::{DocumentCapture, DocumentDecision, DocumentRequest, EventPublisher,
+    FulfilledDocument, monotonic_timestamp};
+use devtools_endpoint::handler::Session;
+use devtools_endpoint::json::{Json, pretty, protocol_string};
+use http1::http_util::{is_valid_header_name, is_valid_header_value};
+use http1::request_url::RequestUrl;
+use http1::response_headers::{HttpResponseHeaders, is_cookie_response_header};
+use url_parser::{Position, Url};
+use web_protocol::MAX_HTML;
+
+use super::{Kind, Response, checkpoint, transport};
+
+pub struct Navigation<'a> {
+    events: &'a EventPublisher,
+    frame: &'a str,
+    loader: &'a str,
+    capture: Option<DocumentCapture>,
+    redirect: Option<String>,
+}
+
+fn string(value: &str) -> String {
+    let mut quoted = String::new();
+    protocol_string(value, &mut quoted);
+    quoted
+}
+
+fn headers(fields: &[(&[u8], &[u8])]) -> String {
+    let mut result = std::collections::BTreeMap::new();
+    for &(name, value) in fields {
+        if is_cookie_response_header(name) { continue; }
+        let name = String::from_utf8_lossy(name).into_owned();
+        let value = String::from_utf8_lossy(value);
+        let prior = result.entry(name).or_insert_with(String::new);
+        if !prior.is_empty() { prior.push('\n'); }
+        prior.push_str(&value);
+    }
+    pretty(&Json::Dict(result.into_iter().map(|(name, value)| (name, Json::Str(value))).collect()))
+}
+
+fn fulfill(input: FulfilledDocument) -> io::Result<Response> {
+    if !(200..=599).contains(&input.status) || !is_valid_header_value(input.phrase.as_bytes())
+        || input.body.len() > MAX_HTML { return Err(io::ErrorKind::InvalidData.into()); }
+    let mut raw = format!("HTTP/1.1 {} {}\0", input.status, input.phrase).into_bytes();
+    for (name, value) in input.headers {
+        if !is_valid_header_name(&name) || !is_valid_header_value(&value) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        raw.extend_from_slice(&name);
+        raw.extend_from_slice(b": ");
+        raw.extend_from_slice(&value);
+        raw.push(0);
+    }
+    raw.push(0);
+    if raw.len() > super::wire::HEAD { return Err(io::ErrorKind::InvalidData.into()); }
+    let head = HttpResponseHeaders::from_mojo(&raw).ok_or(io::ErrorKind::InvalidData)?;
+    Ok(Response { body: input.body, head, certificates: Vec::new() })
+}
+
+fn rejected(code: i32) -> io::Error {
+    let name = match code {
+        -3 => "ERR_ABORTED",
+        -7 => "ERR_TIMED_OUT",
+        -10 => "ERR_ACCESS_DENIED",
+        -20 => "ERR_BLOCKED_BY_CLIENT",
+        -27 => "ERR_BLOCKED_BY_RESPONSE",
+        -102 => "ERR_CONNECTION_REFUSED",
+        -104 => "ERR_CONNECTION_FAILED",
+        -105 => "ERR_NAME_NOT_RESOLVED",
+        -106 => "ERR_INTERNET_DISCONNECTED",
+        -109 => "ERR_ADDRESS_UNREACHABLE",
+        _ => http1::net_error::NetError::from_code(i64::from(code)).map_or("ERR_FAILED", |error| error.name()),
+    };
+    io::Error::other(format!("net::{name}"))
+}
+
+impl<'a> Navigation<'a> {
+    pub fn start(events: &'a EventPublisher, frame: &'a str, loader: &'a str) -> Self {
+        Self { events, frame, loader, capture: None, redirect: None }
+    }
+
+    fn publish(&self, method: &str, extra: &str) {
+        let event = format!(
+            r#"{{"method":"Network.{method}","params":{{"requestId":"{}","timestamp":{},{} }}}}"#,
+            self.loader, monotonic_timestamp(), extra
+        );
+        self.events.publish(&Session::Page(self.frame.to_owned()), &event);
+    }
+
+    pub(super) fn intercept(
+        &mut self, url: &Url, parsed: &RequestUrl, deadline: Instant, closed: &impl Fn() -> bool,
+    ) -> io::Result<Option<Response>> {
+        let fields = transport::headers(Kind::Document, parsed);
+        let fields: Vec<_> = fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs_f64();
+        let url = &url[..Position::AfterQuery];
+        let request = DocumentRequest { frame: self.frame, loader: self.loader, url, headers: &fields };
+        let redirect = self.redirect.take().map_or_else(String::new, |prior| format!(r#","redirectResponse":{prior}"#));
+        let quoted = string(url);
+        self.capture.get_or_insert_with(|| self.events.observe_document(self.frame, self.loader));
+        self.publish("requestWillBeSent", &format!(
+            r#""loaderId":"{}","frameId":"{}","type":"Document","documentURL":{quoted},"wallTime":{wall},"request":{{"url":{quoted},"method":"GET","headers":{},"initialPriority":"VeryHigh","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{{"type":"other"}},"redirectHasExtraInfo":false{redirect}"#,
+            self.loader, self.frame, headers(&fields)
+        ));
+        let action = smol::block_on(smol::future::or(
+            async { io::Result::Ok(self.events.pause_document_request(request).await) },
+            async {
+                loop {
+                    smol::Timer::after(Duration::from_millis(25)).await;
+                    checkpoint(deadline, closed)?;
+                }
+            }
+        ))?;
+        match action {
+            DocumentDecision::Fulfill(input) => fulfill(input).map(Some),
+            DocumentDecision::Fail(code) => Err(rejected(code)),
+            DocumentDecision::Continue(_) => Ok(None),
+        }
+    }
+
+    pub(super) fn received(&mut self, url: &Url, response: &Response) {
+        let head = &response.head;
+        let version = head.version();
+        let status = head.response_code();
+        let phrase = head.status_line().splitn(3, |&c| c == b' ').nth(2).unwrap_or_default();
+        let mime = head.normalized_header(b"Content-Type").unwrap_or_default();
+        let essence = mime.split(|&c| c == b';').next().unwrap_or_default();
+        let size = response.body.len();
+        let security = if url.scheme() == "https" { "secure" } else { "insecure" };
+        let info = format!(
+            r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":false,"connectionId":0,"encodedDataLength":{size},"protocol":"http/{}.{}","securityState":"{security}"}}"#,
+            string(&url[..Position::AfterQuery]), string(&String::from_utf8_lossy(phrase)),
+            headers(&head.header_lines()), string(&String::from_utf8_lossy(essence)), version.major, version.minor
+        );
+        if http1::redirect::is_redirect_status(status) {
+            self.redirect = Some(info);
+            return;
+        }
+        self.publish("responseReceived", &format!(
+            r#""loaderId":"{}","frameId":"{}","type":"Document","hasExtraInfo":false,"response":{info}"#,
+            self.loader, self.frame
+        ));
+        let capture = self.capture.as_ref().expect("a document response follows its request");
+        if size > 0 { capture.receive_chunk(&response.body, monotonic_timestamp()); }
+        capture.finish(&mime, &response.body);
+        self.publish("loadingFinished", &format!(r#""encodedDataLength":{size}"#));
+    }
+
+    pub(super) fn failed(&self, error: &io::Error) {
+        let Some(capture) = &self.capture else { return; };
+        capture.fail();
+        let canceled = matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted);
+        self.publish("loadingFailed", &format!(
+            r#""type":"Document","errorText":{},"canceled":{canceled}"#, string(&error.to_string())
+        ));
+    }
+
+    pub fn commit(self) {
+        if let Some(capture) = self.capture { capture.commit(); }
+    }
+}

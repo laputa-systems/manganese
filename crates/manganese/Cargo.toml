@@ -11,9 +11,11 @@ devtools-endpoint = { path = "../devtools-endpoint" }
 font-match = { path = "../font-match", features = ["embedded-fonts"] }
 glyph-masks = { path = "../glyph-masks" }
 glyph-outlines = { path = "../glyph-outlines" }
+http1 = { path = "../http1" }
 img-png = { path = "../../vendor/img/codecs/png", default-features = false }
 js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "30b82c030fd2bbbf509091e5bd9c5b9873c21e5a" }
 libc = "=0.2.191"
+manganese-url = { path = "../url" }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "thread"] }
 sandbox = { path = "../sandbox" }
 smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
@@ -21,6 +23,10 @@ shaping = { path = "../shaping" }
 shell-interrupt = { git = "https://github.com/laputa-systems/vanadium", rev = "30b82c030fd2bbbf509091e5bd9c5b9873c21e5a" }
 web-page = { git = "https://github.com/laputa-systems/vanadium", rev = "30b82c030fd2bbbf509091e5bd9c5b9873c21e5a" }
 web-protocol = { git = "https://github.com/laputa-systems/vanadium", rev = "30b82c030fd2bbbf509091e5bd9c5b9873c21e5a" }
+tls-client = { path = "../tls-client" }
+url-parser = { package = "url", version = "=2.5.8" }
 
 [dev-dependencies]
+rustls.workspace = true
+rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "79dee399cca98e126ca2cd1f81f517a887af639e", features = ["tls12-cbc"] }
 serde_json = "=1.0.157"

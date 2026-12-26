@@ -97,29 +97,6 @@ fn parse_request(input: &[u8]) -> Result<Request, &'static str> {
     Ok(Request { time, hostname, chain, trust, scts, ocsp })
 }
 
-fn error_name(error: i32) -> &'static str {
-    match error {
-        0 => "OK",
-        -150 => "ERR_SSL_PINNED_KEY_NOT_IN_CERT_CHAIN",
-        -167 => "ERR_SSL_SERVER_CERT_BAD_FORMAT",
-        -200 => "ERR_CERT_COMMON_NAME_INVALID",
-        -201 => "ERR_CERT_DATE_INVALID",
-        -202 => "ERR_CERT_AUTHORITY_INVALID",
-        -204 => "ERR_CERT_NO_REVOCATION_MECHANISM",
-        -205 => "ERR_CERT_UNABLE_TO_CHECK_REVOCATION",
-        -206 => "ERR_CERT_REVOKED",
-        -207 => "ERR_CERT_INVALID",
-        -208 => "ERR_CERT_WEAK_SIGNATURE_ALGORITHM",
-        -210 => "ERR_CERT_NON_UNIQUE_NAME",
-        -211 => "ERR_CERT_WEAK_KEY",
-        -212 => "ERR_CERT_NAME_CONSTRAINT_VIOLATION",
-        -213 => "ERR_CERT_VALIDITY_TOO_LONG",
-        -214 => "ERR_CERTIFICATE_TRANSPARENCY_REQUIRED",
-        -217 => "ERR_CERT_KNOWN_INTERCEPTION_BLOCKED",
-        other => panic!("net error {other} is outside the verifier's results"),
-    }
-}
-
 const STATUS_NAMES: [(u32, &str); 21] = [
     (1 << 0, "COMMON_NAME_INVALID"),
     (1 << 1, "DATE_INVALID"),
@@ -155,7 +132,7 @@ fn compliance_name(compliance: CtCompliance) -> &'static str {
 }
 
 fn render(outcome: &Outcome, sct_detail: bool) -> String {
-    let mut out = format!("error {} {}\n", outcome.error, error_name(outcome.error));
+    let mut out = format!("error {} {}\n", outcome.error, cert_verify::error_name(outcome.error).expect("known verifier result"));
     if outcome.error == cert_verify::ERR_SSL_SERVER_CERT_BAD_FORMAT {
         return out;
     }

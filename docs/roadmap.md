@@ -30,8 +30,12 @@ This is the single plan for this repository: all current and future work, and th
   and capture PNGs. The browser resolves embedded script and style
   requests. Default Roman text at scale one matched Hydrogen in ten full
   frames, including colored ink, wrapping and fractional positions.
-  Continue with network navigation, DOM inspection, isolated worlds,
-  command-line bindings, inline formatting and font fallback.
+  A [network worker](development.md#network-navigation) now runs HTTP/1.1
+  and TLS on one browser-connected stream. Loopback tests cover document
+  interception, redirects, same-origin scripts and styles, response bodies,
+  certificate rejection and cancellation. Continue with DOM inspection,
+  HTTP/2, compression, cookies and cache, isolated worlds, command-line
+  bindings, inline formatting and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. Shadowdriver qualification remains open.
 

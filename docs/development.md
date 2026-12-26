@@ -62,8 +62,9 @@ stylesheets. Script and style references are limited to 4096 bytes.
 The browser shapes left-to-right Roman words in the default 16 px Noto
 Sans face and paints grayscale glyph masks at quarter-pixel positions.
 Other fonts and sizes, fallback, complex inline formatting, scrollbars,
-HTTP, modules and asynchronous script loading remain open. Unsupported loads fail the document. An
-ordinary uncaught exception ends the current inline script.
+modules and asynchronous script loading remain open. Unsupported loads
+fail the document. An ordinary uncaught exception ends the current inline
+script.
 
 ### Headless DevTools
 
@@ -81,7 +82,8 @@ No profile survives exit.
 
 Use `Target.getTargets` and `Target.attachToTarget` with `flatten` set
 to true. Send page commands with the returned `sessionId`.
-`Page.navigate` accepts `about:blank` and `data:text/html`. A successful
+`Page.navigate` accepts `about:blank`, `data:text/html` and a subset of
+[HTTP and HTTPS](#network-navigation) pages. A successful
 navigation replaces the document, loader and JavaScript context. A
 failed load leaves the current page in place. Use `Page.getFrameTree`
 for the committed URL and loader. Target discovery reports the DOM
@@ -113,6 +115,41 @@ The browser admits 16 live tabs and one page operation at a time.
 A page operation has a ten-second deadline. Use `Target.closeTarget`
 to discard a tab or `Browser.close` to stop the browser. Closing the
 browser from a second connection also interrupts a busy page.
+
+### Network navigation
+
+Only DevTools navigations can start a network document. The standard
+input commands and opaque documents cannot reach the network. For a
+loopback test, point `Page.navigate` at an HTTP server you control.
+Serve UTF-8 HTML as `text/html`. Relative classic scripts and style
+sheets resolve against the final document URL. They must stay on the
+same origin across redirects and have a JavaScript or CSS media type.
+`Page.getFrameTree` reports the final URL, fragment and security origin.
+
+Use `Network.enable` for document events and `Network.getResponseBody`
+with the document request ID after `Network.loadingFinished`.
+`Fetch.enable` can pause the document before resolution. Continue, fail
+or fulfill it on the owning session. Include a supported Content-Type
+when fulfilling a document. Authentication challenges, subresource
+events, request overrides and response-stage interception remain open.
+
+The browser checks the [Fetch port list](https://fetch.spec.whatwg.org/#port-blocking),
+redirects, origin, response policy and type. It resolves a name and
+connects directly. A separate filtered process receives one connected
+TCP stream and one request. It runs HTTP/1.1 and verifies TLS with the
+embedded Chrome Root Store. It cannot open another socket, connect,
+start a process or map executable memory. The browser checks the sealed
+response, including status, headers, chain lengths and body limits. Each
+navigation allows 16 redirects in 15 seconds. HTML is limited to 1 MiB
+and each resource to 16 MiB. Closing the browser stops an outstanding
+transfer and reaps the process.
+
+This path requests identity encoding. It rejects credentials in URLs,
+secure-to-insecure redirects, cross-origin subresources and unsupported
+policy headers, including CSP and cross-origin isolation. HTTP/2,
+compression, connection reuse, cookies, cache, SOCKS5 and the browser
+security review remain open. Reproduce the loopback checks with
+`make native-test` under the same admission limits as above.
 
 ### Page process
 

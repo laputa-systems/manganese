@@ -1,0 +1,217 @@
+use std::io;
+use std::os::fd::AsFd;
+
+use http1::http_util::{is_valid_header_name, is_valid_header_value};
+use http1::response_headers::HttpResponseHeaders;
+use web_protocol::{MAX_PATH, MAX_RESOURCE};
+
+use super::{Kind, Request, Response};
+use crate::packet;
+
+pub(super) const HEAD: usize = 256 << 10;
+const CERTIFICATES: usize = 1 << 20;
+const CHAIN: usize = 32;
+pub(super) const MAX_REPLY: usize = MAX_RESOURCE + HEAD + CERTIFICATES + 16;
+const REQUEST: usize = MAX_PATH * 2 + 8;
+
+fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid network message") }
+
+fn send(socket: &impl AsFd, code: u8, body: &[u8]) -> io::Result<()> {
+    let mut packet = *b"MN\x01\0\0\0\0\0";
+    packet[3] = code;
+    packet[4..].copy_from_slice(&u32::try_from(body.len()).map_err(|_| invalid())?.to_le_bytes());
+    packet::send(socket, &packet, Some(body.len()), Some(body))
+}
+
+fn receive(socket: &impl AsFd, limit: usize) -> io::Result<(u8, Vec<u8>)> {
+    let mut packet = [0; web_protocol::MAX_PACKET];
+    let (n, handle) = packet::receive(socket, &mut packet)?;
+    if n != 8 || &packet[..3] != b"MN\x01" { return Err(invalid()); }
+    let size = u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize;
+    if size > limit { return Err(invalid()); }
+    Ok((packet[3], packet::read_attachment(handle, Some(size))?.ok_or_else(invalid)?))
+}
+
+fn put(buffer: &mut Vec<u8>, value: &[u8]) -> io::Result<()> {
+    buffer.extend_from_slice(&u32::try_from(value.len()).map_err(|_| invalid())?.to_le_bytes());
+    buffer.extend_from_slice(value);
+    Ok(())
+}
+
+fn take<'a>(cursor: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
+    let size = u32::from_le_bytes(cursor.split_off(..4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
+    if size > limit { return Err(invalid()); }
+    cursor.split_off(..size).ok_or_else(invalid)
+}
+
+pub(super) fn start(socket: &impl AsFd, request: &Request) -> io::Result<()> {
+    let mut data = Vec::new();
+    put(&mut data, request.url.as_bytes())?;
+    put(&mut data, request.referer.as_bytes())?;
+    if data.len() > REQUEST { return Err(invalid()); }
+    send(socket, match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3 }, &data)
+}
+
+pub(super) fn request(socket: &impl AsFd) -> io::Result<Request> {
+    let (code, data) = receive(socket, REQUEST)?;
+    let kind = match code {
+        1 => Kind::Document,
+        2 => Kind::Script,
+        3 => Kind::Style,
+        _ => return Err(invalid()),
+    };
+    let mut fields = data.as_slice();
+    let url = str::from_utf8(take(&mut fields, MAX_PATH)?).map_err(|_| invalid())?.to_owned();
+    let referer = str::from_utf8(take(&mut fields, MAX_PATH)?).map_err(|_| invalid())?.to_owned();
+    if !fields.is_empty() || !is_valid_header_value(referer.as_bytes()) { return Err(invalid()); }
+    Ok(Request { kind, url, referer })
+}
+
+fn headers(head: &HttpResponseHeaders) -> io::Result<Vec<u8>> {
+    let mut bytes = head.status_line().to_vec();
+    bytes.push(0);
+    for (key, value) in head.header_lines() {
+        if !is_valid_header_name(key) || !is_valid_header_value(value) { return Err(invalid()); }
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(b": ");
+        bytes.extend_from_slice(value);
+        bytes.push(0);
+    }
+    bytes.push(0);
+    if bytes.len() > HEAD { return Err(invalid()); }
+    Ok(bytes)
+}
+
+pub(super) fn finish(socket: &impl AsFd, result: io::Result<Response>) -> io::Result<()> {
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => {
+            if let Some(tls_client::TlsFailure::Certificate(failure)) =
+                error.get_ref().and_then(|error| error.downcast_ref::<tls_client::TlsFailure>()) {
+                return send(socket, 8, &failure.net_error.to_le_bytes());
+            }
+            return send(socket, match error.kind() {
+                io::ErrorKind::PermissionDenied => 5,
+                io::ErrorKind::FileTooLarge => 6,
+                _ => 7,
+            }, &[]);
+        }
+    };
+    let mut data = Vec::new();
+    put(&mut data, &headers(&response.head)?)?;
+    let mut chain = Vec::new();
+    if response.certificates.len() > CHAIN { return Err(invalid()); }
+    for der in &response.certificates {
+        put(&mut chain, der)?;
+        if der.is_empty() || chain.len() > CERTIFICATES { return Err(invalid()); }
+    }
+    put(&mut data, &chain)?;
+    data.extend_from_slice(&response.body);
+    if data.len() > MAX_REPLY { return Err(invalid()); }
+    send(socket, 4, &data)
+}
+
+pub(super) fn response(socket: &impl AsFd, kind: Kind, secure: bool) -> io::Result<Response> {
+    let (code, bytes) = receive(socket, MAX_REPLY)?;
+    match (code, bytes.is_empty()) {
+        (4, false) => (),
+        (5, true) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "net::ERR_SSL_PROTOCOL_ERROR")),
+        (6, true) => return Err(io::ErrorKind::FileTooLarge.into()),
+        (7, true) => return Err(io::Error::other("net::ERR_INVALID_RESPONSE")),
+        (8, false) if secure => {
+            let code = i32::from_le_bytes(bytes.try_into().map_err(|_| invalid())?);
+            let name = tls_client::certificate_error_name(code).filter(|_| code < 0).ok_or_else(invalid)?;
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("net::{name}")));
+        }
+        _ => return Err(invalid()),
+    }
+    let mut data = bytes.as_slice();
+    let raw = take(&mut data, HEAD)?;
+    let head = HttpResponseHeaders::from_mojo(raw).ok_or_else(invalid)?;
+    if !(200..=599).contains(&head.response_code()) || headers(&head)? != raw { return Err(invalid()); }
+    let mut chain = take(&mut data, CERTIFICATES)?;
+    if secure == chain.is_empty() || data.len() > kind.limit() { return Err(invalid()); }
+    let mut certificates = Vec::new();
+    while !chain.is_empty() {
+        let der = take(&mut chain, CERTIFICATES)?;
+        if certificates.len() >= CHAIN || der.is_empty() { return Err(invalid()); }
+        certificates.push(der.to_vec());
+    }
+    Ok(Response { head, certificates, body: data.to_vec() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::OwnedFd;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+    fn sockets() -> (OwnedFd, OwnedFd) {
+        socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap()
+    }
+
+    #[test]
+    fn sealed_reply_preserves_duplicate_cookie_headers_and_certificates() {
+        let (a, b) = sockets();
+        let head = HttpResponseHeaders::try_to_create(
+            b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Type: text/html\r\n\r\n"
+        ).unwrap();
+        let certificates = vec![vec![3; 4], vec![5; 300]];
+        finish(&a, Ok(Response { head, body: b"page".to_vec(), certificates: certificates.clone() })).unwrap();
+        let received = response(&b, Kind::Document, true).unwrap();
+        assert_eq!(received.certificates, certificates);
+        assert_eq!(received.body, b"page");
+        let entries: Vec<_> = received.head.enumerate_header(b"Set-Cookie").collect();
+        assert_eq!(entries, [b"a=1", b"b=2"]);
+    }
+
+    #[test]
+    fn no_mixed_direction_or_unbound_authority() {
+        let (a, b) = sockets();
+        let mut data = Vec::new();
+        put(&mut data, b"HTTP/1.1 200 OK\0\0").unwrap();
+        put(&mut data, b"").unwrap();
+        send(&a, 4, &data).unwrap();
+        assert!(response(&b, Kind::Document, true).is_err());
+        send(&a, 4, &data).unwrap();
+        assert!(request(&b).is_err());
+        send(&a, 4, &data).unwrap();
+        assert!(response(&b, Kind::Style, false).unwrap().body.is_empty());
+        data.resize(data.len() + web_protocol::MAX_HTML + 1, b'.');
+        send(&a, 4, &data).unwrap();
+        assert!(response(&b, Kind::Document, false).is_err());
+        send(&a, 5, b"junk").unwrap();
+        let error = response(&b, Kind::Document, true).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        for code in [0i32, -1, -3, -200] {
+            send(&a, 8, &code.to_le_bytes()).unwrap();
+            let error = response(&b, Kind::Document, false).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn corrupt_envelopes_lengths_and_chains_are_rejected() {
+        let (a, b) = sockets();
+        for head in [b"\0x\0".as_slice(), b"HTTP/1.1 100 Continue\0\0", b"HTTP/1.1 200 OK\0Bad: value\nX\0\0",
+            b"HTTP/1.1 200 OK\0Name\0\0"] {
+            let mut data = Vec::new();
+            put(&mut data, head).unwrap();
+            put(&mut data, &[]).unwrap();
+            send(&a, 4, &data).unwrap();
+            assert!(response(&b, Kind::Document, false).is_err());
+        }
+        for chain in [b"\x04\0\0\0x".as_slice(), &[0; 4], &[255; 4]] {
+            let mut data = Vec::new();
+            put(&mut data, b"HTTP/1.1 200 OK\0\0").unwrap();
+            put(&mut data, chain).unwrap();
+            send(&a, 4, &data).unwrap();
+            assert!(response(&b, Kind::Document, true).is_err());
+        }
+        for packet in [b"MN\x01\x04\x00".as_slice(), b"MN\x01\x04\xff\xff\xff\xff",
+            b"MN\x01\x04\x00\x00\x00\x00", b"MN\x02\x04\x00\x00\x00\x00"] {
+            packet::send(&a, packet, None, None).unwrap();
+            assert!(receive(&b, MAX_REPLY).is_err());
+        }
+    }
+}

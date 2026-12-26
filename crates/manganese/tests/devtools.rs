@@ -1,3 +1,6 @@
+#[path = "devtools/network.rs"]
+mod network;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};

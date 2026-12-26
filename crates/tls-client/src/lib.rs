@@ -22,6 +22,7 @@ use rustls::pki_types::{DnsName, ServerName};
 use rustls::ClientConfig;
 
 #[doc(inline)]
+pub use cert_verify::error_name as certificate_error_name;
 pub use cert_verify::{CtCompliance, SctHashAlgorithm, SctOrigin, SctSignatureAlgorithm, SctStatus, SignedCertificateTimestamp, TrustEntry, TrustKind};
 pub use net_error::NetError;
 pub use stream::{NextProto, SessionInfo, TlsFailure, TlsStream};

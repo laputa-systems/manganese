@@ -2,37 +2,10 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use js_engine::{Context, EvaluationError, JsString, Stop, Value};
-use rustix::net::{AddressFamily, SocketType, sockopt};
-use rustix::process::{DumpableBehavior, Resource, Rlimit};
 use web_page::{Answer, Error, FormResponse, Host, Page, Viewport};
 use web_protocol::{Failure, FetchFailure, FromPage, Primitive, ToPage, Utf16};
 
 use crate::packet;
-
-fn restrict() -> io::Result<()> {
-    rustix::process::set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
-    for (resource, limit) in [
-        (Resource::Core, 0), (Resource::As, 384 << 20), (Resource::Nofile, 12),
-        (Resource::Fsize, web_protocol::MAX_DOM.max(4 * web_protocol::MAX_PIXELS) as u64),
-    ] {
-        let old = rustix::process::getrlimit(resource);
-        let value = Some(limit.min(old.current.unwrap_or(limit)));
-        rustix::process::setrlimit(resource, Rlimit { current: value, maximum: value })?;
-    }
-    rustix::thread::set_no_new_privs(true)?;
-    let mut filter = sandbox::page_filter();
-    let program = libc::sock_fprog {
-        len: u16::try_from(filter.len()).map_err(io::Error::other)?,
-        filter: filter.as_mut_ptr(),
-    };
-    // SAFETY: the kernel copies the initialized filter while both it and program are live.
-    let result = unsafe {
-        libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, libc::SECCOMP_FILTER_FLAG_TSYNC, &raw const program)
-    };
-    if result == -1 { return Err(io::Error::last_os_error()); }
-    if result != 0 { return Err(io::Error::other("could not filter all page threads")); }
-    Ok(())
-}
 
 struct Resources<'a> {
     socket: &'a io::Stdin,
@@ -138,13 +111,10 @@ fn evaluate(cx: &Context, page: &Page<'_>, id: NonZeroU64, source: &[u16])
 }
 
 pub fn run() -> io::Result<()> {
-    let socket = io::stdin();
-    if sockopt::socket_type(&socket)? != SocketType::SEQPACKET
-        || sockopt::socket_domain(&socket)? != AddressFamily::UNIX {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    let socket = crate::child::channel()?;
     let cx = Context::new(32 << 20, false).map_err(|_| io::Error::other("page heap"))?;
-    restrict()?;
+    let file_size = web_protocol::MAX_DOM.max(4 * web_protocol::MAX_PIXELS);
+    crate::child::restrict(sandbox::page_filter(), 12, file_size as u64)?;
     let fonts = crate::fonts::Fonts::load().map_err(|_| io::Error::other("page fonts"))?;
     let mut page: Option<Page<'_>> = None;
     let mut last = 0;
@@ -256,22 +226,31 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn kernel_applies_page_policy() {
+    fn kernel_applies_worker_policies() {
         if std::env::var_os("MANGANESE_POLICY_CHILD").is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "page::tests::kernel_applies_page_policy"])
-                .env("MANGANESE_POLICY_CHILD", "1").status().unwrap();
-            assert_eq!(status.code(), Some(42));
+            for role in ["page", "network"] {
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "page::tests::kernel_applies_worker_policies"])
+                    .env("MANGANESE_POLICY_CHILD", role).status().unwrap();
+                assert_eq!(status.code(), Some(42), "{role}");
+            }
             return;
         }
 
         let _cx = Context::new(32 << 20, false).unwrap();
         // SAFETY: this dedicated test process cannot wake the test runner after filtering.
         unsafe { libc::alarm(10); }
-        restrict().unwrap();
+        if std::env::var("MANGANESE_POLICY_CHILD").unwrap() == "network" {
+            crate::child::restrict(sandbox::native_network_filter(), 24, 18 << 20).unwrap();
+        } else {
+            crate::child::restrict(sandbox::page_filter(), 12, 8 << 20).unwrap();
+        }
         let denied = |error: io::Error| assert_eq!(error.raw_os_error(), Some(libc::EPERM));
         denied(std::fs::File::open("/proc/self/status").unwrap_err());
         denied(std::net::TcpListener::bind("127.0.0.1:0").unwrap_err());
+        // SAFETY: no socket descriptor or address is supplied. The filter must reject the call.
+        assert_eq!(unsafe { libc::syscall(libc::SYS_connect, -1, 0, 0) }, -1);
+        denied(io::Error::last_os_error());
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
         let rw = libc::PROT_READ | libc::PROT_WRITE;
         // SAFETY: the kernel picks a fresh anonymous page and ignores the descriptor.

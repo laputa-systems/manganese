@@ -1,8 +1,10 @@
 mod browser;
+mod child;
 mod cli;
 mod devtools;
 mod fonts;
 mod interrupt;
+mod network;
 mod packet;
 mod page;
 mod resources;
@@ -56,6 +58,9 @@ fn page_main() -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [role] = args.as_slice() && role == "--page" { return page_main(); }
+    if let [role] = args.as_slice() && role == "--network" {
+        return if network::run().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     shell_interrupt::run(|| {
         let command = match cli::parse(&args) {
             Ok(command) => command,
