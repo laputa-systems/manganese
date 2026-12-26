@@ -17,12 +17,13 @@ This is the single plan for this repository: all current and future work, and th
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
   requirements and 356 observations. Both targets are installed in
-  Vanadium. With the pinned face at `7dfb39f`, 173 of the 177296
-  required cases passed, 23 more than at `7a8b5c4` with none lost.
-  These are five CSS background tests and 168 CSS color tests. The
-  shell can report testharness results. The upstream harness still
-  needs unsupported JavaScript, including async functions. Extend both
-  targets across the kept surface.
+  Vanadium. At `1a1bd0b` the [web contracts](https://github.com/laputa-systems/vanadium/blob/1a1bd0b82ad4f42f1ca462e1cda0f5055aa813af/conformance/web-contracts.tsv)
+  protect 173 complete reference pairs on every landing. All passed.
+  The full canary still reported 173 of 177296 with the same identities
+  as `7dfb39f`. The paint control passed. The script control failed.
+  No script results count until the upstream harness runs, including
+  its async functions. Review the next contracts with each retained
+  operation. Keep expanding the diagnostic inventory independently.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
@@ -716,7 +717,7 @@ counters, so S10 retains these diagnostics. Tracing stays excluded.
 - **No system access.** Engine crates get bytes and give messages. A lint rejects files, network, processes, threads, clock and environment in them; only the embedder has those.
 - **One typed protocol.** One module lists every message between a page and the browser process. It is part of the H2 contract and exists before parallel work starts. The browser side treats each message as hostile, and enforces origins, CORS, cookies and storage by what it knows itself.
 - **Sealed page processes.** Each is locked to one origin. Frames of other origins, shared workers and service workers have their own. While there is no compiler, the sandbox refuses executable memory.
-- **References.** JavaScript follows V8's source. DOM, CSS and layout follow the standards, with Hydrogen's behavior deciding where they leave room. The V8 file ledger shows progress; passing cases define done.
+- **References.** JavaScript follows V8's source. DOM, CSS and layout follow the standards, with Hydrogen's behavior deciding where they leave room. Use the V8 ledger for port coverage and [completion](#completion) for acceptance.
 - **Browser interface.** The engine draws it as a local page in its own sandboxed process, once it can.
 - **Reuse.** Manganese's landed network, TLS, font, image, media and storage crates are the starting point for everything outside the engine.
 
@@ -828,21 +829,51 @@ These choices come from reading the sources. Nothing has been built or tried wit
 
 ### Completion
 
-Five frozen suites define done:
+Qualify five suites on one frozen build.
 
 1. **Desktop journeys:** sign in, browse, play video, download, upload and restart on ChatGPT, GitHub, YouTube, X, Hacker News, Instagram, Letterboxd and Tansu.
 2. **Extensions:** the suite's installed-browser tests.
 3. **Shadowdriver:** its SDK, crawler, render-pool and Grab capture tests, on the native backend.
-4. **Standards:** the admitted test262, mjsunit and Wasm case lists, and the WPT cases that Hydrogen passes for the kept surface.
+4. **Standards.** Pass all admitted test262, mjsunit and Wasm cases. Pass the [web feature contracts](#web-feature-contracts) and publish the complete WPT canary result for that build.
 5. **Security and durability:** isolation, hostile input, permissions, limits, crash and full-disk tests.
 
 Live sites change, so journeys gate a release and never score a worker. Signing in needs the owner's accounts, so that half of the journeys waits for O1. Until then, use signed-out pages and recorded ones.
 
+### Web feature contracts
+
+Judge each retained operation by the standard and a client that needs it.
+For example, a wheel event must reach the hit element, obey cancellation,
+move the viewport when allowed and leave a full-document capture unchanged.
+An event constructor or an isolated paint test cannot establish that.
+
+- **Blocking.** Check the algorithm and its boundaries in the owning crate.
+  Replay a representative document through the page shell or browser.
+  Verify the effect in the consuming journey, including relevant rejection
+  and cancellation paths. Keep the regressions from each accepted change.
+  Run Vanadium's `make contracts` for the selected WPT documents. Every
+  area must have reviewed coverage of its kept operations before it closes.
+- **Full canary.** Keep the pinned corpus, counts, controls and expected
+  results. Run Vanadium's `make web` after shared algorithm or harness
+  changes and at qualification. Compare case identities and investigate
+  losses. Record unavailable features, failed controls, mismatches,
+  crashes and timeouts separately. Outstanding coverage alone does not
+  block a release. A broken kept operation, a lost accepted behavior,
+  a crash or a false success does.
+- **Investigation.** Minimize discrepancies in markup, mutation sequences,
+  layout or paint. Compare DOM text, geometry, pairs and pixels directly
+  when the JavaScript harness cannot run. Promote a reproducer with the
+  fix. Never credit one of these probes as a WPT pass.
+
+Report JavaScript conformance, web results and completed application
+journeys separately. In this snapshot 173804 requirements use one script
+harness. Range and Selection account for 78445 of them. These counts
+describe assertions, not the number of independent capabilities.
+
 ### Comparison with Ladybird
 
-[Ladybird](https://github.com/LadybirdBrowser/ladybird) (BSD-2-Clause) shows what an independent engine reaches. Compare with it to see progress. It is not a goal or a gate: Hydrogen decides what the product must do.
+[Ladybird](https://github.com/LadybirdBrowser/ladybird) and Chrome give independent comparisons. The standard decides normative behavior. Use Hydrogen for the retained consumers and where the standard leaves room. Resolve a disagreement against the relevant algorithm and the client's actual need. Never decide by majority.
 
-- **Web standards.** wpt.fyi publishes Ladybird's and Chrome's results for each test. From W1 on, report how many cases of the kept surface pass in each engine, by area. List the cases that Ladybird passes and Hydrogen fails, and admit those that the standard clearly asks for. No build of Ladybird is needed.
+- **Web standards.** From W1, compare matching documents and subtest names with [pinned reports](../oracle/harness/wpt/README.md#comparison). Keep timeouts, incomplete reports and unmatched cases visible. A Ladybird pass missing in Hydrogen is a reason to check the standard. Evaluate a standalone parser against the same input, script checkpoints and live tree constraints before considering reuse.
 - **Speed.** Use the pages of its [web-benchmarks](https://github.com/LadybirdBrowser/web-benchmarks), foremost MicroWeb (about 230 small tests of one operation each) and ReflowBench. Its runner already compares with Chromium without a compiler. Start when D1 can run them. Build one pinned Ladybird on Threadripper at P4, not before.
 - **Licence.** Neither this repository nor js-benchmarks states one (checked 2026-12-26). Fetch them at a pinned commit into `.work/`, as the engine does with V8. Never commit their files.
 - **Tests.** Prefer tests that compare two pages of ours to stored screenshots. Web-platform-tests has thousands, so copy none from Ladybird.
@@ -859,7 +890,7 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | H3 | The engine's core runs scripts and test262's helper files, within the build limits | Core gate met 2026-12-26. See Status for helper limits |
 | H4 | A pilot of four worker lanes on 12 builtin units | H3 |
 | H5, H6 | All admitted test262 cases and mjsunit; then Intl and Wasm | H4 |
-| W1 | A web harness like H1's: web-platform-tests pinned, run on Hydrogen, and the passing cases of the kept surface frozen as the target. Units and owned paths for the `web-*` crates. A shell that loads one page without a browser and answers with DOM, layout and pixels | S1's draft |
+| W1 | Pinned WPT comparison, feature contracts and the full canary. The page shell returns DOM, layout and pixels. Keep the area ownership table and the regression list with the engine | S1's draft. First protected pairs 2026-12-26. Script control and area coverage open |
 | D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1. First page done 2026-12-26 |
 | P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page. Static page process runs 2026-12-26 |
 | P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 |

@@ -26,6 +26,26 @@ TLS, other server-side handlers or scripts that control a reference
 capture need a different runner.
 They remain in scope wherever the product keeps the feature.
 
+## What gates the native build
+
+Keep both complete targets. Here “required” means the expected result
+in the full canary. The [native contract](../../../docs/roadmap.md#web-feature-contracts)
+selects whole documents and reference pairs for blocking checks.
+Vanadium verifies the same target digests, controls and case names
+for both runs. A subtest cannot disappear from a selected document.
+Use Threadripper with the installed [page targets](https://github.com/laputa-systems/vanadium/blob/1a1bd0b82ad4f42f1ca462e1cda0f5055aa813af/docs/page-shell.md#grading-a-page).
+
+```sh
+cd ../vanadium
+export TMPDIR="$PWD/.work/tmp"
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- make contracts
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- make web T="--failures 5547"
+```
+
+The second command still exits unsuccessfully for incomplete coverage.
+Inspect the control lines before interpreting a score. The two runs
+cannot substitute for the browser journeys.
+
 ## Replay
 
 Use Threadripper. Put Vanadium beside this repository and run its
