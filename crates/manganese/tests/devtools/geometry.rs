@@ -310,6 +310,8 @@ fn both_scroll_offsets_clamp_on_resize_and_reset_on_replacement() {
     let metrics = client.call(tab, METRICS, json!({}));
     assert_eq!(metrics["cssContentSize"], json!({"x":0,"y":0,"width":1800,"height":1119}));
     assert_eq!(metrics["cssLayoutViewport"], json!({"pageX":607,"pageY":441,"clientWidth":785,"clientHeight":585}));
+    let offsets = "scrollX+','+scrollY+','+pageXOffset+','+pageYOffset";
+    assert_eq!(client.eval(tab, offsets)["value"], "607,441,607,441");
     let quads = client.call(tab, "DOM.getContentQuads", json!({"nodeId":target}));
     assert_eq!(quads["quads"], json!([[343,267,442,267,442,318,343,318]]));
     for (x, y) in [(791,312), (100,590)] {
@@ -322,11 +324,13 @@ fn both_scroll_offsets_clamp_on_resize_and_reset_on_replacement() {
         json!({"width":1500,"height":1000,"deviceScaleFactor":1,"mobile":false}));
     let resized = client.call(tab, METRICS, json!({}));
     assert_eq!(resized["cssLayoutViewport"], json!({"pageX":315,"pageY":134,"clientWidth":1485,"clientHeight":985}));
+    assert_eq!(client.eval(tab, offsets)["value"], "315,134,315,134");
     let model = client.call(tab, "DOM.getBoxModel", json!({"nodeId":target}));
     assert_eq!(model["model"]["border"], json!([635,574,734,574,734,625,635,625]));
     navigate(&mut client, tab, content);
     let again = client.call(tab, METRICS, json!({}));
     assert_eq!(again["cssLayoutViewport"], json!({"pageX":0,"pageY":0,"clientWidth":1485,"clientHeight":985}));
+    assert_eq!(client.eval(tab, offsets)["value"], "0,0,0,0");
     assert_eq!(client.request(tab, REVEAL, json!({"nodeId":target}))["error"]["code"], -32000);
     client.close();
 }

@@ -144,9 +144,11 @@ An ordinary exception ends the script. Unsupported features, including
 Promise methods, still stop execution.
 
 `Runtime.enable` announces the main world. `Runtime.evaluate` shares
-globals and DOM wrappers with page scripts. It returns primitive
-values and reports thrown primitives in `exceptionDetails`. Object
-handles, stack traces and accurate exception locations are pending.
+globals and DOM wrappers with page scripts. It returns the script's
+primitive completion value and reports thrown primitives in
+`exceptionDetails`. A declaration leaves the previous value intact,
+so `4; var b = 3` returns 4. A declaration alone returns undefined.
+Object handles, stack traces and accurate exception locations are pending.
 `Page.captureScreenshot` returns the current viewport as a PNG. Set
 `captureBeyondViewport` to true to capture the entire document at
 `cssContentSize` without scrollbars. The browser measures and the
@@ -205,7 +207,9 @@ dimensions directly from the renderer. At scale one, each classic
 scrollbar occupies 15 CSS pixels. `DOM.scrollIntoViewIfNeeded` moves
 the viewport to reveal an element, centering a fully offscreen target
 when possible. Geometry, hit testing, mouse events and ordinary PNGs
-use the same offset. The renderer reuses layout for pure scrolling.
+use the same offset. Scripts can read both coordinates through
+`scrollX`, `scrollY`, `pageXOffset` and `pageYOffset`. The renderer
+reuses layout for pure scrolling.
 A resize or script entry can require a new layout. The next layout
 clamps both offsets, and a new page starts at the origin. Partial
 reveal rectangles and wheel input remain open.
@@ -299,9 +303,10 @@ release the worker, report cancellation and restore the original
 capture. The late reply must leave the cookie alone.
 A long menu on the last tab puts the order button below the viewport.
 The crawler finds it by selector, reveals it, checks its quad and clicks
-at the new screen position. The offset must stay at 440 through both
-stock states. Full-document PNGs must agree across the scroll and
-change after the order. The crawler compares browser provenance with
+at the new screen position. DevTools and both JavaScript getters
+must agree on a vertical offset of 440 through both stock states.
+Full-document PNGs must agree across the scroll and change after
+the order. The crawler compares browser provenance with
 the page navigator and all received user-agent headers. The earlier
 order retains its pixels. The test closes all tabs,
 checks for leftover processes, reconnects, repeats the capture and

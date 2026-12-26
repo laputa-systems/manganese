@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `ddff967`, including the shared shaping and raster libraries. Filtered
+  `0d5e049`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -63,7 +63,7 @@ This is the single plan for this repository: all current and future work, and th
   Clients can inspect blocks and wrapped inline fragments before or
   after attaching the DOM inspector. Mouse events and location queries
   use the same fragments. A page retains its layout across scrolling,
-  shares one offset between input, boxes and paint and clamps both
+  shares one offset between script, input, boxes and paint and clamps both
   axes after a resize or edit. Scripts can change text and comments
   without replacing the node. The window receives readiness and mouse
   events. Listener callbacks and microtasks run in the page realm.

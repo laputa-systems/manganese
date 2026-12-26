@@ -254,6 +254,21 @@ fn a_dom_exception_is_catchable_without_losing_the_live_document() {
 }
 
 #[test]
+fn script_results_distinguish_empty_completion_from_undefined() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    let undefined = json!({"type":"undefined"});
+    assert_eq!(client.eval(tab, "var a=42;"), undefined);
+    assert_eq!(client.eval(tab, "4; var b=3;"), json!({"type":"number","value":4,"description":"4"}));
+    assert_eq!(client.eval(tab, "var held=navigator, defaults=held.languages"), undefined);
+    assert_eq!(client.eval(tab, "held===navigator && defaults.length===2")["value"], true);
+    assert_eq!(client.eval(tab, "let c=23"), undefined);
+    assert_eq!(client.eval(tab, "10; if(false){5;}"), undefined);
+    assert_eq!(client.eval(tab, "a+b+c")["value"], 68);
+    client.close();
+}
+
+#[test]
 fn page_identity_jobs_and_primitives_survive_across_commands() {
     let mut client = Client::open();
     let version = client.call("", "Browser.getVersion", json!({}));

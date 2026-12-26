@@ -158,6 +158,8 @@ async fn screenshot(tab: &CrawlerTab, width: u32, height: u32) -> Result<Vec<u8>
 
 async fn screenshot_at(tab: &CrawlerTab, width: u32, height: u32, client: u32, y: u32) -> Result<Vec<u8>> {
     let layout = tab.command("Page.getLayoutMetrics", json::from_str("{}")?).await?;
+    assert_eq!(integer(&tab.evaluate("scrollY").await?)?, y);
+    assert_eq!(integer(&tab.evaluate("pageYOffset").await?)?, y);
     for name in ["layoutViewport", "cssLayoutViewport"] {
         let viewport = field(&layout, name)?;
         assert_eq!(integer(field(viewport, "pageY")?)?, y);
