@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Accepted 2026-12-25: [native engine](#campaign-native-engine).** A smaller product, a Rust engine without Blink or V8, and the hillclimb loop to build it. Decisions NE1 to NE7 are settled. The harness (H1) is built in the `vanadium` repository. S1 and H2 are next, and both stop for the owner. The pause below still holds for the appliance campaign.
+- **Accepted 2026-12-25: [native engine](#campaign-native-engine).** A smaller product, a Rust engine without Blink or V8, and the hillclimb loop to build it. Decisions NE1 to NE7 are settled. The harness (H1) is built in the `vanadium` repository. H2, the engine's architecture contract, is written there and waits for the owner. S1 is open and also stops for the owner. The pause below still holds for the appliance campaign.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and
@@ -475,7 +475,7 @@ All settled by the owner on 2026-12-25.
 | NE1 | Manganese need not be a drop-in for the appliance | Shadowdriver supports a native browser binary, and Hydrogen stays in the appliance. This removes the archive layout, the kernel ABI census, SOCKS-only egress, the audio worklet and render-pass tests, and the browser-use and agent-browser workloads |
 | NE2 | Pages need not see Hydrogen's exact persona (F16) | Report an honest identity and correct rendering. Keep the landed TLS and HTTP/2 profiles, but do not extend them. A signed-in site may treat the browser as a new or unknown one, so the site journeys below gate the release |
 | NE3 | No WebGL, PDF viewer or DevTools frontend on the desktop | Laputa's browser proof tests all three today, so it changes. PDFs download. Hydrogen's desktop build stays installable for debugging and WebGL sites |
-| NE4 | WebAuthn stays | `navigator.credentials` create and get, with USB security keys over `hidraw` and a browser-drawn PIN and touch prompt. Phone passkeys would also need Bluetooth: S1 asks which kind the owner uses |
+| NE4 | WebAuthn stays | `navigator.credentials` create and get, with phones over Bluetooth and USB security keys over `hidraw`, and a browser-drawn QR code, PIN and touch prompt. See [Passkeys](#passkeys) |
 | NE5 | Build time of the development loop may be worked on before full correctness | For the loop only |
 | NE6 | The engine lives in its own repository, `vanadium` (provisional name) | Workers never load this one |
 | NE7 | The native browser drops retained Blink and V8. This replaces decision 18 for this campaign | No V8 C++ API and no prototype of it. The Blink witness stays in Git and does not ship here. DOM, CSS and layout are written from the standards. Decision 20, which keeps Chromium's video decoders, is unchanged |
@@ -494,7 +494,7 @@ All settled by the owner on 2026-12-25.
 | Media | H.264, VP9 and AV1; AAC, Opus, MP3; MP4 and WebM; MSE; ALSA playback; basic Web Audio | YouTube, X, Instagram |
 | Network | HTTP/1.1, HTTP/2, TLS, WebSocket, server-sent events, gzip, Brotli, Zstandard, cache, cookies; direct TCP with DNS, and an optional SOCKS5 proxy | Desktop; Shadowdriver |
 | Storage | Cookies, local and session storage, IndexedDB, Cache Storage, service workers, Web Locks, blobs | Sites; MV3; the ChatGPT Organizer uses Web Locks |
-| Sign-in | WebAuthn with USB security keys (NE4) | Owner; Laputa's mirror signs in with it |
+| Sign-in | WebAuthn with phone passkeys and USB security keys (NE4) | Owner; Laputa's mirror signs in with it |
 | Shell | Tabs, address bar, history, find, zoom, downloads, permission and login prompts, clipboard, a plain path prompt for uploads, session restore, native ad blocking | Desktop |
 | Security | Sandboxed renderers, site isolation, separate network process, same-origin policy, CORS, CSP, CORP, COOP, COEP, certificate checks, bounded resources, durable profiles | Every consumer. Not negotiable |
 
@@ -553,7 +553,8 @@ Consequences outside this repository:
 
 - Laputa's browser proof drops WebGL, the PDF viewer, DevTools and the GPU process checks.
 - Shadowdriver's `ensure_ublock_origin` loads an MV2 extension. It uses native ad blocking with this browser instead. Its acceptance test drops `Page.printToPDF`.
-- Manganese gains three things the appliance never needed: direct TCP with DNS, ALSA output, and CJK and emoji fonts.
+- Manganese gains four things the appliance never needed: direct TCP with DNS, ALSA output, CJK and emoji fonts, and Bluetooth for passkeys.
+- Laputa's kernel needs `CONFIG_HIDRAW` for USB keys, and the Bluetooth firmware of the desktop's adapter for phones. Its roadmap defers Bluetooth until there is a concrete workload. This is one.
 - Landed WebGL and exact-pixel code stays in Git, outside the build.
 
 ### Requirement map
@@ -581,6 +582,24 @@ Sections A, B, T and U describe method and build. They are rewritten with the ne
 - **Browser interface.** The engine draws it as a local page in its own sandboxed process, once it can.
 - **Reuse.** Manganese's landed network, TLS, font, image, media and storage crates are the starting point for everything outside the engine.
 
+### Passkeys
+
+The whole ceremony runs in the browser process. The page sends the options, and the browser supplies the origin. The page never sees a device.
+
+**Phone.** This is the hybrid transport of CTAP 2.2, first called caBLE. The browser shows a `FIDO:/` QR code. The phone scans it and sends one encrypted Bluetooth advertisement, which proves that it is near. Everything else goes through a WebSocket to the phone maker's tunnel server, encrypted with Noise. The browser only listens for Bluetooth advertisements. It needs no pairing and no connection, so it needs neither BlueZ nor D-Bus, which Laputa rules out.
+
+| Part | Choice | Reason |
+|---|---|---|
+| Bluetooth scan | `rustle-ble` 0.1 (MIT or Apache-2.0) | Scans over a raw HCI socket, has no dependencies and parses advertisements. It is new, so audit it. `bt-hci-linux` is the fallback. `btleplug` and `bluer` need BlueZ and D-Bus |
+| Pairing protocol | Port from `webauthn-authenticator-rs` 0.6, `src/cable/` (MPL-2.0, 3,800 lines) | Works with Android and iOS by its own account, but has had no cryptographic review. Check it against Chromium's `device/fido/cable`. Its files keep their licence. Do not take the crate, which brings BlueZ and native TLS |
+| Encryption | `snow` 0.10 (MIT or Apache-2.0), if it supports the protocol's variant; otherwise the ported code | |
+| USB keys | Mozilla's `authenticator` 0.5 (MPL-2.0) | Firefox uses it |
+| Tunnel | Manganese's own WebSocket and TLS | |
+
+The scan needs `CAP_NET_RAW`, and bringing the adapter up needs `CAP_NET_ADMIN`. A small helper holds them, starts for one ceremony, and returns only advertisements with the two FIDO service identifiers.
+
+These choices come from reading the sources. Nothing has been built or tried with a phone. P1 starts with that trial: sign in to one site with an Android phone and an iPhone.
+
 ### Completion
 
 Five frozen suites define done:
@@ -600,7 +619,7 @@ The engine's steps, build loop and pilot rule are in the roadmap of `vanadium`, 
 | Step | Result | Stops for owner |
 |---|---|---|
 | H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | Done 2026-12-25 |
-| S1 | Record a CDP trace of the extension and Shadowdriver suites on the existing Hydrogen. Check the requirement map against it, list where WebAuthn is used and with which authenticator, and draft requirements version 4 | Yes |
+| S1 | Record a CDP trace of the extension and Shadowdriver suites on the existing Hydrogen. Check the requirement map against it, list the sites where WebAuthn is used, and draft requirements version 4 | Yes |
 | H2 | Architecture contract for the whole engine: values, heap, rooting, exceptions, builtin calls, how the DOM shares the heap, crate borders, embedder interface and page protocol. A second strong agent reviews it | Yes |
 | H3 to H6 | JavaScript, then Intl and Wasm | After H2 and the pilot |
 | D1 | HTML, DOM, CSS, layout and painting, as tracks of their own beside JavaScript once H2 fixes the borders between them | After H2 |
