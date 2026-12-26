@@ -187,7 +187,9 @@ Shadowdriver Git checkout and its cached Cargo dependencies. The
 integration test to a disposable export of Shadowdriver at
 `401a3c99ed3f828f687366df5b3cbdb05b6f4ae2`. The client code and
 lockfile stay unchanged. Compile offline. The test and browser run in a
-new network namespace with only loopback enabled.
+new network namespace with only loopback enabled. A private PID
+namespace contains the test and its descendants. Interrupting a build
+stops the Cargo process group before removing the export.
 
 ```sh
 export SHADOWDRIVER_SOURCE="$HOME/repos/shadowdriver"
