@@ -408,7 +408,9 @@ fn canceled_turns_retire_the_worker_on_exhaustion_or_failed_delivery() {
 
     let request = test_request(Kind::Xhr);
     let parsed = RequestUrl::parse(&request.url).unwrap();
-    for fail in [false, true] {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum End { Exhausted, WithSibling, Broken }
+    for end in [End::Exhausted, End::WithSibling, End::Broken] {
         let slot = crate::network::connection::Slot::default();
         let (worker, pid) = test_worker("canceled_turns_retire_the_worker_on_exhaustion_or_failed_delivery", Stdio::inherit());
         let control = rustix::io::dup(&worker.socket).unwrap();
@@ -422,16 +424,30 @@ fn canceled_turns_retire_the_worker_on_exhaustion_or_failed_delivery() {
             let fetch = || slot.exchange_with(&parsed, &request, deadline, &|| false, async {
                 Err(io::ErrorKind::ConnectionRefused.into())
             });
-            for _ in 2..=32 {
+            let mut sibling = None;
+            for number in 2..=32 {
                 let mut pending = Box::pin(fetch());
                 assert!(smol::future::poll_once(&mut pending).await.is_none());
                 assert!(!exited());
-                if fail {
+                if end == End::Broken {
                     rustix::net::shutdown(&control, rustix::net::Shutdown::Write).unwrap();
                     break;
                 }
+                if end == End::WithSibling && number == 2 {
+                    sibling = Some(pending);
+                    let mut invalid = test_request(Kind::Xhr);
+                    invalid.cookie = "one=1\r\ntwo=2".into();
+                    let result = slot.exchange_with(&parsed, &invalid, deadline, &|| false, async {
+                        Err(io::ErrorKind::ConnectionRefused.into())
+                    }).await;
+                    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+                }
             }
-            assert!(exited(), "retained a worker after cancellation (write failed: {fail})");
+            if let Some(mut earlier) = sibling {
+                assert!(!exited(), "worker exited with an active sibling");
+                assert!(smol::future::poll_once(&mut earlier).await.is_none());
+            }
+            assert!(exited(), "retained a worker after cancellation ({end:?})");
             assert_eq!(fetch().await.err().unwrap().kind(), io::ErrorKind::ConnectionRefused);
         });
     }

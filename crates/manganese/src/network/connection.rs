@@ -100,7 +100,11 @@ impl Connection {
         let waiter = match self.worker.write_with(|_| self.send(request)).await {
             Ok(waiter) => waiter,
             Err(error) => {
-                if error.kind() != io::ErrorKind::QuotaExceeded { self.abort(); }
+                match error.kind() {
+                    io::ErrorKind::QuotaExceeded | io::ErrorKind::InvalidData => (),
+                    io::ErrorKind::NotConnected => self.next.set(None),
+                    _ => self.abort(),
+                }
                 return Err(error);
             }
         };
