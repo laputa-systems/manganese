@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Proposed 2026-12-25: [native engine](#campaign-native-engine-proposed).** A smaller product, a Rust engine and the hillclimb loop to build it. It waits for owner decisions NE1 to NE7. The pause below still holds.
+- **Accepted 2026-12-25: [native engine](#campaign-native-engine).** A smaller product, a Rust engine without Blink or V8, and the hillclimb loop to build it. Decisions NE1 to NE7 are settled. The harness (H1) is built in the `vanadium` repository. S1 and H2 are next, and both stop for the owner. The pause below still holds for the appliance campaign.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and
@@ -442,9 +442,9 @@ Decision 18 retires the Blink and V8 rewrite work, including bridge deletion. M8
 | `close-review` | `ultrareview` over the tree; P1 and P2 findings fixed |
 | `close-report` | Final report: closure fields from the requirements for every TODO ID |
 
-## Campaign: native engine (proposed)
+## Campaign: native engine
 
-**Proposal, 2026-12-25. Nothing here is authorized.** The owner asked for a plan, a smaller product and a sound hillclimb loop before any engine work. The frozen requirements, the appliance contract and decisions 1 to 23 stay in force until the owner accepts the decisions below. No heavy compile runs on a busy host: only H3 and later steps need one.
+**Scope accepted 2026-12-25.** The owner settled the decisions below and authorized H1. S1 and H2 come next and stop for the owner; no engine code or heavy compile is authorized. The frozen requirements, the appliance contract and decisions 1 to 23 still describe the paused appliance campaign. They do not bind this one, and requirements version 4 will say so.
 
 ### Goal
 
@@ -457,26 +457,35 @@ A personal browser for the Laputa desktop, the [extension suite](https://github.
 - **Order.** An architecture contract and a per-file ledger were in the first commit. Independent tracks (numbers, parsing, regexp, code generation, core) followed, and the first script ran after 4 h 46 min. The compiler came on the second day, after conformance.
 - **Staffing.** Every commit that names a session names the same one, with about five branches at a time. It is evidence for strong agents on a few tracks, not for a swarm of weak ones.
 - **Speed.** The interpreter alone took 10.6 times Node's time on warm npm libraries, and the compiler brought that to 1.95. A desktop browser needs one compiler, but only after correctness.
-- **Limits.** It has no Wasm, Intl, inspector or V8 C++ API. Retained Blink needs that API and shares V8's garbage collector, so a Rust V8 gives the product nothing until that boundary or a Rust Blink exists.
+- **Limits.** It has no Wasm, Intl, inspector or V8 C++ API. Retained Blink needs that API and shares V8's garbage collector, so a Rust V8 gives the product nothing without a Rust Blink.
+
+[Hemoglobin](https://github.com/G-man3207/Hemoglobin) is a whole browser written from the web standards, read at `b42e714c` and not built here. It is evidence for the Blink half:
+
+- **Size.** About 245,000 lines without tests: 37,000 for JavaScript, 56,000 for web APIs, 47,000 for CSS and layout. It has no Mojo, compositor process or V8 API.
+- **Order.** Shared interfaces and the message protocol landed 43 minutes after the first commit. Work then ran on 43 branches: 1,841 commits in 39 hours.
+- **Isolation.** The engine has no system access. Each page runs in a sealed process, and one protocol file lists everything it can ask for.
+- **Limits.** It publishes no pass rate for test262 or the web platform tests, and says that some sites fail and nobody has audited its security. It is GPL: take ideas from it, never code, and keep its source out of worker briefs.
 
 ### Owner decisions
 
-| ID | Question | Recommendation |
+All settled by the owner on 2026-12-25.
+
+| ID | Decision | Consequence |
 |---|---|---|
-| NE1 | Must Manganese still be a drop-in for the appliance? | No. Shadowdriver supports a native browser binary, and Hydrogen stays in the appliance. This removes the archive layout, the kernel ABI census, SOCKS-only egress, the audio worklet and render-pass tests, and the browser-use and agent-browser workloads. |
-| NE2 | Must pages see exactly Hydrogen's persona (F16)? | No. Report an honest identity and correct rendering. Keep the landed TLS and HTTP/2 profiles, but do not extend them. Risk: a signed-in site may treat the browser as a new or unknown one, so the site journeys below gate the release. |
-| NE3 | Drop WebGL, the PDF viewer and the DevTools frontend from the desktop? | Yes. Laputa's browser proof tests all three today, so it changes with this decision. PDFs download. Hydrogen's desktop build stays installable for debugging and WebGL sites. |
-| NE4 | Are passkeys or USB security keys needed to sign in anywhere? | Unknown; only the owner can answer. Cut WebAuthn if not. |
-| NE5 | May development-loop build time be worked on before full correctness? | Yes, for the loop only. The hillclimb skill forbids it by default. |
-| NE6 | Where does the engine live? | A new repository with its own short roadmap. Workers then never load this one, and Manganese stays paused. |
-| NE7 | Replace decision 18 (retain Blink and V8)? | Not yet. Decide at B1. |
+| NE1 | Manganese need not be a drop-in for the appliance | Shadowdriver supports a native browser binary, and Hydrogen stays in the appliance. This removes the archive layout, the kernel ABI census, SOCKS-only egress, the audio worklet and render-pass tests, and the browser-use and agent-browser workloads |
+| NE2 | Pages need not see Hydrogen's exact persona (F16) | Report an honest identity and correct rendering. Keep the landed TLS and HTTP/2 profiles, but do not extend them. A signed-in site may treat the browser as a new or unknown one, so the site journeys below gate the release |
+| NE3 | No WebGL, PDF viewer or DevTools frontend on the desktop | Laputa's browser proof tests all three today, so it changes. PDFs download. Hydrogen's desktop build stays installable for debugging and WebGL sites |
+| NE4 | WebAuthn stays | `navigator.credentials` create and get, with USB security keys over `hidraw` and a browser-drawn PIN and touch prompt. Phone passkeys would also need Bluetooth: S1 asks which kind the owner uses |
+| NE5 | Build time of the development loop may be worked on before full correctness | For the loop only |
+| NE6 | The engine lives in its own repository, `vanadium` (provisional name) | Workers never load this one |
+| NE7 | The native browser drops retained Blink and V8. This replaces decision 18 for this campaign | No V8 C++ API and no prototype of it. The Blink witness stays in Git and does not ship here. DOM, CSS and layout are written from the standards. Decision 20, which keeps Chromium's video decoders, is unchanged |
 
 ### What is kept, and who needs it
 
 | Area | Minimum | Consumer |
 |---|---|---|
 | Modes | Wayland under Tinyland, and headless | Desktop; Shadowdriver |
-| JavaScript | All of ECMAScript except shared memory between threads, Intl for en-US, one interpreter, later one compiler | Every site |
+| JavaScript | All of ECMAScript except shared memory between threads, Intl for en-US, one interpreter; a compiler only if measured sites need it | Every site |
 | Workers | Dedicated, shared and service workers | Sites; MV3; Shadowdriver's acceptance test starts all three |
 | Wasm | Core plus mutable globals, sign extension, non-trapping conversions, bulk memory and reference types, interpreted at first | Tansu's `defuddle` module declares exactly these |
 | DOM and CSS | HTML, shadow DOM, custom elements, CSSOM, adopted style sheets, flexbox, grid, tables, multi-column, transforms, animation, contenteditable, forms, the three observers | Sites; Grab and Onefile capture |
@@ -485,6 +494,7 @@ A personal browser for the Laputa desktop, the [extension suite](https://github.
 | Media | H.264, VP9 and AV1; AAC, Opus, MP3; MP4 and WebM; MSE; ALSA playback; basic Web Audio | YouTube, X, Instagram |
 | Network | HTTP/1.1, HTTP/2, TLS, WebSocket, server-sent events, gzip, Brotli, Zstandard, cache, cookies; direct TCP with DNS, and an optional SOCKS5 proxy | Desktop; Shadowdriver |
 | Storage | Cookies, local and session storage, IndexedDB, Cache Storage, service workers, Web Locks, blobs | Sites; MV3; the ChatGPT Organizer uses Web Locks |
+| Sign-in | WebAuthn with USB security keys (NE4) | Owner; Laputa's mirror signs in with it |
 | Shell | Tabs, address bar, history, find, zoom, downloads, permission and login prompts, clipboard, a plain path prompt for uploads, session restore, native ad blocking | Desktop |
 | Security | Sandboxed renderers, site isolation, separate network process, same-origin policy, CORS, CSP, CORP, COOP, COEP, certificate checks, bounded resources, durable profiles | Every consumer. Not negotiable |
 
@@ -517,7 +527,7 @@ An absent API is undefined or reports failure as the standard says. It never pre
 | Group | Cut |
 |---|---|
 | Fidelity | Bit-exact Skia, FreeType, libyuv and audio-decoder output as a release gate; the persona report; Hydrogen reopening Manganese profiles; Mojo wire format; the syscall census |
-| Engine structure | Sparkplug, Maglev, TurboFan and Turboshaft as separate tiers; snapshots and code cache; Torque; pointer compression; concurrent and compacting collection; the V8 C++ API, unless B1 needs it |
+| Engine structure | Sparkplug, Maglev, TurboFan and Turboshaft as separate tiers; snapshots and code cache; Torque; pointer compression; concurrent and compacting collection; the V8 C++ API |
 | Wasm | SIMD, threads, exceptions, GC, tail calls, memory64, streaming compilation, an optimizing compiler |
 | Threads | `SharedArrayBuffer` and cross-thread `Atomics` |
 | 3D and GPU | WebGL 1 and 2, WebGPU, ANGLE, SwiftShader, Mesa use, GPU compositing, WebXR (*already*) |
@@ -529,12 +539,12 @@ An absent API is undefined or reports failure as the standard says. It never pre
 | Network | HTTP/3, QUIC, WebTransport, DNS over HTTPS, mDNS, proxy auto-configuration, Kerberos and NTLM, client certificates, Reporting and NEL (*already*) |
 | Storage extras | File System Access pickers (the Organizer falls back to a download), OPFS, storage buckets, quota prompts |
 | Background | Push, background sync and fetch, web app installation, protocol handlers, launch at login |
-| Devices | USB, HID, Serial, Bluetooth, NFC, MIDI, gamepads, sensors, geolocation, battery, wake lock |
+| Devices | The web APIs for USB, HID, Serial, Bluetooth, NFC, MIDI, gamepads, sensors, geolocation, battery, wake lock |
 | Loading | Prerendering, speculation rules, back/forward cache |
 | Extensions | MV2, Chrome Web Store, automatic updates, sync, native messaging, blocking `webRequest`, dynamic rules, side panel, context menus, the management page |
 | Debugging | DevTools frontend; the `Debugger`, `Profiler`, `HeapProfiler`, `Tracing`, `Overlay`, `Audits`, `LayerTree`, `Animation` and `WebAudio` domains; WebDriver; WebMCP (*already*) |
 | Accessibility | The accessibility tree and `Accessibility` domain. Neither the extensions nor Shadowdriver uses them, and Laputa has no screen reader; appliance automation does. Restore first if that changes |
-| Accounts | Password manager, autofill, payment, sync, federated sign-in through the browser; WebAuthn if NE4 allows |
+| Accounts | Password manager, autofill, payment, sync, federated sign-in through the browser |
 | Google and advertising | Safe Browsing, Translate, component updates, metrics, variations, on-device AI, Topics, Protected Audience, fenced frames, Attribution Reporting (mostly *already*) |
 | Platform | arm64, X11, GTK, D-Bus, portals, Crashpad (*already*); input methods, until Tinyland offers `text-input-v3` |
 | Interface | Themes, settings pages, bookmarks manager, spellcheck, interface languages other than English |
@@ -551,16 +561,25 @@ Consequences outside this repository:
 | Section | Keep | Narrow | Cut |
 |---|---|---|---|
 | C, D | C05 to C08, D03 to D09 | C03, C04 | C01, C02, D01, D02 |
-| E | E01, E03, E06, E07, E12 | E02, E05 (one compiler), E08, E13, E14 | E04, E09, E10, E11 |
+| E | E01, E03, E06, E07, E12 | E02, E05 (at most one compiler, if sites need it), E08, E13, E14 | E04, E09, E10, E11 |
 | F | F01 to F05, F07, F08, F12, F13, F15 | F06, F09 to F11 | F14, F16 |
 | G, H | G01 to G05, G07, G09, H01, H02, H04, H05, H09 | G06, G08, H03, H07, H08 | H06 |
 | I, J | I05, I14, J01, J02, J04, J07, J10 | I01, I03, I04, J03 | I02, I06 to I13, I15 to I17, J05, J06, J08, J09 |
 | K, L, M | K03 to K05, K07, K08, K13, K14, K19, M02 to M05, M09, M12 | K01, K02, K09, K11, K12, K16 to K18, K20, M01, M06, M08, M10, M11 | K06, K10, K15, all of L, M07 |
 | N, O | N01, N03 to N05, N07, N09 to N12, N14, N15, N17, O01, O02, O04 to O06, O09 | N02, N13, N16, O03, O08 | N06, N08, O07 |
 | P, Q | P03, P06, P07, P09, P10, Q01 to Q03, Q05 to Q08 | P01, P02, P04, P05, P08, Q04, Q09, Q10 | |
-| R, S | R03 to R05, R09, S01, S03, S07 to S09, S14 | R01, R06, R11, S02, S04 to S06, S12 | R02, R07, R08, R10, S10, S11, S13 |
+| R, S | R03 to R05, R09, S01, S03, S07 to S09, S14 | R01, R06, R08 (WebAuthn), R11, S02, S04 to S06, S12 | R02, R07, R10, S10, S11, S13 |
 
 Sections A, B, T and U describe method and build. They are rewritten with the new manifest, not mapped. This table is a first draft at section level. S1 checks each row against its consumer.
+
+### Engine structure
+
+- **No system access.** Engine crates get bytes and give messages. A lint rejects files, network, processes, threads, clock and environment in them; only the embedder has those.
+- **One typed protocol.** One module lists every message between a page and the browser process. It is part of the H2 contract and exists before parallel work starts. The browser side treats each message as hostile, and enforces origins, CORS, cookies and storage by what it knows itself.
+- **Sealed page processes.** One per document, plus workers and cross-site frames. While there is no compiler, the sandbox refuses executable memory.
+- **References.** JavaScript follows V8's source. DOM, CSS and layout follow the standards, with Hydrogen's behavior deciding where they leave room. The V8 file ledger shows progress; passing cases define done.
+- **Browser interface.** The engine draws it as a local page in its own sandboxed process, once it can.
+- **Reuse.** Manganese's landed network, TLS, font, image, media and storage crates are the starting point for everything outside the engine.
 
 ### Completion
 
@@ -569,63 +588,25 @@ Five frozen suites define done:
 1. **Desktop journeys:** sign in, browse, play video, download, upload and restart on ChatGPT, GitHub, YouTube, X, Hacker News, Instagram, Letterboxd and Tansu.
 2. **Extensions:** the suite's installed-browser tests.
 3. **Shadowdriver:** its SDK, crawler, render-pool and Grab capture tests, on the native backend.
-4. **Standards:** the admitted test262, mjsunit, Wasm and WPT case lists.
+4. **Standards:** the admitted test262, mjsunit and Wasm case lists, and the WPT cases that Hydrogen passes for the kept surface.
 5. **Security and durability:** isolation, hostile input, permissions, limits, crash and full-disk tests.
 
 Live sites change, so journeys gate a release and never score a worker.
 
-### Hillclimb machinery
-
-Start from xgit's harness (`tools/conform`, `scripts/claim.sh`, `scripts/land.sh`), which already runs a campaign this way. About 2,800 of its 3,656 lines are tables, planning, grading and running. The rest (`confine`, `daemon`, `tap`, `git-route`) is Git-specific and is not taken. Copy it rather than extract a shared tool now; a second user will show what is common.
-
-| Part | Rule |
-|---|---|
-| Case identity | `suite/path#mode`, for example `test262/built-ins/Map/groupBy/length.js#strict`. Never a count |
-| States | pass, fail, unsupported, crash, timeout, blocked, excluded. Unported code must end in unsupported with its name |
-| Baseline | The admitted case list. V8's own status files at the pinned revision say which test262 and mjsunit cases V8 fails; each exclusion has a reason |
-| Debt | One file lists every admitted case that does not pass. It only shrinks. Only `land` writes it |
-| Units | One row each: ID, upstream files, owned files, needed units, closing cases, tier. Units that own a common file never run together |
-| Ledger | One row per upstream V8 file, generated from the source tree: ported, partial, not needed or open, with the owning unit |
-| `make next` | Lists ready units: regressions first, then the unit that unblocks the most cases, then by ID |
-| `make claim` | Creates the branch, the worktree and a brief. The branch is the claim |
-| Brief | At most two pages: files to read, files to write, failing cases, the check, when to stop. Workers read it and one protocol page, nothing else |
-| `make unit` | Builds the affected crates, runs the closing cases and a fixed sample of others, and prints `ACCEPTANCE: met` or the first failures |
-| `make land` | Coordinator only. Merges, reruns once on the merged tree, compares case identities, writes debt, pushes. A failure leaves `main` alone |
-| Sweep | All cases after every ten landings or any change to a shared crate |
-| Stuck rule | Two attempts without a new passing case go back to the coordinator. A third parks the unit with a reproducer |
-| Review | A stronger model reads each landing for test recognition, private copies of shared code and silent fallbacks, and tries 100 random programs against V8 |
-
-**Controls.** The harness is accepted only when it rejects each of these: a wrong result, a missing case, a hang, a crash, an edited case list, an edited harness, a unit that writes outside its files, and an engine that special-cases a test path.
-
-**Repeated defects.** The second time a kind of mistake appears, it becomes a lint or a control.
-
-### Build loop
-
-- **Layout.** Heap-free crates first: numbers, BigInt, regexp, parser, assembler. Then one runtime crate for values, heap and objects, kept small and stable. Then builtins, split by family, the interpreter, the compiler and the shell. A builtins edit must not rebuild the runtime crate.
-- **Lanes.** Each lane keeps its own target directory. Nothing shares a live one. kache serves dependencies and unchanged crates across lanes.
-- **Seeding.** Threadripper's repository disk is ext4, where `worktree-prepare` skips files instead of cloning them. Reuse lanes instead of creating them.
-- **Admission.** Builds and test runs go through `cpu-slot` (24 of 32 CPUs) and `agent-admit`, replacing the `flock` lines in [development](development.md). On 2026-12-25 the host had 60 GB of memory, 36 GB available and 13 GB swapped, so plan for 4 to 6 lanes.
-- **Compiler.** Compare stock rustc and Forge on the real crates at H3. Forge already matched stock on two boxes and the renderer launcher.
-
-Proposed limits, to be corrected by the first measurement: 5 s from a builtins edit to a rerun failing case, 15 s after a runtime crate edit, 60 s for a unit check. Today's crates cannot predict these, because none has the shape of an engine.
-
 ### Sequence
 
-| Step | Result | Heavy compile | Stops for owner |
-|---|---|---|---|
-| S1 | Record a CDP trace of the extension and Shadowdriver suites; check the requirement map against it; draft requirements version 4 | No, uses the existing Hydrogen | Yes: accept NE1 to NE7 |
-| H1 | Engine repository, pinned V8 15.6.75.27 and test262 sources, generated ledger, harness with all controls passing against a stub engine | No | |
-| H2 | Architecture contract: value layout, heap, rooting, exceptions, builtin calling convention, crate borders. Reviewed by a second strong agent | No | Yes |
-| H3 | Strong agents on five tracks reach the first script, then the first test262 directories. Measure the build loop and fix the crate layout | Yes, on a quiet host | |
-| H4 | Read-only scout dry run of the loop, then a pilot: four worker-tier lanes on separate builtin families | Yes | Yes: go or no-go |
-| H5 | Sustained campaign to every admitted test262 and mjsunit case, interpreter only | Yes | At each milestone |
-| H6 | Wasm core, then Intl for en-US | Yes | |
-| B1 | Prototype both ways out: the V8 C++ API under retained Blink, and a small Rust DOM on the new engine. Decide NE7 with measured cost | Yes | Yes |
-| H7 | One optimizing compiler, after the correctness gate | Yes | |
+The engine's steps, build loop and pilot rule are in the roadmap of `vanadium`, and its worker and coordinator pages describe the hillclimb. This table holds the product's steps.
 
-**Pilot passes** when at least 8 of 12 units land, no landed case is later lost, the coordinator edits no worker code, and review finds no gamed result. Otherwise fix the briefs or the crate borders and repeat once. A second failure means the campaign needs stronger workers or stops.
+| Step | Result | Stops for owner |
+|---|---|---|
+| H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | Done 2026-12-25 |
+| S1 | Record a CDP trace of the extension and Shadowdriver suites on the existing Hydrogen. Check the requirement map against it, list where WebAuthn is used and with which authenticator, and draft requirements version 4 | Yes |
+| H2 | Architecture contract for the whole engine: values, heap, rooting, exceptions, builtin calls, how the DOM shares the heap, crate borders, embedder interface and page protocol. A second strong agent reviews it | Yes |
+| H3 to H6 | JavaScript, then Intl and Wasm | After H2 and the pilot |
+| D1 | HTML, DOM, CSS, layout and painting, as tracks of their own beside JavaScript once H2 fixes the borders between them | After H2 |
+| P1 | The browser around the engine: profile, network, WebAuthn, extensions, CDP and interface, graded by the completion suites | Yes |
 
-**Stop the campaign** if H3 cannot reach the build limits after one change of layout, or if B1 shows neither way out is affordable.
+**Stop the campaign** if H3 cannot reach the engine roadmap's build limits after one change of layout, or if the pilot fails twice.
 
 ## Campaign: Manganese
 
