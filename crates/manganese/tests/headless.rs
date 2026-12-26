@@ -43,6 +43,40 @@ fn native_dom_and_all_pixels_cross_the_process_boundary() {
 }
 
 #[test]
+fn default_roman_face_matches_hydrogen_at_the_normal_line_baseline() {
+    let expected = [
+        [255, 255, 202, 64, 14, 45, 105, 232, 255],
+        [255, 208, 8, 96, 174, 153, 50, 47, 243],
+        [255, 79, 81, 255, 255, 255, 239, 14, 130],
+        [255, 10, 145, 255, 255, 255, 255, 70, 74],
+        [232, 0, 162, 255, 255, 255, 255, 89, 61],
+        [248, 0, 140, 255, 255, 255, 255, 64, 89],
+        [255, 65, 68, 255, 255, 255, 234, 2, 138],
+        [255, 179, 0, 133, 191, 191, 70, 45, 247],
+        [255, 255, 177, 41, 0, 31, 93, 240, 255],
+    ];
+    let output = run("--screenshot", b"<!DOCTYPE html><div>o</div>\n");
+    assert!(output.status.success(), "{output:?}");
+    let mut png = Decoder::new(4 << 20);
+    png.push(&output.stdout).unwrap();
+    png.finish();
+    assert!(matches!(png.next_event().unwrap(), Event::Header(_)));
+    for y in 0..600usize {
+        let Event::Row { data, .. } = png.next_event().unwrap() else { panic!("missing row {y}") };
+        assert_eq!(data.len(), 800 * 4);
+        for (x, pixel) in data.chunks_exact(4).enumerate() {
+            let level = if (16..25).contains(&y) && (8..17).contains(&x) {
+                expected[y - 16][x - 8]
+            } else { 255 };
+            assert_eq!(pixel, [level, level, level, 255], "at {x},{y}");
+        }
+    }
+    let non_roman = run("--screenshot", "<div>日</div>".as_bytes());
+    assert_eq!(non_roman.status.code(), Some(3));
+    assert!(non_roman.stdout.is_empty());
+}
+
+#[test]
 fn inline_scripts_mutate_the_tree_in_parser_order() {
     let source = concat!(
         "<body><div id=before></div><script>",

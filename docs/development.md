@@ -29,6 +29,9 @@ make check lint
 Build and test on Threadripper. The native targets select a static musl
 PIE and leave the appliance link flags alone. On the first build after
 a pin change, fetch the locked sources under the same admission limits.
+The first native build also stages verified fonts from the frozen Hydrogen
+archive under `.work/tmp/font-match/assets`. The `font-match` build checks
+the font digests before embedding them. No page process opens a font file.
 
 ```sh
 export TMPDIR="$PWD/.work/tmp"
@@ -56,8 +59,10 @@ signal. Discard partial output and repeat the invocation.
 The native browser understands normal-flow blocks with solid borders,
 embedded styles, inline classic scripts and UTF-8 `data:` scripts and
 stylesheets. Script and style references are limited to 4096 bytes.
-HTTP, modules, asynchronous script loading, visible text layout and
-scrollbars remain open. Unsupported loads fail the document. An
+The browser shapes left-to-right Roman words in the default 16 px Noto
+Sans face and paints grayscale glyph masks at quarter-pixel positions.
+Other fonts and sizes, fallback, complex inline formatting, scrollbars,
+HTTP, modules and asynchronous script loading remain open. Unsupported loads fail the document. An
 ordinary uncaught exception ends the current inline script.
 
 ### Headless DevTools

@@ -108,7 +108,9 @@ impl Browser {
             r#"{{"method":"Page.frameNavigated","params":{{"frame":{},"type":"Navigation"}}}}"#, tab.frame_info(),
         ));
         for client in &tab.runtime { tab.notify_context(client); }
-        self.events.publish_loaded(frame, &loader, [ready, monotonic_timestamp()]);
+        if !self.events.publish_loaded(frame, &loader, [ready, monotonic_timestamp()]) {
+            return Err("net::ERR_ABORTED".into());
+        }
         self.tabs.push(tab);
         Ok(loader)
     }

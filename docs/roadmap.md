@@ -24,12 +24,14 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `f748a2d`. Filtered page processes run classic scripts and render
+  `30b82c0`. Filtered page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
   and capture PNGs. The browser resolves embedded script and style
-  requests. Continue with network navigation, DOM inspection, isolated
-  worlds, command-line bindings and visible text.
+  requests. Default Roman text at scale one matched Hydrogen in ten full
+  frames, including colored ink, wrapping and fractional positions.
+  Continue with network navigation, DOM inspection, isolated worlds,
+  command-line bindings, inline formatting and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. Shadowdriver qualification remains open.
 

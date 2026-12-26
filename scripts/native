@@ -11,6 +11,10 @@ export CARGO_TARGET_DIR="$TMPDIR/target"
 export CARGO_BUILD_JOBS="${CPU_SLOT_COUNT:?run under agent-admit and cpu-slot}"
 export RUSTC_WRAPPER=kache
 export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie -C link-arg=-fuse-ld=mold -L native=/usr/local/lib/manganese/static-unwind"
+export FONT_MATCH_ASSETS="$TMPDIR/font-match/assets"
+if [ ! -d "$FONT_MATCH_ASSETS/fonts/noto" ]; then
+    python3 -B oracle/harness/font-match/assets.py
+fi
 triple=x86_64-unknown-linux-musl
 case "$1" in
     native) mode=debug; set -- ;;

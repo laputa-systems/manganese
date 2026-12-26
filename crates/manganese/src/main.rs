@@ -1,6 +1,7 @@
 mod browser;
 mod cli;
 mod devtools;
+mod fonts;
 mod interrupt;
 mod packet;
 mod page;
@@ -42,9 +43,9 @@ fn page_main() -> ExitCode {
     // musl reports only the mapped part of the process's initial stack.
     // Vanadium needs stable stack bounds. The process-wide filter denies
     // pthread_join's futex wake, so the page thread must exit the process.
-    std::panic::set_hook(Box::new(|_| std::process::exit(1)));
     let agent = std::thread::Builder::new().stack_size(32 << 20).spawn(|| {
-        std::process::exit(if page::run().is_ok() { 0 } else { 1 })
+        let outcome = std::panic::catch_unwind(page::run);
+        std::process::exit(if matches!(outcome, Ok(Ok(()))) { 0 } else { 1 })
     });
     match agent {
         Ok(thread) => thread.join().unwrap_or(ExitCode::FAILURE),

@@ -78,6 +78,17 @@ struct ScriptEntry {
 }
 
 impl DocumentScripts {
+    fn fits<'a>(batches: impl Iterator<Item = &'a Arc<SessionSink>>, mut bytes: usize) -> bool {
+        let mut count = 1;
+        for peer in batches.filter(|peer| peer.is_active()) {
+            let stored = peer.scripts.lock().expect("document scripts are not poisoned");
+            count += stored.entries.len();
+            bytes += stored.entries.iter().map(|entry| entry.bytes).sum::<usize>();
+            if count > 128 || bytes > 1 << 20 { return false; }
+        }
+        bytes <= 1 << 20
+    }
+
     pub(crate) fn active(&self) -> Vec<crate::endpoint::DocumentScript> {
         self.entries.iter().filter(|entry| !entry.pending).map(|entry| entry.script.clone()).collect()
     }
@@ -926,6 +937,7 @@ impl Handler {
     fn handle_history(&self, sender: &NavigationSender, target_id: &str, sink: &Arc<SessionSink>,
         id: i32, command: crate::cdp::HistoryCommand) -> Option<Vec<u8>> {
         use crate::{cdp::HistoryCommand, endpoint::CachePolicy, registry::NavigationKind};
+        let peers;
         let registry = self.registry();
         let target = registry.get(target_id).filter(|target| target.kind == TargetKind::Page)?;
         let current = &target.history.entries[target.history.current];
@@ -942,8 +954,16 @@ impl Handler {
                 if loader.as_deref().is_some_and(|loader| target.lifecycle.loader() != Some(loader)) {
                     return Some(crate::cdp::history_invalid(id, "Reload was discarded because the page already navigated"));
                 }
-                if script.as_ref().is_some_and(|script| script.len() > 1 << 20) {
-                    return Some(crate::cdp::history_invalid(id, "Reload script exceeds the document script limit"));
+                if let Some(source) = script.as_ref().filter(|script| !script.is_empty()) {
+                    let fits = if sender.native() {
+                        peers = self.subscribers(&Session::Page(target_id.to_owned()));
+                        DocumentScripts::fits(peers.iter(), source.encode_utf16().count() * 2)
+                    } else {
+                        source.len() <= 1 << 20
+                    };
+                    if !fits {
+                        return Some(crate::cdp::history_invalid(id, "Reload script exceeds the document script limit"));
+                    }
                 }
                 (NavigationKind::Reload(current.id), current, bypass, script.filter(|script| !script.is_empty()))
             }
@@ -1000,21 +1020,14 @@ impl Handler {
         let registry = self.registry();
         let Some(target) = registry.get(frame) else { return history_invalid(id, "Target closed"); };
         let renderer = target.lifecycle.renderer().filter(|_| immediate).cloned();
-        let mut count = 1;
-        let mut total = bytes;
-        if native {
+        let fits = if native {
             peers = self.subscribers(&Session::Page(frame.to_owned()));
-            for peer in &peers {
-                if Arc::ptr_eq(sink, peer) || !peer.is_active() { continue; }
-                let stored = peer.scripts.lock().expect("document scripts are not poisoned");
-                count += stored.entries.len();
-                total += stored.entries.iter().map(|entry| entry.bytes).sum::<usize>();
-            }
-        }
+            DocumentScripts::fits(peers.iter(), bytes)
+        } else {
+            DocumentScripts::fits(std::iter::once(sink), bytes)
+        };
+        if !fits { return history_invalid(id, "Document script limit exceeded"); }
         let mut stored = sink.scripts.lock().expect("document scripts are not poisoned");
-        if count + stored.entries.len() > 128 || total + stored.entries.iter().map(|entry| entry.bytes).sum::<usize>() > 1 << 20 {
-            return history_invalid(id, "Document script limit exceeded");
-        }
         let Some(identifier) = stored.last.checked_add(1) else {
             return history_invalid(id, "Script identifier limit exceeded");
         };

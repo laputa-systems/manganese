@@ -574,21 +574,22 @@ impl EventPublisher {
     pub fn rendered(&self, frame: &str, loader: &str, commands: Sender<RendererCommand>, times: [f64; 2],
         title: String) -> bool {
         let Some(handler) = self.0.upgrade() else { return false; };
-        {
-            let mut registry = handler.registry();
-            let Some(target) = registry.get_mut(frame) else { return false; };
-            if !target.lifecycle.install(loader, commands) { return false; }
-            if target.set_title(title) { registry.publish_changed(frame); }
-        }
-        self.publish_loaded(frame, loader, times);
-        true
+        let mut registry = handler.registry();
+        let Some(target) = registry.get_mut(frame) else { return false; };
+        if !target.lifecycle.install(loader, commands) { return false; }
+        if target.set_title(title) { registry.publish_changed(frame); }
+        Self::announce(&handler, registry, frame, loader, times)
     }
 
     /// Announces DOM readiness and load once for the current, rendered document.
     pub fn publish_loaded(&self, frame: &str, loader: &str, times: [f64; 2]) -> bool {
         let Some(handler) = self.0.upgrade() else { return false; };
+        Self::announce(&handler, handler.registry(), frame, loader, times)
+    }
+
+    fn announce(handler: &Handler, mut registry: std::sync::MutexGuard<'_, Registry>,
+        frame: &str, loader: &str, times: [f64; 2]) -> bool {
         let page = Session::Page(frame.to_owned());
-        let mut registry = handler.registry();
         let Some(target) = registry.get_mut(frame) else { return false; };
         let Some(sinks) = target.lifecycle.loaded(frame, loader, times) else { return false; };
         let clients = handler.subscribers(&page);

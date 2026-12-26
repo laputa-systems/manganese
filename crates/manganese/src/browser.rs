@@ -24,15 +24,6 @@ impl Target {
     fn closed(&self) -> bool { self.browser.is_shutdown() || self.tab.is_closed() }
 }
 
-#[derive(Debug)]
-struct PageFailure(Failure);
-
-impl std::fmt::Display for PageFailure {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(out) }
-}
-
-impl std::error::Error for PageFailure {}
-
 struct Process {
     target: Option<Target>,
     socket: OwnedFd,
@@ -94,8 +85,8 @@ impl Process {
         match reply {
             FromPage::Failed { reason: Failure::Exception, .. } => Ok((reply, None)),
             FromPage::Failed { reason, .. } => Err(match reason {
-                Failure::Unsupported => io::Error::new(io::ErrorKind::Unsupported, PageFailure(reason)),
-                _ => io::Error::other(PageFailure(reason)),
+                Failure::Unsupported => io::Error::new(io::ErrorKind::Unsupported, reason),
+                _ => io::Error::other(reason),
             }),
             _ => Ok((reply, bytes)),
         }

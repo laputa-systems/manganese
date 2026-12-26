@@ -212,6 +212,39 @@ fn script_ownership_and_byte_limit_span_only_live_sessions_on_one_target() {
 }
 
 #[test]
+fn reload_and_registration_share_one_count_and_utf16_byte_limit() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    let reload = json!({"scriptToEvaluateOnLoad":"var ok = true"});
+    let source = format!("//{}", "界".repeat((1 << 19) - 2));
+    let full = client.call(session, ADD, json!({"source":source}));
+    assert_eq!(client.request(session, "Page.reload", reload.clone())["error"]["code"], -32602);
+    client.call(session, REMOVE, full);
+    for _ in 0..128 { client.call(session, ADD, json!({"source":""})); }
+    assert_eq!(client.request(session, ADD, json!({"source":""}))["error"]["code"], -32602);
+    assert_eq!(client.request(session, "Page.reload", reload.clone())["error"]["code"], -32602);
+    client.call(session, REMOVE, json!({"identifier":"2"}));
+    client.call(session, "Page.reload", reload);
+    assert_eq!(client.eval(session, "ok")["value"], true);
+    client.close();
+}
+
+#[test]
+fn a_dom_exception_is_catchable_without_losing_the_live_document() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    let read = client.eval(session, concat!(
+        "let box = document.body; box.id = 'before'; let caught = '';",
+        "try { box.setAttribute('bad name','value') } catch(e) {",
+        "if(e instanceof DOMException) caught = e.name + ':' + e.code }",
+        "caught + ':' + box.id"
+    ));
+    assert_eq!(read["value"], "InvalidCharacterError:5:before");
+    assert_eq!(client.eval(session, "document.querySelector('#before') === box")["value"], true);
+    client.close();
+}
+
+#[test]
 fn page_identity_jobs_and_primitives_survive_across_commands() {
     let mut client = Client::open();
     let version = client.call("", "Browser.getVersion", json!({}));

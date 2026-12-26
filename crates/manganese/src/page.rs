@@ -86,7 +86,7 @@ fn failure(error: Error) -> Failure {
         Error::Limit => Failure::Limit,
         Error::Unsupported(_) => Failure::Unsupported,
         Error::Unavailable(_) => Failure::Resource,
-        Error::Failed(_) => Failure::Internal,
+        Error::Failed(_) | Error::Interrupted => Failure::Internal,
     }
 }
 
@@ -145,6 +145,7 @@ pub fn run() -> io::Result<()> {
     }
     let cx = Context::new(32 << 20, false).map_err(|_| io::Error::other("page heap"))?;
     restrict()?;
+    let fonts = crate::fonts::Fonts::load().map_err(|_| io::Error::other("page fonts"))?;
     let mut page: Option<Page<'_>> = None;
     let mut last = 0;
     let mut preloads = Vec::new();
@@ -213,7 +214,10 @@ pub fn run() -> io::Result<()> {
             }
             ToPage::Render { width, height, .. } => {
                 let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
-                match page.render(Viewport { width, height, scale: 1 }) {
+                let rendered = fonts.frame().map_err(Error::from).and_then(|mut font| {
+                    page.render_with_text(Viewport { width, height, scale: 1 }, &mut font)
+                });
+                match rendered {
                     Ok(pixels) => {
                         packet::reply(&socket, &FromPage::Frame { id, width, height }, Some(pixels.as_slice()))?;
                         continue;
