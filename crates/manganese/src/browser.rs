@@ -3,7 +3,7 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use devtools_endpoint::endpoint::{NavigationReceiver, NavigationStop, TargetLifetime};
+use devtools_endpoint::endpoint::{NavigationReceiver, TargetLifetime};
 
 use crate::child::{Role, Worker};
 use web_protocol::{Failure, FromPage, Identity, Primitive, ToPage, Utf16};
@@ -16,13 +16,13 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Target {
     pub browser: Rc<NavigationReceiver>,
     pub tab: TargetLifetime,
-    pub loading: Option<NavigationStop>,
+    pub loading: Option<crate::network::Loading>,
     pub base: Option<crate::network::Document>,
 }
 
 impl Target {
     pub fn closed(&self) -> bool {
-        self.browser.is_shutdown() || self.tab.is_closed() || self.loading.as_ref().is_some_and(NavigationStop::requested)
+        self.browser.is_shutdown() || self.tab.is_closed() || self.loading.as_ref().is_some_and(|load| load.stop.requested())
     }
 }
 

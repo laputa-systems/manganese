@@ -445,12 +445,16 @@ fn stop_loading_preempts_document_and_parser_io_but_keeps_the_current_page() {
         }
         assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
         assert_eq!(client.eval(&session, "held")["value"], 42);
-        if !subresource {
-            let failure = client.events.iter().find(|event| event["method"] == "Network.loadingFailed")
-                .expect("document cancellation should publish failure");
-            assert_eq!(failure["params"]["canceled"], true);
-            assert_eq!(failure["params"]["errorText"], "net::ERR_ABORTED");
-        }
+        let kind = if subresource { "Script" } else { "Document" };
+        let sent = client.events.iter().find(|e| e["method"] == "Network.requestWillBeSent" && e["params"]["type"] == kind)
+            .expect("the blocked request should be visible");
+        let mut failures = client.events.iter().filter(|event| event["method"] == "Network.loadingFailed");
+        let failure = failures.next().expect("cancellation should publish a failure");
+        assert_eq!(failure["params"]["requestId"], sent["params"]["requestId"]);
+        assert_eq!(failure["params"]["type"], kind);
+        assert_eq!(failure["params"]["canceled"], true);
+        assert_eq!(failure["params"]["errorText"], "net::ERR_ABORTED");
+        assert!(failures.next().is_none(), "duplicate cancellation for {kind}");
     }
     let next = client.call(&session, "Page.navigate", json!({"url":"data:text/html,<title>Next</title>"}));
     assert!(next["loaderId"].is_string(), "{next}");
@@ -811,4 +815,86 @@ fn overlapping_xhr_completes_by_serial_and_cancels_only_aborted_transfers() {
     assert_eq!(old["error"]["message"], "No resource with given identifier found");
     assert_eq!(client.eval(session, "typeof requests")["value"], "undefined");
     client.close();
+}
+
+#[test]
+fn parser_requests_retain_bodies_on_their_own_loader_across_redirects() {
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let html = "<!doctype html><link rel=stylesheet href=theme.css><body><script src=app.js></script>";
+    let css = "body{color:green}";
+    let script = "var drink='tea'";
+    with_peer(move || {
+        let (socket, _) = request(&listener);
+        reply(socket, "200 OK\r\nContent-Type: text/html\r\nSet-Cookie: state=hidden; HttpOnly", html);
+        for (name, mime, body) in [
+            ("theme.css", "text/css", css), ("app.js", "text/javascript", script),
+        ] {
+            let (socket, fields) = request(&listener);
+            assert!(fields.starts_with(&format!("GET /app/{name} ")), "{fields}");
+            assert!(fields.contains("\r\nCookie: state=hidden\r\n"), "{fields}");
+            if name == "app.js" {
+                reply(socket, "302 Found\r\nLocation: /app/main.js", "");
+                let (next, fields) = request(&listener);
+                assert!(fields.starts_with("GET /app/main.js "), "{fields}");
+                reply(next, &format!("200 OK\r\nContent-Type: {mime}"), body);
+            } else {
+                reply(socket, &format!("200 OK\r\nContent-Type: {mime}"), body);
+            }
+        }
+    }, || {
+        let mut client = Client::open();
+        let tab = &client.initial();
+        client.call(tab, "Network.enable", json!({}));
+        let document = format!("{origin}/app/page");
+        let nav = client.call(tab, "Page.navigate", json!({"url":format!("{document}#menu")}));
+        assert_eq!(client.eval(tab, "drink")["value"], "tea");
+        let loader = &nav["loaderId"];
+        assert!(loader.is_string(), "{nav}");
+        let sent = client.events.iter().find(|e| e["method"] == "Network.requestWillBeSent"
+            && e["params"]["requestId"] == *loader).expect("document request");
+        assert_eq!(sent["params"]["request"]["url"], document);
+        assert_eq!(sent["params"]["request"]["urlFragment"], "#menu");
+        let mut ids = vec![loader.clone()];
+        for (kind, name, priority, body) in [
+            ("Stylesheet", "theme.css", "VeryHigh", css), ("Script", "app.js", "High", script),
+        ] {
+            let sent: Vec<_> = client.events.iter().filter(|e| e["method"] == "Network.requestWillBeSent"
+                && e["params"]["type"] == kind).map(|e| &e["params"]).collect();
+            assert_eq!(sent.len(), if kind == "Script" { 2 } else { 1 }, "{kind}: {sent:?}");
+            let id = &sent[0]["requestId"];
+            assert!(id.is_string() && !ids.contains(id), "{sent:?}");
+            assert_eq!(sent[0]["request"]["url"], format!("{origin}/app/{name}"));
+            for event in &sent {
+                assert_eq!(event["loaderId"], *loader);
+                assert_eq!(event["requestId"], *id);
+                assert_eq!(event["frameId"], nav["frameId"]);
+                assert_eq!(event["documentURL"], document);
+                assert_eq!(event["request"]["initialPriority"], priority);
+                assert_eq!(event["request"]["headers"]["Referer"], document);
+                assert!(!event.to_string().contains("state=hidden"), "{event}");
+                assert_eq!(event["initiator"]["type"], "parser");
+                assert_eq!(event["initiator"]["url"], document);
+            }
+            if kind == "Script" {
+                assert_eq!(sent[1]["redirectResponse"]["status"], 302);
+                assert_eq!(sent[1]["request"]["url"], format!("{origin}/app/main.js"));
+            }
+            let events: Vec<_> = client.events.iter().filter(|e| e["params"]["requestId"] == *id).skip(sent.len()).collect();
+            let methods: Vec<_> = events.iter().map(|e| e["method"].as_str().unwrap()).collect();
+            assert_eq!(methods, ["Network.responseReceived", "Network.dataReceived", "Network.loadingFinished"]);
+            assert_eq!(events[0]["params"]["type"], kind);
+            assert_eq!(events[0]["params"]["loaderId"], *loader);
+            ids.push(id.clone());
+            let got = client.call(tab, "Network.getResponseBody", json!({"requestId":ids.last().unwrap()}));
+            assert_eq!(got, json!({"body":body,"base64Encoded":false}));
+        }
+        assert_eq!(client.call(tab, "Network.getResponseBody", json!({"requestId":loader}))["body"], html);
+        client.call(tab, "Page.navigate", json!({"url":"about:blank"}));
+        for id in ids {
+            let result = client.request(tab, "Network.getResponseBody", json!({"requestId":id}));
+            assert_eq!(result["error"]["code"], -32000, "{id}: {result}");
+        }
+        client.close();
+    });
 }

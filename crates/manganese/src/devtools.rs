@@ -160,10 +160,13 @@ impl Browser {
             .flat_map(|(_, entries)| entries.into_iter().map(|entry| entry.source))
             .chain(command.reload_script().map(str::to_owned))
             .collect();
-        let mut target = crate::browser::Target {
-            tab: command.target_lifetime(), browser: self.requests.clone(), base: None, loading: Some(stop),
-        };
         let loader = RandomIds.target_id();
+        let loading = crate::network::Loading {
+            stop, events: self.events.clone(), frame: frame.to_owned(), loader: loader.clone(),
+        };
+        let mut target = crate::browser::Target {
+            tab: command.target_lifetime(), browser: self.requests.clone(), base: None, loading: Some(loading),
+        };
         let mut observation = None;
         let requested = command.url();
         let network = requested.split_once(':').is_some_and(|(scheme, _)|

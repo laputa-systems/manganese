@@ -54,16 +54,16 @@ fn redirects_parser_resources_and_xhr_share_cookies_across_tabs_until_exit() {
         client.call(first, "Network.enable", json!({}));
         navigate(&mut client, first, &format!("{origin}/start"));
         wait_for_state(&mut client, first, "received");
-        let mut responses = 0;
+        let mut responses = Vec::new();
         for event in &client.events {
             if event["method"] == "Network.responseReceived" {
-                responses += 1;
+                responses.push(event["params"]["type"].as_str().unwrap());
                 assert_eq!(event["params"]["response"]["protocol"], "http/1.1");
             }
             let raw = event.to_string().to_ascii_lowercase();
             assert!(!raw.contains("session=") && !raw.contains("set-cookie"));
         }
-        assert_eq!(responses, 2);
+        assert_eq!(responses, ["Document", "Stylesheet", "Script", "XHR"]);
         let created = client.call("", "Target.createTarget", json!({"url":"about:blank"}));
         let second = &client.attach(&created["targetId"]);
         navigate(&mut client, second, &format!("{origin}/application"));

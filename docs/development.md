@@ -305,7 +305,9 @@ click cancels the order before the server replies. The browser must
 release the worker, report cancellation and restore the original
 capture. The late reply must leave the cookie alone.
 A long menu on the last tab puts the order button below the viewport.
-The crawler finds it by selector, reveals it, checks its quad and clicks
+It loads an external stylesheet and script. The crawler checks the
+URLs, resource types and all three response bodies before it finds
+the button by selector, reveals it, checks its quad and clicks
 at the new screen position. DevTools and both JavaScript getters
 must agree on a vertical offset of 440 through both stock states.
 Full-document PNGs must agree across the scroll and change after
@@ -349,11 +351,17 @@ cache changes. Replacing or closing the tab cancels all outstanding
 transfers and reaps their workers. A one-shot command rejects a
 page that still has a pending request.
 
-Use `Network.enable` for document and XHR events and `Network.getResponseBody`
-with the corresponding request ID after `Network.loadingFinished`.
-Each attached Network session retains completed response bodies for
-its current loader and separates up to four subresource streams from a
-pending navigation. A successful commit drops older loaders. The last
+Use `Network.enable` for document, linked stylesheet, classic script
+and XHR events. Use `Network.getResponseBody` with the corresponding
+request ID after `Network.loadingFinished`. Network requests from
+the HTML parser use the final document's URL without its fragment
+as the initiator URL and referrer. Each has its own request ID across
+redirects and shares the loader ID of the document. Parser line and
+column numbers and data URL events remain open.
+Each Network session admits one pending document stream, one
+blocking parser stream and four live subresource streams. A stalled
+parser therefore cannot evict an earlier page's active XHRs.
+A successful commit drops older loaders. The last
 4096 completed request IDs distinguish evicted bodies from unknown
 requests. If an XHR fails before any bytes arrive, DevTools can still
 read its empty stream but has no response body. A new document,
@@ -362,8 +370,8 @@ Per-resource and total buffer limits apply to stored bodies,
 with the newest responses retained first.
 `Fetch.enable` can pause the document before resolution. Continue, fail
 or fulfill it on the owning session. Include a supported Content-Type
-when fulfilling a document. Authentication challenges, parser
-resource events, subresource interception, request overrides and
+when fulfilling a document. Authentication challenges,
+subresource interception, request overrides and
 response-stage interception remain open.
 
 The browser shares a private in-memory cookie jar across its tabs.

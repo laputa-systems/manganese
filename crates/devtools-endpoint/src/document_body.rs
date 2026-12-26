@@ -30,7 +30,11 @@ impl StreamProgress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamKind { Document, Parser, Live }
+
 struct StreamSession {
+    kind: StreamKind,
     id: String,
     loader: String,
     progress: Arc<Mutex<StreamProgress>>,
@@ -68,21 +72,23 @@ impl NetworkSession {
         Self { limit, total, streams: Vec::new(), completed: VecDeque::new(), pending_commit: Weak::new() }
     }
 
-    pub(crate) fn start(&mut self, id: &str, loader: &str, progress: Arc<Mutex<StreamProgress>>) {
-        if id == loader {
-            self.pending_commit = Arc::downgrade(&progress);
-            self.streams.retain(|stream| stream.id != stream.loader && stream.id != id);
-        } else {
-            self.streams.retain(|stream| stream.id != id);
-            let resources = self.streams.iter().filter(|stream| stream.id != stream.loader).count();
-            if resources >= crate::endpoint::MAX_ACTIVE_SUBRESOURCES
-                && let Some(oldest) = self.streams.iter().position(|stream| stream.id != stream.loader) {
-                self.streams.remove(oldest);
+    pub(crate) fn start(&mut self, kind: StreamKind, id: &str, loader: &str, progress: Arc<Mutex<StreamProgress>>) {
+        let limit = match kind {
+            StreamKind::Document => {
+                self.pending_commit = Arc::downgrade(&progress);
+                1
             }
+            StreamKind::Parser => 1,
+            StreamKind::Live => crate::endpoint::MAX_ACTIVE_SUBRESOURCES,
+        };
+        self.streams.retain(|stream| stream.id != id);
+        let mut matching = self.streams.iter().enumerate().filter(|(_, stream)| stream.kind == kind);
+        if let Some((first, _)) = matching.next() && matching.count() + 1 >= limit {
+            self.streams.remove(first);
         }
         self.completed.retain(|entry| entry.id != id);
         self.streams.push(StreamSession {
-            id: id.to_owned(), loader: loader.to_owned(), progress, active: false, evicted: false,
+            kind, id: id.to_owned(), loader: loader.to_owned(), progress, active: false, evicted: false,
         });
     }
 
@@ -161,7 +167,7 @@ impl NetworkSession {
     }
 
     pub(crate) fn fail_before_data(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>) {
-        if self.streams.iter().any(|stream| stream.id == id && stream.id != stream.loader) {
+        if self.streams.iter().any(|stream| stream.id == id && stream.kind != StreamKind::Document) {
             self.retain(id, progress, |_| Stored::FailedBeforeData);
         }
     }
@@ -255,7 +261,7 @@ fn retained_ids_distinguish_eviction_from_expired_history() {
     for n in 0..=4096 {
         let id = n.to_string();
         let progress = Arc::new(Mutex::new(StreamProgress::new()));
-        network.start(&id, "loader", Arc::clone(&progress));
+        network.start(StreamKind::Live, &id, "loader", Arc::clone(&progress));
         network.finish(&id, &progress, b"a", || Arc::new(Body::Text("a".into())));
     }
     assert!(matches!(network.get("0"), Err(UNKNOWN)));
@@ -269,7 +275,8 @@ fn subresource_limit_evicts_in_start_order_and_preserves_a_pending_document() {
     let mut network = NetworkSession::new(None, None);
     let start = |network: &mut NetworkSession, id: &str, loader: &str| {
         let progress = Arc::new(Mutex::new(StreamProgress::new()));
-        network.start(id, loader, Arc::clone(&progress));
+        let kind = if id == loader { StreamKind::Document } else { StreamKind::Live };
+        network.start(kind, id, loader, Arc::clone(&progress));
         progress
     };
     let first = start(&mut network, "a", "old");
@@ -288,4 +295,30 @@ fn subresource_limit_evicts_in_start_order_and_preserves_a_pending_document() {
     assert!(network.stream_progress("next").is_ok());
     assert!(matches!(network.get("b"), Err(UNKNOWN)));
     for id in ["c", "d", "e", "f"] { assert!(matches!(network.stream_progress(id), Err(STREAM_UNKNOWN))); }
+}
+
+#[test]
+fn blocking_parser_streams_leave_four_old_transfers_intact_until_commit() {
+    let mut network = NetworkSession::new(None, None);
+    let start = |session: &mut NetworkSession, kind, id, loader| {
+        let progress = Arc::new(Mutex::new(StreamProgress::new()));
+        session.start(kind, id, loader, Arc::clone(&progress));
+        progress
+    };
+    let old = ["one", "two", "three", "four"];
+    for id in old { start(&mut network, StreamKind::Live, id, "current"); }
+    let document = start(&mut network, StreamKind::Document, "pending", "pending");
+    network.finish("pending", &document, b"doc", || Arc::new(Body::Text("doc".into())));
+    let stale = start(&mut network, StreamKind::Parser, "aborted", "pending");
+    let css = start(&mut network, StreamKind::Parser, "sheet", "pending");
+    network.finish("aborted", &stale, b"late", || Arc::new(Body::Text("late".into())));
+    assert!(matches!(network.get("aborted"), Err(UNKNOWN)));
+    network.finish("sheet", &css, b"css", || Arc::new(Body::Text("css".into())));
+    start(&mut network, StreamKind::Parser, "script", "pending");
+    for id in old { assert!(network.stream_progress(id).is_ok(), "lost {id} during parse"); }
+    network.commit("pending", &document);
+    for id in old { assert!(matches!(network.get(id), Err(UNKNOWN)), "{id} survived commit"); }
+    assert!(network.get("pending").is_ok(), "lost new document");
+    assert!(network.get("sheet").is_ok(), "lost completed stylesheet");
+    assert!(network.stream_progress("script").is_ok(), "lost active script");
 }

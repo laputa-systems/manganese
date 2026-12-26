@@ -14,12 +14,14 @@ use support::http::{LocalHttpServer, Request, Response};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const MENU: &str = concat!(
-    "<!doctype html><title>Tea counter</title>",
-    "<style>body{margin:0}#tea{width:160px;height:40px}.open{background:#ffd365}",
-    ".ordering{background:#dceaff}.served{background:#baf2b0}.unavailable{background:#ffccb0}.hidden{display:none}</style>",
-    "<body><div id=tea>Order tea</div><div id=stock class=hidden>Checking stock</div>",
-    "<script>let tea=document.getElementById('tea');let readiness=document.readyState;",
+const TITLE: &str = "<!doctype html><title>Tea counter</title>";
+const STYLE: &str = concat!(
+    "body{margin:0}#tea{width:160px;height:40px}.open{background:#ffd365}",
+    ".ordering{background:#dceaff}.served{background:#baf2b0}.unavailable{background:#ffccb0}.hidden{display:none}",
+);
+const COUNTER: &str = "<div id=tea>Order tea</div><div id=stock class=hidden>Checking stock</div>";
+const SCRIPT: &str = concat!(
+    "let tea=document.getElementById('tea');let readiness=document.readyState;",
     "window.addEventListener('load',function(){readiness+=document.readyState},{once:true});",
     "document.addEventListener('DOMContentLoaded',function(){readiness+=document.readyState;",
     "tea.className='open';let xhr;",
@@ -35,8 +37,17 @@ const MENU: &str = concat!(
     "stock.className='available';",
     "queueMicrotask(()=>{document.cookie='basket=; Path=/menu; Max-Age=0';tea.className='served'})}};",
     "xhr.onerror=function(){if(this.status===0)tea.className='unavailable'};xhr.send()});",
-    "},{once:true})</script>",
+    "},{once:true})",
 );
+
+fn menu() -> String {
+    format!("{TITLE}<style>{STYLE}</style><body>{COUNTER}<script>{SCRIPT}</script>")
+}
+
+fn long_menu() -> String {
+    format!("{TITLE}<link rel=stylesheet href=menu.css><body><div style='height:720px'></div>\
+        {COUNTER}<div style='height:360px'></div><script src=menu.js></script>")
+}
 
 struct Browser(Child);
 
@@ -203,7 +214,7 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
     tab.navigate(&server.url("/menu"), "complete", Duration::from_secs(5)).await?;
     let completed = rx.recv_timeout(Duration::from_secs(3))?;
     let request_id = text(field(&completed, "requestId")?)?;
-    assert_eq!(tab.response_body(request_id, 4096).await?, MENU.as_bytes());
+    assert_eq!(tab.response_body(request_id, 4096).await?, menu().as_bytes());
     assert_eq!(text(&tab.evaluate("readiness").await?)?, "loadinginteractivecomplete");
     assert_eq!(text(&tab.evaluate("document.getElementById('tea').className").await?)?, "open");
     Ok(tab)
@@ -212,7 +223,24 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
 async fn order_below_fold(
     tab: &CrawlerTab, server: &LocalHttpServer, orders: &mpsc::Receiver<mpsc::SyncSender<Response>>,
 ) -> Result<()> {
+    let (sent, received) = mpsc::sync_channel(3);
+    let network = tab.add_handler("Network.responseReceived", Box::new(move |event| {
+        if let Err(error) = sent.try_send(event) { eprintln!("unexpected menu resource {error}"); }
+    }));
     tab.navigate(&server.url("/menu/long"), "complete", Duration::from_secs(5)).await?;
+    let page = long_menu();
+    for (kind, path, bytes) in [
+        ("Document", "/menu/long", page.as_bytes()),
+        ("Stylesheet", "/menu/menu.css", STYLE.as_bytes()),
+        ("Script", "/menu/menu.js", SCRIPT.as_bytes()),
+    ] {
+        let response = received.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(text(field(&response, "type")?)?, kind);
+        assert_eq!(text(field(field(&response, "response")?, "url")?)?, server.url(path));
+        let id = text(field(&response, "requestId")?)?;
+        assert_eq!(tab.response_body(id, 4096).await?, bytes, "{path}");
+    }
+    drop(network);
     let top = screenshot_at(tab, 800, 600, 785, 0).await?;
     let full = full_document(tab).await?;
     let document = tab.command("DOM.getDocument", json::from_str(r#"{"depth":0}"#)?).await?;
@@ -251,13 +279,11 @@ async fn order_below_fold(
 fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
     let (order, ordered) = mpsc::sync_channel(1);
     let server = LocalHttpServer::bind_handler(move |request: &Request| match request.target.as_str() {
-        "/menu" if request.method == "GET" => Response::ok("text/html", MENU)
+        "/menu" if request.method == "GET" => Response::ok("text/html", menu())
             .with_header("Set-Cookie", "order=tea; Path=/stock; HttpOnly; SameSite=Strict"),
-        "/menu/long" if request.method == "GET" => {
-            let page = MENU.replace("<body>", "<body><div style='height:720px'></div>")
-                .replace("<script>", "<div style='height:360px'></div><script>");
-            Response::ok("text/html", page)
-        }
+        "/menu/long" if request.method == "GET" => Response::ok("text/html", long_menu()),
+        "/menu/menu.css" if request.method == "GET" => Response::ok("text/css", STYLE),
+        "/menu/menu.js" if request.method == "GET" => Response::ok("text/javascript", SCRIPT),
         "/stock?item=tea" if request.method == "GET" => {
             let mut cookies = request.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("cookie"));
             if !matches!(cookies.next(), Some((_, value)) if value == "order=tea") || cookies.next().is_some() {
@@ -398,7 +424,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         let paths: Vec<_> = requests.iter().map(|record| record.request.target.as_str()).collect();
         let mut expected_paths = vec!["/menu"; 10];
         expected_paths.extend(["/stock?item=tea"; 4]);
-        expected_paths.extend(["/menu/long", "/stock?item=tea", "/menu"]);
+        expected_paths.extend(["/menu/long", "/menu/menu.css", "/menu/menu.js", "/stock?item=tea", "/menu"]);
         assert_eq!(paths, expected_paths);
         reconnected.command("Browser.close", json::from_str("{}")?).await?;
         reconnected.close(false).await;

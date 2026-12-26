@@ -195,7 +195,8 @@ pub fn exchange(
         let resource = match target.and_then(|target| target.base.as_ref()) {
             Some(base) if !reference.starts_with("data:") => {
                 use web_protocol::FetchFailure;
-                match crate::network::resource(base, reference, destination, deadline, cancelled) {
+                let loading = target.and_then(|t| t.loading.as_ref()).ok_or_else(invalid)?;
+                match crate::network::resource(loading, base, reference, destination, deadline, cancelled) {
                     Ok(resource) => Ok(resource),
                     Err(error) => match error.kind() {
                         io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => return Err(error),

@@ -54,7 +54,8 @@ This is the single plan for this repository: all current and future work, and th
   gzip, deflate, Brotli and Zstandard. Asynchronous same-origin XHR
   GETs return UTF-8 text to page scripts. Up to four transfers can
   overlap in one tab and finish out of order. DevTools can inspect the
-  pending page and retrieve each response body. It can inspect a
+  pending page and retrieve response bodies for documents, parser
+  scripts, linked stylesheets and XHR. It can inspect a
   3000-level live DOM, query scoped selectors and retrieve attributes
   and HTML. The page reports node and listener counts and JavaScript
   heap usage. DevTools can request collection between script turns.
@@ -97,7 +98,8 @@ This is the single plan for this repository: all current and future work, and th
   three distinct PNGs, nine other tabs,
   a blocked redirect, cancellation by click and on replacement,
   worker cleanup and reconnect. A second menu puts the button below
-  the viewport. The crawler reveals it, verifies the quad, clicks
+  the viewport. The crawler verifies the linked CSS and script
+  responses, reveals the button, verifies its quad, clicks
   it and checks the response text in the live DOM at the same scroll
   position. Scripts can cancel or reopen a stalled
   XHR without waiting for the old transfer to finish.

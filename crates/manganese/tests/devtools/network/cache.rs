@@ -109,7 +109,15 @@ fn parser_and_xhr_reuse_is_shared_across_tabs_and_matches_vary() {
             let nav = client.call(tab, "Page.navigate", json!({"url":format!("{origin}/{doc}")}));
             assert!(nav["loaderId"].is_string(), "{nav}");
             super::wait_for_state(&mut client, tab, state);
-            assert_eq!(client.events.iter().filter(|e| e["method"] == "Network.requestServedFromCache").count(), hits);
+            let cached: Vec<_> = client.events.iter().filter(|e| e["method"] == "Network.requestServedFromCache")
+                .map(|e| &e["params"]["requestId"]).collect();
+            assert_eq!(cached.len(), 3 * hits, "{doc} {state}");
+            for kind in ["Stylesheet", "Script", "XHR"] {
+                let request = client.events.iter().find(|e| e["method"] == "Network.requestWillBeSent"
+                    && e["params"]["type"] == kind).unwrap_or_else(|| panic!("missing {kind} for {doc}"));
+                assert_eq!(request["params"]["loaderId"], nav["loaderId"]);
+                assert_eq!(usize::from(cached.contains(&&request["params"]["requestId"])), hits, "{kind}");
+            }
         }
         client.close();
     });

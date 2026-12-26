@@ -1,3 +1,4 @@
+use crate::document_body::StreamKind;
 use std::io;
 use std::net::SocketAddr;
 use std::net::TcpListener as StdTcpListener;
@@ -715,7 +716,7 @@ impl EventPublisher {
 
     /// Begins response-body capture for the Network sessions observing this document request.
     pub fn observe_document(&self, frame: &str, request: &str) -> DocumentCapture {
-        self.observe(frame, request, request)
+        self.observe(StreamKind::Document, frame, request, request)
     }
 
     /// Expire response bodies and streams when a local document replaces
@@ -738,16 +739,27 @@ impl EventPublisher {
     /// Returns [io::ErrorKind::InvalidInput] for a document request ID.
     pub fn observe_resource(&self, frame: &str, loader: &str, request: &str) -> io::Result<DocumentCapture> {
         if request == loader { return Err(io::ErrorKind::InvalidInput.into()); }
-        Ok(self.observe(frame, loader, request))
+        Ok(self.observe(StreamKind::Live, frame, loader, request))
     }
 
-    fn observe(&self, frame: &str, loader: &str, request: &str) -> DocumentCapture {
+    /// Observe the parser's one blocking request during navigation.
+    /// A new parser request replaces the previous parser stream without
+    /// disturbing the current document's live subresources.
+    ///
+    /// # Errors
+    /// Returns [io::ErrorKind::InvalidInput] for a document request ID.
+    pub fn observe_parser_resource(&self, frame: &str, loader: &str, request: &str) -> io::Result<DocumentCapture> {
+        if request == loader { return Err(io::ErrorKind::InvalidInput.into()); }
+        Ok(self.observe(StreamKind::Parser, frame, loader, request))
+    }
+
+    fn observe(&self, kind: StreamKind, frame: &str, loader: &str, request: &str) -> DocumentCapture {
         let mut sessions = Vec::new();
         let progress = Arc::new(Mutex::new(crate::document_body::StreamProgress::new()));
         if let Some(handler) = self.0.upgrade() {
             for sink in handler.subscribers(&Session::Page(frame.to_owned())) {
                 if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
-                    network.start(request, loader, Arc::clone(&progress));
+                    network.start(kind, request, loader, Arc::clone(&progress));
                     sessions.push(Arc::downgrade(&sink));
                 }
             }

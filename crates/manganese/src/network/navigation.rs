@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use devtools_endpoint::endpoint::{DocumentCapture, DocumentDecision, DocumentRequest, EventPublisher,
     FulfilledDocument, monotonic_timestamp};
 use devtools_endpoint::handler::Session;
+use devtools_endpoint::registry::{IdSource, RandomIds};
 use devtools_endpoint::json::{Json, pretty, protocol_string};
 use http1::http_util::{is_valid_header_name, is_valid_header_value};
 use http1::request_url::RequestUrl;
@@ -13,13 +14,16 @@ use web_protocol::MAX_HTML;
 
 use super::{Kind, Response, transport};
 
-struct Xhr<'a> {
-    id: &'a str,
-    document: &'a Url,
+pub struct Loading {
+    pub stop: devtools_endpoint::endpoint::NavigationStop,
+    pub events: EventPublisher,
+    pub frame: String,
+    pub loader: String,
 }
 
 pub struct Navigation<'a> {
-    xhr: Option<Xhr<'a>>,
+    kind: Kind,
+    request: String,
     events: &'a EventPublisher,
     frame: &'a str,
     loader: &'a str,
@@ -104,56 +108,64 @@ fn rejected(code: i32) -> io::Error {
 
 impl<'a> Navigation<'a> {
     pub fn start(events: &'a EventPublisher, frame: &'a str, loader: &'a str) -> Self {
-        Self { events, frame, loader, capture: None, redirect: None, xhr: None }
+        Self::new(events, frame, loader, Kind::Document)
     }
 
-    pub(super) fn xhr(events: &'a EventPublisher, frame: &'a str, loader: &'a str, id: &'a str,
-        document: &'a Url) -> Self {
-        let mut observation = Self::start(events, frame, loader);
-        observation.xhr = Some(Xhr { id, document });
-        observation
+    pub(super) fn new(events: &'a EventPublisher, frame: &'a str, loader: &'a str, kind: Kind) -> Self {
+        let request = if kind == Kind::Document { loader.to_owned() } else { RandomIds.target_id() };
+        Self { events, frame, loader, kind, request, capture: None, redirect: None }
     }
 
-    fn request_id(&self) -> &str {
-        self.xhr.as_ref().map_or(self.loader, |xhr| xhr.id)
-    }
+    pub(super) fn kind(&self) -> Kind { self.kind }
 
     fn resource_type(&self) -> &'static str {
-        if self.xhr.is_some() { "XHR" } else { "Document" }
+        match self.kind {
+            Kind::Document => "Document",
+            Kind::Xhr => "XHR",
+            Kind::Script => "Script",
+            Kind::Style => "Stylesheet",
+        }
     }
 
     fn publish(&self, method: &str, extra: &str) {
         let event = format!(
             r#"{{"method":"Network.{method}","params":{{"requestId":"{}","timestamp":{},{} }}}}"#,
-            self.request_id(), monotonic_timestamp(), extra
+            self.request, monotonic_timestamp(), extra
         );
         self.events.publish(&Session::Page(self.frame.to_owned()), &event);
     }
 
-    pub(super) async fn intercept(&mut self, url: &Url, parsed: &RequestUrl, cache_load: http1::request::CacheLoad, agent: &super::AgentHeaders)
+    pub(super) async fn intercept(&mut self, url: &Url, parsed: &RequestUrl, cache_load: http1::request::CacheLoad, base: &super::Document)
         -> io::Result<Option<Response>> {
+        let fragment = url.fragment().map_or_else(String::new, |value| format!(r#","urlFragment":{}"#, string(&format!("#{value}"))));
         let url = &url[..Position::AfterQuery];
-        let (kind, document, initiator, priority) = match &self.xhr {
-            Some(xhr) => (Kind::Xhr, &xhr.document[..Position::AfterQuery], "script", "High"),
-            None => (Kind::Document, url, "other", "VeryHigh"),
+        let document = if self.kind == Kind::Document { url } else { &base.url[..Position::AfterQuery] };
+        let (initiator, priority) = match self.kind {
+            Kind::Document => (r#"{"type":"other"}"#.to_owned(), "VeryHigh"),
+            Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), "High"),
+            Kind::Script | Kind::Style => (
+                format!(r#"{{"type":"parser","url":{}}}"#, string(document)),
+                if self.kind == Kind::Style { "VeryHigh" } else { "High" },
+            ),
         };
-        let mut fields = transport::headers(kind, parsed, agent);
+        let mut fields = transport::headers(self.kind, parsed, &base.agent);
         fields.extend(cache_load.headers().iter().map(|&(name, value)| (name.to_vec(), value.to_vec())));
-        if self.xhr.is_some() { fields.push((b"Referer".to_vec(), document.as_bytes().to_vec())); }
+        if self.kind != Kind::Document { fields.push((b"Referer".to_vec(), document.as_bytes().to_vec())); }
         let fields: Vec<_> = fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs_f64();
         let redirect = self.redirect.take().map_or_else(String::new, |prior| format!(r#","redirectResponse":{prior}"#));
         if self.capture.is_none() {
-            self.capture = Some(match &self.xhr {
-                Some(xhr) => self.events.observe_resource(self.frame, self.loader, xhr.id)?,
-                None => self.events.observe_document(self.frame, self.loader),
+            self.capture = Some(match self.kind {
+                Kind::Document => self.events.observe_document(self.frame, self.loader),
+                Kind::Xhr => self.events.observe_resource(self.frame, self.loader, &self.request)?,
+                Kind::Style | Kind::Script => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
             });
         }
         self.publish("requestWillBeSent", &format!(
-            r#""loaderId":"{}","frameId":"{}","type":"{}","documentURL":{},"wallTime":{wall},"request":{{"url":{},"method":"GET","headers":{},"initialPriority":"{priority}","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{{"type":"{initiator}"}},"redirectHasExtraInfo":false{redirect}"#,
+            r#""loaderId":"{}","frameId":"{}","type":"{}","documentURL":{},"wallTime":{wall},"request":{{"url":{}{fragment},"method":"GET","headers":{},"initialPriority":"{priority}","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{initiator},"redirectHasExtraInfo":false{redirect}"#,
             self.loader, self.frame, self.resource_type(), string(document), string(url), headers(&fields)
         ));
-        if self.xhr.is_some() { return Ok(None); }
+        if self.kind != Kind::Document { return Ok(None); }
         let request = DocumentRequest { frame: self.frame, loader: self.loader, url, headers: &fields };
         let action = self.events.pause_document_request(request).await;
         match action {
@@ -165,7 +177,7 @@ impl<'a> Navigation<'a> {
 
     pub(super) fn served_from_cache(&mut self) {
         self.events.publish(&Session::Page(self.frame.to_owned()), &format!(
-            r#"{{"method":"Network.requestServedFromCache","params":{{"requestId":"{}"}}}}"#, self.request_id()
+            r#"{{"method":"Network.requestServedFromCache","params":{{"requestId":"{}"}}}}"#, self.request
         ));
     }
 
@@ -185,7 +197,7 @@ impl<'a> Navigation<'a> {
         capture.receive_chunk(&response.body, monotonic_timestamp());
         capture.finish(&mime, &response.body);
         self.publish("loadingFinished", &format!(r#""encodedDataLength":{size}"#));
-        if self.xhr.is_some() { self.capture = None; }
+        if self.kind != Kind::Document { self.capture = None; }
     }
 
     pub(super) fn failed(&mut self, error: &io::Error) {
@@ -205,7 +217,7 @@ impl<'a> Navigation<'a> {
 
 impl Drop for Navigation<'_> {
     fn drop(&mut self) {
-        if self.xhr.is_some() && self.capture.is_some() {
+        if self.kind != Kind::Document && self.capture.is_some() {
             self.failed(&io::ErrorKind::ConnectionAborted.into());
         }
     }
