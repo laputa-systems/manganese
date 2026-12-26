@@ -147,6 +147,7 @@ impl<'a> Navigation<'a> {
     pub(super) fn received(&mut self, url: &Url, response: &Response) {
         let head = &response.head;
         let version = head.version();
+        let protocol = if version.major == 2 { "h2".to_owned() } else { format!("http/{}.{}", version.major, version.minor) };
         let status = head.response_code();
         let phrase = head.status_line().splitn(3, |&c| c == b' ').nth(2).unwrap_or_default();
         let mime = head.normalized_header(b"Content-Type").unwrap_or_default();
@@ -154,9 +155,9 @@ impl<'a> Navigation<'a> {
         let size = response.encoded_len;
         let security = if url.scheme() == "https" { "secure" } else { "insecure" };
         let info = format!(
-            r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":false,"connectionId":0,"encodedDataLength":{size},"protocol":"http/{}.{}","securityState":"{security}"}}"#,
+            r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":false,"connectionId":0,"encodedDataLength":{size},"protocol":"{protocol}","securityState":"{security}"}}"#,
             string(&url[..Position::AfterQuery]), string(&String::from_utf8_lossy(phrase)),
-            headers(&head.header_lines()), string(&String::from_utf8_lossy(essence)), version.major, version.minor
+            headers(&head.header_lines()), string(&String::from_utf8_lossy(essence))
         );
         if http1::redirect::is_redirect_status(status) {
             self.redirect = Some(info);

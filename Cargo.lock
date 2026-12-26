@@ -2854,6 +2854,8 @@ dependencies = [
  "data-url",
  "devtools-endpoint",
  "font-match",
+ "h2-client",
+ "http",
  "http-content-decoding",
  "http1",
  "img-png",

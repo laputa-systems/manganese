@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::io;
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -7,6 +10,7 @@ use http1::client::{Attempt, Connected, PreparedRequest, send_attempt};
 use http1::redirect::is_redirect_status;
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
+use http1::response_headers::HttpResponseHeaders;
 use http1::response_reader::{ConnectionVerdict, Misdirection};
 use http1::stream_parser::SocketLiveness;
 use smol::{Async, LocalExecutor};
@@ -64,9 +68,9 @@ pub(super) fn headers(kind: Kind, url: &RequestUrl) -> Vec<(Vec<u8>, Vec<u8>)> {
     headers
 }
 
-fn prepare(request: Request, url: RequestUrl) -> io::Result<PreparedRequest> {
+pub(super) fn prepare(request: Request, url: RequestUrl) -> RequestInfo {
     let headers = headers(request.kind, &url);
-    let info = RequestInfo {
+    RequestInfo {
         url,
         method: b"GET".to_vec(),
         cache_load: CacheLoad::Normal,
@@ -76,8 +80,7 @@ fn prepare(request: Request, url: RequestUrl) -> io::Result<PreparedRequest> {
         user_agent: HEADLESS_USER_AGENT.as_bytes().to_vec(),
         accept_language: b"en-US,en;q=0.9".to_vec(),
         cookie_line: Vec::new(),
-    };
-    PreparedRequest::new(&info).map_err(|_| io::ErrorKind::InvalidInput.into())
+    }
 }
 
 async fn read<S>(
@@ -105,7 +108,14 @@ where S: smol::io::AsyncRead + smol::io::AsyncWrite + Unpin + 'static {
         io::Result::Ok((response.headers, body))
     }.await;
     for task in tasks.into_inner() { task.cancel().await; }
-    let (head, mut body) = result?;
+    let (head, body) = result?;
+    if head.version().major == 2 { return Err(io::ErrorKind::InvalidData.into()); }
+    decode(head, body, limit, certificates).await
+}
+
+async fn decode(
+    head: HttpResponseHeaders, mut body: Vec<u8>, limit: usize, certificates: Vec<Vec<u8>>,
+) -> io::Result<Response> {
     let encoded_len = body.len();
     if !is_redirect_status(head.response_code()) {
         let layers = super::codings(&head)?;
@@ -115,24 +125,36 @@ where S: smol::io::AsyncRead + smol::io::AsyncWrite + Unpin + 'static {
 }
 
 async fn fetch(
-    executor: &LocalExecutor<'_>, stream: Async<TcpStream>, probe: Probe, request: Request,
+    executor: &LocalExecutor<'_>, stream: Async<TcpStream>, probe: Probe, request: Request, certificates: CertificatePolicy,
 ) -> io::Result<Response> {
     let url = RequestUrl::parse(&request.url).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let secure = url.is_cryptographic();
-    let limit = request.kind.limit();
-    let prepared = prepare(request, url)?;
-    if !secure { return read(executor, stream, probe, prepared, limit, Vec::new()).await; }
-    let tls = BrowserTls::new(CertificatePolicy::new(Vec::new()));
-    let stream = tls.connect(stream, prepared.destination().host(), &[NextProto::Http11]).await
+    let kind = request.kind;
+    let info = prepare(request, url);
+    let prepared = || PreparedRequest::new(&info).map_err(|_| io::ErrorKind::InvalidInput);
+    if !info.url.is_cryptographic() {
+        return read(executor, stream, probe, prepared()?, kind.limit(), Vec::new()).await;
+    }
+    let tls = BrowserTls::new(certificates);
+    let stream = tls.connect(stream, info.url.destination().host(), &[NextProto::Http2, NextProto::Http11]).await
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     let chain = stream.verified_chain().filter(|chain| !chain.is_empty())
         .ok_or(io::ErrorKind::PermissionDenied)?.to_vec();
-    read(executor, stream, probe, prepared, limit, chain).await
+    match stream.negotiated_protocol() {
+        Some(NextProto::Http2) => {
+            let (head, body) = super::h2::read(executor, stream, &info, kind).await?;
+            decode(head, body, kind.limit(), chain).await
+        }
+        Some(NextProto::Http11) | None => read(executor, stream, probe, prepared()?, kind.limit(), chain).await,
+    }
 }
 
 pub fn run() -> io::Result<()> {
-    let socket = child::channel()?;
     let stream = TcpStream::from(rustix::io::dup(io::stdout())?);
+    serve(stream, CertificatePolicy::new(Vec::new()))
+}
+
+fn serve(stream: TcpStream, certificates: CertificatePolicy) -> io::Result<()> {
+    let socket = child::channel()?;
     stream.peer_addr()?;
     let probe = Probe(stream.try_clone()?);
     smol::initialize_reactor_without_timerfd()?;
@@ -140,6 +162,6 @@ pub fn run() -> io::Result<()> {
     let executor = LocalExecutor::new();
     child::restrict(sandbox::native_network_filter(), 24, wire::MAX_REPLY as u64)?;
     let request = wire::request(&socket)?;
-    let result = smol::block_on(executor.run(fetch(&executor, stream, probe, request)));
+    let result = smol::block_on(executor.run(fetch(&executor, stream, probe, request, certificates)));
     wire::finish(&socket, result)
 }

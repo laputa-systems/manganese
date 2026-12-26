@@ -135,13 +135,15 @@ pub(super) fn response(socket: &impl AsFd, kind: Kind, secure: bool) -> io::Resu
     let mut data = bytes.as_slice();
     let raw = take(&mut data, HEAD)?;
     let head = HttpResponseHeaders::from_mojo(raw).ok_or_else(invalid)?;
-    if !(200..=599).contains(&head.response_code()) || headers(&head)? != raw { return Err(invalid()); }
+    if !(200..=599).contains(&head.response_code()) || headers(&head)? != raw
+        || (head.version().major == 2 && !secure) { return Err(invalid()); }
     let mut chain = take(&mut data, CERTIFICATES)?;
     let prefix = data.split_off(..4).ok_or_else(invalid)?;
     let encoded_len = u32::from_le_bytes(prefix.try_into().unwrap()) as usize;
     if secure == chain.is_empty() || data.len() > kind.limit() || encoded_len > kind.limit() {
         return Err(invalid());
     }
+    if head.version().major == 2 { super::h2::validate(&head, encoded_len)?; }
     if http1::redirect::is_redirect_status(head.response_code()) {
         if encoded_len != 0 || !data.is_empty() { return Err(invalid()); }
     } else if super::codings(&head)?.is_empty() && encoded_len != data.len() {
@@ -205,6 +207,21 @@ mod tests {
             send(&a, 8, &code.to_le_bytes()).unwrap();
             let error = response(&b, Kind::Document, false).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn h2_responses_require_a_secure_transport_and_consistent_fields() {
+        let (a, b) = sockets();
+        for (secure, field) in [
+            (false, "content-length: 4"), (true, "content-length: 2"), (true, "content-length: +4"),
+            (true, "connection: close"), (true, "Header: value"), (true, "transfer-encoding: chunked"),
+        ] {
+            let bytes = format!("HTTP/2.0 200\0{field}\0\0");
+            let head = HttpResponseHeaders::from_mojo(bytes.as_bytes()).unwrap();
+            let certificates = if secure { vec![vec![1]] } else { Vec::new() };
+            finish(&a, Ok(Response { head, certificates, encoded_len: 4, body: b"page".to_vec() })).unwrap();
+            assert!(response(&b, Kind::Document, secure).is_err(), "accepted {field}");
         }
     }
 

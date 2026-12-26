@@ -35,7 +35,9 @@ This is the single plan for this repository: all current and future work, and th
   requests. Default Roman text at scale one matched Hydrogen in ten full
   frames, including colored ink, wrapping and fractional positions.
   A [network worker](development.md#network-navigation) now runs HTTP/1.1
-  and TLS on one browser-connected stream. Loopback tests cover document
+  and negotiated HTTP/2 on one browser-connected stream per request.
+  A filtered test worker verifies a local TLS peer and exercises both
+  protocols, no ALPN, compressed DATA and a short body. Loopback tests cover document
   interception, redirects, same-origin scripts and styles, response bodies,
   certificate rejection and cancellation. `Page.stopLoading` releases
   paused requests and stalled parser reads without replacing the
@@ -48,7 +50,8 @@ This is the single plan for this repository: all current and future work, and th
   Clients can retrieve block geometry and hit-test a CSS pixel before
   or after attaching the DOM inspector. Mouse moves and primary clicks
   now reach the hit-tested block and drain the page's queued jobs.
-  Continue with scrolling, HTTP/2, cookies and cache, isolated worlds,
+  Continue with scrolling, HTTP/2 connection reuse, cookies and cache,
+  isolated worlds,
   command-line bindings, inline geometry and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)

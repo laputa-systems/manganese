@@ -9,6 +9,8 @@ base64 = "=0.23.1"
 data-url = "=0.3.2"
 devtools-endpoint = { path = "../devtools-endpoint" }
 font-match = { path = "../font-match", features = ["embedded-fonts"] }
+h2-client = { path = "../h2-client" }
+http = "1.5.0"
 http1 = { path = "../http1" }
 http-content-decoding = { path = "../http-content-decoding" }
 img-png = { path = "../../vendor/img/codecs/png", default-features = false }

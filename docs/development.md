@@ -267,8 +267,15 @@ response-stage interception remain open.
 The browser checks the [Fetch port list](https://fetch.spec.whatwg.org/#port-blocking),
 redirects, origin, response policy and type. It resolves a name and
 connects directly. A separate filtered process receives one connected
-TCP stream and one request. It runs HTTP/1.1 and verifies TLS with the
-embedded Chrome Root Store. It cannot open another socket, connect,
+TCP stream and one request. It uses HTTP/1.1 on cleartext streams.
+For HTTPS the worker verifies the peer with the embedded Chrome Root
+Store and offers `h2` and `http/1.1` through ALPN. Without ALPN it
+uses HTTP/1.1. The HTTP/2 path uses the existing `h2-client` settings,
+omits connection-specific fields and checks the encoded length before
+decoding. The browser validates the sealed response again. DevTools
+reports `h2` for that protocol. See [HTTP/2 message framing](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1).
+
+The worker cannot open another socket, connect,
 start a process or map executable memory. The browser checks the sealed
 response, including status, headers, chain lengths and body limits. Each
 navigation allows 16 redirects in 15 seconds. HTML is limited to 1 MiB
@@ -285,10 +292,12 @@ and headers. Use an unencoded body with `Fetch.fulfillRequest`.
 
 The browser rejects credentials in URLs, secure-to-insecure redirects,
 cross-origin subresources and unsupported policy headers, including
-CSP and cross-origin isolation. HTTP/2, connection reuse, cookies,
-cache, SOCKS5 and the browser
-security review remain open. Reproduce the loopback checks with
-`make native-test` under the same admission limits as above.
+CSP and cross-origin isolation. Connection reuse, simultaneous HTTP/2
+streams, cookies, cache, SOCKS5 and the browser security review remain
+open. Reproduce the loopback checks with `make native-test` under the
+same admission limits as above. The filtered TLS test worker trusts
+a fixture root at a fixed time. Neither override is available to the
+browser or its production workers.
 
 ### Page process
 
