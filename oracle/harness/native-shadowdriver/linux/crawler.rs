@@ -22,10 +22,12 @@ const MENU: &str = concat!(
     "<script>let tea=document.getElementById('tea');let readiness=document.readyState;",
     "window.addEventListener('load',function(){readiness+=document.readyState},{once:true});",
     "document.addEventListener('DOMContentLoaded',function(){readiness+=document.readyState;",
-    "tea.className='open';",
+    "tea.className='open';let xhr;",
     "tea.addEventListener('click', function(event){",
     "if (!event.isTrusted || event.detail!==1 || event.target!==tea) return;",
-    "tea.className='ordering';let xhr=new XMLHttpRequest();",
+    "if (tea.className==='ordering'){xhr.abort();return}",
+    "tea.className='ordering';xhr=new XMLHttpRequest();",
+    "xhr.onabort=function(){tea.className='open'};",
     "xhr.open('GET','/stock?item=tea');",
     "xhr.onload=function(){if (this.status===200 && this.responseText==='in stock'){",
     "document.getElementById('stock').className='available';",
@@ -211,7 +213,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         drop(stock);
 
         let (failed, failures) = mpsc::sync_channel(2);
-        let handlers: Vec<_> = tabs[1..3].iter().map(|tab| {
+        let handlers: Vec<_> = tabs[1..4].iter().map(|tab| {
             let failed = failed.clone();
             tab.add_handler("Network.loadingFailed", Box::new(move |event| {
                 if let Err(error) = failed.try_send(event) { eprintln!("unexpected failure {error}"); }
@@ -241,6 +243,23 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         release.send(Response::ok("text/plain", "in stock"))?;
         assert_eq!(text(&tabs[2].evaluate("document.title").await?)?, "Replacement");
         assert_eq!(text(&tabs[2].evaluate("typeof tea").await?)?, "undefined");
+
+        tabs[3].human_click(20., 10.).await?;
+        let release = ordered.recv_timeout(Duration::from_secs(5))?;
+        assert!(capture(&tabs[3], "ordering").await? == pending);
+        tabs[3].human_click(20., 10.).await?;
+        let aborted = failures.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(text(field(&aborted, "type")?)?, "XHR");
+        assert_eq!(text(field(&aborted, "errorText")?)?, "net::ERR_ABORTED");
+        assert!(matches!(field(&aborted, "canceled")?, Value::Bool(true)));
+        browser.sample(10)?;
+        release.send(Response::ok("text/plain", "in stock")
+            .with_header("Set-Cookie", "order=stale; Path=/stock; HttpOnly; SameSite=Strict"))?;
+        assert!(capture(&tabs[3], "open").await? == expected);
+        let current = tabs[3].command("Network.getCookies", json::from_str(&lookup)?).await?;
+        let Value::Array(cookies) = field(&current, "cookies")? else { return Err("expected cookies".into()); };
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(text(field(&cookies[0], "value")?)?, "tea");
         drop(handlers);
 
         for tab in tabs { tab.close().await?; }
@@ -252,7 +271,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         let page = open(&reconnected, &server).await?;
         assert!(capture(&page, "open").await? == expected, "capture after reconnect differed");
         page.close().await?;
-        assert_eq!(server.requests().len(), 14);
+        assert_eq!(server.requests().len(), 15);
         reconnected.command("Browser.close", json::from_str("{}")?).await?;
         reconnected.close(false).await;
         browser.exited()

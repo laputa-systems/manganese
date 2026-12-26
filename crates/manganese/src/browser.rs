@@ -156,6 +156,14 @@ impl Page {
         }
     }
 
+    pub fn request_state(&mut self, serial: NonZeroU64) -> io::Result<web_protocol::RequestState> {
+        let message = ToPage::CheckRequest { id: self.process.next, serial };
+        match self.process.call(message, None)?.0 {
+            FromPage::RequestState { state, .. } => Ok(state),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
     pub fn complete_request(&mut self, serial: NonZeroU64, result: io::Result<crate::network::Load>) -> io::Result<()> {
         let id = self.process.next;
         let (message, data) = match &result {

@@ -614,19 +614,27 @@ fn xhr_abort_and_reopen_deliver_only_the_fresh_response() {
     let listener = server();
     let mut client = Client::open();
     let session = client.initial();
+    client.call(&session, "Network.enable", json!({}));
     local_page(&mut client, &session, &listener,
         "<body><script>var state='', x=new XMLHttpRequest();x.open('GET','/first');\
         x.onabort=function(){state+='abort;'};x.onerror=function(){state+='error;'};\
         x.onload=function(){state+=x.responseText};x.send()</script>");
-    let (socket, first) = request(&listener);
+    let (mut stalled, first) = request(&listener);
     assert!(first.starts_with("GET /first HTTP/1.1"));
+    assert_eq!(client.eval(&session, "state")["value"], "");
+    let sent = client.events.iter().find(|e| e["method"] == "Network.requestWillBeSent" && e["params"]["type"] == "XHR").unwrap();
+    let id = sent["params"]["requestId"].clone();
     let reopened = client.eval(&session, "x.abort();x.open('GET','/again');x.send();state");
     assert_eq!(reopened["value"], "abort;");
     assert_eq!(client.eval(&session, "x.readyState")["value"], 1);
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-    listener.set_nonblocking(false).unwrap();
-    reply(socket, "200 OK\r\nContent-Type: text/plain", "stale");
+    assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
+    let mut failures = client.events.iter().filter(|e| e["method"] == "Network.loadingFailed" && e["params"]["requestId"] == id);
+    let failure = failures.next().unwrap();
+    assert_eq!(failure["params"]["canceled"], true);
+    assert_eq!(failure["params"]["errorText"], "net::ERR_ABORTED");
+    assert!(failures.next().is_none());
+    let body = client.request(&session, "Network.getResponseBody", json!({"requestId":id}));
+    assert_eq!(body["error"]["code"], -32000, "{body}");
     let (socket, second) = request(&listener);
     assert!(second.starts_with("GET /again HTTP/1.1"));
     assert_eq!(client.eval(&session, "state")["value"], "abort;");
@@ -637,4 +645,35 @@ fn xhr_abort_and_reopen_deliver_only_the_fresh_response() {
     assert!(last.starts_with("GET /stall HTTP/1.1"));
     client.close();
     assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn xhr_reopening_a_partial_transfer_discards_headers_and_body() {
+    let listener = server();
+    let mut client = Client::open();
+    let tab = &client.initial();
+    client.call(tab, "Network.enable", json!({}));
+    local_page(&mut client, tab, &listener,
+        "<script>var state='start', x=new XMLHttpRequest();x.open('GET','/same');\
+        x.onabort=x.onerror=function(){state+='error;'};\
+        x.onload=function(){state+=x.responseText};x.send()</script>");
+    let (mut stalled, first) = request(&listener);
+    assert!(first.starts_with("GET /same HTTP/1.1"));
+    write!(stalled, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\
+        Cache-Control: max-age=300\r\nSet-Cookie: leaked=one; Path=/\r\n\r\nstal").unwrap();
+    assert_eq!(client.eval(tab, "x.open('GET','/same');x.send();state")["value"], "start");
+    match stalled.read(&mut [0]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("partial request did not close: {other:?}"),
+    }
+    let (socket, second) = request(&listener);
+    assert!(second.starts_with("GET /same HTTP/1.1"));
+    assert!(!second.to_ascii_lowercase().contains("cookie:"), "{second}");
+    reply(socket, "200 OK\r\nContent-Type: text/plain", "fresh");
+    wait_for_state(&mut client, tab, "startfresh");
+    let jar = client.call(tab, "Network.getCookies", json!({}));
+    assert_eq!(jar["cookies"], json!([]));
+    assert!(!client.events.iter().any(|e| e["method"] == "Network.requestServedFromCache"));
+    client.close();
 }

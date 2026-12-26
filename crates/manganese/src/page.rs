@@ -192,6 +192,19 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
+            ToPage::CheckRequest { serial, .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                if !matches!(&pending, Some(FromPage::Request { serial: taken, .. }) if *taken == serial) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                match page.request_state(serial) {
+                    Ok(state) => {
+                        packet::reply(&socket, &FromPage::RequestState { id, serial, state }, None)?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
             ToPage::Response { serial, .. } | ToPage::NetworkError { serial, .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
                 let queued = pending.take().ok_or(io::ErrorKind::InvalidData)?;

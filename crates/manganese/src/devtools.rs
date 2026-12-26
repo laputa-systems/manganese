@@ -48,7 +48,17 @@ struct Pending {
 
 impl Tab {
     fn start_request(&mut self, events: &EventPublisher) -> io::Result<()> {
-        if self.pending.is_some() || self.document.is_closed() { return Ok(()); }
+        if self.document.is_closed() { return Ok(()); }
+        if let Some(active) = &self.pending {
+            let serial = active.serial;
+            match self.page.request_state(serial)? {
+                web_protocol::RequestState::Live => return Ok(()),
+                web_protocol::RequestState::Aborted => {
+                    self.pending = None;
+                    self.page.complete_request(serial, Err(io::ErrorKind::ConnectionAborted.into()))?;
+                }
+            }
+        }
         let Some((serial, reference)) = self.page.take_request()? else { return Ok(()); };
         let transfer = crate::network::xhr(events.clone(), self.frame.clone(), self.loader.clone(),
             self.page.network_document().cloned(), reference);

@@ -230,7 +230,10 @@ differ and the nine other tabs must retain their original captures.
 A cross-origin
 redirect on a second order must produce a network error and a visible
 failure state. Replacing a third tab during its order must cancel the
-request and discard that script context. The test closes all tabs,
+request and discard that script context. On a fourth tab, a second
+click cancels the order before the server replies. The browser must
+release the worker, report cancellation and restore the original
+capture. The late reply must leave the cookie alone. The test closes all tabs,
 checks for leftover processes, reconnects, repeats the capture and
 closes the browser.
 
@@ -256,10 +259,14 @@ text. The browser resolves the URL and requires the document origin on
 every hop. HTTP errors such as 404 reach `onload` with their status.
 A failed transfer invokes `onerror` with status zero. Other commands can
 inspect the page during the transfer. Each tab starts one transfer at a
-time. `abort()` suppresses script delivery but an active transfer can
-still set cookies and drains or times out before the next one starts.
-Replacing or closing the tab
-cancels the transfer and reaps its worker. A one-shot command rejects a
+time. After a script turn, the browser checks the serial of any
+outstanding request with the page. If the script called `abort()` or
+reopened it, the browser drops the transfer, releases the matching page
+slot and can start the next request immediately. DevTools reports
+`Network.loadingFailed` with `canceled` for an interrupted transfer.
+The browser discards partial responses before applying cookies or
+cache changes. Replacing or closing the tab also cancels the transfer
+and reaps its worker. A one-shot command rejects a
 page that still has a pending request.
 
 Use `Network.enable` for document and XHR events and `Network.getResponseBody`
