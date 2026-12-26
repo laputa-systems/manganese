@@ -69,7 +69,10 @@ pub(super) fn headers(kind: Kind, url: &RequestUrl) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 pub(super) fn prepare(request: Request, url: RequestUrl) -> RequestInfo {
-    let headers = headers(request.kind, &url);
+    let mut headers = headers(request.kind, &url);
+    for (name, value) in request.validators.fields() {
+        if !value.is_empty() { headers.push((name.to_vec(), value.to_vec())); }
+    }
     RequestInfo {
         url,
         method: b"GET".to_vec(),
@@ -117,7 +120,9 @@ async fn decode(
     head: HttpResponseHeaders, mut body: Vec<u8>, limit: usize, certificates: Vec<Vec<u8>>,
 ) -> io::Result<Response> {
     let encoded_len = body.len();
-    if !is_redirect_status(head.response_code()) {
+    if head.response_code() == 304 {
+        if !body.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
+    } else if !is_redirect_status(head.response_code()) {
         let layers = super::codings(&head)?;
         body = http_content_decoding::decode_codings(&layers, body, limit).await.map_err(super::decode_error)?;
     }

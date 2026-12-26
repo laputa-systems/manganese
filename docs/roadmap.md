@@ -17,9 +17,9 @@ This is the single plan for this repository: all current and future work, and th
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
   requirements and 356 observations. Both targets are installed in
-  Vanadium. With the pinned face at `99236c6`, 95 of the 177296
-  required cases passed, 36 more than at `3ce8d4d` with none lost.
-  These are five CSS background tests and 90 CSS color tests. The
+  Vanadium. With the pinned face at `7a8b5c4`, 150 of the 177296
+  required cases passed, 55 more than at `99236c6` with none lost.
+  These are five CSS background tests and 145 CSS color tests. The
   shell can report testharness results. The upstream harness still
   needs unsupported JavaScript, including async functions. Extend both
   targets across the kept surface.
@@ -61,8 +61,10 @@ This is the single plan for this repository: all current and future work, and th
   styles and XHR. It checks outgoing cookies and Vary, preserves
   response bodies and honors reload and DevTools cache controls.
   A clear also blocks writes from requests already in flight.
+  Stale responses with validators can reuse the body on a matching
+  304. A missing or replaced entry forces an unconditional retry.
   Continue with scrolling, HTTP/2 connection reuse, document cookies,
-  persistent storage, conditional requests, isolated worlds, command-line bindings,
+  persistent storage, isolated worlds, command-line bindings,
   text-node quads, exact wrapping thresholds and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)

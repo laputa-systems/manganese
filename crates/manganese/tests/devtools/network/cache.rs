@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 
 use serde_json::json;
@@ -143,20 +144,16 @@ fn intercepted_results_never_replace_a_cached_response_or_skip_the_pause() {
     });
 }
 
-#[test]
-fn clearing_while_a_document_is_arriving_prevents_late_repopulation() {
-    let listener = server();
-    let url = format!("http://{}/app", listener.local_addr().unwrap());
-    let mut client = Client::open();
-    let tab = &client.initial();
+fn pending_navigation(client: &mut Client, tab: &str, url: &str) -> i32 {
     let id = client.next;
     client.next += 1;
     client.send(&serde_json::to_vec(&json!({
         "sessionId":tab,"id":id,"method":"Page.navigate","params":{"url":url}
     })).unwrap());
-    let pending = receive(&listener, "/app", None);
-    client.call(tab, "Network.clearBrowserCache", json!({}));
-    reply(pending, HTML, "<title>Before</title>");
+    id
+}
+
+fn check_committed(client: &mut Client, id: i32) {
     loop {
         let result: serde_json::Value = serde_json::from_slice(&client.receive()).unwrap();
         if result["id"] == id {
@@ -165,6 +162,19 @@ fn clearing_while_a_document_is_arriving_prevents_late_repopulation() {
         }
         assert!(result["method"].is_string(), "{result}");
     }
+}
+
+#[test]
+fn clearing_while_a_document_is_arriving_prevents_late_repopulation() {
+    let listener = server();
+    let url = format!("http://{}/app", listener.local_addr().unwrap());
+    let mut client = Client::open();
+    let tab = &client.initial();
+    let id = pending_navigation(&mut client, tab, &url);
+    let pending = receive(&listener, "/app", None);
+    client.call(tab, "Network.clearBrowserCache", json!({}));
+    reply(pending, HTML, "<title>Before</title>");
+    check_committed(&mut client, id);
     assert_eq!(client.eval(tab, "document.title")["value"], "Before");
     with_peer(move || {
         reply(receive(&listener, "/app", None), HTML, "<title>After</title>");
@@ -199,4 +209,110 @@ fn cookie_effects_are_never_replayed_and_new_credentials_force_a_miss() {
         navigate(&mut client, tab, &url, "Signed out");
         client.close();
     });
+}
+
+const MODIFIED: &str = "Mon, 01 Jan 2024 12:30:00 GMT";
+
+fn conditional(listener: &TcpListener, etag: &str, modified: &str) -> TcpStream {
+    let (socket, headers) = request(listener);
+    let conditions = headers.lines().filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.to_ascii_lowercase().starts_with("if-"))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.trim())).collect::<Vec<_>>();
+    let expected = [("if-none-match", etag), ("if-modified-since", modified)].into_iter()
+        .filter(|(_, v)| !v.is_empty()).map(|(name, value)| (name.to_owned(), value)).collect::<Vec<_>>();
+    assert_eq!(conditions, expected, "{headers}");
+    socket
+}
+
+#[test]
+fn validation_preserves_the_representation_and_updates_freshness_once() {
+    let listener = server();
+    let url = format!("http://{}/app", listener.local_addr().unwrap());
+    with_peer(move || {
+        let head = format!("200 OK\r\nContent-Type: text/html\r\nCache-Control: max-age=0\r\nETag: \"v1\"\r\nLast-Modified: {MODIFIED}");
+        reply(conditional(&listener, "", ""), &head, "<title>Original</title>");
+        let mut socket = conditional(&listener, "\"v1\"", MODIFIED);
+        write!(socket, "HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=600\r\nETag: \"v1\"\r\n\
+            Content-Length: 23\r\nSet-Cookie: confirmed=1; Path=/other; HttpOnly\r\n\r\n").unwrap();
+        drop(socket);
+        let socket = conditional(&listener, "\"v1\"", MODIFIED);
+        reply(socket, "304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: no-store", "");
+        reply(conditional(&listener, "", ""), &head, "<title>Next</title>");
+        reply(conditional(&listener, "", ""), HTML, "<title>Forced</title>");
+    }, || {
+        let mut client = Client::open();
+        let tab = &client.initial();
+        client.call(tab, "Network.enable", json!({}));
+        navigate(&mut client, tab, &url, "Original");
+        client.events.clear();
+        navigate(&mut client, tab, &url, "Original");
+        assert!(!client.events.iter().any(|e| e["method"] == "Network.requestServedFromCache"));
+        let response = &client.events.iter().find(|e| e["method"] == "Network.responseReceived").unwrap()["params"];
+        assert_eq!(response["response"]["status"], 200);
+        assert_eq!(response["response"]["encodedDataLength"], 0);
+        let id = response["requestId"].clone();
+        let body = client.call(tab, "Network.getResponseBody", json!({"requestId":id}));
+        assert_eq!(body["body"], "<title>Original</title>");
+        assert_eq!(client.call("", "Storage.getCookies", json!({}))["cookies"][0]["name"], "confirmed");
+        client.call(tab, "Network.clearBrowserCookies", json!({}));
+        navigate(&mut client, tab, &url, "Original");
+        assert!(client.events.iter().any(|e| e["method"] == "Network.requestServedFromCache"));
+        assert_eq!(client.call("", "Storage.getCookies", json!({})), json!({"cookies":[]}));
+        client.call(tab, "Page.reload", json!({}));
+        assert_eq!(client.eval(tab, "document.title")["value"], "Original");
+        navigate(&mut client, tab, &url, "Next");
+        client.call(tab, "Page.reload", json!({"ignoreCache":true}));
+        assert_eq!(client.eval(tab, "document.title")["value"], "Forced");
+        client.close();
+    });
+}
+
+#[test]
+fn unrelated_or_vanished_validators_never_reuse_the_old_body() {
+    let listener = server();
+    let url = format!("http://{}/app", listener.local_addr().unwrap());
+    with_peer(move || {
+        let date = format!("200 OK\r\nContent-Type: text/html\r\nCache-Control: no-cache\r\nLast-Modified: {MODIFIED}");
+        reply(conditional(&listener, "", ""), &date, "<title>Old</title>");
+        reply(conditional(&listener, "", MODIFIED), "304 Not Modified\r\nETag: \"new\"\r\nSet-Cookie: bad=1", "");
+        reply(conditional(&listener, "", ""), &date, "<title>Replaced</title>");
+        reply(conditional(&listener, "", MODIFIED), "304 Not Modified", "");
+        reply(conditional(&listener, "", ""), HTML, "<title>Newest</title>");
+    }, || {
+        let mut client = Client::open();
+        let tab = &client.initial();
+        for title in ["Old", "Replaced", "Newest"] { navigate(&mut client, tab, &url, title); }
+        assert_eq!(client.call("", "Storage.getCookies", json!({})), json!({"cookies":[]}));
+        client.close();
+    });
+}
+
+#[test]
+fn clearing_while_validating_requires_an_unconditional_retry() {
+    let listener = server();
+    let url = format!("http://{}/app", listener.local_addr().unwrap());
+    let mut client = Client::open();
+    let tab = &client.initial();
+    with_peer(|| {
+        let head = "200 OK\r\nContent-Type: text/html\r\nCache-Control: max-age=0\r\nETag: W/\"before\"";
+        reply(conditional(&listener, "", ""), head, "<title>Old</title>");
+    }, || navigate(&mut client, tab, &url, "Old"));
+    let id = pending_navigation(&mut client, tab, &url);
+    let pending = conditional(&listener, "W/\"before\"", "");
+    client.call(tab, "Network.clearBrowserCache", json!({}));
+    client.call(tab, "Network.setCookie", json!({"url":url, "name":"user", "value":"new"}));
+    reply(pending, "304 Not Modified\r\nETag: W/\"before\"\r\nSet-Cookie: stale=1", "");
+    let (retry, headers) = request(&listener);
+    assert!(!headers.to_ascii_lowercase().contains("\r\nif-"), "{headers}");
+    assert!(headers.contains("\r\nCookie: user=new\r\n"), "{headers}");
+    reply(retry, HTML, "<title>Unconditional</title>");
+    check_committed(&mut client, id);
+    assert_eq!(client.eval(tab, "document.title")["value"], "Unconditional");
+    let jar = client.call("", "Storage.getCookies", json!({}));
+    assert_eq!(jar["cookies"].as_array().unwrap().len(), 1, "{jar}");
+    assert_eq!(jar["cookies"][0]["name"], "user");
+    with_peer(move || {
+        reply(conditional(&listener, "", ""), HTML, "<title>Latest</title>");
+    }, || navigate(&mut client, tab, &url, "Latest"));
+    client.close();
 }

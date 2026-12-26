@@ -98,7 +98,7 @@ async fn connect(url: &RequestUrl, deadline: Instant, closed: &impl Fn() -> bool
 enum Source {
     Network(cache::Write),
     Memory,
-    Fulfilled,
+    Uncached,
 }
 
 impl Source {
@@ -111,7 +111,7 @@ impl Source {
                 session.receive(url, &response.head)?;
                 session.cache.borrow_mut().finish(write, response, received);
             }
-            Self::Fulfilled => session.receive(url, &response.head)?,
+            Self::Uncached => session.receive(url, &response.head)?,
             Self::Memory => {
                 if let Some(nav) = navigation.as_deref_mut() { nav.served_from_cache(); }
             }
@@ -134,26 +134,51 @@ async fn attempt(
     let parsed = policy(url, source)?;
     checkpoint(deadline, closed)?;
     if let Some(nav) = navigation && let Some(response) = nav.intercept(url, &parsed, cache_load).await? {
-        return Ok((response, Source::Fulfilled));
+        return Ok((response, Source::Uncached));
     }
     checkpoint(deadline, closed)?;
     let cookie = session.header(url)?;
     let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
-    let request = Request { kind, url: url.as_str().to_owned(), referer, cookie, cache_load };
-    let write = match session.cache.borrow_mut().lookup(&request, &parsed, cache::now()?)? {
+    let mut request = Request {
+        kind, url: url.as_str().to_owned(), referer, cookie, cache_load, validators: cache::Validators::default(),
+    };
+    let write = match session.cache.borrow_mut().lookup(&mut request, &parsed, cache::now()?)? {
         cache::Lookup::Hit(response) => return Ok((response, Source::Memory)),
         cache::Lookup::Miss(write) => write,
     };
-    let stream = connect(&parsed, deadline, closed).await?;
+    let mut response = exchange(&parsed, &request, deadline, closed).await?;
+    if response.head.response_code() == 304 && request.validators.present() {
+        check_policy(&response.head)?;
+        let updated = session.cache.borrow().validated(&write, response);
+        response = match updated {
+            Some(merged) => merged,
+            None => {
+                request.validators = cache::Validators::default();
+                checkpoint(deadline, closed)?;
+                let cookies = session.header(url)?;
+                if request.cookie != cookies {
+                    request.cookie = cookies;
+                    let fresh = exchange(&parsed, &request, deadline, closed).await?;
+                    return Ok((fresh, Source::Uncached));
+                }
+                exchange(&parsed, &request, deadline, closed).await?
+            }
+        };
+    }
+    Ok((response, Source::Network(write)))
+}
+
+async fn exchange(parsed: &RequestUrl, request: &Request, deadline: Instant, closed: &impl Fn() -> bool) -> io::Result<Response> {
+    let stream = connect(parsed, deadline, closed).await?;
     checkpoint(deadline, closed)?;
     let worker = Worker::spawn(Role::Network(stream))?;
     let response = {
         let socket = smol::Async::new_nonblocking(&worker.socket)?;
-        socket.write_with(|fd| wire::start(fd, &request)).await?;
-        socket.read_with(|fd| wire::response(fd, kind, parsed.is_cryptographic())).await
+        socket.write_with(|fd| wire::start(fd, request)).await?;
+        socket.read_with(|fd| wire::response(fd, request.kind, parsed.is_cryptographic())).await
     };
     worker.finish(deadline).await?;
-    Ok((response?, Source::Network(write)))
+    response
 }
 
 fn decode_error(error: http_content_decoding::DecodeError) -> io::Error {
@@ -169,7 +194,7 @@ fn codings(head: &HttpResponseHeaders) -> io::Result<Vec<http_content_decoding::
     http_content_decoding::codings(&head.header_lines(), 4).map_err(decode_error)
 }
 
-fn delivery(head: &HttpResponseHeaders, kind: Kind) -> io::Result<()> {
+fn check_policy(head: &HttpResponseHeaders) -> io::Result<()> {
     let unsupported = [
         "Content-Security-Policy", "Cross-Origin-Embedder-Policy",
         "Cross-Origin-Opener-Policy", "Cross-Origin-Resource-Policy",
@@ -179,6 +204,11 @@ fn delivery(head: &HttpResponseHeaders, kind: Kind) -> io::Result<()> {
     if unsupported.iter().any(|k| head.has_header(k.as_bytes())) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported response policy"));
     }
+    Ok(())
+}
+
+fn delivery(head: &HttpResponseHeaders, kind: Kind) -> io::Result<()> {
+    check_policy(head)?;
     if http1::redirect::is_redirect_status(head.response_code()) { return Ok(()); }
     if kind == Kind::Xhr && matches!(head.response_code(), 204 | 205) { return Ok(()); }
     if matches!(head.response_code(), 204 | 205 | 206 | 300..=399)
@@ -293,6 +323,7 @@ pub fn resource(
 struct Request {
     kind: Kind,
     cache_load: CacheLoad,
+    validators: cache::Validators,
     url: String,
     referer: String,
     cookie: String,

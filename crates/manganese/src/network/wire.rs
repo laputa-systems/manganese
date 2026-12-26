@@ -6,7 +6,7 @@ use http1::request::CacheLoad;
 use http1::response_headers::HttpResponseHeaders;
 use web_protocol::{MAX_PATH, MAX_RESOURCE};
 
-use super::{Kind, Request, Response};
+use super::{Kind, Request, Response, cache::Validators};
 use crate::packet;
 
 pub(super) const HEAD: usize = 256 << 10;
@@ -14,9 +14,9 @@ const CERTIFICATES: usize = 1 << 20;
 const CHAIN: usize = 32;
 pub(super) const MAX_REPLY: usize = MAX_RESOURCE + HEAD + CERTIFICATES + 16;
 pub(super) const COOKIE: usize = 64 << 10;
-const REQUEST: usize = MAX_PATH * 2 + COOKIE + 13;
+const REQUEST: usize = MAX_PATH * 2 + COOKIE + Validators::MAX_ETAG + Validators::MAX_MODIFIED + 21;
 const REQUEST_TAG: u8 = 0x80;
-const VERSION: &[u8; 3] = b"MN\x04";
+const VERSION: &[u8; 3] = b"MN\x05";
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid network message") }
 
@@ -51,6 +51,7 @@ fn take<'a>(cursor: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
 
 pub(super) fn start(socket: &impl AsFd, request: &Request) -> io::Result<()> {
     if request.url.len() > MAX_PATH || request.referer.len() > MAX_PATH
+        || request.cache_load == CacheLoad::BypassCache && request.validators.present()
         || request.cookie.len() > COOKIE || !is_valid_header_value(request.cookie.as_bytes()) {
         return Err(invalid());
     }
@@ -60,6 +61,7 @@ pub(super) fn start(socket: &impl AsFd, request: &Request) -> io::Result<()> {
     put(&mut data, request.url.as_bytes())?;
     put(&mut data, request.referer.as_bytes())?;
     put(&mut data, request.cookie.as_bytes())?;
+    for (_, value) in request.validators.fields() { put(&mut data, value)?; }
     let code = match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4 };
     send(socket, REQUEST_TAG | code, &data)
 }
@@ -80,10 +82,14 @@ pub(super) fn request(socket: &impl AsFd) -> io::Result<Request> {
     let url = str::from_utf8(take(&mut fields, MAX_PATH)?).map_err(|_| invalid())?.to_owned();
     let referer = str::from_utf8(take(&mut fields, MAX_PATH)?).map_err(|_| invalid())?.to_owned();
     let cookie = str::from_utf8(take(&mut fields, COOKIE)?).map_err(|_| invalid())?.to_owned();
-    if !fields.is_empty() || !is_valid_header_value(referer.as_bytes()) || !is_valid_header_value(cookie.as_bytes()) {
+    let etag = take(&mut fields, Validators::MAX_ETAG)?;
+    let modified = take(&mut fields, Validators::MAX_MODIFIED)?;
+    let validators = Validators::new(etag, modified).ok_or_else(invalid)?;
+    if cache_load == CacheLoad::BypassCache && validators.present() || !fields.is_empty()
+        || !is_valid_header_value(referer.as_bytes()) || !is_valid_header_value(cookie.as_bytes()) {
         return Err(invalid());
     }
-    Ok(Request { kind, url, referer, cookie, cache_load })
+    Ok(Request { kind, url, referer, cookie, cache_load, validators })
 }
 
 fn headers(head: &HttpResponseHeaders) -> io::Result<Vec<u8>> {
@@ -160,7 +166,7 @@ pub(super) fn response(socket: &impl AsFd, kind: Kind, secure: bool) -> io::Resu
         return Err(invalid());
     }
     if head.version().major == 2 { super::h2::validate(&head, encoded_len)?; }
-    if http1::redirect::is_redirect_status(head.response_code()) {
+    if head.response_code() == 304 || http1::redirect::is_redirect_status(head.response_code()) {
         if encoded_len != 0 || !data.is_empty() { return Err(invalid()); }
     } else if super::codings(&head)?.is_empty() && encoded_len != data.len() {
         return Err(invalid());
@@ -189,6 +195,7 @@ mod tests {
         let (a, b) = sockets();
         let mut outgoing = Request {
             kind: Kind::Xhr, cache_load: CacheLoad::Normal, url: "https://example.test/stock".into(),
+            validators: Validators::default(),
             referer: "https://example.test/menu".into(), cookie: "x".repeat(COOKIE),
         };
         start(&a, &outgoing).unwrap();
@@ -202,7 +209,7 @@ mod tests {
             assert_eq!(request(&b).unwrap().cache_load, mode);
         }
         let mut invalid_mode = vec![3];
-        for field in [outgoing.url.as_bytes(), b"", b""] { put(&mut invalid_mode, field).unwrap(); }
+        for field in [outgoing.url.as_bytes(), b"", b"", b"", b""] { put(&mut invalid_mode, field).unwrap(); }
         send(&a, REQUEST_TAG | 4, &invalid_mode).unwrap();
         assert!(request(&b).is_err());
         assert_eq!(decoded.referer, outgoing.referer);
@@ -213,11 +220,57 @@ mod tests {
             put(&mut data, outgoing.url.as_bytes()).unwrap();
             put(&mut data, outgoing.referer.as_bytes()).unwrap();
             put(&mut data, &field).unwrap();
+            put(&mut data, b"").unwrap();
+            put(&mut data, b"").unwrap();
             send(&a, REQUEST_TAG | 4, &data).unwrap();
             assert!(request(&b).is_err());
             if let Ok(cookie) = String::from_utf8(field) {
                 outgoing.cookie = cookie;
                 assert!(start(&a, &outgoing).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn validators_cross_only_the_matching_request_mode() {
+        let (a, b) = sockets();
+        let date = b"Mon, 01 Jan 2024 12:30:00 GMT";
+        let mut outgoing = Request {
+            kind: Kind::Document, url: "https://test.invalid/".into(), referer: String::new(),
+            cookie: String::new(), cache_load: CacheLoad::ValidateCache,
+            validators: Validators::new(b"W/\"a,b\"", date).unwrap(),
+        };
+        start(&a, &outgoing).unwrap();
+        assert!(request(&b).unwrap().validators == outgoing.validators);
+        outgoing.cache_load = CacheLoad::BypassCache;
+        assert!(start(&a, &outgoing).is_err());
+        for (mode, etag, modified) in [
+            (0, b"*".as_slice(), b"".as_slice()),
+            (0, b"\"ok\"\r\nOther: 1", b""),
+            (0, b"\"a\", \"b\"", b""),
+            (1, b"\"ok\"", b"tomorrow"),
+            (0, b"", b"Mon, 01 Jan 2024 12:30:00 GMT\r\n"),
+            (2, b"W/\"ok\"", date),
+        ] {
+            let mut bytes = vec![mode];
+            for field in [outgoing.url.as_bytes(), b"", b"", etag, modified] { put(&mut bytes, field).unwrap(); }
+            send(&a, REQUEST_TAG | 1, &bytes).unwrap();
+            assert!(request(&b).is_err(), "mode={mode}, etag={etag:?}, date={modified:?}");
+        }
+        assert!(Validators::new(format!("\"{}\"", "a".repeat(Validators::MAX_ETAG)).as_bytes(), date).is_none());
+    }
+
+    #[test]
+    fn not_modified_describes_the_saved_body_but_cannot_carry_bytes() {
+        let (a, b) = sockets();
+        for (version, secure) in [("HTTP/1.1", false), ("HTTP/2.0", true)] {
+            for (encoded_len, body) in [(0, b"".as_slice()), (1, b""), (0, b"a"), (1, b"a")] {
+                let raw = format!("{version} 304\0content-length: 8192\0content-encoding: gzip\0\0");
+                let head = HttpResponseHeaders::from_mojo(raw.as_bytes()).unwrap();
+                let certificates = if secure { vec![vec![1]] } else { Vec::new() };
+                finish(&a, Ok(Response { head, certificates, encoded_len, body: body.to_vec() })).unwrap();
+                assert_eq!(response(&b, Kind::Document, secure).is_ok(), encoded_len == 0 && body.is_empty(),
+                    "{version} length {encoded_len} body {body:?}");
             }
         }
     }

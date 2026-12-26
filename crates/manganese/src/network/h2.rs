@@ -28,7 +28,7 @@ fn request(info: &RequestInfo, kind: Kind) -> io::Result<(http::Request<()>, Req
 
 pub(super) fn validate(head: &HttpResponseHeaders, encoded_len: usize) -> io::Result<()> {
     let redirect = is_redirect_status(head.response_code());
-    if matches!(head.response_code(), 204 | 205) && encoded_len != 0 {
+    if matches!(head.response_code(), 204 | 205 | 304) && encoded_len != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
     for (name, value) in head.header_lines() {
@@ -40,7 +40,7 @@ pub(super) fn validate(head: &HttpResponseHeaders, encoded_len: usize) -> io::Re
             if !value.iter().all(u8::is_ascii_digit) { return Err(io::ErrorKind::InvalidData.into()); }
             let length = str::from_utf8(value).ok().and_then(|value| value.parse::<u64>().ok())
                 .ok_or(io::ErrorKind::InvalidData)?;
-            if !redirect && length != encoded_len as u64 { return Err(io::ErrorKind::InvalidData.into()); }
+            if !redirect && head.response_code() != 304 && length != encoded_len as u64 { return Err(io::ErrorKind::InvalidData.into()); }
         }
     }
     Ok(())
@@ -101,7 +101,7 @@ mod tests {
         let url = "https://example.test:8443/p%20a?q=1#part";
         let info = transport::prepare(Request {
             kind: Kind::Xhr, url: url.into(), referer: "https://example.test:8443/document".into(),
-            cookie: "a=one; b=two".into(), cache_load: http1::request::CacheLoad::BypassCache,
+            cookie: "a=one; b=two".into(), cache_load: http1::request::CacheLoad::BypassCache, validators: Default::default(),
         }, RequestUrl::parse(url).unwrap());
         let (request, priority) = request(&info, Kind::Xhr).unwrap();
         assert_eq!(priority, RequestPriority::Medium);

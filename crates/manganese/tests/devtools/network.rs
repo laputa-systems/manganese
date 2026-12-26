@@ -659,8 +659,12 @@ fn xhr_reopening_a_partial_transfer_discards_headers_and_body() {
         x.onload=function(){state+=x.responseText};x.send()</script>");
     let (mut stalled, first) = request(&listener);
     assert!(first.starts_with("GET /same HTTP/1.1"));
-    write!(stalled, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\
-        Cache-Control: max-age=300\r\nSet-Cookie: leaked=one; Path=/\r\n\r\nstal").unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&stalled, 8192).unwrap();
+    stalled.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(stalled, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1048577\r\n\
+        Cache-Control: max-age=300\r\nSet-Cookie: leaked=one; Path=/\r\n\r\n").unwrap();
+    stalled.write_all(&vec![b'a'; 1 << 20]).unwrap();
+    assert_eq!(client.call(tab, "Network.getCookies", json!({}))["cookies"], json!([]));
     assert_eq!(client.eval(tab, "x.open('GET','/same');x.send();state")["value"], "start");
     match stalled.read(&mut [0]) {
         Ok(0) => {}
