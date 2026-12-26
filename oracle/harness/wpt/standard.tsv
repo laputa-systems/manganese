@@ -1,0 +1,36 @@
+defer	html/syntax/parsing/DOMContentLoaded-defer.html	The end: DOMContentLoaded and defer scripts
+require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: "http://example.com/","f::oo",null,null
+require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: "http://example.com/","f:o:o",null,null
+require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: "http://example.com/","prefix::local",null,null
+require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: characterSet aliases for "http://example.com/","f::oo",null
+require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: characterSet aliases for "http://example.com/","prefix::local",null
+require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: metadata for "http://example.com/","f::oo",null
+require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: metadata for "http://example.com/","prefix::local",null
+require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: undefined,"f::oo",null,"NAMESPACE_ERR"
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "A‿" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "AⅦ" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "\ufffd" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "ʳA" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "֑A.B" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "िA" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "⃣A" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "豈" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "😀" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "󯿿" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should throw an INVALID_CHARACTER_ERR for target "Aª" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should throw an INVALID_CHARACTER_ERR for target "Aº" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should throw an INVALID_CHARACTER_ERR for target "ª" and data "x".
+require	dom/nodes/Document-createProcessingInstruction.html	Should throw an INVALID_CHARACTER_ERR for target "º" and data "x".
+require	dom/nodes/Element-setAttributeNodeNS.html	Replacing an attribute prefix preserves name lookup order with namespacedFirst=false
+require	dom/nodes/Element-setAttributeNodeNS.html	Replacing an attribute prefix preserves name lookup order with namespacedFirst=true
+require	dom/nodes/Element-setAttributeNodeNS.html	Replacing an attribute prefix preserves other attributes with the old qualified name
+require	dom/nodes/ParentNode-replaceChildren.html	Document.replaceChildren() with a DocumentFragment containing a single element, replacing an existing doctype and element.
+require	dom/nodes/ParentNode-replaceChildren.html	Document.replaceChildren() with a doctype, replacing an existing doctype and element.
+require	dom/nodes/ParentNode-replaceChildren.html	Document.replaceChildren() with an element, replacing an existing doctype and element.
+require	dom/nodes/insertion-removing-steps/Node-appendChild-script-and-style.html	Earlier-inserted <script> (via a DocumentFragment) observes a later-inserted <link rel=stylesheet> before its CSSStyleSheet is created
+require	dom/nodes/insertion-removing-steps/Node-appendChild-script-and-style.html	Earlier-inserted <script> (via a append()) observes a later-inserted <link rel=stylesheet> before its CSSStyleSheet is created
+require	dom/nodes/insertion-removing-steps/Node-appendChild-script-and-style.html	Earlier-inserted <script> (via a div) observes a later-inserted <link rel=stylesheet> before its CSSStyleSheet is created
+require	dom/nodes/moveBefore/moveBefore-parent-slot-changed-detach.html	ParentSlotChanged() of <legend> into content-visibility:hidden keeps old fieldset clean
+require	dom/nodes/querySelector-mixed-case.html	Mixed HTML/SVG/MathML tree with various mixed-case attributes
+require	html/syntax/parsing/custom-element-reparenting.html	attributeChangedCallback gives the element a parent before it is inserted
+require	html/syntax/parsing/misnested-form-in-template.html	Testing parsing of misnested <form> tags inside <template>

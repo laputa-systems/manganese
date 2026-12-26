@@ -6,14 +6,16 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 in progress in Vanadium.** At `71d0b1d`, numbers, regexp, heap, parser and runtime have landed. The core lane ran arithmetic, a function and an uncaught exception under forced collection. Its first grading run passed 670 of 2170 core cases. Continue from Vanadium's Status. Independent heap review remains open before H4.
+- **H3 in progress in Vanadium.** Numbers, regexp, heap, parser and runtime have landed. The core lane at `6c307d2` passed 1603 of 2170 cases and three collection stress checks. It reported the other 567 cases as unsupported. Core integration and independent heap review remain open. Continue from Vanadium's Status.
 
 - **W1 in progress.** [Static WPT replay](../oracle/harness/wpt/README.md)
-  compares two fresh Hydrogen profiles against a pinned report. All
-  3500 subtests of the first 31 DOM and HTML documents passed. The
-  aligned Ladybird and Chrome counts agree. Extend to the kept surface,
-  including reference pairs, and add the page shell, grading and unit
-  ownership in Vanadium. This sample does not define the full target.
+  compares two fresh Hydrogen profiles against a pinned report. The
+  first target covers 289 DOM and HTML documents, with 10812 Hydrogen
+  passes and 35 additional requirements from the standards. The
+  [comparison](../oracle/harness/wpt/README.md#comparison) accounts for
+  all 11126 names. Two more documents crashed their renderer. Extend
+  to the kept surface, including reference pairs, and add the page
+  shell, grading and unit ownership in Vanadium.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and

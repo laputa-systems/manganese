@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import csv
 import hashlib
+from http.client import parse_headers
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -23,10 +24,12 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
 sys.path.insert(0, str(ROOT / 'oracle/harness/session-storage'))
 from restore import start
+from cdp import Cdp
 from launch import frozen_archive, verified_root
 from witness_signals import run_interruptible
 
 REPORT = b"""
+setup({output: false});
 window.__wptResult = new Promise(resolve => {
     add_completion_callback((tests, status) => resolve({
         harness: status.status,
@@ -57,14 +60,40 @@ def pinned_tree(engine: Path) -> tuple[Path, str]:
 
 def verify_browser(browser: Path) -> str:
     manifest = json.loads((ROOT / 'oracle/frozen/amd64-r2/package-manifest.json').read_text())
-    hashes = [f['sha256'] for f in manifest['files'] if f['path'] == 'chrome']
-    if len(hashes) != 1:
-        raise ValueError('expected exactly one chrome entry in the frozen manifest')
-    expected = hashes[0]
-    with browser.open('rb') as binary:
-        if hashlib.file_digest(binary, 'sha256').hexdigest() != expected:
-            raise ValueError('executable differs from frozen Hydrogen')
-    return expected
+    digests = {}
+    for name, path in [('chromium', browser), ('chrome', browser.with_name('chrome'))]:
+        hashes = [f['sha256'] for f in manifest['files'] if f['path'] == name]
+        if len(hashes) != 1:
+            raise ValueError(f'expected exactly one {name} entry in the frozen manifest')
+        with path.open('rb') as binary:
+            if path.is_symlink() or hashlib.file_digest(binary, 'sha256').hexdigest() != hashes[0]:
+                raise ValueError(f'{name} differs from frozen Hydrogen')
+        digests[name] = hashes[0]
+    return digests['chrome']
+
+
+def headers(file: Path) -> dict[str, str] | None:
+    if file.suffix not in TYPES or '.sub.' in file.name:
+        return None
+    result = {'content-type': TYPES[file.suffix]}
+    for base in (file.with_name('__dir__'), file):
+        if Path(str(base) + '.sub.headers').exists():
+            return None
+        sidecar = Path(str(base) + '.headers')
+        if sidecar.is_symlink():
+            return None
+        if sidecar.is_file():
+            with sidecar.open('rb') as stream:
+                fields = parse_headers(stream)
+                if fields.defects or stream.read(1):
+                    return None
+            for key, value in fields.items():
+                name = key.lower()
+                if (name not in ('cache-control', 'content-type', 'content-security-policy')
+                        or len(fields.get_all(key)) != 1 or not value.isprintable() or '{{' in value):
+                    return None
+                result[name] = value
+    return result
 
 
 @contextmanager
@@ -75,22 +104,20 @@ def serve(tree: Path) -> Iterator[str]:
         def do_GET(self) -> None:
             path = unquote(urlsplit(self.path).path)
             file = (tree / path.lstrip('/')).resolve()
-            if path == '/resources/testharnessreport.js':
-                data = REPORT
-            elif path == '/favicon.ico':
+            if path == '/favicon.ico':
                 self.send_response(204)
                 self.end_headers()
                 return
-            elif file.is_relative_to(tree) and file.suffix in TYPES and file.is_file():
-                data = file.read_bytes()
-            else:
+            fields = headers(file) if file.is_relative_to(tree) else None
+            if fields is None or not file.is_file():
                 missing.put(path)
                 self.send_error(404)
                 return
+            data = REPORT if path == '/resources/testharnessreport.js' else file.read_bytes()
             self.send_response(200)
-            self.send_header('Content-Type', TYPES[file.suffix] + '; charset=utf-8')
+            for key, value in fields.items():
+                self.send_header(key, value)
             self.send_header('Content-Length', str(len(data)))
-            self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.wfile.write(data)
 
@@ -125,24 +152,41 @@ def results(report: object) -> dict[str, int]:
     return cases
 
 
+def document(client: Cdp, url: str) -> dict[str, int]:
+    target = client.send('Target.createTarget', {'url': 'about:blank'})['targetId']
+    page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+    client.send('Page.enable', session=page)
+    client.send('Page.setLifecycleEventsEnabled', {'enabled': True}, session=page)
+    reply = client.send('Page.navigate', {'url': url}, session=page)
+    if reply.get('errorText') or not reply.get('loaderId'):
+        raise RuntimeError(f'could not navigate: {reply}')
+    deadline = time.monotonic() + 15
+    while True:
+        event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
+        if event.get('loaderId') == reply['loaderId'] and event.get('name') == 'load':
+            break
+    cases = results(client.evaluate(page, 'window.__wptResult', timeout=20))
+    client.send('Target.closeTarget', {'targetId': target})
+    detached = client.wait_event('Target.detachedFromTarget', timeout=10)
+    if detached.get('sessionId') != page:
+        raise RuntimeError('unexpected page session detached')
+    client.events.clear()
+    return cases
+
+
 def capture(browser: Path, profile: Path, origin: str, paths: list[str]) -> dict[str, dict[str, int]]:
     process, client = start(browser, profile, False)
     try:
         output = {}
         for path in paths:
-            target = client.send('Target.createTarget', {'url': 'about:blank'})['targetId']
-            page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
-            client.send('Page.enable', session=page)
-            client.send('Page.setLifecycleEventsEnabled', {'enabled': True}, session=page)
-            reply = client.send('Page.navigate', {'url': origin + '/' + path}, session=page)
-            deadline = time.monotonic() + 15
-            while True:
-                event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
-                if event.get('loaderId') == reply['loaderId'] and event.get('name') == 'load':
-                    break
-            output[path] = results(client.evaluate(page, 'window.__wptResult', timeout=20))
-            client.send('Target.closeTarget', {'targetId': target})
-            client.events.clear()
+            try:
+                output[path] = document(client, origin + '/' + path)
+            except TimeoutError as error:
+                crashed = any(event.get('method') == 'Inspector.targetCrashed' for event in client.events)
+                reason = 'renderer crashed' if crashed else 'timed out'
+                raise RuntimeError(f'{profile.name} profile, {path}: {reason}') from error
+            except (OSError, ValueError, RuntimeError) as error:
+                raise RuntimeError(f'{profile.name} profile, {path}: {error}') from error
         client.send('Browser.close')
         if process.wait(timeout=10) != 0:
             raise RuntimeError('Hydrogen did not shut down cleanly')
@@ -158,12 +202,36 @@ def capture(browser: Path, profile: Path, origin: str, paths: list[str]) -> dict
 
 def encode(pin: str, digest: str, first: dict, second: dict, expected: str | None) -> str:
     if first != second:
-        raise ValueError('WPT results differed across fresh profiles')
+        paths = sorted(path for path in first.keys() | second.keys() if first.get(path) != second.get(path))
+        raise ValueError(f'WPT results differed across fresh profiles: {", ".join(paths)}')
     report = {'wpt': pin, 'hydrogen': digest, 'documents': first}
     encoded = json.dumps(report, sort_keys=True, indent=2) + '\n'
     if expected is not None and hashlib.sha256(encoded.encode()).hexdigest() != expected:
         raise ValueError('WPT pin, browser or results changed')
     return encoded
+
+
+def target(report: str, decisions: Path) -> str:
+    data = json.loads(report)
+    documents = data['documents']
+    required = set()
+    seen = set()
+    for row in decisions.read_text(encoding='utf-8').splitlines():
+        decision, path, name = row.split('\t')
+        key = path, name
+        if decision not in ('require', 'defer') or key in seen or documents.get(path, {}).get(name) != 1:
+            raise ValueError(f'invalid standard decision for {path}: {name}')
+        seen.add(key)
+        if decision == 'require':
+            required.add(key)
+    digest = hashlib.sha256(report.encode()).hexdigest()
+    rows = [f"wpt-v1\t{data['wpt']}\t{data['hydrogen']}\t{digest}\n"]
+    for path, cases in documents.items():
+        for name, status in cases.items():
+            basis = 'hydrogen' if status == 0 else 'standard' if (path, name) in required else 'observe'
+            units = name.encode('utf-16-be', errors='surrogatepass').hex()
+            rows.append(f'{path}\t{basis}\t{units}\n')
+    return ''.join(rows)
 
 
 def documents(tree: Path, paths: list[str]) -> tuple[list[str], str | None]:
@@ -177,8 +245,9 @@ def documents(tree: Path, paths: list[str]) -> tuple[list[str], str | None]:
         raise ValueError('duplicate document')
     for path in paths:
         file = tree / path
-        if (not path.endswith('.html') or '.sub.' in path or not file.is_file()
-                or file.resolve() != file or not file.is_relative_to(tree) or file.relative_to(tree).as_posix() != path):
+        if (not path.isprintable() or not path.endswith('.html') or '.https.' in path or not file.is_relative_to(tree)
+                or file.resolve() != file or file.relative_to(tree).as_posix() != path
+                or not file.is_file() or headers(file) is None):
             raise ValueError(f'expected a static WPT document inside the checkout: {path}')
     return paths, expected
 
@@ -212,10 +281,14 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
                         version=version + ('\n' + FOOTER if sys.stdout.isatty() else ''))
     parser.add_argument('--engine', required=True, type=Path, action='append', metavar='DIR',
                         help='Vanadium checkout containing sources.tsv and the pinned WPT tree (required once)')
+    parser.add_argument('--target', action='count', default=0,
+                        help='emit the verified Vanadium target instead of JSON (recorded documents only)')
     parser.add_argument('documents', nargs='*', help='static WPT paths, or omit to verify the recorded set')
     args = parser.parse_args(sys.argv[1:] or ['-h'])
     if len(args.engine) != 1:
         parser.error('--engine must be provided exactly once')
+    if args.target > 1 or (args.target and args.documents):
+        parser.error('--target may be given once and only without document arguments')
     try:
         tree, pin = pinned_tree(args.engine[0])
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
@@ -227,12 +300,13 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
     if {name for _, name in socket.if_nameindex()} != {'lo'}:
         raise RuntimeError('run in an isolated network namespace with only loopback up')
     with tempfile.TemporaryDirectory() as staging:
-        browser = verified_root(frozen_archive('hydrogen-r2-amd64', Path(staging))) / 'chrome'
+        browser = verified_root(frozen_archive('hydrogen-r2-amd64', Path(staging))) / 'chromium'
     digest = verify_browser(browser)
     with serve(tree) as origin, tempfile.TemporaryDirectory() as scratch:
         first = capture(browser, Path(scratch) / 'first', origin, paths)
         second = capture(browser, Path(scratch) / 'second', origin, paths)
-    sys.stdout.write(encode(pin, digest, first, second, expected))
+    report = encode(pin, digest, first, second, expected)
+    sys.stdout.write(target(report, Path(__file__).with_name('standard.tsv')) if args.target else report)
 
 
 if __name__ == '__main__':
