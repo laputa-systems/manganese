@@ -495,7 +495,6 @@ fn wait_for_state(client: &mut Client, session: &str, expected: &str) {
         let state = client.eval(session, "state");
         if state["value"] == expected { break; }
         assert!(std::time::Instant::now() < until, "waiting for {expected:?}, got {state}");
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -610,6 +609,10 @@ fn xhr_abort_and_reopen_deliver_only_the_fresh_response() {
     assert!(first.starts_with("GET /first HTTP/1.1"));
     let reopened = client.eval(&session, "x.abort();x.open('GET','/again');x.send();state");
     assert_eq!(reopened["value"], "abort;");
+    assert_eq!(client.eval(&session, "x.readyState")["value"], 1);
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
     reply(socket, "200 OK\r\nContent-Type: text/plain", "stale");
     let (socket, second) = request(&listener);
     assert!(second.starts_with("GET /again HTTP/1.1"));

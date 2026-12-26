@@ -130,6 +130,16 @@ handles, stack traces and accurate exception locations are pending.
 `Emulation.setDeviceMetricsOverride` supports desktop dimensions at
 scale one, up to 2097152 pixels. The default is 800 by 600.
 
+The document starts in `loading`. After parsing, its `readyState`
+changes to `complete` and it dispatches `readystatechange`.
+`Input.dispatchMouseEvent` accepts mouse moves and left-button presses
+and releases in viewport CSS pixels. The page hit-tests its current
+block layout for each event. Set a positive `clickCount` on the press
+to send a click on release. A count of two also sends `dblclick`.
+DOM listeners and queued jobs run in the page's own realm. These
+events grant no permissions. Inline targets, dragging, wheel input,
+default actions and full load-event ordering remain open.
+
 The DOM inspector reads the page tree without evaluating script.
 `DOM.getDocument` assigns fresh node IDs to one attachment and defaults
 to two levels. Use a depth of -1 to inspect the whole tree.
@@ -198,12 +208,20 @@ agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
 ```
 
 The Rust crawler attaches to the browser's local WebSocket with passive
-instrumentation. It creates ten tabs on a local menu, verifies each
-document response through its network event and response body, checks
-script state, serializes the DOM and compares 800 by 600 PNGs. Changing
-the first tab must change its capture and leave the last tab alone.
-After closing the tabs, the test waits for their page processes to exit,
-reconnects, repeats the capture and closes the browser.
+instrumentation. It waits for document readiness on ten local menu
+tabs and verifies the document bytes in each. The crawler calls
+`human_click` on the first tab. Its click listener changes the display
+and requests stock. The server holds the reply until the crawler
+captures the pending order and checks another tab. After release the
+crawler verifies the XHR bytes and the change made by the load
+handler's microtask. Each capture checks script state, serialized DOM
+and an 800 by 600 PNG. All three states must differ and the nine
+other tabs must retain their original captures. A cross-origin
+redirect on a second order must produce a network error and a visible
+failure state. Replacing a third tab during its order must cancel the
+request and discard that script context. The test closes all tabs,
+checks for leftover processes, reconnects, repeats the capture and
+closes the browser.
 
 The printed samples use Linux `/proc/PID/status` at zero, one and ten
 application tabs and again after closing them. The initial blank page is

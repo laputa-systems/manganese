@@ -16,9 +16,18 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const MENU: &str = concat!(
     "<!doctype html><title>Tea counter</title>",
-    "<style>body{margin:0}#tea{width:160px;height:40px}.open{background:#ffd365}</style>",
-    "<body><div id=tea>Order tea</div>",
-    "<script>document.getElementById('tea').className = 'open'</script>",
+    "<style>body{margin:0}#tea{width:160px;height:40px}.open{background:#ffd365}",
+    ".ordering{background:#dceaff}.served{background:#baf2b0}.unavailable{background:#ffccb0}.hidden{display:none}</style>",
+    "<body><div id=tea>Order tea</div><div id=stock class=hidden>In stock</div>",
+    "<script>let tea=document.getElementById('tea');tea.className='open';",
+    "tea.addEventListener('click', function(event){",
+    "if (!event.isTrusted || event.detail!==1 || event.target!==tea) return;",
+    "tea.className='ordering';let xhr=new XMLHttpRequest();",
+    "xhr.open('GET','/stock?item=tea');",
+    "xhr.onload=function(){if (this.status===200 && this.responseText==='in stock'){",
+    "document.getElementById('stock').className='available';",
+    "queueMicrotask(()=>tea.className='served')}};",
+    "xhr.onerror=function(){if(this.status===0)tea.className='unavailable'};xhr.send()})</script>",
 );
 
 struct Browser(Child);
@@ -104,6 +113,8 @@ async fn capture(tab: &CrawlerTab, state: &str) -> Result<Vec<u8>> {
     let document = tab.command("DOM.getOuterHTML", json::from_str(&query)?).await?;
     let html = text(field(&document, "outerHTML")?)?;
     assert!(html.contains(&format!(r#"<div id="tea" class="{state}">Order tea</div>"#)), "{html}");
+    let stock = if state == "served" { "available" } else { "hidden" };
+    assert!(html.contains(&format!(r#"<div id="stock" class="{stock}">In stock</div>"#)), "{html}");
     let image = tab.command("Page.captureScreenshot", json::from_str(r#"{"format":"png"}"#)?).await?;
     let png = base64::engine::general_purpose::STANDARD.decode(text(field(&image, "data")?)?)?;
     assert_eq!(png.get(..8), Some(b"\x89PNG\r\n\x1a\n".as_slice()));
@@ -120,7 +131,7 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
     let _finished = tab.add_handler("Network.loadingFinished", Box::new(move |event| {
         if let Err(error) = tx.try_send(event) { eprintln!("unexpected completion {error}"); }
     }));
-    tab.navigate(&server.url("/menu"), "none", Duration::from_secs(5)).await?;
+    tab.navigate(&server.url("/menu"), "complete", Duration::from_secs(5)).await?;
     let completed = rx.recv_timeout(Duration::from_secs(3))?;
     let request_id = text(field(&completed, "requestId")?)?;
     assert_eq!(tab.response_body(request_id, 4096).await?, MENU.as_bytes());
@@ -130,8 +141,15 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
 
 #[test]
 fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
-    let server = LocalHttpServer::bind_handler(|request: &Request| match request.target.as_str() {
+    let (order, ordered) = mpsc::sync_channel(1);
+    let (release, wait) = mpsc::sync_channel(1);
+    let wait = std::sync::Mutex::new(wait);
+    let server = LocalHttpServer::bind_handler(move |request: &Request| match request.target.as_str() {
         "/menu" if request.method == "GET" => Response::ok("text/html", MENU),
+        "/stock?item=tea" if request.method == "GET" => {
+            if order.try_send(()).is_err() { return Response::not_found(); }
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap_or_else(|_| Response::not_found())
+        }
         _ => Response::not_found(),
     });
     let (mut browser, url) = Browser::launch()?;
@@ -150,9 +168,61 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
             tabs.push(page);
         }
         browser.sample(10)?;
-        tabs[0].evaluate("document.getElementById('tea').className='closed'").await?;
-        assert!(capture(&tabs[0], "closed").await? != expected, "mutation did not repaint");
-        assert!(capture(&tabs[9], "open").await? == expected, "mutation leaked between tabs");
+        let (finished, responses) = mpsc::sync_channel(1);
+        let stock = tabs[0].add_handler("Network.loadingFinished", Box::new(move |event| {
+            if let Err(error) = finished.try_send(event) { eprintln!("unexpected completion {error}"); }
+        }));
+        tabs[0].human_click(20., 10.).await?;
+        ordered.recv_timeout(Duration::from_secs(5))?;
+        let pending = capture(&tabs[0], "ordering").await?;
+        assert!(pending != expected, "click did not repaint");
+        assert!(capture(&tabs[9], "open").await? == expected, "order appeared on another tab");
+        release.send(Response::ok("text/plain; charset=utf-8", "in stock"))?;
+        let completed = responses.recv_timeout(Duration::from_secs(5))?;
+        let id = text(field(&completed, "requestId")?)?;
+        assert_eq!(tabs[0].response_body(id, 4096).await?, b"in stock");
+
+        assert_eq!(text(&tabs[0].evaluate("document.getElementById('tea').className").await?)?, "served");
+        let served = capture(&tabs[0], "served").await?;
+        assert!(served != pending && served != expected, "order response did not repaint");
+        for other in &tabs[1..] {
+            assert!(capture(other, "open").await? == expected, "response leaked between tabs");
+        }
+        drop(stock);
+
+        let (failed, failures) = mpsc::sync_channel(2);
+        let handlers: Vec<_> = tabs[1..3].iter().map(|tab| {
+            let failed = failed.clone();
+            tab.add_handler("Network.loadingFailed", Box::new(move |event| {
+                if let Err(error) = failed.try_send(event) { eprintln!("unexpected failure {error}"); }
+            }))
+        }).collect();
+        tabs[1].human_click(20., 10.).await?;
+        ordered.recv_timeout(Duration::from_secs(5))?;
+        let mut denied = Response::ok("text/plain", "");
+        denied.status = 302;
+        denied.headers.push(("Location".into(), "http://127.0.0.1:1/foreign".into()));
+        release.send(denied)?;
+        let failure = failures.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(text(field(&failure, "type")?)?, "XHR");
+        assert_eq!(text(field(&failure, "errorText")?)?, "net::ERR_BLOCKED_BY_CLIENT");
+        assert!(matches!(field(&failure, "canceled")?, Value::Bool(false)));
+        let unavailable = capture(&tabs[1], "unavailable").await?;
+        assert!(unavailable != served && unavailable != pending && unavailable != expected);
+
+        tabs[2].human_click(20., 10.).await?;
+        ordered.recv_timeout(Duration::from_secs(5))?;
+        assert!(capture(&tabs[2], "ordering").await? == pending);
+        tabs[2].navigate("data:text/html,<title>Replacement</title>", "complete", Duration::from_secs(5)).await?;
+        let canceled = failures.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(text(field(&canceled, "type")?)?, "XHR");
+        assert_eq!(text(field(&canceled, "errorText")?)?, "net::ERR_ABORTED");
+        assert!(matches!(field(&canceled, "canceled")?, Value::Bool(true)));
+        release.send(Response::ok("text/plain", "in stock"))?;
+        assert_eq!(text(&tabs[2].evaluate("document.title").await?)?, "Replacement");
+        assert_eq!(text(&tabs[2].evaluate("typeof tea").await?)?, "undefined");
+        drop(handlers);
+
         for tab in tabs { tab.close().await?; }
         session.close(false).await;
         browser.sample(0)?;
@@ -162,7 +232,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         let page = open(&reconnected, &server).await?;
         assert!(capture(&page, "open").await? == expected, "capture after reconnect differed");
         page.close().await?;
-        assert_eq!(server.requests().len(), 11);
+        assert_eq!(server.requests().len(), 14);
         reconnected.command("Browser.close", json::from_str("{}")?).await?;
         reconnected.close(false).await;
         browser.exited()

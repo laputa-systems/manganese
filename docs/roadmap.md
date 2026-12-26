@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 met the build limits.** Vanadium `abc3489` passed 28349 cases with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **H3 met the build limits.** Vanadium `4546852` passed 28349 cases with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `5c024b7`, including the shared shaping and raster libraries. Filtered
+  `d275cb9`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -46,17 +46,20 @@ This is the single plan for this repository: all current and future work, and th
   3000-level live DOM, query scoped selectors and retrieve attributes
   and HTML. Node IDs are scoped to one attachment and expire on reload.
   Clients can retrieve block geometry and hit-test a CSS pixel before
-  or after attaching the DOM inspector. Continue with scrolling, HTTP/2,
-  cookies and cache, isolated worlds, command-line bindings, inline
-  formatting and font fallback.
+  or after attaching the DOM inspector. Mouse moves and primary clicks
+  now reach the hit-tested block and drain the page's queued jobs.
+  Continue with scrolling, HTTP/2, cookies and cache, isolated worlds,
+  command-line bindings, inline geometry and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
-  with passive instrumentation verified response bodies, script state,
-  DOM, repaint, ten independent tabs, teardown and reconnect. Browser
-  and page anonymous RSS totaled 8124 KiB with one menu tab and 39276
-  KiB with ten on a single release run. Continue with readiness, real
-  input and a delayed request. Track the journey separately from
-  conformance. Shadowdriver qualification remains open.
+  completed the local menu journey in three release runs. It waited for
+  readiness and clicked a block. It checked a delayed stock request,
+  both response bodies, live HTML, three distinct PNGs, nine other tabs,
+  a blocked redirect, cancellation on replacement, cleanup and reconnect.
+  Browser and page anonymous RSS totaled 9056 to 13056 KiB with one
+  menu tab and 45448 to 51444 KiB with ten. Keep this passive crawler
+  journey separate from conformance. Instrumented sessions, the SDK,
+  render pool and Grab remain open.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and

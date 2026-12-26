@@ -209,7 +209,20 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
-            ToPage::Mouse { .. } => Failure::Unsupported,
+            ToPage::Mouse { width, height, input, .. } => {
+                let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+                let result = fonts.frame().map_err(Error::from).and_then(|mut font| {
+                    page.mouse(Viewport { width, height, scale: 1 }, &mut font, input)
+                });
+                match result {
+                    Ok(()) => {
+                        packet::reply(&socket, &FromPage::MouseProcessed { id }, None)?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
+
             ToPage::Snapshot { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
                 match page.snapshot().and_then(|nodes| {

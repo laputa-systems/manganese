@@ -123,6 +123,15 @@ impl Page {
         Ok((Self { process }, dom))
     }
 
+    pub fn mouse(&mut self, width: u32, height: u32, input: web_protocol::MouseInput) -> io::Result<()> {
+        let (reply, _) = self.process.call(ToPage::Mouse { id: self.process.next, width, height, input }, None)?;
+        match reply {
+            FromPage::MouseProcessed { .. } => Ok(()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+
     pub fn take_request(&mut self) -> io::Result<Option<(NonZeroU64, String)>> {
         let (reply, _) = self.process.call(ToPage::TakeRequest { id: self.process.next }, None)?;
         match reply {

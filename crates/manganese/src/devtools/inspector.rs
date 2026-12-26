@@ -154,6 +154,46 @@ impl Tab {
         Ok(format!(r#"{{"data":"{data}"}}"#))
     }
 
+    fn mouse(&mut self, params: Option<&[u8]>) -> Result<()> {
+        use FieldKind::{Double, Int, String as Text};
+        use web_protocol::{MouseAction, MouseInput};
+        let [kind, x, y, button, count, buttons, modifiers, pointer, dx, dy, force, pressure, tilt_x, tilt_y, twist] =
+            fields(params, [
+                required("type", Text), required("x", Double), required("y", Double),
+                optional("button", Text), optional("clickCount", Int), optional("buttons", Int),
+                optional("modifiers", Int), optional("pointerType", Text), optional("deltaX", Double),
+                optional("deltaY", Double), optional("force", Double), optional("tangentialPressure", Double),
+                optional("tiltX", Double), optional("tiltY", Double), optional("twist", Int),
+            ])?;
+        let (Some(FieldValue::String(kind)), Some(FieldValue::Double(x)), Some(FieldValue::Double(y))) =
+            (kind, x, y) else { return Err(Error::Invalid("Missing mouse event fields".into())); };
+        let click_count = match count {
+            Some(FieldValue::Int(n)) => u8::try_from(n).map_err(|_| Error::Invalid("Invalid click count".into()))?,
+            _ => 0,
+        };
+        let button = match button.as_ref() {
+            Some(FieldValue::String(name)) => name.as_str(),
+            _ => "none",
+        };
+        let (action, mask) = match (kind.as_str(), button) {
+            ("mouseMoved", "none") if click_count == 0 => (MouseAction::Move, 0),
+            ("mousePressed", "left") => (MouseAction::Press { click_count }, 1),
+            ("mouseReleased", "left") => (MouseAction::Release { click_count }, 0),
+            ("mouseWheel", _) => return Err(Error::Unavailable("Wheel input is unsupported".into())),
+            _ => return Err(Error::Invalid("Expected a move or left button transition".into())),
+        };
+        if buttons.is_some_and(|value| value != FieldValue::Int(mask))
+            || modifiers.is_some_and(|value| value != FieldValue::Int(0))
+            || matches!(pointer, Some(FieldValue::String(ref name)) if name != "mouse")
+            || [dx, dy, force, pressure, tilt_x, tilt_y, twist].iter().any(Option::is_some) {
+            return Err(Error::Unavailable("Unsupported pointer options".into()));
+        }
+        let input = MouseInput::new(x, y, action).map_err(|e| Error::Invalid(e.to_string()))?;
+        self.page.mouse(self.width, self.height, input)?;
+        Ok(())
+    }
+
+
     fn metrics(&mut self, params: Option<&[u8]>) -> Result<()> {
         use FieldKind::{Bool, Double, Int, Object};
         let [width, height, ratio, mobile, scale, clip, orientation, keep_size] = fields(params, [
@@ -191,10 +231,16 @@ impl Tab {
         }
     }
 
-    fn handle(&mut self, request: &RendererCommand) -> Result<String> {
+    fn script_turn<T>(&mut self, events: &EventPublisher, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let result = run(self);
+        self.start_request(events)?;
+        result
+    }
+
+    fn handle(&mut self, request: &RendererCommand, events: &EventPublisher) -> Result<String> {
         let (method, message) = match &request.request {
             RendererRequest::AddScript(script) => {
-                self.page.execute(&script.source)?;
+                self.script_turn(events, |tab| tab.page.execute(&script.source).map_err(Error::from))?;
                 return Ok(format!(r#"{{"identifier":"{}"}}"#, script.identifier));
             }
             RendererRequest::Protocol { method, message } => (method, message),
@@ -203,7 +249,8 @@ impl Tab {
         let command = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid command".into()))?;
         let params = command.params();
         match method.as_str() {
-            "Runtime.evaluate" => return self.evaluate(params),
+            "Runtime.evaluate" => return self.script_turn(events, |tab| tab.evaluate(params)),
+            "Input.dispatchMouseEvent" => self.script_turn(events, |tab| tab.mouse(params))?,
             "Runtime.enable" => {
                 let client = request.client();
                 self.runtime.retain(RendererClient::is_active);
@@ -224,15 +271,7 @@ impl Tab {
     pub(super) fn inspect(&mut self, request: RendererCommand, events: &EventPublisher) {
         if !request.client().is_active() { return; }
         let id = request.id;
-        let runs_script = match &request.request {
-            RendererRequest::AddScript(_) => true,
-            RendererRequest::Protocol { method, .. } => method == "Runtime.evaluate",
-        };
-        let result = self.handle(&request);
-        if runs_script && let Err(error) = self.start_request(events) {
-            eprintln!("manganese: failed to read page requests: {error}");
-        }
-        match result {
+        match self.handle(&request, events) {
             Ok(value) => request.respond(format!(r#"{{"id":{id},"result":{value}}}"#).as_bytes()),
             Err(error) => {
                 let (code, text) = error.message();

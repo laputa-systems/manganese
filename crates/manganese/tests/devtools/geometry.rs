@@ -97,3 +97,61 @@ fn hidden_elements_have_no_quads_and_zero_width_elements_still_have_boxes() {
     assert_eq!(model["model"]["width"], 0);
     client.close();
 }
+
+const MOUSE: &str = "Input.dispatchMouseEvent";
+
+#[test]
+fn mouse_input_tracks_layout_and_drains_each_listener_turn() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    navigate(&mut client, session, concat!(
+        "<style>div{height:40px;width:80px}.short{height:8px}</style>",
+        "<div id=a></div><div id=b></div><script>",
+        "var state=document.readyState;",
+        "document.addEventListener('readystatechange',function(){",
+        "queueMicrotask(()=>state+=':'+document.readyState)});",
+        "document.addEventListener('mousemove',function(e){state+=':move'+e.clientX+','+e.clientY});",
+        "document.addEventListener('mousedown',function(e){state+=':down'+e.buttons+e.target.id});",
+        "document.addEventListener('mouseup',function(e){queueMicrotask(()=>state+=':up'+e.detail)});",
+        "document.addEventListener('click',function(e){if(e.isTrusted){state+=':click'+e.detail+e.target.id;",
+        "e.target.className='short'}});",
+        "document.addEventListener('dblclick',function(e){state+=':double'+e.detail});</script>"
+    ));
+    assert_eq!(client.eval(session, "state")["value"], "loading:complete");
+    let a = select(&mut client, session, "#a");
+    client.call(session, MOUSE, json!({"type":"mouseMoved","x":12.75,"y":17.1,"button":"none","clickCount":0}));
+    client.call(session, MOUSE, json!({"type":"mousePressed","x":12,"y":17,"button":"left","buttons":1,"clickCount":2}));
+    client.call(session, MOUSE, json!({"type":"mouseReleased","x":12,"y":17,"button":"left","buttons":0,"clickCount":1}));
+    let state = "loading:complete:move12,17:down1a:up2:click2a:double2";
+    assert_eq!(client.eval(session, "state")["value"], state);
+    let model = client.call(session, "DOM.getBoxModel", json!({"nodeId":a}));
+    assert_eq!(model["model"]["height"], 8);
+    client.call(session, MOUSE, json!({"type":"mousePressed","x":12,"y":17,"button":"left"}));
+    client.call(session, MOUSE, json!({"type":"mouseReleased","x":12,"y":17,"button":"left","clickCount":1}));
+    assert_eq!(client.eval(session, "state")["value"], format!("{state}:down1b:up0"));
+    client.close();
+}
+
+#[test]
+fn rejected_mouse_input_never_starts_a_gesture() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    navigate(&mut client, session,
+        "<div style='height:40px'></div><script>var clicks=0;\
+        document.addEventListener('mousedown',()=>clicks++);\
+        document.addEventListener('click',()=>clicks++)</script>");
+    for (params, code) in [
+        (json!({"type":"mousePressed","x":5,"button":"left"}), -32602),
+        (json!({"type":"mousePressed","x":5,"y":9,"button":"left","clickCount":-1}), -32602),
+        (json!({"type":"mousePressed","x":5,"y":9,"button":"left","clickCount":256}), -32602),
+        (json!({"type":"mousePressed","x":5,"y":9,"button":"left","modifiers":1,"clickCount":1}), -32000),
+        (json!({"type":"mousePressed","x":5,"y":9,"button":"left","pointerType":"pen","clickCount":1}), -32000),
+        (json!({"type":"mousePressed","x":5,"y":9,"button":"left","buttons":2}), -32000),
+    ] {
+        let reply = client.request(session, MOUSE, params);
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+    }
+    client.call(session, MOUSE, json!({"type":"mouseReleased","x":5,"y":9,"button":"left","clickCount":1}));
+    assert_eq!(client.eval(session, "clicks")["value"], 0);
+    client.close();
+}
