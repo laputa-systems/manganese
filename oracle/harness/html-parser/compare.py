@@ -26,6 +26,7 @@ def read(client: capture.Cdp, url: str) -> list[str]:
 def compare() -> None:
     if {name for _, name in socket.if_nameindex()} != {'lo'}:
         raise ValueError('run in a local loopback network namespace')
+    subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True, timeout=5)
     if len(sys.argv) != 2:
         raise ValueError('expected the path to parser-probe')
     with tempfile.TemporaryDirectory() as staging:

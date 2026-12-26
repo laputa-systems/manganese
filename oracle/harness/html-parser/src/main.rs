@@ -63,35 +63,53 @@ fn project<'a>(cx: &'a Context, arena: &Arena) -> bridge::Result<Tree<'a>> {
     Ok(host.tree)
 }
 
-fn grade(actual: String, expected: &str) -> &'static str {
-    if actual == expected { "pass" } else { "mismatch" }
+enum Grade {
+    Pass,
+    Mismatch,
+    Unsupported,
+    Limit,
+    Rejected(bridge::Rejection),
+}
+
+impl std::fmt::Display for Grade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pass => "pass",
+            Self::Mismatch => "mismatch",
+            Self::Unsupported => "unsupported",
+            Self::Limit => "limit",
+            Self::Rejected(reason) => reason.label(),
+        })
+    }
+}
+
+fn grade(actual: String, expected: &str) -> Grade {
+    if actual == expected { Grade::Pass } else { Grade::Mismatch }
 }
 
 fn compare(cx: &Context, id: &str, source: &str, expected: &str) {
     let stock = match vanadium(cx, source) {
         Ok(tree) => grade(dump(&tree), expected),
-        Err(web_dom::Error::Unsupported(_)) => "unsupported",
-        Err(_) => "limit",
+        Err(web_dom::Error::Unsupported(_)) => Grade::Unsupported,
+        Err(_) => Grade::Limit,
     };
     print!("{id}\t{stock}");
     for arena in [lady::parse(source), html5ever(source)] {
         let raw = grade(arena.dump(), expected);
         let live = match project(cx, &arena) {
             Ok(tree) => grade(dump(&tree), expected),
-            Err(reason) => reason,
+            Err(reason) => Grade::Rejected(reason),
         };
         print!("\t{raw}\t{live}");
     }
     println!();
 }
 
-fn parse_dat(cx: &Context, path: &str) {
-    let file = std::fs::read_to_string(path).unwrap();
-    let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+fn parse_dat(cx: &Context, name: &str, file: &str) {
     let mut sections: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut part = "";
     let mut number = 0;
-    let source = file.strip_suffix('\n').unwrap_or(&file);
+    let source = file.strip_suffix('\n').unwrap_or(file);
     for row in source.split('\n').chain(["#description"]) {
         if let Some(heading) = row.strip_prefix('#') {
             if (heading == "description" || heading == "data" && part != "description")
@@ -125,30 +143,60 @@ fn serialize(tree: &Tree<'_>) -> String {
     result
 }
 
-fn markup(cx: &Context, path: &str) {
-    let source = std::fs::read_to_string(path).unwrap();
-    let name = Path::new(path).file_name().unwrap().to_str().unwrap();
-    let stock = vanadium(cx, &source).map(|tree| serialize(&tree));
+fn markup(cx: &Context, name: &str, source: &str) {
+    let stock = vanadium(cx, source).map(|tree| serialize(&tree));
     print!("{name}\t{}", stock.as_deref().unwrap_or("unsupported"));
-    for arena in [lady::parse(&source), html5ever(&source)] {
+    for arena in [lady::parse(source), html5ever(source)] {
         let output = project(cx, &arena).map(|tree| serialize(&tree));
-        print!("\t{}", output.as_deref().unwrap_or_else(|reason| reason));
+        print!("\t{}", output.as_deref().unwrap_or_else(|reason| reason.label()));
     }
     println!();
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("dat") => {
-            let cx = Context::new(64 << 20, false).unwrap();
-            for path in args { parse_dat(&cx, &path); }
+const USAGE: &str = "Usage: parser-probe dat FILE... | dom FILE... | live
+  dat    Compare WPT tree-construction dumps
+  dom    Compare serialized HTML for local fixtures
+  live   Run built-in script checkpoint tests";
+
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    let mut files = args.peekable();
+    let (limit, process): (usize, fn(&Context, &str, &str)) = match mode.as_ref().and_then(|s| s.to_str()) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
         }
-        Some("dom") => {
-            let cx = Context::new(16 << 20, false).unwrap();
-            for path in args { markup(&cx, &path); }
+        Some("live") if files.peek().is_none() => {
+            live::test();
+            return ExitCode::SUCCESS;
         }
-        Some("live") => live::test(),
-        _ => panic!("expected dat, dom or live"),
+        Some("dat") if files.peek().is_some() => (64, parse_dat),
+        Some("dom") if files.peek().is_some() => (16, markup),
+        _ => {
+            eprintln!("parser-probe: invalid command or file count for {mode:?}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let Ok(cx) = Context::new(limit << 20, false) else {
+        eprintln!("parser-probe: failed to create JavaScript context");
+        return ExitCode::FAILURE;
+    };
+    for file in files {
+        let path = Path::new(&file);
+        let Some(name) = path.file_name().and_then(|s| s.to_str()).filter(|s| !s.contains(['\n', '\r', '\t'])) else {
+            eprintln!("parser-probe: invalid TSV filename {file:?}");
+            return ExitCode::from(2);
+        };
+        match std::fs::read_to_string(path) {
+            Ok(source) => process(&cx, name, &source),
+            Err(error) => {
+                eprintln!("parser-probe: cannot read {file:?}: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
+    ExitCode::SUCCESS
 }

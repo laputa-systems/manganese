@@ -46,7 +46,18 @@ jaq -s --from tsv '
 
 mkdir -p "$HOME/.s"
 short="$HOME/.s/mhp-$$"
+cleanup() {
+    if [ "$(readlink "$short" || :)" = "$out" ]; then unlink "$short"; fi
+}
+interrupt() {
+    trap - HUP INT TERM EXIT
+    cleanup
+    kill -s "$1" "$$"
+}
+trap cleanup EXIT
+trap 'interrupt HUP' HUP
+trap 'interrupt INT' INT
+trap 'interrupt TERM' TERM
 ln -s "$out" "$short"
-trap 'unlink "$short"' EXIT
 export TMPDIR="$short"
-unshare -Urn sh -ec "ip link set lo up; exec python3 -B compare.py \"\$1\"" sh "$CARGO_TARGET_DIR/release/parser-probe"
+timeout -k 5 180 unshare -Urnp --mount-proc --kill-child python3 -B compare.py "$CARGO_TARGET_DIR/release/parser-probe"

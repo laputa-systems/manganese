@@ -5,7 +5,7 @@ use html5ever::{Parser, TokenizerResult, parse_document};
 use html5ever::buffer_queue::BufferQueue;
 use js_engine::{Args, Context, Goal, JsResult, Value, evaluate, method};
 
-use crate::bridge::{Bridge, Result};
+use crate::bridge::{Bridge, Rejection, Result};
 use crate::lady;
 use crate::sink::{Arena, Id, Kind, Sink};
 
@@ -41,7 +41,7 @@ fn write(cx: &Context, args: Args<'_>) -> JsResult<Value> {
     // borrows end before any script executes, including a nested write.
     let document = unsafe { &*raw.cast::<Document<'_>>() };
     assert!(ptr::eq(cx, document.cx));
-    document.feed(Some(&text)).map_err(|reason| cx.type_error(reason))?;
+    document.feed(Some(&text)).map_err(|reason| cx.type_error(reason.label()))?;
     Ok(Value::undefined())
 }
 
@@ -93,7 +93,7 @@ impl Document<'_> {
             };
             let Some(script) = script else { return Ok(()); };
             self.scripts.set(self.scripts.get() + 1);
-            if self.scripts.get() > 12 { return Err("script budget"); }
+            if self.scripts.get() > 12 { return Err(Rejection::ScriptBudget); }
             eval(self.cx, &script);
             if !nested { self.cx.run_jobs().unwrap(); }
             self.cx.heap().collect();
@@ -135,7 +135,7 @@ pub fn test() {
     for bird in [false, true] {
         for (label, middle, expected) in [
             ("checkpoint", "", Ok(2)), ("write", written, Ok(3)), ("nested", nested, Ok(4)),
-            ("foster", foster, Err("published-move")),
+            ("foster", foster, Err(Rejection::PublishedMove)),
         ] {
             let source = format!("{early}{middle}{late}");
             std::thread::Builder::new().stack_size(32 << 20).spawn(move || {

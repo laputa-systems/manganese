@@ -4,7 +4,11 @@ use std::ptr::NonNull;
 use ak::Utf16View;
 use html5ever::{Attribute, QualName, ns};
 use html5ever::tree_builder::{NodeOrText, TreeSink};
-use libweb_html_tokenizer::{parser::*, tokenizer::HtmlTokenizer};
+use libweb_html_tokenizer::parser::{
+    AdjustedInsertionLocation, ElementForToken, HostParser, RunResult, RustFfiHtmlAttributeNamespace,
+    RustFfiHtmlNamespace, SanitizerAction, TreeConstruction, TreeHost, TreeNode,
+};
+use libweb_html_tokenizer::tokenizer::HtmlTokenizer;
 
 use crate::sink::{Arena, Id, Kind, Sink};
 
