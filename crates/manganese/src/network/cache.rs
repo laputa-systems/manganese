@@ -289,6 +289,8 @@ mod tests {
             "Cache-Control: no-store, max-age=300".to_owned(),
             "Cache-Control: no-cache, max-age=300".to_owned(),
             "Cache-Control: max-age=0".to_owned(),
+            "Cache-Control: max-age=0, no-cache=\"Set-Cookie\"\r\nETag: \"stale\"".to_owned(),
+            "Cache-Control: max-age=0\r\nCache-Control: private, No-Cache = \"Vary,Age\"\r\nETag: \"v\"".to_owned(),
             "Cache-Control: max-age=90, No-Cache=\"Vary,Authorization\"\r\nVary: Referer".to_owned(),
             "Cache-Control: max-age=90\r\nAge: 99999999999999999999999999".to_owned(),
             format!("Cache-Control: max-age=90\r\n{}", "X-Test: ok\r\n".repeat(MAX_FIELDS)),

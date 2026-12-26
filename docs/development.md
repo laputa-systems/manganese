@@ -335,8 +335,10 @@ A matching [304](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.3.4)
 updates the headers and returns the saved body with status 200.
 DevTools sees a network response with zero body bytes transferred.
 New cookies take effect once. A 304 cannot carry a body.
-Missing or mismatched validators, a clear or replacement during
-validation trigger one unconditional retry under the same deadline.
+At least one validator must be returned and every returned validator
+must match. A 304 may omit the saved modification date when it returns
+the matching entity tag. A failed match, clear or replacement during
+validation triggers one unconditional retry under the same deadline.
 The retry selects cookies again. A change of credentials prevents
 storage under the earlier identity.
 
