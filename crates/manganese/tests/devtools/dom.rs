@@ -200,3 +200,35 @@ fn counters_follow_listener_identity_once_and_document_replacement() {
     assert_eq!(count(&mut client), baseline);
     client.close();
 }
+
+#[test]
+fn window_clicks_observe_the_target_and_retire_once_and_removed_listeners() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    let body = "data:text/html,<!doctype html><body style='margin:0'><div id=t style='height:40px'>Tap</div>";
+    client.call(session, "Page.navigate", json!({"url":body}));
+    let count = |client: &mut Client| client.call(session, "Memory.getDOMCounters", json!({}))["jsEventListeners"].take();
+    let click = |client: &mut Client| {
+        for action in ["mousePressed","mouseReleased"] {
+            client.call(session, "Input.dispatchMouseEvent", json!({"type":action,"button":"left","clickCount":1,"x":20,"y":10}));
+        }
+    };
+    client.eval(session, concat!(
+        "var trace='';",
+        "function log(e){trace+=e.target.id} ",
+        "window.addEventListener('click',log,true);",
+        "window.addEventListener('click',log,true);",
+        "window.addEventListener('click',()=>trace+='!',{once:true})"
+    ));
+    assert_eq!(count(&mut client), 2);
+    click(&mut client);
+    assert_eq!(client.eval(session, "trace")["value"], "t!");
+    assert_eq!(count(&mut client), 1);
+    click(&mut client);
+    assert_eq!(client.eval(session, "trace")["value"], "t!t");
+    client.eval(session, "window.removeEventListener('click',log,true)");
+    assert_eq!(count(&mut client), 0);
+    click(&mut client);
+    assert_eq!(client.eval(session, "trace")["value"], "t!t");
+    client.close();
+}
