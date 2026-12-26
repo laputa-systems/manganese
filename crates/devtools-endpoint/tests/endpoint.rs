@@ -1198,7 +1198,7 @@ fn bodies_share_a_loader_and_survive_a_failed_replacement_until_commit() {
     first.finish(b"text/plain", b"doc");
     first.commit();
 
-    let data = publisher.observe_resource(launch::PAGE_ID, "one", "stock");
+    let data = publisher.observe_resource(launch::PAGE_ID, "one", "stock").unwrap();
     let failed = publisher.observe_document(launch::PAGE_ID, "bad");
     data.receive_chunk(b"tea", 1.0);
     assert!(next_message(&mut page).contains(r#""requestId":"stock""#));
@@ -1214,7 +1214,7 @@ fn bodies_share_a_loader_and_survive_a_failed_replacement_until_commit() {
     }
     assert!(response(&mut page, "bad").contains("No resource with given identifier found"));
 
-    let larger = publisher.observe_resource(launch::PAGE_ID, "one", "count");
+    let larger = publisher.observe_resource(launch::PAGE_ID, "one", "count").unwrap();
     larger.finish(b"text/plain", b"enough");
     assert!(response(&mut page, "one").contains("Request content was evicted from inspector cache"));
     assert!(response(&mut page, "stock").contains(r#""body":"tea""#));
@@ -1223,8 +1223,11 @@ fn bodies_share_a_loader_and_survive_a_failed_replacement_until_commit() {
     assert!(response(&mut page, "stock").contains("Request content was evicted from inspector cache"));
     assert!(response(&mut page, "count").contains(r#""body":"enough""#));
 
-    let stale = publisher.observe_resource(launch::PAGE_ID, "one", "late");
+    let stale = publisher.observe_resource(launch::PAGE_ID, "one", "late").unwrap();
     let next = publisher.observe_document(launch::PAGE_ID, "two");
+    first.commit();
+    assert_eq!(publisher.observe_resource(launch::PAGE_ID, "two", "two").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput);
     next.commit();
     next.finish(b"text/plain", b"next");
     stale.finish(b"text/plain", b"oops");

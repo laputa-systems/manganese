@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
 
 use base64::Engine as _;
 
@@ -47,7 +48,8 @@ pub(crate) struct NetworkSession {
     limit: usize,
     total: usize,
     streams: Vec<StreamSession>,
-    completed: std::collections::VecDeque<Retained>,
+    completed: VecDeque<Retained>,
+    pending_commit: Weak<Mutex<StreamProgress>>,
 }
 
 const MAX_RETAINED_REQUESTS: usize = 4096;
@@ -55,12 +57,13 @@ const MAX_RETAINED_REQUESTS: usize = 4096;
 impl NetworkSession {
     pub(crate) fn new(resource: Option<i32>, total: Option<i32>) -> Self {
         let (limit, total) = limits(resource, total);
-        Self { limit, total, streams: Vec::new(), completed: std::collections::VecDeque::new() }
+        Self { limit, total, streams: Vec::new(), completed: VecDeque::new(), pending_commit: Weak::new() }
     }
 
     pub(crate) fn start(&mut self, id: &str, loader: &str, progress: Arc<Mutex<StreamProgress>>) {
         // One pending navigation may overlap one active request from the
         // current page. A failed stream stays readable until its replacement.
+        if id == loader { self.pending_commit = Arc::downgrade(&progress); }
         self.streams.retain(|stream| (stream.id == stream.loader) != (id == loader) && stream.id != id);
         self.completed.retain(|entry| entry.id != id);
         self.streams.push(StreamSession {
@@ -112,16 +115,16 @@ impl NetworkSession {
         }
     }
 
-    pub(crate) fn commit(&mut self, request: &str) {
-        let current = self.streams.iter().any(|s| s.id == request && s.loader == request)
-            || self.completed.iter().any(|entry| entry.id == request && entry.loader == request);
-        if current {
+    pub(crate) fn commit(&mut self, request: &str, progress: &Arc<Mutex<StreamProgress>>) {
+        if self.pending_commit.ptr_eq(&Arc::downgrade(progress)) {
+            self.pending_commit = Weak::new();
             self.streams.retain(|stream| stream.loader == request);
             self.completed.retain(|entry| entry.loader == request);
         }
     }
 
     pub(crate) fn discard(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>) {
+        if self.pending_commit.ptr_eq(&Arc::downgrade(progress)) { self.pending_commit = Weak::new(); }
         self.streams.retain(|stream| stream.id != id || !Arc::ptr_eq(&stream.progress, progress));
     }
 
@@ -200,4 +203,19 @@ impl Body {
         }
         out
     }
+}
+
+#[test]
+fn retained_ids_distinguish_eviction_from_expired_history() {
+    let mut network = NetworkSession::new(None, Some(1));
+    for n in 0..=4096 {
+        let id = n.to_string();
+        let progress = Arc::new(Mutex::new(StreamProgress::new()));
+        network.start(&id, "loader", Arc::clone(&progress));
+        network.finish(&id, &progress, b"a", || Arc::new(Body::Text("a".into())));
+    }
+    assert!(matches!(network.get("0"), Err(UNKNOWN)));
+    assert!(matches!(network.get("1"), Err(EVICTED)));
+    assert!(matches!(network.get("4095"), Err(EVICTED)));
+    assert!(matches!(&*network.get("4096").unwrap(), Body::Text(text) if text == "a"));
 }

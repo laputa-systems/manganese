@@ -679,13 +679,21 @@ impl EventPublisher {
 
     /// Begins response-body capture for the Network sessions observing this document request.
     pub fn observe_document(&self, frame: &str, request: &str) -> DocumentCapture {
-        self.observe_resource(frame, request, request)
+        self.observe(frame, request, request)
     }
 
     /// Observe a request on the current document. A request ID must be unique
     /// within the target and distinct from its loader for a subresource.
     /// One subresource may be active while the next document is loading.
-    pub fn observe_resource(&self, frame: &str, loader: &str, request: &str) -> DocumentCapture {
+    ///
+    /// # Errors
+    /// Returns [io::ErrorKind::InvalidInput] for a document request ID.
+    pub fn observe_resource(&self, frame: &str, loader: &str, request: &str) -> io::Result<DocumentCapture> {
+        if request == loader { return Err(io::ErrorKind::InvalidInput.into()); }
+        Ok(self.observe(frame, loader, request))
+    }
+
+    fn observe(&self, frame: &str, loader: &str, request: &str) -> DocumentCapture {
         let mut sessions = Vec::new();
         let progress = Arc::new(Mutex::new(crate::document_body::StreamProgress::new()));
         if let Some(handler) = self.0.upgrade() {
@@ -771,7 +779,7 @@ impl DocumentCapture {
     pub fn commit(&self) {
         for sink in self.sessions.iter().filter_map(Weak::upgrade) {
             if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
-                network.commit(&self.request);
+                network.commit(&self.request, &self.progress);
             }
         }
     }
