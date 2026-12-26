@@ -31,3 +31,20 @@ fn usage_errors_never_emit_report_rows() {
         assert!(error.contains("parser-probe -h"), "{error}");
     }
 }
+
+#[test]
+fn end_of_options_preserves_literal_help_filenames() {
+    for flag in ["-h", "--help"] {
+        let output = run(&["dom", "--", flag]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains("dom cannot read") && message.contains(flag), "{message}");
+    }
+    for args in [["dom","missing","-bad"], ["dom","missing","tab\tin-name"]] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr).unwrap().contains("dom"));
+    }
+}

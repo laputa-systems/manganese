@@ -18,6 +18,11 @@ tests the project fixtures in two clean Hydrogen profiles in a loopback
 namespace. Use absolute paths. The first run needs Git and Cargo network
 access and the same local tools as WPT replay, plus kache and jaq.
 Use only the pinned inputs. The hosts assume trusted fixtures.
+Interrupting the driver discards partial reports. Run it again to
+repeat the comparison. For individual files use `parser-probe dom`
+or `parser-probe dat` with `--` before a filename starting with a dash.
+The program validates all filenames before emitting rows. Use
+`parser-probe --help` for examples.
 
 ## Reading the reports
 

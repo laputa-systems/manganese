@@ -9,14 +9,23 @@ out=$(mktemp -d "$TMPDIR/parser.XXXXXXXX")
 short="$HOME/.s/mhp-$$"
 job=
 cleanup() {
-    if [ "$(readlink "$short" || :)" = "$out" ]; then unlink "$short"; fi
-    rm -rf "$out"
+    cleanup_rc=0
+    if [ -L "$short" ] && [ "$(readlink "$short")" = "$out" ]; then
+        unlink "$short" || cleanup_rc=$?
+    fi
+    rm -rf "$out" || cleanup_rc=$?
+    return "$cleanup_rc"
 }
 interrupt() {
     trap - HUP INT TERM EXIT
-    printf '%s\n' 'Interrupted. Run again for a fresh comparison.' >&2
+    printf '%s\n' 'Interrupted. Discarding partial results. Run again for a fresh comparison.' >&2
     if [ -n "$job" ]; then
         kill -s TERM "-$job" 2>/dev/null || kill -s TERM "$job" 2>/dev/null || :
+        for _ in 1 2 3 4 5; do
+            kill -0 "-$job" 2>/dev/null || break
+            sleep 1
+        done
+        kill -s KILL "-$job" 2>/dev/null || :
         wait "$job" || :
     fi
     cleanup || printf '%s\n' 'Parser probe cleanup failed.' >&2
@@ -75,4 +84,4 @@ jaq -s --from tsv '
 mkdir -p "$HOME/.s"
 ln -s "$out" "$short"
 export TMPDIR="$short"
-run_phase timeout 180 unshare -Urnp --mount-proc --kill-child python3 -B compare.py "$CARGO_TARGET_DIR/release/parser-probe"
+run_phase timeout -k 5 180 unshare -Urnp --mount-proc --kill-child python3 -B compare.py "$CARGO_TARGET_DIR/release/parser-probe"

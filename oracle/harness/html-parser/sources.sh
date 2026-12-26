@@ -15,12 +15,12 @@ if [ ! -d ladybird/.git ]; then
     git -C ladybird config remote.origin.partialclonefilter blob:none
 fi
 if ! git --no-lazy-fetch -C ladybird cat-file -e "$pin^{commit}" 2>/dev/null; then
-    timeout 300 git -C ladybird fetch --no-tags --filter=blob:none --depth=1 origin "$pin"
+    timeout -k 5 300 git -C ladybird fetch --no-tags --filter=blob:none --depth=1 origin "$pin"
 fi
-timeout 300 git -C ladybird sparse-checkout set --cone AK Meta/Generators Meta/Utils Meta/RustBuildSupport \
+timeout -k 5 300 git -C ladybird sparse-checkout set --cone AK Meta/Generators Meta/Utils Meta/RustBuildSupport \
     Libraries/LibJS/Rust/src/runtime Libraries/LibWeb Libraries/LibAllocator
-timeout 300 git -C ladybird sparse-checkout add --skip-checks Tests/LibWeb/tokenizer-test.html
-timeout 600 git -C ladybird checkout --quiet --detach "$pin"
+timeout -k 5 300 git -C ladybird sparse-checkout add --skip-checks Tests/LibWeb/tokenizer-test.html
+timeout -k 5 600 git -C ladybird checkout --quiet --detach "$pin"
 test "$(git -C ladybird rev-parse HEAD)" = "$pin"
 test -z "$(git -C ladybird status --porcelain)"
 mkdir -p parser

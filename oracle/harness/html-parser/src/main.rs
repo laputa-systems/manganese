@@ -153,27 +153,40 @@ fn markup(cx: &Context, name: &str, source: &str) {
     println!();
 }
 
-type Reader = fn(&Context, &str, &str);
-
-struct Mode {
-    name: &'static str,
-    purpose: &'static str,
-    input: Option<(&'static str, usize, Reader)>,
+enum Input {
+    BuiltIn(fn()),
+    Files { example: &'static str, limit_mib: usize, process: fn(&Context, &str, &str) },
 }
 
-const MODES: &[Mode] = &[
-    Mode { name: "dat", purpose: "Compare WPT tree-construction dumps (TSV)", input: Some(("tests1.dat", 64, parse_dat)) },
-    Mode { name: "dom", purpose: "Serialize local HTML documents as hex (TSV)", input: Some(("page.html", 16, markup)) },
-    Mode { name: "live", purpose: "Exercise built-in script checkpoints", input: None },
+struct Command {
+    name: &'static str,
+    purpose: &'static str,
+    input: Input,
+}
+
+const COMMANDS: &[Command] = &[
+    Command {
+        name: "dat", purpose: "Compare WPT tree-construction dumps (TSV)",
+        input: Input::Files { example: "tests1.dat", limit_mib: 64, process: parse_dat },
+    },
+    Command {
+        name: "dom", purpose: "Serialize local HTML documents as hex (TSV)",
+        input: Input::Files { example: "page.html", limit_mib: 16, process: markup },
+    },
+    Command { name: "live", purpose: "Exercise built-in script checkpoints", input: Input::BuiltIn(live::test) },
 ];
 
+const HELP: [&str; 2] = ["-h", "--help"];
+const END: &str = "--";
+
 fn help() {
-    println!("Usage: parser-probe COMMAND [FILE...]\n\nOptions:\n  -h, --help  Print this help\n\nCommands:");
-    for mode in MODES {
-        let name = mode.name;
-        let arguments = if mode.input.is_some() { " FILE..." } else { "" };
-        println!("  parser-probe {name}{arguments}\n    {}", mode.purpose);
-        if let Some((example, _, _)) = mode.input {
+    println!("Usage: parser-probe COMMAND [{END}] [FILE...]\n\nOptions:");
+    println!("  {}  Print this help\n  {END}          Treat all following arguments as files", HELP.join(", "));
+    println!("\nCommands:");
+    for Command { name, purpose, input } in COMMANDS {
+        let arguments = match input { Input::Files { .. } => " FILE...", Input::BuiltIn(_) => "" };
+        println!("  parser-probe {name}{arguments}\n    {purpose}");
+        if let Input::Files { example, .. } = input {
             println!("    FILE  One or more pinned UTF-8 fixtures, in report order");
             println!("    Example: parser-probe {name} {example}");
         } else {
@@ -183,41 +196,54 @@ fn help() {
 }
 
 fn usage(message: &str) -> std::process::ExitCode {
-    eprintln!("parser-probe: {message}\nTry 'parser-probe -h' for help.");
+    eprintln!("parser-probe: {message}\nTry 'parser-probe {}' for help.", HELP[0]);
     std::process::ExitCode::from(2)
 }
 
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.is_empty() || args.iter().any(|arg| arg == "-h" || arg == "--help") {
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let options = args.iter().position(|arg| arg == END).unwrap_or(args.len());
+    if args.is_empty() || args[..options].iter().any(|arg| HELP.iter().any(|flag| arg == *flag)) {
         help();
         return ExitCode::SUCCESS;
     }
-    let Some(mode) = MODES.iter().find(|mode| args[0] == mode.name) else {
-        return usage(&format!("unknown command {:?}", args[0]));
+    if options < args.len() { args.remove(options); }
+    let Some((verb, files)) = args.split_first() else { return usage("missing command"); };
+    let Some(command) = COMMANDS.iter().find(|cmd| verb == cmd.name) else {
+        return usage(&format!("unknown command {verb:?}"));
     };
-    let files = &args[1..];
-    let Some((_, limit_mib, process)) = mode.input else {
-        if let Some(file) = files.first() { return usage(&format!("{} takes no files, got {file:?}", mode.name)); }
-        live::test();
-        return ExitCode::SUCCESS;
+    let name = command.name;
+    let (limit_mib, process) = match command.input {
+        Input::BuiltIn(run) => {
+            if let Some(file) = files.first() { return usage(&format!("{name} takes no files, got {file:?}")); }
+            run();
+            return ExitCode::SUCCESS;
+        }
+        Input::Files { limit_mib, process, .. } => (limit_mib, process),
     };
-    if files.is_empty() { return usage(&format!("{} requires at least one FILE", mode.name)); }
+    if files.is_empty() { return usage(&format!("{name} requires at least one FILE")); }
+    let mut inputs = Vec::new();
+    for (i, file) in files.iter().enumerate() {
+        if i + 1 < options && file.as_encoded_bytes().starts_with(b"-") {
+            return usage(&format!("{name} unknown option {file:?}. Use {END} before filenames starting with '-'"));
+        }
+        let path = Path::new(file);
+        let Some(label) = path.file_name().and_then(|s| s.to_str()).filter(|s| !s.contains(['\n', '\r', '\t'])) else {
+            return usage(&format!("{name} invalid TSV filename {file:?}"));
+        };
+        inputs.push((path, label));
+    }
     let Ok(cx) = Context::new(limit_mib << 20, false) else {
         eprintln!("parser-probe: failed to create JavaScript context");
         return ExitCode::FAILURE;
     };
-    for file in files {
-        let path = Path::new(file);
-        let Some(name) = path.file_name().and_then(|s| s.to_str()).filter(|s| !s.contains(['\n', '\r', '\t'])) else {
-            return usage(&format!("invalid TSV filename {file:?}"));
-        };
+    for (path, label) in inputs {
         match std::fs::read_to_string(path) {
-            Ok(source) => process(&cx, name, &source),
+            Ok(source) => process(&cx, label, &source),
             Err(error) => {
-                eprintln!("parser-probe: cannot read {file:?}: {error}");
+                eprintln!("parser-probe: {name} cannot read {path:?}: {error}");
                 return ExitCode::FAILURE;
             }
         }
