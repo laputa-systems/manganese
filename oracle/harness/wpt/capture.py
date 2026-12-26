@@ -1,10 +1,11 @@
-"""Capture repeatable testharness.js results for static WPT documents."""
+"""Capture repeatable WPT testharness results or static reference comparisons."""
 
 import argparse
-from collections.abc import Iterator
+import base64
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import csv
-from enum import IntEnum, StrEnum
+from enum import IntEnum
 import hashlib
 from http.client import parse_headers
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,7 +20,10 @@ import sys
 import tempfile
 from threading import Thread
 import time
+from typing import TypeVar
 from urllib.parse import unquote, urlsplit
+
+from references import Basis, Decision, encode_pairs, inventory
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
@@ -39,6 +43,8 @@ window.__wptResult = new Promise(resolve => {
 });
 """
 TYPES = {'.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css',
+         '.ttf': 'font/ttf', '.woff': 'font/woff', '.woff2': 'font/woff2',
+         '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
          '.xml': 'application/xml', '.xhtml': 'application/xhtml+xml', '.svg': 'image/svg+xml'}
 
 
@@ -48,17 +54,6 @@ class Status(IntEnum):
     TIMEOUT = 2
     NOTRUN = 3
     PRECONDITION_FAILED = 4
-
-
-class Decision(StrEnum):
-    REQUIRE = 'require'
-    DEFER = 'defer'
-
-
-class Basis(StrEnum):
-    HYDROGEN = 'hydrogen'
-    STANDARD = 'standard'
-    OBSERVE = 'observe'
 
 
 Cases = dict[str, Status]
@@ -114,7 +109,10 @@ def headers(file: Path) -> dict[str, str] | None:
                     return None
             for key, value in fields.items():
                 name = key.lower()
-                if (name not in ('cache-control', 'content-type', 'content-security-policy')
+                if name in ('access-control-allow-origin', 'timing-allow-origin') and value == '*':
+                    if len(fields.get_all(key)) != 1:
+                        return None
+                elif (name not in ('cache-control', 'content-type', 'content-security-policy')
                         or len(fields.get_all(key)) != 1 or not value.isprintable() or '{{' in value):
                     return None
                 result[name] = value
@@ -158,7 +156,10 @@ def serve(tree: Path) -> Iterator[str]:
             server.shutdown()
             thread.join()
     if not missing.empty():
-        raise ValueError(f'unsupported or missing WPT resource: {missing.get_nowait()}')
+        failures = set()
+        while not missing.empty():
+            failures.add(missing.get_nowait())
+        raise ValueError(f'unsupported or missing WPT resources: {", ".join(sorted(failures))}')
 
 
 def results(report: object) -> Cases:
@@ -177,11 +178,17 @@ def results(report: object) -> Cases:
     return cases
 
 
-def document(client: Cdp, url: str) -> Cases:
+@contextmanager
+def visit(client: Cdp, url: str, *, fixed_viewport: bool) -> Iterator[str]:
     target = client.send('Target.createTarget', {'url': 'about:blank'})['targetId']
     page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+    if not isinstance(page, str) or not page:
+        raise RuntimeError('missing page session')
     client.send('Page.enable', session=page)
     client.send('Page.setLifecycleEventsEnabled', {'enabled': True}, session=page)
+    if fixed_viewport:
+        client.send('Emulation.setDeviceMetricsOverride',
+                    {'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False}, session=page)
     reply = client.send('Page.navigate', {'url': url}, session=page)
     if reply.get('errorText') or not reply.get('loaderId'):
         raise RuntimeError(f'could not navigate: {reply}')
@@ -190,22 +197,69 @@ def document(client: Cdp, url: str) -> Cases:
         event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
         if event.get('loaderId') == reply['loaderId'] and event.get('name') == 'load':
             break
-    cases = results(client.evaluate(page, 'window.__wptResult', timeout=20))
+    yield page
     client.send('Target.closeTarget', {'targetId': target})
     detached = client.wait_event('Target.detachedFromTarget', timeout=10)
     if detached.get('sessionId') != page:
         raise RuntimeError('unexpected page session detached')
     client.events.clear()
-    return cases
 
 
-def capture(browser: Path, profile: Path, origin: str, paths: list[str]) -> Pages:
+def document(client: Cdp, url: str) -> Cases:
+    with visit(client, url, fixed_viewport=False) as page:
+        return results(client.evaluate(page, 'window.__wptResult', timeout=20))
+
+
+READY = """
+(async () => {
+    await document.fonts.ready;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return innerWidth === 800 && innerHeight === 600 && devicePixelRatio === 1 &&
+           !document.documentElement.classList.contains('reftest-wait') &&
+           !document.getAnimations().some(a => a.playState === 'running') &&
+           !Array.from(document.fonts).some(f => f.status === 'error');
+})()
+"""
+
+PIXELS = """
+(async data => {
+    const png = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([png], {type: 'image/png'}));
+    if (bitmap.width !== 800 || bitmap.height !== 600) return null;
+    const context = new OffscreenCanvas(800, 600).getContext('2d');
+    context.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    const pixels = context.getImageData(0, 0, 800, 600).data;
+    const hash = await crypto.subtle.digest('SHA-256', pixels);
+    return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+})
+"""
+
+
+def frame(client: Cdp, url: str) -> str:
+    with visit(client, url, fixed_viewport=True) as page:
+        if client.evaluate(page, READY, timeout=15) is not True:
+            raise ValueError('reference document is animated or not ready at 800 by 600')
+        data = client.send('Page.captureScreenshot', {'format': 'png'}, session=page)['data']
+        if not isinstance(data, str) or not base64.b64decode(data, validate=True).startswith(b'\x89PNG\r\n\x1a\n'):
+            raise ValueError('expected a PNG screenshot')
+        digest = client.evaluate(page, f'{PIXELS}({json.dumps(data)})', timeout=10)
+        if not isinstance(digest, str) or len(digest) != 64 or set(digest) - set('0123456789abcdef'):
+            raise ValueError('could not read reference pixels')
+        return digest
+
+
+Result = TypeVar('Result')
+
+
+def replay(browser: Path, profile: Path, origin: str, paths: list[str],
+           read: Callable[[Cdp, str], Result]) -> dict[str, Result]:
     process, client = start(browser, profile, False)
     try:
-        output: Pages = {}
+        output: dict[str, Result] = {}
         for path in paths:
             try:
-                output[path] = document(client, origin + '/' + path)
+                output[path] = read(client, origin + '/' + path)
             except TimeoutError as error:
                 crashed = any(event.get('method') == 'Inspector.targetCrashed' for event in client.events)
                 reason = 'renderer crashed' if crashed else 'timed out'
@@ -268,13 +322,17 @@ def standard_cases(pages: Pages, decisions: Path) -> set[tuple[str, str]]:
     return required
 
 
-def documents(tree: Path, paths: list[str]) -> tuple[list[str], str | None]:
-    expected = None
+def recorded(filename: str) -> tuple[list[str], str]:
+    reference = Path(__file__).with_name(filename).read_text(encoding='utf-8').splitlines()
+    if len(reference) < 2:
+        raise ValueError('empty WPT reference')
+    expected, *paths = reference
+    return paths, expected
+
+
+def documents(tree: Path, paths: list[str]) -> None:
     if not paths:
-        reference = Path(__file__).with_name('static.txt').read_text(encoding='utf-8').splitlines()
-        if len(reference) < 2:
-            raise ValueError('empty WPT reference')
-        expected, *paths = reference
+        raise ValueError('empty document set')
     if len(paths) != len(set(paths)):
         raise ValueError('duplicate document')
     for path in paths:
@@ -283,7 +341,6 @@ def documents(tree: Path, paths: list[str]) -> tuple[list[str], str | None]:
                 or file.resolve() != file or file.relative_to(tree).as_posix() != path
                 or not file.is_file() or headers(file) is None):
             raise ValueError(f'expected a static WPT document inside the checkout: {path}')
-    return paths, expected
 
 
 FOOTER = """Maintained by Joshua Li: https://github.com/laputa-systems/manganese
@@ -309,7 +366,8 @@ Ctrl-C stops the current capture, cleans up and exits by SIGINT (130 in a shell)
 A second Ctrl-C forces exit. Rerun from the beginning after interruption.
 
 {FOOTER}""")
-    revision = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+    source = Path(__file__)
+    revision = hashlib.sha256(source.read_bytes() + source.with_name('references.py').read_bytes()).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'
     parser.add_argument('-v', '--version', action='version',
                         version=version + ('\n' + FOOTER if sys.stdout.isatty() else ''))
@@ -317,18 +375,30 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
                         help='Vanadium checkout containing sources.tsv and the pinned WPT tree (required once)')
     parser.add_argument('--target', action='count', default=0,
                         help='emit the verified Vanadium target instead of JSON (recorded documents only)')
-    parser.add_argument('documents', nargs='*', help='static WPT paths, or omit to verify the recorded set')
+    parser.add_argument('--references', action='count', default=0,
+                        help='compare static reference pairs at 800 by 600 instead of testharness cases')
+    parser.add_argument('documents', nargs='*',
+                        help='WPT paths or CSS directories with --references, omit to verify the recorded set')
     args = parser.parse_args(sys.argv[1:] or ['-h'])
     if len(args.engine) != 1:
         parser.error('--engine must be provided exactly once')
     if args.target > 1 or (args.target and args.documents):
         parser.error('--target may be given once and only without document arguments')
+    if args.references > 1:
+        parser.error('--references may be given only once')
     try:
         tree, pin = pinned_tree(args.engine[0])
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(f'--engine: {error}')
     try:
-        paths, expected = documents(tree, args.documents)
+        paths = args.documents
+        expected = None
+        if not paths:
+            paths, expected = recorded('references.txt' if args.references else 'static.txt')
+        pairs = inventory(tree, paths) if args.references else []
+        if pairs:
+            paths = sorted({path for pair in pairs for path in (pair.path, pair.reference)})
+        documents(tree, paths)
     except (ValueError, OSError) as error:
         parser.error(f'documents: {error}')
     if {name for _, name in socket.if_nameindex()} != {'lo'}:
@@ -337,10 +407,17 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
         browser = verified_root(frozen_archive('hydrogen-r2-amd64', Path(staging))) / 'chromium'
     digest = verify_browser(browser)
     with serve(tree) as origin, tempfile.TemporaryDirectory() as scratch:
-        first = capture(browser, Path(scratch) / 'first', origin, paths)
-        second = capture(browser, Path(scratch) / 'second', origin, paths)
-    decisions = Path(__file__).with_name('standard.tsv') if args.target else None
-    sys.stdout.write(encode(pin, digest, first, second, expected, decisions=decisions))
+        first = Path(scratch) / 'first'
+        second = Path(scratch) / 'second'
+        if pairs:
+            decisions = Path(__file__).with_name('standard-refs.tsv') if args.target else None
+            output = encode_pairs(pin, digest, pairs, replay(browser, first, origin, paths, frame),
+                                  replay(browser, second, origin, paths, frame), expected, decisions=decisions)
+        else:
+            decisions = Path(__file__).with_name('standard.tsv') if args.target else None
+            output = encode(pin, digest, replay(browser, first, origin, paths, document),
+                            replay(browser, second, origin, paths, document), expected, decisions=decisions)
+    sys.stdout.write(output)
 
 
 if __name__ == '__main__':

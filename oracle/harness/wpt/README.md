@@ -1,14 +1,15 @@
 # Static WPT replay
 
-The reference covers standalone HTML documents that use
-`testharness.js`. The reporting hook disables in-page results so that
+This runner covers standalone HTML documents that use
+`testharness.js` and static CSS reference pairs. The reporting hook disables in-page results so that
 the runner's own DOM mutations do not affect observers. The server
 supplies the pinned scripts, styles and documents over loopback.
 It serves the WPT MIME types and the static Content-Type, Cache-Control
 and Content-Security-Policy headers supplied by each directory and
-file. In particular, forcing a charset on HTML breaks encoding sniffing.
+file, plus the wildcard access and timing headers on WPT fonts.
+Forcing a charset on HTML breaks encoding sniffing.
 Tests that need substitutions, generated variants, additional origins,
-TLS, server-side handlers or reference screenshots need a different runner.
+TLS, server-side handlers or scripts that control a reference capture need a different runner.
 They remain in scope wherever the product keeps the feature.
 
 ## Replay
@@ -77,6 +78,40 @@ alone, `dialog-moveBefore-shadow-root.html` and
 `moveBefore-display-contents-detach.html`. Neither has a complete
 report. Reproduce by passing the path as the sole document argument.
 
+## Reference pairs
+
+Use the same isolation and launch steps. Add `--references` to the
+capture command for the reference report or `--references --target`
+for the export. Write the latter to `$TMPDIR/wpt-ref.tsv`. During
+exploration, supply test HTML paths or directories below `css/`.
+Only the selection in [references.txt](references.txt) can be exported.
+Its first line pins the JSON report, including the WPT commit, browser
+digest, sorted test and reference paths, relations and verdicts.
+
+The runner selects one local match or mismatch link per test. It
+rejects ambiguous links, scripts, variant or fuzzy metadata and pages
+that need a readiness script. Tests and references load in separate
+tabs. Each tab uses an 800 by 600 viewport at scale one. After load,
+font readiness and two animation frames, a running animation or failed
+font invalidates the capture. The browser decodes the PNG into RGBA
+before hashing the pixels. The same document must give the same pixels
+in both profiles. A match needs equal pixels, a mismatch different
+pixels. The exported target contains no Hydrogen image. Vanadium will
+render both pages itself.
+
+Three test paths prefixed with `!` are pending because the pinned tree
+lacks files they request. The backgrounds case requests
+`css/css-backgrounds/resources/blue.png`. The two flexbox documents
+request `resources/flexbox.css` relative to the test and reference
+directories respectively. Passing the test path alone reproduces the
+missing-resource failure. Each exclusion must remove a selected pair.
+
+The four fields on the first line of the export are `wpt-ref-v1`, the
+WPT commit, the browser digest and the report digest. The remaining
+rows give the test path, grading basis, relation and reference path.
+Require the 1,441 Hydrogen passes and 95 additional standard cases.
+Keep 44 observations.
+
 ## Comparison
 
 The replay uses [WPT ce7ec4ba](https://github.com/web-platform-tests/wpt/tree/ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc).
@@ -111,3 +146,58 @@ following rules when reproducing them.
 | One reparented custom element | [Parser insertion](https://html.spec.whatwg.org/multipage/parsing.html#appropriate-place-for-inserting-a-node) skips the element if a callback already gave it a parent. |
 | One misnested form | [The in-body mode](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody) pops through the form when parsing template contents. |
 | Defer the DOMContentLoaded timer assertion | [The end of parsing](https://html.spec.whatwg.org/multipage/parsing.html#the-end) queues the event after deferred scripts. [Task queues](https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model) leave a choice between task sources. The test also prescribes ordering against timers. |
+
+## CSS comparison
+
+The same [aligned runs](https://wpt.fyi/api/runs?run_id=5135407914942464&run_id=6206795929092096)
+cover all 1,580 selected paths. Compare each entry in the exported list
+with the summary at the identical absolute path. Status `P` is a pass.
+Every selected path has a pass or fail in both summaries. The eight
+test directories and their shared assets match between revisions.
+The counts below are whole tests. The earlier tables count subtests.
+
+| Area | Pairs | Hydrogen | Ladybird | Chrome | Additional required |
+|---|---:|---:|---:|---:|---:|
+| Backgrounds | 373 | 276 | 333 | 283 | 85 |
+| Box model | 16 | 16 | 0 | 16 | 0 |
+| Cascade | 15 | 14 | 14 | 15 | 1 |
+| Color | 241 | 228 | 224 | 228 | 1 |
+| Display | 52 | 46 | 45 | 49 | 4 |
+| Flexbox | 603 | 588 | 560 | 594 | 2 |
+| Positioned layout | 98 | 95 | 43 | 98 | 2 |
+| Sizing | 182 | 178 | 171 | 178 | 0 |
+| Total | 1,580 | 1,441 | 1,390 | 1,461 | 95 |
+
+[Decisions by test](standard-refs.tsv) lists all 97 Ladybird passes
+that Hydrogen missed. Recheck the following rules when the pin changes.
+
+- For 80 SVG backgrounds, calculate the [intrinsic aspect ratio](https://www.w3.org/TR/SVG2/coords.html#IntrinsicSizing)
+  from the `viewBox` when the image lacks two absolute dimensions.
+  Use it to [size the image](https://drafts.csswg.org/css-backgrounds-3/#background-size)
+  for `auto`, `contain` and `cover`. The two deferred `contain--width`
+  cases use a 1 to 2,147,483,647 ratio. Their references assume that
+  painting a subpixel width produces an entirely blank region. The
+  ratio alone does not establish that rounding rule.
+- Two rounded rectangles test [the positioning area](https://drafts.csswg.org/css-backgrounds-3/#background-origin).
+  Border and content origins have distinct offsets even when a corner
+  is clipped. Both `0.2px` tiles have [nonzero dimensions](https://drafts.csswg.org/css-backgrounds-3/#background-image)
+  and [repeat](https://drafts.csswg.org/css-backgrounds-3/#background-repeat)
+  across the box. For the negative percentage case, the
+  [positioning basis](https://drafts.csswg.org/css-backgrounds-3/#background-position)
+  is −50px. The [minimum and maximum](https://drafts.csswg.org/css-values-4/#comp-func)
+  offsets are −50px and 0.
+- The [all shorthand](https://drafts.csswg.org/css-cascade-5/#all-shorthand)
+  preserves `direction` and `unicode-bidi`. [currentColor](https://www.w3.org/TR/css-color-4/#currentcolor-color)
+  gives each of four border styles the element's green.
+- [Box generation](https://drafts.csswg.org/css-display-3/#box-generation)
+  suppresses a `display: none` subtree. A `display: contents` element
+  contributes children and preserves inheritance in the two flex and
+  one inline comparison.
+- [Flex line wrapping](https://drafts.csswg.org/css-flexbox-1/#flex-wrap-property)
+  still applies when the main axis reverses. A select retains its
+  [automatic minimum size](https://drafts.csswg.org/css-flexbox-1/#min-size-auto)
+  in a zero-height column.
+- Only a top-layer element generates its [backdrop](https://drafts.csswg.org/css-position-4/#backdrop).
+  The [absolute containing block](https://drafts.csswg.org/css-position-3/#absolute-cb)
+  for the split inline spans the start and end edges in the inline's
+  writing direction.

@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from capture import REPORT, Status, capture, document, documents, encode, results, run_interruptible, serve, verify_browser
+from capture import REPORT, Status, document, documents, encode, frame, replay, results, run_interruptible, serve, verify_browser
+from references import Pair, Relation, encode_pairs, inventory, pair
 
 ROOT = Path(__file__).resolve().parent
 
@@ -24,7 +25,7 @@ def interrupt_probe() -> None:
                               start_new_session=True) as child:
             with patch('capture.start', return_value=(child, client)):
                 try:
-                    capture(Path(), Path(), 'http://127.0.0.1', ['a.html', 'b.html'])
+                    replay(Path(), Path(), 'http://127.0.0.1', ['a.html', 'b.html'], document)
                 finally:
                     print(f'closed={client.close.call_count} sends={client.send.call_count} child={child.returncode}',
                           file=sys.stderr)
@@ -53,7 +54,8 @@ class CaptureTest(unittest.TestCase):
         self.assertRegex(version.stdout, r'^capture\.py 1 \(source sha256 [0-9a-f]{12}\)\n$')
         self.assertEqual(self.cli('-v').stdout, version.stdout)
         for args in (['--engine', 'missing'], ['--engine', '.', '--engine', '.'], ['--unknown'],
-                     ['--engine', '.', '--target', 'page.html'], ['--engine', '.', '--target', '--target']):
+                     ['--engine', '.', '--target', 'page.html'], ['--engine', '.', '--target', '--target'],
+                     ['--engine', '.', '--references', '--references']):
             error = self.cli(*args)
             self.assertEqual(error.returncode, 2)
             self.assertEqual(error.stdout, '')
@@ -74,8 +76,8 @@ class CaptureTest(unittest.TestCase):
             (tree / 'linked.html.headers').symlink_to('page.html')
             (tree / 'directory.html').touch()
             (tree / 'directory.html.headers').mkdir()
-            self.assertEqual(documents(tree, ['page.html']), (['page.html'], None))
-            for paths in (['page.html', 'page.html'], ['other.sub.html'], ['./page.html'],
+            documents(tree, ['page.html'])
+            for paths in ([], ['page.html', 'page.html'], ['other.sub.html'], ['./page.html'],
                           ['broken.html'], ['linked.html'], ['directory.html'],
                           ['other.https.html'], ['dynamic.html'], ['not-found.html'], [str(tree / 'page.html')]):
                 with self.subTest(paths=paths), self.assertRaises(ValueError):
@@ -87,7 +89,7 @@ class CaptureTest(unittest.TestCase):
         process = Mock()
         with patch('capture.start', return_value=(process, client)):
             with self.assertRaisesRegex(RuntimeError, 'first profile, a.html: could not navigate'):
-                capture(Path(), Path('first'), 'http://localhost', ['a.html', 'b.html'])
+                replay(Path(), Path('first'), 'http://localhost', ['a.html', 'b.html'], document)
         client.evaluate.assert_not_called()
         client.close.assert_called_once()
 
@@ -107,7 +109,7 @@ class CaptureTest(unittest.TestCase):
         client.send.side_effect = TimeoutError()
         with patch('capture.start', return_value=(Mock(), client)):
             with self.assertRaisesRegex(RuntimeError, 'page.html: renderer crashed'):
-                capture(Path(), Path('first'), 'http://localhost', ['page.html'])
+                replay(Path(), Path('first'), 'http://localhost', ['page.html'], document)
         client.close.assert_called_once()
 
     def test_sigint_reaps_the_browser_before_signal_death(self):
@@ -172,6 +174,85 @@ class CaptureTest(unittest.TestCase):
                 decisions.write_text(line)
                 with self.subTest(line=line), self.assertRaises(ValueError):
                     encode('pin', 'browser', cases, cases, digest, decisions=decisions)
+
+    def test_reference_inventory_keeps_single_static_local_edges(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = Path(scratch).resolve()
+            root = tree / 'css/box'
+            root.mkdir(parents=True)
+            ref = tree / 'css/ref.html'
+            ref.write_text('<div></div>')
+            file = root / 'sample.html'
+            link = '<link rel="alternate MATCH" href="../ref.html">'
+            file.write_text(link)
+            (root / 'other.html').write_text('<link rel=mismatch href="/css/ref.html">')
+            (root / 'linked.html').symlink_to(file)
+            first = Pair('css/box/other.html', Relation.MISMATCH, 'css/ref.html')
+            last = Pair('css/box/sample.html', Relation.MATCH, 'css/ref.html')
+            self.assertEqual(inventory(tree, ['css/box']), [first, last])
+            self.assertEqual(inventory(tree, [first.path]), [first])
+            self.assertEqual(inventory(tree, ['css/box', '!' + last.path]), [first])
+            for inputs in ([], ['css/box', last.path], ['css/../css/box'], [str(file)], ['css/box/linked.html'],
+                           ['css/box', '!no-such-test'], [first.path, '!' + first.path]):
+                with self.subTest(inputs=inputs), self.assertRaises(ValueError):
+                    inventory(tree, inputs)
+            for href in ('sample.html', 'absent.html', '../ref.html?query', '../ref.html#fragment',
+                         '//outside/ref.html', 'https://outside/ref.html', '%2e%2e/ref.html'):
+                file.write_text(link.replace('../ref.html', href))
+                self.assertIsNone(pair(tree, last.path), href)
+            for dynamic in ('<script></script>', '<svg onload="foo()">', '<meta name=fuzzy content="0-1;0-1">',
+                            '<html class=reftest-wait>', '<base href="/">', '<style>@keyframes slide {}</style>'):
+                file.write_text(link + dynamic)
+                self.assertIsNone(pair(tree, last.path), dynamic)
+                file.write_text(link)
+                ref.write_text(dynamic)
+                self.assertIsNone(pair(tree, last.path), dynamic)
+                ref.write_text('')
+            file.write_text(link * 2)
+            self.assertIsNone(pair(tree, last.path))
+
+    def test_reference_result_requires_complete_repeatable_pixels_and_pinned_decisions(self):
+        pairs = [
+            Pair('a.html', Relation.MATCH, 'r.html'), Pair('b.html', Relation.MISMATCH, 'r.html'),
+            Pair('c.html', Relation.MATCH, 'r.html'), Pair('d.html', Relation.MISMATCH, 'r.html'),
+        ]
+        pixels = {'a.html': 'x', 'b.html': 'y', 'c.html': 'y', 'd.html': 'x', 'r.html': 'x'}
+        report = encode_pairs('pin', 'browser', pairs, pixels, pixels, None)
+        digest = hashlib.sha256(report.encode()).hexdigest()
+        self.assertEqual([row[-1] for row in json.loads(report)['pairs']], [True, True, False, False])
+        for change, reason in [({'a.html': 'y'}, 'verdicts'), ({'b.html': 'z'}, 'pixels'),
+                               ({'extra.html': 'x'}, 'incomplete')]:
+            with self.assertRaisesRegex(ValueError, reason):
+                encode_pairs('pin', 'browser', pairs, pixels, pixels | change, None)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            encode_pairs('pin', 'browser', pairs, pixels, {}, None)
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            encode_pairs('other-pin', 'browser', pairs, pixels, pixels, digest)
+        with tempfile.TemporaryDirectory() as scratch:
+            decisions = Path(scratch) / 'standard.tsv'
+            decisions.write_text('require\tc.html\ndefer\td.html\n')
+            with self.assertRaisesRegex(ValueError, 'only recorded'):
+                encode_pairs('pin', 'browser', pairs, pixels, pixels, None, decisions=decisions)
+            rows = encode_pairs('pin', 'browser', pairs, pixels, pixels, digest, decisions=decisions).splitlines()
+            self.assertEqual(rows, [f'wpt-ref-v1\tpin\tbrowser\t{digest}', 'a.html\thydrogen\tmatch\tr.html',
+                                    'b.html\thydrogen\tmismatch\tr.html', 'c.html\tstandard\tmatch\tr.html',
+                                    'd.html\tobserve\tmismatch\tr.html'])
+            for bad in ('require\ta.html', 'defer\tmissing.html', 'wrong\td.html', 'defer\td.html\nrequire\td.html'):
+                decisions.write_text(bad)
+                with self.subTest(row=bad), self.assertRaises(ValueError):
+                    encode_pairs('pin', 'browser', pairs, pixels, pixels, digest, decisions=decisions)
+
+    def test_reference_capture_rejects_failed_readiness_png_or_pixel_decode(self):
+        with patch('capture.visit') as visit:
+            visit.return_value.__enter__.return_value = 'page'
+            for ready, data, digest, reason in [(False, '', '', 'animated'), (True, 'aW1hZ2U=', '', 'PNG'),
+                                                (True, 'iVBORw0KGgo=', None, 'pixels')]:
+                client = Mock()
+                client.evaluate.side_effect = [ready, digest]
+                client.send.return_value = {'data': data}
+                with self.assertRaisesRegex(ValueError, reason):
+                    frame(client, 'http://localhost/a.html')
+                visit.assert_called_with(client, 'http://localhost/a.html', fixed_viewport=True)
 
     def test_static_response_headers_follow_the_pinned_files(self):
         with tempfile.TemporaryDirectory() as scratch:
