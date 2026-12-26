@@ -33,7 +33,7 @@ in the full canary. The [native contract](../../../docs/roadmap.md#web-feature-c
 selects whole documents and reference pairs for blocking checks.
 Vanadium verifies the same target digests, controls and case names
 for both runs. A subtest cannot disappear from a selected document.
-Use Threadripper with the installed [page targets](https://github.com/laputa-systems/vanadium/blob/1a1bd0b82ad4f42f1ca462e1cda0f5055aa813af/docs/page-shell.md#grading-a-page).
+Use Threadripper with the installed [page targets](https://github.com/laputa-systems/vanadium/blob/702c71f1e0d852a65bd8949f0a2255597dccf154/docs/page-shell.md#grading-a-page).
 
 ```sh
 cd ../vanadium
@@ -43,8 +43,16 @@ agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- make web T="-
 ```
 
 The second command still exits unsuccessfully for incomplete coverage.
-Inspect the control lines before interpreting a score. The two runs
-cannot substitute for the browser journeys.
+Inspect the control lines before interpreting a score. At release,
+also run the following in the same checkout and environment.
+
+```sh
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- make qualify-web
+```
+
+Qualification rejects any open area unit or missing contract and
+repeats the protected run. Review each operation and its clients
+when landing a unit. The browser journeys remain separate checks.
 
 ## Replay
 

@@ -23,7 +23,9 @@ This is the single plan for this repository: all current and future work, and th
   as `7dfb39f`. The paint control passed. The script control failed.
   No script results count until the upstream harness runs, including
   its async functions. Review the next contracts with each retained
-  operation. Keep expanding the diagnostic inventory independently.
+  operation. Vanadium `702c71f` rejects qualification with 28 areas
+  awaiting contracts and five open units. Keep expanding the diagnostic
+  inventory independently.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
@@ -837,7 +839,7 @@ Qualify five suites on one frozen build.
 1. **Desktop journeys:** sign in, browse, play video, download, upload and restart on ChatGPT, GitHub, YouTube, X, Hacker News, Instagram, Letterboxd and Tansu.
 2. **Extensions:** the suite's installed-browser tests.
 3. **Shadowdriver:** its SDK, crawler, render-pool and Grab capture tests, on the native backend.
-4. **Standards.** Pass all admitted test262, mjsunit and Wasm cases. Pass the [web feature contracts](#web-feature-contracts) and publish the complete WPT canary result for that build.
+4. **Standards.** Pass all admitted test262, mjsunit and Wasm cases. Pass the [web feature contracts](#web-feature-contracts), including Vanadium's `make qualify-web`. Publish the complete WPT canary result for that build.
 5. **Security and durability:** isolation, hostile input, permissions, limits, crash and full-disk tests.
 
 Live sites change, so journeys gate a release and never score a worker. Signing in needs the owner's accounts, so that half of the journeys waits for O1. Until then, use signed-out pages and recorded ones.
@@ -855,6 +857,10 @@ An event constructor or an isolated paint test cannot establish that.
   and cancellation paths. Keep the regressions from each accepted change.
   Run Vanadium's `make contracts` for the selected WPT documents. Every
   area must have reviewed coverage of its kept operations before it closes.
+  At R1, run [`make qualify-web`](https://github.com/laputa-systems/vanadium/blob/702c71f1e0d852a65bd8949f0a2255597dccf154/docs/page-shell.md#grading-a-page).
+  It requires a nonempty contract list in each area, every responsible
+  unit in the landing ledger and a fresh pass of those contracts. A
+  green development subset alone cannot qualify a build.
 - **Full canary.** Keep the pinned corpus, counts, controls and expected
   results. Run Vanadium's `make web` after shared algorithm or harness
   changes and at qualification. Compare case identities and investigate
