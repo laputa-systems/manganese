@@ -4,7 +4,7 @@ use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use base64::Engine as _;
 
@@ -101,8 +101,23 @@ pub struct NavigationCommand {
     pub(crate) extra_headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) reply: Option<NavigationReply>,
     pub(crate) target_closed: Receiver<()>,
+    pub(crate) stop: NavigationStop,
     pub(crate) registry: Weak<Mutex<Registry>>,
     pub(crate) admission: Option<NavigationAdmission>,
+}
+
+/// Read-only cancellation signal for loads admitted before the next
+/// native Page.stopLoading on this target. It does not close the tab.
+#[derive(Clone, Debug, Default)]
+pub struct NavigationStop(Arc<AtomicBool>);
+
+impl NavigationStop {
+    /// True once the endpoint has accepted a stop for this load.
+    pub fn requested(&self) -> bool { self.0.load(Ordering::Acquire) }
+
+    pub(crate) fn cancel(&mut self) {
+        std::mem::take(self).0.store(true, Ordering::Release);
+    }
 }
 
 pub(crate) struct NavigationAdmission(Arc<AtomicUsize>);
@@ -278,6 +293,10 @@ impl NavigationCommand {
     /// Releases the bounded queue slot when the consumer starts this navigation.
     pub fn start(&mut self) { self.admission.take(); }
 
+    /// Observe a stop request even while the consumer is waiting on a
+    /// network or parser operation. Ignore the signal after commit.
+    pub fn stop_signal(&self) -> NavigationStop { self.stop.clone() }
+
     /// The page target receiving the navigation.
     pub fn target_id(&self) -> &str { &self.target_id }
     /// The URL requested by the DevTools client.
@@ -343,6 +362,7 @@ impl NavigationCommand {
         rendered: Option<(Sender<RendererCommand>, String)>) -> Option<CommittedDocument> {
         let registry = self.registry.upgrade()?;
         let mut registry = registry.lock().expect("the target registry is not poisoned");
+        if self.stop.requested() { return None; }
         let (target, mut changed) = registry.commit_navigation(
             &self.target_id, &self.target_closed, self.kind, url, &self.url, chain,
         )?;

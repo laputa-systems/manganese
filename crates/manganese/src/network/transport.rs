@@ -89,25 +89,29 @@ where S: smol::io::AsyncRead + smol::io::AsyncWrite + Unpin + 'static {
         stream, liveness: Arc::new(probe), verdict: Arc::new(ConnectionVerdict::default()),
     };
     let tasks = std::cell::RefCell::new(Vec::new());
-    let attempt = send_attempt(&request, connected, Misdirection::Accept, &|task| {
-        tasks.borrow_mut().push(executor.spawn(task));
-    }).await.map_err(|_| io::ErrorKind::InvalidData)?;
-    let Attempt::Response(mut response) = attempt else { return Err(io::ErrorKind::InvalidData.into()); };
-    let mut body = Vec::new();
-    if !is_redirect_status(response.headers.response_code()) {
-        while let Some(chunk) = response.next_chunk().await {
-            let bytes = chunk.map_err(|_| io::ErrorKind::InvalidData)?;
-            if bytes.len() > limit - body.len() { return Err(io::ErrorKind::FileTooLarge.into()); }
-            body.extend_from_slice(&bytes);
+    let result = async {
+        let attempt = send_attempt(&request, connected, Misdirection::Accept, &|task| {
+            tasks.borrow_mut().push(executor.spawn(task));
+        }).await.map_err(|_| io::ErrorKind::InvalidData)?;
+        let Attempt::Response(mut response) = attempt else { return Err(io::ErrorKind::InvalidData.into()); };
+        let mut body = Vec::new();
+        if !is_redirect_status(response.headers.response_code()) {
+            while let Some(chunk) = response.next_chunk().await {
+                let bytes = chunk.map_err(|_| io::ErrorKind::InvalidData)?;
+                if bytes.len() > limit - body.len() { return Err(io::ErrorKind::FileTooLarge.into()); }
+                body.extend_from_slice(&bytes);
+            }
         }
-    }
+        io::Result::Ok((response.headers, body))
+    }.await;
     for task in tasks.into_inner() { task.cancel().await; }
+    let (head, mut body) = result?;
     let encoded_len = body.len();
-    if !is_redirect_status(response.headers.response_code()) {
-        let layers = super::codings(&response.headers)?;
+    if !is_redirect_status(head.response_code()) {
+        let layers = super::codings(&head)?;
         body = http_content_decoding::decode_codings(&layers, body, limit).await.map_err(super::decode_error)?;
     }
-    Ok(Response { head: response.headers, encoded_len, body, certificates })
+    Ok(Response { head, encoded_len, body, certificates })
 }
 
 async fn fetch(

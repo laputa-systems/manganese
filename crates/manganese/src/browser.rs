@@ -3,7 +3,7 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use devtools_endpoint::endpoint::{NavigationReceiver, TargetLifetime};
+use devtools_endpoint::endpoint::{NavigationReceiver, NavigationStop, TargetLifetime};
 
 use crate::child::{Role, Worker};
 use web_protocol::{Failure, FromPage, Primitive, ToPage, Utf16};
@@ -15,11 +15,14 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Target {
     pub browser: Rc<NavigationReceiver>,
     pub tab: TargetLifetime,
+    pub loading: Option<NavigationStop>,
     pub base: Option<url_parser::Url>,
 }
 
 impl Target {
-    pub fn closed(&self) -> bool { self.browser.is_shutdown() || self.tab.is_closed() }
+    pub fn closed(&self) -> bool {
+        self.browser.is_shutdown() || self.tab.is_closed() || self.loading.as_ref().is_some_and(NavigationStop::requested)
+    }
 }
 
 struct Process {
@@ -90,6 +93,10 @@ fn decode_models(data: &[u8], nodes: &[web_protocol::Node]) -> io::Result<Vec<we
 }
 
 impl Page {
+    pub fn committed(&mut self) {
+        if let Some(target) = &mut self.process.target { target.loading = None; }
+    }
+
     pub fn base(&self) -> Option<&url_parser::Url> {
         self.process.target.as_ref()?.base.as_ref()
     }

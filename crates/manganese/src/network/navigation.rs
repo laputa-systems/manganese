@@ -155,8 +155,9 @@ impl<'a> Navigation<'a> {
         let Some(capture) = &self.capture else { return; };
         capture.fail();
         let canceled = matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted);
+        let message = if canceled { "net::ERR_ABORTED".into() } else { error.to_string() };
         self.publish("loadingFailed", &format!(
-            r#""type":"Document","errorText":{},"canceled":{canceled}"#, string(&error.to_string())
+            r#""type":"Document","errorText":{},"canceled":{canceled}"#, string(&message)
         ));
     }
 

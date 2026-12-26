@@ -12,6 +12,7 @@ pub fn timestamp() -> f64 {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Lifecycle {
     document: Option<Document>,
+    pub(crate) stop: crate::endpoint::NavigationStop,
     starting: Weak<smol::channel::Sender<crate::endpoint::RendererCommand>>,
     subscribers: Vec<Weak<SessionSink>>,
 }

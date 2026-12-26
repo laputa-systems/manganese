@@ -8,6 +8,13 @@ use super::Client;
 
 fn server() -> TcpListener { TcpListener::bind("127.0.0.1:0").unwrap() }
 
+fn with_peer(serve: impl FnOnce() + Send, browse: impl FnOnce()) {
+    std::thread::scope(|scope| {
+        scope.spawn(serve);
+        browse();
+    });
+}
+
 fn accept(listener: &TcpListener) -> TcpStream {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -29,7 +36,7 @@ fn https_rejects_an_untrusted_chain_before_sending_http() {
 
     let listener = server();
     let url = format!("https://{}/", listener.local_addr().unwrap());
-    let peer = std::thread::spawn(move || {
+    with_peer(move || {
         let provider = Arc::new(rustls_graviola::default_provider());
         let key = include_bytes!("../../../asm-headless-fetch/data/leaf.key.der");
         let cert = include_bytes!("../../../asm-headless-fetch/data/leaf.der");
@@ -62,15 +69,15 @@ fn https_rejects_an_untrusted_chain_before_sending_http() {
         }
         assert!(sent_certificate);
         assert!(plaintext.is_empty());
+    }, || {
+        let mut client = Client::open();
+        let session = &client.initial();
+        client.eval(session, "var intact = 31");
+        let nav = client.call(session, "Page.navigate", json!({"url":url}));
+        assert_eq!(nav["errorText"], "net::ERR_CERT_AUTHORITY_INVALID", "{nav}");
+        assert_eq!(client.eval(session, "intact")["value"], 31);
+        client.close();
     });
-    let mut client = Client::open();
-    let session = &client.initial();
-    client.eval(session, "var intact = 31");
-    let nav = client.call(session, "Page.navigate", json!({"url":url}));
-    peer.join().unwrap();
-    assert_eq!(nav["errorText"], "net::ERR_CERT_AUTHORITY_INVALID", "{nav}");
-    assert_eq!(client.eval(session, "intact")["value"], 31);
-    client.close();
 }
 
 #[test]
@@ -79,7 +86,7 @@ fn redirects_and_unsupported_policy_cannot_cross_the_document_boundary() {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let other = server();
     let cross = format!("http://{}/outside.js", other.local_addr().unwrap());
-    let peer = std::thread::spawn(move || {
+    with_peer(move || {
         let html = "200 OK\r\nContent-Type: text/html";
         let (socket, _) = request(&listener);
         reply(socket, html, &format!("<script src='{cross}'></script>"));
@@ -94,19 +101,19 @@ fn redirects_and_unsupported_policy_cannot_cross_the_document_boundary() {
         reply(socket, &format!("{html}\r\nContent-Type: image/png"), "<script>var leak=2</script>");
         let (socket, _) = request(&listener);
         reply(socket, "302 Found\r\nLocation: file:///etc/passwd", "");
+    }, || {
+        let mut client = Client::open();
+        let session = &client.initial();
+        client.eval(session, "var retained=11");
+        for path in ["direct", "redirect", "restricted", "ambiguous", "scheme"] {
+            let failed = client.call(session, "Page.navigate", json!({"url":format!("{origin}/{path}")}));
+            assert!(failed["errorText"].is_string(), "{path} {failed}");
+            assert_eq!(client.eval(session, "retained")["value"], 11);
+        }
+        other.set_nonblocking(true).unwrap();
+        assert_eq!(other.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        client.close();
     });
-    let mut client = Client::open();
-    let session = &client.initial();
-    client.eval(session, "var retained=11");
-    for path in ["direct", "redirect", "restricted", "ambiguous", "scheme"] {
-        let failed = client.call(session, "Page.navigate", json!({"url":format!("{origin}/{path}")}));
-        assert!(failed["errorText"].is_string(), "{path} {failed}");
-        assert_eq!(client.eval(session, "retained")["value"], 11);
-    }
-    peer.join().unwrap();
-    other.set_nonblocking(true).unwrap();
-    assert_eq!(other.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-    client.close();
 }
 
 #[test]
@@ -154,7 +161,7 @@ fn redirects_commit_final_origin_and_load_classic_script_and_style() {
     let listener = server();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let expected = origin.clone();
-    let peer = std::thread::spawn(move || {
+    with_peer(move || {
         let (socket, first) = request(&listener);
         assert!(first.starts_with("GET /entry?q=1 HTTP/1.1\r\n"), "{first}");
         assert!(first.contains("\r\nSec-Fetch-Dest: document\r\n"), "{first}");
@@ -175,23 +182,23 @@ fn redirects_commit_final_origin_and_load_classic_script_and_style() {
             assert!(sub.contains(&format!("\r\nSec-Fetch-Dest: {dest}\r\n")), "{sub}");
             reply(socket, &format!("200 OK\r\nContent-Type: {mime}"), body);
         }
+    }, || {
+        let mut client = Client::open();
+        let session = &client.initial();
+        client.call(session, "Runtime.enable", json!({}));
+        let result = client.call(session, "Page.navigate", json!({"url":format!("{origin}/entry?q=1#here")}));
+        assert!(result["loaderId"].is_string(), "{result}");
+        let frame = &client.call(session, "Page.getFrameTree", json!({}))["frameTree"]["frame"];
+        assert_eq!(frame["url"], format!("{origin}/a/index?ok"));
+        assert_eq!(frame["urlFragment"], "#here");
+        assert_eq!(frame["securityOrigin"], origin);
+        assert_eq!(frame["securityOriginDetails"]["isLocalhost"], true);
+        assert_eq!(frame["secureContextType"], "SecureLocalhost");
+        assert!(client.events.iter().any(|event| event["method"] == "Runtime.executionContextCreated"
+            && event["params"]["context"]["origin"] == origin));
+        assert_eq!(client.eval(session, "result")["value"], "abc");
+        client.close();
     });
-    let mut client = Client::open();
-    let session = &client.initial();
-    client.call(session, "Runtime.enable", json!({}));
-    let result = client.call(session, "Page.navigate", json!({"url":format!("{origin}/entry?q=1#here")}));
-    assert!(result["loaderId"].is_string(), "{result}");
-    peer.join().unwrap();
-    let frame = &client.call(session, "Page.getFrameTree", json!({}))["frameTree"]["frame"];
-    assert_eq!(frame["url"], format!("{origin}/a/index?ok"));
-    assert_eq!(frame["urlFragment"], "#here");
-    assert_eq!(frame["securityOrigin"], origin);
-    assert_eq!(frame["securityOriginDetails"]["isLocalhost"], true);
-    assert_eq!(frame["secureContextType"], "SecureLocalhost");
-    assert!(client.events.iter().any(|event| event["method"] == "Runtime.executionContextCreated"
-        && event["params"]["context"]["origin"] == origin));
-    assert_eq!(client.eval(session, "result")["value"], "abc");
-    client.close();
 }
 
 fn intercept(client: &mut Client, session: &str, url: &str, method: &str, mut params: serde_json::Value) -> serde_json::Value {
@@ -217,7 +224,8 @@ fn intercept(client: &mut Client, session: &str, url: &str, method: &str, mut pa
             let paused = &event["params"];
             assert_eq!(paused["request"]["url"], url);
             assert_eq!(Some(&paused["networkId"]), loader.as_ref());
-            params["requestId"] = paused["requestId"].clone();
+            if method.starts_with("Fetch.") { params["requestId"] = paused["requestId"].clone(); }
+            client.events.push(event);
             client.send(&serde_json::to_vec(&json!({
                 "id":start+1, "sessionId":session, "method":method, "params":params
             })).unwrap());
@@ -289,38 +297,38 @@ fn compressed_documents_have_wire_lengths_and_decoded_response_bodies() {
         ("x-gzip, deflate", compressed(&gzip, false)),
     ];
     let sizes = responses.each_ref().map(|(_, bytes)| bytes.len());
-    let peer = std::thread::spawn(move || {
+    with_peer(move || {
         for (encoding, bytes) in responses {
             let (socket, head) = request(&listener);
             assert!(head.contains("\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n"), "{head}");
             encoded_reply(socket, "text/html", encoding, &bytes);
         }
+    }, || {
+        let mut client = Client::open();
+        let session = &client.initial();
+        client.call(session, "Network.enable", json!({}));
+        for (n, size) in sizes.into_iter().enumerate() {
+            client.events.clear();
+            let result = client.call(session, "Page.navigate", json!({"url":format!("{origin}/decode/{n}")}));
+            assert!(result["loaderId"].is_string(), "{n}: {result}");
+            let id = &result["loaderId"];
+            let body = client.call(session, "Network.getResponseBody", json!({"requestId":id}));
+            assert_eq!(body, json!({"base64Encoded":false, "body":HTML}));
+            assert_eq!(client.eval(session, "document.title")["value"], "Decoded");
+            let params = |method| &client.events.iter().find(|e| e["method"] == method && e["params"]["requestId"] == *id)
+                .unwrap()["params"];
+            assert_eq!(params("Network.dataReceived")["dataLength"], HTML.len());
+            assert_eq!(params("Network.loadingFinished")["encodedDataLength"], size);
+        }
+        client.close();
     });
-    let mut client = Client::open();
-    let session = &client.initial();
-    client.call(session, "Network.enable", json!({}));
-    for (n, size) in sizes.into_iter().enumerate() {
-        client.events.clear();
-        let result = client.call(session, "Page.navigate", json!({"url":format!("{origin}/decode/{n}")}));
-        assert!(result["loaderId"].is_string(), "{n}: {result}");
-        let id = &result["loaderId"];
-        let body = client.call(session, "Network.getResponseBody", json!({"requestId":id}));
-        assert_eq!(body, json!({"base64Encoded":false, "body":HTML}));
-        assert_eq!(client.eval(session, "document.title")["value"], "Decoded");
-        let params = |method| &client.events.iter().find(|e| e["method"] == method && e["params"]["requestId"] == *id)
-            .unwrap()["params"];
-        assert_eq!(params("Network.dataReceived")["dataLength"], HTML.len());
-        assert_eq!(params("Network.loadingFinished")["encodedDataLength"], size);
-    }
-    peer.join().unwrap();
-    client.close();
 }
 
 #[test]
 fn decoding_fails_closed_without_replacing_the_current_page() {
     let listener = server();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let peer = std::thread::spawn(move || {
+    with_peer(move || {
         let bomb = compressed(&vec![b'x'; web_protocol::MAX_HTML + 1], true);
         assert!(bomb.len() < 8192);
         for (encoding, bytes) in [
@@ -333,29 +341,29 @@ fn decoding_fails_closed_without_replacing_the_current_page() {
             let (socket, _) = request(&listener);
             encoded_reply(socket, "text/html", encoding, bytes);
         }
+    }, || {
+        let mut client = Client::open();
+        let session = &client.initial();
+        client.call(session, "Network.enable", json!({}));
+        client.eval(session, "var retained = 42");
+        for n in 0..5 {
+            client.events.clear();
+            let result = client.call(session, "Page.navigate", json!({"url":format!("{origin}/bad/{n}")}));
+            let error = if n < 4 { "net::ERR_CONTENT_DECODING_FAILED" } else { "net::ERR_FILE_TOO_BIG" };
+            assert_eq!(result["errorText"], error, "{n}: {result}");
+            assert!(client.events.iter().any(|e| e["method"] == "Network.loadingFailed" && e["params"]["errorText"] == error));
+            assert!(!client.events.iter().any(|e| e["method"] == "Network.loadingFinished"));
+            assert_eq!(client.eval(session, "retained")["value"], 42);
+        }
+        client.close();
     });
-    let mut client = Client::open();
-    let session = &client.initial();
-    client.call(session, "Network.enable", json!({}));
-    client.eval(session, "var retained = 42");
-    for n in 0..5 {
-        client.events.clear();
-        let result = client.call(session, "Page.navigate", json!({"url":format!("{origin}/bad/{n}")}));
-        let error = if n < 4 { "net::ERR_CONTENT_DECODING_FAILED" } else { "net::ERR_FILE_TOO_BIG" };
-        assert_eq!(result["errorText"], error, "{n}: {result}");
-        assert!(client.events.iter().any(|e| e["method"] == "Network.loadingFailed" && e["params"]["errorText"] == error));
-        assert!(!client.events.iter().any(|e| e["method"] == "Network.loadingFinished"));
-        assert_eq!(client.eval(session, "retained")["value"], 42);
-    }
-    peer.join().unwrap();
-    client.close();
 }
 
 #[test]
 fn compressed_resources_keep_parser_order_and_apply_the_style_sheet() {
     let listener = server();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let peer = std::thread::spawn(move || {
+    with_peer(move || {
         let (socket, _) = request(&listener);
         let html = b"<!doctype html><link rel=stylesheet href=page.css><body><script>var sequence=1</script>\
             <script src=page.js></script><script>sequence=sequence*10+3</script>";
@@ -366,13 +374,101 @@ fn compressed_resources_keep_parser_order_and_apply_the_style_sheet() {
         let (socket, head) = request(&listener);
         assert!(head.starts_with("GET /page.js "));
         encoded_reply(socket, "text/javascript", "gzip", &compressed(b"sequence=sequence*10+2", true));
+    }, || {
+        let mut client = Client::open();
+        let session = &client.initial();
+        let result = client.call(session, "Page.navigate", json!({"url":origin}));
+        assert!(result["loaderId"].is_string(), "{result}");
+        assert_eq!(client.eval(session, "sequence")["value"], 123);
+        super::check_pixels(&mut client, session, (800, 600), |_, _| [0, 255, 0, 255]);
+        client.close();
     });
+}
+
+#[test]
+fn stop_loading_preempts_document_and_parser_io_but_keeps_the_current_page() {
+    let listener = server();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
     let mut client = Client::open();
-    let session = &client.initial();
-    let result = client.call(session, "Page.navigate", json!({"url":origin}));
-    assert!(result["loaderId"].is_string(), "{result}");
-    peer.join().unwrap();
-    assert_eq!(client.eval(session, "sequence")["value"], 123);
-    super::check_pixels(&mut client, session, (800, 600), |_, _| [0, 255, 0, 255]);
+    let session = client.initial();
+    client.call(&session, "Network.enable", json!({}));
+    assert_eq!(client.eval(&session, "let held=42; held")["value"], 42);
+    for subresource in [false, true] {
+        let nav = client.next;
+        client.next += 2;
+        client.events.clear();
+        client.send(&serde_json::to_vec(&json!({
+            "id":nav, "sessionId":session, "method":"Page.navigate", "params":{"url":url}
+        })).unwrap());
+        let (document, _) = request(&listener);
+        let mut stalled = if subresource {
+            reply(document, "200 OK\r\nContent-Type: text/html", "<script src='/slow'></script>");
+            let (socket, headers) = request(&listener);
+            assert!(headers.starts_with("GET /slow HTTP/1.1"));
+            socket
+        } else { document };
+        client.send(&serde_json::to_vec(&json!({
+            "id":nav+1, "sessionId":session, "method":"Page.stopLoading", "params":{}
+        })).unwrap());
+        let mut aborted = false;
+        let mut stopped = false;
+        while !aborted || !stopped {
+            let message: serde_json::Value = serde_json::from_slice(&client.receive()).unwrap();
+            assert_eq!(message["sessionId"], session, "{message}");
+            if message["id"] == nav {
+                assert_eq!(message["result"]["errorText"], "net::ERR_ABORTED", "{message}");
+                assert!(message["result"]["loaderId"].is_null());
+                aborted = true;
+            } else if message["id"] == nav + 1 {
+                assert_eq!(message["result"], json!({}));
+                stopped = true;
+            } else {
+                assert!(message["method"].is_string(), "{message}");
+                client.events.push(message);
+            }
+        }
+        assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
+        assert_eq!(client.eval(&session, "held")["value"], 42);
+        if !subresource {
+            let failure = client.events.iter().find(|event| event["method"] == "Network.loadingFailed")
+                .expect("document cancellation should publish failure");
+            assert_eq!(failure["params"]["canceled"], true);
+            assert_eq!(failure["params"]["errorText"], "net::ERR_ABORTED");
+        }
+    }
+    let next = client.call(&session, "Page.navigate", json!({"url":"data:text/html,<title>Next</title>"}));
+    assert!(next["loaderId"].is_string(), "{next}");
+    client.call(&session, "Page.stopLoading", json!({}));
+    assert_eq!(client.eval(&session, "document.title")["value"], "Next");
     client.close();
+}
+
+#[test]
+fn stop_loading_invalidates_paused_requests_and_next_navigation_can_continue() {
+    let listener = server();
+    let url = format!("http://{}/next", listener.local_addr().unwrap());
+    let mut client = Client::open();
+    let session = client.initial();
+    client.call(&session, "Network.enable", json!({}));
+    client.call(&session, "Fetch.enable", json!({}));
+    let aborted = intercept(&mut client, &session, &url, "Page.stopLoading", json!({}));
+    assert_eq!(aborted["errorText"], "net::ERR_ABORTED");
+    let paused = client.events.iter().find(|event| event["method"] == "Fetch.requestPaused").unwrap();
+    let id = paused["params"]["requestId"].clone();
+    assert!(id.is_string());
+    let stale = client.request(&session, "Fetch.continueRequest", json!({"requestId":id}));
+    assert_eq!(stale["error"]["message"], "Invalid InterceptionId.", "{stale}");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    with_peer(move || {
+        let (socket, headers) = request(&listener);
+        assert!(headers.starts_with("GET /next HTTP/1.1"));
+        reply(socket, "200 OK\r\nContent-Type: text/html", "<title>Continued</title>");
+    }, || {
+        let loaded = intercept(&mut client, &session, &url, "Fetch.continueRequest", json!({}));
+        assert!(loaded["loaderId"].is_string(), "{loaded}");
+        assert_eq!(client.eval(&session, "document.title")["value"], "Continued");
+        client.close();
+    });
 }

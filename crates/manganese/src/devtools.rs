@@ -76,13 +76,14 @@ impl Browser {
         let frame = command.target_id();
         let existing = self.tabs.iter().position(|tab| tab.frame == frame);
         if self.tabs.len() >= MAX_PAGES && existing.is_none() { return Err("Page limit reached".into()); }
-        if command.target_lifetime().is_closed() { return Err("net::ERR_ABORTED".into()); }
+        let stop = command.stop_signal();
+        if command.target_lifetime().is_closed() || stop.requested() { return Err("net::ERR_ABORTED".into()); }
         let scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
             .flat_map(|(_, entries)| entries.into_iter().map(|entry| entry.source))
             .chain(command.reload_script().map(str::to_owned))
             .collect();
         let mut target = crate::browser::Target {
-            tab: command.target_lifetime(), browser: self.requests.clone(), base: None,
+            tab: command.target_lifetime(), browser: self.requests.clone(), base: None, loading: Some(stop),
         };
         let loader = RandomIds.target_id();
         let mut observation = None;
@@ -110,6 +111,7 @@ impl Browser {
         self.next_context = context.checked_add(1).ok_or("Execution context limit reached")?;
         let (send, recv) = command.renderer_commands();
         let document = command.commit_rendered(&url, chain, &loader, send, title).ok_or("net::ERR_ABORTED")?;
+        page.committed();
         if let Some(nav) = observation { nav.commit(); }
         let mut tab = Tab {
             frame: frame.to_owned(), loader: loader.clone(), page, document,
@@ -140,7 +142,13 @@ impl Browser {
 
     fn navigate(&mut self, mut command: NavigationCommand) -> Result<(), String> {
         command.start();
-        let result = self.commit(&command);
+        let result = self.commit(&command).map_err(|reason| {
+            if command.stop_signal().requested() || command.target_lifetime().is_closed() {
+                "net::ERR_ABORTED".to_owned()
+            } else {
+                reason
+            }
+        });
         let frame_id = command.target_id().to_owned();
         let reply = NavigationResult {
             frame_id, loader_id: result.as_ref().ok().cloned(),

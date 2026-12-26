@@ -166,6 +166,13 @@ A page operation has a ten-second deadline. Use `Target.closeTarget`
 to discard a tab or `Browser.close` to stop the browser. Closing the
 browser from a second connection also interrupts a busy page.
 
+`Page.stopLoading` interrupts a pending navigation on that target,
+including an intercepted request, a blocked document read or a parser
+resource. The navigation returns `net::ERR_ABORTED` without a loader
+ID. A paused request ID expires. The previously committed page keeps
+its script state. A stop after commit cannot revoke that page or
+cancel the next navigation.
+
 ### Shadowdriver crawler
 
 Build the static release in this checkout first. Use the local

@@ -36,7 +36,9 @@ This is the single plan for this repository: all current and future work, and th
   A [network worker](development.md#network-navigation) now runs HTTP/1.1
   and TLS on one browser-connected stream. Loopback tests cover document
   interception, redirects, same-origin scripts and styles, response bodies,
-  certificate rejection and cancellation. The filtered worker decodes
+  certificate rejection and cancellation. `Page.stopLoading` releases
+  paused requests and stalled parser reads without replacing the
+  current document. The filtered worker decodes
   gzip, deflate, Brotli and Zstandard. DevTools can now inspect a
   3000-level live DOM, query scoped selectors and retrieve attributes
   and HTML. Node IDs are scoped to one attachment and expire on reload.

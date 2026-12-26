@@ -111,7 +111,16 @@ pub fn exchange(
         }
         let resource = match target.and_then(|target| target.base.as_ref()) {
             Some(base) if !reference.starts_with("data:") => {
-                crate::network::resource(base, reference, destination, deadline, cancelled)
+                use web_protocol::FetchFailure;
+                match crate::network::resource(base, reference, destination, deadline, cancelled) {
+                    Ok(resource) => Ok(resource),
+                    Err(error) => match error.kind() {
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => return Err(error),
+                        io::ErrorKind::FileTooLarge => Err(FetchFailure::Limit),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported => Err(FetchFailure::Unsupported),
+                        _ => Err(FetchFailure::Resource),
+                    },
+                }
             }
             _ => crate::resources::load(reference, destination).map(|body| ("/".to_owned(), body)),
         };

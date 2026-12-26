@@ -196,19 +196,13 @@ pub fn document(url: &str, navigation: &mut Navigation<'_>, closed: impl Fn() ->
 
 pub fn resource(
     base: &Url, reference: &str, destination: web_protocol::Destination, deadline: Instant, closed: impl Fn() -> bool,
-) -> Result<(String, Vec<u8>), web_protocol::FetchFailure> {
-    use web_protocol::{Destination, FetchFailure};
+) -> io::Result<(String, Vec<u8>)> {
     let kind = match destination {
-        Destination::ClassicScript => Kind::Script,
-        Destination::Style => Kind::Style,
+        web_protocol::Destination::ClassicScript => Kind::Script,
+        web_protocol::Destination::Style => Kind::Style,
     };
-    let url = base.join(reference).map_err(|_| FetchFailure::Resource)?;
-    let resource = load(url, kind, Some(base), deadline, closed, None).map_err(|error| match error.kind() {
-        io::ErrorKind::FileTooLarge => FetchFailure::Limit,
-        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported => FetchFailure::Unsupported,
-        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => FetchFailure::Internal,
-        _ => FetchFailure::Resource,
-    })?;
+    let url = base.join(reference).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let resource = load(url, kind, Some(base), deadline, closed, None)?;
     Ok((resource.url.path().into(), resource.body))
 }
 
