@@ -196,7 +196,11 @@ fn heap_metrics_and_explicit_collection_are_local_to_the_target() {
     assert_eq!(client.eval(first, grow)["value"], 1024);
     let live = usage(&mut client, first);
     assert!(live > baseline + 32768);
+    client.eval(first, "var dropped=[];for(var j=0;j<1024;j++)dropped[j]={id:j};dropped=null");
+    let released = usage(&mut client, first);
+    assert!(released > live + 32768);
     assert_eq!(client.call(first, "HeapProfiler.collectGarbage", json!({})), json!({}));
+    assert!(usage(&mut client, first) < released);
     assert_eq!(client.eval(first, "held[1023].id")["value"], 1023);
     let retained = usage(&mut client, first);
     assert!(retained > baseline + 32768);
