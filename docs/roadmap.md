@@ -519,7 +519,7 @@ A personal browser for the Laputa desktop, the [extension suite](https://github.
 
 - **Order.** An architecture contract and a per-file ledger were in the first commit. Independent tracks (numbers, parsing, regexp, code generation, core) followed, and the first script ran after 4 h 46 min. The compiler came on the second day, after conformance.
 - **Staffing.** Every commit that names a session names the same one, with about five branches at a time. It is evidence for strong agents on a few tracks, not for a swarm of weak ones.
-- **Speed.** The interpreter alone took 10.6 times Node's time on warm npm libraries, and the compiler brought that to 1.95. A desktop browser needs one compiler, but only after correctness.
+- **Speed.** It reports 10.6 times Node's time on warm npm libraries with the interpreter and 1.95 with the compiler. Measure our own browser after correctness before choosing its tiers.
 - **Limits.** It has no Wasm, Intl, inspector or V8 C++ API. Retained Blink needs that API and shares V8's garbage collector, so a Rust V8 gives the product nothing without a Rust Blink.
 
 [Hemoglobin](https://github.com/G-man3207/Hemoglobin) is a whole browser written from the web standards, read at `b42e714c` and not built here. It is evidence for the Blink half:
@@ -549,7 +549,7 @@ All settled by the owner on 2026-12-25. On 2026-12-26 the owner added: do as muc
 | Area | Minimum | Consumer |
 |---|---|---|
 | Modes | Wayland under Tinyland, and headless | Desktop; Shadowdriver |
-| JavaScript | All of ECMAScript except shared memory between threads, Intl for en-US, one interpreter; a compiler only if measured sites need it | Every site |
+| JavaScript | All of ECMAScript except shared memory between threads, Intl for en-US, interpreter first, [compiler qualification](#execution-and-the-page-sandbox) if measured sites need it | Every site |
 | Workers | Dedicated, shared and service workers | Sites; MV3; Shadowdriver's acceptance test starts all three |
 | Wasm | Core plus mutable globals, sign extension, non-trapping conversions, bulk memory and reference types, interpreted at first | Tansu's `defuddle` module declares exactly these |
 | DOM and CSS | HTML, shadow DOM, custom elements, CSSOM, adopted style sheets, flexbox, grid, tables, multi-column, transforms, animation, contenteditable, forms, the three observers | Sites; Grab and Onefile capture |
@@ -653,6 +653,76 @@ counters, so S10 retains these diagnostics. Tracing stays excluded.
 - **Browser interface.** The engine draws it as a local page in its own sandboxed process, once it can.
 - **Reuse.** Manganese's landed network, TLS, font, image, media and storage crates are the starting point for everything outside the engine.
 
+### Execution and the page sandbox
+
+Use Vanadium's [execution contract](https://github.com/laputa-systems/vanadium/blob/main/docs/architecture.md#execution-tiers)
+for JavaScript. Keep the interpreter as the reference and the cold path.
+At P4 separate script execution, Wasm, collection pauses, style, layout
+and paint from network and startup time. Use the same journeys for both
+build compilers. Report memory retained after interaction and after tabs
+close. A small static executable alone says little about process memory.
+
+If measured applications need a compiler, evaluate one shared backend
+with a quick template tier and a profile-guided optimizing tier. Compare
+each with going straight from the interpreter to optimized code. Start
+with Forge's existing x86-64 components. Share code generation with Wasm
+where practical within the retained Wasm scope. Do not change the excluded
+feature list or assume a runtime compiler because Forge builds the browser.
+[Qualification](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#compiler-qualification)
+requires differential runs on the frozen cases, including mixed-tier
+calls, exits to the interpreter and failed compilation.
+
+**The current page process cannot create executable mappings.** Keep
+`mmap` and `mprotect` restricted and page-created memory files
+non-executable. The following conditions govern a future proposal at O1.
+They do not permit a flag, test exception or change to the live filter.
+
+1. Keep the browser, network role and other origins outside the compiler's
+   trust boundary. A compromised page or compiler must gain no access to
+   another origin, credentials, files, devices or new system calls.
+   A restricted compiler takes bounded, validated input. The browser
+   never executes its output. Bind each result to the requesting process,
+   document, code version, CPU features and engine build. Reject stale
+   results after replacement or shutdown.
+2. Give a separate, narrowly authorized installer responsibility for
+   validating code and metadata. Check sizes, instruction boundaries,
+   branch targets, relocations, permitted runtime entries, stack maps
+   and recovery records. No unchecked addresses or executable input from
+   a page. A hash, a compiler success or a valid source program alone
+   cannot establish that the emitted code is safe.
+3. Enforce W^X across aliases and processes. Finish relocations while
+   non-executable. Remove all writers and enforce immutability before
+   validation of the final bytes and publication as read-only executable
+   code. No live patching or transition back to writable memory. Retire
+   code only after all active frames and return addresses are clear.
+   Enforce byte, time and concurrency limits and discard incomplete work.
+4. Prove the kernel enforces the installation boundary even for a
+   compromised renderer. [Seccomp](https://www.kernel.org/doc/html/latest/userspace-api/seccomp_filter.html)
+   inspects system call arguments. It cannot prove a mapping contains
+   approved instructions. [File seals](https://www.man7.org/linux/man-pages/man2/F_ADD_SEALS.2const.html)
+   address mutability. Neither authorizes a page to choose executable
+   bytes. Require independent review, negative tests and an interpreter
+   fallback before any policy change. If containment cannot be shown,
+   retain the existing prohibition.
+
+### Application and memory checks
+
+Keep two results side by side. The frozen case IDs measure language and
+web coverage. A local Shadowdriver application must separately navigate,
+render, accept a real user action, make a delayed request and return a
+capture whose content and pixels reflect the response. Include a failed
+request, a replacement during a pending request, cleanup and reconnect.
+Record each missing operation. Repeat after changes to the page loop,
+renderer, network or inspector. Add representative recorded applications
+as their prerequisites land. Keep the full SDK, crawler, render pool,
+Grab and desktop journeys as release gates.
+
+Sample one and ten live tabs now. Include the initial blank tab and
+browser separately. Measure private and file-backed memory, post-close
+retention and process count. Inspect shared resources and background
+raster state. Repeat with cross-origin frames and 50 and 100 tabs once
+supported. Preserve the current 16-page limit and origin isolation.
+
 ### Shipping form
 
 **One file.** The browser ships as one static x86-64 PIE. Browser, network, page and worker processes are the same file, started in different roles and with their own sandboxes. It loads no library and needs no helper program, D-Bus or resource directory. Outside it are only the kernel, the compositor, the devices, and the user's profile.
@@ -737,7 +807,7 @@ S1 and W1 do not wait for the engine, so they fill gaps while H3 runs. H2 alread
 
 H3 to H6 are described in the engine's roadmap, the build loop and the pilot's pass mark too. The later steps are a first division, made on 2026-12-26. Split them into units when their turn comes.
 
-A compiler would need executable memory in page processes, which the sandbox now refuses. That is why it is the owner's question.
+P4 provides evidence for the [execution and sandbox decision](#execution-and-the-page-sandbox). Only the owner can approve executable memory in page processes at O1.
 
 **Stop and ask the owner** only if something needs new authority, or if H3 cannot reach the engine roadmap's build limits after one change of layout, or if the pilot fails twice.
 
