@@ -1,4 +1,4 @@
-7c9a7316f2dc43f09f2ec1e08c5eb54e4c3d80d4382e08906c4dd0053a8f0b7f 89abf73ea234647143e835434b95efdb9d1a88b5f72a35513c2042dd3cb6d34a
+ba6833e4d0bcf25f19a9487c28a7e23b2bce309141542755194d41d03d15cdbc 41efcc558ebada05774b5582752b9c5a96195b73bb0995d5eb4ec5003725528a
 css/css-display
 css/css-box
 css/css-sizing
@@ -10,3 +10,13 @@ css/css-color
 css/css-flexbox
 !css/css-flexbox/flexbox-with-multi-column-property.html
 !css/css-flexbox/percentage-descendant-of-anonymous-flex-item.html
+css/css-grid
+css/css-tables
+css/css-multicol
+css/css-transforms
+!css/css-grid/grid-lanes/intrinsic-sizing/grid-lanes-intrinsic-sizing-cols-005.html
+!css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-027.html
+!css/css-grid/grid-lanes/track-sizing/auto-repeat/intrinsic-auto-repeat/column-auto-repeat-auto-026.html
+!css/css-grid/grid-lanes/track-sizing/auto-repeat/intrinsic-auto-repeat/row-auto-repeat-auto-026.html
+!css/css-grid/grid-lanes/track-sizing/auto-repeat/row-auto-repeat-025.html
+!css/css-grid/subgrid/line-names-parent-auto-repeat-002.html

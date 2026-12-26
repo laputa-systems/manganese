@@ -1,4 +1,5 @@
 import base64
+import errno
 import hashlib
 from http.client import HTTPConnection
 import json
@@ -9,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
@@ -16,7 +18,7 @@ import zlib
 
 from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, standard_cases, verify_browser
 from references import Pair, Relation, encode_pairs, inventory, pair
-from resources import resource
+from resources_linux import resource
 
 ROOT = Path(__file__).resolve().parent
 
@@ -380,7 +382,8 @@ class CaptureTest(unittest.TestCase):
     def test_font_headers_and_media_types(self):
         with tempfile.TemporaryDirectory() as scratch:
             tree = Path(scratch)
-            for name, mime in [('sound.mp3', 'audio/mpeg'), ('clip.mp4', 'video/mp4'), ('clip.webm', 'video/webm')]:
+            for name, mime in [('sound.mp3', 'audio/mpeg'), ('clip.mp4', 'video/mp4'),
+                               ('clip.webm', 'video/webm'), ('main.mjs', 'text/javascript')]:
                 (tree / name).write_bytes(b'contents')
                 self.assertEqual(resource(tree, name), ({'content-type': mime}, b'contents'))
             (tree / 'font.woff').write_bytes(b'font')
@@ -410,7 +413,7 @@ class CaptureTest(unittest.TestCase):
                     parent.symlink_to(root)
                 return opened(name, flags, **kwargs)
 
-            with patch('resources.os.open', side_effect=swap):
+            with patch('resources_linux.os.open', side_effect=swap):
                 self.assertEqual(resource(tree, 'css/test.html'), ({'content-type': 'text/html'}, b'inside'))
             self.assertIsNone(resource(tree, 'css/test.html'))
             self.assertIsNone(pair(tree, 'css/test.html'))
@@ -419,6 +422,75 @@ class CaptureTest(unittest.TestCase):
             os.mkfifo(tree / 'pipe.html')
             self.assertIsNone(resource(tree, 'pipe.html'))
             self.assertIsNone(pair(tree, 'pipe.html'))
+
+    def test_directory_loop_errors_reject_both_script_and_reference_inputs(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = Path(scratch)
+            error = OSError(errno.ELOOP, 'linked directory')
+            with patch('resources_linux.os.open', side_effect=error):
+                self.assertIsNone(resource(tree, 'css/test.html'))
+                self.assertIsNone(pair(tree, 'css/test.html'))
+                with self.assertRaisesRegex(ValueError, 'linked WPT directory'):
+                    inventory(tree, ['css/subdir'])
+
+    def test_file_errors_invalidate_replay(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            with self.assertRaisesRegex(ValueError, 'mock read error'), serve(Path(scratch)) as origin:
+                client = HTTPConnection(urlsplit(origin).netloc, timeout=5)
+                try:
+                    with patch('capture.resource', side_effect=OSError('mock read error')):
+                        client.request('GET', '/script.js')
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 500)
+                        response.read()
+                finally:
+                    client.close()
+
+    def test_trickle_sends_headers_before_delaying_the_body(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = Path(scratch)
+            (tree / 'test.css').write_bytes(b'body{}')
+            received = Event()
+            headers_first = []
+            with serve(tree) as origin, patch('capture.time') as clock:
+                clock.sleep.side_effect = lambda seconds: headers_first.append(received.wait(2))
+                client = HTTPConnection(urlsplit(origin).netloc, timeout=5)
+                try:
+                    client.request('GET', '/test.css?id=5&%70ipe=trickle(d1.25)')
+                    response = client.getresponse()
+                    received.set()
+                    self.assertEqual(response.status, 200)
+                    self.assertIsNone(response.getheader('Content-Length'))
+                    self.assertEqual(response.getheader('Cache-Control'), 'no-cache, no-store, must-revalidate')
+                    self.assertEqual(response.getheader('Expires'), '0')
+                    self.assertEqual(response.getheader('Pragma'), 'no-cache')
+                    self.assertEqual(response.read(), b'body{}')
+                    clock.sleep.assert_called_once_with(1.25)
+                    self.assertEqual(headers_first, [True])
+                finally:
+                    received.set()
+                    client.close()
+
+    def test_server_pipes_cannot_turn_into_static_requests(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = Path(scratch)
+            (tree / 'test.css').write_bytes(b'body{}')
+            with self.assertRaisesRegex(ValueError, 'GET /test.css.*501'), serve(tree) as origin:
+                for method, path, status in [('GET', '/test.css?cache=pipe', 200),
+                                             ('GET', '/test.css?pipe=trickle(d6)', 501),
+                                             ('GET', '/test.css?pipe=trickle(d1:2:d1)', 501),
+                                             ('GET', '/test.css?pipe=trickle(d1)&pipe=trickle(d2)', 501),
+                                             ('GET', '/test.css?pipe=trickle(dnan)', 501),
+                                             ('GET', '/test.css?x&%70ipe=', 501),
+                                             ('POST', '/FileAPI/file/resources/echo-content-escaped.py?pipe', 501)]:
+                    client = HTTPConnection(urlsplit(origin).netloc, timeout=5)
+                    try:
+                        client.request(method, path)
+                        response = client.getresponse()
+                        self.assertEqual(response.status, status)
+                        response.read()
+                    finally:
+                        client.close()
 
     def test_missing_resources_invalidate_run_and_symlinks_cannot_escape_tree(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -430,9 +502,10 @@ class CaptureTest(unittest.TestCase):
             (tree / 'bad.js.headers').write_text('Content-Length: 500')
             (base / 'secret.html').write_bytes(b'outside tree')
             (tree / 'outside.html').symlink_to(base / 'secret.html')
+            (tree / 'linked').symlink_to(base)
             with self.assertRaisesRegex(ValueError, 'missing WPT resource'), serve(tree) as origin:
                 for path, status in [('page.html', 200), ('bad.js', 404),
-                                     ('absent.js', 404), ('outside.html', 404)]:
+                                     ('absent.js', 404), ('outside.html', 404), ('linked/secret.html', 404)]:
                     client = HTTPConnection(urlsplit(origin).netloc, timeout=5)
                     try:
                         client.request('GET', '/' + path)

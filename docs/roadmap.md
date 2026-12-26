@@ -15,10 +15,10 @@ This is the single plan for this repository: all current and future work, and th
   [comparison](../oracle/harness/wpt/README.md#comparison) accounts for
   all 119519 names, including 2679 observations. The
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
-  adds 1580 reference pairs, with 1441 Hydrogen passes and 95 additional
-  requirements. Vanadium `5fb1261` includes both graders, page controls
-  and a bounded form echo. Both targets are installed. Extend them to
-  the rest of the kept surface.
+  covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
+  requirements and 356 observations. Vanadium `5fb1261` includes both
+  graders, page controls and a bounded form echo. Install each expanded
+  target in Vanadium and extend coverage across the kept surface.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple

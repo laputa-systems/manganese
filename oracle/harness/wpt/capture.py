@@ -7,11 +7,13 @@ from contextlib import contextmanager
 import csv
 from enum import IntEnum
 import hashlib
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 from queue import SimpleQueue
+import re
 import signal
 import socket
 import subprocess
@@ -19,10 +21,10 @@ import sys
 import tempfile
 from threading import Thread
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from references import Basis, Decision, encode_pairs, inventory
-from resources import resource
+from resources_linux import resource
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
@@ -105,12 +107,32 @@ def serve(tree: Path) -> Iterator[str]:
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
 
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            try:
+                url = urlsplit(self.path)
+            except ValueError:
+                self.send_error(400)
+                return False
+            self.delay: float | None = None
+            for key, value in parse_qsl(url.query, keep_blank_values=True):
+                if key != 'pipe':
+                    continue
+                delay = re.fullmatch(r'trickle\(d([0-9]+(?:\.[0-9]+)?)\)', value)
+                if self.delay is not None or not delay or float(delay[1]) > 5:
+                    self.send_error(501)
+                    return False
+                self.delay = float(delay[1])
+            self.decoded_path = unquote(url.path)
+            return True
+
         def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
             missing.put(f'{self.command} {getattr(self, "path", "")} ({code})')
             super().send_error(code, message, explain)
 
         def do_POST(self) -> None:
-            if unquote(urlsplit(self.path).path) != '/FileAPI/file/resources/echo-content-escaped.py':
+            if self.decoded_path != '/FileAPI/file/resources/echo-content-escaped.py':
                 self.send_error(404)
                 return
             lengths = self.headers.get_all('Content-Length', [])
@@ -136,12 +158,17 @@ def serve(tree: Path) -> Iterator[str]:
                          escaped_body(body))
 
         def do_GET(self) -> None:
-            path = unquote(urlsplit(self.path).path)
+            path = self.decoded_path
             if path == '/favicon.ico':
                 self.send_response(204)
                 self.end_headers()
                 return
-            response = resource(tree, path.removeprefix('/'))
+            try:
+                response = resource(tree, path.removeprefix('/'))
+            except (OSError, HTTPException) as error:
+                missing.put(f'GET {self.path}: {error}')
+                self.send_error(500)
+                return
             if response is None:
                 self.send_error(404)
                 return
@@ -154,9 +181,20 @@ def serve(tree: Path) -> Iterator[str]:
             self.send_response(200)
             for key, value in fields.items():
                 self.send_header(key, value)
-            self.send_header('Content-Length', str(len(data)))
+            if self.delay is None:
+                self.send_header('Content-Length', str(len(data)))
+            elif 'cache-control' not in fields:
+                self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
+                self.send_header('Pragma', 'no-cache')
+                self.send_header('Expires', '0')
             self.end_headers()
-            self.wfile.write(data)
+            if self.delay is not None:
+                time.sleep(self.delay)
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                if self.delay is None:
+                    raise
 
         def log_message(self, *_args: object) -> None:
             pass
@@ -407,7 +445,7 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
 
 {FOOTER}""")
     source = Path(__file__)
-    modules = (source, source.with_name('references.py'), source.with_name('resources.py'))
+    modules = (source, source.with_name('references.py'), source.with_name('resources_linux.py'))
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'
     parser.add_argument('-v', '--version', action='version',
@@ -421,6 +459,8 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
     parser.add_argument('documents', nargs='*',
                         help='WPT paths or CSS directories with --references, omit to verify the recorded set')
     args = parser.parse_args(sys.argv[1:] or ['-h'])
+    if sys.platform != 'linux' or not Path('/proc/self/fd').is_dir():
+        parser.error('WPT replay requires Linux with /proc/self/fd')
     if len(args.engine) != 1:
         parser.error('--engine must be provided exactly once')
     if args.target > 1 or (args.target and args.documents):

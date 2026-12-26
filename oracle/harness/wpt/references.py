@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
-from resources import InvalidPath, directory, html_files, read_at
+from resources_linux import InvalidPath, directory, html_files, read_at
 
 
 class Decision(StrEnum):

@@ -2,13 +2,14 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import errno
 from http.client import parse_headers
 from io import BytesIO
 import os
 from pathlib import Path
 import stat
 
-TYPES = {'.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css',
+TYPES = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.css': 'text/css',
          '.ttf': 'font/ttf', '.woff': 'font/woff', '.woff2': 'font/woff2',
          '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
          '.xml': 'application/xml', '.xhtml': 'application/xhtml+xml', '.svg': 'image/svg+xml',
@@ -19,15 +20,23 @@ class InvalidPath(ValueError):
     pass
 
 
+def open_directory(name: Path | str, parent: int | None = None) -> int:
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise InvalidPath(f'linked WPT directory: {name}') from error
+        raise
+
+
 @contextmanager
 def directory(tree: Path, parts: list[str]) -> Iterator[int]:
     if any(part in ('', '.', '..') or '/' in part or '\x00' in part for part in parts):
         raise InvalidPath('noncanonical WPT path')
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(tree, flags)
+    fd = open_directory(tree)
     try:
         for part in parts:
-            child = os.open(part, flags, dir_fd=fd)
+            child = open_directory(part, fd)
             os.close(fd)
             fd = child
         yield fd

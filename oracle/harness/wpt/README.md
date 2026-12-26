@@ -9,14 +9,18 @@ and Content-Security-Policy headers supplied by each directory and
 file, plus the wildcard access and timing headers on WPT fonts.
 It serves complete MP3, MP4 and WebM files for tests of element
 attributes. Tests of byte-range requests need a different server.
-On Linux, open each path component relative to its parent without
-following links. Reopen regular files through `/proc/self/fd` so the
-read uses the same file that passed the type check.
+The runner requires Linux. It opens each path component relative
+to its parent without following links. It reopens regular files through
+`/proc/self/fd` so the read uses the same file that passed the type check.
 Forcing a charset on HTML breaks encoding sniffing.
 A form POST to the [pinned echo service](https://github.com/web-platform-tests/wpt/blob/ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc/FileAPI/file/resources/echo-content-escaped.py)
 returns escaped bytes as UTF-8 plain text. Limit requests to 1 MiB.
-A missing resource, unsupported method or failed upload invalidates
-the replay, even when the test accepts the error page.
+A missing resource, failed read, unsupported method or failed upload
+invalidates the replay, even when the test accepts the error page.
+The runner supports a single [WPT body delay](https://github.com/web-platform-tests/wpt/blob/ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc/tools/wptserve/wptserve/pipes.py#L194-L269)
+of up to five seconds, for example `?pipe=trickle(d1.25)`. It sends
+headers immediately and disables caching unless a file sets its own
+cache policy. Other pipelines invalidate the run.
 Tests that need substitutions, generated variants, additional origins,
 TLS, other server-side handlers or scripts that control a reference
 capture need a different runner.
@@ -113,18 +117,25 @@ in both profiles. A match needs equal pixels, a mismatch different
 pixels. The exported target contains no Hydrogen image. Vanadium will
 render both pages itself.
 
-Three test paths prefixed with `!` are pending because the pinned tree
-lacks files they request. The backgrounds case requests
-`css/css-backgrounds/resources/blue.png`. The two flexbox documents
-request `resources/flexbox.css` relative to the test and reference
-directories respectively. Passing the test path alone reproduces the
-missing-resource failure. Each exclusion must remove a selected pair.
+The nine paths prefixed with `!` are pending. The backgrounds case
+requests `css/css-backgrounds/resources/blue.png`. The two flexbox
+documents request `resources/flexbox.css` relative to the test and
+reference directories respectively. Four grid lanes documents request
+`resources/pink-image.png` relative to their auto-repeat directories.
+These files are missing at those paths. The subgrid case
+`line-names-parent-auto-repeat-002.html` crashes the Hydrogen renderer.
+Reproduce these failures by passing the test path alone to `--references`.
+The other grid case, `grid-lanes-intrinsic-sizing-cols-005.html`, gave
+two different pixel hashes across 96 loads in four fresh profiles.
+Consecutive screenshots agreed within every page. To check it, repeat
+`--references` for this path and compare the two profiles each time.
+Each exclusion must remove a selected pair.
 
 The four fields on the first line of the export are `wpt-ref-v1`, the
 WPT commit, the browser digest and the report digest. The remaining
 rows give the test path, grading basis, relation and reference path.
-Require the 1,441 Hydrogen passes and 95 additional standard cases.
-Keep 44 observations.
+Require the 2,832 Hydrogen passes and 660 additional standard cases.
+Keep 356 observations.
 
 ## Comparison
 
@@ -270,9 +281,9 @@ basename, adding `.html` to each.
 ## CSS comparison
 
 The same [aligned runs](https://wpt.fyi/api/runs?run_id=5135407914942464&run_id=6206795929092096)
-cover all 1,580 selected paths. Compare each entry in the exported list
+cover all 3,849 selected paths. Compare each entry in the exported list
 with the summary at the identical absolute path. Status `P` is a pass.
-Every selected path has a pass or fail in both summaries. The eight
+Every selected path has a pass or fail in both summaries. The twelve
 test directories and their shared assets match between revisions.
 The counts below are whole tests. The earlier tables count subtests.
 
@@ -284,11 +295,15 @@ The counts below are whole tests. The earlier tables count subtests.
 | Color | 241 | 228 | 224 | 228 | 1 |
 | Display | 52 | 46 | 45 | 49 | 4 |
 | Flexbox | 603 | 588 | 560 | 594 | 2 |
+| Grid | 1,497 | 638 | 1,171 | 641 | 559 |
+| Multi-column | 115 | 111 | 74 | 111 | 0 |
 | Positioned layout | 98 | 95 | 43 | 98 | 2 |
 | Sizing | 182 | 178 | 171 | 178 | 0 |
-| Total | 1,580 | 1,441 | 1,390 | 1,461 | 95 |
+| Tables | 103 | 94 | 84 | 94 | 2 |
+| Transforms | 553 | 548 | 546 | 547 | 4 |
+| Total | 3,848 | 2,832 | 3,265 | 2,854 | 660 |
 
-[Decisions by test](standard-refs.tsv) lists all 97 Ladybird passes
+[Decisions by test](standard-refs.tsv) lists all 677 Ladybird passes
 that Hydrogen missed. Recheck the following rules when the pin changes.
 
 - For 80 SVG backgrounds, calculate the [intrinsic aspect ratio](https://www.w3.org/TR/SVG2/coords.html#IntrinsicSizing)
@@ -321,3 +336,31 @@ that Hydrogen missed. Recheck the following rules when the pin changes.
   The [absolute containing block](https://drafts.csswg.org/css-position-3/#absolute-cb)
   for the split inline spans the start and end edges in the inline's
   writing direction.
+- With [safe alignment](https://drafts.csswg.org/css-align-3/#overflow-values),
+  an oversized grid item falls back to start. A cyclic dependency on
+  row sizing takes the [baseline fallback](https://drafts.csswg.org/css-grid-2/#row-align).
+  A grid [fieldset](https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements)
+  and [button](https://html.spec.whatwg.org/multipage/rendering.html#button-layout-2)
+  can use the parent's two rows when they span both as subgrids.
+- For [grid lanes](https://drafts.csswg.org/css-grid-3/), apply the
+  draft's placement order, sizing contributions from auto-placed items,
+  dense packing, gaps, alignment and overflow. [Subgrids](https://drafts.csswg.org/css-grid-3/#subgrids)
+  share tracks along the grid axis. An auto-placed subgrid still aligns
+  with the tracks even when it cannot inherit line names. The stacking
+  axis has no grid tracks to inherit.
+- In the two grid-axis alignment pairs, the [static position](https://drafts.csswg.org/css-grid-2/#static-position)
+  follows the container's content edges. A stretched size container
+  can also change which ancestor establishes the containing block.
+  Defer 13 pairs that rely on a static position in the
+  [stacking axis](https://drafts.csswg.org/css-grid-3/#abspos), which
+  the draft leaves open. Defer the two cases using the unsettled
+  [grid-lanes-direction](https://github.com/w3c/csswg-drafts/issues/12803)
+  syntax. Keep these decisions separate from the Hydrogen results.
+- [Table fixup](https://drafts.csswg.org/css-tables-3/#fixup-algorithm)
+  preserves spaces between siblings inside a single anonymous cell.
+- [Hidden back faces](https://drafts.csswg.org/css-transforms-2/#propdef-backface-visibility)
+  create a containing block and stacking context inside a 3D rendering
+  context. At a [perspective](https://drafts.csswg.org/css-transforms-2/#perspective-property)
+  of 200px, translating the SVG child to −200px halves both dimensions.
+  A [singular transform](https://drafts.csswg.org/css-transforms-1/#transform-rendering)
+  suppresses the transformed subtree and leaves its sibling visible.
