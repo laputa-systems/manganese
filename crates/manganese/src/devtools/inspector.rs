@@ -233,7 +233,9 @@ impl Tab {
 
     fn script_turn<T>(&mut self, events: &EventPublisher, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let result = run(self);
-        self.start_request(events)?;
+        if let Err(error) = self.start_request(events) {
+            eprintln!("manganese: failed to read page requests: {error}");
+        }
         result
     }
 

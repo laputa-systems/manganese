@@ -495,6 +495,7 @@ fn wait_for_state(client: &mut Client, session: &str, expected: &str) {
         let state = client.eval(session, "state");
         if state["value"] == expected { break; }
         assert!(std::time::Instant::now() < until, "waiting for {expected:?}, got {state}");
+        std::thread::yield_now();
     }
 }
 

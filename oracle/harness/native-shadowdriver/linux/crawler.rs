@@ -142,13 +142,12 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
 #[test]
 fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
     let (order, ordered) = mpsc::sync_channel(1);
-    let (release, wait) = mpsc::sync_channel(1);
-    let wait = std::sync::Mutex::new(wait);
     let server = LocalHttpServer::bind_handler(move |request: &Request| match request.target.as_str() {
         "/menu" if request.method == "GET" => Response::ok("text/html", MENU),
         "/stock?item=tea" if request.method == "GET" => {
-            if order.try_send(()).is_err() { return Response::not_found(); }
-            wait.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap_or_else(|_| Response::not_found())
+            let (reply, wait) = mpsc::sync_channel(1);
+            if order.try_send(reply).is_err() { return Response::not_found(); }
+            wait.recv_timeout(Duration::from_secs(8)).unwrap_or_else(|_| Response::not_found())
         }
         _ => Response::not_found(),
     });
@@ -173,7 +172,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
             if let Err(error) = finished.try_send(event) { eprintln!("unexpected completion {error}"); }
         }));
         tabs[0].human_click(20., 10.).await?;
-        ordered.recv_timeout(Duration::from_secs(5))?;
+        let release = ordered.recv_timeout(Duration::from_secs(5))?;
         let pending = capture(&tabs[0], "ordering").await?;
         assert!(pending != expected, "click did not repaint");
         assert!(capture(&tabs[9], "open").await? == expected, "order appeared on another tab");
@@ -198,7 +197,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
             }))
         }).collect();
         tabs[1].human_click(20., 10.).await?;
-        ordered.recv_timeout(Duration::from_secs(5))?;
+        let release = ordered.recv_timeout(Duration::from_secs(5))?;
         let mut denied = Response::ok("text/plain", "");
         denied.status = 302;
         denied.headers.push(("Location".into(), "http://127.0.0.1:1/foreign".into()));
@@ -211,7 +210,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         assert!(unavailable != served && unavailable != pending && unavailable != expected);
 
         tabs[2].human_click(20., 10.).await?;
-        ordered.recv_timeout(Duration::from_secs(5))?;
+        let release = ordered.recv_timeout(Duration::from_secs(5))?;
         assert!(capture(&tabs[2], "ordering").await? == pending);
         tabs[2].navigate("data:text/html,<title>Replacement</title>", "complete", Duration::from_secs(5)).await?;
         let canceled = failures.recv_timeout(Duration::from_secs(5))?;
