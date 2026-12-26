@@ -1,3 +1,11 @@
+//! Browser-side DevTools cookie policy and the bounded store message types.
+
+mod row;
+
+#[doc(inline)]
+pub use row::CookieRow;
+
+use std::fmt;
 use std::io;
 use std::time::SystemTime;
 
@@ -7,14 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json_lenient::Value;
 use url::Url;
 
-use crate::network_role::cookie_persistence::CookieRow;
-
 const UNIX_EPOCH_MICROS: i64 = 11_644_473_600_000_000;
-pub(crate) const DELETE_BATCH: usize = 128;
-pub(crate) const SET_BATCH: usize = 32;
 
+/// One validated cookie command or intercepted document response.
 #[derive(Serialize, Deserialize)]
-pub(crate) enum Operation {
+pub enum Operation {
     All,
     Set { cookies: Vec<CookieRow>, single: bool },
     Delete(Option<DeleteFilter>),
@@ -22,19 +27,51 @@ pub(crate) enum Operation {
     Receive { url: String, values: Vec<String> },
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) enum Reply { All(Vec<CookieRow>), Success(bool), Done }
+impl fmt::Debug for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("All"),
+            Self::Set { cookies, single } => f.debug_struct("Set")
+                .field("count", &cookies.len()).field("single", single).finish_non_exhaustive(),
+            Self::Receive { values, .. } => f.debug_struct("Receive")
+                .field("count", &values.len()).finish_non_exhaustive(),
+            Self::Delete(filter) => f.debug_tuple("Delete").field(filter).finish(),
+        }
+    }
+}
 
+/// The result of a cookie operation, before DevTools encoding.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct DeleteFilter {
+pub enum Reply { All(Vec<CookieRow>), Success(bool), Done }
+
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All(cookies) => f.debug_struct("All").field("count", &cookies.len()).finish_non_exhaustive(),
+            Self::Success(value) => f.debug_tuple("Success").field(value).finish(),
+            Self::Done => f.write_str("Done"),
+        }
+    }
+}
+
+/// The domain, name, path and partition selected for deletion.
+#[derive(Serialize, Deserialize)]
+pub struct DeleteFilter {
     name: String,
     domain: String,
     path: String,
     partition_key: Option<Partition>,
 }
 
+impl fmt::Debug for DeleteFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeleteFilter").field("partitioned", &self.partition_key.is_some()).finish_non_exhaustive()
+    }
+}
+
 impl DeleteFilter {
-    pub(crate) fn matches(&self, cookie: &CanonicalCookie) -> bool {
+    /// Test whether this deletion selects a stored cookie.
+    pub fn matches(&self, cookie: &CanonicalCookie) -> bool {
         cookie.name == self.name && cookie.domain == self.domain && (self.path.is_empty() || cookie.path == self.path)
             && match (&self.partition_key, &cookie.partition_key) {
                 (None, None) => true,
@@ -192,7 +229,11 @@ impl SetCookie {
 }
 
 impl Operation {
-    pub(crate) fn decode(method: CookieMethod, browser: bool, message: &[u8]) -> Result<Self, CookieError> {
+    /// Validate all cookie parameters before allowing any mutation.
+    ///
+    /// # Errors
+    /// Reject invalid fields, unsupported browser contexts and oversized commands.
+    pub fn decode(method: CookieMethod, browser: bool, message: &[u8]) -> Result<Self, CookieError> {
         if message.len() > MAX_COOKIE_MANAGEMENT_REQUEST { return Err(invalid("Cookie command exceeds the request limit")); }
         let mut message: Value = serde_json_lenient::from_slice(message).map_err(|_| invalid("Invalid parameters"))?;
         let params_value = message.as_object_mut().and_then(|message| message.remove("params")).unwrap_or_else(|| Value::Object(Default::default()));
@@ -230,7 +271,11 @@ impl Operation {
         }
     }
 
-    pub(crate) fn execute_local(self, jar: &mut cookies::CookieJar) -> io::Result<Reply> {
+    /// Execute an operation on the browser's cookie jar.
+    ///
+    /// # Errors
+    /// Reject invalid serialized cookie fields.
+    pub fn execute_local(self, jar: &mut cookies::CookieJar) -> io::Result<Reply> {
         Ok(match self {
             Self::All => Reply::All(jar.inspect().iter().map(CookieRow::from).collect()),
             Self::Set { cookies, single } => {
@@ -253,7 +298,11 @@ impl Operation {
 }
 
 impl Reply {
-    pub(crate) fn into_protocol(self) -> Result<CookieReply, CookieError> {
+    /// Convert a completed operation to a DevTools reply.
+    ///
+    /// # Errors
+    /// Reject an invalid cookie row from the store.
+    pub fn into_protocol(self) -> Result<CookieReply, CookieError> {
         Ok(match self {
             Self::All(rows) => CookieReply::Cookies(rows.into_iter().map(|row| CanonicalCookie::try_from(row).map(details))
                 .collect::<io::Result<_>>().map_err(|_| CookieError::StoreUnavailable)?),
@@ -263,7 +312,7 @@ impl Reply {
     }
 }
 
-pub(crate) fn details(cookie: CanonicalCookie) -> CookieDetails {
+fn details(cookie: CanonicalCookie) -> CookieDetails {
     let expiry = cookie.expiry.windows_epoch_micros();
     CookieDetails {
         name: cookie.name, value: cookie.value, domain: cookie.domain, path: cookie.path,
@@ -275,4 +324,39 @@ pub(crate) fn details(cookie: CanonicalCookie) -> CookieDetails {
         source_port: cookie.source_port,
         partition: cookie.partition_key.map(|key| (key.top_level_site, key.has_cross_site_ancestor)),
     }
+}
+
+/// Collect cookies for the requested URLs under the currently inspected page's partition.
+///
+/// # Errors
+/// Propagates errors from the cookie owner.
+pub async fn get(
+    page_url: &str, urls: &[String],
+    mut lookup: impl AsyncFnMut(&Url, Option<PartitionKey>) -> io::Result<Vec<CanonicalCookie>>,
+) -> io::Result<Vec<CookieDetails>> {
+    let page_site = Url::parse(page_url).ok().and_then(|url| net_policy::site::SchemefulSite::of_url(&url));
+    let mut unique = std::collections::BTreeMap::new();
+    for url in urls {
+        let Ok(parsed) = Url::parse(url) else { continue; };
+        let destination = net_policy::site::SchemefulSite::of_url(&parsed);
+        let partition = page_site.as_ref().map(|top| PartitionKey {
+            top_level_site: format!("{}://{}", top.scheme(), top.host()), has_cross_site_ancestor: destination.as_ref() != Some(top),
+        });
+        for cookie in lookup(&parsed, partition).await? {
+            let key = (cookie.name.clone(), cookie.domain.clone(), cookie.path.clone(), cookie.secure, cookie.partition_key.clone());
+            unique.insert(key, cookie);
+        }
+    }
+    Ok(unique.into_values().map(details).collect())
+}
+
+/// Read an inspected URL's cookies without updating their last access.
+pub fn lookup(jar: &mut cookies::CookieJar, url: &Url, partition: Option<PartitionKey>) -> Vec<CanonicalCookie> {
+    use cookies::{ContextType, CookieOptions, PartitionCollection};
+
+    let options = CookieOptions {
+        exclude_httponly: false, return_excluded_cookies: false, update_access_time: false, context: ContextType::SameSiteStrict,
+    };
+    let collection = partition.map_or(PartitionCollection::Empty, |key| PartitionCollection::One(Some(key)));
+    jar.cookie_list(url, &options, collection).0.into_iter().map(|(cookie, _)| cookie).collect()
 }

@@ -120,7 +120,7 @@ struct Browser {
 }
 
 impl Browser {
-    fn commit(&mut self, command: &NavigationCommand) -> Result<String, NavigationFailure> {
+    async fn commit(&mut self, command: &NavigationCommand) -> Result<String, NavigationFailure> {
         let frame = command.target_id();
         let existing = self.tabs.iter().position(|tab| tab.frame == frame);
         if self.tabs.len() >= MAX_PAGES && existing.is_none() { return Err(NavigationFailure::Failed("Page limit reached".into())); }
@@ -143,7 +143,7 @@ impl Browser {
                 return Err(NavigationFailure::Failed("Unsupported custom navigation headers".into()));
             }
             let mut nav = crate::network::Navigation::start(&self.events, frame, &loader);
-            let load = crate::network::document(&self.network, requested, &mut nav, || target.closed())
+            let load = crate::network::document(&self.network, requested, &mut nav, || target.closed()).await
                 .map_err(|e| e.to_string())?;
             observation = Some(nav);
             let url = load.url.as_str().to_owned();
@@ -192,9 +192,9 @@ impl Browser {
         Ok(loader)
     }
 
-    fn navigate(&mut self, mut command: NavigationCommand) -> Result<(), NavigationFailure> {
+    async fn navigate(&mut self, mut command: NavigationCommand) -> Result<(), NavigationFailure> {
         command.start();
-        let result = self.commit(&command).map_err(|reason| {
+        let result = self.commit(&command).await.map_err(|reason| {
             if command.stop_signal().requested() || command.target_lifetime().is_closed() {
                 NavigationFailure::Stopped
             } else {
@@ -215,7 +215,7 @@ impl Browser {
         let Some(PageCommand::Navigate(initial)) = self.requests.recv().await else {
             return Err(io::Error::other("missing startup page"));
         };
-        match self.navigate(initial) {
+        match self.navigate(initial).await {
             Ok(()) => {}
             Err(NavigationFailure::Stopped) => return Ok(()),
             Err(NavigationFailure::Failed(reason)) => return Err(io::Error::other(reason)),
@@ -227,7 +227,7 @@ impl Browser {
                 Event::Page(None) => return Ok(()),
                 Event::Page(Some(PageCommand::StopLoading(stop))) => { stop.respond(); }
                 Event::Page(Some(PageCommand::Navigate(command))) => {
-                    if let Err(NavigationFailure::Failed(reason)) = self.navigate(command) {
+                    if let Err(NavigationFailure::Failed(reason)) = self.navigate(command).await {
                         eprintln!("manganese: navigation failed: {reason}");
                     }
                 }
@@ -269,5 +269,7 @@ pub fn serve(port: u16) -> io::Result<()> {
         requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
         nodes: inspector::NodeIds::default(),
     };
-    smol::block_on(browser.run(&endpoint))
+    let cookies = endpoint.register_cookie_owner()?;
+    let network = browser.network.clone();
+    smol::block_on(smol::future::or(browser.run(&endpoint), network.serve(cookies)))
 }

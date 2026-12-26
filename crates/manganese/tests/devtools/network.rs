@@ -204,7 +204,12 @@ fn redirects_commit_final_origin_and_load_classic_script_and_style() {
     });
 }
 
-fn intercept(client: &mut Client, session: &str, url: &str, method: &str, mut params: serde_json::Value) -> serde_json::Value {
+fn intercept(client: &mut Client, session: &str, url: &str, method: &str, params: serde_json::Value) -> serde_json::Value {
+    intercept_with(client, session, url, method, params, |_| {})
+}
+
+fn intercept_with(client: &mut Client, session: &str, url: &str, method: &str, mut params: serde_json::Value,
+    on_pause: impl Fn(&mut Client)) -> serde_json::Value {
     let start = client.next;
     client.next += 2;
     client.send(&serde_json::to_vec(&json!({
@@ -229,6 +234,7 @@ fn intercept(client: &mut Client, session: &str, url: &str, method: &str, mut pa
             assert_eq!(Some(&paused["networkId"]), loader.as_ref());
             if method.starts_with("Fetch.") { params["requestId"] = paused["requestId"].clone(); }
             client.events.push(event);
+            on_pause(client);
             client.send(&serde_json::to_vec(&json!({
                 "id":start+1, "sessionId":session, "method":method, "params":params
             })).unwrap());

@@ -32,6 +32,7 @@ url = "=2.5.8"
 manganese-url = { path = "../url" }
 manganese-adblock = { path = "../adblock" }
 cookies = { path = "../cookies" }
+debugger-cookies = { path = "../debugger-cookies" }
 profile-cookies = { path = "../profile-cookies" }
 profile-downloads = { path = "../profile-downloads" }
 profile-history = { path = "../profile-history" }

@@ -217,10 +217,10 @@ async fn redirects(
     Err(io::Error::other("net::ERR_TOO_MANY_REDIRECTS"))
 }
 
-pub fn document(session: &Session, url: &str, navigation: &mut Navigation<'_>, closed: impl Fn() -> bool) -> io::Result<Load> {
+pub async fn document(session: &Session, url: &str, navigation: &mut Navigation<'_>, closed: impl Fn() -> bool) -> io::Result<Load> {
     let parsed = Url::parse(url).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "net::ERR_INVALID_URL"))?;
     let fetch = Fetch { kind: Kind::Document, source: None, session };
-    smol::block_on(load(parsed, fetch, Instant::now() + Duration::from_secs(15), closed, Some(navigation)))
+    load(parsed, fetch, Instant::now() + Duration::from_secs(15), closed, Some(navigation)).await
         .inspect_err(|error| navigation.failed(error))
 }
 

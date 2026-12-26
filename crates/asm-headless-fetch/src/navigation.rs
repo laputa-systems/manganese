@@ -79,29 +79,12 @@ impl TransportConfig {
 
 impl PageNetwork {
     async fn debugger_cookies(&self, page_url: &str, urls: &[String]) -> io::Result<Vec<devtools_endpoint::cookie_access::CookieDetails>> {
-        use cookies::{ContextType, CookieOptions, PartitionCollection};
-        let page_site = url::Url::parse(page_url).ok().and_then(|url| net_policy::site::SchemefulSite::of_url(&url));
-        let mut unique = std::collections::BTreeMap::new();
-        for url in urls {
-            let Ok(parsed) = url::Url::parse(url) else { continue; };
-            let destination = net_policy::site::SchemefulSite::of_url(&parsed);
-            let partition = page_site.as_ref().map(|top| profile_cookies::PartitionKey {
-                top_level_site: format!("{}://{}", top.scheme(), top.host()), has_cross_site_ancestor: destination.as_ref() != Some(top),
-            });
-            let cookies = match &self.transport {
-                Transport::Process(process) if process.uses_cookie_owner() => process.cookie_list(url, partition.clone()).await?,
-                _ => {
-                    let options = CookieOptions { exclude_httponly: false, return_excluded_cookies: false, update_access_time: false, context: ContextType::SameSiteStrict };
-                    let collection = partition.map_or(PartitionCollection::Empty, |key| PartitionCollection::One(Some(key)));
-                    self.cookies.borrow_mut().cookie_list(&parsed, &options, collection).0.into_iter().map(|(cookie, _)| cookie).collect()
-                }
-            };
-            for cookie in cookies {
-                let key = (cookie.name.clone(), cookie.domain.clone(), cookie.path.clone(), cookie.secure, cookie.partition_key.clone());
-                unique.insert(key, cookie);
+        debugger_cookies::get(page_url, urls, async |url, partition| {
+            match &self.transport {
+                Transport::Process(process) if process.uses_cookie_owner() => process.cookie_list(url.as_str(), partition).await,
+                _ => Ok(debugger_cookies::lookup(&mut self.cookies.borrow_mut(), url, partition)),
             }
-        }
-        Ok(unique.into_values().map(crate::debugger_cookies::details).collect())
+        }).await
     }
 
     async fn cookie_command(&self, command: &CookieCommand) -> Result<CookieReply, CookieError> {

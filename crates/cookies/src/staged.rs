@@ -183,22 +183,27 @@ impl StagedCookieJar {
     }
 }
 
-#[cfg(all(test, feature = "storage"))]
+#[cfg(test)]
 mod tests {
+    #[cfg(feature = "storage")]
     use std::path::PathBuf;
+    #[cfg(feature = "storage")]
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(feature = "storage")]
     use profile_cookies::{CookieStore, SessionCookies, StoreConfig};
 
     use super::{StagedCookieError, StagedCookieJar};
     use crate::store::CookieChange;
 
+    #[cfg(feature = "storage")]
     fn path() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         root.join(format!("staged-cookie-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))).join("Cookies")
     }
 
+    #[cfg(feature = "storage")]
     #[test]
     fn persistent_partitioned_cookie_is_visible_after_atomic_commit_and_reopen() {
         let path = path();
@@ -246,6 +251,7 @@ mod tests {
         assert!(matches!(owner.navigation_header("https://forms.test/"), Err(StagedCookieError::AwaitingPersistence)));
     }
 
+    #[cfg(feature = "storage")]
     #[test]
     fn failed_atomic_store_write_never_exposes_the_staged_cookie() {
         let path = path();
@@ -272,6 +278,7 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    #[cfg(feature = "storage")]
     #[test]
     fn a_commit_without_ack_invalidates_the_owner_and_reloads_the_commit() {
         let path = path();

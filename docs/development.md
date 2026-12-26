@@ -283,6 +283,19 @@ The native target builds the canonical cookie types and jar without
 the optional `storage` feature. Existing profile users retain the
 default disk store.
 
+DevTools and the browser use the same jar. `Network.getCookies` uses
+the inspected page by default or up to 64 URLs. It includes HttpOnly
+cookies, respects the partition and returns each matching cookie once.
+`Network.getAllCookies` and `Storage.getCookies` return the entire jar.
+Use `Network.setCookie`, `Network.setCookies`, `Network.deleteCookies`,
+`Network.clearBrowserCookies`, `Storage.setCookies` or
+`Storage.clearCookies` to edit it. Only the default browser context
+exists. Batches above 3000 cookies or 4 MiB are rejected.
+The browser can answer during a document interception pause. A resumed
+request selects cookies after that pause. Synchronous parser resource
+loads still occupy the page host. Script access to document cookies and
+persistent profiles remain open.
+
 The browser checks the [Fetch port list](https://fetch.spec.whatwg.org/#port-blocking),
 redirects, origin, response policy and type. It resolves a name and
 connects directly. A separate filtered process receives one connected

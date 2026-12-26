@@ -54,14 +54,17 @@ This is the single plan for this repository: all current and future work, and th
   now reach the hit-tested block and drain the page's queued jobs.
   Document loads, same-origin subresources and XHR share a bounded
   in-memory cookie jar across tabs. Each redirect selects again.
-  Continue with scrolling, HTTP/2 connection reuse, cookie APIs,
+  Network and Storage commands inspect and edit the same jar. Changes
+  made during a Fetch pause apply when the request resumes.
+  Continue with scrolling, HTTP/2 connection reuse, document cookies,
   persistent storage, cache, isolated worlds, command-line bindings,
   inline geometry and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
   completed the local menu journey in three release runs. It waited for
   readiness and clicked a block. It checked a delayed stock request,
-  both response bodies, live HTML, three distinct PNGs, nine other tabs,
+  both response bodies, path-scoped HttpOnly cookies, live HTML,
+  three distinct PNGs, nine other tabs,
   a blocked redirect, cancellation on replacement, cleanup and reconnect.
   Browser and page anonymous RSS totaled 9056 to 13056 KiB with one
   menu tab and 45448 to 51444 KiB with ten. Keep this passive crawler

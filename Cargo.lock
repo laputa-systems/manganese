@@ -249,6 +249,7 @@ dependencies = [
  "base64 0.22.1",
  "compositor",
  "cookies",
+ "debugger-cookies",
  "devtools-endpoint",
  "diagnostics",
  "event-source",
@@ -877,6 +878,20 @@ name = "debug-fn"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "24efe21bd9a78102d1225f10f0a41d9d5b43f4df7ae8235f39a9c79e4d476c1e"
+
+[[package]]
+name = "debugger-cookies"
+version = "0.1.0"
+dependencies = [
+ "cookies",
+ "devtools-endpoint",
+ "manganese-url",
+ "net-policy",
+ "profile-cookies",
+ "serde",
+ "serde_json_lenient",
+ "url",
+]
 
 [[package]]
 name = "der"
@@ -2853,6 +2868,7 @@ dependencies = [
  "base64 0.23.1",
  "cookies",
  "data-url",
+ "debugger-cookies",
  "devtools-endpoint",
  "font-match",
  "h2-client",

@@ -1,8 +1,11 @@
 use std::cell::RefCell;
+use std::fmt;
 use std::io;
 use std::rc::Rc;
 
 use cookies::CookieJar;
+use debugger_cookies::Operation;
+use devtools_endpoint::cookie_access::{CookieCommand, CookieError, CookieQueries, CookieReply};
 use http1::response_headers::HttpResponseHeaders;
 use url_parser::Url;
 
@@ -19,11 +22,55 @@ pub struct Document {
     pub(super) session: Session,
 }
 
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Document").field("scheme", &self.url.scheme()).finish_non_exhaustive()
+    }
+}
+
 impl Session {
     pub fn new() -> Self { Self(Rc::new(RefCell::new(CookieJar::in_memory()))) }
 
     pub fn bind(&self, url: Url) -> Document {
         Document { url, session: self.clone() }
+    }
+
+    pub async fn serve(&self, requests: CookieQueries) -> io::Result<()> {
+        while let Some(query) = requests.recv().await {
+            let result = smol::future::or(async {
+                query.wait_closed().await;
+                Err(CookieError::StoreUnavailable)
+            }, self.command(query.command())).await;
+            query.complete(result);
+            smol::future::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn command(&self, command: &CookieCommand) -> Result<CookieReply, CookieError> {
+        match command {
+            CookieCommand::Get { page_url, urls } => {
+                debugger_cookies::get(page_url, urls, async |url, partition| {
+                    Ok(debugger_cookies::lookup(&mut self.0.borrow_mut(), url, partition))
+                }).await.map(CookieReply::Cookies).map_err(|_| CookieError::StoreUnavailable)
+            }
+            CookieCommand::Manage { method, browser, message } => {
+                let operation = Operation::decode(*method, *browser, message)?;
+                if matches!(&operation, Operation::Set { cookies, .. } if cookies.len() > COOKIES_PER_SESSION) {
+                    return Err(CookieError::InvalidParameters("Too many cookies".into()));
+                }
+                let mut jar = self.0.borrow_mut();
+                let result = operation.execute_local(&mut jar).map_err(|_| CookieError::StoreUnavailable)?;
+                jar.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION);
+                result.into_protocol()
+            }
+        }
     }
 
     pub(super) fn header(&self, url: &Url) -> io::Result<String> {
@@ -51,6 +98,27 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_fields_obey_both_session_limits_across_requests() {
+        let session = Session::new();
+        let mut fields = String::from("HTTP/1.1 200 OK\r\n");
+        for i in 0..100 {
+            fields.push_str(&format!("Set-Cookie: c{i}=private\r\n"));
+        }
+        fields.push_str("\r\n");
+        let head = HttpResponseHeaders::try_to_create(fields.as_bytes()).unwrap();
+        let other = HttpResponseHeaders::try_to_create(fields.replace(": c", ": d").as_bytes()).unwrap();
+        for host in 0..17 {
+            let url = Url::parse(&format!("https://domain{host}.test/private")).unwrap();
+            session.receive(&url, &head).unwrap();
+            session.receive(&url, &other).unwrap();
+            assert_eq!(session.header(&url).unwrap().split("; ").count(), 180);
+            assert!(!format!("{:?}", session.bind(url)).contains("private"));
+        }
+        assert_eq!(session.0.borrow_mut().inspect().len(), 3000);
+        assert!(!format!("{session:?}").contains("private"));
+    }
 
     #[test]
     fn too_many_fields_cannot_partially_change_the_jar() {

@@ -2,7 +2,9 @@
 
 use std::io;
 use serde::{Deserialize, Serialize};
-use profile_cookies::{CanonicalCookie, ChromeTime, PartitionKey, Priority, SameSite, SourceScheme, SourceType};
+use profile_cookies::{CanonicalCookie, PartitionKey};
+
+pub(crate) use debugger_cookies::CookieRow;
 
 use crate::debugger_cookies;
 use super::{ClientMessage, ServerMessage, Socket, protocol};
@@ -16,20 +18,8 @@ pub(super) const MAX_STARTUP_ROWS: usize = 128;
 const MAX_PROFILE_ROWS: usize = 65_536;
 const MAX_PROFILE_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct CookieRow {
-    name: String, value: String, domain: String, path: String,
-    creation: i64, expiry: i64, access: i64, update: i64,
-    secure: bool, http_only: bool, same_site: i64, priority: i64,
-    partition: Option<(String, bool)>, scheme: i64, port: i32, source: i64,
-}
-
-impl CookieRow {
-    fn footprint(&self) -> Option<usize> {
-        self.name.len().checked_add(self.value.len())?.checked_add(self.domain.len())?.checked_add(self.path.len())?
-            .checked_add(self.partition.as_ref().map_or(0, |(site, _)| site.len()))?.checked_add(256)
-    }
-}
+const DELETE_BATCH: usize = 128;
+const SET_BATCH: usize = 32;
 
 pub(super) struct Bootstrap {
     expected_rows: usize, expected_bytes: usize, rows: usize, bytes: usize,
@@ -52,33 +42,6 @@ impl Bootstrap {
     pub(crate) fn finish(&self) -> io::Result<()> {
         if self.rows != self.expected_rows || self.bytes != self.expected_bytes { return Err(protocol("incomplete cookie startup")); }
         Ok(())
-    }
-}
-
-impl From<&CanonicalCookie> for CookieRow {
-    fn from(c: &CanonicalCookie) -> Self {
-        Self { name: c.name.clone(), value: c.value.clone(), domain: c.domain.clone(), path: c.path.clone(),
-            creation: c.creation.windows_epoch_micros(), expiry: c.expiry.windows_epoch_micros(),
-            access: c.last_access.windows_epoch_micros(), update: c.last_update.windows_epoch_micros(),
-            secure: c.secure, http_only: c.http_only, same_site: c.same_site.to_db(), priority: c.priority.to_db(),
-            partition: c.partition_key.as_ref().map(|p| (p.top_level_site.clone(), p.has_cross_site_ancestor)),
-            scheme: c.source_scheme.to_db(), port: c.source_port, source: c.source_type.to_db() }
-    }
-}
-
-impl TryFrom<CookieRow> for CanonicalCookie {
-    type Error = io::Error;
-    fn try_from(c: CookieRow) -> io::Result<Self> {
-        if !(-1..=2).contains(&c.same_site) || !(0..=2).contains(&c.scheme) || !(1..=3).contains(&c.source) {
-            return Err(protocol("invalid persisted cookie enum"));
-        }
-        Ok(Self { name: c.name, value: c.value, domain: c.domain, path: c.path,
-            creation: ChromeTime::from_windows_epoch_micros(c.creation), expiry: ChromeTime::from_windows_epoch_micros(c.expiry),
-            last_access: ChromeTime::from_windows_epoch_micros(c.access), last_update: ChromeTime::from_windows_epoch_micros(c.update),
-            secure: c.secure, http_only: c.http_only, same_site: SameSite::from_db(c.same_site),
-            priority: Priority::from_db(c.priority).ok_or_else(|| protocol("invalid cookie priority"))?,
-            partition_key: c.partition.map(|(top_level_site, has_cross_site_ancestor)| PartitionKey { top_level_site, has_cross_site_ancestor }),
-            source_scheme: SourceScheme::from_db(c.scheme), source_port: c.port, source_type: SourceType::from_db(c.source) })
     }
 }
 
@@ -475,7 +438,7 @@ impl Actor {
                     .collect::<io::Result<Vec<_>>>()?.into_iter().peekable();
                 let mut included = true;
                 while cookies.peek().is_some() {
-                    let batch = cookies.by_ref().take(debugger_cookies::SET_BATCH).collect();
+                    let batch = cookies.by_ref().take(SET_BATCH).collect();
                     let pending = self.jar.set_debugger_cookies(batch).map_err(io::Error::other)?;
                     included &= persist(socket, pending).await?;
                 }
@@ -490,9 +453,9 @@ impl Actor {
             }
             Operation::Delete(filter) => {
                 loop {
-                    let pending = self.jar.delete_matching(debugger_cookies::DELETE_BATCH,
+                    let pending = self.jar.delete_matching(DELETE_BATCH,
                         |cookie| filter.as_ref().is_none_or(|filter| filter.matches(cookie))).map_err(io::Error::other)?;
-                    if persist(socket, pending).await? < debugger_cookies::DELETE_BATCH { break; }
+                    if persist(socket, pending).await? < DELETE_BATCH { break; }
                 }
                 Reply::Done
             }
@@ -714,8 +677,9 @@ mod tests {
         let mut owner = cookies::StagedCookieJar::from_stored(Vec::new());
         let pending = owner.set_from_navigation("https://forms.test/", "part=one; Secure; Max-Age=3600").unwrap();
         let cookies::CookieChange::Add(cookie) = &pending.changes()[0] else { panic!("expected persistent cookie") };
-        let mut row = CookieRow::from(cookie);
-        row.value = "x".repeat(4_000);
+        let mut cookie = cookie.clone();
+        cookie.value = "x".repeat(4_000);
+        let row = CookieRow::from(&cookie);
         let size = row.footprint().unwrap();
         let total = size * 1_100;
         assert!(total > 4 * 1024 * 1024);
@@ -727,18 +691,5 @@ mod tests {
         assert!(bootstrap.accept(&chunk).is_err());
         assert!(Bootstrap::new(MAX_PROFILE_ROWS + 1, 0).is_err());
         assert!(Bootstrap::new(0, MAX_PROFILE_BYTES + 1).is_err());
-    }
-
-    #[test]
-    fn private_cookie_row_round_trips_partition_key_and_rejects_unknown_enums() {
-        let mut owner = cookies::StagedCookieJar::from_stored(Vec::new());
-        let pending = owner.set_from_navigation("https://forms.test/", "part=one; Secure; Partitioned; Max-Age=3600").unwrap();
-        let cookies::CookieChange::Add(cookie) = &pending.changes()[0] else { panic!("expected persistent cookie") };
-        let bytes = serde_json_lenient::to_vec(&CookieRow::from(cookie)).unwrap();
-        let row: CookieRow = serde_json_lenient::from_slice(&bytes).unwrap();
-        assert_eq!(CanonicalCookie::try_from(row).unwrap(), *cookie);
-        let mut row = CookieRow::from(cookie);
-        row.priority = 42;
-        assert!(CanonicalCookie::try_from(row).is_err());
     }
 }

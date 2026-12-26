@@ -166,6 +166,15 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         browser.sample(0)?;
         let first = open(&session, &server).await?;
         let expected = capture(&first, "open").await?;
+        let menu = first.command("Network.getCookies", json::from_str("{}")?).await?;
+        assert_eq!(json::to_string(field(&menu, "cookies")?), "[]");
+        let lookup = format!(r#"{{"urls":["{}"]}}"#, server.url("/stock?item=tea"));
+        let stock = first.command("Network.getCookies", json::from_str(&lookup)?).await?;
+        let Value::Array(cookies) = field(&stock, "cookies")? else { return Err("expected cookies".into()); };
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(text(field(&cookies[0], "name")?)?, "order");
+        assert_eq!(text(field(&cookies[0], "path")?)?, "/stock");
+        assert!(matches!(field(&cookies[0], "httpOnly")?, Value::Bool(true)));
         browser.sample(1)?;
         let mut tabs = vec![first];
         for _ in 1..10 {

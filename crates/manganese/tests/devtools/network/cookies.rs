@@ -122,3 +122,92 @@ fn only_accepted_interception_responses_can_set_cookies() {
     }, || navigate(&mut client, session, &url));
     client.close();
 }
+
+#[test]
+fn debugger_cookie_updates_during_a_pause_affect_the_resumed_request() {
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{origin}/app/home");
+    with_peer(move || {
+        let home = expect(&listener, "/app/home", &["login=paused"]);
+        reply(home, "200 OK\r\nContent-Type: text/html\r\nSet-Cookie: visit=here; Path=/app; HttpOnly; SameSite=Lax",
+            "<title>Home</title>");
+        let next = expect(&listener, "/app/next", &["visit=here"]);
+        reply(next, "200 OK\r\nContent-Type: text/html", "<title>Next</title>");
+        let last = expect(&listener, "/app/end", &[]);
+        reply(last, "200 OK\r\nContent-Type: text/html", "<title>End</title>");
+    }, || {
+        let mut client = Client::open();
+        let session = &client.initial();
+        client.call(session, "Network.enable", json!({}));
+        client.call(session, "Fetch.enable", json!({}));
+        let result = super::intercept_with(&mut client, session, &url, "Fetch.continueRequest", json!({}), |client| {
+            assert_eq!(client.call(session, "Network.setCookie", json!({
+                "url":url, "name":"login", "value":"paused", "path":"/"
+            })), json!({"success":true}));
+        });
+        assert!(result["loaderId"].is_string(), "{result}");
+        client.call(session, "Fetch.disable", json!({}));
+        let current = client.call(session, "Network.getCookies", json!({}));
+        assert_eq!(current["cookies"].as_array().unwrap().len(), 2);
+        let multiple = client.call(session, "Network.getCookies", json!({"urls":[url, url, origin]}));
+        assert_eq!(multiple, current);
+        let root = client.call(session, "Network.getCookies", json!({"urls":[origin]}));
+        assert_eq!(root["cookies"].as_array().unwrap().len(), 1);
+        assert_eq!(root["cookies"][0]["name"], "login");
+        client.call(session, "Network.deleteCookies", json!({"name":"login","url":url}));
+        let stored = client.call("", "Storage.getCookies", json!({}));
+        assert_eq!(stored["cookies"].as_array().unwrap().len(), 1);
+        let visit = &stored["cookies"][0];
+        assert_eq!(visit["name"], "visit");
+        assert_eq!(visit["value"], "here");
+        assert_eq!(visit["path"], "/app");
+        assert_eq!(visit["sameSite"], "Lax");
+        assert_eq!(visit["httpOnly"], true);
+        assert_eq!(visit["session"], true);
+        let created = client.call("", "Target.createTarget", json!({"url":"about:blank"}));
+        let second = &client.attach(&created["targetId"]);
+        assert_eq!(client.call(second, "Network.getAllCookies", json!({})), stored);
+        navigate(&mut client, second, &format!("{origin}/app/next"));
+        client.call("", "Storage.clearCookies", json!({}));
+        navigate(&mut client, session, &format!("{origin}/app/end"));
+        client.close();
+    });
+}
+
+#[test]
+fn debugger_rejects_invalid_cookie_batches_and_contexts_before_writing() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    let good = json!({"name":"user","value":"one","url":"https://app.example.test/"});
+    for (target, method, params) in [
+        ("", "Storage.setCookies", json!({"cookies":[good,{"name":"bad","value":"x"}]})),
+        (session, "Network.setCookies", json!({"cookies":[good,{"name":17,"value":"y"}]})),
+        ("", "Storage.setCookies", json!({"cookies":[good],"browserContextId":"missing"})),
+        (session, "Storage.getCookies", json!({"browserContextId":"missing"})),
+        (session, "Network.setCookie", json!({"name":"bad","value":"x","url":"file:///path"})),
+        (session, "Network.setCookies", json!({"cookies":vec![good.clone(); 3001]})),
+    ] {
+        let error = client.request(target, method, params);
+        assert_eq!(error["error"]["code"], -32602, "{method}: {error}");
+        assert_eq!(client.call("", "Storage.getCookies", json!({})), json!({"cookies":[]}));
+    }
+    client.call("", "Storage.setCookies", json!({"cookies":[good]}));
+    client.call(session, "Network.setCookies", json!({"cookies":[
+        {"name":"shared","value":"yes","domain":".example.test","path":"/","secure":true},
+        {"name":"isolated","value":"opaque","url":"https://app.example.test/",
+            "partitionKey":{"topLevelSite":"https://elsewhere.test","hasCrossSiteAncestor":true}}
+    ]}));
+    let all = client.call(session, "Network.getAllCookies", json!({}));
+    assert_eq!(all["cookies"].as_array().unwrap().len(), 3);
+    assert!(all["cookies"].as_array().unwrap().iter().any(|c| c["name"] == "isolated" &&
+        c["partitionKey"] == json!({"topLevelSite":"https://elsewhere.test","hasCrossSiteAncestor":true})));
+    for (url, count) in [("https://app.example.test/",2), ("https://other.example.test/",1),
+        ("http://app.example.test/",0), ("https://example.test.invalid/",0)] {
+        let found = client.call(session, "Network.getCookies", json!({"urls":[url]}));
+        assert_eq!(found["cookies"].as_array().unwrap().len(), count, "{url}: {found}");
+    }
+    client.call(session, "Network.clearBrowserCookies", json!({}));
+    assert_eq!(client.call("", "Storage.getCookies", json!({})), json!({"cookies":[]}));
+    client.close();
+}
