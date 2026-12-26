@@ -27,6 +27,28 @@ The program validates all filenames before emitting rows. Use
 
 ## Reading the reports
 
+* The [tokenizer tests](https://github.com/html5lib/html5lib-tests/tree/c5495c539ca8a79c3c5107f5f14010bcff9a35d5/tokenizer)
+  contain 6,820 cases, expanded into 7,046 runs by initial state.
+  Compare coalesced characters, comments, doctypes and tags, including
+  attributes and the self-closing flag. The four XML coercion cases
+  are separate. Four non-scalar inputs remain visible but fall outside
+  the common UTF-8 interface. The report scores emitted tokens only.
+  It does not score error codes or locations.
+* The test reads the private token module and entity table from the
+  exact Vanadium Git revision in the manifest. It exercises the Data
+  state. The other five states have no standalone entry point there.
+  A Vanadium start tag discards its self-closing bit, so such outputs
+  miss when the fixture expects the flag. Ladybird and html5ever
+  accept all six states. When a fixture specifies the last start tag,
+  seed Ladybird by consuming that tag before switching states. For
+  html5ever use the corresponding tokenizer option.
+* Of the 7,046 runs, Vanadium matched 5,707, differed on 62 and could
+  not run 1,273, in addition to the four non-scalar inputs. Ladybird
+  matched 7,014 and html5ever matched 7,013. Neither lost a Vanadium
+  match. Both miss the 28 processing instruction cases. Only html5ever
+  differs on the empty input in the CDATA section state. The token
+  comparison alone gives little reason to favor one donor over the
+  other. Live tree behavior and integration cost matter more.
 * Each WPT tree construction row has a file and one-based case index.
   A fragment needs a context node. An explicit scripting mode needs
   its own driver. Both stay visible as separate, ungraded rows. Other

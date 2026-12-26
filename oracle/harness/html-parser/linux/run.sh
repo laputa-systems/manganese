@@ -7,19 +7,25 @@ set -eu
 machine=$(hostname)
 test "$machine" = threadripper
 out=$(mktemp -d "$TMPDIR/parser.XXXXXXXX")
-short="$HOME/.s/mhp-$$"
+private=
 job=
 cleanup() {
     cleanup_rc=0
-    if [ -L "$short" ]; then
-        if destination=$(readlink "$short"); then
-            if [ "$destination" = "$out" ]; then unlink "$short" || cleanup_rc=$?; fi
-        else
-            cleanup_rc=$?
-        fi
+    if [ -n "$private" ]; then
+        rm -f "$private/run" || cleanup_rc=1
+        rmdir "$private" || cleanup_rc=1
     fi
-    rm -rf "$out" || cleanup_rc=$?
+    rm -rf "$out" || cleanup_rc=1
     return "$cleanup_rc"
+}
+finish() {
+    trap - EXIT
+    result=$1
+    if ! cleanup; then
+        printf '%s\n' 'Parser probe cleanup failed.' >&2
+        if [ "$result" -eq 0 ]; then result=1; fi
+    fi
+    exit "$result"
 }
 interrupt() {
     trap - HUP INT TERM EXIT
@@ -36,7 +42,7 @@ interrupt() {
     cleanup || printf '%s\n' 'Parser probe cleanup failed.' >&2
     kill -s "$1" "$$"
 }
-trap cleanup EXIT
+trap 'finish "$?"' EXIT
 trap 'interrupt HUP' HUP
 trap 'interrupt INT' INT
 trap 'interrupt TERM' TERM
@@ -61,6 +67,21 @@ export RUSTC_WRAPPER="$PWD/rustc-probe"
 run_phase cargo build --locked
 run_phase cargo test --locked --offline --test cli
 run_phase cargo build --locked --offline --release
+run_phase sh linux/tokenizer.sh
+run_phase cargo test --locked --offline --test tokenizer -- --show-output >"$out/debug.tokens"
+run_phase cargo test --locked --offline --release --test tokenizer -- --show-output >"$out/release.tokens"
+for mode in debug release; do
+    grep '^{' "$out/$mode.tokens" >"$out/$mode.json"
+done
+cmp "$out/debug.json" "$out/release.json"
+sha256sum <"$out/release.json"
+jaq -e '
+    def tally(i): map(.[i]) | group_by(.) | map({(.[0]): length}) | add;
+    def lost(i): [to_entries[] | select(.value[0]=="match" and .value[i]!="match") | .key];
+    select(length == 7046)
+    | {cases:length, vanadium:tally(0), ladybird:tally(1), html5ever:tally(2),
+       lost_ladybird:lost(1), lost_html5ever:lost(2)}
+' "$out/release.json"
 
 set -- "$WPT_ROOT/$resources/"*.dat
 test "$#" -eq 62
@@ -89,6 +110,7 @@ jaq -s --from tsv '
 ' "$out/release.tsv"
 
 mkdir -p "$HOME/.s"
-ln -s "$out" "$short"
-export TMPDIR="$short"
+private=$(mktemp -d "$HOME/.s/mhp-XXXXXXXX")
+ln -s "$out" "$private/run"
+export TMPDIR="$private/run"
 run_phase timeout -k 5 180 unshare -Urnp --mount-proc --kill-child python3 -B compare.py "$CARGO_TARGET_DIR/release/parser-probe"
