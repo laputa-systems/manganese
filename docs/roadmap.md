@@ -444,7 +444,25 @@ Decision 18 retires the Blink and V8 rewrite work, including bridge deletion. M8
 
 ## Campaign: native engine
 
-**Scope accepted 2026-12-25.** The owner settled the decisions below and authorized H1. S1 and H2 come next and stop for the owner; no engine code or heavy compile is authorized. The frozen requirements, the appliance contract and decisions 1 to 23 still describe the paused appliance campaign. They do not bind this one, and requirements version 4 will say so.
+**Scope accepted 2026-12-25.** The owner settled the decisions below and authorized H1 and H2, which are done. H2 waits for the owner's acceptance; no engine code is authorized before that. The frozen requirements, the appliance contract and decisions 1 to 23 still describe the paused appliance campaign. They do not bind this one, and requirements version 4 will say so.
+
+### Resume
+
+Everything needed is on Threadripper. The owner's Mac is for reading and small edits only.
+
+| What | Where on `josh@threadripper` |
+|---|---|
+| This repository | `~/repos/laputa-systems/manganese`, on `main` |
+| The engine | `~/repos/laputa-systems/vanadium`, with the pinned V8 and test262 sources in `.work/src` |
+| Consumers | `~/repos/extensions`, `~/repos/shadowdriver`, `~/repos/laputa-systems/laputa` |
+| Hydrogen, the oracle | `scripts/artifact`; see [Oracle](oracle.md) |
+
+1. Read this section, then the engine's `docs/roadmap.md` and `docs/architecture.md`.
+2. Check the host with `uptime` and `cpu-slot status`. Other projects share it. Put every build in `agent-admit --memory-max SIZE -- cpu-slot run --cpus N -- ...`; all agents share 24 processors and 32 GB.
+3. Run `make check` in both repositories.
+4. Continue with the first unfinished step of [Sequence](#sequence-1). Update its row and **Status** in the same change that finishes it.
+
+Leave alone what belongs to the paused appliance campaign: the worktrees `webgl2-s1` and `webgl2-review`, the `lane/*` branches, the stash, and the private engine archive named in Status.
 
 ### Goal
 
@@ -577,7 +595,7 @@ Sections A, B, T and U describe method and build. They are rewritten with the ne
 
 - **No system access.** Engine crates get bytes and give messages. A lint rejects files, network, processes, threads, clock and environment in them; only the embedder has those.
 - **One typed protocol.** One module lists every message between a page and the browser process. It is part of the H2 contract and exists before parallel work starts. The browser side treats each message as hostile, and enforces origins, CORS, cookies and storage by what it knows itself.
-- **Sealed page processes.** One per document, plus workers and cross-site frames. While there is no compiler, the sandbox refuses executable memory.
+- **Sealed page processes.** Each is locked to one origin. Frames of other origins, shared workers and service workers have their own. While there is no compiler, the sandbox refuses executable memory.
 - **References.** JavaScript follows V8's source. DOM, CSS and layout follow the standards, with Hydrogen's behavior deciding where they leave room. The V8 file ledger shows progress; passing cases define done.
 - **Browser interface.** The engine draws it as a local page in its own sandboxed process, once it can.
 - **Reuse.** Manganese's landed network, TLS, font, image, media and storage crates are the starting point for everything outside the engine.
@@ -614,16 +632,26 @@ Live sites change, so journeys gate a release and never score a worker.
 
 ### Sequence
 
-The engine's steps, build loop and pilot rule are in the roadmap of `vanadium`, and its worker and coordinator pages describe the hillclimb. This table holds the product's steps.
+| Step | Result | Needs | Stops for owner |
+|---|---|---|---|
+| H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | | Done 2026-12-25 |
+| H2 | Architecture contract for the whole engine, reviewed by a second strong agent | H1 | Written 2026-12-26, to be accepted |
+| S1 | A CDP trace of the extension and Shadowdriver suites on Hydrogen. The requirement map checked against it. The sites that use WebAuthn. Requirements version 4 | | Yes |
+| H3 | The engine's core runs scripts and test262's helper files, within the build limits | H2 | |
+| H4 | A pilot of four worker lanes on 12 builtin units | H3 | Yes |
+| H5, H6 | All admitted test262 cases and mjsunit; then Intl and Wasm | H4 | At milestones |
+| W1 | A web harness like H1's: web-platform-tests pinned, run on Hydrogen, and the passing cases of the kept surface frozen as the target. Units and owned paths for the `web-*` crates. A shell that loads one page without a browser and answers with DOM, layout and pixels | S1 | |
+| D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1 | At the first page |
+| P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page | |
+| P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 | |
+| P3 | Desktop: Wayland window, browser interface, input, sound and video, downloads, profile, and [passkeys](#passkeys), whose trial with real phones can start at any time | P1 | Phone trial |
+| P4 | Speed and memory on the desktop journeys, against Hydrogen. This decides whether a compiler is needed | P2, P3 | If a compiler is needed |
+| R1 | All five completion suites pass on one frozen build. An independent security review of the sandbox, the protocol and `js-heap` | P4 | |
+| R2 | Laputa ships it: its browser proof, kernel options and packages change, and Hydrogen stays installable | R1 | Yes: release |
 
-| Step | Result | Stops for owner |
-|---|---|---|
-| H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | Done 2026-12-25 |
-| S1 | Record a CDP trace of the extension and Shadowdriver suites on the existing Hydrogen. Check the requirement map against it, list the sites where WebAuthn is used, and draft requirements version 4 | Yes |
-| H2 | Architecture contract for the whole engine: values, heap, rooting, exceptions, builtin calls, how the DOM shares the heap, crate borders, embedder interface and page protocol. A second strong agent reviews it | Yes |
-| H3 to H6 | JavaScript, then Intl and Wasm | After H2 and the pilot |
-| D1 | HTML, DOM, CSS, layout and painting, as tracks of their own beside JavaScript once H2 fixes the borders between them | After H2 |
-| P1 | The browser around the engine: profile, network, WebAuthn, extensions, CDP and interface, graded by the completion suites | Yes |
+S1, W1 and the passkey trial do not wait for the engine, so they fill gaps while H3 runs. H2 already fixes the borders between the crates, so later steps add units, not new structure.
+
+H3 to H6 are described in the engine's roadmap, the build loop and the pilot's pass mark too. P1 to P4 and W1 are a first division, made on 2026-12-26. Split them into units when their turn comes.
 
 **Stop the campaign** if H3 cannot reach the engine roadmap's build limits after one change of layout, or if the pilot fails twice.
 
