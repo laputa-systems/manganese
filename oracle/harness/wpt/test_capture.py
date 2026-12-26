@@ -1,18 +1,22 @@
+import base64
 import hashlib
 from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
+import zlib
 
-from capture import REPORT, Status, document, documents, encode, frame, replay, results, run_interruptible, serve, verify_browser
+from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, verify_browser
 from references import Pair, Relation, encode_pairs, inventory, pair
+from resources import resource
 
 ROOT = Path(__file__).resolve().parent
 
@@ -85,12 +89,15 @@ class CaptureTest(unittest.TestCase):
 
     def test_navigation_errors_report_the_document_and_stop(self):
         client = Mock()
-        client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {'errorText': 'failed'}]
+        client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {'errorText': 'failed'}, {}]
+        client.wait_event.return_value = {'sessionId': 'p'}
         process = Mock()
         with patch('capture.start', return_value=(process, client)):
             with self.assertRaisesRegex(RuntimeError, 'first profile, a.html: could not navigate'):
                 replay(Path(), Path('first'), 'http://localhost', ['a.html', 'b.html'], document)
         client.evaluate.assert_not_called()
+        client.send.assert_called_with('Target.closeTarget', {'targetId': 'a'})
+        client.wait_event.assert_called_once_with('Target.detachedFromTarget', timeout=10)
         client.close.assert_called_once()
 
     def test_waits_for_matching_load_and_detachment(self):
@@ -162,10 +169,10 @@ class CaptureTest(unittest.TestCase):
             decisions.write_text('require\ta.html\tb\ndefer\ta.html\tc\n')
             digest = hashlib.sha256(report.encode()).hexdigest()
             with self.assertRaisesRegex(ValueError, 'only a recorded result'):
-                encode('pin', 'browser', cases, cases, None, decisions=decisions)
+                encode('pin', 'browser', cases, cases, None, decisions=decisions.read_text())
             with self.assertRaisesRegex(ValueError, 'changed'):
-                encode('pin', 'other', cases, cases, digest, decisions=decisions)
-            lines = encode('pin', 'browser', cases, cases, digest, decisions=decisions).splitlines()
+                encode('pin', 'other', cases, cases, digest, decisions=decisions.read_text())
+            lines = encode('pin', 'browser', cases, cases, digest, decisions=decisions.read_text()).splitlines()
             self.assertEqual(lines, [f'wpt-v1\tpin\tbrowser\t{digest}', 'a.html\thydrogen\t00610009000ad83dde00',
                                      'a.html\tstandard\t0062', 'a.html\tobserve\t0063', 'a.html\tobserve\t0064',
                                      'a.html\tobserve\t0065', 'a.html\thydrogen\td800'])
@@ -173,7 +180,7 @@ class CaptureTest(unittest.TestCase):
                          'require\ta.html\tb\ndefer\ta.html\tb', 'require\ta.html\ta', 'require\tother\tc'):
                 decisions.write_text(line)
                 with self.subTest(line=line), self.assertRaises(ValueError):
-                    encode('pin', 'browser', cases, cases, digest, decisions=decisions)
+                    encode('pin', 'browser', cases, cases, digest, decisions=decisions.read_text())
 
     def test_reference_inventory_keeps_single_static_local_edges(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -232,15 +239,54 @@ class CaptureTest(unittest.TestCase):
             decisions = Path(scratch) / 'standard.tsv'
             decisions.write_text('require\tc.html\ndefer\td.html\n')
             with self.assertRaisesRegex(ValueError, 'only recorded'):
-                encode_pairs('pin', 'browser', pairs, pixels, pixels, None, decisions=decisions)
-            rows = encode_pairs('pin', 'browser', pairs, pixels, pixels, digest, decisions=decisions).splitlines()
+                encode_pairs('pin', 'browser', pairs, pixels, pixels, None, decisions=decisions.read_text())
+            rows = encode_pairs('pin', 'browser', pairs, pixels, pixels, digest, decisions=decisions.read_text()).splitlines()
             self.assertEqual(rows, [f'wpt-ref-v1\tpin\tbrowser\t{digest}', 'a.html\thydrogen\tmatch\tr.html',
                                     'b.html\thydrogen\tmismatch\tr.html', 'c.html\tstandard\tmatch\tr.html',
                                     'd.html\tobserve\tmismatch\tr.html'])
             for bad in ('require\ta.html', 'defer\tmissing.html', 'wrong\td.html', 'defer\td.html\nrequire\td.html'):
                 decisions.write_text(bad)
                 with self.subTest(row=bad), self.assertRaises(ValueError):
-                    encode_pairs('pin', 'browser', pairs, pixels, pixels, digest, decisions=decisions)
+                    encode_pairs('pin', 'browser', pairs, pixels, pixels, digest, decisions=decisions.read_text())
+
+    def test_reviewed_decisions_are_pinned_with_each_selection(self):
+        for name, table in [('references.txt', 'standard-refs.tsv'), ('static.txt', 'standard.tsv')]:
+            selection = ROOT / name
+            rows = ROOT / table
+            paths, _, verified = recorded(selection, rows)
+            self.assertTrue(paths)
+            self.assertEqual(verified.encode(), rows.read_bytes())
+            with tempfile.TemporaryDirectory() as scratch:
+                changed = Path(scratch) / table
+                changed.write_bytes(b''.join(rows.read_bytes().splitlines(keepends=True)[1:]))
+                with self.assertRaisesRegex(ValueError, 'decisions changed'):
+                    recorded(selection, changed)
+
+    def test_reference_capture_completes_and_closes_after_decode_error(self):
+        def chunk(name: bytes, data: bytes) -> bytes:
+            return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
+
+        pixels = b'\xff' * (800 * 600 * 4)
+        header = struct.pack('>IIBBBBB', 800, 600, 8, 6, 0, 0, 0)
+        rows = (b'\0' + b'\xff' * 3200) * 600
+        png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(rows))
+               + chunk(b'IEND', b''))
+        digest = hashlib.sha256(pixels).hexdigest()
+        screenshot = {'data': base64.b64encode(png).decode('ascii')}
+        for decode in (digest, RuntimeError('image decode failed')):
+            client = Mock()
+            client.events = []
+            client.send.side_effect = [{'targetId': 't'}, {'sessionId': 'p'}, {}, {}, {}, {'loaderId': 'l'},
+                                       screenshot, {}]
+            client.wait_event.side_effect = [{'name': 'load', 'loaderId': 'l'}, {'sessionId': 'p'}]
+            client.evaluate.side_effect = [True, decode]
+            if isinstance(decode, str):
+                self.assertEqual(frame(client, 'http://localhost/a.html'), digest)
+            else:
+                with self.assertRaisesRegex(RuntimeError, 'image decode failed'):
+                    frame(client, 'http://localhost/a.html')
+            client.send.assert_called_with('Target.closeTarget', {'targetId': 't'})
+            client.wait_event.assert_called_with('Target.detachedFromTarget', timeout=10)
 
     def test_reference_capture_rejects_failed_readiness_png_or_pixel_decode(self):
         with patch('capture.visit') as visit:
@@ -278,6 +324,49 @@ class CaptureTest(unittest.TestCase):
                     self.assertEqual(response.read(), REPORT)
                 finally:
                     client.close()
+
+    def test_font_headers_and_media_types(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = Path(scratch)
+            for name, mime in [('sound.mp3', 'audio/mpeg'), ('clip.mp4', 'video/mp4'), ('clip.webm', 'video/webm')]:
+                (tree / name).write_bytes(b'contents')
+                self.assertEqual(resource(tree, name), ({'content-type': mime}, b'contents'))
+            (tree / 'font.woff').write_bytes(b'font')
+            sidecar = tree / 'font.woff.headers'
+            sidecar.write_text('Access-Control-Allow-Origin: *\nTiming-Allow-Origin: *\n')
+            self.assertEqual(resource(tree, 'font.woff'),
+                             ({'content-type': 'font/woff', 'access-control-allow-origin': '*',
+                               'timing-allow-origin': '*'}, b'font'))
+            for field in ('Access-Control-Allow-Origin', 'Timing-Allow-Origin'):
+                for lines in (f'{field}: *\n{field}: *\n', f'{field}: https://example.test\n'):
+                    sidecar.write_text(lines)
+                    self.assertIsNone(resource(tree, 'font.woff'))
+
+    def test_file_reads_keep_the_directory_open_across_replacement(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tree = root / 'tree'
+            parent = tree / 'css'
+            parent.mkdir(parents=True)
+            (parent / 'test.html').write_bytes(b'inside')
+            (root / 'test.html').write_bytes(b'outside')
+            opened = os.open
+
+            def swap(name, flags, **kwargs):
+                if name == 'test.html':
+                    parent.rename(tree / 'saved')
+                    parent.symlink_to(root)
+                return opened(name, flags, **kwargs)
+
+            with patch('resources.os.open', side_effect=swap):
+                self.assertEqual(resource(tree, 'css/test.html'), ({'content-type': 'text/html'}, b'inside'))
+            self.assertIsNone(resource(tree, 'css/test.html'))
+            self.assertIsNone(pair(tree, 'css/test.html'))
+            with self.assertRaises(ValueError):
+                inventory(tree, ['css/test.html'])
+            os.mkfifo(tree / 'pipe.html')
+            self.assertIsNone(resource(tree, 'pipe.html'))
+            self.assertIsNone(pair(tree, 'pipe.html'))
 
     def test_missing_resources_invalidate_run_and_symlinks_cannot_escape_tree(self):
         with tempfile.TemporaryDirectory() as scratch:

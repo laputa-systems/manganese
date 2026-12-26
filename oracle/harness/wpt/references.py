@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+from resources import InvalidPath, directory, html_files, read_at
+
 
 class Decision(StrEnum):
     REQUIRE = 'require'
@@ -65,12 +67,13 @@ def local(path: str) -> bool:
 
 
 def scan(tree: Path, path: str) -> Links | None:
-    file = tree / path
-    if not local(path) or file.resolve() != file or not file.is_file():
+    if not local(path):
         return None
+    *parts, name = path.split('/')
     try:
-        source = file.read_text(encoding='utf-8')
-    except UnicodeDecodeError:
+        with directory(tree, parts) as fd:
+            source = read_at(fd, name).decode('utf-8')
+    except (FileNotFoundError, NotADirectoryError, InvalidPath, UnicodeDecodeError):
         return None
     if '@keyframes' in source.lower():
         return None
@@ -101,16 +104,16 @@ def inventory(tree: Path, inputs: list[str]) -> list[Pair]:
             if pairs.pop(entry[1:], None) is None:
                 raise ValueError(f'unmatched reference exclusion: {entry}')
             continue
-        source = tree / entry
-        if not source.is_relative_to(tree) or source.resolve() != source or source.relative_to(tree).as_posix() != entry:
-            raise ValueError(f'expected a relative WPT path: {entry}')
-        if source.is_dir():
-            if not entry.startswith('css/') or not local(entry + '/test.html'):
-                raise ValueError(f'expected a CSS directory: {entry}')
-            found = [p for file in source.rglob('*.html') if (p := pair(tree, file.relative_to(tree).as_posix()))]
-        else:
+        if local(entry):
             selected = pair(tree, entry)
             found = [selected] if selected is not None else []
+        else:
+            if not entry.startswith('css/') or not local(entry + '/test.html'):
+                raise ValueError(f'expected a CSS directory: {entry}')
+            try:
+                found = [p for path in html_files(tree, entry) if (p := pair(tree, path))]
+            except (FileNotFoundError, NotADirectoryError) as error:
+                raise ValueError(f'expected a CSS directory: {entry}') from error
         if not found:
             raise ValueError(f'no static reference pair for {entry}')
         for item in found:
@@ -129,10 +132,10 @@ def verdicts(pairs: list[Pair], images: dict[str, str]) -> dict[str, bool]:
     return {p.path: (images[p.path] == images[p.reference]) == (p.relation is Relation.MATCH) for p in pairs}
 
 
-def standard_pairs(results: dict[str, bool], decisions: Path) -> set[str]:
+def standard_pairs(results: dict[str, bool], decisions: str) -> set[str]:
     required: set[str] = set()
     seen: set[str] = set()
-    for row in decisions.read_text(encoding='utf-8').splitlines():
+    for row in decisions.splitlines():
         decision, path = row.split('\t')
         if path in seen or results.get(path) is not False:
             raise ValueError(f'invalid standard decision for {path}')
@@ -143,7 +146,7 @@ def standard_pairs(results: dict[str, bool], decisions: Path) -> set[str]:
 
 
 def encode_pairs(pin: str, browser: str, pairs: list[Pair], first: dict[str, str], second: dict[str, str],
-                 expected: str | None, *, decisions: Path | None = None) -> str:
+                 expected: str | None, *, decisions: str | None = None) -> str:
     results = verdicts(pairs, first)
     repeat = verdicts(pairs, second)
     if results != repeat:

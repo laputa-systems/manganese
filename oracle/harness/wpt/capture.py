@@ -7,7 +7,6 @@ from contextlib import contextmanager
 import csv
 from enum import IntEnum
 import hashlib
-from http.client import parse_headers
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -20,10 +19,10 @@ import sys
 import tempfile
 from threading import Thread
 import time
-from typing import TypeVar
 from urllib.parse import unquote, urlsplit
 
 from references import Basis, Decision, encode_pairs, inventory
+from resources import resource
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
@@ -42,11 +41,6 @@ window.__wptResult = new Promise(resolve => {
     }));
 });
 """
-TYPES = {'.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css',
-         '.ttf': 'font/ttf', '.woff': 'font/woff', '.woff2': 'font/woff2',
-         '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
-         '.xml': 'application/xml', '.xhtml': 'application/xhtml+xml', '.svg': 'image/svg+xml'}
-
 
 class Status(IntEnum):
     PASS = 0
@@ -91,34 +85,6 @@ def verify_browser(browser: Path) -> str:
     return digests['chrome']
 
 
-def headers(file: Path) -> dict[str, str] | None:
-    if file.suffix not in TYPES or '.sub.' in file.name:
-        return None
-    result = {'content-type': TYPES[file.suffix]}
-    for base in (file.with_name('__dir__'), file):
-        dynamic = Path(str(base) + '.sub.headers')
-        if dynamic.is_symlink() or dynamic.exists():
-            return None
-        sidecar = Path(str(base) + '.headers')
-        if sidecar.is_symlink() or (sidecar.exists() and not sidecar.is_file()):
-            return None
-        if sidecar.is_file():
-            with sidecar.open('rb') as stream:
-                fields = parse_headers(stream)
-                if fields.defects or stream.read(1):
-                    return None
-            for key, value in fields.items():
-                name = key.lower()
-                if name in ('access-control-allow-origin', 'timing-allow-origin') and value == '*':
-                    if len(fields.get_all(key)) != 1:
-                        return None
-                elif (name not in ('cache-control', 'content-type', 'content-security-policy')
-                        or len(fields.get_all(key)) != 1 or not value.isprintable() or '{{' in value):
-                    return None
-                result[name] = value
-    return result
-
-
 @contextmanager
 def serve(tree: Path) -> Iterator[str]:
     missing: SimpleQueue[str] = SimpleQueue()
@@ -126,17 +92,18 @@ def serve(tree: Path) -> Iterator[str]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             path = unquote(urlsplit(self.path).path)
-            file = (tree / path.lstrip('/')).resolve()
             if path == '/favicon.ico':
                 self.send_response(204)
                 self.end_headers()
                 return
-            fields = headers(file) if file.is_relative_to(tree) else None
-            if fields is None or not file.is_file():
+            response = resource(tree, path.removeprefix('/'))
+            if response is None:
                 missing.put(path)
                 self.send_error(404)
                 return
-            data = REPORT if path == '/resources/testharnessreport.js' else file.read_bytes()
+            fields, data = response
+            if path == '/resources/testharnessreport.js':
+                data = REPORT
             self.send_response(200)
             for key, value in fields.items():
                 self.send_header(key, value)
@@ -181,27 +148,40 @@ def results(report: object) -> Cases:
 @contextmanager
 def visit(client: Cdp, url: str, *, fixed_viewport: bool) -> Iterator[str]:
     target = client.send('Target.createTarget', {'url': 'about:blank'})['targetId']
-    page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
-    if not isinstance(page, str) or not page:
-        raise RuntimeError('missing page session')
-    client.send('Page.enable', session=page)
-    client.send('Page.setLifecycleEventsEnabled', {'enabled': True}, session=page)
-    if fixed_viewport:
-        client.send('Emulation.setDeviceMetricsOverride',
-                    {'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False}, session=page)
-    reply = client.send('Page.navigate', {'url': url}, session=page)
-    if reply.get('errorText') or not reply.get('loaderId'):
-        raise RuntimeError(f'could not navigate: {reply}')
-    deadline = time.monotonic() + 15
-    while True:
-        event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
-        if event.get('loaderId') == reply['loaderId'] and event.get('name') == 'load':
-            break
-    yield page
-    client.send('Target.closeTarget', {'targetId': target})
-    detached = client.wait_event('Target.detachedFromTarget', timeout=10)
-    if detached.get('sessionId') != page:
-        raise RuntimeError('unexpected page session detached')
+    page = None
+    failure = None
+    try:
+        page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+        if not isinstance(page, str) or not page:
+            raise RuntimeError('missing page session')
+        client.send('Page.enable', session=page)
+        client.send('Page.setLifecycleEventsEnabled', {'enabled': True}, session=page)
+        if fixed_viewport:
+            client.send('Emulation.setDeviceMetricsOverride',
+                        {'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False}, session=page)
+        reply = client.send('Page.navigate', {'url': url}, session=page)
+        if reply.get('errorText') or not reply.get('loaderId'):
+            raise RuntimeError(f'could not navigate: {reply}')
+        deadline = time.monotonic() + 15
+        while True:
+            event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
+            if event.get('loaderId') == reply['loaderId'] and event.get('name') == 'load':
+                break
+        yield page
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            client.send('Target.closeTarget', {'targetId': target})
+            if page is not None:
+                detached = client.wait_event('Target.detachedFromTarget', timeout=10)
+                if detached.get('sessionId') != page:
+                    raise RuntimeError('unexpected page session detached')
+        except (OSError, RuntimeError, ValueError) as error:
+            if failure is None:
+                raise
+            failure.add_note(f'closing page also failed: {error}')
     client.events.clear()
 
 
@@ -249,10 +229,7 @@ def frame(client: Cdp, url: str) -> str:
         return digest
 
 
-Result = TypeVar('Result')
-
-
-def replay(browser: Path, profile: Path, origin: str, paths: list[str],
+def replay[Result](browser: Path, profile: Path, origin: str, paths: list[str],
            read: Callable[[Cdp, str], Result]) -> dict[str, Result]:
     process, client = start(browser, profile, False)
     try:
@@ -280,7 +257,7 @@ def replay(browser: Path, profile: Path, origin: str, paths: list[str],
 
 
 def encode(pin: str, digest: str, first: Pages, second: Pages, expected: str | None,
-           *, decisions: Path | None = None) -> str:
+           *, decisions: str | None = None) -> str:
     if first != second:
         paths = sorted(path for path in first.keys() | second.keys() if first.get(path) != second.get(path))
         raise ValueError(f'WPT results differed across fresh profiles: {", ".join(paths)}')
@@ -308,10 +285,10 @@ def encode(pin: str, digest: str, first: Pages, second: Pages, expected: str | N
     return ''.join(rows)
 
 
-def standard_cases(pages: Pages, decisions: Path) -> set[tuple[str, str]]:
+def standard_cases(pages: Pages, decisions: str) -> set[tuple[str, str]]:
     required: set[tuple[str, str]] = set()
     seen: set[tuple[str, str]] = set()
-    for row in decisions.read_text(encoding='utf-8').splitlines():
+    for row in decisions.splitlines():
         decision, path, name = row.split('\t')
         key = path, name
         if key in seen or pages.get(path, {}).get(name) is not Status.FAIL:
@@ -322,12 +299,15 @@ def standard_cases(pages: Pages, decisions: Path) -> set[tuple[str, str]]:
     return required
 
 
-def recorded(filename: str) -> tuple[list[str], str]:
-    reference = Path(__file__).with_name(filename).read_text(encoding='utf-8').splitlines()
+def recorded(selection: Path, decisions: Path) -> tuple[list[str], str, str]:
+    reference = selection.read_text(encoding='utf-8').splitlines()
     if len(reference) < 2:
         raise ValueError('empty WPT reference')
-    expected, *paths = reference
-    return paths, expected
+    report_hash, decision_hash = reference[0].split()
+    data = decisions.read_bytes()
+    if hashlib.sha256(data).hexdigest() != decision_hash:
+        raise ValueError(f'standard decisions changed in {decisions.name}')
+    return reference[1:], report_hash, data.decode('utf-8')
 
 
 def documents(tree: Path, paths: list[str]) -> None:
@@ -336,10 +316,8 @@ def documents(tree: Path, paths: list[str]) -> None:
     if len(paths) != len(set(paths)):
         raise ValueError('duplicate document')
     for path in paths:
-        file = tree / path
-        if (not path.isprintable() or not path.endswith('.html') or '.https.' in path or not file.is_relative_to(tree)
-                or file.resolve() != file or file.relative_to(tree).as_posix() != path
-                or not file.is_file() or headers(file) is None):
+        if (not path.isprintable() or not path.endswith('.html') or '.https.' in path
+                or resource(tree, path) is None):
             raise ValueError(f'expected a static WPT document inside the checkout: {path}')
 
 
@@ -367,7 +345,8 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
 
 {FOOTER}""")
     source = Path(__file__)
-    revision = hashlib.sha256(source.read_bytes() + source.with_name('references.py').read_bytes()).hexdigest()[:12]
+    modules = (source, source.with_name('references.py'), source.with_name('resources.py'))
+    revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'
     parser.add_argument('-v', '--version', action='version',
                         version=version + ('\n' + FOOTER if sys.stdout.isatty() else ''))
@@ -393,8 +372,13 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
     try:
         paths = args.documents
         expected = None
+        decisions = None
         if not paths:
-            paths, expected = recorded('references.txt' if args.references else 'static.txt')
+            selection = source.with_name('references.txt' if args.references else 'static.txt')
+            rules = source.with_name('standard-refs.tsv' if args.references else 'standard.tsv')
+            paths, expected, verified = recorded(selection, rules)
+            if args.target:
+                decisions = verified
         pairs = inventory(tree, paths) if args.references else []
         if pairs:
             paths = sorted({path for pair in pairs for path in (pair.path, pair.reference)})
@@ -410,11 +394,9 @@ A second Ctrl-C forces exit. Rerun from the beginning after interruption.
         first = Path(scratch) / 'first'
         second = Path(scratch) / 'second'
         if pairs:
-            decisions = Path(__file__).with_name('standard-refs.tsv') if args.target else None
             output = encode_pairs(pin, digest, pairs, replay(browser, first, origin, paths, frame),
                                   replay(browser, second, origin, paths, frame), expected, decisions=decisions)
         else:
-            decisions = Path(__file__).with_name('standard.tsv') if args.target else None
             output = encode(pin, digest, replay(browser, first, origin, paths, document),
                             replay(browser, second, origin, paths, document), expected, decisions=decisions)
     sys.stdout.write(output)

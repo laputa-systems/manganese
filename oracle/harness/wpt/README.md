@@ -7,6 +7,11 @@ supplies the pinned scripts, styles and documents over loopback.
 It serves the WPT MIME types and the static Content-Type, Cache-Control
 and Content-Security-Policy headers supplied by each directory and
 file, plus the wildcard access and timing headers on WPT fonts.
+It serves complete MP3, MP4 and WebM files for tests of element
+attributes. Tests of byte-range requests need a different server.
+On Linux, open each path component relative to its parent without
+following links. Reopen regular files through `/proc/self/fd` so the
+read uses the same file that passed the type check.
 Forcing a charset on HTML breaks encoding sniffing.
 Tests that need substitutions, generated variants, additional origins,
 TLS, server-side handlers or scripts that control a reference capture need a different runner.
@@ -48,9 +53,11 @@ agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 2 -- \
     '
 ```
 
-The digest on the first line of [static.txt](static.txt) covers the WPT
+The first digest in [static.txt](static.txt) covers the WPT
 revision, executable digest, document paths, subtest names and numeric
-testharness statuses. A passing subtest has status zero. Each run opens
+testharness statuses. The second is the SHA-256 of [standard.tsv](standard.tsv).
+Any change to the standards decisions requires reviewing the cases and
+updating that digest. A passing subtest has status zero. Each run opens
 a fresh tab per document and the entire list is run twice with separate
 profiles. The captures must agree before the digest is checked.
 Missing resources, incomplete harness results, empty documents and
@@ -85,8 +92,9 @@ capture command for the reference report or `--references --target`
 for the export. Write the latter to `$TMPDIR/wpt-ref.tsv`. During
 exploration, supply test HTML paths or directories below `css/`.
 Only the selection in [references.txt](references.txt) can be exported.
-Its first line pins the JSON report, including the WPT commit, browser
-digest, sorted test and reference paths, relations and verdicts.
+The first digest pins the JSON report, including the WPT commit,
+browser digest, sorted test and reference paths, relations and verdicts.
+The second pins [standard-refs.tsv](standard-refs.tsv) in full.
 
 The runner selects one local match or mismatch link per test. It
 rejects ambiguous links, scripts, variant or fuzzy metadata and pages
