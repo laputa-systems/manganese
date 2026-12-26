@@ -17,16 +17,18 @@ pub(super) const COOKIE: usize = 64 << 10;
 const REQUEST: usize = MAX_PATH * 2 + COOKIE + Validators::MAX_ETAG + Validators::MAX_MODIFIED
     + AgentHeaders::MAX_AGENT + AgentHeaders::MAX_LANGUAGE + 29;
 const REQUEST_TAG: u8 = 0x80;
-const VERSION: &[u8; 3] = b"MN\x07";
+const CANCEL: u8 = REQUEST_TAG | 5;
+const VERSION: &[u8; 3] = b"MN\x08";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Turn(u8);
 
 impl Turn {
     pub(super) const FIRST: Self = Self(1);
+    const LAST: u8 = 32;
 
     pub(super) fn next(self) -> Option<Self> {
-        (self.0 < 32).then(|| Self(self.0 + 1))
+        (self.0 < Self::LAST).then(|| Self(self.0 + 1))
     }
 }
 
@@ -41,13 +43,13 @@ fn send(socket: &impl AsFd, turn: Turn, code: u8, body: &[u8]) -> io::Result<()>
     packet::send(socket, &packet, Some(body.len()), Some(body))
 }
 
-fn receive(socket: &impl AsFd, turn: Turn, limit: usize) -> io::Result<(u8, Vec<u8>)> {
+fn receive(socket: &impl AsFd, limit: usize) -> io::Result<(Turn, u8, Vec<u8>)> {
     let mut packet = [0; web_protocol::MAX_PACKET];
     let (n, handle) = packet::receive(socket, &mut packet)?;
-    if n != 9 || &packet[..3] != VERSION || packet[8] != turn.0 { return Err(invalid()); }
+    if n != 9 || &packet[..3] != VERSION || !(1..=Turn::LAST).contains(&packet[8]) { return Err(invalid()); }
     let size = u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize;
     if size > limit { return Err(invalid()); }
-    Ok((packet[3], packet::read_attachment(handle, Some(size))?.ok_or_else(invalid)?))
+    Ok((Turn(packet[8]), packet[3], packet::read_attachment(handle, Some(size))?.ok_or_else(invalid)?))
 }
 
 fn put(buffer: &mut Vec<u8>, value: &[u8]) -> io::Result<()> {
@@ -80,8 +82,33 @@ pub(super) fn start(socket: &impl AsFd, turn: Turn, request: &Request) -> io::Re
     send(socket, turn, REQUEST_TAG | code, &data)
 }
 
+pub(super) enum Command {
+    Open(Turn, Request),
+    Cancel(Turn),
+}
+
+pub(super) fn cancel(socket: &impl AsFd, turn: Turn) -> io::Result<()> {
+    if turn == Turn::FIRST { return Err(invalid()); }
+    send(socket, turn, CANCEL, &[])
+}
+
 pub(super) fn request(socket: &impl AsFd, turn: Turn) -> io::Result<Request> {
-    let (code, data) = receive(socket, turn, REQUEST)?;
+    match command(socket)? {
+        Command::Open(actual, request) if actual == turn => Ok(request),
+        _ => Err(invalid()),
+    }
+}
+
+pub(super) fn command(socket: &impl AsFd) -> io::Result<Command> {
+    let (turn, code, data) = receive(socket, REQUEST)?;
+    if code == CANCEL {
+        if turn == Turn::FIRST || !data.is_empty() { return Err(invalid()); }
+        return Ok(Command::Cancel(turn));
+    }
+    parse_request(code, &data).map(|request| Command::Open(turn, request))
+}
+
+fn parse_request(code: u8, data: &[u8]) -> io::Result<Request> {
     let kind = match code ^ REQUEST_TAG {
         1 => Kind::Document,
         2 => Kind::Script,
@@ -157,23 +184,47 @@ pub(super) fn finish(socket: &impl AsFd, turn: Turn, result: io::Result<Response
     send(socket, turn, 4, &data)
 }
 
+pub(super) struct Reply {
+    pub turn: Turn,
+    code: u8,
+    bytes: Vec<u8>,
+}
+
+pub(super) fn incoming(socket: &impl AsFd) -> io::Result<Reply> {
+    let (turn, code, bytes) = receive(socket, MAX_REPLY)?;
+    Ok(Reply { turn, code, bytes })
+}
+
 pub(super) fn response(socket: &impl AsFd, turn: Turn, kind: Kind, secure: bool) -> io::Result<Response> {
-    let (code, bytes) = receive(socket, turn, MAX_REPLY)?;
-    match (code, bytes.is_empty()) {
-        (4, false) => (),
-        (10, true) if secure && turn != Turn::FIRST => return Err(io::ErrorKind::NotConnected.into()),
-        (5, true) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "net::ERR_SSL_PROTOCOL_ERROR")),
-        (6, true) => return Err(io::Error::new(io::ErrorKind::FileTooLarge, "net::ERR_FILE_TOO_BIG")),
-        (9, true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "net::ERR_CONTENT_DECODING_FAILED")),
-        (7, true) => return Err(io::Error::other("net::ERR_INVALID_RESPONSE")),
-        (8, false) if secure => {
-            let code = i32::from_le_bytes(bytes.try_into().map_err(|_| invalid())?);
-            let name = tls_client::certificate_error_name(code).filter(|_| code < 0).ok_or_else(invalid)?;
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("net::{name}")));
-        }
-        _ => return Err(invalid()),
+    let reply = incoming(socket)?;
+    if reply.turn != turn { return Err(invalid()); }
+    reply.decode(kind, secure)?
+}
+
+impl Reply {
+    // Only a validated failure belongs to an individual stream. An
+    // invalid envelope or response makes the worker unusable.
+    pub(super) fn decode(self, kind: Kind, secure: bool) -> io::Result<io::Result<Response>> {
+        let Reply { turn, code, bytes } = self;
+        let error = match (code, bytes.is_empty()) {
+            (4, false) => return decode_response(turn, &bytes, kind, secure).map(Ok),
+            (10, true) if secure && turn != Turn::FIRST => io::ErrorKind::NotConnected.into(),
+            (5, true) => io::Error::new(io::ErrorKind::PermissionDenied, "net::ERR_SSL_PROTOCOL_ERROR"),
+            (6, true) => io::Error::new(io::ErrorKind::FileTooLarge, "net::ERR_FILE_TOO_BIG"),
+            (9, true) => io::Error::new(io::ErrorKind::InvalidData, "net::ERR_CONTENT_DECODING_FAILED"),
+            (7, true) => io::Error::other("net::ERR_INVALID_RESPONSE"),
+            (8, false) if secure && turn == Turn::FIRST => {
+                let code = i32::from_le_bytes(bytes.try_into().map_err(|_| invalid())?);
+                let name = tls_client::certificate_error_name(code).filter(|_| code < 0).ok_or_else(invalid)?;
+                io::Error::new(io::ErrorKind::PermissionDenied, format!("net::{name}"))
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(Err(error))
     }
-    let mut data = bytes.as_slice();
+}
+
+fn decode_response(turn: Turn, mut data: &[u8], kind: Kind, secure: bool) -> io::Result<Response> {
     let raw = take(&mut data, HEAD)?;
     let head = HttpResponseHeaders::from_mojo(raw).ok_or_else(invalid)?;
     if !(200..=599).contains(&head.response_code()) || headers(&head)? != raw
@@ -339,6 +390,23 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_requires_an_empty_later_request() {
+        let (a, b) = sockets();
+        let next = Turn::FIRST.next().unwrap();
+        assert!(cancel(&a, Turn::FIRST).is_err());
+        for (turn, body) in [(Turn::FIRST, b"".as_slice()), (next, b"x")] {
+            send(&a, turn, CANCEL, body).unwrap();
+            assert!(command(&b).is_err());
+        }
+        cancel(&a, next).unwrap();
+        assert!(matches!(command(&b), Ok(Command::Cancel(turn)) if turn == next));
+        cancel(&a, next).unwrap();
+        assert!(response(&b, next, Kind::Xhr, true).is_err());
+        cancel(&a, next).unwrap();
+        assert!(request(&b, next).is_err());
+    }
+
+    #[test]
     fn later_exchanges_require_both_their_own_turn_and_http2() {
         let (a, b) = sockets();
         let first = Turn::FIRST;
@@ -447,7 +515,7 @@ mod tests {
         for packet in [b"MN\x01\x04\x00".as_slice(), b"MN\x01\x04\xff\xff\xff\xff",
             b"MN\x01\x04\x00\x00\x00\x00", b"MN\x02\x04\x00\x00\x00\x00"] {
             packet::send(&a, packet, None, None).unwrap();
-            assert!(receive(&b, Turn::FIRST, MAX_REPLY).is_err());
+            assert!(receive(&b, MAX_REPLY).is_err());
         }
     }
 }

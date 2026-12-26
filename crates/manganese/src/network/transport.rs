@@ -136,16 +136,74 @@ struct Http2 {
 }
 
 impl Http2 {
-    async fn read(&mut self, info: &RequestInfo, kind: Kind) -> io::Result<Response> {
+    async fn read(&self, info: &RequestInfo, kind: Kind) -> io::Result<Response> {
         if !info.url.is_cryptographic() || info.url.host_and_optional_port() != self.authority {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         if self.driver.is_finished() {
-            if let Err(error) = (&mut self.driver).await { return Err(super::h2::before_headers(error)); }
             return Err(io::ErrorKind::NotConnected.into());
         }
         let (head, body) = super::h2::read(&self.client, info, kind).await?;
         decode(head, body, kind.limit(), self.chain.clone()).await
+    }
+
+    async fn next(&self, request: Request) -> io::Result<Response> {
+        let url = RequestUrl::parse(&request.url).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let kind = request.kind;
+        self.read(&prepare(request, url), kind).await
+    }
+
+    async fn serve(&self, socket: &Async<io::Stdin>) -> io::Result<()> {
+        use std::future::poll_fn;
+        use std::pin::Pin;
+        use std::task::Poll;
+        use wire::{Command, Turn};
+
+        enum Event {
+            Request(Command),
+            Complete(usize, io::Result<Response>),
+        }
+
+        struct Stream<'a> {
+            turn: Turn,
+            response: Pin<Box<dyn Future<Output = io::Result<Response>> + 'a>>,
+        }
+
+        let mut last = Turn::FIRST;
+        let mut streams: Vec<Stream<'_>> = Vec::new();
+        while last.next().is_some() || !streams.is_empty() {
+            let completion = poll_fn(|cx| {
+                for (index, stream) in streams.iter_mut().enumerate() {
+                    if let Poll::Ready(result) = stream.response.as_mut().poll(cx) {
+                        return Poll::Ready(Ok(Event::Complete(index, result)));
+                    }
+                }
+                Poll::Pending
+            });
+            let command = async { socket.read_with(wire::command).await.map(Event::Request) };
+            match smol::future::or(completion, command).await {
+                Ok(Event::Complete(index, result)) => {
+                    let stream = streams.remove(index);
+                    wire::finish(socket.get_ref(), stream.turn, result)?;
+                }
+                Ok(Event::Request(Command::Open(turn, request))) => {
+                    if Some(turn) != last.next() || streams.len() >= devtools_endpoint::endpoint::MAX_ACTIVE_SUBRESOURCES {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    last = turn;
+                    streams.push(Stream { turn, response: Box::pin(self.next(request)) });
+                }
+                Ok(Event::Request(Command::Cancel(turn))) => {
+                    if turn > last { return Err(io::ErrorKind::InvalidData.into()); }
+                    // A response can cross a cancellation on the control socket.
+                    // Dropping a pending h2 response resets only its stream.
+                    streams.retain(|stream| stream.turn != turn);
+                }
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -189,24 +247,18 @@ fn serve(stream: TcpStream, certificates: CertificatePolicy) -> io::Result<()> {
     smol::initialize_reactor_without_timerfd()?;
     let stream = Async::new(stream)?;
     let executor = LocalExecutor::new();
+    let socket = Async::new(socket)?;
     child::restrict(sandbox::native_network_filter(), 24, wire::MAX_REPLY as u64)?;
-    let mut turn = wire::Turn::FIRST;
-    let request = wire::request(&socket, turn)?;
-    let mut session = None;
-    let mut result = smol::block_on(executor.run(fetch(&executor, stream, probe, request, certificates, &mut session)));
-    loop {
+    smol::block_on(executor.run(async {
+        let turn = wire::Turn::FIRST;
+        let request = socket.read_with(|fd| wire::request(fd, turn)).await?;
+        let mut session = None;
+        let result = fetch(&executor, stream, probe, request, certificates, &mut session).await;
         let success = result.is_ok();
-        wire::finish(&socket, turn, result)?;
-        let (true, Some(active), Some(next)) = (success, &mut session, turn.next()) else { break; };
-        turn = next;
-        let request = match wire::request(&socket, turn) {
-            Ok(request) => request,
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(error) => return Err(error),
-        };
-        let url = RequestUrl::parse(&request.url).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let kind = request.kind;
-        result = smol::block_on(executor.run(active.read(&prepare(request, url), kind)));
-    }
-    Ok(())
+        wire::finish(socket.get_ref(), turn, result)?;
+        match session {
+            Some(active) if success => active.serve(&socket).await,
+            _ => Ok(()),
+        }
+    }))
 }

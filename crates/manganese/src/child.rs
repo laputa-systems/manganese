@@ -1,6 +1,6 @@
 use std::io;
 use std::net::TcpStream;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,6 +19,10 @@ pub struct Worker {
     pub socket: OwnedFd,
     child: Child,
     role: &'static str,
+}
+
+impl AsFd for Worker {
+    fn as_fd(&self) -> BorrowedFd<'_> { self.socket.as_fd() }
 }
 
 impl Drop for Worker {

@@ -1,12 +1,13 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use devtools_endpoint::endpoint::MAX_ACTIVE_SUBRESOURCES;
 use http1::request_url::RequestUrl;
 
-use super::{Request, Response, checkpoint, connect, wire};
+use super::{Kind, Request, Response, checkpoint, connect, wire};
 use crate::child::{Role, Worker};
 
 const IDLE: Duration = Duration::from_secs(20);
@@ -17,22 +18,117 @@ pub(super) struct Transfer {
     pub reused: bool,
 }
 
-struct Idle {
-    worker: Worker,
+struct Pending {
+    turn: wire::Turn,
+    kind: Kind,
+    deliver: smol::channel::Sender<io::Result<Response>>,
+}
+
+struct Connection {
+    worker: smol::Async<Worker>,
     id: u32,
-    next: wire::Turn,
     authority: String,
-    since: Instant,
+    since: Cell<Instant>,
+    next: Cell<Option<wire::Turn>>,
+    pending: RefCell<Vec<Pending>>,
+}
+
+struct Waiting<'a> {
+    connection: &'a Connection,
+    turn: wire::Turn,
+    result: smol::channel::Receiver<io::Result<Response>>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let connection = self.connection;
+        let canceled = connection.pending.borrow().iter().any(|request| request.turn == self.turn);
+        if canceled {
+            self.result.close();
+            if wire::cancel(connection.worker.get_ref(), self.turn).is_err() {
+                connection.abort();
+            }
+        }
+    }
+}
+
+impl Connection {
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since.get()) >= IDLE
+            && self.pending.borrow().iter().all(|request| request.deliver.is_closed())
+    }
+
+    fn abort(&self) {
+        self.next.set(None);
+        self.pending.borrow_mut().clear();
+        let _ = rustix::net::shutdown(self.worker.get_ref(), rustix::net::Shutdown::Both);
+    }
+
+    fn send(&self, request: &Request) -> io::Result<Waiting<'_>> {
+        let turn = self.next.get().ok_or(io::ErrorKind::NotConnected)?;
+        let mut pending = self.pending.borrow_mut();
+        if pending.iter().filter(|entry| !entry.deliver.is_closed()).count() >= MAX_ACTIVE_SUBRESOURCES {
+            return Err(io::ErrorKind::QuotaExceeded.into());
+        }
+        wire::start(self.worker.get_ref(), turn, request)?;
+        self.next.set(turn.next());
+        let (deliver, result) = smol::channel::bounded(1);
+        pending.push(Pending { turn, kind: request.kind, deliver });
+        Ok(Waiting { connection: self, turn, result })
+    }
+
+    fn dispatch(&self, reply: wire::Reply) -> io::Result<()> {
+        let mut pending = self.pending.borrow_mut();
+        let index = pending.iter().position(|entry| entry.turn == reply.turn).ok_or(io::ErrorKind::InvalidData)?;
+        let request = pending.swap_remove(index);
+        let result = reply.decode(request.kind, true)?;
+        if result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotConnected) {
+            self.next.set(None);
+        }
+        self.since.set(Instant::now());
+        // A canceled transfer can have one final reply in flight.
+        if !request.deliver.is_closed() {
+            request.deliver.try_send(result).map_err(|_| io::ErrorKind::InvalidData)?;
+        }
+        Ok(())
+    }
+
+    async fn exchange(&self, request: &Request) -> io::Result<Response> {
+        let waiter = self.worker.write_with(|_| self.send(request)).await?;
+        loop {
+            let delivered = async { waiter.result.recv().await.map(Some).map_err(|_| io::ErrorKind::BrokenPipe.into()) };
+            let receive = async {
+                let reply = self.worker.read_with(wire::incoming).await?;
+                self.dispatch(reply)?;
+                Ok(None)
+            };
+            match smol::future::or(delivered, receive).await {
+                Ok(Some(result)) => return result,
+                Ok(None) => (),
+                Err(error) => {
+                    self.abort();
+                    return Err(error);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Slot(Rc<RefCell<Option<Idle>>>);
+pub(super) struct Slot(Rc<RefCell<Option<Rc<Connection>>>>);
 
 impl Slot {
     pub(super) fn close(&self) { self.0.take(); }
 
     pub(super) fn expire(&self, now: Instant) {
-        self.0.borrow_mut().take_if(|current| now.saturating_duration_since(current.since) >= IDLE);
+        self.0.borrow_mut().take_if(|current| current.expired(now));
+    }
+
+    fn matching(&self, parsed: &RequestUrl) -> Option<Rc<Connection>> {
+        let mut slot = self.0.borrow_mut();
+        slot.take_if(|connection| !parsed.is_cryptographic() || connection.next.get().is_none()
+            || connection.expired(Instant::now()) || connection.authority != parsed.host_and_optional_port());
+        slot.clone()
     }
 
     pub(super) async fn exchange(
@@ -49,14 +145,16 @@ impl Slot {
         &self, parsed: &RequestUrl, request: &Request, deadline: Instant, closed: &impl Fn() -> bool,
         dial: impl Future<Output = io::Result<Worker>>,
     ) -> io::Result<(Response, Transfer)> {
-        let idle = self.0.borrow_mut().take();
-        let idle = idle.filter(|entry| parsed.is_cryptographic() && entry.since.elapsed() < IDLE
-            && entry.authority == parsed.host_and_optional_port());
-        if let Some(Idle { worker, id, next, .. }) = idle {
+        if let Some(connection) = self.matching(parsed) {
             checkpoint(deadline, closed)?;
-            match self.send(worker, id, next, parsed, request, deadline).await {
+            let result = connection.exchange(request).await;
+            if connection.next.get().is_none() {
+                self.0.borrow_mut().take_if(|current| Rc::ptr_eq(current, &connection));
+            }
+            match result {
+                Ok(response) => return Ok((response, Transfer { id: connection.id, reused: true })),
                 Err(error) if error.kind() == io::ErrorKind::NotConnected => (),
-                other => return other,
+                Err(error) => return Err(error),
             }
         }
         checkpoint(deadline, closed)?;
@@ -64,24 +162,18 @@ impl Slot {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| io::ErrorKind::QuotaExceeded)?;
-        self.send(worker, id, wire::Turn::FIRST, parsed, request, deadline).await
-    }
-
-    async fn send(
-        &self, worker: Worker, id: u32, turn: wire::Turn, parsed: &RequestUrl, request: &Request, deadline: Instant,
-    ) -> io::Result<(Response, Transfer)> {
-        let response = {
-            let socket = smol::Async::new_nonblocking(&worker.socket)?;
-            socket.write_with(|fd| wire::start(fd, turn, request)).await?;
-            socket.read_with(|fd| wire::response(fd, turn, request.kind, parsed.is_cryptographic())).await?
-        };
-        if response.head.version().major == 2 && let Some(next) = turn.next() {
-            self.0.replace(Some(Idle {
-                worker, id, next, authority: parsed.host_and_optional_port(), since: Instant::now(),
-            }));
+        let turn = wire::Turn::FIRST;
+        let worker = smol::Async::new_nonblocking(worker)?;
+        worker.write_with(|fd| wire::start(fd, turn, request)).await?;
+        let response = worker.read_with(|fd| wire::response(fd, turn, request.kind, parsed.is_cryptographic())).await?;
+        if response.head.version().major == 2 {
+            self.0.replace(Some(Rc::new(Connection {
+                worker, id, authority: parsed.host_and_optional_port(), since: Cell::new(Instant::now()),
+                next: Cell::new(turn.next()), pending: RefCell::new(Vec::new()),
+            })));
         } else {
-            worker.finish(deadline).await?;
+            worker.into_inner()?.finish(deadline).await?;
         }
-        Ok((response, Transfer { id, reused: turn != wire::Turn::FIRST }))
+        Ok((response, Transfer { id, reused: false }))
     }
 }

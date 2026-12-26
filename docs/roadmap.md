@@ -38,8 +38,10 @@ This is the single plan for this repository: all current and future work, and th
   frames, including colored ink, wrapping and fractional positions.
   A [network worker](development.md#network-navigation) now runs HTTP/1.1
   and negotiated HTTP/2 on a browser-connected socket. A document can
-  reuse one HTTP/2 connection for the same authority. A filtered test
-  worker verifies a local TLS peer, uses four streams in order and tests
+  share one HTTP/2 connection across four concurrent transfers for the
+  same authority. With a local TLS peer the filtered worker delivered
+  replies out of order, handled a peer reset and canceled a partial
+  response. Another request reused the connection. Tests also cover
   GOAWAY, peer closure, a change of authority, HTTP/1.1, no ALPN,
   compressed DATA and a short body. Loopback tests
   cover document interception, redirects, same-origin scripts and styles,
@@ -78,8 +80,7 @@ This is the single plan for this repository: all current and future work, and th
   Full PNG captures use the measured document extent without changing
   the scroll position or the layout viewport. The inline line breaker
   now accounts for a single 1/64 CSS pixel of rounding at the edge.
-  Continue with wheel input, simultaneous HTTP/2
-  streams, document cookies,
+  Continue with wheel input, document cookies,
   persistent storage, isolated worlds, command-line bindings,
   text-node quads and font fallback.
   The initial process tests do not complete the sandbox or its security

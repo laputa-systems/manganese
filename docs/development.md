@@ -436,17 +436,25 @@ omits connection-specific fields and checks the encoded length before
 decoding. The browser validates the sealed response again. DevTools
 reports `h2` for that protocol. See [HTTP/2 message framing](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1).
 
-Each document can keep one idle HTTP/2 connection for the same HTTPS
-authority, including the port. Redirects, scripts, styles and XHR
-use the same browser checks on each request. The browser takes the
-connection out of the document while the request is pending. Overlapping
-transfers use separate workers and sockets. Dropping
-the transfer reaps its worker. The worker checks the authority again
-and accepts only sequential requests. MN7 numbers both directions from
-1 through 32. The browser closes idle connections after 20 seconds
-when it services tabs, or when their document closes. HTTP/1.1 workers
-exit after one reply. DevTools reports the browser connection ID and
-whether the request reused it.
+A document keeps one HTTP/2 connection for its HTTPS authority, including
+the port. After the first successful response, up to four transfers can
+share it. Redirects, scripts, styles and XHR use the same browser checks
+on each request. The worker checks the authority again. Requests that
+start before negotiation completes can still open separate connections.
+
+MN8 assigns request numbers 1 through 32 in order on a connection.
+A reply can arrive in any order. The browser checks its number, resource
+type and attachment against the pending request before delivery. Dropping
+a pending transfer sends its number in a cancel message. The worker drops
+that stream, which sends [CANCEL](https://www.rfc-editor.org/rfc/rfc9113.html#section-7)
+for an incomplete response. A reply already in flight for the canceled
+request is validated and discarded once. An unknown or duplicate number
+closes the connection. A stream error leaves sibling requests running.
+
+The browser closes idle connections after 20 seconds when it services
+tabs, or when their document closes. HTTP/1.1 workers exit after one
+reply. DevTools reports the browser connection ID and whether the request
+reused it.
 
 If a reused stream cannot start because the HTTP/2 connection closed or
 the peer sent GOAWAY, retry the GET once on a new connection under the
@@ -470,8 +478,8 @@ and headers. Use an unencoded body with `Fetch.fulfillRequest`.
 
 The browser rejects credentials in URLs, secure-to-insecure redirects,
 cross-origin subresources and unsupported policy headers, including
-CSP and cross-origin isolation. Simultaneous HTTP/2 streams, durable
-cookies, document cookies, persistent cache storage,
+CSP and cross-origin isolation. Durable cookies, document cookies,
+persistent cache storage,
 SOCKS5 and security review remain open. Reproduce the loopback checks
 with `make native-test` under the
 same admission limits as above. The filtered TLS test worker trusts
