@@ -17,7 +17,7 @@ enum Command {
 
 enum Inspection { Describe, Children, Query, Attributes, OuterHtml, Geometry(Geometry) }
 
-enum Geometry { Model, Quads, Location, ScrollIntoView, Metrics }
+enum Geometry { Model, Quads, Location, ScrollIntoView }
 
 impl Command {
     fn parse(name: &str) -> Result<Self> {
@@ -35,7 +35,6 @@ impl Command {
             "DOM.getContentQuads" => Self::Inspect(Inspection::Geometry(Geometry::Quads)),
             "DOM.getNodeForLocation" => Self::Inspect(Inspection::Geometry(Geometry::Location)),
             "DOM.scrollIntoViewIfNeeded" => Self::Inspect(Inspection::Geometry(Geometry::ScrollIntoView)),
-            "Page.getLayoutMetrics" => Self::Inspect(Inspection::Geometry(Geometry::Metrics)),
             _ => return Err(Error::Unknown),
         })
     }

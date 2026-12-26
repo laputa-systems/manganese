@@ -90,6 +90,7 @@ fn hidden_elements_have_no_quads_and_zero_width_elements_still_have_boxes() {
     let hidden = select(&mut client, session, "#hidden");
     let hidden = json!({"nodeId":hidden});
     assert_eq!(client.request(session, "DOM.getBoxModel", hidden.clone())["error"]["code"], -32000);
+    assert_eq!(client.request(session, REVEAL, hidden.clone())["error"]["code"], -32000);
     assert_eq!(client.call(session, "DOM.getContentQuads", hidden), json!({"quads":[]}));
     let id = select(&mut client, session, "#t");
     let model = client.call(session, "DOM.getBoxModel", json!({"nodeId":id}));
@@ -226,5 +227,106 @@ fn viewport_changes_commit_only_when_accepted_and_can_be_cleared() {
     assert_eq!(size(&mut client), defaults);
     client.call(tab, "Page.reload", json!({}));
     assert_eq!(size(&mut client), defaults);
+    client.close();
+}
+
+const METRICS: &str = "Page.getLayoutMetrics";
+const REVEAL: &str = "DOM.scrollIntoViewIfNeeded";
+
+#[test]
+fn revealing_a_button_moves_pixels_hit_regions_and_quads_together() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    let other = client.call("", "Target.createTarget", json!({"url":"about:blank"}));
+    let other = &client.attach(&other["targetId"]);
+    let url = concat!("data:text/html,<!doctype html><body>",
+        "<div id=before style='height:708px'></div>",
+        "<div id=t style='background:red;width:100px;height:52px'></div>",
+        "<div style='height:360px'></div>",
+        "<script>var hit='';document.getElementById('t').addEventListener('click',",
+        "e=>hit=e.target.id+':'+e.clientX+','+e.clientY)</script>");
+    for s in [tab, other] {
+        client.call(s, "Page.navigate", json!({"url":url}));
+    }
+    let id = select(&mut client, tab, "#t");
+    let node = json!({"nodeId":id});
+    let first = client.call(tab, METRICS, json!({}));
+    assert_eq!(first["cssLayoutViewport"], json!({"pageX":0,"pageY":0,"clientWidth":785,"clientHeight":600}));
+    assert_eq!(first["cssContentSize"], json!({"x":0,"y":0,"width":785,"height":1136}));
+    let model = client.call(tab, "DOM.getBoxModel", node.clone());
+    assert_eq!(model["model"]["border"], json!([8,716,108,716,108,768,8,768]));
+    let reject = client.request(tab, REVEAL, json!({"nodeId":id,"rect":{"x":0,"y":0,"width":1,"height":1}}));
+    assert_eq!(reject["error"]["code"], -32000);
+    assert_eq!(client.call(tab, METRICS, json!({})), first);
+    client.call(tab, REVEAL, node.clone());
+    let scrolled = client.call(tab, METRICS, json!({}));
+    for name in ["layoutViewport", "visualViewport", "cssLayoutViewport", "cssVisualViewport"] {
+        assert_eq!(scrolled[name]["pageY"], 442, "{name}");
+        assert_eq!(scrolled[name]["clientWidth"], 785, "{name}");
+    }
+    assert_eq!(scrolled["contentSize"], first["cssContentSize"]);
+    assert_eq!(client.call(other, METRICS, json!({})), first);
+    let expected = json!([8,274,108,274,108,326,8,326]);
+    let model = client.call(tab, "DOM.getBoxModel", node.clone());
+    assert_eq!(model["model"]["border"], expected);
+    let quads = client.call(tab, "DOM.getContentQuads", node.clone());
+    assert_eq!(quads["quads"], json!([expected]));
+    let capture = client.call(tab, "Page.captureScreenshot", json!({}));
+    super::check_png(&capture, (800, 600), |x, y, pixel| {
+        if x < 785 {
+            let red = (8..108).contains(&x) && (274..326).contains(&y);
+            assert_eq!(pixel, if red { [255,0,0,255] } else { [255;4] }, "{x},{y}");
+        } else if x == 792 && (y == 100 || y == 400) {
+            let shade = if y == 100 { 252 } else { 139 };
+            assert_eq!(pixel, [shade, shade, shade, 255]);
+        }
+    });
+    let found = client.call(tab, "DOM.getNodeForLocation", json!({"x":24,"y":300}));
+    assert_eq!(found["nodeId"], id);
+    client.call(tab, REVEAL, json!({"backendNodeId":found["backendNodeId"]}));
+    assert_eq!(client.call(tab, METRICS, json!({})), scrolled);
+    for kind in ["mousePressed", "mouseReleased"] {
+        client.call(tab, MOUSE, json!({"type":kind,"x":24,"y":300,"button":"left","clickCount":1}));
+    }
+    assert_eq!(client.eval(tab, "hit")["value"], "t:24,300");
+    assert_eq!(client.eval(other, "hit")["value"], "");
+    client.eval(tab, "document.getElementById('before').setAttribute('style','display:none')");
+    let shrunk = client.call(tab, METRICS, json!({}));
+    assert_eq!(shrunk["cssLayoutViewport"], json!({"pageX":0,"pageY":0,"clientWidth":800,"clientHeight":600}));
+    assert_eq!(client.call(tab, "DOM.getBoxModel", node)["model"]["border"][1], 8);
+    client.close();
+}
+
+#[test]
+fn both_scroll_offsets_clamp_on_resize_and_reset_on_replacement() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    let content = concat!("<div style='width:1800px;height:708px'></div>",
+        "<div id=t style='background:red;margin-left:950px;height:51px;width:99px'></div>",
+        "<div style='height:360px'></div>");
+    navigate(&mut client, tab, content);
+    let target = select(&mut client, tab, "#t");
+    client.call(tab, REVEAL, json!({"nodeId":target}));
+    let metrics = client.call(tab, METRICS, json!({}));
+    assert_eq!(metrics["cssContentSize"], json!({"x":0,"y":0,"width":1800,"height":1119}));
+    assert_eq!(metrics["cssLayoutViewport"], json!({"pageX":607,"pageY":441,"clientWidth":785,"clientHeight":585}));
+    let quads = client.call(tab, "DOM.getContentQuads", json!({"nodeId":target}));
+    assert_eq!(quads["quads"], json!([[343,267,442,267,442,318,343,318]]));
+    for (x, y) in [(791,312), (100,590)] {
+        let bar = client.request(tab, "DOM.getNodeForLocation", json!({"x":x,"y":y}));
+        assert_eq!(bar["error"]["code"], -32000, "{bar}");
+    }
+    let hit = client.call(tab, "DOM.getNodeForLocation", json!({"x":343,"y":267}));
+    assert_eq!(hit["nodeId"], target);
+    client.call(tab, "Emulation.setDeviceMetricsOverride",
+        json!({"width":1500,"height":1000,"deviceScaleFactor":1,"mobile":false}));
+    let resized = client.call(tab, METRICS, json!({}));
+    assert_eq!(resized["cssLayoutViewport"], json!({"pageX":315,"pageY":134,"clientWidth":1485,"clientHeight":985}));
+    let model = client.call(tab, "DOM.getBoxModel", json!({"nodeId":target}));
+    assert_eq!(model["model"]["border"], json!([635,574,734,574,734,625,635,625]));
+    navigate(&mut client, tab, content);
+    let again = client.call(tab, METRICS, json!({}));
+    assert_eq!(again["cssLayoutViewport"], json!({"pageX":0,"pageY":0,"clientWidth":1485,"clientHeight":985}));
+    assert_eq!(client.request(tab, REVEAL, json!({"nodeId":target}))["error"]["code"], -32000);
     client.close();
 }

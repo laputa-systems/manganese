@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `0e4f79d`, including the shared shaping and raster libraries. Filtered
+  `6cc7537`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -53,7 +53,10 @@ This is the single plan for this repository: all current and future work, and th
   directly. Node IDs are scoped to one attachment and expire on reload.
   Clients can inspect blocks and wrapped inline fragments before or
   after attaching the DOM inspector. Mouse events and location queries
-  use the same fragments. The window receives readiness and mouse
+  use the same fragments. A page retains its layout across scrolling,
+  shares one offset between input, boxes and paint and clamps both
+  axes after a resize or edit. Scripts can change text and comments
+  without replacing the node. The window receives readiness and mouse
   events. Listener callbacks and microtasks run in the page realm.
   Document loads, same-origin subresources and XHR share a bounded
   in-memory cookie jar across tabs. Each redirect selects again.
@@ -65,7 +68,8 @@ This is the single plan for this repository: all current and future work, and th
   A clear also blocks writes from requests already in flight.
   Stale responses with validators can reuse the body on a matching
   304. A missing or replaced entry forces an unconditional retry.
-  Continue with scrolling, simultaneous HTTP/2 streams, document cookies,
+  Continue with wheel input, full content capture, simultaneous HTTP/2
+  streams, document cookies,
   persistent storage, isolated worlds, command-line bindings,
   text-node quads, exact wrapping thresholds and font fallback.
   The initial process tests do not complete the sandbox or its security
@@ -75,7 +79,10 @@ This is the single plan for this repository: all current and future work, and th
   both response bodies, path-scoped HttpOnly cookies, live HTML,
   three distinct PNGs, nine other tabs,
   a blocked redirect, cancellation by click and on replacement,
-  worker cleanup and reconnect. Scripts can cancel or reopen a stalled
+  worker cleanup and reconnect. A second menu puts the button below
+  the viewport. The crawler reveals it, verifies the quad, clicks
+  it and checks the response text in the live DOM at the same scroll
+  position. Scripts can cancel or reopen a stalled
   XHR without waiting for the old transfer to finish.
   With the same engine pin, browser and page anonymous RSS totaled
   13292 to 15336 KiB with one menu tab and 58956 to 64836 KiB with

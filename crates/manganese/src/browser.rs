@@ -194,6 +194,22 @@ impl Page {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
+    pub fn viewport(&mut self, width: u32, height: u32) -> io::Result<web_protocol::ViewportMetrics> {
+        let command = ToPage::Viewport { id: self.process.next, width, height };
+        match self.process.call(command, None)?.0 {
+            FromPage::Viewport { metrics, .. } => Ok(metrics),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    pub fn reveal(&mut self, width: u32, height: u32, node: u32) -> io::Result<()> {
+        let command = ToPage::Reveal { id: self.process.next, width, height, node };
+        match self.process.call(command, None)?.0 {
+            FromPage::Viewport { .. } => Ok(()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
     pub fn boxes(&mut self, width: u32, height: u32, nodes: &[web_protocol::Node]) -> io::Result<Vec<web_protocol::BoxModel>> {
         let (_, bytes) = self.process.call(ToPage::Boxes { id: self.process.next, width, height }, None)?;
         decode_models(&bytes.ok_or(io::ErrorKind::InvalidData)?, nodes)

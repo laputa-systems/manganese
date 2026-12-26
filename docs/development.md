@@ -152,7 +152,7 @@ to two levels. Use a depth of -1 to inspect the whole tree.
 on a miss and announces previously hidden ancestors with
 `DOM.setChildNodes`. `DOM.requestChildNodes` also expands a subtree.
 `DOM.describeNode`, `DOM.getAttributes` and `DOM.getOuterHTML` read the
-current document, including attribute edits. `DOM.enable` takes
+current document, including attribute, text and comment edits. `DOM.enable` takes
 `includeWhitespace` with values `none` (the default) and `all`.
 Committing a replacement invalidates both frontend and backend IDs and
 sends `DOM.documentUpdated` to active attachments. `DOM.disable`
@@ -168,11 +168,17 @@ remain open. `DOM.getNodeForLocation` asks the page for the topmost
 element intersecting a CSS pixel. Gaps between inline fragments pass
 through to the underlying element. The result can include a backend ID
 before `DOM.getDocument` binds any nodes.
-`Page.getLayoutMetrics` reports the unscrolled desktop viewport.
-`DOM.scrollIntoViewIfNeeded` succeeds for a fully visible element.
-Scroll offsets, partial scroll targets and overflowing pages remain open.
+`Page.getLayoutMetrics` reads page offsets, document size and client
+dimensions directly from the renderer. At scale one, each classic
+scrollbar occupies 15 CSS pixels. `DOM.scrollIntoViewIfNeeded` moves
+the viewport to reveal an element, centering a fully offscreen target
+when possible. Geometry, hit testing, mouse events and ordinary PNGs
+use the same offset. The renderer reuses layout for pure scrolling.
+A resize or script entry can require a new layout. The next layout
+clamps both offsets, and a new page starts at the origin. Partial
+reveal rectangles, wheel input and full document capture remain open.
 
-The page keeps a fixed tree after parsing. Inspector snapshots therefore
+The page keeps a fixed tree structure after parsing. Inspector snapshots therefore
 use the document's preorder indices internally. Adding structural edits
 requires stable page identifiers and change notifications.
 `Memory.getDOMCounters` reads the document's node and listener counts
@@ -228,8 +234,8 @@ cookie on this request. It holds the reply until the crawler
 captures the pending order, resizes another tab and clears that override.
 Both viewport metrics and PNG dimensions must follow the change. The
 order tab must retain its pixels. After release the
-crawler verifies the XHR bytes and the change made by the load
-handler's microtask. Each capture checks script state, one live click
+crawler checks the XHR bytes, the text node updated with the response
+and the class change made by the load handler's microtask. Each capture checks script state, one live click
 listener, the serialized DOM and an 800 by 600 PNG. All three states must
 differ and the nine other tabs must retain their original captures.
 A cross-origin
@@ -238,7 +244,11 @@ failure state. Replacing a third tab during its order must cancel the
 request and discard that script context. On a fourth tab, a second
 click cancels the order before the server replies. The browser must
 release the worker, report cancellation and restore the original
-capture. The late reply must leave the cookie alone. The test closes all tabs,
+capture. The late reply must leave the cookie alone.
+A long menu on the last tab puts the order button below the viewport.
+The crawler finds it by selector, reveals it, checks its quad and clicks
+at the new screen position. The offset must stay at 440 through both
+stock states. The earlier order retains its pixels. The test closes all tabs,
 checks for leftover processes, reconnects, repeats the capture and
 closes the browser.
 

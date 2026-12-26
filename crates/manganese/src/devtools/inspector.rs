@@ -138,6 +138,19 @@ impl Tab {
         }
     }
 
+    fn layout_metrics(&mut self) -> Result<String> {
+        let web_protocol::ViewportMetrics {
+            client_width, client_height, content_width, content_height, x, y,
+        } = self.page.viewport(self.width, self.height)?;
+        let view = format!(r#""pageX":{x},"pageY":{y},"clientWidth":{client_width},"clientHeight":{client_height}"#);
+        let layout = format!("{{{view}}}");
+        let visual = format!(r#"{{"offsetX":0,"offsetY":0,{view},"scale":1,"zoom":1}}"#);
+        let content = format!(r#"{{"x":0,"y":0,"width":{content_width},"height":{content_height}}}"#);
+        Ok(format!(
+            r#"{{"layoutViewport":{layout},"visualViewport":{visual},"contentSize":{content},"cssLayoutViewport":{layout},"cssVisualViewport":{visual},"cssContentSize":{content}}}"#,
+        ))
+    }
+
     fn screenshot(&mut self, params: Option<&[u8]>) -> Result<String> {
         use FieldKind::{Bool, Object, String as Text};
         let [format, clip, surface, beyond] = fields(params, [
@@ -262,6 +275,7 @@ impl Tab {
             }
             "Runtime.runIfWaitingForDebugger" => {}
             "Page.getFrameTree" => return Ok(format!(r#"{{"frameTree":{{"frame":{}}}}}"#, self.frame_info())),
+            "Page.getLayoutMetrics" => return self.layout_metrics(),
             "Page.captureScreenshot" => return self.screenshot(params),
             "Emulation.setDeviceMetricsOverride" => self.metrics(params)?,
             "Emulation.clearDeviceMetricsOverride" => {

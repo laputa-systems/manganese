@@ -446,6 +446,10 @@ fn navigation_changes_the_frame_and_screenshot_and_failure_keeps_the_page() {
 
 fn check_pixels(client: &mut Client, session: &str, size: (u32, u32), expected: impl Fn(usize, u32) -> [u8; 4]) {
     let capture = client.call(session, "Page.captureScreenshot", json!({}));
+    check_png(&capture, size, |x, y, pixel| assert_eq!(pixel, expected(x, y), "{x},{y}"));
+}
+
+fn check_png(capture: &Value, size: (u32, u32), check: impl Fn(usize, u32, &[u8])) {
     let png = base64::engine::general_purpose::STANDARD.decode(capture["data"].as_str().unwrap()).unwrap();
     let mut decoder = img_png::Decoder::new(8 << 20);
     decoder.push(&png).unwrap();
@@ -456,7 +460,7 @@ fn check_pixels(client: &mut Client, session: &str, size: (u32, u32), expected: 
         let img_png::Event::Row { data, .. } = decoder.next_event().unwrap() else { panic!("missing row {y}") };
         assert_eq!(data.len(), size.0 as usize * 4);
         for (x, pixel) in data.chunks_exact(4).enumerate() {
-            assert_eq!(pixel, expected(x, y), "{x},{y}");
+            check(x, y, pixel);
         }
     }
 }

@@ -19,21 +19,6 @@ fn model(boxes: &BoxModel) -> String {
     )
 }
 
-fn metrics(models: &[BoxModel], width: u32, height: u32) -> Result<String> {
-    if models.iter().any(|m| {
-        let rect = m.border;
-        rect.x + rect.width > f64::from(width) || rect.y + rect.height > f64::from(height)
-    }) {
-        return Err(Error::Unavailable("Scrollable viewports are unsupported".into()));
-    }
-    let layout = format!(r#"{{"pageX":0,"pageY":0,"clientWidth":{width},"clientHeight":{height}}}"#);
-    let visual = format!(r#"{{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":{width},"clientHeight":{height},"scale":1,"zoom":1}}"#);
-    let content = format!(r#"{{"x":0,"y":0,"width":{width},"height":{height}}}"#);
-    Ok(format!(
-        r#"{{"layoutViewport":{layout},"visualViewport":{visual},"contentSize":{content},"cssLayoutViewport":{layout},"cssVisualViewport":{visual},"cssContentSize":{content}}}"#,
-    ))
-}
-
 impl Tree<'_> {
     fn locate(&self, session: &mut Attachment, params: Option<&[u8]>, page: &mut Page,
         width: u32, height: u32) -> Result<String> {
@@ -46,10 +31,15 @@ impl Tree<'_> {
         };
         let missing = || Error::Unavailable("No node found at given location".into());
         if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height { return Err(missing()); }
-        let index = page.hit_test(width, height, x as u32, y as u32, &self.nodes)?
-            .or_else(|| self.nodes.iter().position(|node| node.parent == 0
-                && matches!(&node.kind, NodeKind::Element { tag, .. } if tag == "html")))
-            .ok_or_else(missing)?;
+        let index = match page.hit_test(width, height, x as u32, y as u32, &self.nodes)? {
+            Some(index) => index,
+            None => {
+                let view = page.viewport(width, height)?;
+                if x as u32 >= view.client_width || y as u32 >= view.client_height { return Err(missing()); }
+                self.nodes.iter().position(|node| node.parent == 0
+                    && matches!(&node.kind, NodeKind::Element { tag, .. } if tag == "html")).ok_or_else(missing)?
+            }
+        };
         let backend = self.backend + index as i32;
         let frontend = if session.frontend(0) != 0 {
             format!(r#","nodeId":{}"#, self.reveal(session, 0, index)?)
@@ -61,7 +51,6 @@ impl Tree<'_> {
         page: &mut Page, width: u32, height: u32) -> Result<String> {
         match query {
             Geometry::Location => self.locate(session, params, page, width, height),
-            Geometry::Metrics => metrics(&page.boxes(width, height, &self.nodes)?, width, height),
             Geometry::Quads => {
                 let index = self.node(session, params)?;
                 if !matches!(self.nodes[index].kind, NodeKind::Element { .. }) {
@@ -76,19 +65,21 @@ impl Tree<'_> {
                 out.push_str("]}");
                 Ok(out)
             }
-            Geometry::Model | Geometry::ScrollIntoView => {
+            Geometry::Model => {
                 let index = self.node(session, params)?;
                 let models = page.boxes(width, height, &self.nodes)?;
                 let boxes = models.iter().find(|m| m.node as usize == index);
                 let boxes = boxes.ok_or_else(|| Error::Unavailable("Could not compute box model.".into()))?;
-                if matches!(query, Geometry::Model) { return Ok(model(boxes)); }
+                Ok(model(boxes))
+            }
+            Geometry::ScrollIntoView => {
+                let index = self.node(session, params)?;
+                if !matches!(self.nodes[index].kind, NodeKind::Element { .. }) {
+                    return Err(Error::Unavailable("Node is not an element".into()));
+                }
                 let [rect] = fields(params, [optional("rect", FieldKind::Object)])?;
                 if rect.is_some() { return Err(Error::Unavailable("Partial scroll targets are unsupported".into())); }
-                let rect = boxes.border;
-                if rect.x < 0. || rect.y < 0. || rect.x + rect.width > f64::from(width)
-                    || rect.y + rect.height > f64::from(height) {
-                    return Err(Error::Unavailable("Scrolling is unsupported".into()));
-                }
+                page.reveal(width, height, index as u32)?;
                 Ok("{}".into())
             }
         }

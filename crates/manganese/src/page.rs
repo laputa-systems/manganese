@@ -288,32 +288,32 @@ pub fn run() -> io::Result<()> {
                 }
             }
             ToPage::Boxes { width, height, .. } | ToPage::HitTest { width, height, .. }
-            | ToPage::ClientRects { width, height, .. } => {
+            | ToPage::ClientRects { width, height, .. } | ToPage::Viewport { width, height, .. }
+            | ToPage::Scroll { width, height, .. } | ToPage::Reveal { width, height, .. } => {
                 let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
                 let result = fonts.frame().map_err(Error::from).and_then(|mut font| {
-                    let layout = page.layout_with_text(Viewport { width, height, scale: 1 }, &mut font)?;
-                    if let ToPage::HitTest { x, y, .. } = request {
-                        let hit = layout.hit_regions().find(|r| r.intersects_pixel(f64::from(x), f64::from(y)));
-                        let node = hit.map(|r| {
-                            u32::try_from(r.node).ok().and_then(NonZeroU32::new).ok_or(Error::Limit)
-                        }).transpose()?;
-                        return Ok((FromPage::HitTest { id, node }, None));
-                    }
-                    if let ToPage::ClientRects { node, .. } = request {
-                        let rects = layout.client_rects(u64::from(node)).iter().map(|rect| {
-                            web_protocol::Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-                        }).collect::<Vec<_>>();
-                        let data = web_protocol::encode_rects(&rects).map_err(|_| Error::Limit)?;
-                        return Ok((FromPage::ClientRects { id, bytes: data.len() as u32 }, Some(data)));
-                    }
-                    let boxes = layout.models().map(|model| {
-                        let [content, padding, border, margin] = [model.content, model.padding, model.border, model.margin]
-                            .map(|rect| web_protocol::Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height });
-                        let node = u32::try_from(model.node).map_err(|_| Error::Limit)?;
-                        Ok(web_protocol::BoxModel { node, content, padding, border, margin })
-                    }).collect::<Result<Vec<_>, Error>>()?;
-                    let data = web_protocol::encode_boxes(&boxes).map_err(|_| Error::Limit)?;
-                    Ok((FromPage::Boxes { id, bytes: data.len() as u32 }, Some(data)))
+                    let view = Viewport { width, height, scale: 1 };
+                    let metrics = match request {
+                        ToPage::HitTest { x, y, .. } => {
+                            let node = page.hit_test(view, &mut font, f64::from(x), f64::from(y))?;
+                            return Ok((FromPage::HitTest { id, node }, None));
+                        }
+                        ToPage::ClientRects { node, .. } => {
+                            let rects = page.client_rects(view, &mut font, node)?;
+                            let data = web_protocol::encode_rects(rects.as_slice()).map_err(|_| Error::Limit)?;
+                            return Ok((FromPage::ClientRects { id, bytes: data.len() as u32 }, Some(data)));
+                        }
+                        ToPage::Boxes { .. } => {
+                            let boxes = page.boxes(view, &mut font)?;
+                            let data = web_protocol::encode_boxes(boxes.as_slice()).map_err(|_| Error::Limit)?;
+                            return Ok((FromPage::Boxes { id, bytes: data.len() as u32 }, Some(data)));
+                        }
+                        ToPage::Viewport { .. } => page.viewport(view, &mut font)?,
+                        ToPage::Scroll { x, y, .. } => page.scroll(view, &mut font, x, y)?,
+                        ToPage::Reveal { node, .. } => page.reveal(view, &mut font, node)?,
+                        _ => return Err(Error::Failed("invalid geometry request")),
+                    };
+                    Ok((FromPage::Viewport { id, metrics }, None))
                 });
                 match result {
                     Ok((reply, data)) => {

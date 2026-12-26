@@ -113,6 +113,32 @@ fn parser_resources_round_trip_in_order_through_the_browser() {
 }
 
 #[test]
+fn overflowing_documents_produce_only_the_visible_800_by_600_frame() {
+    for (html, thumb) in [
+        ("<!doctype html><div style='height:610px'></div>", true),
+        ("<!doctype html><div style='height:900000px'></div><div style='background:red;height:20px'></div>", false),
+    ] {
+        let output = run("--screenshot", html.as_bytes());
+        assert!(output.status.success(), "{html} {:?}", output.status);
+        let mut png = Decoder::new(4 << 20);
+        png.push(&output.stdout).unwrap();
+        png.finish();
+        let Event::Header(info) = png.next_event().unwrap() else { panic!("missing PNG header") };
+        assert_eq!((info.width, info.height), (800, 600));
+        for y in 0..600 {
+            let Event::Row { data, .. } = png.next_event().unwrap() else { panic!("missing row {y}") };
+            assert!(data[..785 * 4].iter().all(|byte| *byte == 255), "{html} at row {y}");
+            if y == 300 {
+                let level = if thumb { 139 } else { 252 };
+                assert_eq!(&data[792 * 4..793 * 4], [level, level, level, 255]);
+            }
+        }
+        assert!(matches!(png.next_event().unwrap(), Event::FrameEnd));
+        assert!(matches!(png.next_event().unwrap(), Event::Complete));
+    }
+}
+
+#[test]
 fn failed_pages_produce_no_partial_answer() {
     for html in [
         "<!doctype html><script src=missing.js></script>",
@@ -121,7 +147,7 @@ fn failed_pages_produce_no_partial_answer() {
         "<link rel=stylesheet href='data:text/javascript,body%7B%7D'>",
         "<script src='file:///tmp/a.js'></script>",
         "<!doctype html><link rel=stylesheet href='/assets/main.css'>",
-        "<!doctype html><div style='height:610px'></div>",
+        "<!doctype html><div style='height:610px'></div><div style='position:fixed'></div>",
     ] {
         let output = run("--screenshot", html.as_bytes());
         assert_eq!(output.status.code(), Some(3), "{html}: {output:?}");

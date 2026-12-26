@@ -18,7 +18,7 @@ const MENU: &str = concat!(
     "<!doctype html><title>Tea counter</title>",
     "<style>body{margin:0}#tea{width:160px;height:40px}.open{background:#ffd365}",
     ".ordering{background:#dceaff}.served{background:#baf2b0}.unavailable{background:#ffccb0}.hidden{display:none}</style>",
-    "<body><div id=tea>Order tea</div><div id=stock class=hidden>In stock</div>",
+    "<body><div id=tea>Order tea</div><div id=stock class=hidden>Checking stock</div>",
     "<script>let tea=document.getElementById('tea');let readiness=document.readyState;",
     "window.addEventListener('load',function(){readiness+=document.readyState},{once:true});",
     "document.addEventListener('DOMContentLoaded',function(){readiness+=document.readyState;",
@@ -30,7 +30,8 @@ const MENU: &str = concat!(
     "xhr.onabort=function(){tea.className='open'};",
     "xhr.open('GET','/stock?item=tea');",
     "xhr.onload=function(){if (this.status===200 && this.responseText==='in stock'){",
-    "document.getElementById('stock').className='available';",
+    "const stock=document.getElementById('stock');stock.firstChild.data=this.responseText;",
+    "stock.className='available';",
     "queueMicrotask(()=>tea.className='served')}};",
     "xhr.onerror=function(){if(this.status===0)tea.className='unavailable'};xhr.send()});",
     "},{once:true})</script>",
@@ -111,7 +112,7 @@ fn text(value: &Value) -> Result<&str> {
     Ok(s)
 }
 
-async fn capture(tab: &CrawlerTab, state: &str) -> Result<Vec<u8>> {
+async fn check_order(tab: &CrawlerTab, state: &str) -> Result<()> {
     assert_eq!(text(&tab.evaluate("document.title").await?)?, "Tea counter");
     let counters = tab.command("Memory.getDOMCounters", json::from_str("{}")?).await?;
     assert_eq!(json::to_string(field(&counters, "jsEventListeners")?), "1");
@@ -121,16 +122,26 @@ async fn capture(tab: &CrawlerTab, state: &str) -> Result<Vec<u8>> {
     let document = tab.command("DOM.getOuterHTML", json::from_str(&query)?).await?;
     let html = text(field(&document, "outerHTML")?)?;
     assert!(html.contains(&format!(r#"<div id="tea" class="{state}">Order tea</div>"#)), "{html}");
-    let stock = if state == "served" { "available" } else { "hidden" };
-    assert!(html.contains(&format!(r#"<div id="stock" class="{stock}">In stock</div>"#)), "{html}");
+    let (stock, label) = if state == "served" { ("available", "in stock") } else { ("hidden", "Checking stock") };
+    assert!(html.contains(&format!(r#"<div id="stock" class="{stock}">{label}</div>"#)), "{html}");
+    Ok(())
+}
+
+async fn capture(tab: &CrawlerTab, state: &str) -> Result<Vec<u8>> {
+    check_order(tab, state).await?;
     screenshot(tab, 800, 600).await
 }
 
 async fn screenshot(tab: &CrawlerTab, width: u32, height: u32) -> Result<Vec<u8>> {
+    screenshot_at(tab, width, height, width, 0).await
+}
+
+async fn screenshot_at(tab: &CrawlerTab, width: u32, height: u32, client: u32, y: u32) -> Result<Vec<u8>> {
     let layout = tab.command("Page.getLayoutMetrics", json::from_str("{}")?).await?;
     for name in ["layoutViewport", "cssLayoutViewport"] {
         let viewport = field(&layout, name)?;
-        assert_eq!(json::to_string(field(viewport, "clientWidth")?), width.to_string());
+        assert_eq!(json::to_string(field(viewport, "pageY")?), y.to_string());
+        assert_eq!(json::to_string(field(viewport, "clientWidth")?), client.to_string());
         assert_eq!(json::to_string(field(viewport, "clientHeight")?), height.to_string());
     }
     let image = tab.command("Page.captureScreenshot", json::from_str(r#"{"format":"png"}"#)?).await?;
@@ -158,12 +169,51 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
     Ok(tab)
 }
 
+async fn order_below_fold(
+    tab: &CrawlerTab, server: &LocalHttpServer, orders: &mpsc::Receiver<mpsc::SyncSender<Response>>,
+) -> Result<()> {
+    tab.navigate(&server.url("/menu/long"), "complete", Duration::from_secs(5)).await?;
+    let top = screenshot_at(tab, 800, 600, 785, 0).await?;
+    let document = tab.command("DOM.getDocument", json::from_str(r#"{"depth":0}"#)?).await?;
+    let root = field(field(&document, "root")?, "nodeId")?;
+    let query = format!(r##"{{"nodeId":{},"selector":"#tea"}}"##, json::to_string(root));
+    let target = tab.command("DOM.querySelector", json::from_str(&query)?).await?;
+    let target = json::to_string(&target);
+    tab.command("DOM.scrollIntoViewIfNeeded", json::from_str(&target)?).await?;
+    let quads = tab.command("DOM.getContentQuads", json::from_str(&target)?).await?;
+    assert_eq!(json::to_string(field(&quads, "quads")?), "[[0,280,160,280,160,320,0,320]]");
+    let revealed = screenshot_at(tab, 800, 600, 785, 440).await?;
+    assert!(revealed != top, "order was never revealed");
+    let (finished, responses) = mpsc::sync_channel(1);
+    let _handler = tab.add_handler("Network.loadingFinished", Box::new(move |event| {
+        if let Err(error) = finished.try_send(event) { eprintln!("unexpected completion {error}"); }
+    }));
+    tab.human_click(20., 290.).await?;
+    let release = orders.recv_timeout(Duration::from_secs(5))?;
+    check_order(tab, "ordering").await?;
+    let pending = screenshot_at(tab, 800, 600, 785, 440).await?;
+    assert!(pending != revealed);
+    release.send(Response::ok("text/plain", "in stock"))?;
+    let completed = responses.recv_timeout(Duration::from_secs(5))?;
+    let id = text(field(&completed, "requestId")?)?;
+    assert_eq!(tab.response_body(id, 4096).await?, b"in stock");
+    check_order(tab, "served").await?;
+    let served = screenshot_at(tab, 800, 600, 785, 440).await?;
+    assert!(served != pending && served != revealed);
+    Ok(())
+}
+
 #[test]
 fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
     let (order, ordered) = mpsc::sync_channel(1);
     let server = LocalHttpServer::bind_handler(move |request: &Request| match request.target.as_str() {
         "/menu" if request.method == "GET" => Response::ok("text/html", MENU)
             .with_header("Set-Cookie", "order=tea; Path=/stock; HttpOnly; SameSite=Strict"),
+        "/menu/long" if request.method == "GET" => {
+            let page = MENU.replace("<body>", "<body><div style='height:720px'></div>")
+                .replace("<script>", "<div style='height:360px'></div><script>");
+            Response::ok("text/html", page)
+        }
         "/stock?item=tea" if request.method == "GET" => {
             let mut cookies = request.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("cookie"));
             if !matches!(cookies.next(), Some((_, value)) if value == "order=tea") || cookies.next().is_some() {
@@ -276,6 +326,8 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         assert_eq!(text(field(&cookies[0], "value")?)?, "tea");
         drop(handlers);
 
+        order_below_fold(&tabs[9], &server, &ordered).await?;
+        assert!(capture(&tabs[0], "served").await? == served, "scroll leaked into another tab");
         for tab in tabs { tab.close().await?; }
         session.close(false).await;
         browser.sample(0)?;
@@ -285,7 +337,12 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         let page = open(&reconnected, &server).await?;
         assert!(capture(&page, "open").await? == expected, "capture after reconnect differed");
         page.close().await?;
-        assert_eq!(server.requests().len(), 15);
+        let requests = server.requests();
+        let paths: Vec<_> = requests.iter().map(|record| record.request.target.as_str()).collect();
+        let mut expected_paths = vec!["/menu"; 10];
+        expected_paths.extend(["/stock?item=tea"; 4]);
+        expected_paths.extend(["/menu/long", "/stock?item=tea", "/menu"]);
+        assert_eq!(paths, expected_paths);
         reconnected.command("Browser.close", json::from_str("{}")?).await?;
         reconnected.close(false).await;
         browser.exited()
