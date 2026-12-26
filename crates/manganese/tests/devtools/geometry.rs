@@ -381,3 +381,73 @@ fn full_capture_uses_page_extents_without_resizing_or_scrolling_the_tab() {
     });
     client.close();
 }
+
+#[test]
+fn wheel_input_targets_the_retained_viewport_and_honors_cancellation() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    navigate(&mut client, tab, concat!(
+        "<div id=pad style='height:100px;background:orange'></div>",
+        "<div id=rest style='width:1800px;height:1200px'></div><script>",
+        "var stopDefault=true,record='',lastClick='';",
+        "document.addEventListener('wheel',function(e){",
+        "record=e.target.id+':'+e.clientX+','+e.clientY+':'+e.deltaX+','+e.deltaY+':'+e.deltaMode;",
+        "record+=':'+e.isTrusted+','+e.cancelable+':'+scrollX+','+scrollY;",
+        "if(stopDefault)e.preventDefault()},{passive:false});",
+        "window.addEventListener('wheel',function(e){record+=':'+e.defaultPrevented},{passive:false});",
+        "document.addEventListener('click',function(e){lastClick=e.target.id});</script>"
+    ));
+    let wheel = |client: &mut Client, x: f64, y: f64| {
+        client.call(tab, MOUSE, json!({"type":"mouseWheel","x":20.75,"y":10.375,"deltaX":x,"deltaY":y}));
+    };
+    let check = |client: &mut Client, x: i32, y: i32| {
+        let viewport = client.call(tab, METRICS, json!({}))["cssLayoutViewport"].clone();
+        assert_eq!(viewport, json!({"pageX":x,"pageY":y,"clientWidth":785,"clientHeight":585}));
+        assert_eq!(client.eval(tab, "scrollX+','+scrollY")["value"], format!("{x},{y}"));
+    };
+    wheel(&mut client, 0., 200.);
+    check(&mut client, 0, 0);
+    assert_eq!(client.eval(tab, "record")["value"], "pad:20,10:0,200:0:true,true:0,0:true");
+    client.eval(tab, "stopDefault=false");
+    wheel(&mut client, 0., 200.);
+    check(&mut client, 0, 200);
+    assert_eq!(client.eval(tab, "record")["value"], "pad:20,10:0,200:0:true,true:0,0:false");
+    wheel(&mut client, 12.5, 34.75);
+    check(&mut client, 13, 235);
+    assert_eq!(client.eval(tab, "record")["value"], "rest:20,10:12.5,34.75:0:true,true:0,200:false");
+    wheel(&mut client, 0.125, 0.25);
+    check(&mut client, 13, 235);
+    wheel(&mut client, -8., -12.);
+    check(&mut client, 5, 223);
+    wheel(&mut client, -10000., 10000.);
+    check(&mut client, 0, 715);
+    for kind in ["mousePressed", "mouseReleased"] {
+        client.call(tab, MOUSE, json!({"type":kind,"x":20,"y":10,"button":"left","clickCount":1}));
+    }
+    assert_eq!(client.eval(tab, "lastClick")["value"], "rest");
+    client.close();
+}
+
+#[test]
+fn invalid_or_unsupported_wheel_options_do_not_dispatch() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    navigate(&mut client, tab,
+        "<div style='height:900px'></div><script>var count=0;window.addEventListener('wheel',()=>count++)</script>");
+    for (params, code) in [
+        (json!({"type":"mouseWheel","x":1,"y":1}), -32602),
+        (json!({"type":"mouseWheel","x":1,"y":1,"deltaX":1}), -32602),
+        (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1}), -32602),
+        (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1,"deltaX":"1"}), -32602),
+        (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1e30,"deltaX":0}), -32602),
+        (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1,"deltaX":0,"modifiers":1}), -32000),
+        (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1,"deltaX":0,"buttons":1}), -32000),
+        (json!({"type":"mouseWheel","x":1,"y":1,"deltaY":1,"deltaX":0,"pointerType":"pen"}), -32000),
+    ] {
+        let reply = client.request(tab, MOUSE, params.clone());
+        assert_eq!(reply["error"]["code"], code, "{params}: {reply}");
+    }
+    assert_eq!(client.eval(tab, "count")["value"], 0);
+    assert_eq!(client.eval(tab, "scrollY")["value"], 0);
+    client.close();
+}

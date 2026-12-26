@@ -251,14 +251,19 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
-            ToPage::Mouse { width, height, input, .. } => {
+            ToPage::Mouse { width, height, .. } | ToPage::Wheel { width, height, .. } => {
                 let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
-                let result = fonts.frame().map_err(Error::from).and_then(|mut font| {
-                    page.mouse(Viewport { width, height, scale: 1 }, &mut font, input)
+                let view = Viewport { width, height, scale: 1 };
+                let result = fonts.frame().map_err(Error::from).and_then(|mut font| match request {
+                    ToPage::Mouse { input, .. } => page.mouse(view, &mut font, input)
+                        .map(|()| FromPage::MouseProcessed { id }),
+                    ToPage::Wheel { input, .. } => page.wheel(view, &mut font, input)
+                        .map(|()| FromPage::WheelProcessed { id }),
+                    _ => unreachable!(),
                 });
                 match result {
-                    Ok(()) => {
-                        packet::reply(&socket, &FromPage::MouseProcessed { id }, None)?;
+                    Ok(message) => {
+                        packet::reply(&socket, &message, None)?;
                         continue;
                     }
                     Err(error) => failure(error),

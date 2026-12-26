@@ -174,7 +174,7 @@ impl Tab {
 
     fn mouse(&mut self, params: Option<&[u8]>) -> Result<()> {
         use FieldKind::{Double, Int, String as Text};
-        use web_protocol::{MouseAction, MouseInput};
+        use web_protocol::{MouseAction, MouseInput, WheelInput};
         let [kind, x, y, button, count, buttons, modifiers, pointer, dx, dy, force, pressure, tilt_x, tilt_y, twist] =
             fields(params, [
                 required("type", Text), required("x", Double), required("y", Double),
@@ -193,17 +193,28 @@ impl Tab {
             Some(FieldValue::String(name)) => name.as_str(),
             _ => "none",
         };
+        if modifiers.is_some_and(|value| value != FieldValue::Int(0))
+            || matches!(pointer, Some(FieldValue::String(ref name)) if name != "mouse")
+            || [force, pressure, tilt_x, tilt_y, twist].iter().any(Option::is_some) {
+            return Err(Error::Unavailable("Unsupported pointer options".into()));
+        }
+        if kind == "mouseWheel" {
+            let (Some(FieldValue::Double(dx)), Some(FieldValue::Double(dy))) = (dx, dy) else {
+                return Err(Error::Invalid("Wheel input requires deltaX and deltaY".into()));
+            };
+            if button != "none" || click_count != 0 || buttons.is_some_and(|v| v != FieldValue::Int(0)) {
+                return Err(Error::Unavailable("Wheel input with pressed buttons is unsupported".into()));
+            }
+            let input = WheelInput::new(x, y, dx, dy).map_err(|e| Error::Invalid(e.to_string()))?;
+            return Ok(self.page.wheel(self.width, self.height, input)?);
+        }
         let (action, mask) = match (kind.as_str(), button) {
             ("mouseMoved", "none") if click_count == 0 => (MouseAction::Move, 0),
             ("mousePressed", "left") => (MouseAction::Press { click_count }, 1),
             ("mouseReleased", "left") => (MouseAction::Release { click_count }, 0),
-            ("mouseWheel", _) => return Err(Error::Unavailable("Wheel input is unsupported".into())),
             _ => return Err(Error::Invalid("Expected a move or left button transition".into())),
         };
-        if buttons.is_some_and(|value| value != FieldValue::Int(mask))
-            || modifiers.is_some_and(|value| value != FieldValue::Int(0))
-            || matches!(pointer, Some(FieldValue::String(ref name)) if name != "mouse")
-            || [dx, dy, force, pressure, tilt_x, tilt_y, twist].iter().any(Option::is_some) {
+        if buttons.is_some_and(|value| value != FieldValue::Int(mask)) || dx.is_some() || dy.is_some() {
             return Err(Error::Unavailable("Unsupported pointer options".into()));
         }
         let input = MouseInput::new(x, y, action).map_err(|e| Error::Invalid(e.to_string()))?;

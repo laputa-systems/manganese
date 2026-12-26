@@ -171,8 +171,12 @@ and releases in viewport CSS pixels. The page hit-tests its current
 block and inline fragments for each event. Set a positive `clickCount` on the press
 to send a click on release. A count of two also sends `dblclick`.
 DOM listeners and queued jobs run in the page's own realm. These
-events grant no permissions. Dragging, wheel input, default actions
-and full load-event ordering remain open.
+events grant no permissions. For `mouseWheel`, provide both `deltaX`
+and `deltaY` in CSS pixels, with no button, click count or modifiers.
+A non-passive wheel listener can cancel motion. A passive-only path
+sees the new offset. Fractional motion accumulates between events.
+A changed pixel offset dispatches a bubbling document scroll event.
+Dragging, other default actions and full load-event ordering remain open.
 
 The DOM inspector reads the page tree without evaluating script.
 `DOM.getDocument` assigns fresh node IDs to one attachment and defaults
@@ -210,9 +214,11 @@ when possible. Geometry, hit testing, mouse events and ordinary PNGs
 use the same offset. Scripts can read both coordinates through
 `scrollX`, `scrollY`, `pageXOffset` and `pageYOffset`. The renderer
 reuses layout for pure scrolling.
-A resize or script entry can require a new layout. The next layout
-clamps both offsets, and a new page starts at the origin. Partial
-reveal rectangles and wheel input remain open.
+Wheel dispatch enters script and can invalidate layout, as can a
+resize. The next layout clamps both offsets. A listener that shrinks
+the document and reads the offset before returning can still see
+the old position until layout runs. A new page starts at the origin.
+Partial reveal rectangles remain open.
 
 The page keeps a fixed tree structure after parsing. Inspector snapshots therefore
 use the document's preorder indices internally. Adding structural edits
@@ -310,7 +316,10 @@ URLs, resource types and all three response bodies before it finds
 the button by selector, reveals it, checks its quad and clicks
 at the new screen position. DevTools and both JavaScript getters
 must agree on a vertical offset of 440 through both stock states.
-Full-document PNGs must agree across the scroll and change after
+The crawler wheels up and back before and after the stock label
+extends the page. Each return to the button must reproduce the
+viewport PNG for that state. The top scrollbar thumb must change.
+Full-document PNGs must agree across scrolling and change after
 the order. The crawler compares browser provenance with
 the page navigator and all received user-agent headers. The earlier
 order retains its pixels. The test closes all tabs,

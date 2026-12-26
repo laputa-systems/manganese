@@ -220,6 +220,14 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
     Ok(tab)
 }
 
+async fn wheel(tab: &CrawlerTab, delta: i32, y: u32, document: &[u8]) -> Result<Vec<u8>> {
+    let input = format!(r#"{{"type":"mouseWheel","x":80,"y":300,"deltaX":0,"deltaY":{delta}}}"#);
+    tab.command("Input.dispatchMouseEvent", json::from_str(&input)?).await?;
+    let visible = screenshot_at(tab, 800, 600, 785, y).await?;
+    assert!(full_document(tab).await? == document, "wheel scroll changed document capture at y={y}");
+    Ok(visible)
+}
+
 async fn order_below_fold(
     tab: &CrawlerTab, server: &LocalHttpServer, orders: &mpsc::Receiver<mpsc::SyncSender<Response>>,
 ) -> Result<()> {
@@ -254,6 +262,8 @@ async fn order_below_fold(
     let revealed = screenshot_at(tab, 800, 600, 785, 440).await?;
     assert!(full_document(tab).await? == full, "viewport offset changed the full page");
     assert!(revealed != top, "order was never revealed");
+    assert!(wheel(tab, -440, 0, &full).await? == top, "wheel did not restore the top");
+    assert!(wheel(tab, 440, 440, &full).await? == revealed, "wheel did not reveal the order");
     let (finished, responses) = mpsc::sync_channel(1);
     let _handler = tab.add_handler("Network.loadingFinished", Box::new(move |event| {
         if let Err(error) = finished.try_send(event) { eprintln!("unexpected completion {error}"); }
@@ -272,6 +282,9 @@ async fn order_below_fold(
     assert!(complete != full && full_document(tab).await? == complete);
     let served = screenshot_at(tab, 800, 600, 785, 440).await?;
     assert!(served != pending && served != revealed);
+    assert!(complete[20..24] > full[20..24], "stock label did not extend the menu");
+    assert!(wheel(tab, -440, 0, &complete).await? != top, "scrollbar missed new menu height");
+    assert!(wheel(tab, 440, 440, &complete).await? == served, "wheel did not restore the served order");
     Ok(())
 }
 

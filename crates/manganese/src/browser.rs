@@ -179,6 +179,14 @@ impl Page {
     }
 
 
+    pub fn wheel(&mut self, width: u32, height: u32, input: web_protocol::WheelInput) -> io::Result<()> {
+        let (reply, _) = self.process.call(ToPage::Wheel { id: self.process.next, width, height, input }, None)?;
+        match reply {
+            FromPage::WheelProcessed { .. } => Ok(()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
     pub fn take_request(&mut self) -> io::Result<Option<(NonZeroU64, String)>> {
         let (reply, _) = self.process.call(ToPage::TakeRequest { id: self.process.next }, None)?;
         match reply {

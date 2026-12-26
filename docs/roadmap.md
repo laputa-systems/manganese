@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `53f5b42`, including the shared shaping and raster libraries. Filtered
+  `320f47a`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -68,8 +68,10 @@ This is the single plan for this repository: all current and future work, and th
   use the same fragments. A page retains its layout across scrolling,
   shares one offset between script, input, boxes and paint and clamps both
   axes after a resize or edit. Scripts can change text and comments
-  without replacing the node. The window receives readiness and mouse
-  events. Listener callbacks and microtasks run in the page realm.
+  without replacing the node. Wheel input dispatches a trusted event,
+  observes cancellation and accumulates fractional motion. The window
+  receives readiness, mouse and scroll events. Listener callbacks and
+  microtasks run in the page realm.
   Document loads, same-origin subresources and XHR share a bounded
   in-memory cookie jar across tabs. Each redirect selects again.
   Network and Storage commands inspect and edit the same jar. Changes
@@ -86,7 +88,7 @@ This is the single plan for this repository: all current and future work, and th
   Full PNG captures use the measured document extent without changing
   the scroll position or the layout viewport. The inline line breaker
   now accounts for a single 1/64 CSS pixel of rounding at the edge.
-  Continue with wheel input, structured script results,
+  Continue with structured script results,
   persistent storage, isolated worlds, command-line bindings,
   text-node quads and font fallback.
   The initial process tests do not complete the sandbox or its security
@@ -101,7 +103,9 @@ This is the single plan for this repository: all current and future work, and th
   the viewport. The crawler verifies the linked CSS and script
   responses, reveals the button, verifies its quad, clicks
   it and checks the response text in the live DOM at the same scroll
-  position. Scripts can cancel or reopen a stalled
+  position. Wheel round trips before and after the menu grows restore
+  the button's viewport image without changing full-page captures.
+  Scripts can cancel or reopen a stalled
   XHR without waiting for the old transfer to finish.
   In earlier measurements browser and page anonymous RSS totaled
   13292 to 15336 KiB with one menu tab and 58956 to 64836 KiB with
