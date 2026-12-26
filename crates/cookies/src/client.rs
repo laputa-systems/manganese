@@ -93,14 +93,19 @@ impl CookieJar {
         self.jar.advance(micros);
     }
 
-    /// Parses and stores one `Set-Cookie` line received in a response to `url`.
+    /// Parses and stores one cookie for `url`. Script writes cannot set or overwrite HttpOnly cookies.
     /// Returns `None` when the URL or the line cannot be parsed into a cookie.
     pub fn set(&mut self, url: &str, line: &str, source: SourceType, partition: Option<PartitionKey>) -> Option<AccessResult> {
         let url = Url::parse(url).ok()?;
-        let parsed = create(&url, line, self.jar.now(), partition, source);
+        self.set_at(&url, line, source, partition)
+    }
+
+    fn set_at(&mut self, url: &Url, line: &str, source: SourceType, partition: Option<PartitionKey>) -> Option<AccessResult> {
+        let parsed = create(url, line, self.jar.now(), partition, source);
         let cookie = parsed.cookie?;
         debug_assert!(parsed.status.is_include());
-        Some(self.jar.set(cookie, &url, &first_party()))
+        let options = CookieOptions { exclude_httponly: source == SourceType::Script, ..first_party() };
+        Some(self.jar.set(cookie, url, &options))
     }
 
     /// The `Cookie` request header for `url` in a first-party request, without a partition key.
@@ -117,15 +122,25 @@ impl CookieJar {
     /// Selects cookies for a browser-initiated top-level GET, including its first-party partition.
     pub fn navigation_header(&mut self, url: &str) -> String {
         self.refresh_time();
-        let key = PartitionKey { top_level_site: crate::cookie::schemeful_site(url), has_cross_site_ancestor: false };
-        self.cookie_header_for_partition(url, &key)
+        self.cookie_header_for_partition(url, &first_party_partition(url))
     }
 
     /// Select HTTP cookies for a browser navigation or same-origin request and record access.
     pub fn first_party_header(&mut self, url: &Url) -> String {
+        self.select_first_party(url, SourceType::Http)
+    }
+
+    /// Read a top-level document's unpartitioned and first-party partitioned cookies, excluding HttpOnly.
+    pub fn first_party_document_cookie(&mut self, url: &Url) -> String {
+        self.select_first_party(url, SourceType::Script)
+    }
+
+    fn select_first_party(&mut self, url: &Url, source: SourceType) -> String {
         self.refresh_time();
-        let key = PartitionKey { top_level_site: crate::cookie::schemeful_site(url.as_str()), has_cross_site_ancestor: false };
-        let options = CookieOptions { update_access_time: true, ..first_party() };
+        let key = first_party_partition(url.as_str());
+        let options = CookieOptions {
+            exclude_httponly: source == SourceType::Script, update_access_time: true, ..first_party()
+        };
         let (included, _) = self.jar.get(url, &options, PartitionCollection::One(Some(key)));
         self.jar.line(&included)
     }
@@ -140,8 +155,13 @@ impl CookieJar {
     /// Applies one Set-Cookie field at the top-level document response URL.
     pub fn set_from_navigation(&mut self, url: &str, value: &str) -> Option<AccessResult> {
         self.refresh_time();
-        let key = PartitionKey { top_level_site: crate::cookie::schemeful_site(url), has_cross_site_ancestor: false };
-        self.set(url, value, SourceType::Http, Some(key))
+        self.set(url, value, SourceType::Http, Some(first_party_partition(url)))
+    }
+
+    /// Apply a top-level document.cookie assignment. A malformed line returns `None`.
+    pub fn set_from_document(&mut self, url: &Url, line: &str) -> Option<AccessResult> {
+        self.refresh_time();
+        self.set_at(url, line, SourceType::Script, Some(first_party_partition(url.as_str())))
     }
 
     /// Selects cookies for a resource request when credentials and cookie settings permit access.
@@ -220,6 +240,10 @@ impl CookieJar {
         let (included, _) = self.jar.get(&url, options, collection);
         self.jar.line(&included)
     }
+}
+
+fn first_party_partition(url: &str) -> PartitionKey {
+    PartitionKey { top_level_site: crate::cookie::schemeful_site(url), has_cross_site_ancestor: false }
 }
 
 fn first_party() -> CookieOptions {
@@ -341,6 +365,44 @@ mod limit_tests {
         let (selected, _) = jar.cookie_list(&url, &first_party(), PartitionCollection::All);
         assert_eq!(jar.jar.line(&selected), "c=plain; c=a; c=z");
         assert_eq!(jar.first_party_header(&url), "c=plain");
+    }
+
+    #[test]
+    fn document_writes_cannot_expose_replace_or_expire_http_only_cookies() {
+        let mut jar = CookieJar::in_memory();
+        let url = Url::parse("https://example.org/doc/page").unwrap();
+        assert!(jar.set_from_navigation(url.as_str(), "only=private; HttpOnly; Path=/").unwrap().status.is_include());
+        assert!(jar.set_from_document(&url, "visible=one").unwrap().status.is_include());
+        for line in ["only=new; Path=/", "only=; Max-Age=0; Path=/", "other=two; HttpOnly"] {
+            assert!(!jar.set_from_document(&url, line).unwrap().status.is_include());
+            assert_eq!(jar.first_party_document_cookie(&url), "visible=one");
+            assert_eq!(jar.first_party_header(&url), "visible=one; only=private");
+        }
+        assert_eq!(jar.cookies().iter().filter(|c| c.source_type == SourceType::Script).count(), 1);
+        assert!(!jar.set(url.as_str(), "only=public; Path=/", SourceType::Script, None).unwrap().status.is_include());
+        let private = "p=secret; HttpOnly; Secure; Partitioned; Path=/";
+        assert!(jar.set_from_navigation(url.as_str(), private).unwrap().status.is_include());
+        assert!(!jar.set_from_document(&url, "p=new; Secure; Partitioned; Path=/").unwrap().status.is_include());
+        assert_eq!(jar.first_party_document_cookie(&url), "visible=one");
+        assert_eq!(jar.first_party_header(&url), "visible=one; only=private; p=secret");
+    }
+
+    #[test]
+    fn document_cookies_obey_default_path_first_party_partition_and_line_parsing() {
+        let mut jar = CookieJar::in_memory();
+        let url = Url::parse("https://example.org/doc/page").unwrap();
+        let other = PartitionKey { top_level_site: "https://other.test".into(), has_cross_site_ancestor: false };
+        assert!(jar.set(url.as_str(), "p=elsewhere; Partitioned; Secure", Http, Some(other)).unwrap().status.is_include());
+        for line in ["visible=one", "p=part; Partitioned; Secure", "blocked=one; Domain=example.invalid",
+            "accent=嗨", "a=a\r\nb=b", "a=a\0b=b", "empty"] {
+            jar.advance(1000);
+            jar.set_from_document(&url, line);
+        }
+        assert_eq!(jar.first_party_document_cookie(&url), "visible=one; p=part; accent=嗨; empty");
+        assert_eq!(jar.first_party_document_cookie(&url.join("/other").unwrap()), "");
+        jar.set_from_document(&url, "visible=x; Max-Age=0");
+        assert_eq!(jar.first_party_document_cookie(&url), "p=part; accent=嗨; empty");
+        assert_eq!(jar.first_party_header(&url), "p=part; accent=嗨; empty");
     }
 
     #[test]
