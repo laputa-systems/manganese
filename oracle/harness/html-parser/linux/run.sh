@@ -4,14 +4,19 @@ set -eu
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot on Threadripper}"
 : "${TMPDIR:?set TMPDIR to the checkout scratch directory}"
 : "${WPT_ROOT:?set WPT_ROOT to the pinned WPT checkout}"
-test "$(hostname)" = threadripper
+machine=$(hostname)
+test "$machine" = threadripper
 out=$(mktemp -d "$TMPDIR/parser.XXXXXXXX")
 short="$HOME/.s/mhp-$$"
 job=
 cleanup() {
     cleanup_rc=0
-    if [ -L "$short" ] && [ "$(readlink "$short")" = "$out" ]; then
-        unlink "$short" || cleanup_rc=$?
+    if [ -L "$short" ]; then
+        if destination=$(readlink "$short"); then
+            if [ "$destination" = "$out" ]; then unlink "$short" || cleanup_rc=$?; fi
+        else
+            cleanup_rc=$?
+        fi
     fi
     rm -rf "$out" || cleanup_rc=$?
     return "$cleanup_rc"
@@ -42,14 +47,16 @@ run_phase() {
     job=
 }
 
-test "$(git -C "$WPT_ROOT" rev-parse HEAD)" = ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc
+revision=$(git -C "$WPT_ROOT" rev-parse HEAD)
+test "$revision" = ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc
 resources=html/syntax/parsing/resources
 changes=$(git -C "$WPT_ROOT" status --porcelain --untracked-files=all -- "$resources")
 test -z "$changes"
 export LC_ALL=C PYTHONDONTWRITEBYTECODE=1 CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
 export CARGO_TARGET_DIR="$TMPDIR/html-target"
-cd "$(dirname "$0")"
-run_phase ./sources.sh
+here=$(dirname "$0")
+cd "$here/.."
+run_phase ./linux/sources.sh
 export RUSTC_WRAPPER="$PWD/rustc-probe"
 run_phase cargo build --locked
 run_phase cargo test --locked --offline --test cli

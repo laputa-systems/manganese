@@ -1,11 +1,12 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname "$0")"
+here=$(dirname "$0")
+cd "$here/.."
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot on Threadripper}"
 : "${TMPDIR:?set TMPDIR to the checkout scratch directory}"
 export CARGO_BUILD_JOBS="$CPU_SLOT_COUNT" PYTHONDONTWRITEBYTECODE=1 RUSTC_WRAPPER=kache
-pin=1f8ec02e2e85d75e49e53f60400306f667f28ce9
+pin=$(cat ../wpt/ladybird.rev)
 mkdir -p .work/tmp
 cd .work/tmp
 if [ ! -d ladybird/.git ]; then
@@ -21,12 +22,15 @@ timeout -k 5 300 git -C ladybird sparse-checkout set --cone AK Meta/Generators M
     Libraries/LibJS/Rust/src/runtime Libraries/LibWeb Libraries/LibAllocator
 timeout -k 5 300 git -C ladybird sparse-checkout add --skip-checks Tests/LibWeb/tokenizer-test.html
 timeout -k 5 600 git -C ladybird checkout --quiet --detach "$pin"
-test "$(git -C ladybird rev-parse HEAD)" = "$pin"
-test -z "$(git -C ladybird status --porcelain)"
+revision=$(git -C ladybird rev-parse HEAD)
+test "$revision" = "$pin"
+changes=$(git -C ladybird status --porcelain)
+test -z "$changes"
 mkdir -p parser
 for folder in AK Meta Libraries Tests; do
     if [ ! -L "parser/$folder" ]; then ln -s "../ladybird/$folder" "parser/$folder"; fi
-    test "$(readlink "parser/$folder")" = "../ladybird/$folder"
+    destination=$(readlink "parser/$folder")
+    test "$destination" = "../ladybird/$folder"
 done
 jaq --from toml --to toml '
     .workspace.members=["AK/Rust","Meta/RustBuildSupport","Libraries/LibAllocator",

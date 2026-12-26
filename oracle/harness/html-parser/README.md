@@ -9,10 +9,11 @@ archive installed as for [WPT replay](../wpt/README.md).
 export WPT_ROOT="$HOME/repos/laputa-systems/vanadium/.work/src/wpt"
 export TMPDIR="$PWD/.work/tmp"
 mkdir -p "$TMPDIR"
-agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 3 -- oracle/harness/html-parser/run.sh
+agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 3 -- oracle/harness/html-parser/linux/run.sh
 ```
 
-The script fetches pinned sources into scratch, runs Ladybird's Rust
+The Linux driver uses a loopback network namespace, process groups and
+BusyBox timeout with a five-second kill grace period. It fetches pinned sources into scratch, runs Ladybird's Rust
 parser tests, compares debug and release reports byte for byte and
 tests the project fixtures in two clean Hydrogen profiles in a loopback
 namespace. Use absolute paths. The first run needs Git and Cargo network
@@ -57,7 +58,7 @@ The program validates all filenames before emitting rows. Use
 supplies the tokenizer and tree constructor. The host translates
 opaque handles to indices in the same arena used by
 [html5ever](https://docs.rs/html5ever/0.40.1/html5ever/).
-`sources.sh` narrows the upstream workspace without editing donor files.
+`linux/sources.sh` narrows the upstream workspace without editing donor files.
 `rustc-probe` selects Ladybird's test string representation for that
 crate only. This removes the C++ flystring dependency for the experiment.
 It also compiles unused upstream test helpers. Remove this switch if an
