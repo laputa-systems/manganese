@@ -57,8 +57,12 @@ This is the single plan for this repository: all current and future work, and th
   in-memory cookie jar across tabs. Each redirect selects again.
   Network and Storage commands inspect and edit the same jar. Changes
   made during a Fetch pause apply when the request resumes.
+  A private memory cache serves fresh GETs for documents, scripts,
+  styles and XHR. It checks outgoing cookies and Vary, preserves
+  response bodies and honors reload and DevTools cache controls.
+  A clear also blocks writes from requests already in flight.
   Continue with scrolling, HTTP/2 connection reuse, document cookies,
-  persistent storage, cache, isolated worlds, command-line bindings,
+  persistent storage, conditional requests, isolated worlds, command-line bindings,
   text-node quads, exact wrapping thresholds and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)

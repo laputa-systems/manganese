@@ -8,7 +8,7 @@ use std::sync::Arc;
 use devtools_endpoint::launch::HEADLESS_USER_AGENT;
 use http1::client::{Attempt, Connected, PreparedRequest, send_attempt};
 use http1::redirect::is_redirect_status;
-use http1::request::{CacheLoad, RequestInfo, UploadBody};
+use http1::request::{RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
 use http1::response_headers::HttpResponseHeaders;
 use http1::response_reader::{ConnectionVerdict, Misdirection};
@@ -73,7 +73,7 @@ pub(super) fn prepare(request: Request, url: RequestUrl) -> RequestInfo {
     RequestInfo {
         url,
         method: b"GET".to_vec(),
-        cache_load: CacheLoad::Normal,
+        cache_load: request.cache_load,
         upload: UploadBody::None,
         caller_headers: headers,
         referrer: (!request.referer.is_empty()).then_some(request.referer),

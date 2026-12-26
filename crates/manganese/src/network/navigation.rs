@@ -54,7 +54,7 @@ fn response_info(url: &Url, head: &HttpResponseHeaders, mime: &[u8], size: usize
     let essence = mime.split(|&c| c == b';').next().unwrap_or_default();
     let security = if url.scheme() == "https" { "secure" } else { "insecure" };
     format!(
-        r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":false,"connectionId":0,"encodedDataLength":{size},"protocol":"{protocol}","securityState":"{security}"}}"#,
+        r#"{{"url":{},"status":{status},"statusText":{},"headers":{},"mimeType":{},"charset":"","connectionReused":false,"connectionId":0,"fromDiskCache":false,"encodedDataLength":{size},"protocol":"{protocol}","securityState":"{security}"}}"#,
         string(&url[..Position::AfterQuery]), string(&String::from_utf8_lossy(phrase)),
         headers(&head.header_lines()), string(&String::from_utf8_lossy(essence))
     )
@@ -127,13 +127,15 @@ impl<'a> Navigation<'a> {
         self.events.publish(&Session::Page(self.frame.to_owned()), &event);
     }
 
-    pub(super) async fn intercept(&mut self, url: &Url, parsed: &RequestUrl) -> io::Result<Option<Response>> {
+    pub(super) async fn intercept(&mut self, url: &Url, parsed: &RequestUrl, cache_load: http1::request::CacheLoad)
+        -> io::Result<Option<Response>> {
         let url = &url[..Position::AfterQuery];
         let (kind, document, initiator, priority) = match &self.xhr {
             Some(xhr) => (Kind::Xhr, &xhr.document[..Position::AfterQuery], "script", "High"),
             None => (Kind::Document, url, "other", "VeryHigh"),
         };
         let mut fields = transport::headers(kind, parsed);
+        fields.extend(cache_load.headers().iter().map(|&(name, value)| (name.to_vec(), value.to_vec())));
         if self.xhr.is_some() { fields.push((b"Referer".to_vec(), document.as_bytes().to_vec())); }
         let fields: Vec<_> = fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs_f64();
@@ -156,6 +158,12 @@ impl<'a> Navigation<'a> {
             DocumentDecision::Fail(code) => Err(rejected(code)),
             DocumentDecision::Continue(_) => Ok(None),
         }
+    }
+
+    pub(super) fn served_from_cache(&mut self) {
+        self.events.publish(&Session::Page(self.frame.to_owned()), &format!(
+            r#"{{"method":"Network.requestServedFromCache","params":{{"requestId":"{}"}}}}"#, self.request_id()
+        ));
     }
 
     pub(super) fn received(&mut self, url: &Url, response: &Response) {

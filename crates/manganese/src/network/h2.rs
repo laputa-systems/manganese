@@ -101,7 +101,7 @@ mod tests {
         let url = "https://example.test:8443/p%20a?q=1#part";
         let info = transport::prepare(Request {
             kind: Kind::Xhr, url: url.into(), referer: "https://example.test:8443/document".into(),
-            cookie: "a=one; b=two".into(),
+            cookie: "a=one; b=two".into(), cache_load: http1::request::CacheLoad::BypassCache,
         }, RequestUrl::parse(url).unwrap());
         let (request, priority) = request(&info, Kind::Xhr).unwrap();
         assert_eq!(priority, RequestPriority::Medium);
@@ -115,6 +115,8 @@ mod tests {
         assert_eq!(fields["sec-fetch-mode"], "cors");
         assert_eq!(fields["referer"], "https://example.test:8443/document");
         assert_eq!(fields["cookie"], "a=one; b=two");
+        assert_eq!(fields["pragma"], "no-cache");
+        assert_eq!(fields["cache-control"], "no-cache");
         assert_eq!(fields["priority"], "u=1, i");
     }
 

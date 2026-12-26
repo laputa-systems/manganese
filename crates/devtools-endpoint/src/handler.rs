@@ -705,7 +705,7 @@ impl Handler {
         answer
     }
 
-    fn cache_policy(&self, target: &str) -> crate::endpoint::CachePolicy {
+    pub(crate) fn cache_policy(&self, target: &str) -> crate::endpoint::CachePolicy {
         let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
         sessions.retain(|(_, sink)| sink.strong_count() > 0);
         if sessions.iter().any(|(session, sink)| {

@@ -304,6 +304,29 @@ request selects cookies after that pause. Synchronous parser resource
 loads still occupy the page host. Script access to document cookies and
 persistent profiles remain open.
 
+After interception and cookie selection, a normal GET can reuse
+a fresh 200 response in the browser's private memory cache. It matches
+the URL without a fragment, resource type, outgoing cookies and
+`Vary` fields on the prepared request. The cache keeps one variant
+per URL and resource type. A different variant misses. The browser
+checks policy again on delivery and updates `Age` on reuse. It
+never replays `Set-Cookie`. See [HTTP caching](https://www.rfc-editor.org/rfc/rfc9111.html#section-4).
+Qualified `no-cache`, unsupported Vary fields and excessive field
+counts skip storage. Fulfilled interceptions never populate the cache.
+
+The browser evicts least recently used entries above 128 responses or
+32 MiB charged for decoded bodies, serialized metadata, certificate
+chains, URLs and cookie values. `Network.clearBrowserCache` evicts
+all entries and revokes writes from earlier requests still in flight.
+`Network.setCacheDisabled` and `Page.reload` with `ignoreCache` send
+`Cache-Control: no-cache` and `Pragma: no-cache`. Ordinary reload sends
+`Cache-Control: max-age=0`. These requests skip lookup and can refresh
+the entry. Parser resources inherit navigation policy. XHRs read the
+current policy when starting. On a hit, DevTools reports
+`Network.requestServedFromCache`, zero transferred bytes and the
+decoded response body. Run the `network::cache` tests with the native
+suite to exercise hit, miss, interception and clear during a stalled load.
+
 The browser checks the [Fetch port list](https://fetch.spec.whatwg.org/#port-blocking),
 redirects, origin, response policy and type. It resolves a name and
 connects directly. A separate filtered process receives one connected
@@ -333,8 +356,8 @@ and headers. Use an unencoded body with `Fetch.fulfillRequest`.
 The browser rejects credentials in URLs, secure-to-insecure redirects,
 cross-origin subresources and unsupported policy headers, including
 CSP and cross-origin isolation. Connection reuse, simultaneous HTTP/2
-streams, durable cookies, cookie APIs, cache, SOCKS5 and security review remain
-open. Reproduce the loopback checks with `make native-test` under the
+streams, durable cookies, document cookies, conditional validation,
+persistent cache storage, SOCKS5 and security review remain open. Reproduce the loopback checks with `make native-test` under the
 same admission limits as above. The filtered TLS test worker trusts
 a fixture root at a fixed time. Neither override is available to the
 browser or its production workers.

@@ -14,6 +14,7 @@ font-match = { path = "../font-match", features = ["embedded-fonts"] }
 h2-client = { path = "../h2-client" }
 http = "1.5.0"
 http1 = { path = "../http1" }
+http-cache = { path = "../http-cache" }
 http-content-decoding = { path = "../http-content-decoding" }
 img-png = { path = "../../vendor/img/codecs/png", default-features = false }
 js-engine.workspace = true

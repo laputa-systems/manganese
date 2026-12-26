@@ -1,3 +1,6 @@
+#[path = "network/cache.rs"]
+mod cache;
+
 #[path = "network/cookies.rs"]
 mod cookies;
 

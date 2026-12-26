@@ -143,12 +143,12 @@ impl Browser {
                 return Err(NavigationFailure::Failed("Unsupported custom navigation headers".into()));
             }
             let mut nav = crate::network::Navigation::start(&self.events, frame, &loader);
-            let load = crate::network::document(&self.network, requested, &mut nav, || target.closed()).await
+            let load = crate::network::document(&self.network, requested, command.cache_policy(), &mut nav, || target.closed()).await
                 .map_err(|e| e.to_string())?;
             observation = Some(nav);
             let url = load.url.as_str().to_owned();
             let path = load.url.path().to_owned();
-            target.base = Some(self.network.bind(load.url));
+            target.base = Some(self.network.bind(load.url, command.cache_policy()));
             (url, path, load.body, load.chain)
         } else {
             (requested.into(), "/".into(), crate::resources::document(requested).map_err(str::to_owned)?, None)
@@ -270,6 +270,8 @@ pub fn serve(port: u16) -> io::Result<()> {
         nodes: inspector::NodeIds::default(),
     };
     let cookies = endpoint.register_cookie_owner()?;
+    let cache = endpoint.register_cache_owner()?;
     let network = browser.network.clone();
-    smol::block_on(smol::future::or(browser.run(&endpoint), network.serve(cookies)))
+    let controls = smol::future::or(network.serve(cookies), network.evict(cache));
+    smol::block_on(smol::future::or(browser.run(&endpoint), controls))
 }

@@ -1,3 +1,4 @@
+mod cache;
 mod h2;
 mod navigation;
 mod session;
@@ -8,6 +9,8 @@ use std::io;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+use devtools_endpoint::endpoint::CachePolicy;
+use http1::request::CacheLoad;
 use http1::request_url::RequestUrl;
 use http1::response_headers::HttpResponseHeaders;
 use url_parser::Url;
@@ -28,6 +31,7 @@ struct Fetch<'a> {
     kind: Kind,
     source: Option<&'a Url>,
     session: &'a Session,
+    policy: CachePolicy,
 }
 
 impl Kind {
@@ -91,30 +95,65 @@ async fn connect(url: &RequestUrl, deadline: Instant, closed: &impl Fn() -> bool
     Err(io::Error::new(failure, reason))
 }
 
+enum Source {
+    Network(cache::Write),
+    Memory,
+    Fulfilled,
+}
+
+impl Source {
+    fn accept(
+        self, session: &Session, url: &Url, response: &Response, mut navigation: Option<&mut Navigation<'_>>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Network(write) => {
+                let received = cache::now()?;
+                session.receive(url, &response.head)?;
+                session.cache.borrow_mut().finish(write, response, received);
+            }
+            Self::Fulfilled => session.receive(url, &response.head)?,
+            Self::Memory => {
+                if let Some(nav) = navigation.as_deref_mut() { nav.served_from_cache(); }
+            }
+        }
+        if let Some(nav) = navigation { nav.received(url, response); }
+        Ok(())
+    }
+}
+
 async fn attempt(
     url: &Url, fetch: Fetch<'_>, deadline: Instant, closed: &impl Fn() -> bool,
     navigation: Option<&mut Navigation<'_>>,
-) -> io::Result<Response> {
-    let Fetch { kind, source, session } = fetch;
+) -> io::Result<(Response, Source)> {
+    let Fetch { kind, source, session, policy: mode } = fetch;
+    let cache_load = match mode {
+        CachePolicy::Default => CacheLoad::Normal,
+        CachePolicy::Validate => CacheLoad::ValidateCache,
+        CachePolicy::Bypass => CacheLoad::BypassCache,
+    };
     let parsed = policy(url, source)?;
     checkpoint(deadline, closed)?;
-    if let Some(nav) = navigation && let Some(response) = nav.intercept(url, &parsed).await? {
-        return Ok(response);
+    if let Some(nav) = navigation && let Some(response) = nav.intercept(url, &parsed, cache_load).await? {
+        return Ok((response, Source::Fulfilled));
     }
     checkpoint(deadline, closed)?;
     let cookie = session.header(url)?;
+    let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
+    let request = Request { kind, url: url.as_str().to_owned(), referer, cookie, cache_load };
+    let write = match session.cache.borrow_mut().lookup(&request, &parsed, cache::now()?)? {
+        cache::Lookup::Hit(response) => return Ok((response, Source::Memory)),
+        cache::Lookup::Miss(write) => write,
+    };
     let stream = connect(&parsed, deadline, closed).await?;
     checkpoint(deadline, closed)?;
     let worker = Worker::spawn(Role::Network(stream))?;
-    let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
-    let request = Request { kind, url: url.as_str().to_owned(), referer, cookie };
     let response = {
         let socket = smol::Async::new_nonblocking(&worker.socket)?;
         socket.write_with(|fd| wire::start(fd, &request)).await?;
         socket.read_with(|fd| wire::response(fd, kind, parsed.is_cryptographic())).await
     };
     worker.finish(deadline).await?;
-    response
+    Ok((response?, Source::Network(write)))
 }
 
 fn decode_error(error: http_content_decoding::DecodeError) -> io::Error {
@@ -189,13 +228,12 @@ async fn redirects(
     mut navigation: Option<&mut Navigation<'_>>,
 ) -> io::Result<Load> {
     for _ in 0..=16 {
-        let response = attempt(&url, fetch, deadline, closed, navigation.as_deref_mut()).await?;
+        let (response, source) = attempt(&url, fetch, deadline, closed, navigation.as_deref_mut()).await?;
         checkpoint(deadline, closed)?;
         delivery(&response.head, fetch.kind)?;
         if !http1::redirect::is_redirect_status(response.head.response_code()) {
             str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
-            fetch.session.receive(&url, &response.head)?;
-            if let Some(nav) = navigation { nav.received(&url, &response); }
+            source.accept(fetch.session, &url, &response, navigation)?;
             return Ok(Load {
                 url, status: u16::try_from(response.head.response_code()).map_err(|_| io::ErrorKind::InvalidData)?,
                 body: response.body,
@@ -210,16 +248,15 @@ async fn redirects(
         if url.scheme() == "https" && next.scheme() != "https" {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "net::ERR_UNSAFE_REDIRECT"));
         }
-        fetch.session.receive(&url, &response.head)?;
-        if let Some(nav) = navigation.as_deref_mut() { nav.received(&url, &response); }
+        source.accept(fetch.session, &url, &response, navigation.as_deref_mut())?;
         url = next;
     }
     Err(io::Error::other("net::ERR_TOO_MANY_REDIRECTS"))
 }
 
-pub async fn document(session: &Session, url: &str, navigation: &mut Navigation<'_>, closed: impl Fn() -> bool) -> io::Result<Load> {
+pub async fn document(session: &Session, url: &str, policy: CachePolicy, navigation: &mut Navigation<'_>, closed: impl Fn() -> bool) -> io::Result<Load> {
     let parsed = Url::parse(url).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "net::ERR_INVALID_URL"))?;
-    let fetch = Fetch { kind: Kind::Document, source: None, session };
+    let fetch = Fetch { kind: Kind::Document, source: None, session, policy };
     load(parsed, fetch, Instant::now() + Duration::from_secs(15), closed, Some(navigation)).await
         .inspect_err(|error| navigation.failed(error))
 }
@@ -229,12 +266,12 @@ pub async fn xhr(
 ) -> io::Result<Load> {
     use devtools_endpoint::registry::{IdSource, RandomIds};
 
-    let Document { url: base, session } = base.ok_or(io::ErrorKind::PermissionDenied)?;
+    let Document { url: base, session, .. } = base.ok_or(io::ErrorKind::PermissionDenied)?;
     let url = base.join(&reference).map_err(|_| io::ErrorKind::InvalidInput)?;
     let id = RandomIds.target_id();
     let mut observation = Navigation::xhr(&events, &frame, &loader, &id, &base);
     let deadline = Instant::now() + Duration::from_secs(15);
-    let fetch = Fetch { kind: Kind::Xhr, source: Some(&base), session: &session };
+    let fetch = Fetch { kind: Kind::Xhr, source: Some(&base), session: &session, policy: events.resource_cache_policy(&frame) };
     load(url, fetch, deadline, || false, Some(&mut observation)).await
         .inspect_err(|error| observation.failed(error))
 }
@@ -247,13 +284,15 @@ pub fn resource(
         web_protocol::Destination::Style => Kind::Style,
     };
     let url = base.url.join(reference).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let fetch = Fetch { kind, source: Some(&base.url), session: &base.session };
+    let fetch = Fetch { kind, source: Some(&base.url), session: &base.session, policy: base.policy };
     let resource = smol::block_on(load(url, fetch, deadline, closed, None))?;
     Ok((resource.url.path().into(), resource.body))
 }
 
+#[derive(Clone)]
 struct Request {
     kind: Kind,
+    cache_load: CacheLoad,
     url: String,
     referer: String,
     cookie: String,

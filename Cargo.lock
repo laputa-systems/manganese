@@ -2873,6 +2873,7 @@ dependencies = [
  "font-match",
  "h2-client",
  "http",
+ "http-cache",
  "http-content-decoding",
  "http1",
  "img-png",

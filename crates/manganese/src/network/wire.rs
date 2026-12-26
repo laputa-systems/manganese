@@ -2,6 +2,7 @@ use std::io;
 use std::os::fd::AsFd;
 
 use http1::http_util::{is_valid_header_name, is_valid_header_value};
+use http1::request::CacheLoad;
 use http1::response_headers::HttpResponseHeaders;
 use web_protocol::{MAX_PATH, MAX_RESOURCE};
 
@@ -13,9 +14,9 @@ const CERTIFICATES: usize = 1 << 20;
 const CHAIN: usize = 32;
 pub(super) const MAX_REPLY: usize = MAX_RESOURCE + HEAD + CERTIFICATES + 16;
 pub(super) const COOKIE: usize = 64 << 10;
-const REQUEST: usize = MAX_PATH * 2 + COOKIE + 12;
+const REQUEST: usize = MAX_PATH * 2 + COOKIE + 13;
 const REQUEST_TAG: u8 = 0x80;
-const VERSION: &[u8; 3] = b"MN\x03";
+const VERSION: &[u8; 3] = b"MN\x04";
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid network message") }
 
@@ -53,7 +54,9 @@ pub(super) fn start(socket: &impl AsFd, request: &Request) -> io::Result<()> {
         || request.cookie.len() > COOKIE || !is_valid_header_value(request.cookie.as_bytes()) {
         return Err(invalid());
     }
-    let mut data = Vec::new();
+    let mut data = vec![match request.cache_load {
+        CacheLoad::Normal => 0, CacheLoad::ValidateCache => 1, CacheLoad::BypassCache => 2,
+    }];
     put(&mut data, request.url.as_bytes())?;
     put(&mut data, request.referer.as_bytes())?;
     put(&mut data, request.cookie.as_bytes())?;
@@ -70,14 +73,17 @@ pub(super) fn request(socket: &impl AsFd) -> io::Result<Request> {
         4 => Kind::Xhr,
         _ => return Err(invalid()),
     };
-    let mut fields = data.as_slice();
+    let (load, mut fields) = data.split_first().ok_or_else(invalid)?;
+    let cache_load = match load {
+        0 => CacheLoad::Normal, 1 => CacheLoad::ValidateCache, 2 => CacheLoad::BypassCache, _ => return Err(invalid()),
+    };
     let url = str::from_utf8(take(&mut fields, MAX_PATH)?).map_err(|_| invalid())?.to_owned();
     let referer = str::from_utf8(take(&mut fields, MAX_PATH)?).map_err(|_| invalid())?.to_owned();
     let cookie = str::from_utf8(take(&mut fields, COOKIE)?).map_err(|_| invalid())?.to_owned();
     if !fields.is_empty() || !is_valid_header_value(referer.as_bytes()) || !is_valid_header_value(cookie.as_bytes()) {
         return Err(invalid());
     }
-    Ok(Request { kind, url, referer, cookie })
+    Ok(Request { kind, url, referer, cookie, cache_load })
 }
 
 fn headers(head: &HttpResponseHeaders) -> io::Result<Vec<u8>> {
@@ -182,18 +188,28 @@ mod tests {
     fn request_binds_a_single_bounded_cookie_field() {
         let (a, b) = sockets();
         let mut outgoing = Request {
-            kind: Kind::Xhr, url: "https://example.test/stock".into(),
+            kind: Kind::Xhr, cache_load: CacheLoad::Normal, url: "https://example.test/stock".into(),
             referer: "https://example.test/menu".into(), cookie: "x".repeat(COOKIE),
         };
         start(&a, &outgoing).unwrap();
         let decoded = request(&b).unwrap();
         assert_eq!(decoded.kind, outgoing.kind);
         assert_eq!(decoded.cookie, outgoing.cookie);
+        assert_eq!(decoded.cache_load, CacheLoad::Normal);
+        for mode in [CacheLoad::ValidateCache, CacheLoad::BypassCache] {
+            outgoing.cache_load = mode;
+            start(&a, &outgoing).unwrap();
+            assert_eq!(request(&b).unwrap().cache_load, mode);
+        }
+        let mut invalid_mode = vec![3];
+        for field in [outgoing.url.as_bytes(), b"", b""] { put(&mut invalid_mode, field).unwrap(); }
+        send(&a, REQUEST_TAG | 4, &invalid_mode).unwrap();
+        assert!(request(&b).is_err());
         assert_eq!(decoded.referer, outgoing.referer);
         start(&a, &outgoing).unwrap();
         assert!(response(&b, Kind::Xhr, false).is_err());
         for field in [vec![b'a'; COOKIE + 1], b"x=y\r\nInjected: foo".to_vec(), vec![0], vec![255]] {
-            let mut data = Vec::new();
+            let mut data = vec![0];
             put(&mut data, outgoing.url.as_bytes()).unwrap();
             put(&mut data, outgoing.referer.as_bytes()).unwrap();
             put(&mut data, &field).unwrap();

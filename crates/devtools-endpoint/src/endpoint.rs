@@ -572,6 +572,11 @@ impl EventPublisher {
         }).collect()
     }
 
+    /// Select the cache policy of the active sessions for a new page request.
+    pub fn resource_cache_policy(&self, frame: &str) -> CachePolicy {
+        self.0.upgrade().map_or(CachePolicy::Bypass, |handler| handler.cache_policy(frame))
+    }
+
     /// Returns the current page's extra request headers for its renderer resource loader.
     pub fn renderer_resource_headers(&self, frame: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.0.upgrade().map_or_else(Vec::new, |handler| handler.extra_headers(frame))

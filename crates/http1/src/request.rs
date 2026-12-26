@@ -11,6 +11,17 @@ pub enum CacheLoad {
     ValidateCache,
 }
 
+impl CacheLoad {
+    /// Return cache directives in request order for the wire and debugger.
+    pub fn headers(self) -> &'static [(&'static [u8], &'static [u8])] {
+        match self {
+            Self::Normal => &[],
+            Self::BypassCache => &[(b"Pragma", b"no-cache"), (b"Cache-Control", b"no-cache")],
+            Self::ValidateCache => &[(b"Cache-Control", b"max-age=0")],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum UploadBody {
     None,
@@ -139,14 +150,7 @@ pub fn build(info: &RequestInfo) -> Result<WireRequest, InvalidRequest> {
             BodyFraming::Empty
         }
     };
-    match info.cache_load {
-        CacheLoad::Normal => {}
-        CacheLoad::BypassCache => {
-            headers.set(b"Pragma", b"no-cache")?;
-            headers.set(b"Cache-Control", b"no-cache")?;
-        }
-        CacheLoad::ValidateCache => headers.set(b"Cache-Control", b"max-age=0")?,
-    }
+    for &(name, value) in info.cache_load.headers() { headers.set(name, value)?; }
     headers.merge_from(&extra);
     let mut head = Vec::new();
     head.extend_from_slice(&info.method);

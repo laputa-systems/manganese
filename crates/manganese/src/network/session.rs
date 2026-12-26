@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use cookies::CookieJar;
 use debugger_cookies::Operation;
+use devtools_endpoint::endpoint::{CacheEvictions, CachePolicy};
 use devtools_endpoint::cookie_access::{CookieCommand, CookieError, CookieQueries, CookieReply};
 use http1::response_headers::HttpResponseHeaders;
 use url_parser::Url;
@@ -14,12 +15,16 @@ const COOKIES_PER_DOMAIN: usize = 180;
 const COOKIES_PER_SESSION: usize = 3000;
 
 #[derive(Clone)]
-pub struct Session(Rc<RefCell<CookieJar>>);
+pub struct Session {
+    jar: Rc<RefCell<CookieJar>>,
+    pub(super) cache: Rc<RefCell<super::cache::Cache>>,
+}
 
 #[derive(Clone)]
 pub struct Document {
     pub url: Url,
     pub(super) session: Session,
+    pub(super) policy: CachePolicy,
 }
 
 impl fmt::Debug for Session {
@@ -35,10 +40,20 @@ impl fmt::Debug for Document {
 }
 
 impl Session {
-    pub fn new() -> Self { Self(Rc::new(RefCell::new(CookieJar::in_memory()))) }
+    pub fn new() -> Self {
+        Self { jar: Rc::new(RefCell::new(CookieJar::in_memory())), cache: Rc::default() }
+    }
 
-    pub fn bind(&self, url: Url) -> Document {
-        Document { url, session: self.clone() }
+    pub fn bind(&self, url: Url, policy: CachePolicy) -> Document {
+        Document { url, session: self.clone(), policy }
+    }
+
+    pub async fn evict(&self, requests: CacheEvictions) -> io::Result<()> {
+        requests.serve(|| {
+            self.cache.borrow_mut().clear();
+            Ok(())
+        }).await;
+        Ok(())
     }
 
     pub async fn serve(&self, requests: CookieQueries) -> io::Result<()> {
@@ -57,7 +72,7 @@ impl Session {
         match command {
             CookieCommand::Get { page_url, urls } => {
                 debugger_cookies::get(page_url, urls, async |url, partition| {
-                    Ok(debugger_cookies::lookup(&mut self.0.borrow_mut(), url, partition))
+                    Ok(debugger_cookies::lookup(&mut self.jar.borrow_mut(), url, partition))
                 }).await.map(CookieReply::Cookies).map_err(|_| CookieError::StoreUnavailable)
             }
             CookieCommand::Manage { method, target, message } => {
@@ -65,7 +80,7 @@ impl Session {
                 if matches!(&operation, Operation::Set { cookies, .. } if cookies.len() > COOKIES_PER_SESSION) {
                     return Err(CookieError::InvalidParameters("Too many cookies".into()));
                 }
-                let mut jar = self.0.borrow_mut();
+                let mut jar = self.jar.borrow_mut();
                 let result = operation.execute_local(&mut jar).map_err(|_| CookieError::StoreUnavailable)?;
                 jar.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION);
                 result.into_protocol()
@@ -74,7 +89,7 @@ impl Session {
     }
 
     pub(super) fn header(&self, url: &Url) -> io::Result<String> {
-        let line = self.0.borrow_mut().first_party_header(url);
+        let line = self.jar.borrow_mut().first_party_header(url);
         if line.len() > super::wire::COOKIE { return Err(io::ErrorKind::FileTooLarge.into()); }
         Ok(line)
     }
@@ -84,7 +99,7 @@ impl Session {
         if head.enumerate_header(b"Set-Cookie").nth(SET_COOKIE_FIELDS).is_some() {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        let mut jar = self.0.borrow_mut();
+        let mut jar = self.jar.borrow_mut();
         for field in head.enumerate_header(b"Set-Cookie") {
             if let Ok(line) = str::from_utf8(field) {
                 jar.set_from_navigation(url.as_str(), line);
@@ -114,9 +129,9 @@ mod tests {
             session.receive(&url, &head).unwrap();
             session.receive(&url, &other).unwrap();
             assert_eq!(session.header(&url).unwrap().split("; ").count(), 180);
-            assert!(!format!("{:?}", session.bind(url)).contains("private"));
+            assert!(!format!("{:?}", session.bind(url, CachePolicy::Default)).contains("private"));
         }
-        assert_eq!(session.0.borrow_mut().inspect().len(), 3000);
+        assert_eq!(session.jar.borrow_mut().inspect().len(), 3000);
         assert!(!format!("{session:?}").contains("private"));
     }
 
