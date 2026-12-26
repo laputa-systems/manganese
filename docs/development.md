@@ -177,7 +177,7 @@ cancel the next navigation.
 
 Build the static release in this checkout first. Use the local
 Shadowdriver Git checkout and its cached Cargo dependencies. The
-[probe](../oracle/harness/native-shadowdriver/crawler.rs) adds one
+[probe](../oracle/harness/native-shadowdriver/linux/crawler.rs) adds one
 integration test to a disposable export of Shadowdriver at
 `401a3c99ed3f828f687366df5b3cbdb05b6f4ae2`. The client code and
 lockfile stay unchanged. Compile offline. The test and browser run in a
@@ -186,7 +186,7 @@ new network namespace with only loopback enabled.
 ```sh
 export SHADOWDRIVER_SOURCE="$HOME/repos/shadowdriver"
 agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
-    oracle/harness/native-shadowdriver/run.sh
+    oracle/harness/native-shadowdriver/linux/run.sh
 ```
 
 The Rust crawler attaches to the browser's local WebSocket with passive
