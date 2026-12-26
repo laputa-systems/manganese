@@ -335,8 +335,8 @@ impl Tab {
                 return Ok("{}".into());
             }
             Command::Counters => {
-                let count = self.page.snapshot()?.len();
-                return Ok(format!(r#"{{"documents":1,"nodes":{count},"jsEventListeners":0}}"#));
+                let (nodes, listeners) = self.page.counters()?;
+                return Ok(format!(r#"{{"documents":1,"nodes":{nodes},"jsEventListeners":{listeners}}}"#));
             }
             Command::Document => {
                 let depth = depth(params, 2)?;

@@ -157,6 +157,13 @@ impl Page {
         }
     }
 
+    pub fn counters(&mut self) -> io::Result<(u32, u32)> {
+        match self.process.call(ToPage::Counters { id: self.process.next }, None)?.0 {
+            FromPage::Counters { nodes, listeners, .. } => Ok((nodes, listeners)),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
     pub fn snapshot(&mut self) -> io::Result<Vec<web_protocol::Node>> {
         let (_, bytes) = self.process.call(ToPage::Snapshot { id: self.process.next }, None)?;
         web_protocol::decode_snapshot(&bytes.ok_or(io::ErrorKind::InvalidData)?)

@@ -166,10 +166,11 @@ Scroll offsets, partial scroll targets and overflowing pages remain open.
 The page keeps a fixed tree after parsing. Inspector snapshots therefore
 use the document's preorder indices internally. Adding structural edits
 requires stable page identifiers and change notifications.
-`Memory.getDOMCounters` reports the one live document in this page
-process and all its nodes including whitespace. The listener field
-still reports zero even when a script has registered DOM listeners.
-Event handler attributes remain unsupported.
+`Memory.getDOMCounters` reads the document's node and listener counts
+directly from the page process. The node count includes whitespace.
+The listener count tracks registrations on the document and its nodes
+through removal and one-shot dispatch. Event handler attributes remain
+unsupported.
 
 The first navigation can receive inspector commands before it finishes.
 `NavigationCommand::commit_rendered` returns the committed document
@@ -214,9 +215,10 @@ tabs and verifies the document bytes in each. The crawler calls
 and requests stock. The server holds the reply until the crawler
 captures the pending order and checks another tab. After release the
 crawler verifies the XHR bytes and the change made by the load
-handler's microtask. Each capture checks script state, serialized DOM
-and an 800 by 600 PNG. All three states must differ and the nine
-other tabs must retain their original captures. A cross-origin
+handler's microtask. Each capture checks script state, one live click
+listener, the serialized DOM and an 800 by 600 PNG. All three states must
+differ and the nine other tabs must retain their original captures.
+A cross-origin
 redirect on a second order must produce a network error and a visible
 failure state. Replacing a third tab during its order must cancel the
 request and discard that script context. The test closes all tabs,

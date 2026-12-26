@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `d275cb9`, including the shared shaping and raster libraries. Filtered
+  `6e0fd15`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -37,22 +37,24 @@ This is the single plan for this repository: all current and future work, and th
   A [network worker](development.md#network-navigation) now runs HTTP/1.1
   and negotiated HTTP/2 on one browser-connected stream per request.
   A filtered test worker verifies a local TLS peer and exercises both
-  protocols, no ALPN, compressed DATA and a short body. Loopback tests cover document
-  interception, redirects, same-origin scripts and styles, response bodies,
-  certificate rejection and cancellation. `Page.stopLoading` releases
+  protocols, no ALPN, compressed DATA and a short body. Loopback tests
+  cover document interception, redirects, same-origin scripts and styles,
+  response bodies, certificate rejection and cancellation.
+  `Page.stopLoading` releases
   paused requests and stalled parser reads without replacing the
   current document. The filtered worker decodes
   gzip, deflate, Brotli and Zstandard. Asynchronous same-origin XHR
   GETs return UTF-8 text to page scripts. DevTools can inspect the
   pending page and retrieve both response bodies. It can inspect a
   3000-level live DOM, query scoped selectors and retrieve attributes
-  and HTML. Node IDs are scoped to one attachment and expire on reload.
+  and HTML. The page counts nodes and live listener registrations
+  directly. Node IDs are scoped to one attachment and expire on reload.
   Clients can retrieve block geometry and hit-test a CSS pixel before
   or after attaching the DOM inspector. Mouse moves and primary clicks
   now reach the hit-tested block and drain the page's queued jobs.
   Continue with scrolling, HTTP/2 connection reuse, cookies and cache,
-  isolated worlds,
-  command-line bindings, inline geometry and font fallback.
+  isolated worlds, command-line bindings, inline geometry and font
+  fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
   completed the local menu journey in three release runs. It waited for

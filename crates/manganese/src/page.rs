@@ -223,6 +223,16 @@ pub fn run() -> io::Result<()> {
                 }
             }
 
+            ToPage::Counters { .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                match page.counters() {
+                    Ok((nodes, listeners)) => {
+                        packet::reply(&socket, &FromPage::Counters { id, nodes, listeners }, None)?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
             ToPage::Snapshot { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
                 match page.snapshot().and_then(|nodes| {

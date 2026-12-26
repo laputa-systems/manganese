@@ -168,3 +168,35 @@ fn full_depth_walk_does_not_use_the_browser_stack() {
     assert_eq!(client.eval(session, "1+2")["value"], 3);
     client.close();
 }
+
+#[test]
+fn counters_follow_listener_identity_once_and_document_replacement() {
+    let mut client = Client::open();
+    let session = &client.initial();
+    let count = |client: &mut Client| client.call(session, "Memory.getDOMCounters", json!({}));
+    let body = "data:text/html,<!doctype html><body style='margin:0'> <div id=t style='height:40px'>Tap</div></body>";
+    let navigation = client.call(session, "Page.navigate", json!({"url":body}));
+    assert!(navigation["loaderId"].is_string(), "{navigation}");
+    let baseline = count(&mut client);
+    assert_eq!(baseline, json!({"documents":1,"nodes":8,"jsEventListeners":0}));
+    client.eval(session, concat!(
+        "var taps=0, t=document.getElementById('t');",
+        "function hit(){taps++} ",
+        "document.addEventListener('click',hit,true);",
+        "document.addEventListener('click',hit,true);",
+        "t.addEventListener('click',hit,{once:true});",
+        "t.addEventListener('click',hit,true)"
+    ));
+    assert_eq!(count(&mut client), json!({"documents":1,"nodes":8,"jsEventListeners":3}));
+    assert_eq!(client.eval(session, "taps")["value"], 0);
+    for action in ["mousePressed","mouseReleased"] {
+        client.call(session, "Input.dispatchMouseEvent", json!({"type":action,"button":"left","clickCount":1,"x":20,"y":10}));
+    }
+    assert_eq!(client.eval(session, "taps")["value"], 3);
+    assert_eq!(count(&mut client)["jsEventListeners"], 2);
+    client.eval(session, "t.removeEventListener('click',hit,true)");
+    assert_eq!(count(&mut client)["jsEventListeners"], 1);
+    client.call(session, "Page.navigate", json!({"url":body}));
+    assert_eq!(count(&mut client), baseline);
+    client.close();
+}

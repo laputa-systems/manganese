@@ -231,18 +231,11 @@ impl Tab {
         }
     }
 
-    fn script_turn<T>(&mut self, events: &EventPublisher, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let result = run(self);
-        if let Err(error) = self.start_request(events) {
-            eprintln!("manganese: failed to read page requests: {error}");
-        }
-        result
-    }
-
-    fn handle(&mut self, request: &RendererCommand, events: &EventPublisher) -> Result<String> {
+    fn handle(&mut self, request: &RendererCommand, poll_requests: &mut bool) -> Result<String> {
         let (method, message) = match &request.request {
             RendererRequest::AddScript(script) => {
-                self.script_turn(events, |tab| tab.page.execute(&script.source).map_err(Error::from))?;
+                *poll_requests = true;
+                self.page.execute(&script.source)?;
                 return Ok(format!(r#"{{"identifier":"{}"}}"#, script.identifier));
             }
             RendererRequest::Protocol { method, message } => (method, message),
@@ -251,8 +244,14 @@ impl Tab {
         let command = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid command".into()))?;
         let params = command.params();
         match method.as_str() {
-            "Runtime.evaluate" => return self.script_turn(events, |tab| tab.evaluate(params)),
-            "Input.dispatchMouseEvent" => self.script_turn(events, |tab| tab.mouse(params))?,
+            "Runtime.evaluate" => {
+                *poll_requests = true;
+                return self.evaluate(params);
+            }
+            "Input.dispatchMouseEvent" => {
+                *poll_requests = true;
+                self.mouse(params)?;
+            }
             "Runtime.enable" => {
                 let client = request.client();
                 self.runtime.retain(RendererClient::is_active);
@@ -270,10 +269,13 @@ impl Tab {
         Ok("{}".into())
     }
 
-    pub(super) fn inspect(&mut self, request: RendererCommand, events: &EventPublisher) {
-        if !request.client().is_active() { return; }
+    pub(super) fn inspect(&mut self, request: RendererCommand, events: &EventPublisher) -> std::io::Result<()> {
+        if !request.client().is_active() { return Ok(()); }
+        let mut poll_requests = false;
         let id = request.id;
-        match self.handle(&request, events) {
+        let result = self.handle(&request, &mut poll_requests);
+        let follow_up = if poll_requests { self.start_request(events) } else { Ok(()) };
+        match result {
             Ok(value) => request.respond(format!(r#"{{"id":{id},"result":{value}}}"#).as_bytes()),
             Err(error) => {
                 let (code, text) = error.message();
@@ -281,6 +283,7 @@ impl Tab {
                 request.reject(reply.as_bytes());
             }
         }
+        follow_up
     }
 }
 

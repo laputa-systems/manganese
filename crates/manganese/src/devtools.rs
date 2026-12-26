@@ -236,7 +236,11 @@ impl Browser {
                     self.tabs.rotate_left(index + 1);
                 }
                 Event::Inspect(index, Some(command)) => {
-                    self.tabs[index].inspect(command, &self.events);
+                    if let Err(error) = self.tabs[index].inspect(command, &self.events)
+                        && !(error.kind() == io::ErrorKind::ConnectionAborted
+                            && (self.requests.is_shutdown() || self.tabs[index].document.is_closed())) {
+                        eprintln!("manganese: failed to read page requests: {error}");
+                    }
                     self.tabs.rotate_left(index + 1);
                 }
                 Event::Inspect(index, None) => { self.tabs.swap_remove(index); }
