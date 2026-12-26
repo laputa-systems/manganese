@@ -112,22 +112,38 @@ fn text(value: &Value) -> Result<&str> {
     Ok(s)
 }
 
-async fn check_order(tab: &CrawlerTab, state: &str) -> Result<()> {
+fn integer(value: &Value) -> Result<u32> {
+    match value {
+        Value::Number(json::Number::U64(n)) => Ok((*n).try_into()?),
+        Value::Number(json::Number::I64(n)) => Ok((*n).try_into()?),
+        Value::Number(json::Number::F64(n)) if f64::from(*n as u32) == *n => Ok(*n as u32),
+        _ => Err("expected an unsigned 32-bit integer".into()),
+    }
+}
+
+enum Order { Open, Ordering, Served, Unavailable }
+
+async fn check_order(tab: &CrawlerTab, state: Order) -> Result<()> {
     assert_eq!(text(&tab.evaluate("document.title").await?)?, "Tea counter");
     let counters = tab.command("Memory.getDOMCounters", json::from_str("{}")?).await?;
-    assert_eq!(json::to_string(field(&counters, "jsEventListeners")?), "1");
+    assert_eq!(integer(field(&counters, "jsEventListeners")?)?, 1);
     let tree = tab.command("DOM.getDocument", json::from_str(r#"{"depth":-1}"#)?).await?;
     let id = field(field(&tree, "root")?, "nodeId")?;
     let query = format!(r#"{{"nodeId":{}}}"#, json::to_string(id));
     let document = tab.command("DOM.getOuterHTML", json::from_str(&query)?).await?;
     let html = text(field(&document, "outerHTML")?)?;
-    assert!(html.contains(&format!(r#"<div id="tea" class="{state}">Order tea</div>"#)), "{html}");
-    let (stock, label) = if state == "served" { ("available", "in stock") } else { ("hidden", "Checking stock") };
+    let (class, stock, label) = match state {
+        Order::Open => ("open", "hidden", "Checking stock"),
+        Order::Ordering => ("ordering", "hidden", "Checking stock"),
+        Order::Served => ("served", "available", "in stock"),
+        Order::Unavailable => ("unavailable", "hidden", "Checking stock"),
+    };
+    assert!(html.contains(&format!(r#"<div id="tea" class="{class}">Order tea</div>"#)), "{html}");
     assert!(html.contains(&format!(r#"<div id="stock" class="{stock}">{label}</div>"#)), "{html}");
     Ok(())
 }
 
-async fn capture(tab: &CrawlerTab, state: &str) -> Result<Vec<u8>> {
+async fn capture(tab: &CrawlerTab, state: Order) -> Result<Vec<u8>> {
     check_order(tab, state).await?;
     screenshot(tab, 800, 600).await
 }
@@ -140,9 +156,9 @@ async fn screenshot_at(tab: &CrawlerTab, width: u32, height: u32, client: u32, y
     let layout = tab.command("Page.getLayoutMetrics", json::from_str("{}")?).await?;
     for name in ["layoutViewport", "cssLayoutViewport"] {
         let viewport = field(&layout, name)?;
-        assert_eq!(json::to_string(field(viewport, "pageY")?), y.to_string());
-        assert_eq!(json::to_string(field(viewport, "clientWidth")?), client.to_string());
-        assert_eq!(json::to_string(field(viewport, "clientHeight")?), height.to_string());
+        assert_eq!(integer(field(viewport, "pageY")?)?, y);
+        assert_eq!(integer(field(viewport, "clientWidth")?)?, client);
+        assert_eq!(integer(field(viewport, "clientHeight")?)?, height);
     }
     let image = tab.command("Page.captureScreenshot", json::from_str(r#"{"format":"png"}"#)?).await?;
     let png = base64::engine::general_purpose::STANDARD.decode(text(field(&image, "data")?)?)?;
@@ -190,14 +206,14 @@ async fn order_below_fold(
     }));
     tab.human_click(20., 290.).await?;
     let release = orders.recv_timeout(Duration::from_secs(5))?;
-    check_order(tab, "ordering").await?;
+    check_order(tab, Order::Ordering).await?;
     let pending = screenshot_at(tab, 800, 600, 785, 440).await?;
     assert!(pending != revealed);
     release.send(Response::ok("text/plain", "in stock"))?;
     let completed = responses.recv_timeout(Duration::from_secs(5))?;
     let id = text(field(&completed, "requestId")?)?;
     assert_eq!(tab.response_body(id, 4096).await?, b"in stock");
-    check_order(tab, "served").await?;
+    check_order(tab, Order::Served).await?;
     let served = screenshot_at(tab, 800, 600, 785, 440).await?;
     assert!(served != pending && served != revealed);
     Ok(())
@@ -232,7 +248,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         ).await?;
         browser.sample(0)?;
         let first = open(&session, &server).await?;
-        let expected = capture(&first, "open").await?;
+        let expected = capture(&first, Order::Open).await?;
         let menu = first.command("Network.getCookies", json::from_str("{}")?).await?;
         assert_eq!(json::to_string(field(&menu, "cookies")?), "[]");
         let lookup = format!(r#"{{"urls":["{}"]}}"#, server.url("/stock?item=tea"));
@@ -246,7 +262,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         let mut tabs = vec![first];
         for _ in 1..10 {
             let page = open(&session, &server).await?;
-            assert!(capture(&page, "open").await? == expected, "different pixels in a fresh tab");
+            assert!(capture(&page, Order::Open).await? == expected, "different pixels in a fresh tab");
             tabs.push(page);
         }
         browser.sample(10)?;
@@ -256,23 +272,23 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         }));
         tabs[0].human_click(20., 10.).await?;
         let release = ordered.recv_timeout(Duration::from_secs(5))?;
-        let pending = capture(&tabs[0], "ordering").await?;
+        let pending = capture(&tabs[0], Order::Ordering).await?;
         assert!(pending != expected, "click did not repaint");
         assert!(tabs[9].set_viewport(480, 300).await?);
         assert!(screenshot(&tabs[9], 480, 300).await? != expected);
-        assert!(capture(&tabs[0], "ordering").await? == pending, "viewport changed on another tab");
+        assert!(capture(&tabs[0], Order::Ordering).await? == pending, "viewport changed on another tab");
         tabs[9].clear_viewport().await?;
-        assert!(capture(&tabs[9], "open").await? == expected, "viewport or order state leaked");
+        assert!(capture(&tabs[9], Order::Open).await? == expected, "viewport or order state leaked");
         release.send(Response::ok("text/plain; charset=utf-8", "in stock"))?;
         let completed = responses.recv_timeout(Duration::from_secs(5))?;
         let id = text(field(&completed, "requestId")?)?;
         assert_eq!(tabs[0].response_body(id, 4096).await?, b"in stock");
 
         assert_eq!(text(&tabs[0].evaluate("document.getElementById('tea').className").await?)?, "served");
-        let served = capture(&tabs[0], "served").await?;
+        let served = capture(&tabs[0], Order::Served).await?;
         assert!(served != pending && served != expected, "order response did not repaint");
         for other in &tabs[1..] {
-            assert!(capture(other, "open").await? == expected, "response leaked between tabs");
+            assert!(capture(other, Order::Open).await? == expected, "response leaked between tabs");
         }
         drop(stock);
 
@@ -293,12 +309,12 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         assert_eq!(text(field(&failure, "type")?)?, "XHR");
         assert_eq!(text(field(&failure, "errorText")?)?, "net::ERR_BLOCKED_BY_CLIENT");
         assert!(matches!(field(&failure, "canceled")?, Value::Bool(false)));
-        let unavailable = capture(&tabs[1], "unavailable").await?;
+        let unavailable = capture(&tabs[1], Order::Unavailable).await?;
         assert!(unavailable != served && unavailable != pending && unavailable != expected);
 
         tabs[2].human_click(20., 10.).await?;
         let release = ordered.recv_timeout(Duration::from_secs(5))?;
-        assert!(capture(&tabs[2], "ordering").await? == pending);
+        assert!(capture(&tabs[2], Order::Ordering).await? == pending);
         tabs[2].navigate("data:text/html,<title>Replacement</title>", "complete", Duration::from_secs(5)).await?;
         let canceled = failures.recv_timeout(Duration::from_secs(5))?;
         assert_eq!(text(field(&canceled, "type")?)?, "XHR");
@@ -310,7 +326,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
 
         tabs[3].human_click(20., 10.).await?;
         let release = ordered.recv_timeout(Duration::from_secs(5))?;
-        assert!(capture(&tabs[3], "ordering").await? == pending);
+        assert!(capture(&tabs[3], Order::Ordering).await? == pending);
         tabs[3].human_click(20., 10.).await?;
         let aborted = failures.recv_timeout(Duration::from_secs(5))?;
         assert_eq!(text(field(&aborted, "type")?)?, "XHR");
@@ -319,7 +335,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         browser.sample(10)?;
         release.send(Response::ok("text/plain", "in stock")
             .with_header("Set-Cookie", "order=stale; Path=/stock; HttpOnly; SameSite=Strict"))?;
-        assert!(capture(&tabs[3], "open").await? == expected);
+        assert!(capture(&tabs[3], Order::Open).await? == expected);
         let current = tabs[3].command("Network.getCookies", json::from_str(&lookup)?).await?;
         let Value::Array(cookies) = field(&current, "cookies")? else { return Err("expected cookies".into()); };
         assert_eq!(cookies.len(), 1);
@@ -327,7 +343,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         drop(handlers);
 
         order_below_fold(&tabs[9], &server, &ordered).await?;
-        assert!(capture(&tabs[0], "served").await? == served, "scroll leaked into another tab");
+        assert!(capture(&tabs[0], Order::Served).await? == served, "scroll leaked into another tab");
         for tab in tabs { tab.close().await?; }
         session.close(false).await;
         browser.sample(0)?;
@@ -335,7 +351,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
             url, false, BrowserInstrumentation::Passive,
         ).await?;
         let page = open(&reconnected, &server).await?;
-        assert!(capture(&page, "open").await? == expected, "capture after reconnect differed");
+        assert!(capture(&page, Order::Open).await? == expected, "capture after reconnect differed");
         page.close().await?;
         let requests = server.requests();
         let paths: Vec<_> = requests.iter().map(|record| record.request.target.as_str()).collect();

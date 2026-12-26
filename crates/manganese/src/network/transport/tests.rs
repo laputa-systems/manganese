@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustls::crypto::{Credentials, Identity, SingleCredential};
@@ -123,18 +123,9 @@ fn origin(mut peer: TcpStream, case: Exchange) -> usize {
     body.len()
 }
 
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 const CHILD: &str = "MANGANESE_TEST_LOCAL_TLS";
 
-fn fixture() -> (TcpStream, OwnedFd, Child) {
+fn fixture() -> (TcpStream, child::Worker, OwnedFd) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let peer = listener.accept().unwrap().0;
@@ -143,7 +134,9 @@ fn fixture() -> (TcpStream, OwnedFd, Child) {
         .args(["--exact", "network::transport::tests::negotiate_verified_https"])
         .stdin(Stdio::from(child)).stderr(Stdio::from(OwnedFd::from(client))).stdout(Stdio::null())
         .env_clear().env(CHILD, "1").spawn().unwrap();
-    (peer, control, worker)
+    let pid = Pid::from_child(&worker);
+    let worker = child::Worker::network_fixture(control, worker);
+    (peer, worker, pidfd_open(pid, PidfdFlags::empty()).unwrap())
 }
 
 #[test]
@@ -156,15 +149,13 @@ fn negotiate_verified_https() {
         std::process::exit(if serve(stream, policy).is_ok() { 0 } else { 1 });
     }
     for case in [Exchange::Reuse, Exchange::Http11, Exchange::NoAlpn, Exchange::H2, Exchange::Compressed, Exchange::ShortBody, Exchange::GoAway] {
-        let (peer, control, worker) = fixture();
+        let (peer, worker, pid) = fixture();
         let mut request = Request {
             kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
             cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
         };
         if case == Exchange::Reuse {
             let slot = crate::network::connection::Slot::default();
-            let pid = pidfd_open(Pid::from_raw(worker.id() as i32).unwrap(), PidfdFlags::empty()).unwrap();
-            let worker = child::Worker::network_fixture(control, worker);
             std::thread::scope(|scope| {
                 scope.spawn(move || origin(peer, case));
                 let deadline = Instant::now() + TIMEOUT;
@@ -198,12 +189,11 @@ fn negotiate_verified_https() {
             crate::interrupt::wait(&pid, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
             continue;
         }
-        let mut worker = Running(worker);
-        wire::start(&control, wire::Turn::FIRST, &request).unwrap();
-        let pid = pidfd_open(Pid::from_raw(worker.0.id() as i32).unwrap(), PidfdFlags::empty()).unwrap();
+        let control = &worker.socket;
+        wire::start(control, wire::Turn::FIRST, &request).unwrap();
         let encoded_len = origin(peer, case);
-        crate::interrupt::wait(&control, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
-        let response = wire::response(&control, wire::Turn::FIRST, Kind::Document, true);
+        crate::interrupt::wait(control, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
+        let response = wire::response(control, wire::Turn::FIRST, Kind::Document, true);
         if case == Exchange::ShortBody {
             assert_eq!(response.err().unwrap().to_string(), "net::ERR_INVALID_RESPONSE");
         } else {
@@ -219,18 +209,17 @@ fn negotiate_verified_https() {
         if matches!(case, Exchange::H2 | Exchange::Compressed | Exchange::GoAway) {
             let next = wire::Turn::FIRST.next().unwrap();
             if case == Exchange::Compressed { request.url = "https://other.https.test/script".into(); }
-            wire::start(&control, next, &request).unwrap();
-            crate::interrupt::wait(&control, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
-            let failure = wire::response(&control, next, Kind::Document, true).err().unwrap();
+            wire::start(control, next, &request).unwrap();
+            crate::interrupt::wait(control, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
+            let failure = wire::response(control, next, Kind::Document, true).err().unwrap();
             if case == Exchange::Compressed {
                 assert_eq!(failure.to_string(), "net::ERR_INVALID_RESPONSE");
             } else {
                 assert_eq!(failure.kind(), io::ErrorKind::NotConnected, "{failure}");
             }
         }
-        drop(control);
-        crate::interrupt::wait(&pid, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
-        assert!(worker.0.wait().unwrap().success());
+        rustix::net::shutdown(control, rustix::net::Shutdown::Write).unwrap();
+        smol::block_on(worker.finish(Instant::now() + TIMEOUT)).unwrap();
     }
 }
 
@@ -247,9 +236,7 @@ fn a_closed_connection_redials_and_the_replacement_expires() {
     let mut previous = None;
     for attempt in 0..2 {
         let before = Instant::now();
-        let (peer, control, child) = fixture();
-        let pid = pidfd_open(Pid::from_raw(child.id() as i32).unwrap(), PidfdFlags::empty()).unwrap();
-        let worker = child::Worker::network_fixture(control, child);
+        let (peer, worker, pid) = fixture();
         let (response, transfer) = std::thread::scope(|scope| {
             scope.spawn(move || origin(peer, Exchange::H2));
             let fresh = async { Ok(worker) };

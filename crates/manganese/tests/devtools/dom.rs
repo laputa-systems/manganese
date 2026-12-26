@@ -64,6 +64,11 @@ fn inspection_reads_the_live_tree_and_announces_new_children_to_the_requesting_c
         json!(["id","t","data-answer","x&y"]));
     let updated = client.call(session, "DOM.getOuterHTML", json!({"backendNodeId":described["backendNodeId"]}));
     assert_eq!(updated["outerHTML"], "<div id=\"t\" data-answer=\"x&amp;y\">Hi<!--yo--><b>here</b></div>");
+    client.eval(session, "document.getElementById('t').childNodes[1].data='changed'");
+    let updated = client.call(session, "DOM.describeNode", json!({"nodeId":div,"depth":1}));
+    assert_eq!(updated["node"]["children"][1]["nodeValue"], "changed");
+    assert_eq!(client.call(session, "DOM.getOuterHTML", json!({"nodeId":div}))["outerHTML"],
+        "<div id=\"t\" data-answer=\"x&amp;y\">Hi<!--changed--><b>here</b></div>");
     assert_eq!(client.call(session, "Memory.getDOMCounters", json!({})),
         json!({"documents":1,"nodes":14,"jsEventListeners":0}));
     client.close();
