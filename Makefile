@@ -16,7 +16,11 @@ check:
 
 .PHONY: lint
 lint:
-	shellcheck -s sh scripts/setup-dev scripts/prepare-network-stdlib scripts/check scripts/artifact scripts/artifact-selftest scripts/box scripts/accept scripts/assembly oracle/source-oracle
+	shellcheck -s sh scripts/setup-dev scripts/prepare-network-stdlib scripts/check scripts/native scripts/artifact scripts/artifact-selftest scripts/box scripts/accept scripts/assembly oracle/source-oracle
+
+.PHONY: native native-test native-release
+native native-test native-release:
+	sh scripts/native $@
 
 .PHONY: test
 test: check

@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 in Vanadium.** Core landed at `eedb47b` with 1603 of 2170 cases passing and three collection stress checks. The 567 unsupported cases wait for named features. At `8d8d9d3` the full suite had 28255 passes, 93 failures and 64656 unsupported results. The Unicode and arguments fixes through `e5e0041` passed their focused checks. Repeat the suite and the build timings on the integrated tree. All twelve pilot units are available. A provider stop interrupted the independent heap review. It remains required before H4. Continue from Vanadium's Status.
+- **H3 met the build limits.** Vanadium `afd5b4e` passed 28349 cases with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -17,9 +17,17 @@ This is the single plan for this repository: all current and future work, and th
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   adds 1580 reference pairs, with 1441 Hydrogen passes and 95 additional
   requirements. Vanadium `5fb1261` includes both graders, page controls
-  and a bounded form echo. Install the expanded script target, extend
-  both targets to the rest of the kept surface and finish the shell's
-  rendering answers. The shell currently reports unsupported rendering.
+  and a bounded form echo. Both targets are installed. Extend them to
+  the rest of the kept surface.
+
+- **D1 and P1 in progress.** The first static page landed at Vanadium
+  `92b310a`. Its test shell returns DOM, layout and pixels for simple
+  blocks. The [native browser](development.md#native-browser) embeds
+  `fb3aa78`, including the first typed page protocol. A separate filtered
+  page process returns DOM and pixels to the browser. The executable
+  accepts HTML on standard input. Continue with real navigation and CDP,
+  alongside the document, script and rendering units. The initial
+  process tests do not complete the sandbox or its security review.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and
@@ -689,12 +697,12 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | Done 2026-12-25 |
 | H2 | Architecture contract for the whole engine, reviewed by a second strong agent | Accepted 2026-12-26 |
 | S1 | [Version 4 draft](native-requirements.md), sign-in evidence, client trace on Hydrogen and revised requirement map | Done 2026-12-26. Owner review at O1 |
-| H3 | The engine's core runs scripts and test262's helper files, within the build limits | H2 |
+| H3 | The engine's core runs scripts and test262's helper files, within the build limits | Core gate met 2026-12-26. See Status for helper limits |
 | H4 | A pilot of four worker lanes on 12 builtin units | H3 |
 | H5, H6 | All admitted test262 cases and mjsunit; then Intl and Wasm | H4 |
 | W1 | A web harness like H1's: web-platform-tests pinned, run on Hydrogen, and the passing cases of the kept surface frozen as the target. Units and owned paths for the `web-*` crates. A shell that loads one page without a browser and answers with DOM, layout and pixels | S1's draft |
-| D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1 |
-| P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page |
+| D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1. First page done 2026-12-26 |
+| P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page. Static page process runs 2026-12-26 |
 | P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 |
 | P3 | Desktop: window, browser interface, input, sound and video, downloads, profile. Tested under Tinyland's headless mode | P1 |
 | P4 | Speed and memory on signed-out and recorded journeys, against Hydrogen and Ladybird. A recommendation on whether a compiler is needed, with the measurements | P2, P3 |

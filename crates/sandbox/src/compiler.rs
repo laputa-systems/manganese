@@ -103,6 +103,52 @@ impl Compiler {
     }
 }
 
+const DENY: u32 = bpf::SECCOMP_RET_ERRNO | bpf::EPERM as u32;
+
+impl Compiler {
+    fn allow_values(&mut self, call: bpf::c_long, arg: usize, allowed: &[u32]) {
+        let skip = u8::try_from(2 * allowed.len() + 2).expect("short syscall argument list");
+        self.branch(bpf::BPF_JEQ, call as u32, 0, skip);
+        self.load(offset_of!(seccomp_data, args) + arg * size_of::<u64>());
+        for value in allowed {
+            self.branch(bpf::BPF_JEQ, *value, 0, 1);
+            self.finish(bpf::SECCOMP_RET_ALLOW);
+        }
+        self.finish(DENY);
+    }
+}
+
+/// Single-threaded native page with its only socket on descriptor zero.
+/// Install after initializing the heap and before reading any browser message.
+pub fn page_filter() -> Vec<sock_filter> {
+    let mut code = Compiler::default();
+    code.load(offset_of!(seccomp_data, arch));
+    code.branch(bpf::BPF_JEQ, AUDIT_ARCH_X86_64, 1, 0);
+    code.finish(bpf::SECCOMP_RET_KILL_PROCESS);
+    code.load(offset_of!(seccomp_data, nr));
+    for call in [
+        bpf::SYS_exit, bpf::SYS_exit_group, bpf::SYS_rt_sigreturn,
+        bpf::SYS_brk, bpf::SYS_munmap, bpf::SYS_mremap, bpf::SYS_madvise,
+        bpf::SYS_close, bpf::SYS_fstat, bpf::SYS_pread64, bpf::SYS_pwrite64,
+    ] {
+        code.branch(bpf::BPF_JEQ, call as u32, 0, 1);
+        code.finish(bpf::SECCOMP_RET_ALLOW);
+    }
+    for call in [bpf::SYS_mmap, bpf::SYS_mprotect] {
+        code.allow_values(call, 2, &[0, bpf::PROT_READ as u32, bpf::PROT_WRITE as u32,
+            (bpf::PROT_READ | bpf::PROT_WRITE) as u32]);
+    }
+    for call in [bpf::SYS_sendmsg, bpf::SYS_recvmsg] {
+        code.allow_values(call, 0, &[0]);
+    }
+    code.allow_values(bpf::SYS_memfd_create, 1, &[
+        bpf::MFD_CLOEXEC | bpf::MFD_ALLOW_SEALING | bpf::MFD_NOEXEC_SEAL,
+    ]);
+    code.allow_values(bpf::SYS_fcntl, 1, &[bpf::F_ADD_SEALS as u32, bpf::F_GET_SEALS as u32]);
+    code.finish(DENY);
+    code.code
+}
+
 impl Role {
     /// Generate a Linux x86-64 conformance filter for this process ID.
     /// Trap payload 1 denotes broker dispatch. Other traps use payload 0.
@@ -150,6 +196,33 @@ mod tests {
                 }
                 _ => panic!("unexpected instruction"),
             }
+        }
+    }
+
+    #[test]
+    fn page_can_only_exchange_packets_and_non_executable_data() {
+        let code = page_filter();
+        let decide = |number: bpf::c_long, fd, flags, prot| {
+            evaluate(&code, number as u32, [fd, flags, prot, 0, 0, 0])
+        };
+        let denied = Decision::Error(bpf::EPERM as u16);
+        for call in [bpf::SYS_mmap, bpf::SYS_mprotect] {
+            for prot in 0..16 {
+                assert_eq!(decide(call, 0, 0, prot), if prot <= 3 { Decision::Allow } else { denied });
+            }
+        }
+        for call in [bpf::SYS_sendmsg, bpf::SYS_recvmsg] {
+            assert_eq!(decide(call, 0, 0, 0), Decision::Allow);
+            assert_eq!(decide(call, 1, 0, 0), denied);
+        }
+        assert_eq!(decide(bpf::SYS_fcntl, 1, bpf::F_GET_SEALS as u64, 0), Decision::Allow);
+        assert_eq!(decide(bpf::SYS_fcntl, 1, bpf::F_DUPFD as u64, 0), denied);
+        assert_eq!(decide(bpf::SYS_memfd_create, 0, bpf::MFD_ALLOW_SEALING as u64, 0), denied);
+        for call in [bpf::SYS_open, bpf::SYS_openat, bpf::SYS_openat2, bpf::SYS_socket, bpf::SYS_connect,
+            bpf::SYS_clone, bpf::SYS_clone3, bpf::SYS_execve, bpf::SYS_execveat, bpf::SYS_ptrace,
+            bpf::SYS_pkey_mprotect, bpf::SYS_io_uring_setup, bpf::SYS_unshare, bpf::SYS_personality,
+            (1 << 30) | bpf::SYS_close] {
+            assert_eq!(decide(call, 0, 0, 0), denied);
         }
     }
 

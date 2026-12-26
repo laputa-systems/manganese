@@ -1,0 +1,14 @@
+[package]
+name = "manganese"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+img-png = { path = "../../vendor/img/codecs/png", default-features = false }
+js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "fb3aa7861a1663cb36c26870045acff3808a5072" }
+libc = "=0.2.191"
+rustix = { version = "1.1.6", features = ["fs", "net", "process", "thread"] }
+sandbox = { path = "../sandbox" }
+web-page = { git = "https://github.com/laputa-systems/vanadium", rev = "fb3aa7861a1663cb36c26870045acff3808a5072" }
+web-protocol = { git = "https://github.com/laputa-systems/vanadium", rev = "fb3aa7861a1663cb36c26870045acff3808a5072" }

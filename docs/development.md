@@ -24,6 +24,46 @@ make check lint
 | `make`, `shellcheck` | `make check lint` |
 | `openssl` | The controlled `s_server` peer that terminates the static-RSA GCM suites in `crates/asm-headless-fetch/tests/tls_suites.rs` |
 
+## Native browser
+
+Build and test on Threadripper. The native targets select a static musl
+PIE and leave the appliance link flags alone. On the first build after
+a pin change, fetch the locked sources under the same admission limits.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+mkdir -p "$TMPDIR"
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
+    cargo fetch --locked --target x86_64-unknown-linux-musl
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
+    make native native-test native-release
+bin="$TMPDIR/target/x86_64-unknown-linux-musl/release/manganese"
+printf '%s' '<!doctype html><div style="width:32px;height:16px;background:green"></div>' >"$TMPDIR/example.html"
+agent-admit --memory-max 1G --wait 10m -- cpu-slot run --cpus 1 -- \
+    "$bin" --headless --dump-dom - <"$TMPDIR/example.html"
+agent-admit --memory-max 1G --wait 10m -- cpu-slot run --cpus 1 -- \
+    "$bin" --headless --screenshot - <"$TMPDIR/example.html" >"$TMPDIR/example.png"
+```
+
+The final dash reads up to 1 MiB of UTF-8 HTML from standard input.
+Standard output carries one complete DOM serialization or one 800 by 600
+PNG. Exit 3 means an unsupported feature. Discard output on any error.
+The first version handles blocks with inline or embedded styles. It
+cannot run page scripts, load external resources, lay out visible text
+or paint scrollbars.
+
+The browser starts another copy of itself with a private Unix sequenced
+packet socket on descriptor zero. A fresh page receives one document.
+It initializes the heap, applies resource limits and installs the
+syscall filter before reading a packet. Vanadium's `web-protocol`
+encodes the messages. Document, DOM and RGBA bytes travel separately
+in non-executable [sealed memory](https://man7.org/linux/man-pages/man2/F_ADD_SEALS.2const.html).
+The receiver checks packet boundaries, descriptor count, seals and
+length before reading. The browser checks each reply against the
+pending request and stops the page on a protocol error. The tests
+exercise both the [kernel filter](https://man7.org/linux/man-pages/man2/seccomp.2.html)
+and the two-process path. Independent security review remains open.
+
 ## Checks
 
 `make check` verifies that the frozen tree, evidence, requirements and appliance contract are byte-identical to their manifests with no unlisted files, that the artifact lock is well formed, and that every relative documentation link resolves. It also checks that the frozen verifier runs on this host's Python, and that the oracle builder's pinned base image pulls and runs under Docker. The equivalence probe's self-test (`oracle/probes/equivalence/selftest.py`) must pass. Finally, a probe program built through kache for `x86_64-unknown-linux-musl` must link as a musl-dynamic PIE and run both directly and through `/lib/ld-musl-x86_64.so.1`. `make lint` runs shellcheck on the scripts.

@@ -141,6 +141,7 @@ impl Grant<'_> {
 }
 
 mod compiler;
+pub use compiler::page_filter;
 
 #[cfg(test)]
 mod tests {

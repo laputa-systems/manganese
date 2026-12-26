@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+export TMPDIR="$PWD/.work/tmp"
+mkdir -p "$TMPDIR"
+export CARGO_TARGET_DIR="$TMPDIR/target"
+export CARGO_BUILD_JOBS="${CPU_SLOT_COUNT:?run under agent-admit and cpu-slot}"
+export RUSTC_WRAPPER=kache
+export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie -C link-arg=-fuse-ld=mold -L native=/usr/local/lib/manganese/static-unwind"
+triple=x86_64-unknown-linux-musl
+case "$1" in
+    native) mode=debug; set -- ;;
+    native-release) mode=release; set -- --release ;;
+    native-test) exec cargo test --locked --offline --target "$triple" -p manganese -p sandbox ;;
+    *) exit 2 ;;
+esac
+cargo build --locked --offline --target "$triple" -p manganese "$@"
+binary="$CARGO_TARGET_DIR/$triple/$mode/manganese"
+headers=$(llvm-readelf -W -l -d -h "$binary")
+printf '%s\n' "$headers" | awk '
+    $1 == "Type:" && $2 == "DYN" { dynamic_type = 1 }
+    /\(FLAGS_1\)/ && /PIE/ { pie = 1 }
+    $1 == "INTERP" || /\(NEEDED\)/ { external = 1 }
+    END { exit !(dynamic_type && pie && !external) }
+' || { echo "expected a static PIE at $binary" >&2; exit 1; }
+printf '%s\n' "$binary"
