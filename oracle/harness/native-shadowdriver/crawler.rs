@@ -1,0 +1,170 @@
+use std::error::Error;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use miniserde::json::{self, Value};
+use shadowdriver::{BrowserInstrumentation, CrawlerSession, CrawlerTab, TabOptions};
+
+mod support;
+use support::http::{LocalHttpServer, Request, Response};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const MENU: &str = concat!(
+    "<!doctype html><title>Tea counter</title>",
+    "<style>body{margin:0}#tea{width:160px;height:40px}.open{background:#ffd365}</style>",
+    "<body><div id=tea>Order tea</div>",
+    "<script>document.getElementById('tea').className = 'open'</script>",
+);
+
+struct Browser(Child);
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() { eprintln!("browser cleanup failed {error}"); }
+        if let Err(error) = self.0.wait() { eprintln!("browser wait failed {error}"); }
+    }
+}
+
+impl Browser {
+    fn launch() -> Result<(Self, String)> {
+        let mut browser = Self(Command::new(std::env::var_os("MANGANESE").ok_or("missing MANGANESE")?)
+            .args(["--headless", "--remote-debugging-port=0", "about:blank"])
+            .stdin(Stdio::null()).stderr(Stdio::piped()).spawn()?);
+        let mut line = String::new();
+        BufReader::new(browser.0.stderr.as_mut().ok_or("missing browser log")?).read_line(&mut line)?;
+        let url = line.trim().strip_prefix("DevTools listening on ").ok_or_else(|| format!("startup failed {line}"))?;
+        assert!(url.starts_with("ws://127.0.0.1:"));
+        Ok((browser, url.to_owned()))
+    }
+
+    fn sample(&self, tabs: usize) -> Result<()> {
+        let pid = self.0.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pages = loop {
+            let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
+            let pids: Vec<u32> = children.split_whitespace().map(str::parse).collect::<std::result::Result<_, _>>()?;
+            if pids.len() == tabs + 1 { break pids; }
+            if Instant::now() >= deadline {
+                return Err(format!("expected {} pages, found {pids:?}", tabs + 1).into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut total = [0; 3];
+        let browser = resident(pid)?;
+        for page in pages {
+            let rss = resident(page)?;
+            for (sum, kib) in total.iter_mut().zip(rss) { *sum += kib; }
+        }
+        println!("tabs={tabs} browser={browser:?} pages_including_blank={total:?} KiB [anonymous, file, shared]");
+        Ok(())
+    }
+
+    fn exited(&mut self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                assert!(status.success(), "browser exited with {status}");
+                return Ok(());
+            }
+            if Instant::now() >= deadline { return Err("Browser.close timed out".into()); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn resident(pid: u32) -> Result<[u64; 3]> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let amount = |name: &str| -> Result<u64> {
+        let value = status.lines().find_map(|line| line.strip_prefix(name)).ok_or("missing RSS field")?;
+        Ok(value.trim().strip_suffix(" kB").ok_or("unknown RSS unit")?.parse()?)
+    };
+    Ok([amount("RssAnon:")?, amount("RssFile:")?, amount("RssShmem:")?])
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value> {
+    let Value::Object(fields) = value else { return Err("expected an object".into()); };
+    fields.get(name).ok_or_else(|| format!("missing {name}").into())
+}
+
+fn text(value: &Value) -> Result<&str> {
+    let Value::String(s) = value else { return Err("expected text".into()); };
+    Ok(s)
+}
+
+async fn capture(tab: &CrawlerTab, state: &str) -> Result<Vec<u8>> {
+    assert_eq!(text(&tab.evaluate("document.title").await?)?, "Tea counter");
+    let tree = tab.command("DOM.getDocument", json::from_str(r#"{"depth":-1}"#)?).await?;
+    let id = field(field(&tree, "root")?, "nodeId")?;
+    let query = format!(r#"{{"nodeId":{}}}"#, json::to_string(id));
+    let document = tab.command("DOM.getOuterHTML", json::from_str(&query)?).await?;
+    let html = text(field(&document, "outerHTML")?)?;
+    assert!(html.contains(&format!(r#"<div id="tea" class="{state}">Order tea</div>"#)), "{html}");
+    let image = tab.command("Page.captureScreenshot", json::from_str(r#"{"format":"png"}"#)?).await?;
+    let png = base64::engine::general_purpose::STANDARD.decode(text(field(&image, "data")?)?)?;
+    assert_eq!(png.get(..8), Some(b"\x89PNG\r\n\x1a\n".as_slice()));
+    assert_eq!(&png[16..20], &800u32.to_be_bytes());
+    assert_eq!(&png[20..24], &600u32.to_be_bytes());
+    Ok(png)
+}
+
+async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<CrawlerTab> {
+    let tab = session.new_tab(TabOptions {
+        viewport_width: 800, viewport_height: 600, apply_stealth: false, ..Default::default()
+    }).await?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _finished = tab.add_handler("Network.loadingFinished", Box::new(move |event| {
+        if let Err(error) = tx.try_send(event) { eprintln!("unexpected completion {error}"); }
+    }));
+    tab.navigate(&server.url("/menu"), "none", Duration::from_secs(5)).await?;
+    let completed = rx.recv_timeout(Duration::from_secs(3))?;
+    let request_id = text(field(&completed, "requestId")?)?;
+    assert_eq!(tab.response_body(request_id, 4096).await?, MENU.as_bytes());
+    assert_eq!(text(&tab.evaluate("document.getElementById('tea').className").await?)?, "open");
+    Ok(tab)
+}
+
+#[test]
+fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
+    let server = LocalHttpServer::bind_handler(|request: &Request| match request.target.as_str() {
+        "/menu" if request.method == "GET" => Response::ok("text/html", MENU),
+        _ => Response::not_found(),
+    });
+    let (mut browser, url) = Browser::launch()?;
+    async_io::block_on(async {
+        let session = CrawlerSession::connect_external_with_instrumentation(
+            url.clone(), false, BrowserInstrumentation::Passive,
+        ).await?;
+        browser.sample(0)?;
+        let first = open(&session, &server).await?;
+        let expected = capture(&first, "open").await?;
+        browser.sample(1)?;
+        let mut tabs = vec![first];
+        for _ in 1..10 {
+            let page = open(&session, &server).await?;
+            assert!(capture(&page, "open").await? == expected, "different pixels in a fresh tab");
+            tabs.push(page);
+        }
+        browser.sample(10)?;
+        tabs[0].evaluate("document.getElementById('tea').className='closed'").await?;
+        assert!(capture(&tabs[0], "closed").await? != expected, "mutation did not repaint");
+        assert!(capture(&tabs[9], "open").await? == expected, "mutation leaked between tabs");
+        for tab in tabs { tab.close().await?; }
+        session.close(false).await;
+        browser.sample(0)?;
+        let reconnected = CrawlerSession::connect_external_with_instrumentation(
+            url, false, BrowserInstrumentation::Passive,
+        ).await?;
+        let page = open(&reconnected, &server).await?;
+        assert!(capture(&page, "open").await? == expected, "capture after reconnect differed");
+        page.close().await?;
+        assert_eq!(server.requests().len(), 11);
+        reconnected.command("Browser.close", json::from_str("{}")?).await?;
+        reconnected.close(false).await;
+        browser.exited()
+    })
+}

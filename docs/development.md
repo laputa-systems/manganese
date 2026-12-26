@@ -166,6 +166,37 @@ A page operation has a ten-second deadline. Use `Target.closeTarget`
 to discard a tab or `Browser.close` to stop the browser. Closing the
 browser from a second connection also interrupts a busy page.
 
+### Shadowdriver crawler
+
+Build the static release in this checkout first. Use the local
+Shadowdriver Git checkout and its cached Cargo dependencies. The
+[probe](../oracle/harness/native-shadowdriver/crawler.rs) adds one
+integration test to a disposable export of Shadowdriver at
+`401a3c99ed3f828f687366df5b3cbdb05b6f4ae2`. The client code and
+lockfile stay unchanged. Compile offline. The test and browser run in a
+new network namespace with only loopback enabled.
+
+```sh
+export SHADOWDRIVER_SOURCE="$HOME/repos/shadowdriver"
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
+    oracle/harness/native-shadowdriver/run.sh
+```
+
+The Rust crawler attaches to the browser's local WebSocket with passive
+instrumentation. It creates ten tabs on a local menu, verifies each
+document response through its network event and response body, checks
+script state, serializes the DOM and compares 800 by 600 PNGs. Changing
+the first tab must change its capture and leave the last tab alone.
+After closing the tabs, the test waits for their page processes to exit,
+reconnects, repeats the capture and closes the browser.
+
+The printed samples use Linux `/proc/PID/status` at zero, one and ten
+application tabs and again after closing them. The initial blank page is
+always included. File-backed RSS can count the same physical pages in
+multiple processes. These figures cannot establish total physical memory
+or the private cost of a real site. Page processes remain non-dumpable.
+The full render pool and Grab have separate qualification gates.
+
 ### Network navigation
 
 Only DevTools navigations can start a network document. The standard

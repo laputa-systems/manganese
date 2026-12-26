@@ -45,11 +45,13 @@ This is the single plan for this repository: all current and future work, and th
   cookies and cache, isolated worlds, command-line bindings, inline
   formatting and font fallback.
   The initial process tests do not complete the sandbox or its security
-  review. A local Shadowdriver crawler using passive instrumentation
-  now creates a tab, navigates, reads a script mutation and retrieves the
-  DOM and PNG. Continue with readiness, real input and an asynchronous
-  request, then verify capture contents and teardown. Track that journey
-  separately from conformance. Shadowdriver qualification remains open.
+  review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
+  with passive instrumentation verified response bodies, script state,
+  DOM, repaint, ten independent tabs, teardown and reconnect. Browser
+  and page anonymous RSS totaled 8124 KiB with one menu tab and 39276
+  KiB with ten on a single release run. Continue with readiness, real
+  input and a delayed request. Track the journey separately from
+  conformance. Shadowdriver qualification remains open.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and
