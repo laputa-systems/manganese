@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Accepted 2026-12-25: [native engine](#campaign-native-engine).** A smaller product, a Rust engine without Blink or V8, and the hillclimb loop to build it. Decisions NE1 to NE7 are settled. The harness (H1) is built in the `vanadium` repository. H2, the engine's architecture contract, is written there and waits for the owner. S1 is open. After H2 is accepted, nothing waits for the owner until O1. The pause below still holds for the appliance campaign.
+- **Accepted 2026-12-25: [native engine](#campaign-native-engine).** A smaller product, a Rust engine without Blink or V8, and the hillclimb loop to build it. Decisions NE1 to NE7 are settled. The harness (H1) is built in the `vanadium` repository. The owner accepted the engine's architecture contract (H2) on 2026-12-26. H3 is next, and work may go on through B1. S1 is open too. Nothing waits for the owner until O1. The pause below still holds for the appliance campaign.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and
@@ -444,7 +444,7 @@ Decision 18 retires the Blink and V8 rewrite work, including bridge deletion. M8
 
 ## Campaign: native engine
 
-**Scope accepted 2026-12-25.** The owner settled the decisions below and authorized H1 and H2, which are done. H2 waits for the owner's acceptance; no engine code is authorized before that. The frozen requirements, the appliance contract and decisions 1 to 23 still describe the paused appliance campaign. They do not bind this one, and requirements version 4 will say so.
+**Scope accepted 2026-12-25.** The owner settled the decisions below and accepted H2 on 2026-12-26. Engine code and builds on Threadripper are authorized from then on. The frozen requirements, the appliance contract and decisions 1 to 23 still describe the paused appliance campaign. They do not bind this one, and requirements version 4 will say so.
 
 ### Resume
 
@@ -497,6 +497,7 @@ All settled by the owner on 2026-12-25. On 2026-12-26 the owner added: do as muc
 | NE5 | Build time of the development loop may be worked on before full correctness | For the loop only |
 | NE6 | The engine lives in its own repository, `vanadium` (provisional name) | Workers never load this one |
 | NE7 | The native browser drops retained Blink and V8. This replaces decision 18 for this campaign | No V8 C++ API and no prototype of it. The Blink witness stays in Git and does not ship here. DOM, CSS and layout are written from the standards. Decision 20, which keeps Chromium's video decoders, is unchanged |
+| NE8 | The product is one static executable (2026-12-26). See [Shipping form](#shipping-form) | Replaces requirement T05, a musl-dynamic PIE, for this campaign |
 
 ### What is kept, and who needs it
 
@@ -600,6 +601,24 @@ Sections A, B, T and U describe method and build. They are rewritten with the ne
 - **Browser interface.** The engine draws it as a local page in its own sandboxed process, once it can.
 - **Reuse.** Manganese's landed network, TLS, font, image, media and storage crates are the starting point for everything outside the engine.
 
+### Shipping form
+
+**One file.** The browser ships as one static x86-64 PIE. Browser, network, page and worker processes are the same file, started in different roles and with their own sandboxes. It loads no library and needs no helper program, D-Bus or resource directory. Outside it are only the kernel, the compositor, the devices, and the user's profile.
+
+- **Ours is Rust.** Vanadium is linked in. Its `vsh` is a test tool and does not ship.
+- **C code** is limited to the retained video decoders (decision 20): pinned, reproducibly built, statically linked and audited, each with a manifest entry.
+- **Fonts and other fixed data are embedded.** Page processes cannot open files, and all processes share the mapped pages. Measure the size with CJK and emoji fonts at P3.
+- **Sound** cannot use `libasound`, which loads plugins. P3 settles how to reach the device.
+
+**Runtime: Crabc is the target, musl is the start.** Crabc lists x86-64 as in development and not yet supported (`d23a77cb`). Build with static musl until it is. Then switch when the same suites pass with both and nothing measured gets worse. A release does not wait for this. Try it early with the engine alone, which is small: at the end of H5, link `vsh` with Crabc and run test262.
+
+**Compiler: Forge is the target, LLVM is the control.** Forge replaces the code generator of rustc, not its front end. Strict Forge matched stock Rust here once ([spike](#deferred-spike-qualify-forge-for-manganese)).
+
+- Use it in the build loop from H3 on, if it is faster there.
+- For the release, Forge compiles every crate for the target without falling back to LLVM, the standard library included. Build scripts and proc macros are not covered, because they do not ship.
+- Keep the LLVM build passing until R1, and choose there. The interpreter's speed under both is part of that choice.
+- The collector depends on what the compiler leaves in registers and on the stack. Every test of `js-heap` must pass with each compiler and runtime that may ship.
+
 ### Passkeys
 
 The whole ceremony runs in the browser process. The page sends the options, and the browser supplies the origin. The page never sees a device.
@@ -614,7 +633,7 @@ The whole ceremony runs in the browser process. The page sends the options, and 
 | USB keys | Mozilla's `authenticator` 0.5 (MPL-2.0) | Firefox uses it |
 | Tunnel | Manganese's own WebSocket and TLS | |
 
-The scan needs `CAP_NET_RAW`, and bringing the adapter up needs `CAP_NET_ADMIN`. A small helper holds them, starts for one ceremony, and returns only advertisements with the two FIDO service identifiers.
+The scan needs `CAP_NET_RAW`, and bringing the adapter up needs `CAP_NET_ADMIN`. The browser's file must not carry them, since every page process starts from it. Whoever starts the browser, such as Laputa's launcher, opens the Bluetooth socket and hands it over. A role of its own then reads it for one ceremony and returns only advertisements with the two FIDO service identifiers.
 
 These choices come from reading the sources. Nothing has been built or tried with a phone. This is the last part to be built. Until then, `navigator.credentials` is tested with a software authenticator behind the same interface.
 
@@ -646,7 +665,7 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | Step | Result | Needs |
 |---|---|---|
 | H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | Done 2026-12-25 |
-| H2 | Architecture contract for the whole engine, reviewed by a second strong agent | Written 2026-12-26; the owner accepts it |
+| H2 | Architecture contract for the whole engine, reviewed by a second strong agent | Accepted 2026-12-26 |
 | S1 | A CDP trace of the extension and Shadowdriver suites on Hydrogen. The requirement map checked against it. The sites that use WebAuthn. A draft of requirements version 4, which work follows until the owner signs it at O1 | |
 | H3 | The engine's core runs scripts and test262's helper files, within the build limits | H2 |
 | H4 | A pilot of four worker lanes on 12 builtin units | H3 |
@@ -657,7 +676,7 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 |
 | P3 | Desktop: window, browser interface, input, sound and video, downloads, profile. Tested under Tinyland's headless mode | P1 |
 | P4 | Speed and memory on signed-out and recorded journeys, against Hydrogen and Ladybird. A recommendation on whether a compiler is needed, with the measurements | P2, P3 |
-| R1 | Every completion suite passes on one frozen build, except what needs O1. An independent security review of the sandbox, the protocol and `js-heap` | P4 |
+| R1 | Every completion suite passes on one frozen build in its [shipping form](#shipping-form), except what needs O1. An independent security review of the sandbox, the protocol and `js-heap` | P4 |
 | B1 | [Passkeys](#passkeys): Bluetooth, the phone protocol and USB keys, tested without devices as far as possible | R1 |
 | **O1** | **With the owner:** sign-in journeys, a phone and a USB key, the desktop by eye and ear, requirements version 4, and the compiler question | B1 |
 | R2 | Laputa ships it: its browser proof, kernel options and packages change, and Hydrogen stays installable. The owner approves the release | O1 |
