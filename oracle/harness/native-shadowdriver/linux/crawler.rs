@@ -123,11 +123,21 @@ async fn capture(tab: &CrawlerTab, state: &str) -> Result<Vec<u8>> {
     assert!(html.contains(&format!(r#"<div id="tea" class="{state}">Order tea</div>"#)), "{html}");
     let stock = if state == "served" { "available" } else { "hidden" };
     assert!(html.contains(&format!(r#"<div id="stock" class="{stock}">In stock</div>"#)), "{html}");
+    screenshot(tab, 800, 600).await
+}
+
+async fn screenshot(tab: &CrawlerTab, width: u32, height: u32) -> Result<Vec<u8>> {
+    let layout = tab.command("Page.getLayoutMetrics", json::from_str("{}")?).await?;
+    for name in ["layoutViewport", "cssLayoutViewport"] {
+        let viewport = field(&layout, name)?;
+        assert_eq!(json::to_string(field(viewport, "clientWidth")?), width.to_string());
+        assert_eq!(json::to_string(field(viewport, "clientHeight")?), height.to_string());
+    }
     let image = tab.command("Page.captureScreenshot", json::from_str(r#"{"format":"png"}"#)?).await?;
     let png = base64::engine::general_purpose::STANDARD.decode(text(field(&image, "data")?)?)?;
     assert_eq!(png.get(..8), Some(b"\x89PNG\r\n\x1a\n".as_slice()));
-    assert_eq!(&png[16..20], &800u32.to_be_bytes());
-    assert_eq!(&png[20..24], &600u32.to_be_bytes());
+    assert_eq!(&png[16..20], &width.to_be_bytes());
+    assert_eq!(&png[20..24], &height.to_be_bytes());
     Ok(png)
 }
 
@@ -198,7 +208,11 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         let release = ordered.recv_timeout(Duration::from_secs(5))?;
         let pending = capture(&tabs[0], "ordering").await?;
         assert!(pending != expected, "click did not repaint");
-        assert!(capture(&tabs[9], "open").await? == expected, "order appeared on another tab");
+        assert!(tabs[9].set_viewport(480, 300).await?);
+        assert!(screenshot(&tabs[9], 480, 300).await? != expected);
+        assert!(capture(&tabs[0], "ordering").await? == pending, "viewport changed on another tab");
+        tabs[9].clear_viewport().await?;
+        assert!(capture(&tabs[9], "open").await? == expected, "viewport or order state leaked");
         release.send(Response::ok("text/plain; charset=utf-8", "in stock"))?;
         let completed = responses.recv_timeout(Duration::from_secs(5))?;
         let id = text(field(&completed, "requestId")?)?;

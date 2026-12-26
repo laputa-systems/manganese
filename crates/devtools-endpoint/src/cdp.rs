@@ -139,15 +139,42 @@ pub(crate) struct UserAgentOverride {
     pub(crate) message: Vec<u8>,
 }
 
-pub(crate) const USER_AGENT_METHOD: &str = "Network.setUserAgentOverride";
-pub(crate) const DEVICE_METRICS_METHOD: &str = "Emulation.setDeviceMetricsOverride";
+pub(crate) enum RendererOverride {
+    Metrics(Vec<u8>),
+    ClearMetrics,
+    UserAgent(UserAgentOverride),
+}
 
-pub(crate) fn device_metrics_command(message: &[u8], attached: bool) -> Option<Result<i32, Vec<u8>>> {
-    use FieldKind::{Bool, Double, Int, Object, String as Text};
+const USER_AGENT_METHOD: &str = "Network.setUserAgentOverride";
+const DEVICE_METRICS_METHOD: &str = "Emulation.setDeviceMetricsOverride";
+const CLEAR_METRICS_METHOD: &str = "Emulation.clearDeviceMetricsOverride";
+
+impl RendererOverride {
+    pub(crate) fn method(&self) -> &'static str {
+        match self {
+            Self::Metrics(_) => DEVICE_METRICS_METHOD,
+            Self::ClearMetrics => CLEAR_METRICS_METHOD,
+            Self::UserAgent(_) => USER_AGENT_METHOD,
+        }
+    }
+}
+
+pub(crate) fn renderer_override(message: &[u8], attached: bool) -> Option<Result<(i32, RendererOverride), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
-    if command.method() != DEVICE_METRICS_METHOD.as_bytes() || (!attached && !command.session_id().is_empty()) { return None; }
+    if !attached && !command.session_id().is_empty() { return None; }
     let id = command.call_id()?;
+    let change = match std::str::from_utf8(command.method()).ok()? {
+        DEVICE_METRICS_METHOD => device_metrics(&command, id, message),
+        CLEAR_METRICS_METHOD => Ok(RendererOverride::ClearMetrics),
+        USER_AGENT_METHOD => user_agent(&command, id, message),
+        _ => return None,
+    };
+    Some(change.map(|change| (id, change)))
+}
+
+fn device_metrics(command: &Dispatchable<'_>, id: i32, message: &[u8]) -> Result<RendererOverride, Vec<u8>> {
+    use FieldKind::{Bool, Double, Int, Object, String as Text};
     let fields = [
         Field { name: "width", kind: Int, optional: false },
         Field { name: "height", kind: Int, optional: false },
@@ -170,7 +197,7 @@ pub(crate) fn device_metrics_command(message: &[u8], attached: bool) -> Option<R
     ];
     let values = match deserialize_params(command.params(), &fields) {
         Ok(values) => values,
-        Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+        Err(data) => return Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()),
     };
     let int = |index: usize| match values[index] { Some(FieldValue::Int(n)) => n, _ => 0 };
     let double = |index: usize, default| match values[index] { Some(FieldValue::Double(n)) => n, _ => default };
@@ -193,16 +220,12 @@ pub(crate) fn device_metrics_command(message: &[u8], attached: bool) -> Option<R
         || matches!(values[9], Some(FieldValue::Bool(true))) || values[10..].iter().any(Option::is_some) {
         "Unsupported device metrics option"
     } else {
-        return Some(Ok(id));
+        return Ok(RendererOverride::Metrics(message.to_vec()));
     };
-    Some(Err(Reply::error(Some(id), INVALID_PARAMS, error).serialize()))
+    Err(Reply::error(Some(id), INVALID_PARAMS, error).serialize())
 }
 
-pub(crate) fn user_agent_command(message: &[u8], attached: bool) -> Option<Result<(i32, UserAgentOverride), Vec<u8>>> {
-    let cbor = to_cbor(message).ok()?;
-    let command = Dispatchable::parse(&cbor).ok()?;
-    if command.method() != USER_AGENT_METHOD.as_bytes() || (!attached && !command.session_id().is_empty()) { return None; }
-    let id = command.call_id()?;
+fn user_agent(command: &Dispatchable<'_>, id: i32, message: &[u8]) -> Result<RendererOverride, Vec<u8>> {
     let fields = [
         Field { name: "userAgent", kind: FieldKind::String, optional: false },
         Field { name: "acceptLanguage", kind: FieldKind::String, optional: true },
@@ -211,22 +234,24 @@ pub(crate) fn user_agent_command(message: &[u8], attached: bool) -> Option<Resul
     ];
     let values = match deserialize_params(command.params(), &fields) {
         Ok(values) => values,
-        Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+        Err(data) => return Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()),
     };
     let agent = string_field(&values, 0).expect("userAgent is required");
     let language = string_field(&values, 1);
     for (value, name) in [(Some(agent), "userAgent"), (language, "acceptLanguage")] {
         if value.is_some_and(|value| value.bytes().any(|byte| matches!(byte, 0 | b'\r' | b'\n'))) {
-            return Some(Err(Reply::error(Some(id), INVALID_PARAMS, format!("Invalid characters found in {name}")).serialize()));
+            return Err(Reply::error(Some(id), INVALID_PARAMS, format!("Invalid characters found in {name}")).serialize());
         }
     }
     if agent.is_empty() && values[3].is_some() {
-        return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Empty userAgent invalid with userAgentMetadata provided").serialize()));
+        return Err(Reply::error(Some(id), INVALID_PARAMS, "Empty userAgent invalid with userAgentMetadata provided").serialize());
     }
     if message.len() > 32 << 10 {
-        return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "User-agent override is too large").serialize()));
+        return Err(Reply::error(Some(id), INVALID_PARAMS, "User-agent override is too large").serialize());
     }
-    Some(Ok((id, UserAgentOverride { agent: agent.to_owned(), language: language.map(str::to_owned), message: message.to_vec() })))
+    Ok(RendererOverride::UserAgent(UserAgentOverride {
+        agent: agent.to_owned(), language: language.map(str::to_owned), message: message.to_vec(),
+    }))
 }
 
 pub(crate) fn extra_headers_command(message: &[u8], attached: bool) -> Option<Result<(i32, Vec<(Vec<u8>, Vec<u8>)>), Vec<u8>>> {

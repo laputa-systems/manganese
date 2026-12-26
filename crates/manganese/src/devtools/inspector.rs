@@ -9,7 +9,7 @@ use devtools_endpoint::json::{protocol_string, protocol_utf16};
 use devtools_endpoint::json_parser::to_cbor;
 
 use crate::browser::Value;
-use super::{Evaluation, Tab};
+use super::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Evaluation, Tab};
 
 enum Error {
     Page(std::io::Error),
@@ -210,8 +210,8 @@ impl Tab {
             || clip.is_some() || orientation.is_some() || keep_size == Some(FieldValue::Bool(true)) {
             return Err(Error::Invalid("Only desktop viewports at scale one are supported".into()));
         }
-        let width = if w == 0 { 800 } else { w as u32 };
-        let height = if h == 0 { 600 } else { h as u32 };
+        let width = if w == 0 { DEFAULT_WIDTH } else { w as u32 };
+        let height = if h == 0 { DEFAULT_HEIGHT } else { h as u32 };
         if u64::from(width) * u64::from(height) > web_protocol::MAX_PIXELS as u64 {
             return Err(Error::Invalid("Viewport exceeds pixel limit".into()));
         }
@@ -264,6 +264,10 @@ impl Tab {
             "Page.getFrameTree" => return Ok(format!(r#"{{"frameTree":{{"frame":{}}}}}"#, self.frame_info())),
             "Page.captureScreenshot" => return self.screenshot(params),
             "Emulation.setDeviceMetricsOverride" => self.metrics(params)?,
+            "Emulation.clearDeviceMetricsOverride" => {
+                self.width = DEFAULT_WIDTH;
+                self.height = DEFAULT_HEIGHT;
+            }
             name => return self.dom_command(&request.client(), name, params),
         }
         Ok("{}".into())

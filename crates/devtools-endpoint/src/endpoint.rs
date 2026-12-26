@@ -472,6 +472,7 @@ pub struct EventPublisher(Weak<Handler>);
 pub struct RendererCommand {
     pub id: i32,
     pub request: RendererRequest,
+    pub(crate) pending_override: Option<crate::cdp::RendererOverride>,
     pub(crate) sink: Weak<SessionSink>,
 }
 
@@ -525,7 +526,7 @@ impl RendererCommand {
     /// Identifies the CDP attachment that supplied this command.
     pub fn client(&self) -> RendererClient { RendererClient(self.sink.clone()) }
 
-    /// Routes a validated inspector reply and commits any pending script.
+    /// Routes a validated inspector reply and commits any pending script or override.
     pub fn respond(self, message: &[u8]) { self.finish(message, true); }
 
     /// Routes an inspector error and releases any pending script reservation.
@@ -539,6 +540,7 @@ impl RendererCommand {
 
     fn finish(mut self, message: &[u8], success: bool) {
         if let Some(sink) = std::mem::take(&mut self.sink).upgrade() {
+            if success && let Some(change) = self.pending_override.take() { sink.apply_override(change); }
             self.finish_script(&sink, success);
             sink.push(message);
         }

@@ -1236,3 +1236,47 @@ fn bodies_share_a_loader_and_survive_a_failed_replacement_until_commit() {
     }
     assert!(response(&mut page, "two").contains(r#""body":"next""#));
 }
+
+#[test]
+fn renderer_headers_follow_acknowledgement_and_survive_rejection_or_drop() {
+    let (endpoint, navigation) = Endpoint::start_browser(
+        "127.0.0.1:0".parse().unwrap(), launch::embedded_config(), launch::random_registry(),
+    ).unwrap();
+    let events = endpoint.event_publisher();
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    send_command(&mut page, r#"{"id":1,"method":"Page.navigate","params":{"url":"https://fixture.test/"}}"#);
+    let request = smol::block_on(smol::future::or(next_navigation(&navigation), async {
+        smol::Timer::after(Duration::from_secs(2)).await;
+        None
+    })).expect("navigation reached the owner");
+    let (_live, commands) = request.commit_rendered(request.url(), None, "loader", String::new()).unwrap();
+    assert!(request.respond(NavigationResult {
+        frame_id: launch::PAGE_ID.into(), loader_id: Some("loader".into()), error_text: None, is_download: false,
+    }));
+    assert!(next_message(&mut page).contains(r#""loaderId":"loader""#));
+    let current = || events.renderer_resource_headers(launch::PAGE_ID);
+    let accepted = vec![(b"User-Agent".to_vec(), b"accepted".to_vec())];
+    for (id, agent) in [(2, "accepted"), (3, "rejected"), (4, "abandoned")] {
+        send_command(&mut page, &format!(
+            r#"{{"id":{id},"method":"Network.setUserAgentOverride","params":{{"userAgent":"{agent}"}}}}"#
+        ));
+        let received = smol::block_on(smol::future::or(async { commands.recv().await.ok() }, async {
+            smol::Timer::after(Duration::from_secs(2)).await;
+            None
+        })).expect("user agent reached the renderer");
+        assert_eq!(received.id, id);
+        if id == 2 {
+            assert!(current().is_empty());
+            received.respond(br#"{"id":2,"result":{}}"#);
+        } else {
+            assert_eq!(current(), accepted);
+            if id == 3 { received.reject(br#"{"id":3,"error":{"code":-32000,"message":"unsupported"}}"#); }
+            else { drop(received); }
+        }
+        assert!(next_message(&mut page).contains(&format!(r#""id":{id}"#)));
+        assert_eq!(current(), accepted);
+        let overrides = events.renderer_overrides(launch::PAGE_ID);
+        assert_eq!(overrides.len(), 1);
+        assert!(str::from_utf8(&overrides[0].1).unwrap().contains(r#""userAgent":"accepted""#));
+    }
+}

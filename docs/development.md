@@ -128,7 +128,10 @@ values and reports thrown primitives in `exceptionDetails`. Object
 handles, stack traces and accurate exception locations are pending.
 `Page.captureScreenshot` captures the current full viewport as a PNG.
 `Emulation.setDeviceMetricsOverride` supports desktop dimensions at
-scale one, up to 2097152 pixels. The default is 800 by 600.
+scale one, up to 2097152 pixels. `Emulation.clearDeviceMetricsOverride`
+restores the default 800 by 600. For a live page the endpoint remembers
+only overrides acknowledged by the renderer. A rejected override leaves
+both the current viewport and the next navigation unchanged.
 
 The document starts in `loading`. After parsing, `readyState` reaches
 `interactive`, then `complete`. Both changes dispatch `readystatechange`.
@@ -222,7 +225,9 @@ The crawler calls
 `human_click` on the first tab. Its click listener changes the display
 and requests stock. The server requires the menu's path-scoped HttpOnly
 cookie on this request. It holds the reply until the crawler
-captures the pending order and checks another tab. After release the
+captures the pending order, resizes another tab and clears that override.
+Both viewport metrics and PNG dimensions must follow the change. The
+order tab must retain its pixels. After release the
 crawler verifies the XHR bytes and the change made by the load
 handler's microtask. Each capture checks script state, one live click
 listener, the serialized DOM and an 800 by 600 PNG. All three states must

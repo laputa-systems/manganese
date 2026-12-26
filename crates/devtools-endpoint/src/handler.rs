@@ -149,6 +149,20 @@ struct PendingEvents {
 }
 
 impl SessionSink {
+    pub(crate) fn apply_override(&self, change: crate::cdp::RendererOverride) {
+        use crate::cdp::RendererOverride;
+
+        let metrics = match change {
+            RendererOverride::UserAgent(agent) => {
+                *self.user_agent.lock().expect("user-agent override is not poisoned") = Some(agent);
+                return;
+            }
+            RendererOverride::Metrics(message) => Some(message),
+            RendererOverride::ClearMetrics => None,
+        };
+        *self.device_metrics.lock().expect("device metrics are not poisoned") = metrics;
+    }
+
     pub(crate) fn push(&self, event: &[u8]) -> bool {
         self.queue.push_event(event, self.session_id.as_deref(), Some(&self.active))
     }
@@ -775,24 +789,9 @@ impl Handler {
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
         let renderer = self.registry().get(target)?.lifecycle.renderer();
-        if let Some(result) = crate::cdp::device_metrics_command(message, sink.session_id.is_some()) {
+        if let Some(result) = crate::cdp::renderer_override(message, sink.session_id.is_some()) {
             let reply = match result {
-                Ok(id) => {
-                    Self::dispatch_renderer_override(sink, renderer, id, crate::cdp::DEVICE_METRICS_METHOD, message, || {
-                        *sink.device_metrics.lock().expect("device metrics are not poisoned") = Some(message.to_vec());
-                    })
-                }
-                Err(reply) => reply,
-            };
-            return Some(Answer { reply, enabled_network: false });
-        }
-        if let Some(result) = crate::cdp::user_agent_command(message, sink.session_id.is_some()) {
-            let reply = match result {
-                Ok((id, agent)) => {
-                    Self::dispatch_renderer_override(sink, renderer, id, crate::cdp::USER_AGENT_METHOD, message, || {
-                        *sink.user_agent.lock().expect("user-agent override is not poisoned") = Some(agent);
-                    })
-                }
+                Ok((id, change)) => Self::dispatch_renderer_override(sink, renderer, id, message, change),
                 Err(reply) => reply,
             };
             return Some(Answer { reply, enabled_network: false });
@@ -806,7 +805,7 @@ impl Handler {
         }
         if let Some(sender) = renderer && let Some((id, method)) = crate::cdp::inspector_command(message) {
             let request = crate::endpoint::RendererRequest::Protocol { method, message: message.to_vec() };
-            let command = crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink) };
+            let command = crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink), pending_override: None };
             drop(sender.try_send(command));
             return Some(Answer { reply: Vec::new(), enabled_network: false });
         }
@@ -1000,14 +999,16 @@ impl Handler {
     }
 
     fn dispatch_renderer_override(sink: &Arc<SessionSink>, renderer: Option<Sender<crate::endpoint::RendererCommand>>,
-        id: i32, method: &str, message: &[u8], remember: impl FnOnce()) -> Vec<u8> {
+        id: i32, message: &[u8], change: crate::cdp::RendererOverride) -> Vec<u8> {
         if let Some(sender) = renderer {
-            let request = crate::endpoint::RendererRequest::Protocol { method: method.to_owned(), message: message.to_vec() };
-            let command = crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink) };
-            if sender.try_send(command).is_ok() { remember(); }
+            let request = crate::endpoint::RendererRequest::Protocol { method: change.method().to_owned(), message: message.to_vec() };
+            let command = crate::endpoint::RendererCommand {
+                id, request, sink: Arc::downgrade(sink), pending_override: Some(change),
+            };
+            drop(sender.try_send(command));
             Vec::new()
         } else {
-            remember();
+            sink.apply_override(change);
             crate::cdp::discovery_reply(id)
         }
     }
@@ -1055,7 +1056,7 @@ impl Handler {
         drop(registry);
         if let Some(renderer) = renderer {
             let request = crate::endpoint::RendererRequest::AddScript(script);
-            let command = crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink) };
+            let command = crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink), pending_override: None };
             drop(renderer.try_send(command));
             Vec::new()
         } else {

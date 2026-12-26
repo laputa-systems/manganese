@@ -198,3 +198,33 @@ fn inline_quads_and_pointer_targets_follow_fragments_instead_of_union_gaps() {
     }
     client.close();
 }
+
+#[test]
+fn viewport_changes_commit_only_when_accepted_and_can_be_cleared() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    let size = |client: &mut Client| {
+        client.call(tab, "Page.getLayoutMetrics", json!({}))["cssContentSize"].take()
+    };
+    let metric = "Emulation.setDeviceMetricsOverride";
+    let defaults = json!({"x":0,"y":0,"width":800,"height":600});
+    let small = json!({"x":0,"y":0,"width":207,"height":91});
+    navigate(&mut client, tab, "<div>One</div>");
+    assert_eq!(size(&mut client), defaults);
+    client.call(tab, metric, json!({"width":207,"height":91,"mobile":false,"deviceScaleFactor":1}));
+    assert_eq!(size(&mut client), small);
+    for settings in [
+        json!({"width":101,"height":102,"mobile":true,"deviceScaleFactor":1}),
+        json!({"width":10000,"height":10000,"mobile":false,"deviceScaleFactor":1}),
+    ] {
+        assert_eq!(client.request(tab, metric, settings)["error"]["code"], -32602);
+        assert_eq!(size(&mut client), small);
+        navigate(&mut client, tab, "<div>Two</div>");
+        assert_eq!(size(&mut client), small);
+    }
+    client.call(tab, "Emulation.clearDeviceMetricsOverride", json!({}));
+    assert_eq!(size(&mut client), defaults);
+    client.call(tab, "Page.reload", json!({}));
+    assert_eq!(size(&mut client), defaults);
+    client.close();
+}

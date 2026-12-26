@@ -24,6 +24,8 @@ use crate::cli::BLANK;
 use crate::interrupt;
 
 const MAX_PAGES: usize = 16;
+const DEFAULT_WIDTH: u32 = 800;
+const DEFAULT_HEIGHT: u32 = 600;
 
 struct Tab {
     page: Page,
@@ -175,7 +177,7 @@ impl Browser {
         let mut tab = Tab {
             frame: frame.to_owned(), loader: loader.clone(), page, document, pending: None,
             commands: Box::pin(recv), context, exception_id: 0, unique: RandomIds.target_id(), runtime: Vec::new(),
-            width: 800, height: 600, dom: inspector::Dom::new(self.nodes.clone()),
+            width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, dom: inspector::Dom::new(self.nodes.clone()),
         };
         if let Some(index) = existing {
             let old = self.tabs.swap_remove(index);

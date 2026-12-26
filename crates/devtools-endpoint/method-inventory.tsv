@@ -29,6 +29,7 @@ DOMStorage.enable	native	harness:dom-storage/witness.py
 DOMStorage.getDOMStorageItems	native	harness:dom-storage/witness.py
 DOMStorage.removeDOMStorageItem	native	harness:dom-storage/witness.py
 DOMStorage.setDOMStorageItem	native	harness:dom-storage/witness.py
+Emulation.clearDeviceMetricsOverride	renderer	Shadowdriver CrawlerTab.clear_viewport
 Emulation.setDeviceMetricsOverride	renderer	trace
 Emulation.setEmulatedMedia	renderer	trace
 Emulation.setFocusEmulationEnabled	renderer	trace
