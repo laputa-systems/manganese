@@ -105,7 +105,7 @@ impl PosixDiskEnv {
 /// map_err_with_name annotates an io::Error with information about the operation and the file.
 fn map_err_with_name(method: &'static str, f: &Path, e: io::Error) -> Status {
     let mut s = Status::from(e);
-    s.err = format!("{}: {}: {}", method, s.err, f.display());
+    s.err = format!("{}: {}: {:?}", method, s.err, f);
     s
 }
 
@@ -248,7 +248,11 @@ impl Env for PosixDiskEnv {
             )
         } else {
             let mut lock = locks.remove(&l.id).unwrap();
-            lock.release().map_err(|error| map_lock_error(Path::new(&l.id), error))
+            lock.release().map_err(|error| {
+                let mut status = Status::from(error);
+                status.err = format!("unlock: {}: lock id {}", status.err, l.id);
+                status
+            })
         }
     }
 
@@ -283,6 +287,19 @@ mod tests {
         assert!(denied.err.contains("db/LOCK"));
         let held = map_lock_error(path, io::Error::new(ErrorKind::WouldBlock, "busy"));
         assert_eq!(held.code, StatusCode::LockError);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_errors_distinguish_non_unicode_names() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let message = |bytes: &[u8]| {
+            let name = Path::new(std::ffi::OsStr::from_bytes(bytes));
+            map_lock_error(name, io::Error::from(ErrorKind::PermissionDenied)).err
+        };
+        assert_ne!(message(b"\xfe/LOCK"), message(b"\xff/LOCK"));
+        assert_ne!(message(b"\xff/LOCK"), message(br"\xFF/LOCK"));
     }
 
     #[cfg(unix)]
