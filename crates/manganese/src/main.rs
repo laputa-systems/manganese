@@ -32,7 +32,7 @@ fn run(command: Command) -> io::Result<()> {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "network requests need a live page"));
             }
             let output = if command == Command::Screenshot {
-                png(800, 600, &page.render(800, 600)?)?
+                page.screenshot(800, 600, browser::Capture::Viewport)?
             } else {
                 dom.into_bytes()
             };

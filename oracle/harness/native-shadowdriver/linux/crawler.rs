@@ -165,7 +165,23 @@ async fn screenshot_at(tab: &CrawlerTab, width: u32, height: u32, client: u32, y
         assert_eq!(integer(field(viewport, "clientHeight")?)?, height);
     }
     let image = tab.command("Page.captureScreenshot", json::from_str(r#"{"format":"png"}"#)?).await?;
-    let png = base64::engine::general_purpose::STANDARD.decode(text(field(&image, "data")?)?)?;
+    png(&image, width, height)
+}
+
+async fn full_document(tab: &CrawlerTab) -> Result<Vec<u8>> {
+    let layout = tab.command("Page.getLayoutMetrics", json::from_str("{}")?).await?;
+    let content = field(&layout, "cssContentSize")?;
+    let width = integer(field(content, "width")?)?;
+    let height = integer(field(content, "height")?)?;
+    assert_eq!(width, 785);
+    assert!(height >= 1120);
+    let params = json::from_str(r#"{"format":"png","fromSurface":true,"captureBeyondViewport":true}"#)?;
+    let image = tab.command("Page.captureScreenshot", params).await?;
+    png(&image, width, height)
+}
+
+fn png(image: &Value, width: u32, height: u32) -> Result<Vec<u8>> {
+    let png = base64::engine::general_purpose::STANDARD.decode(text(field(image, "data")?)?)?;
     assert_eq!(png.get(..8), Some(b"\x89PNG\r\n\x1a\n".as_slice()));
     assert_eq!(&png[16..20], &width.to_be_bytes());
     assert_eq!(&png[20..24], &height.to_be_bytes());
@@ -194,6 +210,7 @@ async fn order_below_fold(
 ) -> Result<()> {
     tab.navigate(&server.url("/menu/long"), "complete", Duration::from_secs(5)).await?;
     let top = screenshot_at(tab, 800, 600, 785, 0).await?;
+    let full = full_document(tab).await?;
     let document = tab.command("DOM.getDocument", json::from_str(r#"{"depth":0}"#)?).await?;
     let root = field(field(&document, "root")?, "nodeId")?;
     let query = format!(r##"{{"nodeId":{},"selector":"#tea"}}"##, json::to_string(root));
@@ -203,6 +220,7 @@ async fn order_below_fold(
     let quads = tab.command("DOM.getContentQuads", json::from_str(&target)?).await?;
     assert_eq!(json::to_string(field(&quads, "quads")?), "[[0,280,160,280,160,320,0,320]]");
     let revealed = screenshot_at(tab, 800, 600, 785, 440).await?;
+    assert!(full_document(tab).await? == full, "viewport offset changed the full page");
     assert!(revealed != top, "order was never revealed");
     let (finished, responses) = mpsc::sync_channel(1);
     let _handler = tab.add_handler("Network.loadingFinished", Box::new(move |event| {
@@ -218,6 +236,8 @@ async fn order_below_fold(
     let id = text(field(&completed, "requestId")?)?;
     assert_eq!(tab.response_body(id, 4096).await?, b"in stock");
     check_order(tab, Order::Served).await?;
+    let complete = full_document(tab).await?;
+    assert!(complete != full && full_document(tab).await? == complete);
     let served = screenshot_at(tab, 800, 600, 785, 440).await?;
     assert!(served != pending && served != revealed);
     Ok(())
@@ -252,6 +272,11 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         ).await?;
         browser.sample(0)?;
         let first = open(&session, &server).await?;
+        let identity = session.provenance().await?;
+        assert!(identity.product.starts_with("Manganese/"));
+        assert_eq!(identity.js_version, "Vanadium");
+        assert_eq!(identity.user_agent, text(&first.evaluate("navigator.userAgent").await?)?);
+        assert!(identity.observed_extension_ids.is_empty());
         let expected = capture(&first, Order::Open).await?;
         let menu = first.command("Network.getCookies", json::from_str("{}")?).await?;
         assert_eq!(json::to_string(field(&menu, "cookies")?), "[]");
@@ -355,9 +380,15 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
             url, false, BrowserInstrumentation::Passive,
         ).await?;
         let page = open(&reconnected, &server).await?;
+        assert_eq!(reconnected.provenance().await?.user_agent, identity.user_agent);
         assert!(capture(&page, Order::Open).await? == expected, "capture after reconnect differed");
         page.close().await?;
         let requests = server.requests();
+        for record in &requests {
+            let mut agents = record.request.headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("User-Agent"));
+            assert_eq!(agents.next().map(|(_, value)| value.as_str()), Some(identity.user_agent.as_str()));
+            assert!(agents.next().is_none());
+        }
         let paths: Vec<_> = requests.iter().map(|record| record.request.target.as_str()).collect();
         let mut expected_paths = vec!["/menu"; 10];
         expected_paths.extend(["/stock?item=tea"; 4]);

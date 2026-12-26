@@ -132,7 +132,13 @@ Promise methods, still stop execution.
 globals and DOM wrappers with page scripts. It returns primitive
 values and reports thrown primitives in `exceptionDetails`. Object
 handles, stack traces and accurate exception locations are pending.
-`Page.captureScreenshot` captures the current full viewport as a PNG.
+`Page.captureScreenshot` returns the current viewport as a PNG. Set
+`captureBeyondViewport` to true to capture the entire document at
+`cssContentSize` without scrollbars. The browser measures and the
+renderer checks the content extent using the current layout viewport.
+Neither the offset nor the viewport changes. A request over 2097152
+pixels fails without closing the page. Clip rectangles and other
+image formats remain unsupported.
 `Emulation.setDeviceMetricsOverride` supports desktop dimensions at
 scale one, up to 2097152 pixels. `Emulation.clearDeviceMetricsOverride`
 restores the default 800 by 600. For a live page the endpoint remembers
@@ -182,7 +188,7 @@ when possible. Geometry, hit testing, mouse events and ordinary PNGs
 use the same offset. The renderer reuses layout for pure scrolling.
 A resize or script entry can require a new layout. The next layout
 clamps both offsets, and a new page starts at the origin. Partial
-reveal rectangles, wheel input and full document capture remain open.
+reveal rectangles and wheel input remain open.
 
 The page keeps a fixed tree structure after parsing. Inspector snapshots therefore
 use the document's preorder indices internally. Adding structural edits
@@ -274,7 +280,10 @@ capture. The late reply must leave the cookie alone.
 A long menu on the last tab puts the order button below the viewport.
 The crawler finds it by selector, reveals it, checks its quad and clicks
 at the new screen position. The offset must stay at 440 through both
-stock states. The earlier order retains its pixels. The test closes all tabs,
+stock states. Full-document PNGs must agree across the scroll and
+change after the order. The crawler compares browser provenance with
+the page navigator and all received user-agent headers. The earlier
+order retains its pixels. The test closes all tabs,
 checks for leftover processes, reconnects, repeats the capture and
 closes the browser.
 

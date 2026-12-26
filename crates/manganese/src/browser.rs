@@ -91,6 +91,8 @@ pub struct Page {
     process: Process,
 }
 
+pub enum Capture { Viewport, Document }
+
 fn decode_string(data: Option<Vec<u8>>) -> io::Result<Vec<u16>> {
     Utf16::String.decode(&data.ok_or(io::ErrorKind::InvalidData)?)
         .map_err(|_| io::ErrorKind::InvalidData.into())
@@ -273,14 +275,26 @@ impl Page {
         String::from_utf16(&units).map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
-    pub fn render(&mut self, width: u32, height: u32) -> io::Result<Vec<u8>> {
-        let request = ToPage::Render { id: self.process.next, width, height };
-        let pixels = self.process.call(request, None)?.1.ok_or(io::ErrorKind::InvalidData)?;
+    pub fn screenshot(&mut self, width: u32, height: u32, area: Capture) -> io::Result<Vec<u8>> {
+        let request = match area {
+            Capture::Viewport => ToPage::Render { id: self.process.next, width, height },
+            Capture::Document => {
+                let metrics = self.viewport(width, height)?;
+                ToPage::Capture {
+                    id: self.process.next, width, height,
+                    content_width: metrics.content_width, content_height: metrics.content_height,
+                }
+            }
+        };
+        request.attachment_len().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let (FromPage::Frame { width, height, .. }, Some(pixels)) = self.process.call(request, None)? else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
         if !pixels.chunks_exact(4).all(|p| p[3] == 255) {
             self.process.worker.terminate();
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(pixels)
+        crate::png(width, height, &pixels)
     }
 
     pub fn execute(&mut self, source: &str) -> io::Result<()> {

@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `3aeb20c`, including the shared shaping and raster libraries. Filtered
+  `1f1bb4b`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -71,10 +71,13 @@ This is the single plan for this repository: all current and future work, and th
   A clear also blocks writes from requests already in flight.
   Stale responses with validators can reuse the body on a matching
   304. A missing or replaced entry forces an unconditional retry.
-  Continue with wheel input, full content capture, simultaneous HTTP/2
+  Full PNG captures use the measured document extent without changing
+  the scroll position or the layout viewport. The inline line breaker
+  now accounts for a single 1/64 CSS pixel of rounding at the edge.
+  Continue with wheel input, simultaneous HTTP/2
   streams, document cookies,
   persistent storage, isolated worlds, command-line bindings,
-  text-node quads, exact wrapping thresholds and font fallback.
+  text-node quads and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
   completed the local menu journey in repeated release runs. It checked

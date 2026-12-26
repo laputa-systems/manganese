@@ -330,3 +330,50 @@ fn both_scroll_offsets_clamp_on_resize_and_reset_on_replacement() {
     assert_eq!(client.request(tab, REVEAL, json!({"nodeId":target}))["error"]["code"], -32000);
     client.close();
 }
+
+#[test]
+fn full_capture_uses_page_extents_without_resizing_or_scrolling_the_tab() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    let capture = "Page.captureScreenshot";
+    let full = json!({"format":"png","fromSurface":true,"captureBeyondViewport":true});
+    client.call(tab, "Emulation.setDeviceMetricsOverride",
+        json!({"width":100,"height":80,"deviceScaleFactor":1,"mobile":false}));
+    navigate(&mut client, tab, "<div style='height:10px;background:red'></div>");
+    assert_eq!(client.call(tab, capture, full.clone()), client.call(tab, capture, json!({})));
+
+    navigate(&mut client, tab, concat!("<div style='height:130px;width:80vw;background:red'></div>",
+        "<div id=target style='height:5px;background:blue'></div>"));
+    let initial = client.call(tab, capture, full.clone());
+    super::check_png(&initial, (85, 135), |x, y, pixel| {
+        let color = if y >= 130 { [0,0,255,255] } else if x < 80 { [255,0,0,255] } else { [255;4] };
+        assert_eq!(pixel, color, "{x},{y}");
+    });
+    let target = select(&mut client, tab, "#target");
+    client.call(tab, REVEAL, json!({"nodeId":target}));
+    let metrics = client.call(tab, METRICS, json!({}));
+    assert_eq!(metrics["cssLayoutViewport"], json!({"clientWidth":85,"clientHeight":80,"pageX":0,"pageY":55}));
+    let port = client.call(tab, capture, json!({}));
+    assert_eq!(client.call(tab, capture, full.clone()), initial);
+    assert_eq!(client.call(tab, METRICS, json!({})), metrics);
+    assert_eq!(client.call(tab, capture, json!({})), port);
+    client.eval(tab, "document.getElementById('target').setAttribute('style','height:5px;background:black')");
+    let changed = client.call(tab, capture, full.clone());
+    super::check_png(&changed, (85, 135), |_, y, pixel| {
+        if y >= 130 { assert_eq!(pixel, [0,0,0,255]); }
+    });
+
+    navigate(&mut client, tab, "<div style='height:10px;width:140px;background:blue'></div>");
+    let wide = client.call(tab, capture, full.clone());
+    super::check_png(&wide, (140, 65), |_, y, pixel| {
+        assert_eq!(pixel, if y < 10 { [0,0,255,255] } else { [255;4] });
+    });
+    navigate(&mut client, tab, "<div style='height:30000px;background:red'></div>");
+    let too_large = client.request(tab, capture, full);
+    assert_eq!(too_large["error"]["code"], -32000, "{too_large}");
+    assert_eq!(client.eval(tab, "6*7")["value"], 42);
+    super::check_png(&client.call(tab, capture, json!({})), (100, 80), |x, _, pixel| {
+        if x < 85 { assert_eq!(pixel, [255,0,0,255]); }
+    });
+    client.close();
+}

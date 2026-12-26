@@ -158,11 +158,14 @@ impl Tab {
             optional("captureBeyondViewport", Bool),
         ])?;
         if matches!(format, Some(FieldValue::String(ref name)) if name != "png")
-            || clip.is_some() || surface == Some(FieldValue::Bool(false)) || beyond == Some(FieldValue::Bool(true)) {
-            return Err(Error::Unavailable("Only full viewport PNG captures are supported".into()));
+            || clip.is_some() || surface == Some(FieldValue::Bool(false)) {
+            return Err(Error::Unavailable("Only unclipped PNG surface captures are supported".into()));
         }
-        let rgba = self.page.render(self.width, self.height)?;
-        let png = crate::png(self.width, self.height, &rgba)?;
+        let area = match beyond {
+            Some(FieldValue::Bool(true)) => crate::browser::Capture::Document,
+            _ => crate::browser::Capture::Viewport,
+        };
+        let png = self.page.screenshot(self.width, self.height, area)?;
         let data = base64::engine::general_purpose::STANDARD.encode(png);
         Ok(format!(r#"{{"data":"{data}"}}"#))
     }

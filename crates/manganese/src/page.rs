@@ -347,13 +347,19 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
-            ToPage::Render { width, height, .. } => {
+            ToPage::Render { width, height, .. } | ToPage::Capture { width, height, .. } => {
                 let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+                let view = Viewport { width, height, scale: 1 };
                 let rendered = fonts.frame().map_err(Error::from).and_then(|mut font| {
-                    page.render_with_text(Viewport { width, height, scale: 1 }, &mut font)
+                    if let ToPage::Capture { content_width, content_height, .. } = request {
+                        let pixels = page.capture_with_text(view, &mut font, content_width, content_height)?;
+                        Ok((pixels, content_width, content_height))
+                    } else {
+                        Ok((page.render_with_text(view, &mut font)?, width, height))
+                    }
                 });
                 match rendered {
-                    Ok(pixels) => {
+                    Ok((pixels, width, height)) => {
                         packet::reply(&socket, &FromPage::Frame { id, width, height }, Some(pixels.as_slice()))?;
                         continue;
                     }
