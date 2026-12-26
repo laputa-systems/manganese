@@ -80,6 +80,15 @@ fn decode_string(data: Option<Vec<u8>>) -> io::Result<Vec<u16>> {
         .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
+fn decode_models(data: &[u8], nodes: &[web_protocol::Node]) -> io::Result<Vec<web_protocol::BoxModel>> {
+    let models = web_protocol::decode_boxes(data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if models.iter().any(|model| !matches!(nodes.get(model.node as usize).map(|node| &node.kind),
+        Some(web_protocol::NodeKind::Element { .. }))) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "layout box does not refer to a document element"));
+    }
+    Ok(models)
+}
+
 impl Page {
     pub fn base(&self) -> Option<&url_parser::Url> {
         self.process.target.as_ref()?.base.as_ref()
@@ -108,7 +117,14 @@ impl Page {
     pub fn snapshot(&mut self) -> io::Result<Vec<web_protocol::Node>> {
         let (_, bytes) = self.process.call(ToPage::Snapshot { id: self.process.next }, None)?;
         web_protocol::decode_snapshot(&bytes.ok_or(io::ErrorKind::InvalidData)?)
-            .map_err(|_| io::ErrorKind::InvalidData.into())
+            .inspect_err(|_| self.process.worker.terminate())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    pub fn boxes(&mut self, width: u32, height: u32, nodes: &[web_protocol::Node]) -> io::Result<Vec<web_protocol::BoxModel>> {
+        let (_, bytes) = self.process.call(ToPage::Boxes { id: self.process.next, width, height }, None)?;
+        decode_models(&bytes.ok_or(io::ErrorKind::InvalidData)?, nodes)
+            .inspect_err(|_| self.process.worker.terminate())
     }
 
     pub fn query_selector(&mut self, scope: u32, selector: &[u16]) -> io::Result<Option<u32>> {
@@ -173,4 +189,21 @@ impl Page {
     }
 
     pub fn stop(self) -> io::Result<()> { self.process.stop() }
+}
+
+#[test]
+fn a_box_must_reference_an_element_of_this_document() {
+    use web_protocol::{BoxModel, Node, NodeKind, Rect, encode_boxes};
+
+    let nodes = [
+        Node { parent: 0, kind: NodeKind::Document },
+        Node { parent: 0, kind: NodeKind::Element { tag: "html".into(), attributes: Vec::new() } },
+        Node { parent: 1, kind: NodeKind::Text("sample".into()) },
+    ];
+    let rect = Rect { x: 0., y: 0., width: 24., height: 12. };
+    let bytes = |node| encode_boxes(&[BoxModel { node, content: rect, padding: rect, border: rect, margin: rect }]).unwrap();
+    assert_eq!(decode_models(&bytes(1), &nodes).unwrap()[0].border, rect);
+    for invalid in [bytes(2), bytes(3), vec![]] {
+        assert_eq!(decode_models(&invalid, &nodes).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
 }

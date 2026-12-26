@@ -1,5 +1,7 @@
 #[path = "devtools/dom.rs"]
 mod dom;
+#[path = "devtools/geometry.rs"]
+mod geometry;
 #[path = "devtools/network.rs"]
 mod network;
 

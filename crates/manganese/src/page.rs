@@ -215,6 +215,27 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
+            ToPage::Boxes { width, height, .. } => {
+                let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+                let result = fonts.frame().map_err(Error::from).and_then(|mut font| {
+                    let layout = page.layout_with_text(Viewport { width, height, scale: 1 }, &mut font)?;
+                    let boxes = layout.models().map(|model| {
+                        let [content, padding, border, margin] = [model.content, model.padding, model.border, model.margin]
+                            .map(|rect| web_protocol::Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+                        let node = u32::try_from(model.node).map_err(|_| Error::Limit)?;
+                        Ok(web_protocol::BoxModel { node, content, padding, border, margin })
+                    }).collect::<Result<Vec<_>, Error>>()?;
+                    web_protocol::encode_boxes(&boxes).map_err(|_| Error::Limit)
+                });
+                match result {
+                    Ok(data) => {
+                        let bytes = data.len() as u32;
+                        packet::reply(&socket, &FromPage::Boxes { id, bytes }, Some(&data))?;
+                        continue;
+                    }
+                    Err(error) => failure(error),
+                }
+            }
             ToPage::Render { width, height, .. } => {
                 let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
                 let rendered = fonts.frame().map_err(Error::from).and_then(|mut font| {

@@ -203,8 +203,6 @@ impl Tab {
         let command = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid command".into()))?;
         let params = command.params();
         match method.as_str() {
-            method if method.starts_with("DOM.") || method == "Memory.getDOMCounters" =>
-                return self.dom_command(&request.client(), method, params),
             "Runtime.evaluate" => return self.evaluate(params),
             "Runtime.enable" => {
                 let client = request.client();
@@ -218,7 +216,7 @@ impl Tab {
             "Page.getFrameTree" => return Ok(format!(r#"{{"frameTree":{{"frame":{}}}}}"#, self.frame_info())),
             "Page.captureScreenshot" => return self.screenshot(params),
             "Emulation.setDeviceMetricsOverride" => self.metrics(params)?,
-            _ => return Err(Error::Unknown),
+            name => return self.dom_command(&request.client(), name, params),
         }
         Ok("{}".into())
     }

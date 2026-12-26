@@ -9,9 +9,9 @@ Browser.getVersion	native	trace
 Browser.getWindowForTarget	native	harness:session-storage/window_roundtrip.py
 Browser.setDownloadBehavior	native	trace
 DOM.describeNode	renderer	trace
-DOM.disable	renderer	tests:manganese/devtools/dom.rs
+DOM.disable	renderer	test:manganese/tests/devtools/dom.rs
 DOM.enable	renderer	trace
-DOM.getAttributes	renderer	tests:manganese/devtools/dom.rs
+DOM.getAttributes	renderer	test:manganese/tests/devtools/dom.rs
 DOM.getBoxModel	renderer	trace
 DOM.getContentQuads	renderer	trace
 DOM.getDocument	renderer	trace
@@ -19,7 +19,7 @@ DOM.getFrameOwner	renderer	trace
 DOM.getNodeForLocation	renderer	trace
 DOM.getOuterHTML	renderer	harness:blink-embed/renderer.py
 DOM.querySelector	renderer	trace
-DOM.requestChildNodes	renderer	tests:manganese/devtools/dom.rs
+DOM.requestChildNodes	renderer	test:manganese/tests/devtools/dom.rs
 DOM.resolveNode	renderer	trace
 DOM.scrollIntoViewIfNeeded	renderer	trace
 DOM.setFileInputFiles	pending	trace	Requires browser-authorized file handles and a renderer blob service
@@ -71,6 +71,7 @@ Page.createIsolatedWorld	renderer	trace
 Page.disable	native	test:asm-headless-fetch/tests/cdp_delivery.rs
 Page.enable	native	trace
 Page.getFrameTree	renderer	trace
+Page.getLayoutMetrics	renderer	test:manganese/tests/devtools/geometry.rs
 Page.getNavigationHistory	native	S03; harness:session-storage/history.py
 Page.handleJavaScriptDialog	pending	trace	The renderer does not report pending JavaScript dialogs
 Page.navigate	native	trace

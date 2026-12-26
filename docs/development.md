@@ -140,6 +140,16 @@ Committing a replacement invalidates both frontend and backend IDs and
 sends `DOM.documentUpdated` to active attachments. `DOM.disable`
 discards the attachment's bindings and subscription.
 
+For a supported block layout, `DOM.getBoxModel` returns four CSS
+rectangles measured with the same font as the screenshot.
+`DOM.getContentQuads` returns a border quad for a visible block and
+an empty list for a hidden one. `DOM.getNodeForLocation` reports the
+topmost block intersecting the requested CSS pixel. It can return a
+backend ID before `DOM.getDocument` binds any nodes.
+`Page.getLayoutMetrics` reports the unscrolled desktop viewport.
+`DOM.scrollIntoViewIfNeeded` succeeds for a fully visible element.
+Scroll offsets, partial scroll targets and overflowing pages remain open.
+
 The page keeps a fixed tree after parsing. Inspector snapshots therefore
 use the document's preorder indices internally. Adding structural edits
 requires stable page identifiers and change notifications.

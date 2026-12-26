@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 met the build limits.** Vanadium `f748a2d` passed 28349 cases with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **H3 met the build limits.** Vanadium `abc3489` passed 28349 cases with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -17,14 +17,16 @@ This is the single plan for this repository: all current and future work, and th
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
   requirements and 356 observations. Both targets are installed in
-  Vanadium. At `0bd8272`, four of the 177296 required cases passed,
-  with no invalid or unproven results. The shell still needs testharness
-  reporting. Extend both targets across the kept surface.
+  Vanadium. With the pinned face at `abc3489`, 58 of the 177296
+  required cases passed, up from four with none lost. These are five
+  CSS background tests and 53 CSS color tests. The paint control
+  passed. The shell still needs testharness reporting. Extend both
+  targets across the kept surface.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `22b72aa`, including the shared shaping and raster libraries. Filtered
+  `abc3489`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -38,9 +40,10 @@ This is the single plan for this repository: all current and future work, and th
   gzip, deflate, Brotli and Zstandard. DevTools can now inspect a
   3000-level live DOM, query scoped selectors and retrieve attributes
   and HTML. Node IDs are scoped to one attachment and expire on reload.
-  Continue with box geometry, HTTP/2, cookies and cache,
-  isolated worlds, command-line
-  bindings, inline formatting and font fallback.
+  Clients can retrieve block geometry and hit-test a CSS pixel before
+  or after attaching the DOM inspector. Continue with scrolling, HTTP/2,
+  cookies and cache, isolated worlds, command-line bindings, inline
+  formatting and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. Shadowdriver qualification remains open.
 

@@ -1,9 +1,48 @@
+mod geometry;
+
 use std::cell::Cell;
 use std::rc::Rc;
 
 use web_protocol::{Node, NodeKind};
 
 use super::{Error, FieldKind, FieldValue, RendererClient, Result, Tab, fields, optional, protocol_string, quote, required};
+
+enum Command {
+    Enable,
+    Disable,
+    Counters,
+    Document,
+    Inspect(Inspection),
+}
+
+enum Inspection { Describe, Children, Query, Attributes, OuterHtml, Geometry(Geometry) }
+
+enum Geometry { Model, Quads, Location, ScrollIntoView, Metrics }
+
+impl Command {
+    fn parse(name: &str) -> Result<Self> {
+        Ok(match name {
+            "DOM.enable" => Self::Enable,
+            "DOM.disable" => Self::Disable,
+            "Memory.getDOMCounters" => Self::Counters,
+            "DOM.getDocument" => Self::Document,
+            "DOM.describeNode" => Self::Inspect(Inspection::Describe),
+            "DOM.requestChildNodes" => Self::Inspect(Inspection::Children),
+            "DOM.querySelector" => Self::Inspect(Inspection::Query),
+            "DOM.getAttributes" => Self::Inspect(Inspection::Attributes),
+            "DOM.getOuterHTML" => Self::Inspect(Inspection::OuterHtml),
+            "DOM.getBoxModel" => Self::Inspect(Inspection::Geometry(Geometry::Model)),
+            "DOM.getContentQuads" => Self::Inspect(Inspection::Geometry(Geometry::Quads)),
+            "DOM.getNodeForLocation" => Self::Inspect(Inspection::Geometry(Geometry::Location)),
+            "DOM.scrollIntoViewIfNeeded" => Self::Inspect(Inspection::Geometry(Geometry::ScrollIntoView)),
+            "Page.getLayoutMetrics" => Self::Inspect(Inspection::Geometry(Geometry::Metrics)),
+            _ => return Err(Error::Unknown),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exposure { Bind, Describe }
 
 #[derive(Clone, Default)]
 pub(in crate::devtools) struct NodeIds(Rc<Cell<i32>>);
@@ -176,7 +215,8 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn subtree(&self, session: &mut Attachment, root: usize, depth: usize, bind: bool, parent: Option<i32>) -> Result<String> {
+    fn subtree(&self, session: &mut Attachment, root: usize, depth: usize, exposure: Exposure, parent: Option<i32>) -> Result<String> {
+        let bind = exposure == Exposure::Bind;
         enum Part {
             Enter(usize, usize, Option<i32>),
             Comma,
@@ -229,7 +269,7 @@ impl<'a> Tree<'a> {
             let mut event = format!(r#"{{"method":"DOM.setChildNodes","params":{{"parentId":{parent},"nodes":["#);
             for (n, &child) in self.children[index].iter().enumerate() {
                 if n > 0 { event.push(','); }
-                event.push_str(&self.subtree(session, child, depth - 1, true, Some(parent))?);
+                event.push_str(&self.subtree(session, child, depth - 1, Exposure::Bind, Some(parent))?);
             }
             event.push_str("]}}");
             session.client.notify(event.as_bytes());
@@ -274,8 +314,8 @@ fn frontend(session: &Attachment, params: Option<&[u8]>) -> Result<usize> {
 impl Tab {
     pub(super) fn dom_command(&mut self, client: &RendererClient, method: &str, params: Option<&[u8]>) -> Result<String> {
         self.dom.sessions.retain(|session| session.client.is_active());
-        match method {
-            "DOM.enable" => {
+        let inspection = match Command::parse(method)? {
+            Command::Enable => {
                 let [value] = fields(params, [optional("includeWhitespace", FieldKind::String)])?;
                 let include = match value {
                     None => false,
@@ -290,48 +330,48 @@ impl Tab {
                 }
                 return Ok("{}".into());
             }
-            "DOM.disable" => {
+            Command::Disable => {
                 self.dom.sessions.retain(|s| !client.same_session(&s.client));
                 return Ok("{}".into());
             }
-            "Memory.getDOMCounters" => {
+            Command::Counters => {
                 let count = self.page.snapshot()?.len();
                 return Ok(format!(r#"{{"documents":1,"nodes":{count},"jsEventListeners":0}}"#));
             }
-            "DOM.getDocument" | "DOM.describeNode" | "DOM.requestChildNodes" | "DOM.querySelector"
-                | "DOM.getAttributes" | "DOM.getOuterHTML" => {}
-            _ => return Err(Error::Unknown),
-        }
+            Command::Document => {
+                let depth = depth(params, 2)?;
+                let nodes = self.page.snapshot()?;
+                let count = nodes.len();
+                let backend = self.dom.backend(count)?;
+                let start = self.dom.ids.reserve(count)?;
+                let session = self.dom.session(client);
+                let tree = Tree::new(nodes, backend, &self.frame, self.document.url(), session.whitespace);
+                session.start = start;
+                session.bindings = vec![Binding::Hidden; count];
+                let root = tree.subtree(session, 0, depth, Exposure::Bind, None)?;
+                return Ok(format!(r#"{{"root":{root}}}"#));
+            }
+            Command::Inspect(inspection) => inspection,
+        };
         let nodes = self.page.snapshot()?;
-        let count = nodes.len();
-        let backend = self.dom.backend(count)?;
-        if method == "DOM.getDocument" {
-            let depth = depth(params, 2)?;
-            let start = self.dom.ids.reserve(count)?;
-            let session = self.dom.session(client);
-            let tree = Tree::new(nodes, backend, &self.frame, self.document.url(), session.whitespace);
-            session.start = start;
-            session.bindings = vec![Binding::Hidden; count];
-            let root = tree.subtree(session, 0, depth, true, None)?;
-            return Ok(format!(r#"{{"root":{root}}}"#));
-        }
+        let backend = self.dom.backend(nodes.len())?;
         let mut transient = Attachment::new(client);
         let session = self.dom.sessions.iter_mut().find(|s| client.same_session(&s.client)).unwrap_or(&mut transient);
         let tree = Tree::new(nodes, backend, &self.frame, self.document.url(), session.whitespace);
-        match method {
-            "DOM.describeNode" => {
+        match inspection {
+            Inspection::Describe => {
                 let index = tree.node(session, params)?;
-                let node = tree.subtree(session, index, depth(params, 0)?, false, None)?;
+                let node = tree.subtree(session, index, depth(params, 0)?, Exposure::Describe, None)?;
                 Ok(format!(r#"{{"node":{node}}}"#))
             }
-            "DOM.requestChildNodes" => {
+            Inspection::Children => {
                 let index = frontend(session, params)?;
                 let depth = depth(params, 1)?;
                 if depth == 0 { return Err(Error::Invalid("Depth must be positive or -1".into())); }
                 tree.expand(session, index, depth)?;
                 Ok("{}".into())
             }
-            "DOM.querySelector" => {
+            Inspection::Query => {
                 let scope = frontend(session, params)?;
                 let [value] = fields(params, [required("selector", FieldKind::Utf16)])?;
                 let Some(FieldValue::Utf16(selector)) = value else { return Err(Error::Invalid("selector".into())); };
@@ -344,19 +384,22 @@ impl Tab {
                 };
                 Ok(format!(r#"{{"nodeId":{id}}}"#))
             }
-            "DOM.getAttributes" => {
+            Inspection::Attributes => {
                 let index = frontend(session, params)?;
                 let NodeKind::Element { attributes: pairs, .. } = &tree.nodes[index].kind else {
                     return Err(Error::Unavailable("Node is not an element".into()));
                 };
                 Ok(format!(r#"{{"attributes":{}}}"#, attributes(pairs)))
             }
-            "DOM.getOuterHTML" => {
+            Inspection::OuterHtml => {
                 let index = tree.node(session, params)?;
                 let html = self.page.outer_html(index as u32)?;
                 Ok(format!(r#"{{"outerHTML":{}}}"#, quote(&html)))
             }
-            _ => Err(Error::Unknown),
+            Inspection::Geometry(query) => {
+                let models = self.page.boxes(self.width, self.height, &tree.nodes)?;
+                tree.geometry(session, query, params, &models, self.width, self.height)
+            }
         }
     }
 }
