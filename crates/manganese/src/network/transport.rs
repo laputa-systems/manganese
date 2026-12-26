@@ -137,11 +137,14 @@ struct Http2 {
 }
 
 impl Http2 {
-    async fn read(&self, info: &RequestInfo, kind: Kind) -> io::Result<Response> {
+    async fn read(&mut self, info: &RequestInfo, kind: Kind) -> io::Result<Response> {
         if !info.url.is_cryptographic() || info.url.host_and_optional_port() != self.authority {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        if self.driver.is_finished() { return Err(io::ErrorKind::NotConnected.into()); }
+        if self.driver.is_finished() {
+            if let Err(error) = (&mut self.driver).await { return Err(super::h2::before_headers(error)); }
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         let (head, body) = super::h2::read(&self.client, info, kind).await?;
         decode(head, body, kind.limit(), self.chain.clone()).await
     }
@@ -195,7 +198,7 @@ fn serve(stream: TcpStream, certificates: CertificatePolicy) -> io::Result<()> {
     loop {
         let success = result.is_ok();
         wire::finish(&socket, turn, result)?;
-        let (true, Some(active), Some(next)) = (success, &session, turn.next()) else { break; };
+        let (true, Some(active), Some(next)) = (success, &mut session, turn.next()) else { break; };
         turn = next;
         let request = match wire::request(&socket, turn) {
             Ok(request) => request,

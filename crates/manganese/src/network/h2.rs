@@ -64,17 +64,19 @@ fn headers(status: u16, fields: &http::HeaderMap) -> io::Result<HttpResponseHead
     HttpResponseHeaders::from_mojo(&bytes).ok_or(io::ErrorKind::InvalidData.into())
 }
 
+pub(super) fn before_headers(error: h2_client::Error) -> io::Error {
+    use h2_client::ErrorKind;
+    match error.kind() {
+        ErrorKind::Closed | ErrorKind::GoAway => io::Error::new(io::ErrorKind::NotConnected, error),
+        _ => io::Error::other(error),
+    }
+}
+
 pub(super) async fn read(
     client: &h2_client::Client, info: &RequestInfo, kind: Kind,
 ) -> io::Result<(HttpResponseHeaders, Vec<u8>)> {
     let (request, priority) = request(info, kind)?;
-    let mut response = client.request_with_priority(request, priority).await.map_err(|error| {
-        use h2_client::ErrorKind;
-        match error.kind() {
-            ErrorKind::Closed | ErrorKind::GoAway => io::Error::new(io::ErrorKind::NotConnected, error),
-            _ => io::Error::other(error),
-        }
-    })?;
+    let mut response = client.request_with_priority(request, priority).await.map_err(before_headers)?;
     let head = headers(response.status(), response.headers())?;
     let mut body = Vec::new();
     if !is_redirect_status(head.response_code()) {

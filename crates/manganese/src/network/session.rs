@@ -29,7 +29,7 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn expire_idle_connection(&self) { self.connection.expire(); }
+    pub fn expire_idle_connection(&self) { self.connection.expire(std::time::Instant::now()); }
 }
 
 impl fmt::Debug for Session {

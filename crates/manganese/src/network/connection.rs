@@ -31,12 +31,23 @@ pub(super) struct Slot(Rc<RefCell<Option<Idle>>>);
 impl Slot {
     pub(super) fn close(&self) { self.0.take(); }
 
-    pub(super) fn expire(&self) {
-        self.0.borrow_mut().take_if(|current| current.since.elapsed() >= IDLE);
+    pub(super) fn expire(&self, now: Instant) {
+        self.0.borrow_mut().take_if(|current| now.saturating_duration_since(current.since) >= IDLE);
     }
 
     pub(super) async fn exchange(
         &self, parsed: &RequestUrl, request: &Request, deadline: Instant, closed: &impl Fn() -> bool,
+    ) -> io::Result<(Response, Transfer)> {
+        self.exchange_with(parsed, request, deadline, closed, async {
+            let stream = connect(parsed, deadline, closed).await?;
+            checkpoint(deadline, closed)?;
+            Worker::spawn(Role::Network(stream))
+        }).await
+    }
+
+    pub(super) async fn exchange_with(
+        &self, parsed: &RequestUrl, request: &Request, deadline: Instant, closed: &impl Fn() -> bool,
+        dial: impl Future<Output = io::Result<Worker>>,
     ) -> io::Result<(Response, Transfer)> {
         let idle = self.0.borrow_mut().take();
         let idle = idle.filter(|entry| parsed.is_cryptographic() && entry.since.elapsed() < IDLE
@@ -49,16 +60,14 @@ impl Slot {
             }
         }
         checkpoint(deadline, closed)?;
-        let stream = connect(parsed, deadline, closed).await?;
-        checkpoint(deadline, closed)?;
+        let worker = dial.await?;
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| io::ErrorKind::QuotaExceeded)?;
-        let worker = Worker::spawn(Role::Network(stream))?;
         self.send(worker, id, wire::Turn::FIRST, parsed, request, deadline).await
     }
 
-    pub(super) async fn send(
+    async fn send(
         &self, worker: Worker, id: u32, turn: wire::Turn, parsed: &RequestUrl, request: &Request, deadline: Instant,
     ) -> io::Result<(Response, Transfer)> {
         let response = {

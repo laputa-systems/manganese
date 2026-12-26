@@ -132,9 +132,22 @@ impl Drop for Running {
     }
 }
 
+const CHILD: &str = "MANGANESE_TEST_LOCAL_TLS";
+
+fn fixture() -> (TcpStream, OwnedFd, Child) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let peer = listener.accept().unwrap().0;
+    let (control, child) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap();
+    let worker = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "network::transport::tests::negotiate_verified_https"])
+        .stdin(Stdio::from(child)).stderr(Stdio::from(OwnedFd::from(client))).stdout(Stdio::null())
+        .env_clear().env(CHILD, "1").spawn().unwrap();
+    (peer, control, worker)
+}
+
 #[test]
 fn negotiate_verified_https() {
-    const CHILD: &str = "MANGANESE_TEST_LOCAL_TLS";
     if std::env::var_os(CHILD).is_some() {
         let policy = CertificatePolicy::new(vec![TrustEntry {
             kind: TrustKind::Anchor, der: ROOT.to_vec(), dns_names: Vec::new(), cidrs: Vec::new(),
@@ -143,14 +156,7 @@ fn negotiate_verified_https() {
         std::process::exit(if serve(stream, policy).is_ok() { 0 } else { 1 });
     }
     for case in [Exchange::Reuse, Exchange::Http11, Exchange::NoAlpn, Exchange::H2, Exchange::Compressed, Exchange::ShortBody, Exchange::GoAway] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let peer = listener.accept().unwrap().0;
-        let (control, child) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap();
-        let worker = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "network::transport::tests::negotiate_verified_https"])
-            .stdin(Stdio::from(child)).stderr(Stdio::from(OwnedFd::from(client))).stdout(Stdio::null())
-            .env_clear().env(CHILD, "1").spawn().unwrap();
+        let (peer, control, worker) = fixture();
         let mut request = Request {
             kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
             cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
@@ -163,7 +169,7 @@ fn negotiate_verified_https() {
                 scope.spawn(move || origin(peer, case));
                 let deadline = Instant::now() + TIMEOUT;
                 let parsed = RequestUrl::parse(&request.url).unwrap();
-                let first = slot.send(worker, 12, wire::Turn::FIRST, &parsed, &request, deadline);
+                let first = slot.exchange_with(&parsed, &request, deadline, &|| false, async { Ok(worker) });
                 let (response, transfer) = smol::block_on(first).unwrap();
                 assert_eq!(response.body, b"page");
                 assert!(!transfer.reused);
@@ -225,5 +231,41 @@ fn negotiate_verified_https() {
         drop(control);
         crate::interrupt::wait(&pid, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
         assert!(worker.0.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn a_closed_connection_redials_and_the_replacement_expires() {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let slot = crate::network::connection::Slot::default();
+    let request = Request {
+        kind: Kind::Document, url: "https://verified.https.test/test".into(), referer: String::new(),
+        cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+    };
+    let parsed = RequestUrl::parse(&request.url).unwrap();
+    let mut previous = None;
+    for attempt in 0..2 {
+        let before = Instant::now();
+        let (peer, control, child) = fixture();
+        let pid = pidfd_open(Pid::from_raw(child.id() as i32).unwrap(), PidfdFlags::empty()).unwrap();
+        let worker = child::Worker::network_fixture(control, child);
+        let (response, transfer) = std::thread::scope(|scope| {
+            scope.spawn(move || origin(peer, Exchange::H2));
+            let fresh = async { Ok(worker) };
+            smol::block_on(slot.exchange_with(&parsed, &request, before + TIMEOUT, &|| false, fresh)).unwrap()
+        });
+        assert_eq!(response.body, b"page");
+        assert!(!transfer.reused);
+        assert_ne!(transfer.id, 0);
+        assert_ne!(Some(transfer.id), previous);
+        previous = Some(transfer.id);
+        slot.expire(before + Duration::from_secs(19));
+        let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
+        assert_eq!(poll(&mut [PollFd::new(&pid, PollFlags::IN)], Some(&zero)).unwrap(), 0);
+        if attempt == 1 {
+            slot.expire(Instant::now() + Duration::from_secs(20));
+            assert_eq!(poll(&mut [PollFd::new(&pid, PollFlags::IN)], Some(&zero)).unwrap(), 1);
+        }
     }
 }
