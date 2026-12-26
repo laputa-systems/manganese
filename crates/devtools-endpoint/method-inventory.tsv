@@ -49,6 +49,7 @@ Input.dispatchMouseEvent	renderer	trace
 Input.insertText	renderer	trace
 Inspector.enable	native	trace
 Log.enable	renderer	trace
+Memory.forciblyPurgeJavaScriptMemory	renderer	native-requirements:CDP clients
 Memory.getDOMCounters	renderer	trace
 Network.clearBrowserCache	native	harness:devtools-endpoint/document_cache.py
 Network.clearBrowserCookies	native	harness:https/cookie_management.py

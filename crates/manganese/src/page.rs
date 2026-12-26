@@ -236,6 +236,23 @@ pub fn run() -> io::Result<()> {
                 }
             }
 
+            ToPage::HeapUsage { .. } if page.is_some() => {
+                let heap = cx.heap();
+                let used = heap.used();
+                let allocated = heap.allocated();
+                if allocated > web_protocol::MAX_HEAP_BYTES as usize {
+                    Failure::Limit
+                } else {
+                    let used = u32::try_from(used).map_err(|_| io::ErrorKind::InvalidData)?;
+                    packet::reply(&socket, &FromPage::HeapUsage { id, used, allocated: allocated as u32 }, None)?;
+                    continue;
+                }
+            }
+            ToPage::CollectGarbage { .. } if page.is_some() => {
+                cx.heap().collect();
+                packet::reply(&socket, &FromPage::GarbageCollected { id }, None)?;
+                continue;
+            }
             ToPage::Counters { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
                 match page.counters() {

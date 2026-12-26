@@ -82,6 +82,11 @@ pub(crate) struct Counters {
     pub listeners: u32,
 }
 
+pub(crate) struct HeapUsage {
+    pub used: u32,
+    pub allocated: u32,
+}
+
 pub struct Page {
     process: Process,
 }
@@ -176,6 +181,20 @@ impl Page {
         };
         match self.process.call(message, data)?.0 {
             FromPage::Completed { .. } => Ok(()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    pub fn heap_usage(&mut self) -> io::Result<HeapUsage> {
+        match self.process.call(ToPage::HeapUsage { id: self.process.next }, None)?.0 {
+            FromPage::HeapUsage { used, allocated, .. } => Ok(HeapUsage { used, allocated }),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    pub fn collect_garbage(&mut self) -> io::Result<()> {
+        match self.process.call(ToPage::CollectGarbage { id: self.process.next }, None)?.0 {
+            FromPage::GarbageCollected { .. } => Ok(()),
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }

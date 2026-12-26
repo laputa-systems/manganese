@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 met the build limits.** Vanadium `70fbd6a` passed the same 28349 cases as `4546852` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **H3 met the build limits.** Vanadium `e5f5438` passed the same 28349 cases as `70fbd6a` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -27,7 +27,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `6cc7537`, including the shared shaping and raster libraries. Filtered
+  `15aa6a6`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -49,8 +49,9 @@ This is the single plan for this repository: all current and future work, and th
   GETs return UTF-8 text to page scripts. DevTools can inspect the
   pending page and retrieve both response bodies. It can inspect a
   3000-level live DOM, query scoped selectors and retrieve attributes
-  and HTML. The page counts nodes and live listener registrations
-  directly. Node IDs are scoped to one attachment and expire on reload.
+  and HTML. The page reports node and listener counts and JavaScript
+  heap usage. DevTools can request collection between script turns.
+  Node IDs are scoped to one attachment and expire on reload.
   Clients can inspect blocks and wrapped inline fragments before or
   after attaching the DOM inspector. Mouse events and location queries
   use the same fragments. A page retains its layout across scrolling,
@@ -84,9 +85,9 @@ This is the single plan for this repository: all current and future work, and th
   it and checks the response text in the live DOM at the same scroll
   position. Scripts can cancel or reopen a stalled
   XHR without waiting for the old transfer to finish.
-  With the same engine pin, browser and page anonymous RSS totaled
+  In earlier measurements browser and page anonymous RSS totaled
   13292 to 15336 KiB with one menu tab and 58956 to 64836 KiB with
-  ten across four release runs. Earlier observations were lower
+  ten across four release runs. Other observations were lower
   (9056 to 13056 and 45448 to 51444 KiB). The empty page sample
   varies too. Compare on one build under P4. Keep this passive crawler
   journey separate from conformance. Instrumented sessions, the SDK,

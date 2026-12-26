@@ -187,6 +187,20 @@ The listener count tracks registrations on the window, document and its nodes
 through removal and one-shot dispatch. Event handler attributes remain
 unsupported.
 
+`Runtime.getHeapUsage` reads the selected page's JavaScript heap at a
+command boundary. `usedSize` is the arena charge including garbage still
+awaiting collection. `totalSize` counts each retained block once plus
+charged out-of-line storage. It includes unused slots and can exceed
+the heap budget. Both exclude allocator overhead and process memory
+outside that heap. The page has no separate embedder GC heap or external
+string or ArrayBuffer store, so the two other
+[usage fields](https://github.com/ChromeDevTools/devtools-protocol/blob/master/pdl/js_protocol.pdl)
+are zero. Revisit backing storage accounting when these become available.
+`HeapProfiler.collectGarbage` and `Memory.forciblyPurgeJavaScriptMemory`
+run the collector synchronously on that page. Neither guarantees a drop
+in resident memory. Use the two-target heap test and the crawler
+alongside the process samples below.
+
 The first navigation can receive inspector commands before it finishes.
 `NavigationCommand::commit_rendered` returns the committed document
 and its command receiver together. On the first native load that

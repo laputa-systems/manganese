@@ -175,6 +175,40 @@ fn full_depth_walk_does_not_use_the_browser_stack() {
 }
 
 #[test]
+fn heap_metrics_and_explicit_collection_are_local_to_the_target() {
+    fn usage(client: &mut Client, session: &str) -> u64 {
+        let usage = client.call(session, "Runtime.getHeapUsage", json!({}));
+        let used = usage["usedSize"].as_u64().unwrap();
+        let allocated = usage["totalSize"].as_u64().unwrap();
+        assert!(0 < used && used <= allocated && allocated <= 512 << 20, "{usage}");
+        assert_eq!(usage["embedderHeapUsedSize"], 0);
+        assert_eq!(usage["backingStorageSize"], 0);
+        used
+    }
+
+    let mut client = Client::open();
+    let first = &client.initial();
+    let created = client.call("", "Target.createTarget", json!({"url":"about:blank"}));
+    let second = &client.attach(&created["targetId"]);
+    let baseline = usage(&mut client, first);
+    let other = usage(&mut client, second);
+    let grow = "var held=[];for(var i=0;i<1024;i++)held[i]={id:i};held.length";
+    assert_eq!(client.eval(first, grow)["value"], 1024);
+    let live = usage(&mut client, first);
+    assert!(live > baseline + 32768);
+    assert_eq!(client.call(first, "HeapProfiler.collectGarbage", json!({})), json!({}));
+    assert_eq!(client.eval(first, "held[1023].id")["value"], 1023);
+    let retained = usage(&mut client, first);
+    assert!(retained > baseline + 32768);
+    client.eval(first, "held=null");
+    assert_eq!(client.call(first, "Memory.forciblyPurgeJavaScriptMemory", json!({})), json!({}));
+    assert!(usage(&mut client, first) < retained);
+    assert_eq!(usage(&mut client, second), other);
+    assert_eq!(client.eval(first, "i")["value"], 1024);
+    client.close();
+}
+
+#[test]
 fn counters_follow_listener_identity_once_and_document_replacement() {
     let mut client = Client::open();
     let session = &client.initial();

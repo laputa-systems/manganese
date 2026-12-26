@@ -274,6 +274,11 @@ impl Tab {
                 }
             }
             "Runtime.runIfWaitingForDebugger" => {}
+            "Runtime.getHeapUsage" => {
+                let crate::browser::HeapUsage { used, allocated } = self.page.heap_usage()?;
+                return Ok(format!(r#"{{"usedSize":{used},"totalSize":{allocated},"embedderHeapUsedSize":0,"backingStorageSize":0}}"#));
+            }
+            "HeapProfiler.collectGarbage" | "Memory.forciblyPurgeJavaScriptMemory" => self.page.collect_garbage()?,
             "Page.getFrameTree" => return Ok(format!(r#"{{"frameTree":{{"frame":{}}}}}"#, self.frame_info())),
             "Page.getLayoutMetrics" => return self.layout_metrics(),
             "Page.captureScreenshot" => return self.screenshot(params),

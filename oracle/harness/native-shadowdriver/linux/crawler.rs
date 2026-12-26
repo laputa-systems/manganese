@@ -125,6 +125,10 @@ enum Order { Open, Ordering, Served, Unavailable }
 
 async fn check_order(tab: &CrawlerTab, state: Order) -> Result<()> {
     assert_eq!(text(&tab.evaluate("document.title").await?)?, "Tea counter");
+    let heap = tab.command("Runtime.getHeapUsage", json::from_str("{}")?).await?;
+    let used = integer(field(&heap, "usedSize")?)?;
+    let total = integer(field(&heap, "totalSize")?)?;
+    assert!(0 < used && used <= total);
     let counters = tab.command("Memory.getDOMCounters", json::from_str("{}")?).await?;
     assert_eq!(integer(field(&counters, "jsEventListeners")?)?, 1);
     let tree = tab.command("DOM.getDocument", json::from_str(r#"{"depth":-1}"#)?).await?;
