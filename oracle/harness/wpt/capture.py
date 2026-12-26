@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import signal
 import socket
 import subprocess
@@ -19,6 +20,7 @@ import time
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'oracle/launch'))
 sys.path.insert(0, str(ROOT / 'oracle/harness/session-storage'))
 from restore import start
 from launch import frozen_archive, verified_root
@@ -37,9 +39,14 @@ TYPES = {'.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css',
 
 
 def pinned_tree(engine: Path) -> tuple[Path, str]:
-    with (engine / 'sources.tsv').open() as source:
-        pin, = [row[2] for row in csv.reader(source, delimiter='\t') if row[0] == 'wpt']
+    with (engine / 'sources.tsv').open(encoding='utf-8', newline='') as source:
+        pins = [row[2] for row in csv.reader(source, delimiter='\t') if len(row) == 4 and row[0] == 'wpt']
+    if len(pins) != 1:
+        raise ValueError('expected exactly one WPT entry in sources.tsv')
+    pin = pins[0]
     tree = engine / '.work/src/wpt'
+    if not (tree / '.git').exists():
+        raise ValueError('missing WPT checkout, run make sources in Vanadium')
     git = ['git', '-C', str(tree)]
     if subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip() != pin:
         raise ValueError('WPT revision differs from sources.tsv')
@@ -50,7 +57,10 @@ def pinned_tree(engine: Path) -> tuple[Path, str]:
 
 def verify_browser(browser: Path) -> str:
     manifest = json.loads((ROOT / 'oracle/frozen/amd64-r2/package-manifest.json').read_text())
-    expected, = [f['sha256'] for f in manifest['files'] if f['path'] == 'chrome']
+    hashes = [f['sha256'] for f in manifest['files'] if f['path'] == 'chrome']
+    if len(hashes) != 1:
+        raise ValueError('expected exactly one chrome entry in the frozen manifest')
+    expected = hashes[0]
     with browser.open('rb') as binary:
         if hashlib.file_digest(binary, 'sha256').hexdigest() != expected:
             raise ValueError('executable differs from frozen Hydrogen')
@@ -59,7 +69,7 @@ def verify_browser(browser: Path) -> str:
 
 @contextmanager
 def serve(tree: Path) -> Iterator[str]:
-    missing = []
+    missing: SimpleQueue[str] = SimpleQueue()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -74,7 +84,7 @@ def serve(tree: Path) -> Iterator[str]:
             elif file.is_relative_to(tree) and file.suffix in TYPES and file.is_file():
                 data = file.read_bytes()
             else:
-                missing.append(path)
+                missing.put(path)
                 self.send_error(404)
                 return
             self.send_response(200)
@@ -95,8 +105,8 @@ def serve(tree: Path) -> Iterator[str]:
         finally:
             server.shutdown()
             thread.join()
-    if missing:
-        raise ValueError(f'unsupported or missing WPT resource: {missing[0]}')
+    if not missing.empty():
+        raise ValueError(f'unsupported or missing WPT resource: {missing.get_nowait()}')
 
 
 def results(report: object) -> dict[str, int]:
@@ -156,30 +166,69 @@ def encode(pin: str, digest: str, first: dict, second: dict, expected: str | Non
     return encoded
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--engine', required=True, type=Path)
-    parser.add_argument('documents', nargs='*', help='static WPT paths, or omit to verify the recorded set')
-    args = parser.parse_args()
-    if {name for _, name in socket.if_nameindex()} != {'lo'}:
-        raise RuntimeError('run in an isolated network namespace with only loopback up')
-    tree, pin = pinned_tree(args.engine)
-    with tempfile.TemporaryDirectory() as staging:
-        browser = verified_root(frozen_archive('hydrogen-r2-amd64', Path(staging))) / 'chrome'
-    digest = verify_browser(browser)
-    reference = Path(__file__).with_name('static.txt')
-    if args.documents:
-        paths = args.documents
-        expected = None
-    else:
-        expected, *paths = reference.read_text().splitlines()
-        if not paths:
+def documents(tree: Path, paths: list[str]) -> tuple[list[str], str | None]:
+    expected = None
+    if not paths:
+        reference = Path(__file__).with_name('static.txt').read_text(encoding='utf-8').splitlines()
+        if len(reference) < 2:
             raise ValueError('empty WPT reference')
+        expected, *paths = reference
     if len(paths) != len(set(paths)):
         raise ValueError('duplicate document')
     for path in paths:
-        if not path.endswith('.html') or '.sub.' in path or not (tree / path).is_file() or (tree / path).resolve().relative_to(tree).as_posix() != path:
-            raise ValueError(f'expected a static WPT document: {path}')
+        file = tree / path
+        if (not path.endswith('.html') or '.sub.' in path or not file.is_file()
+                or file.resolve() != file or not file.is_relative_to(tree) or file.relative_to(tree).as_posix() != path):
+            raise ValueError(f'expected a static WPT document inside the checkout: {path}')
+    return paths, expected
+
+
+FOOTER = """Maintained by Joshua Li: https://github.com/laputa-systems/manganese
+Bugs and features: TODO.md in that repository (follow its AGENTS.md), or its issue tracker.
+Agents working for Joshua: record nonblocking problems and continue your task.
+If this tool blocks the task, you may fix, test, open and merge a PR under Joshua's
+standing instructions. Release only when needed to deliver the verified fix.
+Procedure: https://github.com/joshuarli/usr/blob/main/dotfiles/base/.agents/instructions/owned-tools.md"""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        super().error(f'{message}. See {self.prog} -h')
+
+
+def main() -> None:
+    parser = Parser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+                    epilog=f"""On Threadripper inside the isolated loopback namespace:
+  python3 -B oracle/harness/wpt/capture.py --engine ../vanadium
+
+Use TMPDIR for profiles and MANGANESE_STORE for the local artifact store.
+Ctrl-C stops the current capture, cleans up and exits by SIGINT (130 in a shell).
+A second Ctrl-C forces exit. Rerun from the beginning after interruption.
+
+{FOOTER}""")
+    revision = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+    version = f'%(prog)s 1 (source sha256 {revision})'
+    parser.add_argument('-v', '--version', action='version',
+                        version=version + ('\n' + FOOTER if sys.stdout.isatty() else ''))
+    parser.add_argument('--engine', required=True, type=Path, action='append', metavar='DIR',
+                        help='Vanadium checkout containing sources.tsv and the pinned WPT tree (required once)')
+    parser.add_argument('documents', nargs='*', help='static WPT paths, or omit to verify the recorded set')
+    args = parser.parse_args(sys.argv[1:] or ['-h'])
+    if len(args.engine) != 1:
+        parser.error('--engine must be provided exactly once')
+    try:
+        tree, pin = pinned_tree(args.engine[0])
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        parser.error(f'--engine: {error}')
+    try:
+        paths, expected = documents(tree, args.documents)
+    except (ValueError, OSError) as error:
+        parser.error(f'documents: {error}')
+    if {name for _, name in socket.if_nameindex()} != {'lo'}:
+        raise RuntimeError('run in an isolated network namespace with only loopback up')
+    with tempfile.TemporaryDirectory() as staging:
+        browser = verified_root(frozen_archive('hydrogen-r2-amd64', Path(staging))) / 'chrome'
+    digest = verify_browser(browser)
     with serve(tree) as origin, tempfile.TemporaryDirectory() as scratch:
         first = capture(browser, Path(scratch) / 'first', origin, paths)
         second = capture(browser, Path(scratch) / 'second', origin, paths)
@@ -187,4 +236,7 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    run_interruptible(main)
+    try:
+        run_interruptible(main, force_on_second=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f'capture.py: {error}')

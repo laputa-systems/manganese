@@ -34,8 +34,11 @@ agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 2 -- \
     unshare -Urn sh -ec '
         ip link set lo up
         python3 -B oracle/harness/wpt/test_capture.py
-        python3 -B oracle/harness/wpt/capture.py --engine ../vanadium
-    ' >"$TMPDIR/wpt.json"
+        report=$(mktemp "$TMPDIR/wpt.XXXXXX")
+        trap "rm -f -- \"\$report\"" EXIT
+        python3 -B oracle/harness/wpt/capture.py --engine ../vanadium >"$report"
+        mv "$report" "$TMPDIR/wpt.json"
+    '
 ```
 
 The digest on the first line of [static.txt](static.txt) covers the WPT
