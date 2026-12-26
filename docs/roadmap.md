@@ -8,6 +8,13 @@ This is the single plan for this repository: all current and future work, and th
 
 - **H3 in progress in Vanadium.** At `71d0b1d`, numbers, regexp, heap, parser and runtime have landed. The core lane ran arithmetic, a function and an uncaught exception under forced collection. Its first grading run passed 670 of 2170 core cases. Continue from Vanadium's Status. Independent heap review remains open before H4.
 
+- **W1 in progress.** [Static WPT replay](../oracle/harness/wpt/README.md)
+  compares two fresh Hydrogen profiles against a pinned report. All
+  3500 subtests of the first 31 DOM and HTML documents passed. The
+  aligned Ladybird and Chrome counts agree. Extend to the kept surface,
+  including reference pairs, and add the page shell, grading and unit
+  ownership in Vanadium. This sample does not define the full target.
+
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and
   `lane/webgl2-s1` (`d6b642ac`, pushed) stays unmerged for the reason below.
