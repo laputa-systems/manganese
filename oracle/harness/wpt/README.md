@@ -13,8 +13,13 @@ On Linux, open each path component relative to its parent without
 following links. Reopen regular files through `/proc/self/fd` so the
 read uses the same file that passed the type check.
 Forcing a charset on HTML breaks encoding sniffing.
+A form POST to the [pinned echo service](https://github.com/web-platform-tests/wpt/blob/ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc/FileAPI/file/resources/echo-content-escaped.py)
+returns escaped bytes as UTF-8 plain text. Limit requests to 1 MiB.
+A missing resource, unsupported method or failed upload invalidates
+the replay, even when the test accepts the error page.
 Tests that need substitutions, generated variants, additional origins,
-TLS, server-side handlers or scripts that control a reference capture need a different runner.
+TLS, other server-side handlers or scripts that control a reference
+capture need a different runner.
 They remain in scope wherever the product keeps the feature.
 
 ## Replay
@@ -58,8 +63,9 @@ revision, executable digest, document paths, subtest names and numeric
 testharness statuses. The second is the SHA-256 of [standard.tsv](standard.tsv).
 Any change to the standards decisions requires reviewing the cases and
 updating that digest. A passing subtest has status zero. Each run opens
-a fresh tab per document and the entire list is run twice with separate
-profiles. The captures must agree before the digest is checked.
+a fresh tab per document at 800 by 600 CSS pixels and scale one. Run
+the entire list twice with separate profiles. The captures must agree
+before the digest is checked.
 Missing resources, incomplete harness results, empty documents and
 duplicate case names invalidate a capture. Failures stay in the report.
 To explore new documents, append their paths relative to the WPT root to
@@ -77,9 +83,9 @@ path, the basis for grading and the case name in lowercase hex, four
 digits per UTF-16 code unit. This preserves line breaks and unpaired
 surrogates.
 
-Require the 10,812 `hydrogen` passes and 35 `standard` cases. Keep the
-other 279 names as `observe` so that missing results are visible. The
-10,847 required cases are the first target. Two other documents in
+Require the 115,225 `hydrogen` passes and 1,615 `standard` cases. Keep
+the other 2,679 names as `observe` so that missing results are visible.
+The target has 116,840 required cases. Two other documents in
 `dom/nodes/moveBefore/` crashed a Hydrogen renderer even when run
 alone, `dialog-moveBefore-shadow-root.html` and
 `moveBefore-display-contents-detach.html`. Neither has a complete
@@ -125,22 +131,61 @@ Keep 44 observations.
 The replay uses [WPT ce7ec4ba](https://github.com/web-platform-tests/wpt/tree/ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc).
 The [aligned Ladybird and Chrome runs](https://wpt.fyi/api/runs?run_id=5135407914942464&run_id=6206795929092096) from
 2026-12-26 used `b4f5c7411b8847accedc6d6601f376444633c2cf`.
-The DOM nodes, HTML parsing, DOM common and constants scripts and
-`resources/testharness.js` match between these revisions.
+The selected directories, shared DOM and testharness scripts and form
+echo endpoint match between revisions. Each pass column counts subtests.
+The last column counts extra requirements that Hydrogen failed.
 
-| Area | Documents | Hydrogen 156 | Ladybird 1f8ec02e2e8 | Chrome 159.0.8154.112 |
-|---|---:|---:|---:|---:|
-| DOM nodes | 254 | 8426/8737 | 7807/8737 | 8402/8737 |
-| HTML parsing | 35 | 2386/2389 | 2383/2389 | 2386/2389 |
+| Area | Documents | Names | Hydrogen 156 | Ladybird 1f8ec02e2e8 | Chrome 159.0.8154.112 | Additional required |
+|---|---:|---:|---:|---:|---:|---:|
+| DOM nodes | 254 | 8737 | 8426 | 7807 | 8402 | 33 |
+| HTML parsing | 35 | 2389 | 2386 | 2383 | 2386 | 2 |
+| Abort | 2 | 2 | 2 | 2 | 2 | 0 |
+| Collections | 11 | 55 | 54 | 55 | 54 | 1 |
+| Events | 85 | 690 | 649 | 679 | 654 | 41 |
+| Lists | 5 | 189 | 188 | 188 | 188 | 0 |
+| Ranges | 60 | 44651 | 44651 | 44492 | 44651 | 0 |
+| Traversal | 17 | 1607 | 1605 | 1607 | 1607 | 2 |
+| DOM parsing and serialization | 64 | 3143 | 653 | 1843 | 3053 | 1192 |
+| Custom elements | 180 | 4606 | 4489 | 4539 | 4492 | 84 |
+| Shadow DOM | 173 | 8717 | 8404 | 8610 | 8406 | 257 |
+| Editing | 32 | 10472 | 9508 | 10308 | 9509 | 0 |
+| Selection | 68 | 33818 | 33793 | 33747 | 33793 | 1 |
+| Intersection observer | 148 | 363 | 342 | 249 | 328 | 2 |
+| Resize observer | 34 | 80 | 75 | 62 | 75 | 0 |
+| Total | 1168 | 119519 | 115225 | 116571 | 117600 | 1615 |
 
 For each run fetch its `raw_results_url` with `curl --compressed`. Join
 `results[].test` without the leading slash and `subtests[].name` to
-the replay's document and case names. Require one result per name and
-an OK harness status. All names matched. Of the Hydrogen failures,
-Ladybird passed 36 and Chrome passed eight.
+the replay's document and case names. Count a pass only for a unique
+matching name with a PASS result and OK harness. All Chrome names
+matched. Five Ladybird harness errors and one timeout get no credit.
+One further Ladybird result, `intersection-observer/target-in-detached-document.html`,
+lacks one of three names. Count only its reported pass. Of the Hydrogen
+failures, Ladybird passed 2,518 and Chrome passed 2,427.
 
-[The decisions](standard.tsv) list each of the 36 by name. Apply the
-following rules when reproducing them.
+[The decisions](standard.tsv) identify each reviewed failure. The
+fields are the decision, document, positions and SHA-256 of the selected
+names. Within a document, sort only failures (status one) by Unicode
+code point. Count from one and include both ends of each range. Hash
+the selected names in order as a compact JSON array, encoded as UTF-8
+with non-ASCII characters left literal. Both the report digest and the
+name digests must match to export. Adding or renaming a failure can
+move positions. Recheck the selection before changing either digest.
+
+To list individual decisions after replay, run this from Manganese.
+The last column escapes tabs, newlines and backslashes.
+
+```sh
+jaq --from tsv -r --slurpfile report "$TMPDIR/wpt.json" '
+    . as [$rule, $path, $spans, $sum] |
+    $report[0].documents[$path] | to_entries |
+    map(select(.value == 1) | .key) | sort as $names |
+    $spans | tostring | split(",")[] | split("-") | map(tonumber) |
+    range(.[0]-1; .[-1]) | [$rule, $path, $names[.]] | @tsv
+' oracle/harness/wpt/standard.tsv
+```
+
+Apply the following rules when reproducing the decisions.
 
 | Cases | Reason |
 |---|---|
@@ -154,6 +199,73 @@ following rules when reproducing them.
 | One reparented custom element | [Parser insertion](https://html.spec.whatwg.org/multipage/parsing.html#appropriate-place-for-inserting-a-node) skips the element if a callback already gave it a parent. |
 | One misnested form | [The in-body mode](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody) pops through the form when parsing template contents. |
 | Defer the DOMContentLoaded timer assertion | [The end of parsing](https://html.spec.whatwg.org/multipage/parsing.html#the-end) queues the event after deferred scripts. [Task queues](https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model) leave a choice between task sources. The test also prescribes ordering against timers. |
+
+### Additional DOM requirements
+
+- Require the 41 [event dispatch](https://dom.spec.whatwg.org/#concept-event-dispatch)
+  cases. Invoke capturing listeners before the second pass at the target,
+  check propagation on each invocation, and choose one activation target.
+  Check the target and callback globals for [activity](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke).
+  Web IDL specifies [operation lookup and exceptions](https://webidl.spec.whatwg.org/#call-a-user-objects-operation)
+  for listener objects. Its [legacy platform objects](https://webidl.spec.whatwg.org/#legacy-platform-objects)
+  also allow assignments to shadow properties inherited from an HTML collection.
+- When a removed ancestor leaves no following node inside the traversal
+  root, [NodeIterator](https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps)
+  must move the reference back. This applies during filtering too.
+- Require 1,192 parsing cases. [DOMParser](https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring)
+  returns an XML error document for malformed markup and undeclared
+  entities. [XML serialization](https://w3c.github.io/DOM-Parsing/#xml-serializing-an-element-node)
+  selects the preferred namespace prefix and omits conflicting default
+  namespace declarations. For [HTML insertion](https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#html-parsing-methods),
+  check the context and allowed parents, including script, template and
+  the root element. Apply [Trusted Types](https://w3c.github.io/trusted-types/dist/spec/)
+  to the sink and parser options in the specified order. Respect the
+  script execution option, the parser's handling of an unclosed script
+  and the [sanitizer](https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#sanitizer-api)
+  before running custom element constructors.
+- Require 257 shadow DOM cases. [Shadow attachment](https://dom.spec.whatwg.org/#concept-attach-a-shadow-root)
+  rejects elements outside the HTML namespace. Preserve the retargeted
+  click during activation, and [assign slots](https://dom.spec.whatwg.org/#assign-slottables-for-a-tree)
+  after a script moves a node.
+- For the 84 custom element cases, [HTML constructors](https://html.spec.whatwg.org/multipage/dom.html#html-element-constructors)
+  check the definition before reading the prototype. Fall back to the
+  constructor's realm. Follow [registry, upgrade and callback rules](https://html.spec.whatwg.org/multipage/custom-elements.html)
+  for scoped and per-document registries, cross-realm exception reporting,
+  form ownership, disabled state and nested reactions. Check the
+  [parser's insertion counter and attribute order](https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token),
+  [ARIA ownership reflection](https://w3c.github.io/aria/#ariaOwnsElements)
+  and [selected content cloning](https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element).
+- [Selection](https://w3c.github.io/selection-api/#dom-selection-setbaseandextent)
+  requires non-null nodes for `setBaseAndExtent`. Both fragmented
+  [intersection roots](https://w3c.github.io/IntersectionObserver/#intersectionobserver-root-intersection-rectangle)
+  include their second column.
+
+Keep 902 more cases as observations. The 885 editing results use
+[legacy commands](https://w3c.github.io/editing/docs/execCommand/)
+whose draft does not establish an interoperable requirement. The
+[Selection API](https://w3c.github.io/selection-api/) leaves ten bidi
+movement results and the exact focus changes in two nested editing
+hosts unresolved. Two inline geometry cases depend on font metrics
+and a visibility animation sets a wall-clock deadline. The two
+fractional zoom tests require more [numeric precision](https://drafts.csswg.org/css-values-4/#numeric-types)
+than the CSS rules guarantee.
+
+### Documents awaiting a complete run
+
+Besides the two original renderer crashes, eleven attempted documents
+still lack a valid report. Reproduce with the indicated directory and
+basename, adding `.html` to each.
+
+| Directory | Basename | Reason |
+|---|---|---|
+| custom-elements/registries | scoped-registry-append | Harness error |
+| shadow-dom | imperative-slot-removed-slot-focused-host-removal | Renderer crash |
+| shadow-dom/declarative/tentative/shadowrootadoptedstylesheets | shadowrootadoptedstylesheets-modulepreload-failure | Intentional missing stylesheets |
+| editing | event | Missing quasit |
+| editing/other | paste_text_with_text_transform | Harness error |
+| editing/other | restoration | Missing a |
+| editing/run | createlink-with-selecting-img, insertimage, removeformat | Missing images or link targets |
+| intersection-observer/v2 | content-visibility-changes, gap-decorations-dynamic-occlusion | Harness timeout |
 
 ## CSS comparison
 

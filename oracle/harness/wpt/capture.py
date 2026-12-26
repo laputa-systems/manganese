@@ -85,11 +85,56 @@ def verify_browser(browser: Path) -> str:
     return digests['chrome']
 
 
+def escaped_body(body: bytes) -> bytes:
+    """Match the pinned FileAPI echo endpoint, including its final CRLF substitution."""
+    escaped = bytearray()
+    for byte in body:
+        if byte < 32 or byte >= 127:
+            escaped.extend(b'\\x%02x' % byte)
+        else:
+            if byte == ord('\\'):
+                escaped.append(byte)
+            escaped.append(byte)
+    return bytes(escaped).replace(b'\\x0d\\x0a', b'\r\n')
+
+
 @contextmanager
 def serve(tree: Path) -> Iterator[str]:
     missing: SimpleQueue[str] = SimpleQueue()
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            missing.put(f'{self.command} {getattr(self, "path", "")} ({code})')
+            super().send_error(code, message, explain)
+
+        def do_POST(self) -> None:
+            if unquote(urlsplit(self.path).path) != '/FileAPI/file/resources/echo-content-escaped.py':
+                self.send_error(404)
+                return
+            lengths = self.headers.get_all('Content-Length', [])
+            content_type = self.headers.get('Content-Type', 'NO')
+            if ('Transfer-Encoding' in self.headers or len(lengths) != 1 or len(lengths[0]) > 7
+                    or not lengths[0].isascii() or not lengths[0].isdigit() or not content_type.isprintable()):
+                self.send_error(400)
+                return
+            length = int(lengths[0])
+            if length > 1 << 20:
+                self.send_error(413)
+                return
+            try:
+                body = self.rfile.read(length)
+            except OSError:
+                self.send_error(400)
+                return
+            if len(body) != length:
+                self.send_error(400)
+                return
+            self.respond({'Content-Type': 'text/plain; charset=UTF-8', 'X-Request-Method': 'POST',
+                          'X-Request-Content-Length': lengths[0], 'X-Request-Content-Type': content_type},
+                         escaped_body(body))
+
         def do_GET(self) -> None:
             path = unquote(urlsplit(self.path).path)
             if path == '/favicon.ico':
@@ -98,12 +143,14 @@ def serve(tree: Path) -> Iterator[str]:
                 return
             response = resource(tree, path.removeprefix('/'))
             if response is None:
-                missing.put(path)
                 self.send_error(404)
                 return
             fields, data = response
             if path == '/resources/testharnessreport.js':
                 data = REPORT
+            self.respond(fields, data)
+
+        def respond(self, fields: dict[str, str], data: bytes) -> None:
             self.send_response(200)
             for key, value in fields.items():
                 self.send_header(key, value)
@@ -115,6 +162,7 @@ def serve(tree: Path) -> Iterator[str]:
             pass
 
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        server.daemon_threads = False
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -146,7 +194,7 @@ def results(report: object) -> Cases:
 
 
 @contextmanager
-def visit(client: Cdp, url: str, *, fixed_viewport: bool) -> Iterator[str]:
+def visit(client: Cdp, url: str) -> Iterator[str]:
     target = client.send('Target.createTarget', {'url': 'about:blank'})['targetId']
     page = None
     failure = None
@@ -156,9 +204,8 @@ def visit(client: Cdp, url: str, *, fixed_viewport: bool) -> Iterator[str]:
             raise RuntimeError('missing page session')
         client.send('Page.enable', session=page)
         client.send('Page.setLifecycleEventsEnabled', {'enabled': True}, session=page)
-        if fixed_viewport:
-            client.send('Emulation.setDeviceMetricsOverride',
-                        {'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False}, session=page)
+        client.send('Emulation.setDeviceMetricsOverride',
+                    {'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False}, session=page)
         reply = client.send('Page.navigate', {'url': url}, session=page)
         if reply.get('errorText') or not reply.get('loaderId'):
             raise RuntimeError(f'could not navigate: {reply}')
@@ -186,7 +233,7 @@ def visit(client: Cdp, url: str, *, fixed_viewport: bool) -> Iterator[str]:
 
 
 def document(client: Cdp, url: str) -> Cases:
-    with visit(client, url, fixed_viewport=False) as page:
+    with visit(client, url) as page:
         return results(client.evaluate(page, 'window.__wptResult', timeout=20))
 
 
@@ -217,7 +264,7 @@ PIXELS = """
 
 
 def frame(client: Cdp, url: str) -> str:
-    with visit(client, url, fixed_viewport=True) as page:
+    with visit(client, url) as page:
         if client.evaluate(page, READY, timeout=15) is not True:
             raise ValueError('reference document is animated or not ready at 800 by 600')
         data = client.send('Page.captureScreenshot', {'format': 'png'}, session=page)['data']
@@ -289,13 +336,28 @@ def standard_cases(pages: Pages, decisions: str) -> set[tuple[str, str]]:
     required: set[tuple[str, str]] = set()
     seen: set[tuple[str, str]] = set()
     for row in decisions.splitlines():
-        decision, path, name = row.split('\t')
-        key = path, name
-        if key in seen or pages.get(path, {}).get(name) is not Status.FAIL:
-            raise ValueError(f'invalid standard decision for {path}: {name}')
-        seen.add(key)
+        decision, path, selection, checksum = row.split('\t')
+        failed = sorted(name for name, status in pages.get(path, {}).items() if status is Status.FAIL)
+        names: list[str] = []
+        last = 0
+        for span in selection.split(','):
+            first, dash, stop = span.partition('-')
+            start = int(first)
+            end = int(stop) if dash else start
+            canonical = f'{start}-{end}' if start < end else str(start)
+            if not last < start <= end <= len(failed) or span != canonical:
+                raise ValueError(f'invalid failure selection for {path}: {span}')
+            names.extend(failed[start - 1:end])
+            last = end
+        encoded = json.dumps(names, ensure_ascii=False, separators=(',', ':')).encode(errors='surrogatepass')
+        if hashlib.sha256(encoded).hexdigest() != checksum:
+            raise ValueError(f'standard decision names changed for {path}')
+        keys = {(path, name) for name in names}
+        if not seen.isdisjoint(keys):
+            raise ValueError(f'overlapping standard decisions for {path}')
+        seen.update(keys)
         if Decision(decision) is Decision.REQUIRE:
-            required.add(key)
+            required.update(keys)
     return required
 
 

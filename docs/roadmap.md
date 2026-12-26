@@ -6,21 +6,20 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 in Vanadium.** Core landed at `eedb47b` with 1603 of 2170 cases passing and three collection stress checks. The 567 unsupported cases wait for named features. At `2146695`, the full suite had 28091 passes, 281 failures and 64632 unsupported results. All 12 pilot units are available. The first build measurements met the limits with both compilers on a shared host. A provider stop interrupted the independent heap review. It remains required before H4. Continue from Vanadium's Status.
+- **H3 in Vanadium.** Core landed at `eedb47b` with 1603 of 2170 cases passing and three collection stress checks. The 567 unsupported cases wait for named features. At `8d8d9d3` the full suite had 28255 passes, 93 failures and 64656 unsupported results. The Unicode and arguments fixes through `e5e0041` passed their focused checks. Repeat the suite and the build timings on the integrated tree. All twelve pilot units are available. A provider stop interrupted the independent heap review. It remains required before H4. Continue from Vanadium's Status.
 
-- **W1 in progress.** [Static WPT replay](../oracle/harness/wpt/README.md)
+- **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
-  first target covers 289 DOM and HTML documents, with 10812 Hydrogen
-  passes and 35 additional requirements from the standards. The
+  script target covers 1168 documents, with 115225 Hydrogen passes
+  and 1615 additional requirements. The
   [comparison](../oracle/harness/wpt/README.md#comparison) accounts for
-  all 11126 names. Two more documents crashed their renderer. The
+  all 119519 names, including 2679 observations. The
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   adds 1580 reference pairs, with 1441 Hydrogen passes and 95 additional
-  requirements. Three pairs await missing resources. Vanadium `a79dfe5`
-  includes unit ownership, the page shell and grading for testharness
-  reports. It reports unsupported rendering until the first page works.
-  Integrate the reference grader and extend both targets to the rest
-  of the kept surface.
+  requirements. Vanadium `5fb1261` includes both graders, page controls
+  and a bounded form echo. Install the expanded script target, extend
+  both targets to the rest of the kept surface and finish the shell's
+  rendering answers. The shell currently reports unsupported rendering.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and

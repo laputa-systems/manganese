@@ -1,36 +1,81 @@
-defer	html/syntax/parsing/DOMContentLoaded-defer.html	The end: DOMContentLoaded and defer scripts
-require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: "http://example.com/","f::oo",null,null
-require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: "http://example.com/","f:o:o",null,null
-require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: "http://example.com/","prefix::local",null,null
-require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: characterSet aliases for "http://example.com/","f::oo",null
-require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: characterSet aliases for "http://example.com/","prefix::local",null
-require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: metadata for "http://example.com/","f::oo",null
-require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: metadata for "http://example.com/","prefix::local",null
-require	dom/nodes/DOMImplementation-createDocument.html	createDocument test: undefined,"f::oo",null,"NAMESPACE_ERR"
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "A‿" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "AⅦ" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "\ufffd" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "ʳA" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "֑A.B" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "िA" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "⃣A" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "豈" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "😀" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should get a ProcessingInstruction for target "󯿿" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should throw an INVALID_CHARACTER_ERR for target "Aª" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should throw an INVALID_CHARACTER_ERR for target "Aº" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should throw an INVALID_CHARACTER_ERR for target "ª" and data "x".
-require	dom/nodes/Document-createProcessingInstruction.html	Should throw an INVALID_CHARACTER_ERR for target "º" and data "x".
-require	dom/nodes/Element-setAttributeNodeNS.html	Replacing an attribute prefix preserves name lookup order with namespacedFirst=false
-require	dom/nodes/Element-setAttributeNodeNS.html	Replacing an attribute prefix preserves name lookup order with namespacedFirst=true
-require	dom/nodes/Element-setAttributeNodeNS.html	Replacing an attribute prefix preserves other attributes with the old qualified name
-require	dom/nodes/ParentNode-replaceChildren.html	Document.replaceChildren() with a DocumentFragment containing a single element, replacing an existing doctype and element.
-require	dom/nodes/ParentNode-replaceChildren.html	Document.replaceChildren() with a doctype, replacing an existing doctype and element.
-require	dom/nodes/ParentNode-replaceChildren.html	Document.replaceChildren() with an element, replacing an existing doctype and element.
-require	dom/nodes/insertion-removing-steps/Node-appendChild-script-and-style.html	Earlier-inserted <script> (via a DocumentFragment) observes a later-inserted <link rel=stylesheet> before its CSSStyleSheet is created
-require	dom/nodes/insertion-removing-steps/Node-appendChild-script-and-style.html	Earlier-inserted <script> (via a append()) observes a later-inserted <link rel=stylesheet> before its CSSStyleSheet is created
-require	dom/nodes/insertion-removing-steps/Node-appendChild-script-and-style.html	Earlier-inserted <script> (via a div) observes a later-inserted <link rel=stylesheet> before its CSSStyleSheet is created
-require	dom/nodes/moveBefore/moveBefore-parent-slot-changed-detach.html	ParentSlotChanged() of <legend> into content-visibility:hidden keeps old fieldset clean
-require	dom/nodes/querySelector-mixed-case.html	Mixed HTML/SVG/MathML tree with various mixed-case attributes
-require	html/syntax/parsing/custom-element-reparenting.html	attributeChangedCallback gives the element a parent before it is inserted
-require	html/syntax/parsing/misnested-form-in-template.html	Testing parsing of misnested <form> tags inside <template>
+require	custom-elements/CustomElementRegistry.html	1	8dffeaaf81b7ee606bbb0b02123f90ad314df224065475a116d3d62fbf9094c0
+require	custom-elements/ElementInternals-accessibility-values.html	1	f29ca59059f65d5edc04c51e2214065bd46fc31defb1c2779896c0ae58290221
+require	custom-elements/ElementInternals-accessibility.html	1	965d466c1547fa331634ef4d7560fcb56897052469e7f430bcf7190aaf9e1968
+require	custom-elements/HTMLElement-constructor-customized-builtins.html	1-2	a64841da7a914907758d331a10931d0ad60ce5833539fc2369c419742316d17f
+require	custom-elements/HTMLElement-constructor.html	1-4	ac19c26ea2301a08f4e2e9fcdb1b9c5265f34df6266198f79adc03de9ce07511
+require	custom-elements/cross-realm-callback-report-exception.html	1	e54538fd7f04141a2388fff9e42b9bef71e9ae0c22350041422db6f71844b611
+require	custom-elements/form-associated/form-associated-callback-order-move.html	1-2	acaa861be28e060d42c91922b9fd43a8e4bb93e9a2a65fc5e19a8083c39c1133
+require	custom-elements/form-associated/form-upgrade-reactions.html	1-2	5e7c47a0bb04bfb40efc6e031b8e203fcf13d0fe1811e2e32056f1ba3d7c8560
+require	custom-elements/form-associated/upgrade-pseudo-class-invalidation.html	1-4	e5ddf408e3af028ffc2c6a1dc5422f3a5857fe1e274d9277d808e8c37c0e13d8
+require	custom-elements/htmlconstructor/newtarget-customized-builtins.html	1-6	2d78b787801ebe8e6ec4a411078c5ca4d1109d385532064acf5fba4e11246f3e
+require	custom-elements/htmlconstructor/newtarget.html	1-4	7ec27370c1a4138cc10deb54d2a7d035ef81a32448a0a4fe8784277c2d6d0549
+require	custom-elements/parser/parser-sets-attributes-after-built-in-html-script-constructor.html	5-7	46882abad6dbecccd16672a0d217259de44598070c2052e1736320b1c26501b5
+require	custom-elements/reaction-enqueued-after-nested-reactions-customized-builtins.html	1	7ef92d433488c5d9ef91fb1ad9cfa74f3746c2e22de9540b8b4ef82a3c8224d5
+require	custom-elements/reactions/AriaMixin-element-attributes.html	1-2	e29e58253b0ffca553106f1520fdce0d297e0a7a2c3ef5afb4f624d69ee26ad2
+require	custom-elements/reactions/HTMLOptionElement.html	1	60cb5160bd19869e87e144e2cdec50dadfe6ba40806a980aba1ead3e3cd000a8
+require	custom-elements/reactions/HTMLOptionsCollection.html	1	a3b7bbba680d3ef557ed855110a851a61d03b6d92d3eff8ad90b74739b200ecc
+require	custom-elements/reactions/HTMLSelectElement.html	1-2	17e3aee2e627db0589ad4068af914d86e589d56a165da7758c50572473c01954
+require	custom-elements/registries/per-document.html	1	aac5f30ffdf1d8a05da63fccf3172cbe6616283c95ccdcf30bb9c60ab9e6db59
+require	custom-elements/registries/scoped-custom-element-registry-customelementregistry-attribute-keep-null.html	1-2,4-10	7198258ad69cf70a96ddc584ddc362bfe48d1c2a72548378a57d048dbde9e99a
+require	custom-elements/registries/scoped-custom-element-registry-serialization.html	4	85131f9c25f061c0fd29be2269b7f31396465bc3544cfbcf41a0ecaa1d7fc99d
+require	custom-elements/registries/scoped-registry-effective-global-registry.html	1-24	0b2f75d1dedeb886e28546875111f3f516f774abb2ea2beaa51a4af0d2e53f70
+require	custom-elements/throw-on-dynamic-markup-insertion-counter-cross-document.html	1-8	ca80fd337fb0fcb14c10169203b4d11d857221509890e37fb2c4be4128efeea4
+require	custom-elements/upgrading/upgrade-custom-element-error-event.html	1-3	b658a55414e8651c58ace5ac5e5f1dd17d130fcedc8e2ef004ed3926b5f6d621
+require	dom/collections/HTMLCollection-as-prototype.html	1	d67d2bb5f4957c54074cb3f7ad092d71ce5ed27361d609b6057ed671a29fe950
+require	dom/events/Event-dispatch-order-at-target.html	1-3	99a0d9b065770812efbcc153cf6c771ec29b0fe12d876ba2ba106343a301dfd2
+require	dom/events/Event-dispatch-propagation-stopped-non-node.html	1-12	6549aca2e02e9715190c950e9bab36744d36d36dec15e11f87c4cfd2b8e73d8a
+require	dom/events/Event-dispatch-single-activation-behavior.html	1-12	85b3b38aa82ff17d47e68ec53b8546016a4faadc4a8b7b8198adefdaf5ec3556
+require	dom/events/Event-stopPropagation-cancel-bubbling.html	1-4	a123e5a8bd7283a2cb75339d8ae92b8684be0dc62624dfaab7b536fea4c06c52
+require	dom/events/EventListener-handleEvent-cross-realm.html	1-3	e30617482889b837e0835904de0a44518848886b8e591d3851787ee41927a91d
+require	dom/events/EventListener-handleEvent-not-callable-after-caught-exception.html	1-2	24c8866f777f496035425a204eed17b28d6874b1a8c33d5bd1e91dc16ef9f0f1
+require	dom/events/EventListener-handleEvent.html	1-2	eba01069098d611bb238047fec88197c777e2e0a53d39cac01590c9cbe20b45c
+require	dom/events/event-listener-not-fully-active-callback.html	1	2bcaee3c61e0fbaf81e5c45532046690d9e0acb40f9855a49e4ac50b9cf98b30
+require	dom/events/event-listener-not-fully-active-target.html	1-2	0ea07ca3cbeb5d164fc5e67d0be17d3b21837ee1eef7c23c781e09682bba018e
+require	dom/nodes/DOMImplementation-createDocument.html	1-8	e50625c6df0e17cb7ed9f96471cc1d9c5f2e5e5bbae89556c4d725eb2922f4e3
+require	dom/nodes/Document-createProcessingInstruction.html	1-14	f8e4584751c67b0f97bbe6b304a59dc68f77a5c546e67d95be52130e50d3fd17
+require	dom/nodes/Element-setAttributeNodeNS.html	1-3	0b196188cada37654454b2d5fae2eabfae5c59ff3052fa261f72eb928b806487
+require	dom/nodes/ParentNode-replaceChildren.html	1-3	a46aff81218295513baca19aaf39b7e52ed2934d19c28b99df595c1623554822
+require	dom/nodes/insertion-removing-steps/Node-appendChild-script-and-style.html	1-3	ae0ef9f0063bd7b11ab9d6ca3cd7670570adcf63f11b62a27bf4edcbf523f044
+require	dom/nodes/moveBefore/moveBefore-parent-slot-changed-detach.html	1	1942a96a85263eb80aba68229d5e1a3dec0342fe4769fe7a21e8349f132f6e73
+require	dom/nodes/querySelector-mixed-case.html	1	e53f64c28859f2536de10a42452ed047ba4268ce20056c5819e6895afcd5ed31
+require	dom/traversal/NodeIterator-removal-during-filtering.html	1	7952101e07bda5515efc808a8fd94ba8eee48472790cb7f23ea8f5a37aec6861
+require	dom/traversal/NodeIterator-removal.html	1	a4f674672de71d1d7aac563333a12cf6dad40593ef42b7f2564b1177d10c958e
+require	domparsing/DOMParser-parseFromString-xml.html	1-4	87ea9ae69a52f3ba618f43aa1e8b0f85f97359cc213234ba45816b43177b9dba
+require	domparsing/DOMParser-xml-character-entities.html	1-4	44650d4331fc79dccce7953698507dcb9a6626c9f2e8e8a9f14061ebd6fcfcc5
+require	domparsing/XMLSerializer-serializeToString.html	2-4,6	e59cf7a08fc25ade2dedf907698ebc0241ca20d6f249507ecb30b42e7260655d
+require	domparsing/html-insertion-methods-html-element.html	1-24	58e058aad7217e425c96a96279688e0294f350d64fee756cb1aad879eaefc67a
+require	domparsing/positional-html-into-script-safe.html	1-78	fcaf0a41b60c099e64ae16914aa1bdc4ad11dad64788c50a8f76426799b6933c
+require	domparsing/positional-methods-with-parser-options.html	1-179	721372c0aec8fa59a019e21e345932c27aafb61b3ca458bb89126bd80f459280
+require	domparsing/positional-methods-with-trusted-types-no-createParserOptions.html	1-60	a5c094fe695fe5229cce4a05890d615b4f1f9dee440d0417cbfffbaee3d82bfd
+require	domparsing/positional-methods-with-trusted-types.html	1-313	6e3154a989b6790762eda14de0bfaac6c23affba2791270fdf689644037e4116
+require	domparsing/positional-methods.html	1-472	3c1284fc66d2166a7ceb22c8540cb033e9892ef010837790c5476edfe08a0be8
+require	domparsing/positional-template-child.html	1-6	cdb4f5ae16f05e393bdf8f8404704424d608314242b81ca415746252da0e73e3
+require	domparsing/stream-html-custom-element-sanitizer.html	1-46	69a28e75c0f35692cdb701ded33c0cbec35ef9d6d2184e59a9d1772c9a7f15b2
+require	domparsing/unclosed-script-already-started.html	1-2	2450c173e426b497db5ae945ed7ed0874a9c5f887cc66beca6275884867e234b
+defer	editing/other/delete.html	1	a953ab4eda793ccda52806aeae28854813cba6c99e156dca5fcf0f24c5c53397
+defer	editing/other/extra-text-nodes.html	1	95455efcf58b5b42a49067789e2fce370bbb2c8a5af35390a76fe837172ddec2
+defer	editing/other/selectall-without-focus.html	1-3	a9f3151fea4d015e72cae93c12b3bdb39b05bd3d1564f8c57429674224938d1c
+defer	editing/run/backcolor.html	1-35	e2e1a71e2d7a7e0a04df7615127b1364dea7b6c09a38d6ba84425e0964348442
+defer	editing/run/createlink.html	1-15	223619cd57e7e91aa123247e105fc57179c41b6eef36e8ed257384f0475cfd08
+defer	editing/run/hilitecolor.html	1-120,122-196	2412aef5e1acf5f17acdf8074e59b25a7feb5b5d36bd81c277cd8e81bea54713
+defer	editing/run/indent.html	1-51,53-56,58-67,69	dd25eb84e53bb9b5ae34e011a9e289505d525f548b16efb91f5bfdf01f76216f
+defer	editing/run/inserthorizontalrule.html	1-44,46	a2c84ccade8677fc8783253d02ac2c40d6e3ebc8bad0d2373a4e8d1ffbe356ff
+defer	editing/run/inserthtml.html	2,7,13-17,19-20,24,28-29,34-35,43,46,49,52-53,56,59-60	e6c856bea6f9c7b6280b4f0bf02d135d66e8e84c5088f77b5e189cd5b09125fe
+defer	editing/run/misc.html	1-7	887047357115653e21597b802052534f547a59aef86016417abf01587116e836
+defer	editing/run/subscript.html	1-9,12-28,30-99,101-111,114-117,119-136,138-141,143-144,146-244	00bd14521ed0ff3f29f4ea9e77cac1214f632dffaf54552ea9bbb6d5b442bf3c
+defer	editing/run/superscript.html	1-11,14-32,34-101,103-113,115-116,119-138,140-141,143-144,146-248	1e81ebfdfaf491e68d379becff3b15fbbca791bd85ff962e1bb200d4df3869e7
+defer	editing/run/unlink.html	1-23	1e5ad09fa7ff5d5e80c3b774209b3149c985e545f3e952d002961c61d3cd363c
+defer	html/syntax/parsing/DOMContentLoaded-defer.html	1	966f902f8e678e457c5a210eb1d1db042bc6679568a589812ea5604b91e07bef
+require	html/syntax/parsing/custom-element-reparenting.html	1	91ef776fdb6999a7d4ce48c337f135f3ad5744edb313d6efd7508a26000787f5
+require	html/syntax/parsing/misnested-form-in-template.html	1	cf1f0b7cb7706650eaacf4c0800b7941f6b2647b8ed7ab3e079481ad48e15153
+defer	intersection-observer/inline-client-rect.html	1-2	0d1ed22321cd2c21ddb5bd557b46b644af96420755b809586a71fe7cd95d1996
+require	intersection-observer/multicol-2.html	1	5f381b2b53e3227cbd2d379ba795cf807f4160df629a6b8f7202255e2706cfa2
+require	intersection-observer/multicol.html	1	5f381b2b53e3227cbd2d379ba795cf807f4160df629a6b8f7202255e2706cfa2
+defer	intersection-observer/v2/animated-opacity.html	1	c237befe46a6ab5681f998367c52b4ede5c5105eae7c4b94e4669a0e1c55047a
+defer	resize-observer/zoom-fractional.html	1-2	53556be83813042a3a922bf0e2d14c8722c0dc3df972f38aabedaae9bae2bbaa
+defer	selection/bidi/modify-move-by-character.html	1-10	48088e493444d11dc228e94d7f89bc477447c1a21b2883d7d88286641d943978
+defer	selection/contenteditable/collapse.html	1-2	b5aebb2a85cefb393bfd65ca94603c867c7020e261b27fec02587270d9dc5be0
+require	selection/setBaseAndExtent.html	1	1eb5c6a709b551ffa1604c199a3904fdf0ad4712251ee771dae62e7e5b1bfe55
+require	shadow-dom/attach-shadow-non-html-namespace.html	1-252	5a223d78f48e01c451101d34b30034d13888c7ad261d06a357ae5434b30a4b1e
+require	shadow-dom/event-target-during-activation-behavior.html	3-6	7e05fcd68a7be930be486e0a5039b9ea998889dc17016251b1ed716cd550ee6f
+require	shadow-dom/slot-assignment-node-moved-by-script-during-insertion.html	1	3bd996e1e4257020d1775fc7cce3f031b72c98dfccbd5976190712745518ef84

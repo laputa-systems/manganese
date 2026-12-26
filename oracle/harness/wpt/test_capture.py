@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 import zlib
 
-from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, verify_browser
+from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, standard_cases, verify_browser
 from references import Pair, Relation, encode_pairs, inventory, pair
 from resources import resource
 
@@ -89,7 +89,7 @@ class CaptureTest(unittest.TestCase):
 
     def test_navigation_errors_report_the_document_and_stop(self):
         client = Mock()
-        client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {'errorText': 'failed'}, {}]
+        client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {}, {'errorText': 'failed'}, {}]
         client.wait_event.return_value = {'sessionId': 'p'}
         process = Mock()
         with patch('capture.start', return_value=(process, client)):
@@ -102,13 +102,15 @@ class CaptureTest(unittest.TestCase):
 
     def test_waits_for_matching_load_and_detachment(self):
         client = Mock()
-        client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {'loaderId': 'l'}, {}]
+        client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {}, {'loaderId': 'l'}, {}]
         client.wait_event.side_effect = [{'loaderId': 'old', 'name': 'load'}, {'loaderId': 'l', 'name': 'load'},
                                          {'sessionId': 'unrelated'}]
         client.evaluate.return_value = {'harness': 0, 'cases': [['ok', 0]]}
         with self.assertRaisesRegex(RuntimeError, 'unexpected page session'):
             document(client, 'http://localhost/a.html')
         self.assertEqual(client.wait_event.call_count, 3)
+        client.send.assert_any_call('Emulation.setDeviceMetricsOverride',
+                                    {'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False}, session='p')
 
     def test_renderer_crash_cannot_be_a_harness_result(self):
         client = Mock()
@@ -166,7 +168,9 @@ class CaptureTest(unittest.TestCase):
         report = encode('pin', 'browser', cases, cases, None)
         with tempfile.TemporaryDirectory() as scratch:
             decisions = Path(scratch) / 'standard.tsv'
-            decisions.write_text('require\ta.html\tb\ndefer\ta.html\tc\n')
+            first = hashlib.sha256(b'["b"]').hexdigest()
+            second = hashlib.sha256(b'["c"]').hexdigest()
+            decisions.write_text(f'require\ta.html\t1\t{first}\ndefer\ta.html\t2\t{second}\n')
             digest = hashlib.sha256(report.encode()).hexdigest()
             with self.assertRaisesRegex(ValueError, 'only a recorded result'):
                 encode('pin', 'browser', cases, cases, None, decisions=decisions.read_text())
@@ -176,11 +180,27 @@ class CaptureTest(unittest.TestCase):
             self.assertEqual(lines, [f'wpt-v1\tpin\tbrowser\t{digest}', 'a.html\thydrogen\t00610009000ad83dde00',
                                      'a.html\tstandard\t0062', 'a.html\tobserve\t0063', 'a.html\tobserve\t0064',
                                      'a.html\tobserve\t0065', 'a.html\thydrogen\td800'])
-            for line in ('require\ta.html\tmissing', 'require\ta.html\te', 'unknown\ta.html\tb',
-                         'require\ta.html\tb\ndefer\ta.html\tb', 'require\ta.html\ta', 'require\tother\tc'):
-                decisions.write_text(line)
+            for line in (f'require\ta.html\t4\t{first}', f'require\ta.html\t2\t{first}', f'unknown\ta.html\t1\t{first}',
+                         f'require\ta.html\t1\t{first}\ndefer\ta.html\t1\t{first}', f'require\tother\t2\t{second}'):
                 with self.subTest(line=line), self.assertRaises(ValueError):
-                    encode('pin', 'browser', cases, cases, digest, decisions=decisions.read_text())
+                    encode('pin', 'browser', cases, cases, digest, decisions=line)
+
+    def test_failure_positions_are_sorted_and_bound_to_exact_names(self):
+        names = ['A', 'B\n', 'C', '😀', '\ud800']
+        page = dict.fromkeys(reversed(names), Status.FAIL)
+        page['AB'] = Status.TIMEOUT
+        page['a'] = Status.PASS
+        pages = {'test': page}
+        selected = [names[0], names[1], names[3]]
+        digest = hashlib.sha256('["A","B\\n","😀"]'.encode()).hexdigest()
+        valid = f'require\ttest\t1-2,5\t{digest}'
+        self.assertEqual(standard_cases(pages, valid), {('test', name) for name in selected})
+        for span in ('', '1,', '0', '-1', '1-0', '2-1', '1-1,2,5', '1-2,05', '1-2,2', '2,1,5', '1-2,5-6'):
+            with self.subTest(span=span), self.assertRaises(ValueError):
+                standard_cases(pages, f'require\ttest\t{span}\t{digest}')
+        page['AA'] = Status.FAIL
+        with self.assertRaisesRegex(ValueError, 'names changed'):
+            standard_cases(pages, valid)
 
     def test_reference_inventory_keeps_single_static_local_edges(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -298,7 +318,7 @@ class CaptureTest(unittest.TestCase):
                 client.send.return_value = {'data': data}
                 with self.assertRaisesRegex(ValueError, reason):
                     frame(client, 'http://localhost/a.html')
-                visit.assert_called_with(client, 'http://localhost/a.html', fixed_viewport=True)
+                visit.assert_called_with(client, 'http://localhost/a.html')
 
     def test_static_response_headers_follow_the_pinned_files(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -324,6 +344,38 @@ class CaptureTest(unittest.TestCase):
                     self.assertEqual(response.read(), REPORT)
                 finally:
                     client.close()
+
+    def test_form_post_returns_escaped_bytes_as_text(self):
+        data = b'\0\t\r\n\\ A~\x7f\x80\xff\rX\n\\x0d\n'
+        with tempfile.TemporaryDirectory() as scratch, serve(Path(scratch)) as origin:
+            client = HTTPConnection(urlsplit(origin).netloc, timeout=5)
+            try:
+                client.request('POST', '/FileAPI/file/resources/echo-content-escaped.py', data,
+                               {'Content-Type': 'multipart/form-data; boundary=b'})
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader('Content-Type'), 'text/plain; charset=UTF-8')
+                self.assertEqual(response.getheader('X-Request-Method'), 'POST')
+                self.assertEqual(response.getheader('X-Request-Content-Length'), str(len(data)))
+                self.assertEqual(response.getheader('X-Request-Content-Type'), 'multipart/form-data; boundary=b')
+                self.assertEqual(response.read(), b'\\x00\\x09\r\n\\\\ A~\\x7f\\x80\\xff\\x0dX\\x0a\\\r\n')
+            finally:
+                client.close()
+
+    def test_unsupported_methods_and_invalid_uploads_invalidate_replay(self):
+        endpoint = '/FileAPI/file/resources/echo-content-escaped.py'
+        for method, path, length, status in [('POST', endpoint, '1048577', 413), ('POST', endpoint, '-1', 400),
+                                             ('POST', '/page.html', '0', 404), ('PUT', endpoint, '0', 501)]:
+            with self.subTest(method=method, path=path, length=length), tempfile.TemporaryDirectory() as scratch:
+                with self.assertRaisesRegex(ValueError, f'{method} {path}'), serve(Path(scratch)) as origin:
+                    client = HTTPConnection(urlsplit(origin).netloc, timeout=5)
+                    try:
+                        client.request(method, path, headers={'Content-Length': length})
+                        response = client.getresponse()
+                        self.assertEqual(response.status, status)
+                        response.read()
+                    finally:
+                        client.close()
 
     def test_font_headers_and_media_types(self):
         with tempfile.TemporaryDirectory() as scratch:
