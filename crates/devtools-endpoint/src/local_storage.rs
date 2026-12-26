@@ -106,10 +106,7 @@ impl LocalStorageCommand {
             (event, recipients)
         });
         if let Some(sink) = self.sink.upgrade() { sink.push(&reply); }
-        if let Some((event, recipients)) = change && !recipients.is_empty() {
-            let message = event_message(&self.origin, self.is_local, &event);
-            for sink in recipients { sink.push(&message); }
-        }
+        if let Some((event, recipients)) = change { publish(&self.origin, self.is_local, &event, recipients); }
     }
 
     fn unavailable_message(&self) -> &'static str {
@@ -120,17 +117,31 @@ impl LocalStorageCommand {
         let (Some(registry), Some(sessions)) = (self.registry.upgrade(), self.sessions.upgrade()) else {
             return Vec::new();
         };
-        let registry = registry.lock().expect("target registry is not poisoned");
-        let sessions = sessions.lock().expect("session registry is not poisoned");
-        sessions.iter().filter_map(|(session, sink)| {
-            let Session::Page(id) = session else { return None };
-            if exclude == Some(id.as_str()) || (!self.is_local && id != &self.target_id) { return None; }
-            let target = registry.get(id)?;
-            if origin(&target.url).as_deref() != Some(&self.origin) { return None; }
-            sink.upgrade().filter(|sink| sink.is_active() && sink.local_storage_enabled.load(Ordering::SeqCst))
-        }).collect()
+        recipients(&registry, &sessions, &self.origin, (!self.is_local).then_some(self.target_id.as_str()), exclude)
     }
 }
+
+fn recipients(
+    registry: &Mutex<Registry>, sessions: &Mutex<Vec<(Session, Weak<SessionSink>)>>,
+    area: &str, only: Option<&str>, exclude: Option<&str>,
+) -> Vec<Arc<SessionSink>> {
+    let registry = registry.lock().expect("target registry is not poisoned");
+    let sessions = sessions.lock().expect("session registry is not poisoned");
+    sessions.iter().filter_map(|(session, sink)| {
+        let Session::Page(id) = session else { return None };
+        if exclude == Some(id.as_str()) || only.is_some_and(|target| target != id) { return None; }
+        let target = registry.get(id)?;
+        if origin(&target.url).as_deref() != Some(area) { return None; }
+        sink.upgrade().filter(|sink| sink.is_active() && sink.local_storage_enabled.load(Ordering::SeqCst))
+    }).collect()
+}
+
+fn publish(origin: &str, is_local: bool, event: &LocalStorageEvent, sinks: Vec<Arc<SessionSink>>) {
+    if sinks.is_empty() { return; }
+    let message = event_message(origin, is_local, event);
+    for sink in sinks { sink.push(&message); }
+}
+
 impl Drop for LocalStorageCommand {
     fn drop(&mut self) {
         if !self.answered && let Some(sink) = self.sink.upgrade() { sink.push(&error(self.id, -32000, self.unavailable_message(), None)); }
@@ -211,6 +222,10 @@ fn origin(url: &str) -> Option<String> {
 }
 
 impl Handler {
+    pub(crate) fn publish_local_storage(&self, origin: &str, event: &LocalStorageEvent) {
+        publish(origin, true, event, recipients(&self.registry, &self.sessions, origin, None, None));
+    }
+
     pub(crate) fn handle_local_storage(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
         let sender = self.local_storage.get()?;
         let Session::Page(target_id) = session else { return None };
@@ -329,6 +344,20 @@ mod tests {
         assert!(other.take_pending().is_empty());
         let wrong = r#"{"id":3,"method":"DOMStorage.getDOMStorageItems","params":{"storageId":{"securityOrigin":"http://b.test","isLocalStorage":true}}}"#;
         assert!(String::from_utf8(request(&handler, "a", &first, wrong)).unwrap().contains(FRAME_MISSING));
+    }
+
+    #[test]
+    fn script_changes_reach_only_enabled_current_origin_subscribers() {
+        let (handler, _requests, first, same, other) = setup();
+        for (id, sink) in [("a", &first), ("b", &other)] {
+            assert_eq!(request(&handler, id, sink, r#"{"id":1,"method":"DOMStorage.enable"}"#), br#"{"id":1,"result":{}}"#);
+        }
+        handler.publish_local_storage("http://a.test", &LocalStorageEvent::Cleared);
+        assert_eq!(first.take_pending(), vec![event_message("http://a.test", true, &LocalStorageEvent::Cleared)]);
+        assert!(same.take_pending().is_empty());
+        assert!(other.take_pending().is_empty());
+        handler.publish_local_storage("http://a.test:8080", &LocalStorageEvent::Cleared);
+        assert!(first.take_pending().is_empty());
     }
 
     #[test]

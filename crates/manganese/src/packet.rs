@@ -153,6 +153,70 @@ fn cookie(
     Ok((response, body))
 }
 
+pub(crate) const STORAGE_OPERATIONS: u32 = 16_384;
+
+struct StorageTurn {
+    serial: NonZeroU32,
+    remaining: usize,
+}
+
+impl StorageTurn {
+    fn new() -> Self {
+        Self { serial: NonZeroU32::MIN, remaining: web_page::MAX_PAGE_BYTES }
+    }
+
+    fn answer(
+        &mut self, parent: &ToPage, message: &FromPage, attachment: Option<OwnedFd>,
+        target: Option<&crate::browser::Target>,
+    ) -> io::Result<(ToPage, Option<Vec<u8>>)> {
+        use crate::storage::PageReply;
+        use web_protocol::{StorageResult, Utf16};
+
+        let serial = self.serial;
+        if serial.get() > STORAGE_OPERATIONS { return Err(invalid()); }
+        message.validate_storage(parent, serial).map_err(protocol)?;
+        let FromPage::LocalStorage { request, .. } = message else { return Err(invalid()); };
+        let size = message.attachment_len().map_err(protocol)?;
+        self.remaining = self.remaining.checked_sub(size.unwrap_or(0)).ok_or_else(invalid)?;
+        let data = read_attachment(attachment, size)?;
+        let text = match data {
+            Some(bytes) => Utf16::Storage.decode(&bytes).map_err(protocol)?,
+            None => Vec::new(),
+        };
+        let area = target.and_then(|target| {
+            let url = &target.base.as_ref()?.url;
+            matches!(url.scheme(), "https" | "http").then(|| (target, url.origin().ascii_serialization()))
+        });
+        let reply = match area {
+            None => Err(StorageResult::Denied),
+            Some((target, origin)) => {
+                if target.closed() { return Err(io::ErrorKind::ConnectionAborted.into()); }
+                let result = target.storage.borrow_mut().page(&origin, *request, text);
+                if let Ok(PageReply::Done(Some(event))) = &result {
+                    target.events.publish_local_storage(&origin, event);
+                }
+                result
+            }
+        };
+        let (result, body) = match reply {
+            Err(reason) => (reason, None),
+            Ok(PageReply::Length(count)) => (StorageResult::Length(count), None),
+            Ok(PageReply::Done(_)) => (StorageResult::Done, None),
+            Ok(PageReply::Text(None)) => (StorageResult::Missing, None),
+            Ok(PageReply::Text(Some(text))) if text.len() > self.remaining / 2 => (StorageResult::Limit, None),
+            Ok(PageReply::Text(Some(text))) => {
+                let data = Utf16::Storage.encode(&text).map_err(protocol)?;
+                self.remaining -= data.len();
+                (StorageResult::Text { bytes: data.len() as u32 }, Some(data))
+            }
+        };
+        let response = ToPage::StorageResult { id: parent.id(), serial, result };
+        response.validate_storage_reply(message).map_err(protocol)?;
+        self.serial = serial.checked_add(1).ok_or_else(invalid)?;
+        Ok((response, body))
+    }
+}
+
 pub fn exchange(
     socket: &impl AsFd,
     request: &ToPage,
@@ -166,6 +230,7 @@ pub fn exchange(
     send(socket, &request.encode().map_err(protocol)?, request.attachment_len().map_err(protocol)?, body)?;
     let mut serial = NonZeroU32::MIN;
     let mut cookie_serial = NonZeroU32::MIN;
+    let mut storage = StorageTurn::new();
     if let ToPage::Commit { bytes, .. } = request {
         budget.admit()?;
         if !budget.charge(*bytes as usize) { return Err(invalid()); }
@@ -175,10 +240,15 @@ pub fn exchange(
         crate::interrupt::wait(socket, rustix::event::PollFlags::IN, Some(deadline), &cancelled)?;
         let (len, attachment) = receive(socket, &mut packet)?;
         let reply = FromPage::decode(&packet[..len]).map_err(protocol)?;
-        if matches!(reply, FromPage::ReadCookie { .. } | FromPage::WriteCookie { .. }) {
-            let document = target.and_then(|target| target.base.as_ref());
-            let (response, data) = cookie(request, &reply, attachment, cookie_serial, document)?;
-            cookie_serial = cookie_serial.checked_add(1).ok_or_else(invalid)?;
+        if matches!(reply, FromPage::ReadCookie { .. } | FromPage::WriteCookie { .. } | FromPage::LocalStorage { .. }) {
+            let (response, data) = if matches!(reply, FromPage::LocalStorage { .. }) {
+                storage.answer(request, &reply, attachment, target)?
+            } else {
+                let document = target.and_then(|target| target.base.as_ref());
+                let result = cookie(request, &reply, attachment, cookie_serial, document)?;
+                cookie_serial = cookie_serial.checked_add(1).ok_or_else(invalid)?;
+                result
+            };
             crate::interrupt::wait(socket, rustix::event::PollFlags::OUT, Some(deadline), &cancelled)?;
             send(socket, &response.encode().map_err(protocol)?, response.attachment_len().map_err(protocol)?, data.as_deref())?;
             continue;
@@ -239,6 +309,29 @@ mod tests {
     use super::*;
     use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use std::num::NonZeroU64;
+
+    #[test]
+    fn storage_requires_a_matching_turn_and_a_sealed_attachment_even_on_denial() {
+        use web_protocol::{StorageRequest, StorageResult};
+        let mut turn = StorageTurn::new();
+        let id = NonZeroU64::MIN;
+        let serial = NonZeroU32::MIN;
+        let script = ToPage::Evaluate { id, bytes: 4 };
+        let request = FromPage::LocalStorage { id, serial, request: StorageRequest::Set { key_bytes: 0, value_bytes: 0 } };
+        let empty = || Some(seal(&[]).unwrap().into());
+        assert!(turn.answer(&ToPage::Stop { id }, &request, empty(), None).is_err());
+        assert!(turn.answer(&script, &request, None, None).is_err());
+        assert!(turn.answer(&script, &request, Some(seal(&[0, 0]).unwrap().into()), None).is_err());
+        assert_eq!(turn.answer(&script, &request, empty(), None).unwrap(),
+            (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
+        assert!(turn.answer(&script, &request, empty(), None).is_err());
+        let request = FromPage::LocalStorage { id, serial: turn.serial, request: StorageRequest::Remove { key_bytes: 2 } };
+        turn.remaining = 1;
+        assert!(turn.answer(&script, &request, Some(seal(&[0, 0]).unwrap().into()), None).is_err());
+        turn.serial = NonZeroU32::new(STORAGE_OPERATIONS + 1).unwrap();
+        let request = FromPage::LocalStorage { id, serial: turn.serial, request: StorageRequest::Clear };
+        assert!(turn.answer(&script, &request, None, None).is_err());
+    }
 
     #[test]
     fn expired_page_operation_does_not_wait_for_a_reply() {

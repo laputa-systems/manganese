@@ -1,9 +1,10 @@
+use std::cell::RefCell;
 use std::io;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use devtools_endpoint::endpoint::{NavigationReceiver, TargetLifetime};
+use devtools_endpoint::endpoint::{EventPublisher, NavigationReceiver, TargetLifetime};
 
 use crate::child::{Role, Worker};
 use web_protocol::{Failure, FromPage, Identity, Primitive, ToPage, Utf16};
@@ -15,6 +16,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Target {
     pub browser: Rc<NavigationReceiver>,
+    pub storage: Rc<RefCell<crate::storage::Storage>>,
+    pub events: EventPublisher,
     pub tab: TargetLifetime,
     pub loading: Option<crate::network::Loading>,
     pub base: Option<crate::network::Document>,

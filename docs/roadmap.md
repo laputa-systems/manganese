@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 met the build limits.** Vanadium `0d5e049` passed the same 28349 cases as `15aa6a6` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **H3 met the build limits.** Vanadium `6ae3dc6` passed the same 28349 cases as `0d5e049` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -39,7 +39,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `320f47a`, including the shared shaping and raster libraries. Filtered
+  `6ae3dc6`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, evaluate primitives
@@ -93,7 +93,10 @@ This is the single plan for this repository: all current and future work, and th
   replace HttpOnly entries.
   DevTools can edit first-party local storage across tabs. An explicit
   [private profile](development.md#native-browser) preserves it on
-  restart. Session storage and page script access remain open.
+  restart. The browser can now answer typed storage operations during
+  an active script turn. Finish the JavaScript binding and check the
+  same store through a real page, DevTools and a restart. Session
+  storage remains open.
   A private memory cache serves fresh GETs for documents, scripts,
   styles and XHR. It checks outgoing cookies and Vary, preserves
   response bodies and honors reload and DevTools cache controls.

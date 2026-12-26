@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::{fmt, io};
@@ -11,8 +12,10 @@ use devtools_endpoint::local_storage::{
 use profile_local_storage::{DomString, KeyOrder, ProfileStorage, StorageKey};
 use rustix::fs::{FlockOperation, flock};
 
-const AREA_UNITS: usize = 5 * 1024 * 1024;
-const AREA_KEYS: usize = 16384;
+use web_protocol::{StorageRequest, StorageResult};
+
+const AREA_UNITS: usize = web_protocol::MAX_STORAGE_BYTES / 2;
+const AREA_KEYS: usize = web_protocol::MAX_STORAGE_KEYS as usize;
 const SESSION_UNITS: usize = 32 * 1024 * 1024;
 const SESSION_KEYS: usize = 131072;
 const SESSION_AREAS: usize = 1024;
@@ -86,6 +89,23 @@ impl std::error::Error for OpenProfile {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
 }
 
+pub enum PageReply {
+    Length(u32),
+    Text(Option<Vec<u16>>),
+    Done(Option<Event>),
+}
+
+fn storage_failure(error: Error) -> StorageResult {
+    match error {
+        Error::Quota => StorageResult::Quota,
+        Error::Limit => StorageResult::Limit,
+        Error::Database(error) => {
+            eprintln!("manganese: local storage operation failed: {error}");
+            StorageResult::Internal
+        }
+    }
+}
+
 pub struct Storage {
     profile: Option<Profile>,
     areas: HashMap<StorageKey, Area>,
@@ -125,10 +145,40 @@ impl Storage {
         Ok(area)
     }
 
+    pub fn page(&mut self, origin: &str, request: StorageRequest, mut text: Vec<u16>) -> Result<PageReply, StorageResult> {
+        let mutation = match request {
+            StorageRequest::Set { key_bytes, .. } => {
+                let split = key_bytes as usize / 2;
+                if split > text.len() { return Err(StorageResult::Internal); }
+                let value = text.split_off(split);
+                Operation::Set { name: text, value }
+            }
+            StorageRequest::Remove { .. } => Operation::Remove { name: text },
+            StorageRequest::Clear => Operation::Clear,
+            StorageRequest::Key { index } => return self.with_area(origin, |_, _, area| {
+                Ok(PageReply::Text(area.order.keys().nth(index as usize).map(|k| k.0.clone())))
+            }).map_err(storage_failure),
+            StorageRequest::Get { .. } => return self.with_area(origin, |_, _, area| {
+                Ok(PageReply::Text(area.values.get(&DomString(text)).map(|v| v.0.clone())))
+            }).map_err(storage_failure),
+            StorageRequest::Length => return self.with_area(origin, |_, _, area| {
+                Ok(PageReply::Length(area.values.len() as u32))
+            }).map_err(storage_failure),
+        };
+        match self.execute(origin, &mutation).map_err(storage_failure)? {
+            Outcome::Mutation(event) => Ok(PageReply::Done(event)),
+            Outcome::Items(_) => Err(StorageResult::Internal),
+        }
+    }
+
     fn execute(&mut self, origin: &str, operation: &Operation) -> Result<Outcome, Error> {
+        self.with_area(origin, |storage, key, area| storage.apply(key, area, operation))
+    }
+
+    fn with_area<T>(&mut self, origin: &str, action: impl FnOnce(&mut Self, &StorageKey, &mut Area) -> Result<T, Error>) -> Result<T, Error> {
         let key = StorageKey::first_party_origin(origin).map_err(Error::Database)?;
         let mut area = self.load(&key)?;
-        let result = self.apply(&key, &mut area, operation);
+        let result = action(self, &key, &mut area);
         if !area.values.is_empty() { self.areas.insert(key, area); }
         result
     }
@@ -198,12 +248,12 @@ impl Storage {
         Ok(Outcome::Mutation(Some(event)))
     }
 
-    pub async fn serve(&mut self, requests: LocalStorageRequests) -> io::Result<()> {
+    pub async fn serve(storage: &RefCell<Self>, requests: LocalStorageRequests) -> io::Result<()> {
         while let Some(request) = requests.recv().await {
             let result = if !request.is_current() { Err(LocalStorageError::TargetGone) }
             else if !request.is_local() { Err(LocalStorageError::Unavailable) }
             else {
-                match self.execute(request.storage_origin(), request.operation()) {
+                match storage.borrow_mut().execute(request.storage_origin(), request.operation()) {
                     Ok(outcome) => Ok(outcome),
                     // Hydrogen acknowledges an over-quota CDP set without a mutation or event.
                     Err(Error::Quota) => Ok(Outcome::Mutation(None)),
@@ -226,6 +276,30 @@ mod tests {
     use super::*;
 
     const ORIGIN: &str = "https://storage.test";
+
+    #[test]
+    fn scripts_and_devtools_share_exact_key_and_value_units_within_one_origin() {
+        use StorageRequest::*;
+        let mut storage = Storage::open(None).unwrap();
+        let key = vec![0, 0xd800];
+        let set = Set { key_bytes: 4, value_bytes: 0 };
+        assert!(matches!(storage.page(ORIGIN, set, key.clone()),
+            Ok(PageReply::Done(Some(Event::Added { name, value }))) if name == key && value.is_empty()));
+        assert!(matches!(storage.page(ORIGIN, set, key.clone()), Ok(PageReply::Done(None))));
+        let get = Get { key_bytes: 4 };
+        assert!(matches!(storage.page(ORIGIN, get, key.clone()), Ok(PageReply::Text(Some(text))) if text.is_empty()));
+        assert!(matches!(storage.page("https://storage.test:8080", get, key.clone()), Ok(PageReply::Text(None))));
+        assert!(matches!(storage.page(ORIGIN, Length, Vec::new()), Ok(PageReply::Length(1))));
+        assert!(matches!(storage.page(ORIGIN, Key { index: 0 }, Vec::new()), Ok(PageReply::Text(Some(name))) if name == key));
+        assert!(matches!(storage.page(ORIGIN, Key { index: u32::MAX }, Vec::new()), Ok(PageReply::Text(None))));
+        assert!(matches!(storage.execute(ORIGIN, &Operation::GetItems), Ok(Outcome::Items(rows)) if rows == [(key.clone(), Vec::new())]));
+        storage.execute(ORIGIN, &Operation::Set { name: key.clone(), value: vec![0xdcfe] }).unwrap();
+        assert!(matches!(storage.page(ORIGIN, get, key.clone()), Ok(PageReply::Text(Some(value))) if value == [0xdcfe]));
+        assert!(matches!(storage.page(ORIGIN, Remove { key_bytes: 4 }, key),
+            Ok(PageReply::Done(Some(Event::Removed { .. })))));
+        assert!(matches!(storage.execute(ORIGIN, &Operation::GetItems), Ok(Outcome::Items(rows)) if rows.is_empty()));
+        assert!(matches!(storage.page(ORIGIN, Clear, Vec::new()), Ok(PageReply::Done(None))));
+    }
 
     #[test]
     fn replacements_reclaim_space_and_quota_preserves_the_old_value() {

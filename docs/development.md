@@ -109,7 +109,11 @@ After navigation to an HTTP or HTTPS page, use
 `removeDOMStorageItem` and `clear`. Use `DOMStorage.enable` for events.
 Only the current origin has access. A change is visible to all tabs
 with that origin. The browser rejects opaque origins and session storage.
-Page script access is still pending.
+The browser accepts storage messages only during the matching script
+turn and in order. It derives the origin from the final document URL.
+The turn allows 16,384 storage messages and 64 MiB of combined request
+and reply data. Sealed UTF-16 attachments keep lone surrogates and
+empty strings distinct from missing keys. The page binding is pending.
 
 The origin budget is 5,242,880 UTF-16 code units including keys and
 values, with up to 16,384 entries. The browser keeps at most 1,024

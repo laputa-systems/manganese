@@ -1,5 +1,6 @@
 mod inspector;
 
+use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -142,6 +143,7 @@ impl NavigationFailure {
 
 struct Browser {
     network: crate::network::Session,
+    storage: Rc<RefCell<crate::storage::Storage>>,
     requests: Rc<NavigationReceiver>,
     tabs: Vec<Tab>,
     events: EventPublisher,
@@ -166,6 +168,7 @@ impl Browser {
         };
         let mut target = crate::browser::Target {
             tab: command.target_lifetime(), browser: self.requests.clone(), base: None, loading: Some(loading),
+            storage: self.storage.clone(), events: self.events.clone(),
         };
         let mut observation = None;
         let requested = command.url();
@@ -294,7 +297,7 @@ impl Browser {
 }
 
 pub fn serve(port: u16, profile: Option<&std::path::Path>) -> io::Result<()> {
-    let mut storage = crate::storage::Storage::open(profile)?;
+    let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut config = launch::embedded_config();
     let product = format!("Manganese/{}", env!("CARGO_PKG_VERSION"));
@@ -307,7 +310,7 @@ pub fn serve(port: u16, profile: Option<&std::path::Path>) -> io::Result<()> {
     let registry = Registry::new(Box::new(RandomIds), None, vec![initial]);
     let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry)?;
     let browser = Browser {
-        network: crate::network::Session::new(),
+        network: crate::network::Session::new(), storage: storage.clone(),
         requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
         nodes: inspector::NodeIds::default(),
     };
@@ -316,9 +319,11 @@ pub fn serve(port: u16, profile: Option<&std::path::Path>) -> io::Result<()> {
     let local = endpoint.register_local_storage()?;
     let network = browser.network.clone();
     let controls = smol::future::or(network.serve(cookies), network.evict(cache));
-    let controls = smol::future::or(controls, storage.serve(local));
+    let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
     let result = smol::block_on(smol::future::or(browser.run(&endpoint), controls));
-    match (result, storage.close()) {
+    let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))
+        .and_then(|cell| cell.into_inner().close());
+    match (result, closed) {
         (Ok(()), closed) => closed,
         (Err(error), closed) => {
             if let Err(secondary) = closed {

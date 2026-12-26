@@ -477,7 +477,7 @@ impl std::fmt::Debug for Endpoint {
     }
 }
 
-/// A non-owning handle that publishes Network events to attached target sessions.
+/// A non-owning handle that publishes browser events to attached target sessions.
 #[derive(Clone)]
 pub struct EventPublisher(Weak<Handler>);
 
@@ -584,6 +584,12 @@ impl std::fmt::Debug for EventPublisher {
 }
 
 impl EventPublisher {
+    /// Publish a committed script mutation to enabled DOMStorage sessions
+    /// whose current document matches the browser-derived first-party origin.
+    pub fn publish_local_storage(&self, origin: &str, event: &crate::local_storage::LocalStorageEvent) {
+        if let Some(handler) = self.0.upgrade() { handler.publish_local_storage(origin, event); }
+    }
+
     /// Select the last attached active session with an identity override.
     /// A proposed command participates only for its own session, before
     /// acknowledgement. With no proposal this observes committed state.

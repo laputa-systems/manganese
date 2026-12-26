@@ -65,7 +65,7 @@ fn failure(error: Error) -> Failure {
         Error::Unsupported(_) => Failure::Unsupported,
         Error::Unavailable(_) => Failure::Resource,
         Error::Interrupted => Failure::Interrupted,
-        Error::Failed(_) => Failure::Internal,
+        Error::Failed(_) | Error::CookieHost => Failure::Internal,
     }
 }
 
