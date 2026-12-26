@@ -270,7 +270,7 @@ pub fn serve(port: u16) -> io::Result<()> {
     let mut config = launch::embedded_config();
     let product = format!("Manganese/{}", env!("CARGO_PKG_VERSION"));
     config.identity = Identity {
-        protocol_version: "1.3".into(), user_agent: product.clone(), product,
+        protocol_version: "1.3".into(), user_agent: launch::HEADLESS_USER_AGENT.into(), product,
         revision: option_env!("MANGANESE_REVISION").unwrap_or("unversioned").into(),
         js_version: "Vanadium".into(),
     };

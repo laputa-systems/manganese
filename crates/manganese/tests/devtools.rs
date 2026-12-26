@@ -165,7 +165,8 @@ fn document_scripts_run_before_parser_tokens_and_reload_scripts_are_transient() 
     let mut client = Client::open();
     let session = &client.initial();
     for (index, source) in [
-        "var order = document.body===null && document.documentElement===null ? 'start':'current';queueMicrotask(()=>order+='P');({})",
+        "var firstAgent=navigator.userAgent;var order = document.body===null && document.documentElement===null ? 'start':'current';\
+            queueMicrotask(()=>order+='P');({})",
         "order+='B'; throw 3",
         "order+='C'; document",
     ].iter().enumerate() {
@@ -176,6 +177,7 @@ fn document_scripts_run_before_parser_tokens_and_reload_scripts_are_transient() 
     let nav = client.call(session, "Page.navigate", json!({"url":"data:text/html,<body><script>order+='I'</script>"}));
     assert!(nav["loaderId"].is_string(), "{nav}");
     assert_eq!(client.eval(session, "order")["value"], "startPBCI");
+    assert_eq!(client.eval(session, "firstAgent")["value"], devtools_endpoint::launch::HEADLESS_USER_AGENT);
     client.call(session, REMOVE, json!({"identifier":"2"}));
     assert!(client.request(session, REMOVE, json!({"identifier":"2"}))["error"].is_object());
     client.call(session, "Page.reload", json!({"scriptToEvaluateOnLoad":"order+='R'"}));
@@ -259,6 +261,12 @@ fn page_identity_jobs_and_primitives_survive_across_commands() {
     assert_eq!(version["jsVersion"], "Vanadium");
     assert_eq!(version["product"], concat!("Manganese/", env!("CARGO_PKG_VERSION")));
     let session = &client.initial();
+    assert_eq!(version["userAgent"], devtools_endpoint::launch::HEADLESS_USER_AGENT);
+    assert_eq!(client.eval(session, "navigator.userAgent")["value"], version["userAgent"]);
+    assert_eq!(client.eval(session, concat!(
+        "navigator===window.navigator && navigator.platform==='Linux x86_64' && navigator.language==='en-US' && ",
+        "navigator.languages.length===2 && navigator.languages[0]==='en-US' && navigator.languages[1]==='en'"
+    ))["value"], true);
     client.call(session, "Runtime.enable", json!({}));
     let context = client.events.iter().find(|e| e["method"] == "Runtime.executionContextCreated").unwrap();
     let initial_id = context["params"]["context"]["id"].clone();

@@ -110,6 +110,12 @@ title or, when empty, the URL. The endpoint installs the renderer,
 title, history and loader under the same lock. A late load event for a
 replaced loader has no effect.
 
+The browser product is Manganese and the JavaScript engine is Vanadium.
+`Browser.getVersion` reports the same default Linux headless user agent
+as the HTTP workers. The page sees this value in `navigator.userAgent`
+from the first document-start script. Its platform is `Linux x86_64`
+and its preferred languages are `en-US` and `en`.
+
 `Page.addScriptToEvaluateOnNewDocument` accepts a main-world source.
 Set `runImmediately` to run it on the current document too. The
 attachment owns the returned identifier. Pass it to

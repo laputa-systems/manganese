@@ -147,7 +147,10 @@ pub fn run() -> io::Result<()> {
                 let mut resources = Resources { socket: &socket, id, serial: NonZeroU32::MIN };
                 let scripts = std::mem::take(&mut preloads);
                 let sources: Vec<_> = scripts.iter().map(Vec::as_slice).collect();
-                let result = Page::load_with_scripts(&cx, &path, &html, &mut resources, &sources).and_then(|next| {
+                let identity = web_page::NavigatorIdentity::new(
+                    devtools_endpoint::launch::HEADLESS_USER_AGENT, "Linux x86_64", &["en-US", "en"],
+                ).expect("valid headless identity");
+                let result = Page::load_with_identity(&cx, &path, &html, &mut resources, &sources, identity).and_then(|next| {
                     let dom = next.serialize()?;
                     if dom.len() > web_protocol::MAX_DOM { return Err(Error::Limit); }
                     page = Some(next);
