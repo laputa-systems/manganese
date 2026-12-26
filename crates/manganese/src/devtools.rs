@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use devtools_endpoint::cdp::Identity;
 use devtools_endpoint::endpoint::{
-    CommittedDocument, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationResult,
+    CommittedDocument, Endpoint, EventPublisher, MAX_ACTIVE_SUBRESOURCES, NavigationCommand, NavigationReceiver, NavigationResult,
     PageCommand, RendererClient, RendererCommand, monotonic_timestamp,
 };
 use devtools_endpoint::handler::Session;
@@ -29,7 +29,7 @@ const DEFAULT_HEIGHT: u32 = 600;
 
 struct Tab {
     page: Page,
-    pending: Option<Pending>,
+    pending: Vec<Pending>,
     frame: String,
     loader: String,
     document: CommittedDocument,
@@ -49,35 +49,34 @@ struct Pending {
 }
 
 impl Tab {
-    fn start_request(&mut self, events: &EventPublisher) -> io::Result<()> {
+    fn poll_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
         if self.document.is_closed() { return Ok(()); }
-        if let Some(active) = &self.pending {
-            let serial = active.serial;
-            match self.page.request_state(serial)? {
-                web_protocol::RequestState::Live => return Ok(()),
-                web_protocol::RequestState::Aborted => {
-                    self.pending = None;
-                    self.page.complete_request(serial, Err(io::ErrorKind::ConnectionAborted.into()))?;
-                }
+        for slot in (0..self.pending.len()).rev() {
+            let serial = self.pending[slot].serial;
+            if self.page.request_state(serial)? == web_protocol::RequestState::Aborted {
+                self.pending.remove(slot);
+                self.page.complete_request(serial, Err(io::ErrorKind::ConnectionAborted.into()))?;
             }
         }
-        let Some((serial, reference)) = self.page.take_request()? else { return Ok(()); };
-        let transfer = crate::network::xhr(events.clone(), self.frame.clone(), self.loader.clone(),
-            self.page.network_document().cloned(), reference);
-        self.pending = Some(Pending { serial, transfer: Box::pin(transfer) });
+        while self.pending.len() < MAX_ACTIVE_SUBRESOURCES {
+            let Some((serial, reference)) = self.page.take_request()? else { break; };
+            let transfer = crate::network::xhr(events.clone(), self.frame.clone(), self.loader.clone(),
+                self.page.network_document().cloned(), reference);
+            self.pending.push(Pending { serial, transfer: Box::pin(transfer) });
+        }
         Ok(())
     }
 
-    fn complete(&mut self, result: io::Result<crate::network::Load>, events: &EventPublisher) -> io::Result<()> {
-        let pending = self.pending.take().expect("only an active request can complete");
+    fn complete(&mut self, slot: usize, result: io::Result<crate::network::Load>, events: &EventPublisher) -> io::Result<()> {
+        let pending = self.pending.remove(slot);
         if self.document.is_closed() { return Ok(()); }
         self.page.complete_request(pending.serial, result)?;
-        self.start_request(events)
+        self.poll_requests(events)
     }
 }
 
 enum Event {
-    Response(usize, io::Result<crate::network::Load>),
+    Response { tab: usize, slot: usize, result: io::Result<crate::network::Load> },
     Page(Option<PageCommand>),
     Inspect(usize, Option<RendererCommand>),
     Checkpoint,
@@ -88,9 +87,10 @@ async fn next(requests: &NavigationReceiver, tabs: &mut [Tab]) -> Event {
         for (index, tab) in tabs.iter_mut().enumerate() {
             if let Some(document) = tab.page.network_document() { document.expire_idle_connection(); }
             if tab.document.is_closed() { return Poll::Ready(Event::Inspect(index, None)); }
-            if let Some(pending) = &mut tab.pending
-                && let Poll::Ready(result) = pending.transfer.as_mut().poll(cx) {
-                return Poll::Ready(Event::Response(index, result));
+            for (slot, pending) in tab.pending.iter_mut().enumerate() {
+                if let Poll::Ready(result) = pending.transfer.as_mut().poll(cx) {
+                    return Poll::Ready(Event::Response { tab: index, slot, result });
+                }
             }
             if let Poll::Ready(command) = tab.commands.as_mut().poll_next(cx) {
                 return Poll::Ready(Event::Inspect(index, command));
@@ -176,7 +176,7 @@ impl Browser {
         page.committed();
         observation.into_iter().for_each(crate::network::Navigation::commit);
         let mut tab = Tab {
-            frame: frame.to_owned(), loader: loader.clone(), page, document, pending: None,
+            frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(),
             commands: Box::pin(recv), context, exception_id: 0, unique: RandomIds.target_id(), runtime: Vec::new(),
             width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, dom: inspector::Dom::new(self.nodes.clone()),
         };
@@ -198,7 +198,7 @@ impl Browser {
         if !self.events.publish_loaded(frame, &loader, [ready, monotonic_timestamp()]) {
             return Err(NavigationFailure::Stopped);
         }
-        if let Err(error) = tab.start_request(&self.events) {
+        if let Err(error) = tab.poll_requests(&self.events) {
             eprintln!("manganese: failed to read requests from the new page: {error}");
         }
         self.tabs.push(tab);
@@ -244,8 +244,8 @@ impl Browser {
                         eprintln!("manganese: navigation failed: {reason}");
                     }
                 }
-                Event::Response(index, result) => {
-                    if let Err(error) = self.tabs[index].complete(result, &self.events) {
+                Event::Response { tab: index, slot, result } => {
+                    if let Err(error) = self.tabs[index].complete(slot, result, &self.events) {
                         eprintln!("manganese: failed to deliver a response: {error}");
                     }
                     self.tabs.rotate_left(index + 1);

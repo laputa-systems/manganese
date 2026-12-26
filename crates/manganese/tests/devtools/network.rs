@@ -726,3 +726,64 @@ fn xhr_reopening_a_partial_transfer_discards_headers_and_body() {
     assert!(!client.events.iter().any(|e| e["method"] == "Network.requestServedFromCache"));
     client.close();
 }
+
+#[test]
+fn overlapping_xhr_completes_by_serial_and_cancels_only_aborted_transfers() {
+    use std::collections::BTreeMap;
+
+    let listener = server();
+    let mut client = Client::open();
+    let session = &client.initial();
+    client.call(session, "Network.enable", json!({}));
+    let body = concat!("<script>var state='', requests=[];",
+        "function send(name){var x=new XMLHttpRequest();requests.push(x);x.open('GET','/'+name);",
+        "x.onabort=function(){state+='abort'+name+';'};",
+        "x.onload=function(){state+=name+':'+this.responseText+';';",
+        "if(name==='b'){requests[0].abort();send('f')}};x.send()}",
+        "send('a');send('b');send('c');send('d');send('e')</script>");
+    local_page(&mut client, session, &listener, body);
+    let mut sockets = BTreeMap::new();
+    let accept_next = |sockets: &mut BTreeMap<String, TcpStream>| {
+        let (socket, headers) = request(&listener);
+        let path = headers.split_ascii_whitespace().nth(1).unwrap();
+        assert!(sockets.insert(path.into(), socket).is_none(), "{headers}");
+    };
+    for _ in 0..4 { accept_next(&mut sockets); }
+    assert_eq!(sockets.keys().map(String::as_str).collect::<Vec<_>>(), ["/a", "/b", "/c", "/d"]);
+    assert_eq!(client.eval(session, "state")["value"], "");
+    assert_eq!(client.events.iter().filter(|event|
+        event["method"] == "Network.requestWillBeSent" && event["params"]["type"] == "XHR"
+    ).count(), 4);
+    let text = "200 OK\r\nContent-Type: text/plain";
+    reply(sockets.remove("/b").unwrap(), text, "two");
+    wait_for_state(&mut client, session, "b:two;aborta;");
+    assert_eq!(sockets.remove("/a").unwrap().read(&mut [0]).unwrap(), 0);
+    for _ in 0..2 { accept_next(&mut sockets); }
+    let mut state = "b:two;aborta;".to_owned();
+    for (name, body) in [("f", "six"), ("c", "three"), ("e", "five")] {
+        reply(sockets.remove(&format!("/{name}")).unwrap(), text, body);
+        state.push_str(&format!("{name}:{body};"));
+        wait_for_state(&mut client, session, &state);
+    }
+    let sent: BTreeMap<_, _> = client.events.iter().filter(|event|
+        event["method"] == "Network.requestWillBeSent" && event["params"]["type"] == "XHR"
+    ).map(|event| {
+        let path = event["params"]["request"]["url"].as_str().unwrap().rsplit('/').next().unwrap();
+        (path.to_owned(), event["params"]["requestId"].clone())
+    }).collect();
+    assert_eq!(sent.len(), 6);
+    for (name, expected) in [("b", "two"), ("f", "six"), ("e", "five"), ("c", "three")] {
+        let result = client.call(session, "Network.getResponseBody", json!({"requestId":sent[name]}));
+        assert_eq!(result["body"], expected);
+    }
+    assert!(client.events.iter().any(|event|
+        event["method"] == "Network.loadingFailed" && event["params"]["requestId"] == sent["a"]
+            && event["params"]["canceled"] == true
+    ));
+    client.eval(session, "send('g')");
+    accept_next(&mut sockets);
+    client.call(session, "Page.navigate", json!({"url":"about:blank#fresh"}));
+    for path in ["/d", "/g"] { assert_eq!(sockets.remove(path).unwrap().read(&mut [0]).unwrap(), 0); }
+    assert_eq!(client.eval(session, "typeof requests")["value"], "undefined");
+    client.close();
+}

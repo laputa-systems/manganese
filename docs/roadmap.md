@@ -47,8 +47,9 @@ This is the single plan for this repository: all current and future work, and th
   paused requests and stalled parser reads without replacing the
   current document. The filtered worker decodes
   gzip, deflate, Brotli and Zstandard. Asynchronous same-origin XHR
-  GETs return UTF-8 text to page scripts. DevTools can inspect the
-  pending page and retrieve both response bodies. It can inspect a
+  GETs return UTF-8 text to page scripts. Up to four transfers can
+  overlap in one tab and finish out of order. DevTools can inspect the
+  pending page and retrieve each response body. It can inspect a
   3000-level live DOM, query scoped selectors and retrieve attributes
   and HTML. The page reports node and listener counts and JavaScript
   heap usage. DevTools can request collection between script turns.

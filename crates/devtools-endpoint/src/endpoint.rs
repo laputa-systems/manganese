@@ -27,6 +27,9 @@ pub use crate::lifecycle::timestamp as monotonic_timestamp;
 
 const READ_LIMIT: usize = 256 * 1024;
 const NAVIGATION_CAPACITY: usize = 32;
+
+/// Concurrent subresource streams retained per target in addition to a pending navigation.
+pub const MAX_ACTIVE_SUBRESOURCES: usize = 4;
 pub(crate) const RENDERER_CAPACITY: usize = 32;
 const CONNECTION_CAPACITY: usize = 128;
 
@@ -691,7 +694,8 @@ impl EventPublisher {
 
     /// Observe a request on the current document. A request ID must be unique
     /// within the target and distinct from its loader for a subresource.
-    /// One subresource may be active while the next document is loading.
+    /// A pending navigation can overlap up to [`MAX_ACTIVE_SUBRESOURCES`]
+    /// subresources. Starting another evicts the oldest outstanding stream.
     ///
     /// # Errors
     /// Returns [io::ErrorKind::InvalidInput] for a document request ID.

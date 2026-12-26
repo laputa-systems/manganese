@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -122,7 +123,7 @@ pub fn run() -> io::Result<()> {
         .map_err(|_| io::Error::other("invalid default font"))?;
     let mut page: Option<Page<'_>> = None;
     let mut last = 0;
-    let mut pending = None;
+    let mut pending = BTreeMap::new();
     let mut preloads = Vec::new();
     let mut remaining = web_protocol::MAX_SCRIPT;
     loop {
@@ -180,12 +181,15 @@ pub fn run() -> io::Result<()> {
             }
             ToPage::TakeRequest { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-                if pending.is_some() { return Err(io::ErrorKind::InvalidData.into()); }
+                if pending.len() >= devtools_endpoint::endpoint::MAX_ACTIVE_SUBRESOURCES {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 match page.take_request() {
                     Ok(Some(request)) => {
                         let message = FromPage::Request { id, serial: request.serial, reference: request.reference };
+                        if pending.contains_key(&request.serial) { return Err(io::ErrorKind::InvalidData.into()); }
                         packet::reply(&socket, &message, None)?;
-                        pending = Some(message);
+                        pending.insert(request.serial, message);
                         continue;
                     }
                     Ok(None) => {
@@ -197,7 +201,7 @@ pub fn run() -> io::Result<()> {
             }
             ToPage::CheckRequest { serial, .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-                if !matches!(&pending, Some(FromPage::Request { serial: taken, .. }) if *taken == serial) {
+                if !pending.contains_key(&serial) {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 match page.request_state(serial) {
@@ -210,7 +214,7 @@ pub fn run() -> io::Result<()> {
             }
             ToPage::Response { serial, .. } | ToPage::NetworkError { serial, .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-                let queued = pending.take().ok_or(io::ErrorKind::InvalidData)?;
+                let queued = pending.remove(&serial).ok_or(io::ErrorKind::InvalidData)?;
                 request.validate_completion(&queued).map_err(|_| io::ErrorKind::InvalidData)?;
                 let response = if let ToPage::Response { status, .. } = request {
                     let body = data.as_deref().ok_or(io::ErrorKind::InvalidData)?;

@@ -299,21 +299,23 @@ An attached tab can issue asynchronous `XMLHttpRequest` GETs for UTF-8
 text. The browser resolves the URL and requires the document origin on
 every hop. HTTP errors such as 404 reach `onload` with their status.
 A failed transfer invokes `onerror` with status zero. Other commands can
-inspect the page during the transfer. Each tab starts one transfer at a
-time. After a script turn, the browser checks the serial of any
-outstanding request with the page. If the script called `abort()` or
+inspect the page during the transfer. Each tab runs up to four transfers
+at once. It starts them in issue order and matches each completion by
+serial. The page keeps the remaining requests queued. After a script
+turn, the browser checks each outstanding serial with the page.
+If the script called `abort()` or
 reopened it, the browser drops the transfer, releases the matching page
 slot and can start the next request immediately. DevTools reports
 `Network.loadingFailed` with `canceled` for an interrupted transfer.
 The browser discards partial responses before applying cookies or
-cache changes. Replacing or closing the tab also cancels the transfer
-and reaps its worker. A one-shot command rejects a
+cache changes. Replacing or closing the tab cancels all outstanding
+transfers and reaps their workers. A one-shot command rejects a
 page that still has a pending request.
 
 Use `Network.enable` for document and XHR events and `Network.getResponseBody`
 with the corresponding request ID after `Network.loadingFinished`.
 Each attached Network session retains completed response bodies for
-its current loader and separates the active subresource stream from a
+its current loader and separates up to four subresource streams from a
 pending navigation. A successful commit drops older loaders. The last
 4096 completed request IDs distinguish evicted bodies from unknown
 requests. Per-resource and total buffer limits apply to stored bodies,
@@ -405,7 +407,8 @@ reports `h2` for that protocol. See [HTTP/2 message framing](https://www.rfc-edi
 Each document can keep one idle HTTP/2 connection for the same HTTPS
 authority, including the port. Redirects, scripts, styles and XHR
 use the same browser checks on each request. The browser takes the
-connection out of the document while the request is pending. Dropping
+connection out of the document while the request is pending. Overlapping
+transfers use separate workers and sockets. Dropping
 the transfer reaps its worker. The worker checks the authority again
 and accepts only sequential requests. MN6 numbers both directions from
 1 through 32. The browser closes idle connections after 20 seconds

@@ -297,7 +297,7 @@ impl Tab {
         let mut poll_requests = false;
         let id = request.id;
         let result = self.handle(&request, &mut poll_requests);
-        let follow_up = if poll_requests { self.start_request(events) } else { Ok(()) };
+        let follow_up = if poll_requests { self.poll_requests(events) } else { Ok(()) };
         match result {
             Ok(value) => request.respond(format!(r#"{{"id":{id},"result":{value}}}"#).as_bytes()),
             Err(error) => {

@@ -190,7 +190,7 @@ impl<'a> Navigation<'a> {
 
     pub(super) fn failed(&mut self, error: &io::Error) {
         let Some(capture) = self.capture.take() else { return; };
-        capture.fail();
+        if self.xhr.is_some() { capture.discard(); } else { capture.fail(); }
         let canceled = matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted);
         let message = if canceled { "net::ERR_ABORTED".into() } else { error.to_string() };
         self.publish("loadingFailed", &format!(

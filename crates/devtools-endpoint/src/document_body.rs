@@ -61,10 +61,17 @@ impl NetworkSession {
     }
 
     pub(crate) fn start(&mut self, id: &str, loader: &str, progress: Arc<Mutex<StreamProgress>>) {
-        // One pending navigation may overlap one active request from the
-        // current page. A failed stream stays readable until its replacement.
-        if id == loader { self.pending_commit = Arc::downgrade(&progress); }
-        self.streams.retain(|stream| (stream.id == stream.loader) != (id == loader) && stream.id != id);
+        if id == loader {
+            self.pending_commit = Arc::downgrade(&progress);
+            self.streams.retain(|stream| stream.id != stream.loader && stream.id != id);
+        } else {
+            self.streams.retain(|stream| stream.id != id);
+            let resources = self.streams.iter().filter(|stream| stream.id != stream.loader).count();
+            if resources >= crate::endpoint::MAX_ACTIVE_SUBRESOURCES
+                && let Some(oldest) = self.streams.iter().position(|stream| stream.id != stream.loader) {
+                self.streams.remove(oldest);
+            }
+        }
         self.completed.retain(|entry| entry.id != id);
         self.streams.push(StreamSession {
             id: id.to_owned(), loader: loader.to_owned(), progress, active: false, evicted: false,
@@ -131,7 +138,7 @@ impl NetworkSession {
     pub(crate) fn finish(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>,
         bytes: &[u8], make_body: impl FnOnce() -> Arc<Body>) {
         let Some(index) = self.streams.iter().position(|s| s.id == id && Arc::ptr_eq(&s.progress, progress)) else { return; };
-        let stream = self.streams.swap_remove(index);
+        let stream = self.streams.remove(index);
         let body = (!stream.evicted && bytes.len() <= self.limit).then(make_body);
         let size = body.as_ref().map_or(0, |body| body.storage_size());
         if self.completed.len() == MAX_RETAINED_REQUESTS { self.completed.pop_front(); }
@@ -218,4 +225,30 @@ fn retained_ids_distinguish_eviction_from_expired_history() {
     assert!(matches!(network.get("1"), Err(EVICTED)));
     assert!(matches!(network.get("4095"), Err(EVICTED)));
     assert!(matches!(&*network.get("4096").unwrap(), Body::Text(text) if text == "a"));
+}
+
+#[test]
+fn subresource_limit_evicts_in_start_order_and_preserves_a_pending_document() {
+    let mut network = NetworkSession::new(None, None);
+    let start = |network: &mut NetworkSession, id: &str, loader: &str| {
+        let progress = Arc::new(Mutex::new(StreamProgress::new()));
+        network.start(id, loader, Arc::clone(&progress));
+        progress
+    };
+    let first = start(&mut network, "a", "old");
+    let next = start(&mut network, "next", "next");
+    let second = start(&mut network, "b", "old");
+    for id in ["c", "d"] { start(&mut network, id, "old"); }
+    network.finish("b", &second, b"ok", || Arc::new(Body::Text("ok".into())));
+    start(&mut network, "e", "old");
+    assert!(network.stream_progress("a").is_ok());
+    start(&mut network, "f", "old");
+    network.finish("a", &first, b"late", || Arc::new(Body::Text("late".into())));
+    assert!(matches!(network.get("a"), Err(UNKNOWN)));
+    assert!(network.get("b").is_ok());
+    for id in ["c", "d", "e", "f", "next"] { assert!(network.stream_progress(id).is_ok(), "{id}"); }
+    network.commit("next", &next);
+    assert!(network.stream_progress("next").is_ok());
+    assert!(matches!(network.get("b"), Err(UNKNOWN)));
+    for id in ["c", "d", "e", "f"] { assert!(matches!(network.stream_progress(id), Err(STREAM_UNKNOWN))); }
 }
