@@ -82,6 +82,33 @@ fn hit_testing_uses_the_requested_css_pixel_and_the_deepest_visible_block() {
 }
 
 #[test]
+fn an_unknown_element_restyles_a_nested_mix_from_its_parent() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    navigate(&mut client, tab, concat!(
+        "<style>body{margin:0;color:green}x-tile{display:none} ",
+        "@supports (background:color-mix(in srgb,red,blue)) { ",
+        "x-tile.show{display:block;width:47px;height:23px;",
+        "background:color-mix(in srgb,color-mix(in srgb,currentColor,red),red)} } ",
+        ".change{color:blue}</style><x-tile></x-tile>",
+    ));
+    let tile = select(&mut client, tab, "x-tile");
+    for (expr, visible, color) in [
+        ("1", false, [255; 4]),
+        ("document.querySelector('x-tile').className='show'", true, [191,32,0,255]),
+        ("document.body.className='change'", true, [191,0,64,255]),
+        ("document.querySelector('x-tile').className=''", false, [255; 4]),
+    ] {
+        client.eval(tab, expr);
+        let quads = client.call(tab, "DOM.getContentQuads", json!({"nodeId":tile}));
+        assert_eq!(quads["quads"], if visible { json!([[0,0,47,0,47,23,0,23]]) } else { json!([]) });
+        super::check_pixels(&mut client, tab, (800, 600), |x, y|
+            if x < 47 && y < 23 { color } else { [255; 4] });
+    }
+    client.close();
+}
+
+#[test]
 fn hidden_elements_have_no_quads_and_zero_width_elements_still_have_boxes() {
     let mut client = Client::open();
     let session = &client.initial();

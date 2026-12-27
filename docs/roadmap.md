@@ -17,13 +17,14 @@ This is the single plan for this repository: all current and future work, and th
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
   requirements and 356 observations. Both targets are installed in
-  Vanadium. At `8c4ab60` the [development contracts](https://github.com/laputa-systems/vanadium/blob/8c4ab60b1a0358e1121b2ebd6ac44b4f1c16a004/conformance/web-contracts.tsv)
-  protect 173 reference pairs on every landing. All passed. The
-  full canary kept the same 173 of 177296 as `1a1bd0b`. No area
+  Vanadium. At `3affd3d` the [development contracts](https://github.com/laputa-systems/vanadium/blob/3affd3d079826ffd4dc787cce6aced72da12b0dc/conformance/web-contracts.tsv)
+  protect 178 reference pairs on every landing. All passed. The
+  full canary at `57dd52e` kept all 173 passes from `8c4ab60` and gained
+  five CSS Box pairs. That brings the total to 178 of 177296. No area
   passed all applicable cases. Across 30 equally weighted areas,
-  the mean was 2.49%. The paint control passed. The script control
+  the mean rose from 2.49% to 3.53%. The paint control passed. The script control
   failed. All 1699 scripted documents still need more JavaScript,
-  including async functions. Qualification rejects 28 areas without
+  including async functions. Qualification rejects 27 areas without
   contracts and five open units. Passing the development set alone
   can no longer close an area.
 
@@ -59,7 +60,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `e0851ea`, including the shared shaping and raster libraries. Filtered
+  `3affd3d`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, return primitives
@@ -129,6 +130,9 @@ This is the single plan for this repository: all current and future work, and th
   Full PNG captures use the measured document extent without changing
   the scroll position or the layout viewport. The inline line breaker
   now accounts for a single 1/64 CSS pixel of rounding at the edge.
+  Unknown tags use normal inline flow by default. A live change to
+  inherited color updates nested sRGB mixes on a visible block. Check
+  rounding when a mix itself supplies the inherited foreground.
   Inspector quads follow individual text nodes, wrapped lines and
   hard breaks across scrolling and text edits. The document box
   remains fixed. Check ink overhangs, collapsed text and break boxes
