@@ -1,6 +1,6 @@
 # LibJS against Vanadium's JavaScript corpus
 
-The [text module loader](#text-modules) raised the result to 92,990.
+The [adapted static shell](#dataview-bounds) passed all 93,004 admitted cases twice.
 At [Ladybird 1f8ec02](../wpt/ladybird.rev), the original interpreter passed
 92,983 of the 93,004 admitted cases. Keep this result separate from
 the browser and Vanadium's protected pass ledger.
@@ -208,8 +208,8 @@ and the dynamic donor log using `cmp` for the exact diagnostics.
 
 ## Text modules
 
-The [static page build](../engine-page/README.md#static-browser)
-now applies [this patch](text-imports.patch) to the shared VM.
+The [static page build at 07588e6f](https://github.com/laputa-systems/manganese/tree/07588e6f/oracle/harness/engine-page)
+applies [this patch](text-imports.patch) to the shared VM.
 The shell's file loader constructs a synthetic text module from
 the source. Its cache distinguishes the requested type as well as
 the resolved filename. An entry script may import its own source as
@@ -236,4 +236,40 @@ out="$VANADIUM/.work/tmp"
 agent-admit --memory-max 256M --wait 30m -- cpu-slot run --cpus 1 -- \
     sh oracle/harness/engine-js/compare.sh --text-modules \
     "$out/control.log" "$out/reduced.log" "$out/text.log" "$out/repeat-text.log"
+```
+
+## DataView bounds
+
+The [static browser](../engine-page/README.md#static-browser)
+and its shell now share the [getter implementation](view-extents.patch)
+for this target. [ECMAScript 2026 §§25.3.4.2 and 25.3.4.3](https://262.ecma-international.org/17.0/index.html#sec-get-dataview.prototype.bytelength)
+and [the pinned V8 builtins](https://github.com/v8/v8/blob/c9b3cfcab30ace06c21f9b48a0f0a34805e81e9d/src/builtins/data-view.tq#L97-L140)
+throw a TypeError for both getters when the view is out of bounds.
+The [later draft](https://tc39.es/ecma262/multipage/structured-data.html#sec-get-dataview.prototype.bytelength)
+returns zero. Keep the original donor control on that behavior.
+Revisit this choice when updating the product and suite pins.
+
+The native lookup helper declines an invalid view. The ordinary
+getter turns that result into the same exception used by DataView
+accesses. No empty sentinel reaches JavaScript. Both JITs remain
+absent. The shell and the browser's `runtime` journey run the
+[same source](view-extents.js) against fixed and tracking views.
+It checks a valid zero-length view at a nonzero offset, shrink,
+regrowth, transfer, buffer identity and typed array behavior. The
+previous shell and page both failed this check.
+
+Two shell runs passed all 93,004 admitted cases with the pinned
+grader, without changing any case, helper, mode or expectation.
+This result excludes mjsunit, the rest of test262 and web tests.
+It does not update Vanadium's protected control ledger.
+
+Follow the [page-linked shell instructions](../engine-page/README.md#collector-and-page-lifetime)
+in the grader subshell. Use `grade 4 "$DONOR" views-a` and
+`grade 4 "$DONOR" views-b`, then compare both complete reports.
+
+```sh
+out="$VANADIUM/.work/tmp"
+agent-admit --memory-max 384M --wait 30m -- cpu-slot run --cpus 1 -- \
+    sh oracle/harness/engine-js/compare.sh --complete \
+    "$out/control.log" "$out/views-a.log" "$out/views-b.log"
 ```

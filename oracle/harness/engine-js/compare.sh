@@ -9,7 +9,8 @@ if [ "${1:-}" = --text-modules ]; then
     profile=text
     test "$#" = 4 || { echo 'usage: compare.sh --text-modules CONTROL BASELINE DONOR REPEAT' >&2; exit 2; }
 else
-    test "$#" = 3 || { echo 'usage: compare.sh CONTROL DONOR REPEAT' >&2; exit 2; }
+    if [ "${1:-}" = --complete ]; then shift; profile=complete; fi
+    test "$#" = 3 || { echo 'usage: compare.sh [--complete] CONTROL DONOR REPEAT' >&2; exit 2; }
 fi
 . oracle/harness/wpt/linux/jobs.sh
 wpt_stage=$(mktemp -d "${TMPDIR:?set checkout TMPDIR}/libjs-ids.XXXXXXXX")
@@ -44,5 +45,5 @@ if [ -s "$work/lost.ids" ]; then
     exit 1
 fi
 comm -23 "$work/control.sorted" "$work/donor.sorted" > "$work/gained.ids"
-printf 'No control passes lost. Gained %s passes. Repeated nonpasses follow.\n' "$(wc -l < "$work/gained.ids")"
+printf 'No control passes lost. Gained %s passes.\n' "$(wc -l < "$work/gained.ids")"
 cat "$work/donor.sorted"

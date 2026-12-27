@@ -27,6 +27,9 @@ from cdp import CdpError
 from resources_linux import prepare_loopback
 
 
+VIEW_EXTENTS = Path(__file__).resolve().parents[1] / 'engine-js' / 'view-extents.js'
+
+
 class Case(StrEnum):
     UNICODE = 'unicode'
     ASCII = 'ascii'
@@ -552,6 +555,10 @@ def runtime(client: capture.Cdp) -> None:
         if result != 'child|Order|true|true|false|42000' or not requests.empty():
             raise ValueError(f'unexpected detached document, random values or Wasm result {result!r}')
         print('script and module', result, flush=True)
+        extent = text(client, page, VIEW_EXTENTS.read_text(encoding='utf-8'))
+        if extent != 'view extents checked':
+            raise ValueError(f'wrong DataView result {extent!r}')
+        print(extent, flush=True)
 
 
 def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
@@ -852,7 +859,7 @@ Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a she
 A second Ctrl-C forces exit. Restart from the beginning.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), Path(__file__).with_name('order.html'), Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
+    modules = (Path(__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
                local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'

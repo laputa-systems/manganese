@@ -33,9 +33,9 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,567,712 byte file with embedded fonts. All seventeen browser journeys,
+  165,469,904 byte file with embedded fonts. All seventeen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 129,204,224 charged
+  pending request passed. The pool peaked at 132,894,720 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
@@ -95,9 +95,12 @@ This is the single plan for this repository: all current and future work, and th
   serialization, render scheduling and token cleanup changed. Keep
   the current pin. The [shell loader](../oracle/harness/engine-js/README.md#text-modules)
   now distinguishes JavaScript, JSON and text at the same path.
-  Both runs passed 92,990 of 93,004 cases. All seven text imports
-  passed. Compare the remaining 14 DataView cases with the pinned
-  V8 and the published standard.
+  That fixed seven cases. Matching [DataView bounds](../oracle/harness/engine-js/README.md#dataview-bounds)
+  to published ECMAScript 2026 and the pinned V8 fixed the final 14.
+  The static shell linked with the page inputs passed all 93,004
+  admitted test262 cases twice. A confined page passed the shared
+  view tests. This leaves mjsunit, Crabc, Intl, Wasm and the browser
+  gates open. The independent engine's pass ledger stays unchanged.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -1170,7 +1173,8 @@ cold and edit measurements with the same jobs and cache state at P4.
 1. **C1, static interpreter.** Use the [same grader](../oracle/harness/engine-js/README.md)
    with a static x86-64 musl PIE. Inventory retained code and data,
    missing symbols and redistribution terms. Check every admitted ID,
-   mode and phase against the shell control. Track the 21 failures.
+   mode and phase against the shell control. Preserve the original
+   21 failures as a baseline for the two compatibility changes.
 2. **C1, static page.** Link the same runtime into a page role and
    embed its resources. Test without a loader, shared libraries, data
    directory or extra helper. Repeat real input, cancellation, storage,

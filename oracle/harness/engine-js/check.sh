@@ -32,6 +32,7 @@ expect() {
     esac
 }
 
+harness=$PWD/oracle/harness/engine-js
 cd "$work"
 printf '%s\n' 'function bare(){return this === undefined} print(bare())' >mode.js
 printf '%s\n' 'class Example { async read() { return 42; }} const held = new Example();' >setup.js
@@ -49,7 +50,6 @@ printf '%s\n' 'print(Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,0
 printf '%s\n' 'let ab = new ArrayBuffer(8, {maxByteLength:8}); let view = new DataView(ab, 1, 2); ab.resize(1); print(view.byteLength+" "+view.byteOffset);' >bounds.js
 expect 0 'timed-out' '' --script=wait.js
 expect 1 '' 'vsh: uncaught runtime TypeError:' --no-can-block --script=wait.js
-expect 0 '0 0' '' --script=bounds.js
 expect 0 false '' --script=mode.js
 expect 0 true '' --strict=mode.js
 expect 0 '42
@@ -68,7 +68,9 @@ expect 1 '' 'engine-js: missing.js:' --script=missing.js
 expect 2 '' 'usage:' --other
 LIBJS_JIT='' expect 1 '' 'engine-js: set LIBJS_JIT=off' --script=last.js
 if [ "$#" -eq 1 ]; then
-    test "$1" = --text-modules || exit 2
+    test "$1" = --static-page || exit 2
+    expect 1 '' 'vsh: uncaught runtime TypeError:' --script=bounds.js
+    expect 0 '' '' --script="$harness/view-extents.js"
     printf '%s' 'globalThis.executed = (globalThis.executed || 0) + 1; export default 17;' >dual.js
     printf '%s' '{"answer":"π"}' >dual.json
     printf '%s' 'throw new Error("must stay text");' >raw.js
@@ -91,7 +93,9 @@ EOF
     expect 1 '' 'vsh: uncaught resolution SyntaxError:' --module="$work/invalid.js"
     printf '%s' "import './raw.js' with {type:'unknown'};" >unknown.js
     expect 1 '' 'vsh: uncaught resolution TypeError:' --module="$work/unknown.js"
-elif [ "$#" -ne 0 ]; then
+elif [ "$#" -eq 0 ]; then
+    expect 0 '0 0' '' --script=bounds.js
+else
     exit 2
 fi
 echo 'LibJS shell controls passed'

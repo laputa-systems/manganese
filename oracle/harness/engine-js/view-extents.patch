@@ -1,0 +1,84 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See LICENSE.ladybird.
+
+--- a/Libraries/LibJS/Rust/src/runtime/data_view_prototype.rs
++++ b/Libraries/LibJS/Rust/src/runtime/data_view_prototype.rs
+@@ -233,15 +233,14 @@
+ /// The native getter of %DataView.prototype.byteOffset%, which JIT code calls through a runtime helper.
+ pub(crate) static BYTE_OFFSET_GETTER: RawNativeFunctionPointer = raw_native!(DataViewPrototype::byte_offset_getter);
+
+-/// The steps of get DataView.prototype.byteLength after its check of the this value, for the DataView obj, which JIT
+-/// code also takes.
++/// Return the numeric byteLength or Value::EMPTY for an out-of-bounds view.
++/// The native lookup ABI uses Value::EMPTY to decline the fast path.
+ pub(crate) fn data_view_byte_length_value(data_view: Gc<DataView>) -> Value {
+     // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(obj, SEQ-CST).
+     let view_record = make_data_view_with_buffer_witness_record(data_view, Order::SeqCst);
+
+-    // 5. If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
+     if is_view_out_of_bounds(&view_record) {
+-        return Value::from_i32(0);
++        return Value::EMPTY;
+     }
+
+     // 6. Let size be GetViewByteLength(viewRecord).
+@@ -251,15 +250,13 @@
+     Value::from_f64(size as f64)
+ }
+
+-/// The steps of get DataView.prototype.byteOffset after its check of the this value, for the DataView obj, which JIT
+-/// code also takes.
++/// Return the numeric byteOffset or Value::EMPTY for an out-of-bounds view.
+ pub(crate) fn data_view_byte_offset_value(data_view: Gc<DataView>) -> Value {
+     // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(obj, SEQ-CST).
+     let view_record = make_data_view_with_buffer_witness_record(data_view, Order::SeqCst);
+
+-    // 5. If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
+     if is_view_out_of_bounds(&view_record) {
+-        return Value::from_i32(0);
++        return Value::EMPTY;
+     }
+
+     // 6. Let offset be obj.[[ByteOffset]].
+@@ -269,6 +266,13 @@
+     Value::from_f64(offset as f64)
+ }
+
++fn finish_view_getter(vm: &Vm, value: Value) -> ThrowCompletionOr<Value> {
++    if value.is_empty() {
++        return throw_view_access_error(vm, ViewAccessError::OutOfBounds);
++    }
++    Ok(value)
++}
++
+ impl DataViewPrototype {
+     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<DataViewPrototype> {
+         realm.create_prototype_object(vm, |_| DataViewPrototype {
+@@ -451,22 +455,22 @@
+         Ok(Value::from_object(data_view.viewed_array_buffer()))
+     }
+
+-    // 25.3.4.2 get DataView.prototype.byteLength, https://tc39.es/ecma262/#sec-get-dataview.prototype.bytelength
++    // 25.3.4.2 get DataView.prototype.byteLength, https://262.ecma-international.org/17.0/index.html#sec-get-dataview.prototype.bytelength
+     fn byte_length_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
+         // 1. Let obj be the this value.
+         // 2. Perform ? RequireInternalSlot(obj, [[DataView]]).
+         // 3. Assert: obj has a [[ViewedArrayBuffer]] internal slot.
+         let data_view = this_data_view(vm)?;
+-        Ok(data_view_byte_length_value(data_view))
++        finish_view_getter(vm, data_view_byte_length_value(data_view))
+     }
+
+-    // 25.3.4.3 get DataView.prototype.byteOffset, https://tc39.es/ecma262/#sec-get-dataview.prototype.byteoffset
++    // 25.3.4.3 get DataView.prototype.byteOffset, https://262.ecma-international.org/17.0/index.html#sec-get-dataview.prototype.byteoffset
+     fn byte_offset_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
+         // 1. Let obj be the this value.
+         // 2. Perform ? RequireInternalSlot(obj, [[DataView]]).
+         // 3. Assert: obj has a [[ViewedArrayBuffer]] internal slot.
+         let data_view = this_data_view(vm)?;
+-        Ok(data_view_byte_offset_value(data_view))
++        finish_view_getter(vm, data_view_byte_offset_value(data_view))
+     }
+
+     // 25.3.4.5 DataView.prototype.getBigInt64 ( byteOffset [ , littleEndian ] ), https://tc39.es/ecma262/#sec-dataview.prototype.getbigint64

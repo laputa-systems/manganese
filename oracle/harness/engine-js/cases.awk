@@ -2,6 +2,9 @@ BEGIN {
   if (role == "control") {
     expected = "93004 cases: 28349 pass, 64655 unsupported"
     count = 64655
+  } else if (profile == "complete") {
+    expected = "93004 cases: 93004 pass"
+    count = 0
   } else if (profile == "text") {
     expected = "93004 cases: 14 fail, 92990 pass"
     count = 14
@@ -10,6 +13,7 @@ BEGIN {
     count = 21
   }
 }
+profile == "complete" && $0 != expected { exit 1 }
 /^test262\// {
   if ($0 !~ /^test262\/[^:]+#(sloppy|strict|module): /) exit 1
   if (role == "control" ? $0 !~ /: unsupported: / : $0 !~ /: fail: /) exit 1

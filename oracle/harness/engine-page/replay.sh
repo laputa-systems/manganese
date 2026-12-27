@@ -119,12 +119,14 @@ if [ "$variant" != requests ]; then
 fi
 if [ "$variant" = static ]; then
     js=Libraries/LibJS/Rust/src
-    for file in runtime/string_prototype.rs runtime/bound_function.rs interpreter/slow_paths/mod.rs interpreter/vm.rs; do
+    for file in runtime/string_prototype.rs runtime/bound_function.rs runtime/data_view_prototype.rs \
+        interpreter/slow_paths/mod.rs interpreter/vm.rs; do
         mkdir -p "$root/$js/${file%/*}"
         cp "$js/$file" "$root/$js/$file"
     done
     patch -s --batch --forward -F0 -d "$root/$js" -p1 <"$patches/../engine-closure/no-js-jit.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-js/text-imports.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-js/view-extents.patch"
     for file in Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
         Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
