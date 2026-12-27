@@ -7,6 +7,7 @@ use devtools_endpoint::dispatchable::{Dispatchable, Field, FieldKind, FieldValue
 use devtools_endpoint::endpoint::{EventPublisher, RendererClient, RendererCommand, RendererRequest};
 use devtools_endpoint::json::{protocol_string, protocol_utf16};
 use devtools_endpoint::json_parser::to_cbor;
+use devtools_endpoint::registry::UniqueContextId;
 
 use web_protocol::{InspectorValue, ValueFailure};
 
@@ -125,9 +126,10 @@ impl Tab {
     }
 
     pub(super) fn notify_context(&self, client: &RendererClient) {
+        let origin = self.page.base().map_or_else(|| "://".into(), |url| url.origin().ascii_serialization());
         client.notify(format!(
             r#"{{"method":"Runtime.executionContextCreated","params":{{"context":{{"id":{},"origin":{},"name":"","uniqueId":"{}","auxData":{{"isDefault":true,"type":"default","frameId":"{}"}}}}}}}}"#,
-            self.context, quote(&self.origin()), self.unique, self.frame,
+            self.context, quote(&origin), self.unique, self.frame,
         ).as_bytes());
     }
 
@@ -143,8 +145,12 @@ impl Tab {
         if id.is_some() && unique.is_some() {
             return Err(Error::Invalid("contextId and uniqueContextId are mutually exclusive".into()));
         }
-        if matches!(id, Some(FieldValue::Int(id)) if id != self.context)
-            || matches!(unique, Some(FieldValue::String(ref id)) if *id != self.unique) {
+        if let Some(FieldValue::String(text)) = unique {
+            let selected = UniqueContextId::parse(&text)
+                .ok_or_else(|| Error::Invalid("invalid uniqueContextId".into()))?;
+            if selected != self.unique { return Err(Error::Invalid("uniqueContextId not found".into())); }
+        }
+        if matches!(id, Some(FieldValue::Int(id)) if id != self.context) {
             return Err(Error::Unavailable("Cannot find context with specified id".into()));
         }
         if [command_line, gesture, side_effect, repl].contains(&Some(FieldValue::Bool(true)))
@@ -340,6 +346,10 @@ impl Tab {
                     self.notify_context(&client);
                     self.runtime.push(client);
                 }
+            }
+            "Runtime.disable" => {
+                let client = request.client();
+                self.runtime.retain(|entry| entry.is_active() && !client.same_session(entry));
             }
             "Runtime.runIfWaitingForDebugger" => {}
             "Runtime.getHeapUsage" => {

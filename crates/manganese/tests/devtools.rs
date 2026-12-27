@@ -4,6 +4,8 @@ mod dom;
 mod geometry;
 #[path = "devtools/network.rs"]
 mod network;
+#[path = "devtools/runtime.rs"]
+mod runtime;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

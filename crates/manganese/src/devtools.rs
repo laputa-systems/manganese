@@ -17,7 +17,7 @@ use devtools_endpoint::endpoint::{
 };
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
-use devtools_endpoint::registry::{IdSource, RandomIds, Registry, Target, TargetKind};
+use devtools_endpoint::registry::{IdSource, RandomIds, Registry, Target, TargetKind, UniqueContextId};
 use smol::channel::Receiver;
 use smol::stream::Stream;
 
@@ -40,7 +40,7 @@ struct Tab {
     commands: Pin<Box<Receiver<RendererCommand>>>,
     context: i32,
     exception_id: u32,
-    unique: String,
+    unique: UniqueContextId,
     runtime: Vec<RendererClient>,
     dom: inspector::Dom,
     width: u32,
@@ -210,12 +210,12 @@ impl Browser {
         let mut tab = Tab {
             agent: command.user_agent_override(),
             frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(),
-            commands: Box::pin(recv), context, exception_id: 0, unique: RandomIds.target_id(), runtime: Vec::new(),
+            commands: Box::pin(recv), context, exception_id: 0, unique: UniqueContextId::random(), runtime: Vec::new(),
             width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, dom: inspector::Dom::new(self.nodes.clone()),
         };
         if let Some(index) = existing {
             let old = self.tabs.swap_remove(index);
-            tab.runtime = old.runtime;
+            tab.runtime = old.runtime.into_iter().filter(RendererClient::is_active).collect();
             tab.dom.inherit(old.dom);
             for client in &tab.runtime {
                 client.notify(br#"{"method":"Runtime.executionContextsCleared","params":{}}"#);

@@ -436,6 +436,38 @@ impl RandomIds {
     }
 }
 
+/// CDP's unique execution context identifier. A new document or isolated
+/// world gets a fresh pair, independent of the target and browser context IDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UniqueContextId(i64, i64);
+
+impl UniqueContextId {
+    /// Allocate an opaque identifier for a live JavaScript realm.
+    pub fn random() -> Self {
+        loop {
+            let bits = u128::from_ne_bytes(RandomIds::random_bytes());
+            let id = Self((bits >> 64) as i64, bits as i64);
+            if id != Self(0, 0) { return id; }
+        }
+    }
+
+    /// Parse the two signed decimal fields accepted by Runtime.evaluate.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (high, low) = text.split_once('.')?;
+        let part = |s: &str| if s.is_empty() { Some(0) } else {
+            s.trim_start_matches(|c: char| c.is_ascii_whitespace()).parse::<i64>().ok()
+        };
+        let id = Self(part(high)?, part(low)?);
+        (id != Self(0, 0)).then_some(id)
+    }
+}
+
+impl fmt::Display for UniqueContextId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.0, self.1)
+    }
+}
+
 impl IdSource for RandomIds {
     fn browser_id(&mut self) -> String {
         let mut bytes = Self::random_bytes();
@@ -494,6 +526,18 @@ impl IdSource for SequenceIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_context_ids_are_signed_pairs_with_a_reserved_zero() {
+        let id = UniqueContextId(i64::MIN, i64::MAX);
+        assert_eq!(UniqueContextId::parse(&id.to_string()), Some(id));
+        assert_eq!(UniqueContextId::parse(" -02.+03"), Some(UniqueContextId(-2, 3)));
+        assert_eq!(UniqueContextId::parse("1."), Some(UniqueContextId(1, 0)));
+        assert_eq!(UniqueContextId::parse(".-1"), Some(UniqueContextId(0, -1)));
+        for bad in ["", ".", "0.0", "0.-0", "1", "1. ", "1.1 ", ".1.2", "1.1x", "1.9223372036854775808"] {
+            assert_eq!(UniqueContextId::parse(bad), None, "{bad:?}");
+        }
+    }
 
     fn launch() -> Registry {
         Registry::new(

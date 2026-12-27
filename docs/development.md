@@ -189,8 +189,15 @@ registered scripts and counts toward the same limits for that load.
 An ordinary exception ends the script. Unsupported features, including
 Promise methods, still stop execution.
 
-`Runtime.enable` announces the main world. `Runtime.evaluate` shares
-globals and DOM wrappers with page scripts. It returns the script's
+`Runtime.enable` announces the main world once per attachment.
+`Runtime.disable` stops that attachment's context notifications. Evaluation
+stays available. Enabling again reports the current context. Both the
+integer `contextId` and the signed decimal pair `uniqueContextId` select
+that context until document replacement. Supply at most one. A missing
+integer context returns -32000. An invalid or missing unique context
+returns -32602. For data and blank pages the context event's origin
+is `://`. Storage and network access still use the browser's document URL.
+`Runtime.evaluate` shares globals and DOM wrappers with page scripts. It returns the script's
 primitive completion value and reports thrown primitives in
 `exceptionDetails`. A declaration leaves the previous value intact,
 so `4; var b = 3` returns 4. A declaration alone returns undefined.
