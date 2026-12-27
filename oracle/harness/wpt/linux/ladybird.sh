@@ -4,6 +4,12 @@ set -eu
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot on Threadripper}"
 : "${TMPDIR:?set TMPDIR to the checkout scratch directory}"
 : "${LADYBIRD_ROOT:?set LADYBIRD_ROOT to a scratch checkout}"
+case "$#:${1-}" in
+    0:) targets=web ;;
+    1:--javascript) targets=js ;;
+    1:--system-allocator) targets=system ;;
+    *) echo 'usage: ladybird.sh [--javascript | --system-allocator]' >&2; exit 2 ;;
+esac
 machine=$(hostname)
 test "$machine" = threadripper || { echo 'Ladybird comparison builds require Threadripper' >&2; exit 2; }
 here=$(dirname "$0")
@@ -219,7 +225,9 @@ export RUSTUP_TOOLCHAIN="$channel-x86_64-unknown-linux-musl"
 bin="$HOME/.rustup/toolchains/$RUSTUP_TOOLCHAIN/bin"
 test -x "$bin/cargo" || { echo "missing Rust $RUSTUP_TOOLCHAIN" >&2; exit 1; }
 export PATH="$bin:$PATH"
-release cmake --preset Release -DVCPKG_MANIFEST_INSTALL=OFF -DVCPKG_INSTALLED_DIR="$PWD/Build/release-deps" \
+allocator=ON
+if [ "$targets" = system ]; then allocator=OFF; fi
+release cmake --preset Release -DENABLE_LADYBIRD_ALLOCATOR="$allocator" -DVCPKG_MANIFEST_INSTALL=OFF -DVCPKG_INSTALLED_DIR="$PWD/Build/release-deps" \
     -DVCPKG_TARGET_TRIPLET="$triplet" -DVCPKG_HOST_TRIPLET="$triplet" -DLADYBIRD_ENABLE_CCACHE=OFF \
     -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O2 -g0 -DNDEBUG" \
     -DCMAKE_C_FLAGS_RELEASE="-O2 -g0 -DNDEBUG" -URUST_TARGET_TRIPLE -DRUST_RUSTC="$bin/rustc" \
@@ -229,7 +237,20 @@ release cmake --preset Release -DVCPKG_MANIFEST_INSTALL=OFF -DVCPKG_INSTALLED_DI
 # host overlay. Its cc-rs builds need the Alpine target's C++ headers.
 set -- /usr/include/c++/*/x86_64-alpine-linux-musl
 test "$#" = 1 && test -d "$1" || { echo 'expected one Alpine C++ target include directory' >&2; exit 1; }
-release env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" cmake --build Build/release --target test-web --parallel "$CPU_SLOT_COUNT"
+target_include=$1
+case "$targets" in
+    js) set -- js test262-runner ;;
+    system) set -- LibWeb copy_fonts_resources_to_build ;;
+    web) set -- test-web ;;
+esac
+release env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$target_include" cmake --build Build/release --target "$@" --parallel "$CPU_SLOT_COUNT"
 changes=$(git status --porcelain)
 test -z "$changes" || { echo 'the build changed the Ladybird sources' >&2; exit 1; }
-sha256sum Build/release/bin/test-web
+if [ "$targets" = system ]; then
+    rg -qx 'ENABLE_LADYBIRD_ALLOCATOR:BOOL=OFF' Build/release/CMakeCache.txt
+    sha256sum Build/release/lib/liblagom-web.so
+else
+    for tool do
+        sha256sum "Build/release/bin/$tool"
+    done
+fi

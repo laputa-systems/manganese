@@ -6,12 +6,13 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-27.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **[E1 engine selection](#engine-selection) comes next, before H4.**
-  Test the cohesive Ladybird engine behind Manganese's page protocol.
-  Compare it with a reduced fork and the current browser. Keep H4
-  and broader JavaScript dispatch on hold pending the comparison and
-  independent heap review. Continue the shared page contracts and
-  consumer checks. No replacement engine has been selected.
+- **[E1 engine selection](#engine-selection) is in progress, before H4.**
+  The [LibJS interpreter](../oracle/harness/engine-js/README.md) passed
+  92983 of 93004 cases twice through Vanadium's grader. All 28349
+  control passes survived. Keep the current browser usable and defer
+  broader JavaScript dispatch. The next decision depends on the
+  [confined page](../oracle/harness/engine-page/README.md) and the
+  remaining work to ship. No replacement engine has been selected.
 
 - **H3 met the build limits.** Vanadium `38344ee` passed the same 28349 cases as `06771e6` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -963,9 +964,16 @@ Keep the existing browser usable throughout. Experiments belong under
 | Build | What to demonstrate |
 |---|---|
 | Control | Manganese `1d08b666` with Vanadium `f75a160`. The static release is 31823336 bytes. Both debug and release passed 156 browser tests. The release passed the ten-tab crawler. Use the same driver for C. |
-| A. Upstream | Build headless Ladybird on Threadripper's musl host. The [pinned test-web build](../oracle/harness/wpt/README.md) already runs the local pages. Add its matching JS runner. |
-| B. Reduced fork | Build the smallest working headless target with the required page behavior. Record actual linked libraries, resource files, processes and services. Separate build tools from runtime costs and measure each removal against A. |
+| A. Upstream | The [pinned test-web build](../oracle/harness/wpt/README.md) runs the local pages on Threadripper's musl host. Its matching js and test262-runner built. The [LibJS comparison](../oracle/harness/engine-js/README.md) leaves 14 DataView cases with different expectations from the current draft and seven text import cases. Keep all 21 in the denominator. |
+| B. Reduced fork | The [packaging experiment](../oracle/harness/engine-closure/README.md) kept all 21 checks with 449872447 regular file bytes, down from 525242079. It removed eight helpers. Source reduction, helper shutdown and consumer behavior remain open. |
 | C. Embedded engine | Keep LibWeb, LibJS, LibGC and LibWasm together behind Vanadium's page protocol. Use Manganese for process launch, origin checks, network, storage, CDP and shutdown. Prove what can be embedded before committing to a fork. |
+
+The [direct HTML host](../oracle/harness/html-parser/README.md) runs
+the donor tree builder against live Vanadium nodes. The isolated
+[Wasm module](../oracle/harness/engine-wasm/README.md) parses 49
+binaries and rejects the expected invalid one at validation. It rewrites
+owned code and prepares interpreter tables. Budget for that interface
+when comparing independent ports with a complete engine.
 
 Start C with one local application. Navigate with browser-supplied bytes,
 run a script against the live DOM, lay out and return pixels, accept input,
