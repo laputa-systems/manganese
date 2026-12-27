@@ -5,6 +5,7 @@ use crate::dispatchable::Field;
 use crate::dispatchable::FieldKind;
 use crate::dispatchable::FieldValue;
 use crate::dispatchable::deserialize_params;
+use crate::handler::Session;
 use crate::json::protocol_string;
 use crate::json_parser::to_cbor;
 use crate::method_inventory::{self, Route};
@@ -1002,10 +1003,15 @@ pub(crate) struct AutoAttachRequest {
     pub filter: DiscoveryFilter,
 }
 
-pub(crate) fn auto_attach_request(message: &[u8], scope: &crate::handler::Session, attached: bool) -> Option<Result<AutoAttachRequest, Vec<u8>>> {
+pub(crate) fn auto_attach_request(
+    message: &[u8], scope: &Session, session_id: Option<&str>,
+) -> Option<Result<AutoAttachRequest, Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
-    if command.method() != b"Target.setAutoAttach" || (!attached && !command.session_id().is_empty()) { return None; }
+    if command.method() != b"Target.setAutoAttach"
+        || (!command.session_id().is_empty() && Some(command.session_id()) != session_id.map(str::as_bytes)) {
+        return None;
+    }
     let id = command.call_id()?;
     let fields = [
         Field { name: "autoAttach", kind: FieldKind::Bool, optional: false },
@@ -1017,7 +1023,7 @@ pub(crate) fn auto_attach_request(message: &[u8], scope: &crate::handler::Sessio
         Ok(values) => values,
         Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
     };
-    if matches!(scope, crate::handler::Session::Browser) {
+    if matches!(scope, Session::Browser) {
         if values[2] != Some(FieldValue::Bool(true)) {
             return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Only flatten protocol is supported with browser level auto-attach").serialize()));
         }

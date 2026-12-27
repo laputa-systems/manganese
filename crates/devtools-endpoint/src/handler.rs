@@ -791,7 +791,7 @@ impl Handler {
     }
 
     pub(crate) fn handle_session_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
-        if sink.is_active() && let Some(result) = crate::cdp::auto_attach_request(message, session, sink.session_id.is_some()) {
+        if sink.is_active() && let Some(result) = crate::cdp::auto_attach_request(message, session, sink.session_id()) {
             let reply = match result {
                 Ok(request) => {
                     let id = request.id;
