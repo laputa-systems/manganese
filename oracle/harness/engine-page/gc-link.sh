@@ -6,7 +6,11 @@ require_gc_link() {
         rg -q ' GC::g_block_descriptors$' "$1" &&
         rg -q ' gc_card_table$' "$1"; then
         return 0
+    else
+        status=$?
+        if [ "$status" -eq 1 ]; then
+            echo 'missing page table setup or block reclamation in static link' >&2
+        fi
+        return "$status"
     fi
-    echo 'missing page table setup or block reclamation in static link' >&2
-    return 1
 }

@@ -11,12 +11,10 @@ pub(super) fn seed() -> io::Result<()> {
     SOURCE.set(Mutex::new(random)).map_err(|_| io::Error::other("duplicate page seed"))
 }
 
-// SAFETY: the embedded page role supplies the only definition of this donor import.
-#[unsafe(no_mangle)]
-extern "C" fn manganese_page_random_word() -> u64 {
-    let Some(source) = SOURCE.get() else { ResourceExit::MissingSeed.terminate() };
-    let Ok(mut source) = source.try_lock() else { ResourceExit::GeneratorUnavailable.terminate() };
-    source.next_u64()
+pub(super) fn random_word() -> Result<u64, ResourceExit> {
+    let source = SOURCE.get().ok_or(ResourceExit::MissingSeed)?;
+    let mut source = source.try_lock().map_err(|_| ResourceExit::GeneratorUnavailable)?;
+    Ok(source.next_u64())
 }
 
 #[cfg(test)]
@@ -25,8 +23,11 @@ mod tests {
 
     #[test]
     fn starts_once() {
+        assert!(matches!(random_word(), Err(ResourceExit::MissingSeed)));
         seed().unwrap();
         assert!(seed().is_err());
-        let _ = manganese_page_random_word();
+        assert!(random_word().is_ok());
+        let _guard = SOURCE.get().unwrap().lock().unwrap();
+        assert!(matches!(random_word(), Err(ResourceExit::GeneratorUnavailable)));
     }
 }

@@ -80,12 +80,16 @@ class SampleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / 'link.map'
 
-            def check(content, root='/build'):
-                path.write_text('\n'.join(content))
+            def check(content: list[str] | None, root: str = '/build') -> subprocess.CompletedProcess[str]:
+                if content is not None:
+                    path.write_text('\n'.join(content))
                 return subprocess.run(['sh', '-ec', '. "$1"; require_gc_link "$2" "$3"',
                                        'check', HERE / 'gc-link.sh', path, root],
                                       capture_output=True, text=True, timeout=5)
 
+            missing_map = check(None)
+            self.assertEqual(missing_map.returncode, 2)
+            self.assertNotIn('missing page table setup', missing_map.stderr)
             self.assertEqual(check(rows).returncode, 0)
             self.assertNotEqual(check(rows, '/different').returncode, 0)
             for missing in rows:

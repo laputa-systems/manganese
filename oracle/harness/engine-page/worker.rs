@@ -61,9 +61,10 @@ enum ResourceExit {
 #[cfg(feature = "embedded")]
 impl ResourceExit {
     fn terminate(self) -> ! {
-        // A donor call can hold heap borrows and has no return value for refusal.
-        // The browser owns the worker, its descriptors and its charge group.
-        std::process::exit(i32::from(self as u8))
+        // SAFETY: only the dedicated page process calls this at a non-unwinding
+        // callback boundary. Its borrowed VM cannot run exit handlers safely.
+        // The browser reaps the child and owns its descriptors and charge group.
+        unsafe { libc::_exit(i32::from(self as u8)) }
     }
 }
 
@@ -76,6 +77,17 @@ pub(crate) fn embedded() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => std::process::ExitCode::FAILURE,
+    }
+}
+
+// SAFETY: the embedded page role supplies the only definition. AK requires a
+// random word on success and cannot propagate an error from this callback.
+#[cfg(feature = "embedded")]
+#[unsafe(no_mangle)]
+extern "C" fn manganese_page_random_word() -> u64 {
+    match page_entropy::random_word() {
+        Ok(word) => word,
+        Err(reason) => reason.terminate(),
     }
 }
 

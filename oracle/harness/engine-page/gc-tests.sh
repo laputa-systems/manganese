@@ -8,7 +8,9 @@ case "$#" in
             echo 'Usage: sh oracle/harness/engine-page/gc-tests.sh llvm|forge'
             echo 'On Threadripper set TMPDIR and LADYBIRD_ROOT as for replay.sh.'
             echo 'For Forge set FORGE_ROOT to the unpacked pinned Vanadium compiler.'
-            echo 'Runs LibGC Rust tests in debug and release. Ctrl-C discards the build.'
+            echo 'Runs LibGC Rust tests in debug and release.'
+            echo 'Ctrl-C stops the job, discards scratch and exits by SIGINT (usually 130).'
+            echo 'Further interrupts are ignored during cleanup. After 5 s the job receives SIGKILL.'
             exit 0 ;;
         llvm) compiler=cargo ;;
         forge) compiler=forge ;;
@@ -16,7 +18,7 @@ case "$#" in
     esac ;;
     *) echo 'expected one compiler. Try --help.' >&2; exit 2 ;;
 esac
-host=$(hostname)
+host=$(uname -n)
 test "$host" = threadripper
 : "${CPU_SLOT_COUNT:?run under agent-admit and cpu-slot}"
 : "${LADYBIRD_ROOT:?build the system allocator pin first}"
