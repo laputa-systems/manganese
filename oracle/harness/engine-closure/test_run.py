@@ -1,4 +1,5 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import run
@@ -47,6 +48,14 @@ class Replay(unittest.TestCase):
         ]:
             with self.subTest(code=code, output=output), self.assertRaises(RuntimeError):
                 run.check_exit(code, output, BINARY, MISSING)
+
+    def test_all_traced_tasks_need_exit_records(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace = root / 'trace.4'
+            trace.write_text('execve("/usr/bin/python3", [], []) = 0\n')
+            with self.assertRaisesRegex(ValueError, 'missing task exit'):
+                run.observe(root)
 
     def test_fixture_failure_even_with_zero_exit(self):
         run.check_exit(0, 'normal output', BINARY, None)

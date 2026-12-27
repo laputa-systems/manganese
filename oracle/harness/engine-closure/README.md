@@ -77,14 +77,24 @@ The unmodified build has no official package with that size.
   were regex and XML.
 * **Processes.** `observed.json` and per-task strace logs distinguish
   preopened helper descriptors from successful execve and execveat.
-  The traced runs saw 15 process starts including the runner and
-  non-thread forks. The runner executed net twice, gpu, render, media
-  and video once each. Python executed three times for the fixture
-  and multiprocessing. The reduced root omitted audio, camera, hub,
-  image, probe, screen, symbolizer and webrtc. It still carries library
-  code for several such features. Check abnormal task exits separately.
-  SIGKILL appeared on helper tasks in traces even with zero crashed
-  tests and a successful runner exit. Clean shutdown remains unverified.
+  With the default zygote the traces saw 15 process starts including
+  the runner and non-thread forks. The runner executed net twice, gpu,
+  render, media and video once each. Python executed three times for
+  the fixture and multiprocessing. The reduced root omitted audio,
+  camera, hub, image, probe, screen, symbolizer and webrtc. It still
+  carries library code for several such features.
+* **Shutdown.** The default runner can exit successfully while its
+  renderer zygote dies by SIGKILL. This occurred in both roots. One
+  repeat had 61 normal exits on the upstream runs and a killed zygote
+  on the reduced run. The process armed a parent-death
+  SIGKILL before exec and subsequently forked twice. No traced task sent
+  it a kill signal. This is consistent with parent death. The reduced
+  root also runs with `--disable-zygote`. That run executed render twice,
+  started 12 processes, passed the same checks and recorded 60 normal
+  task exits in the first comparison. The test requires every direct
+  launch task to exit successfully and requires a final exit record in
+  each trace. These checks cover normal completion of the local pages.
+  Interruption and forced teardown still need separate qualification.
 
 ## Controls and boundaries
 

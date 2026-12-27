@@ -82,13 +82,19 @@ class Trace:
     mapped: set[Path] = field(default_factory=set)
     processes: int = 1
     binds: int = 0
+    terminations: dict[str, str] = field(default_factory=dict)
 
 
 def observe(work: Path) -> Trace:
     trace = Trace()
-    terminations = {}
-    for log in sorted(work.glob('trace.*')):
-        for line in log.read_text().splitlines():
+    logs = sorted(work.glob('trace.*'))
+    for log in logs:
+        lines = log.read_text().splitlines()
+        if not lines or not lines[-1].startswith(('+++ killed by ', '+++ exited with ')):
+            raise ValueError(f'missing task exit in {log}')
+        if lines[-1] != '+++ exited with 0 +++':
+            trace.terminations[log.name] = lines[-1]
+        for line in lines:
             if line.startswith(('open(', 'openat(')):
                 if match := re.search(r' = \d+<(/[^>]+)>$', line):
                     trace.opened.add(Path(match[1]))
@@ -107,19 +113,20 @@ def observe(work: Path) -> Trace:
                 raise ValueError(f'unexpected network connection: {line}')
             elif line.startswith('bind(') and 'AF_INET' in line and line.endswith(' = 0'):
                 trace.binds += 1
-            elif line.startswith(('+++ killed by ', '+++ exited with ')) and line != '+++ exited with 0 +++':
-                terminations[log.name] = line
     if not trace.binds or not trace.executed[PYTHON] or not trace.mapped:
         raise ValueError('missing fixture listener, Python or executable mappings')
     (work / 'observed.json').write_text(json.dumps({
         'opened': sorted(map(str, trace.opened)), 'mapped': sorted(map(str, trace.mapped)),
         'executed': {str(p): n for p, n in trace.executed.items()},
-        'starts': trace.processes, 'binds': trace.binds, 'abnormal_task_exits': terminations,
+        'starts': trace.processes, 'binds': trace.binds, 'traced_tasks': len(logs),
+        'abnormal_task_exits': trace.terminations,
     }, indent=2) + '\n')
     print(work.name, 'exec', {p.name: count for p, count in trace.executed.items()},
           'process starts', trace.processes, 'INET binds', trace.binds, 'INET connects 0', flush=True)
-    if terminations:
-        print(work.name, 'abnormal task exits', terminations, flush=True)
+    if trace.terminations:
+        print(work.name, 'abnormal task exits', trace.terminations, flush=True)
+    else:
+        print(work.name, 'clean task exits', len(logs), flush=True)
     return trace
 
 
@@ -162,7 +169,8 @@ def check_status(status: str, count: int) -> None:
             raise RuntimeError(f'unexpected final view status: {line[:512]}')
 
 
-def replay(source: Path, work: Path, stage: Path | None, *, trace: bool, missing: str | None = None) -> Trace | None:
+def replay(source: Path, work: Path, stage: Path | None, *, trace: bool, missing: str | None = None,
+           direct: bool = False) -> Trace | None:
     expected = fixtures(source, work)
     env = {'PATH': '/usr/bin', 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPYCACHEPREFIX': '/work/cache',
            'LADYBIRD_SOURCE_DIR': str(source), 'LD_LIBRARY_PATH': f'{source / RELEASE}/lib:{source / DEPS}'}
@@ -182,9 +190,12 @@ def replay(source: Path, work: Path, stage: Path | None, *, trace: bool, missing
     command += ['--']
     if trace:
         command += ['/usr/bin/strace', '-ff', '-y', '-s', '1024', '-o', '/work/trace', '-e',
-                    'trace=open,openat,execve,execveat,connect,bind,clone,clone3,fork,vfork,mmap']
+                    'trace=open,openat,execve,execveat,connect,bind,clone,clone3,fork,vfork,mmap,'
+                    'prctl,kill,tkill,tgkill,pidfd_send_signal,wait4,waitid']
     command += [str(source / BINARY), '--python-executable', str(PYTHON), '--test-path', '/work/tests',
                 '--results-dir', '/work/results', '--test-concurrency', '1', '--rebaseline']
+    if direct:
+        command.append('--disable-zygote')
     with ExitStack() as cleanup, (work / 'output').open('wb') as out:
         if trace and stage is not None:
             position = command.index('--dev')
@@ -347,6 +358,13 @@ def experiment(source: Path, work: Path) -> None:
     if reduced.mapped - baseline.mapped:
         raise ValueError(f'new mappings in reduced root: {reduced.mapped - baseline.mapped}')
     print('upstream-only mappings', len(baseline.mapped - reduced.mapped))
+    direct = replay(source, work / 'direct', stage, trace=True, direct=True)
+    if direct is None or not required <= direct.executed.keys() <= baseline.executed.keys():
+        raise ValueError('unexpected direct-launch helpers')
+    if direct.mapped - baseline.mapped:
+        raise ValueError(f'new mappings in direct launch: {direct.mapped - baseline.mapped}')
+    if direct.terminations:
+        raise ValueError(f'abnormal direct-launch exits: {direct.terminations}')
     replay(source, work / 'standalone', stage, trace=False)
     name = 'liblagom-webview.so.0'
     library = inside(stage, source / RELEASE / 'lib' / name)
