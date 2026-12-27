@@ -1,16 +1,78 @@
 """Controls for the small paired browser sample."""
 import hashlib
 import json
+import os
+import signal
+import subprocess
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from sample import Basis, Document, Outcome, Pair, Relation, capture, grade, run, select
+from sample import Basis, CdpError, Document, Outcome, Pair, Relation, capture, grade, journey, run, select
+
+HERE = Path(__file__).resolve().parent
+
+
+def interrupt_probe() -> None:
+    def execute() -> None:
+        client = Mock()
+        client.send.side_effect = lambda *args: os.kill(os.getpid(), signal.SIGINT)
+        with subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'], start_new_session=True) as child:
+            with patch('journey.subprocess.Popen', return_value=child), patch('capture.Cdp', return_value=client), \
+                    patch('journey.local.endpoint', return_value='endpoint'):
+                try:
+                    with journey.connected(Path()) as browser:
+                        run(browser, '', Document('sample.html', {'case': Basis.HYDROGEN}))
+                finally:
+                    print(f'closed={client.close.call_count} sends={client.send.call_count} child={child.returncode}',
+                          file=sys.stderr)
+                    if child.poll() is None:
+                        child.kill()
+
+    capture.run_interruptible(execute, force_on_second=True)
 
 
 class SampleTests(unittest.TestCase):
+    def test_help_version_and_usage(self):
+        for script in ('sample.py', 'pool.py', 'closure.py'):
+            def cli(*args):
+                return subprocess.run([sys.executable, '-B', script, *args], cwd=HERE, capture_output=True,
+                                      text=True, timeout=10)
+            usage = cli('-h')
+            self.assertIn('oracle/harness/engine-page/' + script, usage.stdout)
+            for text in ['Ctrl-C', '130', 'CPU_SLOT_COUNT', 'https://github.com/laputa-systems/manganese']:
+                self.assertIn(text, usage.stdout)
+            for result in [usage, cli(), cli('--help')]:
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, usage.stdout, ''))
+            for option in ['--version', '-v']:
+                version = cli(option)
+                self.assertEqual((version.returncode, version.stderr), (0, ''))
+                self.assertTrue(version.stdout.startswith(script + ' 1 '))
+                self.assertRegex(version.stdout, r'\(source sha256 [0-9a-f]{12}\)\n$')
+            required = ['--engine', '.', '--browser', '.'] if script == 'sample.py' else ['.']
+            cases = [([*required, '--bad'], '--bad')]
+            if script == 'sample.py':
+                cases += [(['--engine', '.', '--browser', 'missing'], '--browser'),
+                          (['--engine', '.', '--browser', sys.executable], '--engine'),
+                          (['--engine', '.', '--browser', '.'], '--browser'),
+                          (['--engine', '.', '--engine', '.', '--browser', '.'], '--engine')]
+            for flags, flag in cases:
+                result = cli(*flags)
+                self.assertEqual((result.returncode, result.stdout), (2, ''), result.stderr)
+                self.assertIn(flag, result.stderr)
+                self.assertIn(script + ' -h', result.stderr)
+
+    def test_interrupt_reaps_browser_during_sample(self):
+        probe = 'from test_sample import interrupt_probe; interrupt_probe()'
+        result = subprocess.run([sys.executable, '-B', '-c', probe], cwd=HERE,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, -signal.SIGINT, result.stderr)
+        self.assertIn(f'closed=1 sends=1 child={-signal.SIGKILL}\nInterrupted.', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
     def test_first_required_document_includes_observations(self):
         with tempfile.TemporaryDirectory() as directory:
             engine = Path(directory)
@@ -39,6 +101,9 @@ class SampleTests(unittest.TestCase):
             (engine / '.work/wpt.tsv').write_bytes(b'')
             with self.assertRaisesRegex(ValueError, 'wrong target digest'):
                 select(engine, 'pin')
+            (conf / 'web.tsv').write_text('dom/a\tunit\tother\n')
+            with self.assertRaisesRegex(ValueError, 'unknown protocol.*other.*dom/a'):
+                select(engine, 'pin')
 
     def test_exact_names_and_statuses(self):
         doc = Document('p', {'one': Basis.HYDROGEN, 'two': Basis.STANDARD, 'extra': Basis.OBSERVE})
@@ -61,6 +126,19 @@ class SampleTests(unittest.TestCase):
                 side_effect=['same', 'same', 'first', 'second']):
             self.assertEqual(run(None, '', pair).outcome, Outcome.MISS)
             self.assertEqual(run(None, '', pair).outcome, Outcome.MATCH)
+
+    def test_only_classify_recognized_renderer_errors(self):
+        doc = Document('page', {'one': Basis.HYDROGEN})
+        failure = CdpError('Page.captureScreenshot', {'code': -32000, 'message': 'unsupported page feature'})
+        with patch('sample.script', side_effect=failure):
+            self.assertEqual(run(None, '', doc).outcome, Outcome.UNSUPPORTED)
+            failure.cleanup_failed = True
+            with self.assertRaises(CdpError):
+                run(None, '', doc)
+        for code, message in [(-32602, 'unsupported page feature'), (-32000, 'unknown failure')]:
+            with patch('sample.script', side_effect=CdpError('Page.captureScreenshot', {'code': code, 'message': message})):
+                with self.assertRaises(CdpError):
+                    run(None, '', doc)
 
     def test_missing_documents_never_earn_credit(self):
         doc = Document('page', {'one': Basis.HYDROGEN})

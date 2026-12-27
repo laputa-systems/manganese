@@ -87,6 +87,7 @@ class CdpError(RuntimeError):
     def __init__(self, method: str, error: dict[str, object]) -> None:
         super().__init__(f"{method}: {error.get('message')} ({error.get('code')})")
         self.error = error
+        self.cleanup_failed = False
 
 
 class Cdp:

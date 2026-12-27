@@ -17,6 +17,11 @@ from cdp import CdpError
 from references import Basis, Pair, Relation, verdicts
 
 
+class Protocol(StrEnum):
+    TESTHARNESS = 'testharness'
+    REFTEST = 'reftest'
+
+
 class Outcome(StrEnum):
     COMPLETE = 'complete'
     INCOMPLETE = 'incomplete'
@@ -50,10 +55,16 @@ def table(program: str, source: Path, *args: str) -> dict | list:
 
 def select(engine: Path, pin: str) -> dict[str, Document | Pair]:
     conf = engine / 'conformance'
-    areas = table('reduce (inputs | select(.[0] != "# WPT path")) as $area ({}; .[$area[0]] = $area[2])',
-                  conf / 'web.tsv')
+    areas: dict[str, Protocol] = {}
+    for path, _, protocol, *_ in table('[inputs | select(.[0] != "# WPT path")]', conf / 'web.tsv'):
+        if path in areas:
+            raise ValueError(f'duplicate web area {path}')
+        try:
+            areas[path] = Protocol(protocol)
+        except ValueError as error:
+            raise ValueError(f'unknown protocol {protocol!r} for {path}') from error
     plans: dict[str, Document | Pair] = {}
-    for name, protocol in [('wpt', 'testharness'), ('wpt-ref', 'reftest')]:
+    for name, protocol in [('wpt', Protocol.TESTHARNESS), ('wpt-ref', Protocol.REFTEST)]:
         source = engine / '.work' / f'{name}.tsv'
         expected = (conf / f'{name}.digest').read_text().strip()
         digest = subprocess.check_output(['git', 'hash-object', '--no-filters', source], text=True, timeout=30).strip()
@@ -61,7 +72,7 @@ def select(engine: Path, pin: str) -> dict[str, Document | Pair]:
             raise ValueError(f'wrong target digest for {source}')
         group = {area: kind for area, kind in areas.items() if kind == protocol}
         selection = table(Path(__file__).with_name('sample.jaq').read_text(), source,
-                          '--argjson', 'areas', json.dumps(group))
+                          '--argjson', 'areas', json.dumps(group), '--arg', 'observe', Basis.OBSERVE)
         if selection['source'][:2] != [f'{name}-v1', pin] or selection['entries'].keys() != group.keys():
             raise ValueError(f'wrong pin or missing {name} area')
         paths = {path: area for area, path in selection['entries'].items()}
@@ -71,7 +82,7 @@ def select(engine: Path, pin: str) -> dict[str, Document | Pair]:
             r'[inputs | split("\t") | select($paths[.[0]] != null)]', source], timeout=30))
         for path, basis, *data in rows:
             area = paths[path]
-            if protocol == 'testharness':
+            if protocol == Protocol.TESTHARNESS:
                 doc = plans.setdefault(area, Document(path, {}))
                 key = bytes.fromhex(data[0]).decode('utf-16-be', errors='surrogatepass')
                 if not key or key in doc.names:
@@ -139,18 +150,22 @@ def run(client: capture.Cdp, origin: str, item: Document | Pair) -> Result:
             return Result(Outcome.TIMEOUT, details='navigation')
         return Result(Outcome.FAILED, details=error.reason)
     except CdpError as error:
-        if getattr(error, '__notes__', None):
+        if error.cleanup_failed or error.error.get('code') != -32000:
             raise
-        if error.error.get('message') == capture.NavigationFailure.UNSUPPORTED:
+        kind = capture.NavigationFailure.from_wire(error.error.get('message'))
+        if kind == capture.NavigationFailure.UNSUPPORTED:
             return Result(Outcome.UNSUPPORTED)
-        return Result(Outcome.FAILED, details=str(error))
+        raise
 
 
 def main() -> None:
     parser = capture.Parser(allow_abbrev=False, description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""Use unshare -Urn on Threadripper with checkout TMPDIR.
-The Vanadium checkout must contain both pinned WPT targets and sources.
-Ctrl-C stops the comparison by SIGINT. A second Ctrl-C forces exit. Restart the comparison from the beginning.
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""Run on Threadripper under agent-admit and cpu-slot (CPU_SLOT_COUNT).
+Set TMPDIR to checkout scratch. Vanadium needs both pinned WPT targets and sources.
+  unshare -Urn python3 -B oracle/harness/engine-page/sample.py --engine ../vanadium --browser ./manganese
+
+Ctrl-C interrupts the current case and exits by SIGINT (130) after cleanup.
+A second Ctrl-C forces exit. Restart the comparison from the beginning.
 
 {capture.FOOTER}""")
     here = Path(__file__).resolve()
@@ -160,8 +175,8 @@ Ctrl-C stops the comparison by SIGINT. A second Ctrl-C forces exit. Restart the 
     revision = hashlib.sha256(b''.join(path.read_bytes() for path in modules)).hexdigest()[:12]
     parser.add_argument('-v', '--version', action='version',
                         version=f'%(prog)s 1 (source sha256 {revision})' + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
-    parser.add_argument('--engine', action='append', type=Path, required=True, help='Vanadium checkout')
-    parser.add_argument('--browser', action='append', type=Path, required=True, help='browser executable to test')
+    parser.add_argument('--engine', action='append', type=Path, required=True, help='Vanadium checkout (required once)')
+    parser.add_argument('--browser', action='append', type=Path, required=True, help='browser executable to test (required once)')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -170,12 +185,20 @@ Ctrl-C stops the comparison by SIGINT. A second Ctrl-C forces exit. Restart the 
         parser.error('provide --engine and --browser exactly once')
     if not os.getenv('CPU_SLOT_COUNT') or not os.getenv('TMPDIR'):
         parser.error('run under cpu-slot with TMPDIR set')
+    try:
+        browser = args.browser[0].resolve(strict=True)
+        if not browser.is_file() or not os.access(browser, os.X_OK):
+            parser.error(f'--browser {browser} must be executable')
+    except OSError as error:
+        parser.error(f'--browser: {error}')
+    try:
+        tree, pin = capture.pinned_tree(args.engine[0])
+        plans = select(args.engine[0], pin)
+        capture.documents(tree, sorted({item.path for item in plans.values()} |
+                                       {item.reference for item in plans.values() if isinstance(item, Pair)}))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(f'--engine: {error}')
     journey.prepare_loopback()
-    tree, pin = capture.pinned_tree(args.engine[0])
-    plans = select(args.engine[0], pin)
-    capture.documents(tree, sorted({item.path for item in plans.values()} |
-                                   {item.reference for item in plans.values() if isinstance(item, Pair)}))
-    browser = args.browser[0].resolve(strict=True)
     print(f'WPT {pin} browser {browser}', flush=True)
 
     def trial(origin: str) -> dict[str, Result]:

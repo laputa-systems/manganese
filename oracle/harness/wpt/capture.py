@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
 sys.path.insert(0, str(ROOT / 'oracle/harness/session-storage'))
 from restore import start
-from cdp import Cdp
+from cdp import Cdp, CdpError
 from launch import frozen_archive, verified_root
 from witness_signals import run_interruptible
 
@@ -237,15 +237,19 @@ class NavigationFailure(StrEnum):
     DISCONNECTED = 'unexpected end of file'
     FAILED = 'failed'
 
+    @classmethod
+    def from_wire(cls, reason: object) -> 'NavigationFailure':
+        try:
+            return cls(reason)
+        except ValueError:
+            return cls.FAILED
+
 
 class NavigationError(RuntimeError):
     def __init__(self, reply: dict[str, object]) -> None:
         super().__init__(f'could not navigate: {reply}')
         self.reason = str(reply.get('errorText') or 'missing loader ID')
-        try:
-            self.kind = NavigationFailure(self.reason)
-        except ValueError:
-            self.kind = NavigationFailure.FAILED
+        self.kind = NavigationFailure.from_wire(self.reason)
         self.cleanup_failed = False
 
 
@@ -284,7 +288,7 @@ def visit(client: Cdp, url: str) -> Iterator[str]:
         except (OSError, RuntimeError, ValueError) as error:
             if failure is None:
                 raise
-            if isinstance(failure, NavigationError):
+            if isinstance(failure, (NavigationError, CdpError)):
                 failure.cleanup_failed = True
             failure.add_note(f'closing page also failed: {error}')
 

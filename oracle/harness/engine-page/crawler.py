@@ -20,8 +20,12 @@ ARGS = ('--nocapture', '--test-threads=1', '--exact', TEST)
 def executable(description: str, instructions: str, *sources: Path) -> Path:
     parser = capture.Parser(allow_abbrev=False, description=description,
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""{instructions}
-Use a loopback-only namespace on Threadripper. Set TMPDIR to the checkout scratch directory.
-Ctrl-C stops the trial by SIGINT. A second Ctrl-C forces exit. Rerun from the beginning.
+Run on Threadripper inside agent-admit and cpu-slot, which supplies CPU_SLOT_COUNT.
+Set TMPDIR to the checkout scratch directory. Set test_bin with run.sh --build-only.
+  unshare -Urn python3 -B oracle/harness/engine-page/{Path(sys.argv[0]).name} "$test_bin"
+
+Ctrl-C interrupts the trial and closes its children before SIGINT exit (130).
+Cleanup can delay exit. A second Ctrl-C forces exit. Rerun from the beginning.
 
 {capture.FOOTER}""")
     modules = [Path(__file__), *sources, WPT / 'capture.py', WPT / 'resources_linux.py', WPT / 'ladybird.rev']

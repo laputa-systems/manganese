@@ -9,7 +9,7 @@ input as $header
     {source: $header, entries: {}, current: ""};
     $row[0] as $path
     | if .current == $path then .
-      elif $row[1] == "observe" then .
+      elif $row[1] == $observe then .
       else
         ($path | owner($areas)) as $area
         | .current = $path

@@ -29,7 +29,7 @@ def dependencies() -> set[Path]:
     return result
 
 
-def replay(files: set[Path], executable: Path, *args: str) -> subprocess.CompletedProcess:
+def replay(files: set[Path], executable: Path, *args: str) -> subprocess.CompletedProcess[str]:
     group = Path('/proc/self/cgroup').read_text().strip()
     if not re.fullmatch(r'0::/experimental/agent/[-_A-Za-z0-9]+', group):
         raise ValueError('use agent-admit with a 384 MiB leaf')

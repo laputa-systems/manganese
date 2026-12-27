@@ -4,6 +4,8 @@ from collections.abc import Iterator
 import os
 from pathlib import Path
 import re
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,41 @@ def counters(path: Path) -> dict[str, int]:
 
 
 @contextmanager
+def cleanup() -> Iterator[ExitStack]:
+    stack = ExitStack()
+    try:
+        yield stack
+    except BaseException:
+        try:
+            stack.close()
+        except Exception as error:
+            print(f'pool.py: cleanup also failed: {error}', file=sys.stderr)
+        raise
+    else:
+        stack.close()
+
+
+def wait_empty(group: Path) -> None:
+    with (group / 'cgroup.events').open() as events:
+        poll = select.poll()
+        poll.register(events, select.POLLPRI)
+        deadline = time.monotonic() + 2
+        while 'populated 1' in events.read().splitlines():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not poll.poll(remaining * 1000):
+                raise TimeoutError(f'{group} is still populated')
+            events.seek(0)
+
+
+def drain(pages: Path) -> None:
+    print('renderer events', counters(pages / 'memory.events'), flush=True)
+    wait_empty(pages)
+    for leaf in pages.glob('page-*'):
+        print('unreaped', leaf.name, counters(leaf / 'memory.events'), flush=True)
+        leaf.rmdir()
+
+
+@contextmanager
 def delegated() -> Iterator[Path]:
     entry = Path('/proc/self/cgroup').read_text().strip()
     if not re.fullmatch(r'0::/experimental/agent/[-_A-Za-z0-9]+', entry):
@@ -39,10 +76,11 @@ def delegated() -> Iterator[Path]:
     control = root / 'cgroup.subtree_control'
     if control.read_text().strip():
         raise ValueError('expected no delegated controllers yet')
-    with ExitStack() as stack:
+    with cleanup() as stack:
         manager = root / 'manager'
         manager.mkdir()
         stack.callback(manager.rmdir)
+        stack.callback(wait_empty, manager)
         (manager / 'cgroup.procs').write_text('0')
         stack.callback((root / 'cgroup.procs').write_text, '0')
         control.write_text('+memory')
@@ -53,16 +91,8 @@ def delegated() -> Iterator[Path]:
         (pages / 'memory.max').write_text(str(256 * MIB))
         (pages / 'memory.swap.max').write_text('0')
         (pages / 'cgroup.subtree_control').write_text('+memory')
-        try:
-            yield pages
-        finally:
-            print('renderer events', counters(pages / 'memory.events'), flush=True)
-            deadline = time.monotonic() + 2
-            while counters(pages / 'cgroup.events')['populated'] and time.monotonic() < deadline:
-                time.sleep(0.02)
-            for leaf in pages.glob('page-*'):
-                print('unreaped', leaf.name, counters(leaf / 'memory.events'), flush=True)
-                leaf.rmdir()
+        stack.callback(drain, pages)
+        yield pages
 
 
 def inspect(leaf: Path) -> int:
@@ -113,16 +143,17 @@ def pressure(pages: Path) -> None:
             exhaust(client, tab, 60)
             if journey.text(client, sibling, "document.title+'|'+(40+2)") != 'Sibling|42':
                 raise ValueError('a sibling stopped responding')
-        if victim.exists() or (Path('/proc') / str(pid)).exists():
-            raise ValueError('the browser did not reap the pressured page')
-        if {path: inspect(path) for path in pages.glob('page-*')} != before:
-            raise ValueError('a sibling was replaced')
         events = counters(pages / 'memory.events')
         if events['oom_group_kill'] != 1 or not events['oom_kill'] or counters(pages / 'memory.events.local')['max']:
             raise ValueError(f'expected one group kill without exhausting the aggregate, got {events}')
         with journey.capture.visit(client, 'data:text/html,<title>After</title>') as replacement:
             if journey.text(client, replacement, 'document.title') != 'After':
                 raise ValueError('failed to create a page after renderer death')
+            if victim.exists() or (Path('/proc') / str(pid)).exists():
+                raise ValueError('the browser did not reap the pressured page by replacement load')
+            after = {path: inspect(path) for path in pages.glob('page-*')}
+            if len(after) != len(before) + 1 or not before.items() <= after.items():
+                raise ValueError('a sibling was replaced or extra renderers remain')
 
 
 def aggregate(pages: Path) -> None:
@@ -142,11 +173,10 @@ def aggregate(pages: Path) -> None:
             raise ValueError('expected a tighter aggregate limit than the single page')
         prior = counters(pages / 'memory.events.local')
         groups = counters(pages / 'memory.events')['oom_group_kill']
-        try:
+        with cleanup() as stack:
+            stack.callback(limit.write_text, str(original))
             limit.write_text(str(cap))
             exhaust(client, session, 24)
-        finally:
-            limit.write_text(str(original))
         events = counters(pages / 'memory.events.local')
         if (events['max'] <= prior['max'] or events['oom'] <= prior['oom']
                 or counters(pages / 'memory.events')['oom_group_kill'] != groups + 1):
@@ -165,9 +195,18 @@ def main() -> None:
                                     journey.capture.ROOT / 'oracle/launch/cdp.py')
     with delegated() as pages, tempfile.TemporaryDirectory(dir=SCRATCH) as profile:
         env = dict(os.environ, MANGANESE=str(HOST), MANGANESE_TEST_PROFILE=profile)
-        run = subprocess.run([executable, *crawler.ARGS], env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
-        crawler.verify(run)
+        command = [executable, *crawler.ARGS]
+        with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as process:
+            try:
+                output, _ = process.communicate(timeout=90)
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+            crawler.verify(subprocess.CompletedProcess(command, process.returncode, output))
         print('crawler renderer peak', value(pages / 'memory.peak'), flush=True)
         print('crawler complete trial peak', value(pages.parent / 'memory.peak'), flush=True)
         if counters(pages / 'memory.events')['max'] or list(pages.glob('page-*')):
