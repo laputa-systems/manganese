@@ -2,7 +2,7 @@
 from enum import StrEnum
 import os
 from pathlib import Path
-from queue import Empty
+from queue import Empty, SimpleQueue
 import re
 import select
 import signal
@@ -93,6 +93,15 @@ def pressure(pages: Path, host: Path) -> None:
                 raise ValueError('a sibling was replaced or extra renderers remain')
 
 
+def expect_request(requests: SimpleQueue[tuple[str, str]], expected: str) -> None:
+    try:
+        path, _ = requests.get(timeout=5)
+    except Empty as error:
+        raise TimeoutError(f'missing loopback request for {expected}') from error
+    if path != expected:
+        raise ValueError(f'expected request for {expected}, got {path}')
+
+
 def switch_origin(pages: Path, host: Path) -> None:
     with (journey.connected(host) as client,
           journey.application('A') as first, journey.application('B') as second,
@@ -115,8 +124,8 @@ def switch_origin(pages: Path, host: Path) -> None:
             if journey.text(client, page, read) != first[0].removesuffix('/menu') + '|null':
                 raise ValueError('the first page inherited storage from the other port')
             journey.text(client, page, "localStorage.marker = 'A'")
-            if any(app[1].get(timeout=5)[0] != '/menu' for app in (first, second)):
-                raise ValueError('missing initial menu request')
+            for app in (first, second):
+                expect_request(app[1], '/menu')
             client.send('Network.enable', session=page)
             for source, target, marker in [(first, second, 'B'), (second, first, 'A')]:
                 menu, requests, release, delivered = source
@@ -132,15 +141,13 @@ def switch_origin(pages: Path, host: Path) -> None:
                         pending.send();
                         'sent'
                     """)
-                if requests.get(timeout=5)[0] != '/next':
-                    raise ValueError('missing pending transfer before navigation')
+                expect_request(requests, '/next')
                 journey.replace(client, page, start, destination)
                 if leaf.exists() or (Path('/proc') / str(pid)).exists():
                     raise ValueError('the old renderer survived the replacement load')
                 current()
                 journey.check_late_response(client, page, start, release, delivered)
-                if target[1].get(timeout=5)[0] != '/replacement':
-                    raise ValueError('wrong server for the replacement')
+                expect_request(target[1], '/replacement')
                 if journey.text(client, page, read) != destination.removesuffix('/') + '|' + marker:
                     raise ValueError('wrong storage area after switching origins')
                 if journey.text(client, sibling, read) != second[0].removesuffix('/menu') + '|B':

@@ -7,11 +7,12 @@ import subprocess
 import sys
 from contextlib import nullcontext
 from pathlib import Path
+from queue import Empty
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from pool import address_space, initial_session, kill_browser
+from pool import address_space, expect_request, initial_session, kill_browser
 from sample import Basis, CdpError, Document, Outcome, Pair, Relation, capture, grade, journey, run, select
 
 HERE = Path(__file__).resolve().parent
@@ -37,15 +38,25 @@ def interrupt_probe() -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_origin_request_errors(self):
+        requests = Mock()
+        requests.get.side_effect = [Empty, ('/next', 'Browser')]
+        with self.assertRaisesRegex(TimeoutError, '/menu'):
+            expect_request(requests, '/menu')
+        with self.assertRaisesRegex(ValueError, '/replacement, got /next'):
+            expect_request(requests, '/replacement')
+
     def test_wasm_artifacts(self):
         engine = 'libwasm_engine'
         jit = 'libwasm_jit'
         for names, accepted in [([], False), ([engine], True), ([jit], False), ([engine, jit], False)]:
             with self.subTest(names=names):
                 artifacts = [{'reason': 'compiler-artifact', 'target': {'name': name}} for name in names]
+                for name in (jit, engine):
+                    artifacts.append({'reason': 'compiler-message', 'target': {'name': name}})
                 artifacts.append({'reason': 'build-finished', 'success': True})
                 result = subprocess.run(['jaq', '-ne', '-f', HERE / 'interpreter.jaq'],
-                                        input='\n'.join(map(json.dumps, artifacts)), text=True,
+                                        input='\n'.join(map(json.dumps, artifacts)), text=True, check=False,
                                         capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
                 self.assertEqual(json.loads(result.stdout), accepted)

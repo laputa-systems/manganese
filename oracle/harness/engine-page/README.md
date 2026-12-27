@@ -665,7 +665,7 @@ The `socket` journey opens a WebSocket to a local listener. At
 `58f20740` the page disconnected. Now the script observes CONNECTING,
 then an error and an unclean close with code 1006 and state CLOSED.
 Sending while connecting throws InvalidStateError. Sending after
-close or while a second socket is closing sends no bytes. Closing
+close or while a second socket is closing triggers no extra callback. Closing
 the second socket immediately produces just one error and close for
 that socket. Only the final HTTP callback reaches the listener.
 This checks refusal and continued page service. WebSocket transport
