@@ -34,6 +34,7 @@ class Case(StrEnum):
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
     TURNS = 'turns'
+    SILENT = 'silent'
     RUNTIME = 'runtime'
 
 
@@ -83,6 +84,8 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                 </script>"""
             elif self.path == '/replacement':
                 content, body = 'text/html', b'<!doctype html><title>Replacement</title><p>New order</p>'
+            elif self.path == '/stock?item=coffee':
+                content, body = 'text/plain', b'reserved'
             elif self.path == '/next':
                 if not release.wait(timeout=10):
                     self.send_error(504)
@@ -195,6 +198,86 @@ def turns(client: capture.Cdp) -> None:
         if before == screenshot(client, page) or not requests.empty():
             raise ValueError('frame had no visible effect or made an unexpected request')
         print('page turns', status, flush=True)
+
+
+def silent(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, requests, release, _), capture.visit(client, url) as page:
+        path, agent = requests.get(timeout=5)
+        if path != '/menu' or not agent:
+            raise ValueError('expected a menu navigation with a user agent')
+        client.send('Network.enable', session=page)
+        before = screenshot(client, page)
+        source = """let order = [];
+            const load = () => {
+                const request = new XMLHttpRequest();
+                request.open('GET', '/next');
+                request.onload = () => {
+                    order.push(request.status);
+                    setTimeout(() => requestAnimationFrame(() => {
+                        item.className = 'served';
+                        item.textContent = request.responseText;
+                        queueMicrotask(() => {
+                            order.push('paint');
+                            const stock = new XMLHttpRequest();
+                            stock.open('GET', '/stock?item=coffee');
+                            stock.onload = () => order.push(stock.status, stock.responseText);
+                            stock.send();
+                        });
+                    }), 40);
+                };
+                request.send();
+            };
+            clearTimeout(setTimeout(() => order.push('canceled'), 20));
+            cancelAnimationFrame(requestAnimationFrame(() => order.push('canceled')));
+            Promise.resolve().then(() => order.push('promise'));
+            setTimeout(() => {
+                order.push('timer');
+                requestAnimationFrame(() => { order.push('frame'); load(); });
+            }, 90);
+            'scheduled'"""
+        if text(client, page, source) != 'scheduled':
+            raise ValueError('could not start callbacks')
+        for expected in ('/next', '/stock?item=coffee'):
+            if requests.get(timeout=5) != (expected, agent):
+                raise ValueError(f'unexpected request or identity for {expected}')
+            release.set()
+            sent = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+            done = client.wait_event('Network.loadingFinished', session=page, timeout=5)
+            if (not sent.get('requestId') or sent['requestId'] != done.get('requestId') or sent.get('type') != 'XHR'
+                    or sent.get('request', {}).get('url') != url.removesuffix('/menu') + expected):
+                raise ValueError(f'unexpected XHR events {sent!r} {done!r}')
+        status = text(client, page, "order.join('|') + '|' + item.textContent")
+        if status != f'promise|timer|frame|200|paint|200|reserved|{ANSWER}' or screenshot(client, page) == before:
+            raise ValueError(f'unexpected autonomous callback result {status!r}')
+        if not requests.empty():
+            raise ValueError('unexpected additional request')
+        print('unprompted requests', status, flush=True)
+
+
+def silent_abort(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, requests, release, delivered), capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('expected a menu navigation')
+        client.send('Network.enable', session=page)
+        source = """const blocked = new XMLHttpRequest();
+            blocked.open('GET', '/next');
+            blocked.onabort = () => item.textContent = 'aborted';
+            blocked.send(); 'waiting'"""
+        if text(client, page, source) != 'waiting' or requests.get(timeout=5)[0] != '/next':
+            raise ValueError('expected a pending request')
+        sent = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+        if text(client, page, "setTimeout(() => blocked.abort(), 60); item.textContent") != 'Order tea':
+            raise ValueError('request aborted before its timer')
+        failure = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+        if (not sent.get('requestId') or failure.get('requestId') != sent['requestId']
+                or failure.get('canceled') is not True or failure.get('errorText') != 'net::ERR_ABORTED'):
+            raise ValueError(f'timed abort failed {failure!r}')
+        release.set()
+        if not delivered.wait(timeout=5) or text(client, page, 'item.textContent') != 'aborted':
+            raise ValueError('late response survived timed abort')
+        if client.send('Network.getCookies', {'urls': [url]}, session=page).get('cookies') != []:
+            raise ValueError('aborted request set a cookie')
+        print('timed abort canceled the transfer and discarded its late cookie', flush=True)
 
 
 def runtime(client: capture.Cdp) -> None:
@@ -374,7 +457,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
     parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, storage, properties, origins, active page turns or a script and Wasm check')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, storage, properties, origins, active or silent page turns or a script and Wasm check')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -407,6 +490,9 @@ def run(browser: Path, case: Case) -> None:
                     print(url, 'opaque origin serialized as null', flush=True)
         elif case is Case.TURNS:
             turns(client)
+        elif case is Case.SILENT:
+            silent_abort(client)
+            silent(client)
         elif case is Case.RUNTIME:
             runtime(client)
         elif case is Case.PROPERTIES:

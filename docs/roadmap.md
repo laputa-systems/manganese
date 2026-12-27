@@ -33,13 +33,18 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  167,514,752 byte file with embedded fonts. All nine browser journeys,
+  167,518,352 byte file with embedded fonts. All ten browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,588,032 charged
+  pending request passed. The pool peaked at 120,893,440 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
-  and seven of twelve CSS relations. DevTools queries still drive
-  the callback test. The link still needs 737 Ladybird C++ objects,
+  and seven of twelve CSS relations. The browser schedules another
+  page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
+  from Vanadium `add3e92`. With no further client commands the page
+  started two GETs, updated the DOM and changed the pixels. A timed
+  abort also canceled a blocked transfer. The private build uses both
+  the protocol and facade from that revision. The product pin stays
+  at `5db8c4a1`. The link still needs 737 Ladybird C++ objects,
   four facade objects and native libraries beyond the shipping allowance.
   Keep it experimental. The [collector review](../oracle/harness/engine-page/README.md#collector-and-page-lifetime)
   found a weak token retained by LibJS. The fix passed the page
@@ -47,9 +52,8 @@ This is the single plan for this repository: all current and future work, and th
   with the page libraries repeated the 92983 passes and all 21
   diagnostics before and after that fix. Both LLVM and
   strict Forge passed 33 standalone tests in debug and release.
-  Next, deliver pending work during client silence and remove the
-  first unused services. Finish independent review of the host and
-  its heap interfaces before H5.
+  Next, remove camera and WebRTC clients. Finish independent review
+  of the host and its heap interfaces before H5.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 

@@ -8,10 +8,17 @@ out=$2
 harness=$PWD/oracle/harness/engine-page
 mkdir -p "$TMPDIR/target" "$out/host"
 mkdir -p "$wpt_stage/crates/manganese/src" "$wpt_stage/scripts"
-for file in crates/manganese/src/main.rs scripts/native; do cp "$file" "$wpt_stage/$file"; done
+for file in crates/manganese/src/main.rs crates/manganese/src/browser.rs crates/manganese/src/devtools.rs scripts/native; do cp "$file" "$wpt_stage/$file"; done
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/embedded.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scheduling.patch"
 child=crates/manganese/src/child.rs
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$child" <"$harness/pool.patch"
+protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
+# shellcheck disable=SC2016 # jaq binds $source and $protocol.
+jaq -e --from toml --to toml --arg protocol "$protocol" '
+    .workspace.dependencies."web-protocol".git as $source |
+    select(.patch[$source] == null) | .patch[$source] = {"web-protocol":{path:$protocol}}
+' Cargo.toml >"$wpt_stage/workspace.toml"
 manifest=crates/manganese/Cargo.toml
 jaq --from toml . Cargo.toml "$manifest" >"$wpt_stage/inputs.json"
 jaq -s -e --arg root "$PWD" -f "$harness/manifest.jaq" "$wpt_stage/inputs.json" >"$wpt_stage/engine.json"
@@ -27,11 +34,15 @@ jaq -e --from toml --to toml '
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
             .dependencies += ["rand_chacha 0.3.1"]
+        elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"
 export ENGINE_POOL="$harness/pool.rs" PAGE_MAP="$wpt_stage/browser.map" PAGE_LINK="$wpt_stage/page.rsp"
 bwrap --die-with-parent --unshare-user --dev-bind / / \
     --ro-bind "$wpt_stage/crates/manganese/src/main.rs" "$PWD/crates/manganese/src/main.rs" \
+    --ro-bind "$wpt_stage/crates/manganese/src/browser.rs" "$PWD/crates/manganese/src/browser.rs" \
+    --ro-bind "$wpt_stage/crates/manganese/src/devtools.rs" "$PWD/crates/manganese/src/devtools.rs" \
+    --ro-bind "$wpt_stage/workspace.toml" "$PWD/Cargo.toml" \
     --ro-bind "$wpt_stage/Cargo.lock" "$PWD/Cargo.lock" \
     --ro-bind "$wpt_stage/Cargo.toml" "$PWD/$manifest" --ro-bind "$wpt_stage/scripts/native" "$PWD/scripts/native" \
     --ro-bind "$wpt_stage/child.rs" "$PWD/$child" --bind "$out/host" "$TMPDIR/target" \

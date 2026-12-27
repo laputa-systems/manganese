@@ -503,7 +503,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `381614a84bb5d710b332f40cc91dc8cf792e4b94`, and `SHADOWDRIVER_SOURCE` to the
+at `add3e92d93cef6704a1a6da552ad1277a6647e43`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -527,7 +527,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns runtime; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -557,8 +557,9 @@ methods. Remove the warning exception when the pin uses the new names.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and keeps the locked package sources. It uses kache and
-mold. The page still has to pass the browser's typed reply, descriptor,
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/add3e92/crates/web-protocol)
+as the experimental facade for every package in the private link.
+The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
 have static storage and never cross a process boundary as typeface
 objects.
@@ -576,18 +577,49 @@ one denied futex wake and no repeated waits. The filter is unchanged.
 A page that fails to seed exits with 70. A missing seed, a generator
 already in use or a render call with too little stack left terminates
 the worker with 71, 72 or 73 respectively. A callback can hold heap
-borrows. Unwinding through the foreign call or switching threads would
-violate that contract. The browser reaps the worker. Deep layout can
-still exhaust the stack outside this guard.
+borrows. The page exits at this boundary without running exit handlers
+or unwinding through the donor. The browser reaps the worker. Deep
+layout can still exhaust the stack outside this guard.
 
 The static facade starts a visible page with an input queue. Each request
 check [dispatches expired timers](timers.patch) and offers a frame after
 at least 1/60 second. The `turns` test checks cancellation, a promise,
 a timer, an animation callback, a microtask, a DOM change and a new PNG.
-It failed on the previous executable. DevTools queries still drive these
-turns. The `runtime` case creates a detached document, samples Math.random
+The `runtime` case creates a detached document, samples Math.random
 and validates a small Wasm module and its truncated form. Its exported
 function returns 42 in each of 1,000 calls. This is an interpreter check.
+
+### When the client is silent
+
+An empty request check can now return a single nonzero relative delay.
+The page asks for the earliest timer or requested frame. A pending
+abort or ready work requests a prompt check. The [browser](scheduling.patch)
+keeps at most one deadline per document. It waits at least 4 ms,
+checks for closure and responses before the turn and rotates the
+tab queue afterward. A fresh check replaces the deadline. Idle and
+navigation clear it. An unsolicited packet, zero delay, wrong request
+ID or attachment fails protocol validation. A wake grants no network
+access. Transfers still need browser approval.
+
+The `silent` case in [journey.py](journey.py) sends no commands
+between scheduling and receiving the final network event. A timer
+and frame start the first GET. Its response starts another timer
+and frame. A microtask starts a second GET. Check the server paths,
+user agent, request IDs, both status codes and bodies, callback
+order, DOM and changed pixels. A separate timer aborts a pending
+request. Observe the cancellation before releasing the response and
+check that its late cookie never appears. The previous browser at
+`2a2e63a6` timed out waiting for the abort. The earlier request-only
+test at `003c42c6` timed out waiting for the first GET. The test runner
+terminates the browser on failure and drains empty page groups.
+
+A [separate facade check](https://github.com/laputa-systems/vanadium/blob/ac9d7e32a06fb3493f9c7cbd8f75fb33bce58969/tools/libweb-probe/requests.c)
+arms 400 ms and 30 ms alarms. The earlier deadline must win and
+clearing it must restore the later deadline. Twelve runs passed
+against the static archives. Moving the early alarm to 600 ms failed
+the first check. Omitting cancellation failed the second.
+
+### Address limits and link checks
 
 LibGC originally reserved 1200 MiB of sparse tables in **every**
 process before entering `main`. The network worker then faulted while
@@ -609,28 +641,28 @@ JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 167,514,752 byte static PIE,
-SHA-256 `bcfb14387dcd6154491d7fc59f43c1f37169f1d3571389b97831dfedd865d238`.
+On 2026-12-27 the build above produced a 167,518,352 byte static PIE,
+SHA-256 `85a192ea62120a33240d11a7aacb974c508aee229c4796144aa2f2fc6ec66b32`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
 * All six facade checks and the missing-table control passed. The
-  browser passed the nine journey modes, including 19/19 local pages,
+  browser passed the ten journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build.
 * [The crawler](pool.py) ran the pinned Shadowdriver test with two
   executables in the isolated root. Only the test and browser binaries
   supplied application code and resources. The ten tabs and the initial
-  page used 103,608 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,588,032 bytes charged and the whole trial at
-  163,102,720. Neither limit recorded an event during the crawl.
+  page used 103,684 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 120,893,440 bytes charged and the whole trial at
+  158,945,280. Neither limit recorded an event during the crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,488 KiB under
+  page or network worker. Network virtual size was 135,492 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -645,9 +677,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 737 contributed 7,046,860 bytes
+Of 961 C++ inputs reported by Ninja, 737 contributed 7,047,355 bytes
 of text across 23 Ladybird components. Four additional facade objects
-contributed 49,748 bytes. Some of the largest inputs follow.
+contributed 50,068 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

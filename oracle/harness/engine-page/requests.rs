@@ -14,6 +14,8 @@ unsafe extern "C" {
     unsafe fn lb_title(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     unsafe fn lb_take_request(page: *mut c_void, serial: &mut u64, path: *mut u8,
         capacity: usize, written: &mut usize) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_next_wake(page: *mut c_void, milliseconds: &mut u32) -> c_int;
     unsafe fn lb_check_request(page: *mut c_void, serial: u64, active: &mut c_int) -> c_int;
     unsafe fn lb_response(page: *mut c_void, serial: u64, status: c_uint, body: *const u8, length: usize) -> c_int;
     unsafe fn lb_network_error(page: *mut c_void, serial: u64) -> c_int;
@@ -70,6 +72,17 @@ impl Host {
                         let reference = std::str::from_utf8(&path[..written]).map_err(|_| Failure::Internal)?;
                         FromPage::Request { id, serial, reference: reference.into() }
                     }
+                    #[cfg(feature = "embedded")]
+                    None if written == 0 => {
+                        let mut delay = 0;
+                        // SAFETY: the live page and delay slot are exclusive for this call.
+                        if unsafe { lb_next_wake(self.page, &mut delay) } != 0 { return Err(Failure::Internal); }
+                        match std::num::NonZeroU32::new(delay) {
+                            Some(milliseconds) => FromPage::WakeAfter { id, milliseconds },
+                            None => FromPage::Idle { id },
+                        }
+                    }
+                    #[cfg(not(feature = "embedded"))]
                     None if written == 0 => FromPage::Idle { id },
                     None => return Err(Failure::Internal),
                 }

@@ -19,6 +19,7 @@ clang -Wall -Wextra -Werror -fPIE -std=c11 -c "$source/standalone-random.c" -o "
 for test in navigation smoke requests scroll pixels; do
     set --
     if [ "$test" = smoke ]; then set -- -DLB_REQUESTS; fi
+    if [ "$test" = requests ]; then set -- -DLB_MANUAL_TICK; fi
     clang -Wall -Wextra -Werror -fPIE -std=c11 "$@" -c "$source/$test.c" -o "$dir/test/$test.o"
     clang -fuse-ld=lld -L"$rustlib" -static-pie -Wl,--gc-sections,--threads="$CPU_SLOT_COUNT" \
         "$dir/test/$test.o" "$dir/test/standalone-random.o" "-Wl,@$dir/page.rsp" -lgcc_eh -o "$dir/test/$test"
@@ -39,6 +40,9 @@ clang -fuse-ld=lld -L"$rustlib" -static-pie -Wl,--gc-sections,--threads="$CPU_SL
 require_static_pie "$g/lifetime" "$g"
 prlimit --core=0:0 -- timeout -k 2 30 bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net \
     --clearenv --dev /dev --proc /proc --ro-bind "$g/lifetime" /test --remount-ro / -- /test --nonpage
+code=0
+check lifetime --unknown || code=$?
+test "$code" = 2 || { echo "unexpected lifetime argument status $code" >&2; exit 1; }
 check lifetime --stop-before-open
 check lifetime
 

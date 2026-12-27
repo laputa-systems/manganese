@@ -1,0 +1,94 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -104,6 +104,7 @@
+
+ pub struct Page {
+     process: Process,
++    pub(crate) wake: Option<Instant>,
+ }
+
+ #[derive(Debug)]
+@@ -186,7 +187,7 @@
+         let commit = ToPage::Commit { id: process.next, path, bytes: html.len() as u32 };
+         let dom = process.call(commit, Some(html))?.1.ok_or(io::ErrorKind::InvalidData)?;
+         let dom = String::from_utf8(dom).map_err(|_| io::ErrorKind::InvalidData)?;
+-        Ok((Self { process }, dom))
++        Ok((Self { process, wake: None }, dom))
+     }
+
+     pub fn set_identity(&mut self, identity: PageIdentity) -> io::Result<()> {
+@@ -215,9 +216,15 @@
+     }
+
+     pub fn take_request(&mut self) -> io::Result<Option<(NonZeroU64, String)>> {
++        self.wake = None;
+         let (reply, _) = self.process.call(ToPage::TakeRequest { id: self.process.next }, None)?;
+         match reply {
+             FromPage::Idle { .. } => Ok(None),
++            FromPage::WakeAfter { milliseconds, .. } => {
++                let delay = Duration::from_millis(u64::from(milliseconds.get().max(4)));
++                self.wake = Some(Instant::now() + delay);
++                Ok(None)
++            }
+             FromPage::Request { serial, reference, .. } => Ok(Some((serial, reference))),
+             _ => Err(io::ErrorKind::InvalidData.into()),
+         }
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -8,7 +8,7 @@
+ use std::rc::Rc;
+ use std::sync::Arc;
+ use std::task::Poll;
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+
+ use devtools_endpoint::cdp::{Identity, UserAgentOverride};
+ use devtools_endpoint::endpoint::{
+@@ -108,10 +108,13 @@
+     Response { tab: usize, slot: usize, result: io::Result<crate::network::Load> },
+     Page(Option<PageCommand>),
+     Inspect(usize, Option<RendererCommand>),
++    Wake(usize),
+     Checkpoint,
+ }
+
+ async fn next(requests: &NavigationReceiver, tabs: &mut [Tab]) -> Event {
++    let check = Instant::now() + Duration::from_millis(50);
++    let deadline = tabs.iter().filter_map(|tab| tab.page.wake).fold(check, Instant::min);
+     let inspector = poll_fn(|cx| {
+         for (index, tab) in tabs.iter_mut().enumerate() {
+             if let Some(document) = tab.page.network_document() { document.expire_idle_connection(); }
+@@ -121,6 +124,9 @@
+                     return Poll::Ready(Event::Response { tab: index, slot, result });
+                 }
+             }
++            if tab.page.wake.is_some_and(|deadline| deadline <= Instant::now()) {
++                return Poll::Ready(Event::Wake(index));
++            }
+             if let Poll::Ready(command) = tab.commands.as_mut().poll_next(cx) {
+                 return Poll::Ready(Event::Inspect(index, command));
+             }
+@@ -128,7 +134,7 @@
+         Poll::Pending
+     });
+     let stop = async {
+-        smol::Timer::after(Duration::from_millis(50)).await;
++        smol::Timer::at(deadline).await;
+         Event::Checkpoint
+     };
+     smol::future::or(async { Event::Page(requests.recv().await) }, smol::future::or(inspector, stop)).await
+@@ -294,6 +300,14 @@
+                     }
+                     self.tabs.rotate_left(index + 1);
+                 }
++                Event::Wake(index) => {
++                    let tab = &mut self.tabs[index];
++                    tab.page.wake = None;
++                    if let Err(error) = tab.sync_identity(&self.events, None).and_then(|()| tab.poll_requests(&self.events)) {
++                        eprintln!("manganese: failed to advance the page: {error}");
++                    }
++                    self.tabs.rotate_left(index + 1);
++                }
+                 Event::Inspect(index, Some(command)) => {
+                     if let Err(error) = self.tabs[index].inspect(command, &self.events)
+                         && !(error.kind() == io::ErrorKind::ConnectionAborted

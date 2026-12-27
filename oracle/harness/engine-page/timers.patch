@@ -4,7 +4,7 @@ See ../engine-js/LICENSE.ladybird.
 
 --- a/Libraries/LibCore/EventLoopImplementationUnix.cpp
 +++ b/Libraries/LibCore/EventLoopImplementationUnix.cpp
-@@ -236,6 +236,16 @@
+@@ -236,6 +236,29 @@
  #endif
  }
 
@@ -16,6 +16,19 @@ See ../engine-js/LICENSE.ladybird.
 +    auto now = MonotonicTime::now();
 +    thread_data.timeouts.absolutize_relative_timeouts(now);
 +    thread_data.timeouts.fire_expired(now);
++}
++
++extern "C" u32 lb_next_timer_delay();
++extern "C" u32 lb_next_timer_delay()
++{
++    auto& thread_data = ThreadData::the();
++    MutexLocker locker(thread_data.mutex);
++    auto now = MonotonicTime::now();
++    thread_data.timeouts.absolutize_relative_timeouts(now);
++    auto expiry = thread_data.timeouts.next_timer_expiration();
++    if (!expiry.has_value())
++        return 0;
++    return static_cast<u32>(clamp<i64>((expiry.value() - now).to_ceiled_milliseconds(), 1, NumericLimits<u32>::max()));
 +}
 +
  void EventLoopManagerUnix::wait_for_events(EventLoopImplementation::PumpMode mode)
