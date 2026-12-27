@@ -93,6 +93,63 @@ def pressure(pages: Path, host: Path) -> None:
                 raise ValueError('a sibling was replaced or extra renderers remain')
 
 
+def switch_origin(pages: Path, host: Path) -> None:
+    with (journey.connected(host) as client,
+          journey.application('A') as first, journey.application('B') as second,
+          journey.capture.visit(client, second[0]) as sibling):
+        read = "location.origin + '|' + localStorage.getItem('marker')"
+        if journey.text(client, sibling, "localStorage.marker = 'B'") != 'B':
+            raise ValueError('could not write sibling marker')
+        stable = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
+        if len(stable) != 2:
+            raise ValueError('expected the blank tab and one sibling')
+
+        def current() -> tuple[Path, int]:
+            live = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
+            if len(live) != 3 or not stable.items() <= live.items():
+                raise ValueError('origin switch replaced a sibling or left extra renderers')
+            leaf, = live.keys() - stable.keys()
+            return leaf, live[leaf]
+
+        with journey.capture.visit(client, first[0]) as page:
+            if journey.text(client, page, read) != first[0].removesuffix('/menu') + '|null':
+                raise ValueError('the first page inherited storage from the other port')
+            journey.text(client, page, "localStorage.marker = 'A'")
+            if any(app[1].get(timeout=5)[0] != '/menu' for app in (first, second)):
+                raise ValueError('missing initial menu request')
+            client.send('Network.enable', session=page)
+            for source, target, marker in [(first, second, 'B'), (second, first, 'A')]:
+                menu, requests, release, delivered = source
+                start = menu.removesuffix('menu')
+                destination = target[0].removesuffix('menu')
+                leaf, pid = current()
+                if source is first:
+                    journey.click_order(client, page)
+                else:
+                    journey.text(client, page, """
+                        let pending = new XMLHttpRequest();
+                        pending.open('GET', '/next');
+                        pending.send();
+                        'sent'
+                    """)
+                if requests.get(timeout=5)[0] != '/next':
+                    raise ValueError('missing pending transfer before navigation')
+                journey.replace(client, page, start, destination)
+                if leaf.exists() or (Path('/proc') / str(pid)).exists():
+                    raise ValueError('the old renderer survived the replacement load')
+                current()
+                journey.check_late_response(client, page, start, release, delivered)
+                if target[1].get(timeout=5)[0] != '/replacement':
+                    raise ValueError('wrong server for the replacement')
+                if journey.text(client, page, read) != destination.removesuffix('/') + '|' + marker:
+                    raise ValueError('wrong storage area after switching origins')
+                if journey.text(client, sibling, read) != second[0].removesuffix('/menu') + '|B':
+                    raise ValueError('sibling storage changed during navigation')
+    if list(pages.glob('page-*')) or counters(pages / 'memory.events')['max']:
+        raise ValueError('origin switch left renderer groups or reached a limit')
+    print('two origin switches, renderers reaped before late replies, sibling and storage intact', flush=True)
+
+
 def initial_session(client: journey.capture.Cdp) -> str:
     targets = client.send('Target.getTargets').get('targetInfos')
     if (not isinstance(targets, list) or len(targets) != 1 or not isinstance(targets[0], dict)
@@ -259,6 +316,8 @@ def main() -> None:
         print('crawler renderer events', events, 'pool only', local, flush=True)
         if events['max']:
             raise ValueError(f"crawler reached a limit, pool events {local['max']}, leaf events {events['max'] - local['max']}")
+        if static:
+            switch_origin(pages, host)
         pressure(pages, host)
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)
         aggregate(pages, host)

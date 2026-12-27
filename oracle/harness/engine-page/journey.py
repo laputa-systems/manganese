@@ -186,13 +186,17 @@ def screenshot(client: capture.Cdp, session: str) -> str:
     return hashlib.sha256(png).hexdigest()
 
 
-def replace(client: capture.Cdp, page: str, url: str, release: threading.Event, delivered: threading.Event) -> None:
+def replace(client: capture.Cdp, page: str, url: str, destination: str) -> None:
     request = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
     if request.get('type') != 'XHR' or not request.get('requestId') or request.get('request', {}).get('url') != url + 'next':
         raise ValueError(f'unexpected pending request {request!r}')
-    loader = client.send('Page.navigate', {'url': url + 'replacement'}, session=page)
+    loader = client.send('Page.navigate', {'url': destination + 'replacement'}, session=page)
     if loader.get('errorText') or not loader.get('loaderId'):
         raise capture.NavigationError(loader)
+    document = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+    if (document.get('type') != 'Document' or document.get('loaderId') != loader['loaderId']
+            or document.get('request', {}).get('url') != destination + 'replacement'):
+        raise ValueError(f'wrong replacement navigation {document!r}')
     failure = client.wait_event('Network.loadingFailed', session=page, timeout=5)
     if (failure.get('requestId') != request['requestId'] or failure.get('type') != 'XHR'
             or failure.get('errorText') != 'net::ERR_ABORTED' or failure.get('canceled') is not True):
@@ -202,6 +206,9 @@ def replace(client: capture.Cdp, page: str, url: str, release: threading.Event, 
         event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
         if event.get('loaderId') == loader['loaderId'] and event.get('name') == 'load':
             break
+
+
+def check_late_response(client: capture.Cdp, page: str, url: str, release: threading.Event, delivered: threading.Event) -> None:
     release.set()
     if not delivered.wait(timeout=5):
         raise TimeoutError('no late response')
@@ -569,7 +576,9 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
             raise ValueError(f'wrong pending request state {pending!r}')
         print('pending', pending, flush=True)
         if cancel:
-            replace(client, page, url.removesuffix('menu'), release, delivered)
+            root = url.removesuffix('menu')
+            replace(client, page, root, root)
+            check_late_response(client, page, root, release, delivered)
             if requests.get(timeout=5) != ('/replacement', agent) or not requests.empty():
                 raise ValueError('unexpected requests during replacement')
             print('canceled XHR and discarded late cookie', flush=True)

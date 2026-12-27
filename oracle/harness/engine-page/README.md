@@ -837,6 +837,24 @@ check also clears the 400 ms alarm. Only a longer deadline or no
 deadline may remain. This passed 24 runs and failed without the last
 clear. A longer internal timer remained in the trial.
 
+### Origin changes with a pending transfer
+
+After both crawls, [the static pool test](pool.py) opens two
+independent loopback servers on different ports. A sibling at B
+stores its own marker. A new tab at A must start without it. The
+new tab writes A, starts an XHR and navigates to B while A holds
+the response. Repeat from B back to A with a second pending XHR.
+
+For both moves, match the canceled request ID and the destination
+document URL and loader ID through the load event. Before releasing
+the response, check that the old PID and renderer cgroup are gone.
+Check the new renderer's limits and require the same sibling and
+blank-page processes throughout. After release, reject any late
+cookie and require the destination's own marker. Cookies share a
+host across ports. Only the storage assertion distinguishes the two
+origins. This checks top-level replacement on loopback. Nested frames,
+redirect chains and general isolation review remain separate.
+
 ### Address limits and link checks
 
 LibGC originally reserved 1200 MiB of sparse tables in **every**
@@ -879,6 +897,10 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   163,311,616. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
+* [Both origin changes](#origin-changes-with-a-pending-transfer)
+  retired the old renderer before the late response. Both markers
+  survived and the sibling stayed live. No renderer group remained
+  on exit and neither budget was exhausted.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
