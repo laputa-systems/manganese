@@ -1,0 +1,130 @@
+# E1 B, a reduced Ladybird test-web runtime
+
+This experiment repackages the [pinned musl build](../wpt/ladybird.rev)
+without relinking it. On Threadripper the reduced filesystem passed the
+same 21 local tests as the warm build. It kept 449,872,447 of 525,242,079
+regular file bytes. Removing eight unused helper executables saved
+46,174,792 bytes. The surviving LibWeb alone is 94,100,944 bytes.
+
+## Reproduce
+
+Use a clean checkout with the existing [test-web build](../wpt/README.md#local-browser-contracts)
+at its **original physical path**. It has absolute library search paths.
+The example uses the warm build in the primary checkout from a lane
+under `.work/wt/`. Set `LADYBIRD_ROOT` to that existing directory if
+running elsewhere. No build, fetch, service endpoint or downloads are needed.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+export LADYBIRD_ROOT="$(realpath ../../tmp/ladybird-recovery-1f8ec02)"
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
+  python3 -B oracle/harness/engine-closure/run.py --ladybird "$LADYBIRD_ROOT"
+```
+
+This uses the Threadripper x86-64 musl host, its Python 3.14 including
+cryptography, Git, readelf, strace, bubblewrap and the build's own Ninja.
+The measured test-web SHA-256 was
+`a53789b0fd5839ace5360f0860c6d2c99efda4f65c8351986c7fb2268f74bbef`.
+The runner checks the Git revision, clean status and release COMMIT
+before and after the replay. Those checks cannot authenticate ignored
+build products. Compare the printed digest and the per-file inventory
+when using another build.
+
+A successful run prints its disposable `closure-*.verified` directory.
+Each run starts fresh. The directory contains the reduced `root/`,
+the records below and each run's inputs, output, test status and raw
+traces where applicable. All paths in the inventory refer to their
+original locations inside the namespace.
+
+## What was measured
+
+| Regular files | Kept files | Kept bytes | Omitted bytes |
+| --- | ---: | ---: | ---: |
+| test-web | 1 | 628,096 | 0 |
+| libexec | 5 | 33,647,408 | 46,174,792 |
+| Lagom shared libraries | 31 | 206,419,920 | 9,722,312 |
+| Target dependency libraries including OpenSSL legacy provider | 51 | 105,413,660 | 7,609,662 |
+| Ladybird resources, notices and fixture sources | 93 | 6,290,579 | 11,862,866 |
+| Host ELF including musl and fixture Python | 84 | 93,265,520 | 0 |
+| Host data including Python sources, fontconfig and certificates | 337 | 4,207,264 | 0 |
+| Total | 602 | 449,872,447 | 75,369,632 |
+
+`inventory.tsv` gives each path, group, decision, bytes, exact Ninja
+path membership and SHA-256. The comparison pool includes the runner,
+all release libexec files, top-level DSOs in release/lib and the dynamic
+target lib directory, release/share, the four linked LibWeb test
+directories excluding bytecode caches, and any additional retained files.
+It charges the same observed host files to both sides. Logical sizes count
+regular paths once and exclude aliases, directories, writable test data,
+generated profiles and instrumentation. This is a defined candidate pool.
+The unmodified build has no official package with that size.
+
+* **Build.** `inputs.txt` records `ninja -t inputs test-web`. Normalizing
+  paths gave 6,953 distinct paths including 57 static archives.
+  `recorded.txt` lists 4,599 of those paths present as outputs in the
+  release Ninja log, including 1,305 objects. The UA stylesheet compiler
+  (6,150,048 bytes) is a build tool and excluded from both payloads.
+  Ninja does not fully describe Rust transitive inputs or configure tools.
+  An archive's code may survive in a linked library.
+* **ELF.** `needed.json` records readelf DT_NEEDED edges for each
+  executed image, mapped shared object and the musl loader. The runner
+  has 15 direct dependencies. Traversal by SONAME from all executed
+  images reached 103 of 172 ELF files including the roots.
+  `additional.txt` lists the other 69, including 28 Python modules and
+  both system and Ladybird libavcodec. These include dependencies of
+  runtime-loaded modules. A DT_NEEDED walk alone would miss them.
+  Data-only mappings matter for ICU. The two absent Lagom libraries
+  were regex and XML.
+* **Processes.** `observed.json` and per-task strace logs distinguish
+  preopened helper descriptors from successful execve and execveat.
+  The traced runs saw 15 process starts including the runner and
+  non-thread forks. The runner executed net twice, gpu, render, media
+  and video once each. Python executed three times for the fixture
+  and multiprocessing. The reduced root omitted audio, camera, hub,
+  image, probe, screen, symbolizer and webrtc. It still carries library
+  code for several such features. Check abnormal task exits separately.
+  SIGKILL appeared on helper tasks in traces even with zero crashed
+  tests and a successful runner exit. Clean shutdown remains unverified.
+
+## Controls and boundaries
+
+Two traced upstream profiles supply the union of successful file opens,
+executions and file-backed library mappings. The reduction keeps opened
+data, including the default theme, WebCompat.json, NotoEmoji, SerenitySans
+and WPT test fonts. It copies the license files and rebuilds aliases for
+retained targets. Each replay uses a new bubblewrap namespace including
+private networking and a fresh writable work directory. Upstream mounts
+the clean source/build and selected system directories read-only.
+The traced reduced replay adds only tracer mounts to its read-only root.
+The standalone replay and missing-library control use that root without
+host libraries, source mounts or tracer. With the staged
+`liblagom-webview.so.0` alias withheld, musl refused to start with exit
+127 and named the missing library.
+
+All positive runs checked the [19 local text pages](../wpt/local.json)
+against expected values independently of test-web's rebaseline status.
+A scripted page creates a green 64 by 31 pixel rectangle and must match
+a static green reference and differ from a red one. This checks pixels
+within each engine run. It does not compare screenshots across engines.
+
+A separate video capability page extends this workload. It checks the
+canPlayType result domain and an invalid type, without playback. Its
+two-second dwell covers the pin's one-second delayed decoder query
+after compositor discovery in LibWebView/Application.cpp. Shorter runs
+without this page saw 13 or 14 starts depending on video helper startup.
+A run with video but without this page kept 442,532,143 bytes. The extra
+media helper costs 7,340,304 bytes. The extended experiment requires both
+helpers to appear across upstream traces and again in the reduced trace.
+
+All pages use local files. The runner itself starts its bundled fixture
+listener even for these pages. Both sides explicitly use /usr/bin/python3
+because a broken fixture interpreter can leave text tests reporting
+success. The traced runs recorded 15 successful INET binds, zero INET
+connect calls and the same mapped libraries. No external network or
+fixture requests are needed. Fontconfig emitted warnings on both sides.
+
+This is a workload-specific reduction. It does not establish minimality,
+safe redistribution, a smaller compilation graph, fleet memory, speed,
+sandbox qualification, real media support or the page protocol. Other
+pages, fonts, optional drivers and dynamic loading paths may require
+omitted files. A source-level B fork and C integration remain separate.
