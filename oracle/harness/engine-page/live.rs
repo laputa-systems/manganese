@@ -7,9 +7,17 @@ use web_protocol::{Failure, FromPage, MouseAction, MouseInput, Primitive, ToPage
 
 use super::{Browser, Reply, ResultOf, packet};
 
+#[cfg(feature = "local-page")]
+#[path = "inspection.rs"]
+mod inspection;
+
 #[cfg(feature = "requests")]
 #[path = "requests.rs"]
 mod requests;
+
+#[cfg(feature = "requests")]
+#[path = "tree.rs"]
+mod tree;
 
 #[cfg_attr(all(feature = "pixels", feature = "requests"), link(name = "web-probe-local-page"))]
 #[cfg_attr(all(feature = "pixels", not(feature = "requests")), link(name = "web-probe-pixels"))]
@@ -19,6 +27,7 @@ unsafe extern "C" {
     unsafe fn lb_initialize() -> c_int;
     unsafe fn lb_open(html: *const u8, length: usize) -> *mut c_void;
     unsafe fn lb_serialize(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
+    #[cfg(not(feature = "local-page"))]
     unsafe fn lb_eval(page: *mut c_void, source: *const u8, length: usize,
         output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     unsafe fn lb_mouse(page: *mut c_void, x: f64, y: f64, action: u32, click_count: u32) -> c_int;
@@ -29,6 +38,8 @@ unsafe extern "C" {
 
 pub(super) struct Host {
     page: *mut c_void,
+    #[cfg(feature = "requests")]
+    tree: tree::Tree,
 }
 
 impl Drop for Host {
@@ -43,7 +54,11 @@ impl Host {
     pub(super) fn initialize() -> io::Result<Self> {
         // SAFETY: fresh single-threaded worker, before any page input.
         if unsafe { lb_initialize() } != 0 { return Err(io::Error::other("lb_initialize failed")); }
-        Ok(Self { page: std::ptr::null_mut() })
+        Ok(Self {
+            page: std::ptr::null_mut(),
+            #[cfg(feature = "requests")]
+            tree: tree::Tree::default(),
+        })
     }
 
     fn serialize(&self) -> Result<Vec<u8>, Failure> {
@@ -58,10 +73,8 @@ impl Host {
         Ok(output)
     }
 
-    fn evaluate(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Failure> {
-        let units = Utf16::Script.decode(bytes).map_err(|_| Failure::Internal)?;
-        let source = String::from_utf16(&units).map_err(|_| Failure::Unsupported)?;
-        if source.len() > web_protocol::MAX_SCRIPT { return Err(Failure::Limit); }
+    #[cfg(not(feature = "local-page"))]
+    fn string_result(&mut self, source: &str) -> Result<Vec<u8>, Failure> {
         let mut output = vec![0; web_protocol::MAX_STRING];
         let mut written = 0;
         // SAFETY: the live document is exclusively borrowed, the source and
@@ -75,11 +88,21 @@ impl Host {
 
     fn dispatch(&mut self, request: ToPage, data: Option<Vec<u8>>) -> Result<Reply, Failure> {
         if self.page.is_null() { return Err(Failure::Internal); }
+        #[cfg(feature = "local-page")]
+        let by_value = matches!(&request, ToPage::EvaluateByValue { .. });
         match (request, data) {
             (ToPage::Evaluate { id, .. } | ToPage::EvaluateByValue { id, .. }, Some(bytes)) => {
-                let result = self.evaluate(&bytes)?;
-                let value = Primitive::String { bytes: result.len() as u32 };
-                Ok((FromPage::Evaluated { id, value }, Some(result)))
+                let units = Utf16::Script.decode(&bytes).map_err(|_| Failure::Internal)?;
+                let source = String::from_utf16(&units).map_err(|_| Failure::Unsupported)?;
+                if source.len() > web_protocol::MAX_SCRIPT { return Err(Failure::Limit); }
+                #[cfg(feature = "local-page")]
+                { self.inspect(id, &source, by_value) }
+                #[cfg(not(feature = "local-page"))]
+                {
+                    let result = self.string_result(&source)?;
+                    let value = Primitive::String { bytes: result.len() as u32 };
+                    Ok((FromPage::Evaluated { id, value }, Some(result)))
+                }
             }
             (ToPage::Mouse { id, width: 800, height: 600, input }, None) => {
                 let (action, count) = match input.action() {
@@ -113,7 +136,11 @@ impl Host {
                 }
                 Ok((FromPage::Frame { id, width: 800, height: 600 }, Some(rgba)))
             }
-            (ToPage::Serialize { id }, None) => {
+            #[cfg(feature = "requests")]
+            (request @ (ToPage::Counters { .. } | ToPage::HeapUsage { .. } | ToPage::ObserveChanges { .. }
+                | ToPage::Snapshot { .. } | ToPage::DrainChanges { .. } | ToPage::DisableChanges { .. }), None) =>
+                self.read_document(request),
+            (ToPage::Serialize { id } | ToPage::OuterHtml { id, node: 0 }, None) => {
                 let dom = self.serialize()?;
                 Ok((FromPage::Serialized { id, bytes: dom.len() as u32 }, Some(dom)))
             }
@@ -225,6 +252,10 @@ impl Browser {
         if !std::str::from_utf8(&dom)?.contains("<p>first</p>") { return Err("missing initial paragraph".into()); }
         #[cfg(feature = "requests")]
         self.check_identity()?;
+        #[cfg(feature = "requests")]
+        self.check_tree()?;
+        #[cfg(feature = "local-page")]
+        self.check_inspection()?;
         self.evaluate("let item = document.querySelector('p'); item.textContent", "first")?;
         self.evaluate("item.style.width = '47px'; item.textContent='λ🪶'", "λ🪶")?;
         self.evaluate("String(item === document.querySelector('p')) + ':' + item.offsetWidth + ':' + item.textContent",

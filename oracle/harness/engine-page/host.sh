@@ -7,7 +7,8 @@ case "$#:${1:-}" in
     1:-h|1:--help)
         echo 'Run from Manganese after probe.sh --build-local-page. Requires Threadripper.'
         echo 'Build the debug browser with the local worker path fixed at compile time.'
-        echo 'Ctrl-C stops the build group. Rebuild before using interrupted output.'
+        echo 'Ctrl-C stops the build group and exits by SIGINT (130).'
+        echo 'Further interrupts are ignored during cleanup. Rebuild before using interrupted output.'
         exit 0 ;;
     *) echo 'Unexpected argument. Try --help.' >&2; exit 2 ;;
 esac

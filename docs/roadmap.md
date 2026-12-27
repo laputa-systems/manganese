@@ -13,9 +13,11 @@ This is the single plan for this repository: all current and future work, and th
   broader JavaScript dispatch. The [embedded page](../oracle/harness/engine-page/README.md)
   now navigates through the browser, responds to a trusted click,
   makes an asynchronous request and returns new pixels through CDP.
-  The unchanged Shadowdriver crawler first failed on parser readiness.
-  Check persistence, cancellation during navigation and the full
-  ten-tab capture. Resolve memory limits before selecting an engine.
+  Two runs matched 19 of 19 local pages. Both browsers canceled a
+  pending request on navigation and discarded the late cookie.
+  The unchanged Shadowdriver crawler reached the first viewport
+  query. Next check geometry, persistence and the full ten-tab
+  capture. Resolve memory limits before selecting an engine.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -999,9 +1001,19 @@ click. While the server held the response, the page remained readable.
 The XHR load handler and a microtask updated the DOM and the next
 screenshot changed. Both browsers passed the ASCII journey. With
 Greek text the control updated the DOM but could not paint the result.
-The embedded engine painted both versions. The ten-tab crawler stopped
-at its first page. Its inline script read `complete` before
-`DOMContentLoaded`, where the control read `loading`.
+The embedded engine painted both versions.
+
+At Vanadium `c2a849f`, HTTP documents enter the loading state before
+parsing. Both builds reported loading, interactive and complete in order.
+The trial now returns primitive script results, simple data objects,
+heap counts and live DOM snapshots. The select control needed an SVG
+stylesheet that requested entropy after confinement. Loading the sheet
+during startup let the combined worker match all 19 local pages twice,
+including Promise ordering and `document.write`. The control matched 17.
+On both builds, replacing the page canceled a pending XHR by request
+ID. A cookie from the late response was absent. A normal completion
+stored it. The unchanged crawler got through readiness, DOM inspection
+and memory queries before the first missing `Viewport` reply.
 
 The [direct HTML host](../oracle/harness/html-parser/README.md) runs
 the donor tree builder against live Vanadium nodes. The isolated
@@ -1010,8 +1022,8 @@ binaries and rejects the expected invalid one at validation. It rewrites
 owned code and prepares interpreter tables. Budget for that interface
 when comparing independent ports with a complete engine.
 
-Continue C with parser readiness, storage across reload and cancellation
-during navigation. Run the existing ten-tab Shadowdriver capture unchanged.
+Continue C with viewport metrics, resizing and storage across reload.
+Run the existing ten-tab Shadowdriver capture unchanged.
 Record the first missing operation on each path. A screenshot from a
 second browser, an upstream JS shell score or a helper with direct
 network access cannot establish that the page boundary works.

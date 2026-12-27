@@ -28,6 +28,9 @@ MENU = b"""<!doctype html><meta charset=utf-8><title>Order</title>
 #item.served{background:#baf2b0}</style>
 <div id=item>Order tea</div><script>
 let item = document.getElementById('item');
+let phase = document.readyState;
+document.addEventListener('DOMContentLoaded', function() { phase += document.readyState; }, {once:true});
+window.addEventListener('load', function() { phase += document.readyState; }, {once:true});
 let state = 'ready';
 item.addEventListener('click', function(event) {
     if (!event.isTrusted || event.detail !== 1 || event.target !== item) return;
@@ -47,9 +50,10 @@ ANSWER = 'available π'
 
 
 @contextmanager
-def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event]]:
+def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
     release = threading.Event()
+    delivered = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
@@ -58,6 +62,8 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
             requests.put((self.path, self.headers.get('User-Agent', '')))
             if self.path == '/menu':
                 content, body = 'text/html', MENU
+            elif self.path == '/replacement':
+                content, body = 'text/html', b'<!doctype html><title>Replacement</title><p>New order</p>'
             elif self.path == '/next':
                 if not release.wait(timeout=10):
                     self.send_error(504)
@@ -70,14 +76,23 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
             self.send_header('Content-Type', f'{content}; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            if self.path == '/next':
+                self.send_header('Set-Cookie', 'late=one; Path=/; HttpOnly; SameSite=Strict')
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                if self.path != '/next':
+                    raise
+            if self.path == '/next':
+                delivered.set()
 
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        server.daemon_threads = False
         thread = threading.Thread(target=server.serve_forever, args=(0.05,))
         thread.start()
         try:
-            yield f'http://127.0.0.1:{server.server_port}/menu', requests, release
+            yield f'http://127.0.0.1:{server.server_port}/menu', requests, release, delivered
         finally:
             release.set()
             server.shutdown()
@@ -93,25 +108,55 @@ def text(client: capture.Cdp, session: str, source: str) -> str:
 
 
 def screenshot(client: capture.Cdp, session: str) -> str:
-    data = client.send('Page.captureScreenshot', {'format': 'png'}, session=session)['data']
+    data = client.send('Page.captureScreenshot', {'format': 'png'}, session=session).get('data')
+    if not isinstance(data, str):
+        raise ValueError('missing PNG data')
     png = base64.b64decode(data, validate=True)
-    if not png.startswith(b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR') or struct.unpack_from('>II', png, 16) != (800, 600):
+    if len(png) < 24 or not png.startswith(b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR') or struct.unpack_from('>II', png, 16) != (800, 600):
         raise ValueError('expected an 800 by 600 PNG')
     return hashlib.sha256(png).hexdigest()
 
 
-def check(client: capture.Cdp, answer: str) -> None:
-    with application(answer) as (url, requests, release), capture.visit(client, url) as page:
+def replace(client: capture.Cdp, page: str, url: str, release: threading.Event, delivered: threading.Event) -> None:
+    request = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+    if request.get('type') != 'XHR' or not request.get('requestId') or request.get('request', {}).get('url') != url + 'next':
+        raise ValueError(f'unexpected pending request {request!r}')
+    loader = client.send('Page.navigate', {'url': url + 'replacement'}, session=page)
+    if loader.get('errorText') or not loader.get('loaderId'):
+        raise capture.NavigationError(loader)
+    failure = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+    if (failure.get('requestId') != request['requestId'] or failure.get('type') != 'XHR'
+            or failure.get('errorText') != 'net::ERR_ABORTED' or failure.get('canceled') is not True):
+        raise ValueError(f'wrong cancellation {failure!r}')
+    deadline = time.monotonic() + 5
+    while True:
+        event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
+        if event.get('loaderId') == loader['loaderId'] and event.get('name') == 'load':
+            break
+    release.set()
+    if not delivered.wait(timeout=5):
+        raise TimeoutError('no late response')
+    if text(client, page, "document.title+'|'+typeof item") != 'Replacement|undefined':
+        raise ValueError('previous state survived replacement')
+    if client.send('Network.getCookies', {'urls': [url + 'next']}, session=page).get('cookies') != []:
+        raise ValueError('canceled response set a cookie')
+
+
+def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
+    with application(answer) as (url, requests, release, delivered), capture.visit(client, url) as page:
         agent = text(client, page, 'navigator.userAgent')
         if not agent or requests.get(timeout=5) != ('/menu', agent):
             raise ValueError('navigation and navigator user agents differ')
         if text(client, page, 'document.URL') != url or text(client, page, 'document.title') != 'Order':
             raise ValueError('wrong URL or title')
+        if text(client, page, 'phase') != 'loadinginteractivecomplete':
+            raise ValueError('wrong parser and lifecycle readiness')
         probe = "state + '|' + item.textContent + '|' + item.className"
         initial = text(client, page, probe)
         if initial != 'ready|Order tea|':
             raise ValueError(f'wrong initial script state {initial!r}')
-        before = screenshot(client, page)
+        client.send('Network.enable', session=page)
+        before = '' if cancel else screenshot(client, page)
         print('loaded', initial, before, flush=True)
         for event in ['mouseMoved', 'mousePressed', 'mouseReleased']:
             params = {'type': event, 'x': 41, 'y': 38}
@@ -122,6 +167,12 @@ def check(client: capture.Cdp, answer: str) -> None:
         if pending != 'waiting|Order tea|' or requests.get(timeout=5) != ('/next', agent):
             raise ValueError(f'wrong pending request state {pending!r}')
         print('pending', pending, flush=True)
+        if cancel:
+            replace(client, page, url.removesuffix('menu'), release, delivered)
+            if requests.get(timeout=5) != ('/replacement', agent) or not requests.empty():
+                raise ValueError('unexpected requests during replacement')
+            print('canceled XHR and discarded late cookie', flush=True)
+            return
         release.set()
         end = time.monotonic() + 5
         while (observed := text(client, page, probe)) == pending and time.monotonic() < end:
@@ -131,16 +182,53 @@ def check(client: capture.Cdp, answer: str) -> None:
         after = screenshot(client, page)
         if before == after or not requests.empty():
             raise ValueError('unchanged screenshot or unexpected request')
+        cookies = client.send('Network.getCookies', {'urls': [url.removesuffix('menu') + 'next']}, session=page)
+        match cookies.get('cookies'):
+            case [{'name': 'late', 'value': 'one', 'httpOnly': True}]:
+                pass
+            case other:
+                raise ValueError(f'expected the completion cookie, got {other!r}')
         print('completed', observed, after, flush=True)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--browser', type=Path, required=True)
-    parser.add_argument('--ascii', action='store_true', help='use Latin p in place of Greek pi for the control')
+    parser = capture.Parser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+                            epilog=f"""In the admitted Threadripper group with TMPDIR set to checkout scratch:
+  unshare -Urn python3 -B oracle/harness/engine-page/journey.py --browser ./manganese
+
+Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a shell).
+A second Ctrl-C forces exit. Restart from the beginning.
+
+{capture.FOOTER}""")
+    modules = (Path(__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__))
+    revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
+    version = f'%(prog)s 1 (source sha256 {revision})'
+    parser.add_argument('-v', '--version', action='version',
+                        version=version + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
+    parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
+                        help='Manganese executable (required once)')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--ascii', action='store_true', help='use Latin p in place of Greek pi for the control')
+    mode.add_argument('--cancel', action='store_true', help='navigate away while the XHR is pending')
+    mode.add_argument('--pages', action='store_true', help='run the shared local contracts in two fresh browsers')
+    if not sys.argv[1:]:
+        parser.print_help()
+        return
     args = parser.parse_args()
-    browser = args.browser.resolve(strict=True)
+    if len(args.browser) != 1:
+        parser.error('supply --browser once')
+    if not os.getenv('TMPDIR'):
+        parser.error('set TMPDIR to checkout scratch')
+    browser = args.browser[0].resolve(strict=True)
     prepare_loopback()
+    if args.pages:
+        with tempfile.TemporaryDirectory() as directory:
+            expected, required = local.fixtures(Path(directory))
+            names = sorted(expected)
+            with capture.serve(Path(directory)) as origin:
+                rows = local.repeated('Manganese', local.native(browser, origin, names), local.native(browser, origin, names))
+            local.report(expected, required, {'manganese': rows})
+        return
     with tempfile.TemporaryFile() as log, subprocess.Popen(
         [browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', 'about:blank'],
         stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
@@ -148,7 +236,7 @@ def main() -> None:
         try:
             client = capture.Cdp(local.endpoint(process, log.fileno()))
             try:
-                check(client, 'available p' if args.ascii else ANSWER)
+                check(client, 'available p' if args.ascii else ANSWER, args.cancel)
                 client.send('Browser.close')
                 if process.wait(timeout=10):
                     raise RuntimeError('browser failed during shutdown')

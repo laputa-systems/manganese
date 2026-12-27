@@ -172,7 +172,7 @@ strace -qq -f -s 0 -e signal=none \
 ## Local recording, playback and HTTP replies
 
 Use the system allocator build above. Use Vanadium
-[`2f8aec8`](https://github.com/laputa-systems/vanadium/tree/2f8aec8/tools/libweb-probe)
+[`c2a849f`](https://github.com/laputa-systems/vanadium/tree/c2a849f/tools/libweb-probe)
 for these commands. Keep all paths free of spaces. GNU patch and bubblewrap
 with writable overlays are required. The build uses a temporary copy of
 the touched files. It leaves the upstream source and build untouched.
@@ -191,6 +191,7 @@ TMPDIR="$STAGE" agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 
     ulimit -t 10
     timeout 15s unshare -Urn ./smoke
     timeout 15s unshare -Urn ./requests
+    timeout 15s unshare -Urn ./navigation
     timeout 15s unshare -Urn ./pixels
     timeout 15s unshare -Urn ./pixels --text
 '
@@ -268,11 +269,46 @@ PNGs and a clean browser exit. Both engines passed with `available p`.
 The embedded engine also passed with `available π`. The control
 returned the expected text but rejected the last screenshot.
 
-The adapter handles well-formed UTF-8, string completions, an initial
-blank document and credential-free HTTP URLs on 127.0.0.1. The request
-path allows a single same-origin GET to `/next` at a time. In the
-unchanged Shadowdriver crawler the parser reported `complete` inside
-the first inline script. Storage and general timers remain unqualified.
+With `--cancel`, the test replaces the document while the server holds
+the XHR. It checks the canceled request ID, the replacement load event,
+the absence of previous script state and rejection of a late HttpOnly
+cookie. The normal journey requires the browser to store that cookie.
+Both browsers passed. Use `--pages` to run the same 19
+[local cases](../wpt/local.json) twice with a fresh browser each time.
+The combined trial matched all 19. The release control matched 17.
+The trial needed the built-in SVG sheet at startup. Without it the
+first select control requested entropy after confinement.
+
+Direct fixtures require an explicit UTF-8 label. The request adapter
+also accepts unlabeled UTF-8 for browser navigation. Both reject
+malformed bytes. The combined build handles the initial blank document,
+credential-free HTTP URLs on 127.0.0.1 and one same-origin GET to
+`/next` at a time. The result reader accepts primitives and plain
+objects of primitive data properties. It rejects accessors and proxies.
+The worker reports allocated cell bytes including local runs and total
+heap block bytes. It uses LibWeb node IDs to preserve live keys.
+Tree or text edits invalidate the observation, so DevTools needs a new
+baseline. There is no lossless stream of edits yet.
+
+## Shadowdriver check
+
+Set `SHADOWDRIVER_SOURCE` to the absolute path of a checkout with
+the pinned revision. Build the test separately to keep the compiler
+outside the charged browser group. The test source and assertions are
+the same as the release run.
+
+```sh
+driver=oracle/harness/native-shadowdriver/linux/run.sh
+test_bin=$(agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 3 -- sh "$driver" --build-only)
+agent-admit --memory-max 384M --pids-max 128 --wait 30m -- cpu-slot run --cpus 2 -- \
+    sh "$driver" --engine-page "$test_bin"
+```
+
+The first run reported `complete` inside the parser script. Setting
+the loading state before parsing gave the expected sequence of events.
+The test then passed the readiness object, heap, listener and DOM checks
+before the unsupported 800 by 600 viewport query. Storage and general
+timers remain unqualified.
 
 The [pinned upstream license](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/LICENSE)
 is BSD-2-Clause. Keep Ladybird's notices, the facade's license file and

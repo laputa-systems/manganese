@@ -32,6 +32,7 @@ patches="$PWD/oracle/harness/engine-page"
 if [ "$variant" = pixels ]; then
     : "${PROBE:?set PROBE to the Vanadium facade directory}"
     source=$(realpath "$PROBE/local.rs")
+    navigation=$(realpath "$PROBE/navigation.rs")
 fi
 pin=$(cat oracle/harness/wpt/ladybird.rev)
 cd -P "$LADYBIRD_ROOT"
@@ -78,7 +79,10 @@ if [ "$variant" = pixels ]; then
     mkdir -p "$root/$paint"
     patch -s --batch --forward -F0 -o "$root/$paint/recording_slot.rs" "$paint/recording_slot.rs" <"$patches/record.patch"
     cat "$paint/rasterize.rs" "$source" >"$root/$paint/rasterize.rs"
-    sha256sum "$source" "$patches/record.patch"
+    scripts=Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs
+    mkdir -p "$root/${scripts%/*}"
+    cat "$scripts" "$navigation" >"$root/$scripts"
+    sha256sum "$source" "$navigation" "$patches/record.patch"
 fi
 run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
     --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay "$root" "$wpt_overlay_work" "$PWD" \
@@ -88,7 +92,9 @@ run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /
 lib="$root/Build/release/lib/liblagom-web.so.0.1.0"
 llvm-readelf -W --dyn-syms "$lib" >"$wpt_stage/symbols"
 if [ "$variant" = pixels ]; then
-    rg -q ' FUNC +GLOBAL +DEFAULT +[0-9]+ lb_local_raster_with_fonts$' "$wpt_stage/symbols" || fail 'missing replay entry point'
+    for symbol in lb_local_raster_with_fonts lb_begin_loading lb_read_script; do
+        rg -q " FUNC +GLOBAL +DEFAULT +[0-9]+ $symbol\$" "$wpt_stage/symbols" || fail "missing $symbol"
+    done
 fi
 mv "$lib" "$out/liblagom-web.so.0"
 ln -sfn liblagom-web.so.0 "$out/liblagom-web.so"

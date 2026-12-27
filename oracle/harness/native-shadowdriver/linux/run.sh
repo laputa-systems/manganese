@@ -1,6 +1,22 @@
 #!/bin/sh
 set -eu
 
+case "$#:${1:-}" in
+    0:) mode=release ;;
+    1:--build-only) mode=build ;;
+    2:--engine-page) mode=trial; test_bin=$2 ;;
+    1:-h|1:--help)
+        echo 'Run on Threadripper under agent-admit and cpu-slot.'
+        echo 'Default: build and run the crawler against make native-release.'
+        echo 'Use --build-only to print the compiled test path, then --engine-page PATH'
+        echo 'in a 384 MiB no-swap group to test the local engine-page browser.'
+        echo 'Set SHADOWDRIVER_SOURCE to the Shadowdriver checkout for either build.'
+        echo 'Ctrl-C stops the group, cleans up and exits with SIGINT (130).'
+        echo 'A second Ctrl-C can stop cleanup. Rerun from the beginning.'
+        exit 0 ;;
+    *) echo 'Unexpected argument. Try --help.' >&2; exit 2 ;;
+esac
+
 here=$(dirname "$0")
 cd "$here/../../../.."
 probe="$PWD/oracle/harness/native-shadowdriver/linux"
@@ -9,8 +25,17 @@ export CARGO_BUILD_JOBS="${CPU_SLOT_COUNT:?run in agent-admit and cpu-slot}"
 export RUSTC_WRAPPER=kache
 export MANGANESE="$TMPDIR/target/x86_64-unknown-linux-musl/release/manganese"
 export CARGO_TARGET_DIR="$TMPDIR/shadowdriver-target"
-test -x "$MANGANESE" || { echo 'build make native-release first' >&2; exit 1; }
-source=${SHADOWDRIVER_SOURCE:?set SHADOWDRIVER_SOURCE to the Shadowdriver Git checkout}
+case $mode in
+    release)
+        test -x "$MANGANESE" || { echo 'build make native-release first' >&2; exit 1; } ;;
+    trial)
+        case $test_bin in
+            "$CARGO_TARGET_DIR"/*) ;;
+            *) echo 'Pass the path printed by --build-only in this checkout' >&2; exit 2 ;;
+        esac
+        export MANGANESE="$TMPDIR/engine-page/browser/x86_64-unknown-linux-musl/debug/manganese"
+        test -x "$MANGANESE" || { echo 'build engine-page/host.sh first' >&2; exit 1; } ;;
+esac
 revision=401a3c99ed3f828f687366df5b3cbdb05b6f4ae2
 stage=$(mktemp -d "$TMPDIR/shadowdriver.XXXXXXXX")
 builder=
@@ -31,19 +56,26 @@ trap cleanup EXIT
 trap 'interrupt HUP' HUP
 trap 'interrupt INT' INT
 trap 'interrupt TERM' TERM
-git -C "$source" archive --output="$stage/source.tar" "$revision"
-mkdir "$stage/source"
-tar -xf "$stage/source.tar" -C "$stage/source"
-cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"
-cd "$stage/source"
-export TMPDIR="$stage"
-setsid cargo test --offline --locked --test manganese --no-run --message-format=json-render-diagnostics >"$stage/build.jsonl" &
-builder=$!
-wait "$builder"
-builder=
-test_bin=$(jaq -esr '[.[] | select(.reason == "compiler-artifact" and .target.name == "manganese") | .executable | strings] | select(length == 1) | .[0]' "$stage/build.jsonl")
+if [ "$mode" != trial ]; then
+    source=${SHADOWDRIVER_SOURCE:?set SHADOWDRIVER_SOURCE to the Shadowdriver Git checkout}
+    git -C "$source" archive --output="$stage/source.tar" "$revision"
+    mkdir "$stage/source"
+    tar -xf "$stage/source.tar" -C "$stage/source"
+    cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"
+    cd "$stage/source"
+    export TMPDIR="$stage"
+    setsid cargo test --offline --locked --test manganese --no-run --message-format=json-render-diagnostics >"$stage/build.jsonl" &
+    builder=$!
+    wait "$builder"
+    builder=
+    test_bin=$(jaq -esr '[.[] | select(.reason == "compiler-artifact" and .target.name == "manganese") | .executable | strings] | select(length == 1) | .[0]' "$stage/build.jsonl")
+fi
 "$test_bin" --list --format terse >"$stage/tests"
-grep -Fx 'crawler_captures_independent_pages_and_releases_them: test' "$stage/tests"
+grep -Fx 'crawler_captures_independent_pages_and_releases_them: test' "$stage/tests" >&2
+if [ "$mode" = build ]; then
+    printf '%s\n' "$test_bin"
+    exit 0
+fi
 cd "$probe"
 TMPDIR=$(dirname "$stage")
 export TMPDIR

@@ -68,8 +68,11 @@ fn page() -> io::Result<()> {
         return Err(io::ErrorKind::InvalidData.into());
     };
     let encoding = prescan(&html);
-    if encoding.is_some_and(|label| label != b"UTF-8") || prescan(b"<p>no label").is_some()
-        || prescan(b"<meta charset=utf-8>") != Some(b"UTF-8") {
+    let utf8 = match encoding {
+        Some(label) => label == b"UTF-8",
+        None => cfg!(feature = "requests"),
+    };
+    if !utf8 || std::str::from_utf8(&html).is_err() {
         return Err(io::ErrorKind::InvalidData.into());
     }
     #[cfg(feature = "live")]
