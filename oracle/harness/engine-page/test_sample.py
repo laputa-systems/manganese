@@ -15,7 +15,8 @@ import zlib
 from unittest.mock import Mock, patch
 
 import pixels
-from sample import Protocol, controls, coverage
+from sample import Protocol, browser_digest, controls, coverage, frame, report, verify_canary
+from corpus import chunk, filtered
 from pool import address_space, expect_request, initial_session, kill_browser
 from sample import Basis, CdpError, Document, Outcome, Pair, Reference, Relation, Result, Scope, capture, compare, grade, journey, required_passes, run, select, summary
 
@@ -124,6 +125,43 @@ class SampleTests(unittest.TestCase):
             with patch('capture.visit', return_value=nullcontext('page')), patch('sample.frame', return_value='wrong'):
                 with self.assertRaisesRegex(ValueError, 'wrong pixels'):
                     controls(client, tree, {Protocol.REFTEST})
+            results = json.dumps({'harness': 0, 'cases': [['pass', 0], ['fail', 1]]})
+            images = []
+            for strip in [b'\0\0\0\xff', b'\x40\0\0\xff' * 2]:
+                white = b'\xff' * (pixels.WIDTH * 4)
+                raw = b'\0' + strip + white[len(strip):] + (b'\0' + white) * (pixels.HEIGHT - 1)
+                images.append(pixels.HEADER + chunk(b'IDAT', zlib.compress(raw)) + pixels.END)
+            with patch('sample.secrets.token_hex', side_effect=['pass', 'fail']), \
+                    patch('sample.secrets.randbelow', return_value=0), \
+                    patch('capture.visit', return_value=nullcontext('page')), \
+                    patch('journey.text', side_effect=['waiting', results, 'started', 'ready', 'started', 'ready']), \
+                    patch('journey.screenshot_png', side_effect=images) as shots:
+                controls(client, tree, {Protocol.TESTHARNESS, Protocol.REFTEST})
+                self.assertEqual(shots.call_count, 2)
+
+    def test_canary_rejects_lost_pages_and_a_changed_binary_before_scoring(self):
+        with tempfile.TemporaryDirectory() as folder:
+            browser = Path(folder) / 'browser'
+            browser.write_bytes(b'before')
+            digest = browser_digest(browser)
+            key = ('dom/a', 'one.html')
+            verify_canary(browser, digest, {key: Result(Outcome.COMPLETE)})
+            for outcome in [Outcome.CRASH, Outcome.DISCONNECTED]:
+                with self.assertRaisesRegex(ValueError, 'page process lost.*one.html'):
+                    verify_canary(browser, digest, {key: Result(outcome)})
+            browser.write_bytes(b'after')
+            with self.assertRaisesRegex(ValueError, 'browser changed'):
+                verify_canary(browser, digest, {key: Result(Outcome.COMPLETE)})
+
+    def test_unknown_or_pending_states_cannot_produce_a_report_or_frame(self):
+        with patch('journey.text', return_value='unknown'), self.assertRaisesRegex(ValueError, 'testharness state'):
+            report(Mock(), 'page', Document('x', {}), timeout=20)
+        with patch('journey.text', side_effect=['started', 'unknown']), self.assertRaisesRegex(ValueError, 'reference state'):
+            frame(Mock(), 'page')
+        with patch('journey.text', side_effect=['started', 'pending']), patch('sample.time.sleep'), \
+                patch('sample.time.monotonic', side_effect=[0, 0, 15]), patch('journey.screenshot_png') as shots:
+            self.assertEqual(frame(Mock(), 'page').outcome, Outcome.TIMEOUT)
+            shots.assert_not_called()
 
     def test_nonready_frame_never_meets_a_relation(self):
         for state in ['error', 'unready']:
@@ -134,7 +172,6 @@ class SampleTests(unittest.TestCase):
                 capture_png.assert_not_called()
 
     def test_decoded_pixels_ignore_compression_and_filters(self):
-        from corpus import chunk, filtered
         line = bytes(range(256)) * 12 + bytes(range(128))
         self.assertEqual(len(line), pixels.WIDTH * 4)
         expected = hashlib.sha256(line * pixels.HEIGHT).hexdigest()
@@ -499,6 +536,11 @@ class SampleTests(unittest.TestCase):
 
     def test_only_classify_recognized_renderer_errors(self):
         doc = Document('page', {'one': Basis.HYDROGEN})
+        for method, code in [('Page.navigate', -32000), ('Runtime.evaluate', -32602)]:
+            failure = CdpError(method, {'code': code, 'message': 'unexpected end of file'})
+            with patch('capture.visit', return_value=nullcontext('page')), patch('journey.text', side_effect=failure):
+                with self.assertRaises(CdpError):
+                    run(None, '', doc, canary=True)
         for method, code, message in [('Page.captureScreenshot', -32602, 'unsupported page feature'),
                                       ('Page.captureScreenshot', -32000, 'unknown failure'),
                                       ('Runtime.evaluate', -32000, 'unsupported page feature')]:

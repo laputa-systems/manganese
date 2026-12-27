@@ -88,6 +88,10 @@ class CdpError(RuntimeError):
         super().__init__(f"{method}: {error.get('message')} ({error.get('code')})")
         self.error = error
         self.cleanup_failed = False
+        self.renderer_disconnected = method in ("Runtime.evaluate", "Page.captureScreenshot") and error in (
+            {"code": -32000, "message": "Broken pipe (os error 32)"},
+            {"code": -32000, "message": "unexpected end of file"},
+        )
         self.unsupported_capture = method == "Page.captureScreenshot" and error == {
             "code": -32000, "message": "unsupported page feature",
         }

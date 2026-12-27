@@ -92,12 +92,11 @@ def protected_paths(source: Path) -> dict[str, Protocol]:
 
 def rows(source: Path, paths: dict[str, str]) -> Iterator[list[str]]:
     # A whole area can exceed Linux's argument limit. Raw input preserves leading zeroes in UTF-16 hex names.
-    with tempfile.NamedTemporaryFile(mode='w') as owners, tempfile.TemporaryFile() as records:
-        json.dump(paths, owners)
-        owners.flush()
+    with tempfile.TemporaryFile() as records:
         subprocess.run([
-            'jaq', '-Rc', '--slurpfile', 'owners', owners.name,
-            r'split("\t") | select($owners[0][.[0]] != null)', source], stdout=records, check=True, timeout=90)
+            'jaq', '-Rc', '--slurpfile', 'owners', '/dev/stdin',
+            r'split("\t") | select($owners[0][.[0]] != null)', source],
+            input=json.dumps(paths).encode(), stdout=records, check=True, timeout=90)
         records.seek(0)
         for line in records:
             yield json.loads(line)
@@ -175,19 +174,12 @@ def grade(doc: Document, report: object) -> Result:
     return Result(Outcome.COMPLETE, counts['PASS'], json.dumps(counts, sort_keys=True), digest)
 
 
-def renderer_disconnected(error: CdpError) -> bool:
-    return not error.cleanup_failed and error.error in (
-        {'code': -32000, 'message': 'Broken pipe (os error 32)'},
-        {'code': -32000, 'message': 'unexpected end of file'},
-    )
-
-
 def script(client: capture.Cdp, origin: str, doc: Document, *, canary: bool = False) -> Result:
     with capture.visit(client, origin + '/' + doc.path) as page:
         try:
             return report(client, page, doc, timeout=20 if canary else 2)
         except CdpError as error:
-            if canary and renderer_disconnected(error):
+            if canary and error.renderer_disconnected and not error.cleanup_failed:
                 return Result(Outcome.DISCONNECTED, details='script')
             raise
 
@@ -199,8 +191,10 @@ def report(client: capture.Cdp, page: str, doc: Document, *, timeout: int) -> Re
             'waiting'
         } else 'missing'
     """)
-    if state != 'waiting':
+    if state == 'missing':
         return Result(Outcome.INCOMPLETE, details='missing testharness promise')
+    if state != 'waiting':
+        raise ValueError(f'unknown testharness state {state!r}')
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         reply = journey.text(client, page, 'String(window.__probeReport)')
@@ -281,7 +275,7 @@ def run(client: capture.Cdp, origin: str, item: Document | Pair, *, canary: bool
                 try:
                     captured = frame(client, page) if canary else journey.screenshot(client, page)
                 except CdpError as error:
-                    if canary and renderer_disconnected(error):
+                    if canary and error.renderer_disconnected and not error.cleanup_failed:
                         return Result(Outcome.DISCONNECTED, details=path)
                     raise
                 if isinstance(captured, Result):
@@ -388,6 +382,14 @@ def browser_digest(browser: Path) -> str:
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
+def verify_canary(browser: Path, digest: str, rows: dict[tuple[str, str], Result]) -> None:
+    if browser_digest(browser) != digest:
+        raise ValueError('browser changed during the canary')
+    losses = [path for (_, path), result in rows.items() if result.outcome in (Outcome.CRASH, Outcome.DISCONNECTED)]
+    if losses:
+        raise ValueError(f'page process lost ({len(losses)}): ' + ', '.join(losses))
+
+
 def main() -> None:
     parser = capture.Parser(allow_abbrev=False, description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""Run on Threadripper under agent-admit and cpu-slot (CPU_SLOT_COUNT).
@@ -452,8 +454,8 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
 
     with renderer_pool.budget(args.limits), capture.serve(tree) as origin:
         first = compare(browser, origin, plans, control_tree=tree if args.canary else None)
-    if args.canary and browser_digest(browser) != digest:
-        raise ValueError('browser changed during the canary')
+    if args.canary:
+        verify_canary(browser, digest, first)
     if scope is Scope.CANARY:
         for area in sorted({key[0] for key in plans}):
             print(summary(area, {key: item for key, item in plans.items() if key[0] == area}, first))
@@ -461,10 +463,6 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
     if isinstance(scope, str):
         print(summary(scope, plans, first))
     print('both profiles', dict(Counter(row.outcome.value for row in first.values())))
-    if args.canary:
-        losses = [path for (_, path), result in first.items() if result.outcome in (Outcome.CRASH, Outcome.DISCONNECTED)]
-        if losses:
-            raise ValueError(f'page process lost ({len(losses)}): ' + ', '.join(losses))
     if scope is Scope.CONTRACTS:
         print(summary('protected', plans, first), flush=True)
         missing = [item.path for key, item in plans.items() if required_passes(item, first[key]) != item.required]
