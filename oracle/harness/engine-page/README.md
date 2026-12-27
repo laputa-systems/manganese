@@ -606,7 +606,9 @@ The static facade starts a visible page with an input queue. Each request
 check [dispatches expired timers](timers.patch) and offers a frame after
 at least 1/60 second. The `turns` test checks cancellation, a promise,
 a timer, an animation callback, a microtask, a DOM change and a new PNG.
-The `runtime` case creates a detached document, samples Math.random
+The `runtime` case creates a detached document, samples Math.random,
+fills a 33-byte subarray with `crypto.getRandomValues`, checks its
+canaries and the 65,536-byte quota, opens and closes a MessageChannel
 and validates a small Wasm module and its truncated form. Its exported
 function returns 42 in each of 1,000 calls. The [Wasm overlay](../engine-wasm/README.md#interpreter-without-the-wasm-compiler)
 selects LibWasm's interpreter and excludes the code generator from
@@ -1031,8 +1033,8 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,575,040 byte static PIE,
-SHA-256 `dc1de09bc8f2899dc0b24bd37a0714a373710bd791750f58a1c187b160492e8c`.
+On 2026-12-27 the build above produced a 165,571,528 byte static PIE,
+SHA-256 `9f8a1dd1790e74e3846a03858a28957689355bc44330daad6439e609fc3ef55f`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -1046,9 +1048,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,420 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 126,623,744 bytes charged and the whole trial at
-  161,447,936. Neither limit recorded an event during either crawl.
+  page used 97,512 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 128,888,832 bytes charged and the whole trial at
+  168,517,632. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1058,7 +1060,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,924 KiB under
+  page or network worker. Network virtual size was 134,000 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1328,20 +1330,30 @@ increase either score. The summary requires identical per-document
 results. A protocol or cleanup error stops the run without a summary.
 Without `--area` the original 30-document sample is unchanged.
 
-On the static browser at `f98f2160` both profiles agreed on these
-whole areas.
+On the static browser in [Static results](#static-results), both
+profiles agreed on these whole areas.
 
 | Area | Documents | Required passed | Observations |
 |---|---:|---:|---:|
+| dom/abort | 2 | 2/2 | 0 |
 | dom/collections | 11 | 55/55 | 0 |
 | dom/lists | 5 | 188/188 | 1 |
+| dom/traversal | 17 | 1599/1607 | 0 |
 | css/css-box | 16 | 0/16 | 0 |
 
 Thirteen CSS pairs missed their reference relation. Three could
-not be captured. In a separate `dom/abort` run the first page passed,
-then the renderer exited on `reason-constructor.html`. A trace of
-stderr showed a failed random byte request in event timing during
-blank frame creation. The two-document area earned no summary.
+not be captured. Three unsupported cross-realm TreeWalker pages account
+for the eight outstanding traversal cases.
+
+At `f98f2160` the `dom/abort` renderer exited on `reason-constructor.html`.
+Event timing requested random bytes from OpenSSL after confinement
+during blank frame creation. The extended `runtime` test also lost the
+renderer. The static overlay now routes LibCrypto's Rust
+`fill_with_random` through the existing page generator seeded before
+lockdown. The same tests passed with the original syscall filter.
+This change covers that byte source only. Other OpenSSL operations
+still need separate qualification.
+
 These are browser measurements in addition to the development
 contracts. They leave both Vanadium's protected set and its
 independent engine scores untouched.

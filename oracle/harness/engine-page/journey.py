@@ -620,6 +620,22 @@ def runtime(client: capture.Cdp) -> None:
         if extent != 'view extents checked':
             raise ValueError(f'wrong DataView result {extent!r}')
         print(extent, flush=True)
+        entropy = text(client, page, """(() => {
+            const buffer = new Uint8Array(35).fill(91);
+            const middle = buffer.subarray(1, 34);
+            const same = crypto.getRandomValues(middle) === middle;
+            const bounded = buffer[0] === 91 && buffer[34] === 91 && middle.some(byte => byte !== 91);
+            let limit;
+            try { crypto.getRandomValues(new Uint8Array(65537)); }
+            catch (error) { limit = error.name; }
+            const channel = new MessageChannel();
+            channel.port1.close();
+            channel.port2.close();
+            return [same, bounded, limit].join('|');
+        })()""")
+        if entropy != 'true|true|QuotaExceededError':
+            raise ValueError(f'unexpected page random result {entropy!r}')
+        print('random span, size bound and message channel checked', flush=True)
 
 
 def check(client: capture.Cdp, answer: str, cancel: bool) -> None:

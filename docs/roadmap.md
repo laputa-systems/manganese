@@ -33,9 +33,9 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,575,040 byte file with embedded fonts. All seventeen browser journeys,
+  165,571,528 byte file with embedded fonts. All seventeen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 126,623,744 charged
+  pending request passed. The pool peaked at 128,888,832 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
@@ -136,9 +136,12 @@ This is the single plan for this repository: all current and future work, and th
   in two fresh profiles. At `f98f2160` it passed 55/55 required cases
   in DOM collections and 188/188 in DOM lists. The lists observation
   stays separate. CSS Box scored 0/16, with 13 mismatches and three
-  unsupported captures. An event timing assertion stopped DOM abort
-  on its second document. These numbers do not qualify an area or
-  change the independent control.
+  unsupported captures. After routing event timing through the
+  renderer's existing random source, DOM abort passed 2/2 and DOM
+  traversal passed 1599/1607. Three cross-realm documents account
+  for the eight unsupported cases. Both profiles repeated the other
+  three scores. These measurements leave qualification and the
+  independent control unchanged.
 
 - **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
   All seventeen required observations pass. The nineteen pages ran twice

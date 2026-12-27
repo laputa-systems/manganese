@@ -130,7 +130,7 @@ if [ "$variant" = static ]; then
     for file in Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
         Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
-        AK/Rust/src/lib.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
+        AK/Rust/src/lib.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs Libraries/LibCrypto/Rust/src/lib.rs \
         Libraries/LibJS/Rust/src/runtime/finalization_registry.rs \
         Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
         Libraries/LibWeb/Rust/src/css/style/random_bases.rs Libraries/LibWasm/Engine/src/runtime/memory.rs \
