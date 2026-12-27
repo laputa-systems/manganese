@@ -24,7 +24,18 @@ struct Bounds {
     height: f64,
 }
 
+type EmitRect = unsafe extern "C" fn(*mut c_void, f64, f64, f64, f64) -> bool;
+
+unsafe extern "C" fn push_rect(context: *mut c_void, x: f64, y: f64, width: f64, height: f64) -> bool {
+    // SAFETY: lb_fragments receives the vector exclusively and calls back synchronously.
+    let rects = unsafe { &mut *context.cast::<Vec<Rect>>() };
+    if rects.len() == web_protocol::MAX_RECTS || rects.try_reserve(1).is_err() { return false; }
+    rects.push(Rect { x, y, width, height });
+    true
+}
+
 unsafe extern "C" {
+    unsafe fn lb_fragments(page: *mut c_void, node: u32, context: *mut c_void, emit: EmitRect) -> c_int;
     unsafe fn lb_scroll(page: *mut c_void, x: u32, y: u32) -> c_int;
     unsafe fn lb_wheel(page: *mut c_void, x: f64, y: f64, delta_x: f64, delta_y: f64) -> c_int;
     unsafe fn lb_bounds(page: *mut c_void, node: u32, rect: &mut Bounds) -> c_int;
@@ -77,8 +88,13 @@ impl Host {
             }
             ToPage::ContentQuads { width, height, node, .. } => {
                 self.viewport(width, height)?;
-                let data = encode_rects(&[self.bounds(node)?]).map_err(|_| Failure::Limit)?;
-                return Ok((FromPage::ContentQuads { id, bytes: data.len() as u32 }, Some(data)));
+                let mut rects = Vec::<Rect>::new();
+                let context = std::ptr::from_mut(&mut rects).cast();
+                // SAFETY: the document and vector are exclusively borrowed until the final fragment.
+                check(unsafe { lb_fragments(self.page, node, context, push_rect) }, 0, 0)?;
+                let data = encode_rects(&rects).map_err(|_| Failure::Limit)?;
+                let bytes = data.len() as u32;
+                return Ok((FromPage::ContentQuads { id, bytes }, Some(data)));
             }
             ToPage::Wheel { width, height, input, .. } => {
                 self.viewport(width, height)?;
@@ -104,7 +120,9 @@ impl Host {
             }
             _ => return Err(Failure::Unsupported),
         };
-        Ok((FromPage::Viewport { id, metrics }, None))
+        let reply = FromPage::Viewport { id, metrics };
+        reply.validate_reply(&request).map_err(|_| Failure::Unsupported)?;
+        Ok((reply, None))
     }
 
     pub(super) fn viewport(&mut self, width: u32, height: u32) -> Result<ViewportMetrics, Failure> {

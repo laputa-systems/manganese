@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import StrEnum
 import hashlib
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -38,6 +39,7 @@ class Case(StrEnum):
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
     TURNS = 'turns'
+    GEOMETRY = 'geometry'
     SILENT = 'silent'
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
@@ -94,6 +96,10 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                 content, body = 'text/html', b'<!doctype html><meta charset=windows-1252><p>legacy</p>'
             elif self.path == '/startup':
                 content, body = 'text/html', b"<!doctype html><script>trace += 'I'</script>"
+            elif self.path == '/geometry':
+                content = 'text/html'
+                body = b"""<!doctype html><style>body{margin:0;width:60px;height:1800px;font:20px/30px sans-serif}</style>
+                    <span id=words>one two three four</span>"""
             elif self.path == '/frame':
                 content, body = 'text/html', b"<!doctype html><iframe srcdoc='example'></iframe>"
             elif self.path == '/background':
@@ -620,6 +626,60 @@ def media_surface(client: capture.Cdp) -> None:
         print('secure context has playback bindings without capture or WebRTC entry points', flush=True)
 
 
+def geometry(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, _, _, _), capture.visit(client, url.removesuffix('menu') + 'geometry') as page:
+        def resize(width: int, height: int) -> None:
+            client.send('Emulation.setDeviceMetricsOverride',
+                        {'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': False}, session=page)
+
+        original = screenshot(client, page)
+        resize(1, 1)
+        try:
+            screenshot(client, page)
+            raise ValueError('tiny overflowing viewport unexpectedly fit')
+        except CdpError as error:
+            if not error.unsupported_capture:
+                raise
+        resize(800, 600)
+        if screenshot(client, page) != original:
+            raise ValueError('viewport did not recover after refused resize')
+        root = client.send('DOM.getDocument', {'depth': 0}, session=page)['root']['nodeId']
+        node = client.send('DOM.querySelector', {'nodeId': root, 'selector': '#words'}, session=page)['nodeId']
+
+        described = client.send('DOM.describeNode', {'nodeId': node, 'depth': 1}, session=page)['node']
+        child, = described['children']
+        if child['nodeType'] != 3 or child['nodeValue'] != 'one two three four':
+            raise ValueError(f'wrong inline text {child!r}')
+
+        def quads() -> list[list[float]]:
+            element = {'backendNodeId': described['backendNodeId']}
+            actual = client.send('DOM.getContentQuads', element, session=page)['quads']
+            selector = {'backendNodeId': child['backendNodeId']}
+            content = client.send('DOM.getContentQuads', selector, session=page)['quads']
+            script = """(() => {
+                const span = document.querySelector('#words'), range = document.createRange();
+                range.selectNodeContents(span.firstChild);
+                return [span, range].map(source => Array.from(source.getClientRects(),
+                    r => [r.left,r.top,r.right,r.top,r.right,r.bottom,r.left,r.bottom]));
+            })()"""
+            expected = json.loads(text(client, page, f'JSON.stringify({script})'))
+            if expected != [actual, content] or bool(actual) != bool(content):
+                raise ValueError(f'wrong fragments {actual!r} {content!r} {expected!r}')
+            return actual
+
+        first = quads()
+        if len(first) != 4 or any(a[1] >= b[1] for a, b in zip(first, first[1:])):
+            raise ValueError(f'expected multiple lines {first!r}')
+        text(client, page, "scrollTo(0, 40); 'scrolled'")
+        moved = quads()
+        if moved != [[v - 40 if i % 2 else v for i, v in enumerate(line)] for line in first]:
+            raise ValueError('fragment offsets changed after scroll')
+        text(client, page, "document.getElementById('words').style.display='none'; 'hidden'")
+        if quads():
+            raise ValueError('hidden node has content quads')
+        print('recovered viewport and matched', len(first), 'inline fragments before and after scroll', flush=True)
+
+
 def properties(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, _, _, _), capture.visit(client, menu.removesuffix('menu') + 'basket') as page:
         source = r"""document.cookie='hidden=\ud800; Path=/';
@@ -727,7 +787,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
     parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media or unsupported navigation and capture')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -777,6 +837,8 @@ def run(browser: Path, case: Case) -> None:
             incomplete(client)
         elif case is Case.RUNTIME:
             runtime(client)
+        elif case is Case.GEOMETRY:
+            geometry(client)
         elif case is Case.PROPERTIES:
             properties(client)
         elif case is Case.PROFILE:

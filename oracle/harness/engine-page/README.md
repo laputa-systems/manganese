@@ -355,12 +355,12 @@ agent-admit --memory-max 384M --pids-max 128 --wait 30m -- cpu-slot run --cpus 2
 
 The first run reported `complete` inside the parser script. Setting
 the loading state before parsing gave the expected sequence of events.
-[viewport.rs](viewport.rs) now provides sizing, reveal, scrolling,
+The first [viewport adapter](viewport.rs) provided sizing, reveal, scrolling,
 a single element box, wheel dispatch and full-document capture. The
 viewport reserves a 15 pixel gutter on each overflowing axis with a
 simple proportional thumb. The test covers integer movement and one
-block box. It leaves fragmented text, nested scrollers and exact
-scrollbar appearance open.
+block box. See the [static check](#viewport-recovery-and-inline-fragments)
+for wrapped text. Nested scrolling and exact scrollbar appearance remain open.
 
 The unchanged crawler passed twice. It checked 22 requests, ten
 independent menus, a delayed response, network failure, navigation
@@ -506,7 +506,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `2e22a29c7a88a43821928a0ed96a4de34201a75e`, and `SHADOWDRIVER_SOURCE` to the
+at `9d17fa3bacfaff56d7d60d71344562dc8a3daf0e`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -530,7 +530,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -573,7 +573,7 @@ file per reserved CPU.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/2e22a29/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/9d17fa3/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -692,6 +692,29 @@ milliseconds, including fractions. The earlier browser at `e1c8ea78`
 passed the passive test but lost the page connection on the first
 instrumented navigation.
 
+### Viewport recovery and inline fragments
+
+The `geometry` journey refuses a 1 by 1 capture with no room for
+scrollbars, then restores 800 by 600 and requires the original PNG.
+The [facade](https://github.com/laputa-systems/vanadium/blob/9d17fa3bacfaff56d7d60d71344562dc8a3daf0e/tools/libweb-probe/scroll.c)
+checks the same refusal 400 pixels down a document. A refusal used
+to leave LibWeb at the intermediate size. The facade restores both
+size and scroll position. The host checks the reply against the
+request before returning the metrics.
+
+A four-line span previously returned one union rectangle. Using
+the same backend IDs, the driver compares `DOM.getContentQuads`
+for the element and text node with the live element and DOM range
+rectangles. Both gave four quads, moved 40 pixels with the viewport
+and returned none after the element was hidden. The host bounds
+the list and discards partial output on refusal. Axis-aligned
+rectangles cannot describe arbitrary transforms.
+
+The independent source review closed for these one-page host calls,
+including the preload batch limit and recovery after invalid input.
+Review future interface changes separately. The review excludes
+VM reuse, the full sandbox and the final shipping binary.
+
 ### Concurrent GETs and a persistent order
 
 The [tea counter](order.html) runs on loopback. A trusted click starts
@@ -782,13 +805,13 @@ JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 167,200,696 byte static PIE,
-SHA-256 `569037ba3293b42f57460a6e3951b258126d9430ce3bf48df61990b3d6ef3e9f`.
+On 2026-12-27 the build above produced a 167,185,408 byte static PIE,
+SHA-256 `57d0384f7c8808ceac9bbbb2383abd1952d936b600df20441ca5753475dd260f`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
 * All ten facade checks and the missing-table control passed. The
-  browser passed all fifteen journey modes, including 19/19 local pages,
+  browser passed all sixteen journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build.
@@ -796,15 +819,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 103,620 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 129,851,392 bytes charged and the whole trial at
-  165,724,160. Neither limit recorded an event during either crawl.
+  page used 103,484 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 127,102,976 bytes charged and the whole trial at
+  162,840,576. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,272 KiB under
+  page or network worker. Network virtual size was 135,276 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -830,11 +853,11 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 728 contributed 6,940,269 bytes
 of text across 21 Ladybird components. Four additional facade objects
-contributed 52,183 bytes. Some of the largest inputs follow.
+contributed 54,631 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 195 | 42,948,740 |
+| LibWeb bindings archive including bundled Rust | 195 | 42,945,662 |
 | Skia | 615 | 4,358,805 |
 | LibWeb C++ | 365 | 3,753,308 |
 | OpenSSL crypto | 858 | 3,461,957 |
