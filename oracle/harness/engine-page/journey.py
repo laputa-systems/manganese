@@ -929,7 +929,7 @@ def geometry(client: capture.Cdp) -> None:
         if quads():
             raise ValueError('hidden node has content quads')
         print('recovered viewport and matched', len(first), 'inline fragments before and after scroll', flush=True)
-        colors = text(client, page, """(() => {
+        colors = json.loads(text(client, page, """JSON.stringify((() => {
             const sample = document.body.appendChild(document.createElement('div'));
             function color(value) {
                 sample.style.color = value;
@@ -939,9 +939,9 @@ def geometry(client: capture.Cdp) -> None:
                 sample.style.colorScheme = scheme;
                 const canvas = color('Canvas');
                 return color('ActiveCaption') === canvas && color('CanvasText') !== canvas;
-            }).join();
-        })()""")
-        if colors != 'true,true':
+            });
+        })())"""))
+        if colors != [True, True]:
             raise ValueError(f'wrong ActiveCaption color in light or dark mode {colors!r}')
         print('ActiveCaption matched Canvas in light and dark styles', flush=True)
 

@@ -2,7 +2,7 @@
 import argparse
 from collections import Counter
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum, auto
 import hashlib
 import json
 import os
@@ -16,6 +16,11 @@ import renderer_pool
 from journey import capture
 from cdp import CdpError
 from references import Basis, Pair, Relation, verdicts
+
+
+class Scope(Enum):
+    SAMPLE = auto()
+    CONTRACTS = auto()
 
 
 class Protocol(StrEnum):
@@ -79,8 +84,8 @@ def protected_paths(source: Path) -> dict[str, Protocol]:
     return paths
 
 
-def select(engine: Path, pin: str, area: str | None = None, *,
-           contracts: bool = False) -> dict[tuple[str, str], Document | Reference]:
+def select(engine: Path, pin: str, scope: str | Scope = Scope.SAMPLE) -> dict[tuple[str, str], Document | Reference]:
+    area = scope if isinstance(scope, str) else None
     conf = engine / 'conformance'
     areas: dict[str, Protocol] = {}
     for path, _, protocol, *_ in table('[inputs | select(.[0] != "# WPT path")]', conf / 'web.tsv'):
@@ -92,9 +97,7 @@ def select(engine: Path, pin: str, area: str | None = None, *,
             raise ValueError(f'unknown protocol {protocol!r} for {path}') from error
     if area is not None and area not in areas:
         raise ValueError(f'unknown web area {area!r}, see {conf / "web.tsv"}')
-    if contracts and area is not None:
-        raise ValueError('contracts cannot be restricted to one area')
-    protected = protected_paths(conf / 'web-contracts.tsv') if contracts else None
+    protected = protected_paths(conf / 'web-contracts.tsv') if scope is Scope.CONTRACTS else None
     plans: dict[tuple[str, str], Document | Reference] = {}
     for name, protocol in [('wpt', Protocol.TESTHARNESS), ('wpt-ref', Protocol.REFTEST)]:
         source = engine / '.work' / f'{name}.tsv'
@@ -264,19 +267,18 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
     parser.add_argument('--engine', action='append', type=Path, required=True, help='Vanadium checkout (required once)')
     parser.add_argument('--browser', action='append', type=Path, required=True, help='browser executable to test (required once)')
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--area', action='append', help='one complete area from Vanadium conformance/web.tsv')
-    selection.add_argument('--contracts', action='count', default=0, help='require the passes in web-contracts.tsv')
+    selection.add_argument('--area', dest='scope', action='append', metavar='AREA', help='one complete area from Vanadium conformance/web.tsv')
+    selection.add_argument('--contracts', dest='scope', action='append_const', const=Scope.CONTRACTS,
+                           help='require the passes in web-contracts.tsv')
     if not sys.argv[1:]:
         parser.print_help()
         return
     args = parser.parse_args()
     if len(args.browser) != 1 or len(args.engine) != 1:
         parser.error('provide --engine and --browser exactly once')
-    if args.area and len(args.area) != 1:
-        parser.error('provide --area at most once')
-    if args.contracts > 1:
-        parser.error('provide --contracts at most once')
-    area = args.area[0] if args.area else None
+    if args.scope and len(args.scope) != 1:
+        parser.error('provide --area or --contracts at most once')
+    scope = args.scope[0] if args.scope else Scope.SAMPLE
     try:
         browser = args.browser[0].resolve(strict=True)
         if not browser.is_file() or not os.access(browser, os.X_OK):
@@ -285,7 +287,7 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
         parser.error(f'--browser: {error}')
     try:
         tree, pin = capture.pinned_tree(args.engine[0])
-        plans = select(args.engine[0], pin, area, contracts=bool(args.contracts))
+        plans = select(args.engine[0], pin, scope)
         capture.documents(tree, sorted({item.path for item in plans.values()} |
                                        {item.reference for item in plans.values() if isinstance(item, Pair)}))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
@@ -297,14 +299,14 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
 
     with renderer_pool.budget(args.limits), capture.serve(tree) as origin:
         first = compare(browser, origin, plans)
-    if area is not None:
-        print(summary(area, plans, first))
+    if isinstance(scope, str):
+        print(summary(scope, plans, first))
     print('both profiles', dict(Counter(row.outcome.value for row in first.values())))
-    if args.contracts:
+    if scope is Scope.CONTRACTS:
         print(summary('protected', plans, first), flush=True)
         missing = [item.path for key, item in plans.items() if required_passes(item, first[key]) != item.required]
         if missing:
-            raise ValueError(f'{len(missing)} protected documents missed: ' + ', '.join(missing))
+            raise ValueError(f'protected documents missed ({len(missing)}): ' + ', '.join(missing))
 
 
 if __name__ == '__main__':

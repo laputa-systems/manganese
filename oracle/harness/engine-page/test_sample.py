@@ -8,12 +8,13 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 from queue import Empty
+import runpy
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from pool import address_space, expect_request, initial_session, kill_browser
-from sample import Basis, CdpError, Document, Outcome, Pair, Reference, Relation, Result, capture, compare, grade, journey, required_passes, run, select, summary
+from sample import Basis, CdpError, Document, Outcome, Pair, Reference, Relation, Result, Scope, capture, compare, grade, journey, required_passes, run, select, summary
 
 HERE = Path(__file__).resolve().parent
 
@@ -37,7 +38,54 @@ def interrupt_probe() -> None:
     capture.run_interruptible(execute, force_on_second=True)
 
 
+def write_targets(engine: Path) -> Path:
+    (engine / '.work').mkdir()
+    conf = engine / 'conformance'
+    conf.mkdir()
+    (conf / 'web.tsv').write_text('dom/a\tunit\ttestharness\ncss/b\tunit\treftest\n')
+
+    def write_target(name, rows):
+        data = f'{name}-v1\tpin\tbrowser\ttarget\n{rows}'.encode()
+        (engine / '.work' / f'{name}.tsv').write_bytes(data)
+        digest = hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest()
+        (conf / f'{name}.digest').write_text(digest)
+
+    write_target('wpt', 'dom/a/a.html\tobserve\t0078\n'
+                 'dom/a/b.html\tobserve\t0061\n'
+                 'dom/a/b.html\tstandard\t00620063\n'
+                 'dom/a/c.html\thydrogen\t0065\n')
+    write_target('wpt-ref', 'css/b/a.html\tobserve\tmatch\tcss/b/ref.html\n'
+                 'css/b/b.html\thydrogen\tmismatch\tcss/b/ref.html\n')
+    return conf
+
+
+def contracts_probe(reference: str) -> None:
+    with patch('capture.pinned_tree', return_value=(HERE, 'pin')), patch('capture.documents'), \
+            patch('journey.prepare_loopback'), patch('capture.serve', return_value=nullcontext('http://fixture')), \
+            patch('journey.connected', return_value=nullcontext(Mock(events=[]))), patch('capture.visit', return_value=nullcontext()), \
+            patch('journey.text', side_effect=['waiting', '{"harness":0,"cases":[["e",0]]}'] * 2), \
+            patch('journey.screenshot', side_effect=['first', reference] * 2):
+        runpy.run_path(str(HERE / 'sample.py'), run_name='__main__')
+
+
 class SampleTests(unittest.TestCase):
+    def test_contracts_exit_after_both_profiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            conf = write_targets(Path(directory))
+            (conf / 'web-contracts.tsv').write_text(
+                '# protocol\tWPT document\ntestharness\tdom/a/c.html\nreftest\tcss/b/b.html\n')
+            for reference, status in [('first', 1), ('second', 0)]:
+                probe = f'from test_sample import contracts_probe; contracts_probe({reference!r})'
+                result = subprocess.run([sys.executable, '-B', '-c', probe, '--engine', directory,
+                                         '--browser', sys.executable, '--contracts'], cwd=HERE,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn(f'protected both profiles 2 documents, {2 - status}/2 required', result.stdout, result.stderr)
+                if status:
+                    self.assertEqual(result.stderr, 'sample.py: protected documents missed (1): css/b/b.html\n')
+                else:
+                    self.assertEqual(result.stderr, '')
+
     def test_origin_request_errors(self):
         requests = Mock()
         requests.get.side_effect = [Empty, ('/next', 'Browser')]
@@ -233,23 +281,7 @@ class SampleTests(unittest.TestCase):
     def test_first_required_document_includes_observations(self):
         with tempfile.TemporaryDirectory() as directory:
             engine = Path(directory)
-            (engine / '.work').mkdir()
-            conf = engine / 'conformance'
-            conf.mkdir()
-            (conf / 'web.tsv').write_text('dom/a\tunit\ttestharness\ncss/b\tunit\treftest\n')
-
-            def write_target(name, rows):
-                data = f'{name}-v1\tpin\tbrowser\ttarget\n{rows}'.encode()
-                (engine / '.work' / f'{name}.tsv').write_bytes(data)
-                digest = hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest()
-                (conf / f'{name}.digest').write_text(digest)
-
-            write_target('wpt', 'dom/a/a.html\tobserve\t0078\n'
-                         'dom/a/b.html\tobserve\t0061\n'
-                         'dom/a/b.html\tstandard\t00620063\n'
-                         'dom/a/c.html\thydrogen\t0065\n')
-            write_target('wpt-ref', 'css/b/a.html\tobserve\tmatch\tcss/b/ref.html\n'
-                         'css/b/b.html\thydrogen\tmismatch\tcss/b/ref.html\n')
+            conf = write_targets(engine)
             mixed = Document('dom/a/b.html', {'a': Basis.OBSERVE, 'bc': Basis.STANDARD})
             reference = Reference('css/b/b.html', Relation.MISMATCH, 'css/b/ref.html', Basis.HYDROGEN)
             self.assertEqual(select(engine, 'pin'), {
@@ -273,19 +305,20 @@ class SampleTests(unittest.TestCase):
             header = '# protocol\tWPT document\n'
             second = 'testharness\tdom/a/c.html\n'
             contracts.write_text(header + second + 'reftest\tcss/b/b.html\ntestharness\tdom/a/b.html\n')
-            self.assertEqual(list(select(engine, 'pin', contracts=True).values()),
-                             [mixed, Document('dom/a/c.html', {'e': Basis.HYDROGEN}), reference])
+            self.assertEqual(select(engine, 'pin', Scope.CONTRACTS), {
+                ('dom/a', 'dom/a/b.html'): mixed,
+                ('dom/a', 'dom/a/c.html'): Document('dom/a/c.html', {'e': Basis.HYDROGEN}),
+                ('css/b', 'css/b/b.html'): reference,
+            })
             self.assertEqual(required_passes(mixed, Result(Outcome.COMPLETE, 1)), 1)
             self.assertEqual(required_passes(mixed, Result(Outcome.CRASH, 1)), 0)
             self.assertEqual(required_passes(reference, Result(Outcome.MATCH)), 1)
             self.assertEqual(required_passes(reference, Result(Outcome.UNSUPPORTED)), 0)
-            with self.assertRaisesRegex(ValueError, 'restricted'):
-                select(engine, 'pin', 'dom/a', contracts=True)
             for bad in ['', second + second, 'reftest\tdom/a/b.html\n', 'testharness\tdom/a/missing.html\n',
                         'testharness\tdom/a/a.html\n', 'reftest\tcss/b/a.html\n']:
                 contracts.write_text(header + bad)
                 with self.subTest(contracts=bad), self.assertRaises(ValueError):
-                    select(engine, 'pin', contracts=True)
+                    select(engine, 'pin', Scope.CONTRACTS)
             for partial in ['', 'dom', 'dom/a/']:
                 with self.assertRaisesRegex(ValueError, 'unknown web area'):
                     select(engine, 'pin', partial)
