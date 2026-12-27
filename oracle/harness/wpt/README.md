@@ -28,12 +28,13 @@ They remain in scope wherever the product keeps the feature.
 
 ## What gates the native build
 
-Keep both complete targets. Here “required” means the expected result
-in the full canary. The [native contract](../../../docs/roadmap.md#web-feature-contracts)
-selects whole documents and reference pairs for blocking checks.
-Vanadium verifies the same target digests, controls and case names
-for both runs. A subtest cannot disappear from a selected document.
-Use Threadripper with the installed [page targets](https://github.com/laputa-systems/vanadium/blob/702c71f1e0d852a65bd8949f0a2255597dccf154/docs/page-shell.md#grading-a-page).
+The browser uses the [native contract](../../../docs/roadmap.md#web-feature-contracts).
+A short run protects reviewed whole documents and reference pairs.
+A closing area must pass all its applicable cases. At release that
+rule applies to every area. Vanadium verifies the same target digests,
+controls and case names for all three runs. A subtest cannot disappear
+from a selected document.
+Use Threadripper with the installed [page targets](https://github.com/laputa-systems/vanadium/blob/8c4ab60b1a0358e1121b2ebd6ac44b4f1c16a004/docs/page-shell.md#grading-a-page).
 
 ```sh
 cd ../vanadium
@@ -50,9 +51,15 @@ also run the following in the same checkout and environment.
 agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- make qualify-web
 ```
 
-Qualification rejects any open area unit or missing contract and
-repeats the protected run. Review each operation and its clients
-when landing a unit. The browser journeys remain separate checks.
+Qualification rejects any open area unit or missing contract. It
+reruns all Hydrogen and standard cases in the verified exports,
+including those outside the development contracts. The full canary
+also runs documents with only observations. Read its area summary
+alongside the raw totals. Each path and protocol contributes one
+pass rate to the mean. Report the number of areas with every applicable
+case passing. A failed control gives zero credit in that protocol.
+Review each operation and its clients when landing a unit. The browser
+journeys remain separate checks.
 
 ## Local browser contracts
 

@@ -4,9 +4,9 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **[Native engine](#campaign-native-engine), 2026-12-26.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
+- **[Native engine](#campaign-native-engine), 2026-12-27.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 met the build limits.** Vanadium `6ae3dc6` passed the same 28349 cases as `0d5e049` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. A provider stop interrupted the independent heap review. It remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **H3 met the build limits.** Vanadium `06771e6` passed the same 28349 cases as `6ae3dc6` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -17,15 +17,15 @@ This is the single plan for this repository: all current and future work, and th
   [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
   covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
   requirements and 356 observations. Both targets are installed in
-  Vanadium. At `1a1bd0b` the [web contracts](https://github.com/laputa-systems/vanadium/blob/1a1bd0b82ad4f42f1ca462e1cda0f5055aa813af/conformance/web-contracts.tsv)
-  protect 173 complete reference pairs on every landing. All passed.
-  The full canary still reported 173 of 177296 with the same identities
-  as `7dfb39f`. The paint control passed. The script control failed.
-  No script results count until the upstream harness runs, including
-  its async functions. Review the next contracts with each retained
-  operation. Vanadium `702c71f` rejects qualification with 28 areas
-  awaiting contracts and five open units. Keep expanding the diagnostic
-  inventory independently.
+  Vanadium. At `8c4ab60` the [development contracts](https://github.com/laputa-systems/vanadium/blob/8c4ab60b1a0358e1121b2ebd6ac44b4f1c16a004/conformance/web-contracts.tsv)
+  protect 173 reference pairs on every landing. All passed. The
+  full canary kept the same 173 of 177296 as `1a1bd0b`. No area
+  passed all applicable cases. Across 30 equally weighted areas,
+  the mean was 2.49%. The paint control passed. The script control
+  failed. All 1699 scripted documents still need more JavaScript,
+  including async functions. Qualification rejects 28 areas without
+  contracts and five open units. Passing the development set alone
+  can no longer close an area.
 
 - **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
   All eleven required observations pass. The fifteen pages run twice
@@ -882,17 +882,25 @@ An event constructor or an isolated paint test cannot establish that.
   and cancellation paths. Keep the regressions from each accepted change.
   Run Vanadium's `make contracts` for the selected WPT documents. Every
   area must have reviewed coverage of its kept operations before it closes.
-  At R1, run [`make qualify-web`](https://github.com/laputa-systems/vanadium/blob/702c71f1e0d852a65bd8949f0a2255597dccf154/docs/page-shell.md#grading-a-page).
-  It requires a nonempty contract list in each area, every responsible
-  unit in the landing ledger and a fresh pass of those contracts. A
-  green development subset alone cannot qualify a build.
+  Every Hydrogen and standard case in the pinned targets is applicable.
+  The owning unit must pass every such case in its areas. A missing
+  harness, failed control or unsupported operation keeps the area open.
+  At R1, run [`make qualify-web`](https://github.com/laputa-systems/vanadium/blob/8c4ab60b1a0358e1121b2ebd6ac44b4f1c16a004/docs/page-shell.md#grading-a-page).
+  It requires a reviewed contract in each area, every responsible unit
+  in the landing ledger and a fresh pass of all applicable cases.
+- **Progress.** Count each area in Vanadium's ownership table once.
+  Report the number with every applicable case passing and the mean
+  of the individual area pass rates, alongside the raw totals. Only a
+  complete run gives these measures. A blocked area keeps its weight.
+  Neither the mean nor a passing example can close it.
 - **Full canary.** Keep the pinned corpus, counts, controls and expected
   results. Run Vanadium's `make web` after shared algorithm or harness
   changes and at qualification. Compare case identities and investigate
   losses. Record unavailable features, failed controls, mismatches,
-  crashes and timeouts separately. Outstanding coverage alone does not
-  block a release. A broken kept operation, a lost accepted behavior,
-  a crash or a false success does.
+  crashes and timeouts separately. Cases classified as observations
+  stay visible without imposing a required result. Mixed documents
+  must report every name. Lost accepted behavior, crashes and false
+  successes always block acceptance.
 - **Investigation.** Minimize discrepancies in markup, mutation sequences,
   layout or paint. Compare DOM text, geometry, pairs and pixels directly
   when the JavaScript harness cannot run. Promote a reproducer with the
