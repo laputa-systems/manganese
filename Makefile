@@ -17,6 +17,7 @@ check:
 .PHONY: lint
 lint:
 	shellcheck -s sh scripts/setup-dev scripts/prepare-network-stdlib scripts/check scripts/native scripts/artifact scripts/artifact-selftest scripts/box scripts/accept scripts/assembly oracle/source-oracle
+	shellcheck -x -P oracle/harness/wpt/linux -s sh --enable=check-extra-masked-returns oracle/harness/wpt/linux/*.sh
 
 .PHONY: native native-test native-release
 native native-test native-release:

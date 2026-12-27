@@ -7,6 +7,7 @@ set -eu
 machine=$(hostname)
 test "$machine" = threadripper || { echo 'Ladybird comparison builds require Threadripper' >&2; exit 2; }
 here=$(dirname "$0")
+. "$here/jobs.sh"
 pin=$(cat "$here/../ladybird.rev")
 export CMAKE_BUILD_PARALLEL_LEVEL="$CPU_SLOT_COUNT" CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
 export VCPKG_MAX_CONCURRENCY="$CPU_SLOT_COUNT" VCPKG_DISABLE_METRICS=1 VCPKG_FORCE_SYSTEM_BINARIES=1
@@ -43,7 +44,7 @@ if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
     git config remote.origin.url https://github.com/LadybirdBrowser/ladybird.git
     git config remote.origin.promisor true
     git config remote.origin.partialclonefilter blob:none
-    timeout -k 5 600 git fetch --no-tags --filter=blob:none --depth=1 origin "$pin"
+    run_job timeout -k 5 600 git fetch --no-tags --filter=blob:none --depth=1 origin "$pin"
     git ls-tree -r --name-only "$pin" Tests >.git/ladybird-tests
     awk '/\/(Cargo\.toml|CMakeLists\.txt)$/ && !/^(Tests|Tests\/LibWeb|Tests\/LibJS)\/CMakeLists\.txt$/ {
         sub("/[^/]+$", ""); print
@@ -52,7 +53,7 @@ if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
         Tests/LibWeb/test-web Tests/LibWeb/Fixtures Tests/LibWeb/Text/input/wpt-import/resources \
         Tests/LibWeb/Text/input/wpt-import/_wpttools Tests/LibWeb/Ref/input/wpt-import/fonts >>.git/ladybird-dirs
     git sparse-checkout set --cone --stdin <.git/ladybird-dirs
-    timeout -k 5 900 git checkout --quiet --detach "$pin"
+    run_job timeout -k 5 900 git checkout --quiet --detach "$pin"
 fi
 revision=$(git rev-parse HEAD)
 changes=$(git status --porcelain)
@@ -63,6 +64,7 @@ export XDG_CACHE_HOME="$PWD/Build/caches"
 export VCPKG_DEFAULT_BINARY_CACHE="$XDG_CACHE_HOME/vcpkg-binary-cache"
 export VCPKG_KEEP_ENV_VARS="CMAKE_BUILD_PARALLEL_LEVEL;CARGO_BUILD_JOBS;TMPDIR"
 mkdir -p "$VCPKG_DOWNLOADS" "$VCPKG_DEFAULT_BINARY_CACHE" Build/tools/index
+wpt_stage=$(mktemp -d "$PWD/Build/.stage.XXXXXXXX")
 
 # The manifest selects individual port versions from the baseline's history.
 baseline=$(jaq -er '."builtin-baseline"' vcpkg.json)
@@ -71,61 +73,57 @@ if [ ! -d "$VCPKG_ROOT/.git" ]; then
 fi
 if ! git -C "$VCPKG_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
     git -C "$VCPKG_ROOT" config remote.origin.url https://github.com/microsoft/vcpkg.git
-    timeout -k 5 1800 git -C "$VCPKG_ROOT" fetch --no-tags origin "$baseline"
-    git -C "$VCPKG_ROOT" checkout -q --detach "$baseline"
+    run_job timeout -k 5 1800 git -C "$VCPKG_ROOT" fetch --no-tags origin "$baseline"
+    run_job git -C "$VCPKG_ROOT" checkout -q --detach "$baseline"
 fi
 actual=$(git -C "$VCPKG_ROOT" rev-parse HEAD)
 changes=$(git -C "$VCPKG_ROOT" status --porcelain)
 test "$actual" = "$baseline" && test -z "$changes" || { echo "expected clean vcpkg $baseline" >&2; exit 1; }
 if [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
-    timeout -k 10 900 "$VCPKG_ROOT/bootstrap-vcpkg.sh" -musl -disableMetrics
+    run_job timeout -k 10 900 "$VCPKG_ROOT/bootstrap-vcpkg.sh" -musl -disableMetrics
 fi
 
 # Use signed Alpine packages in a read-only overlay. Leave the host and
 # its selected build tools alone.
 stage_packages() {
-    directory=$1
+    destination=$1
     shift
-    mkdir -p "$directory/packages" "$directory/root"
-    timeout -k 10 600 apk --cache-dir "$PWD/Build/tools/index" fetch -o "$directory/packages" "$@"
-    apk verify "$directory/packages/"*.apk
-    apk extract --no-chown --force-overwrite --destination "$PWD/$directory/root" "$directory/packages/"*.apk
-    : >"$directory/.extracted"
+    mkdir -p "$destination"
+    downloads=$(mktemp -d "$wpt_stage/packages.XXXXXXXX")
+    run_job timeout -k 10 1800 apk --cache-dir "$PWD/Build/tools/index" fetch -o "$downloads" "$@"
+    run_job apk verify "$downloads/"*.apk
+    # The two MariaDB development packages in Qt's closure share a header.
+    run_job apk extract --no-chown --force-overwrite --destination "$PWD/$destination" "$downloads/"*.apk
 }
 
 stage_closure() {
     directory=$1
     shift
-    mkdir -p "$directory/packages" "$directory/root"
-    timeout -k 10 600 apk --cache-dir "$PWD/Build/tools/index" fetch --simulate --recursive "$@" >"$directory/closure"
+    mkdir -p "$directory/root/usr"
+    run_job timeout -k 10 600 apk --cache-dir "$PWD/Build/tools/index" fetch --simulate --recursive "$@" >"$wpt_stage/closure"
     awk '/^Downloading / {
         if (!sub(/-[0-9][^-]*-r[0-9]+$/, "", $2)) exit 1
         print $2
-    }' "$directory/closure" >"$directory/all"
-    rg -vxF -f Build/tools/installed "$directory/all" >"$directory/needed" || {
+    }' "$wpt_stage/closure" >"$wpt_stage/all"
+    rg -vxF -f Build/tools/installed "$wpt_stage/all" >"$wpt_stage/needed" || {
         result=$?
         test "$result" = 1 || exit "$result"
     }
-    if [ ! -s "$directory/needed" ]; then
-        mkdir -p "$directory/root/usr"
-        : >"$directory/.extracted"
-        return
+    if [ -s "$wpt_stage/needed" ]; then
+        set --
+        while IFS= read -r package; do set -- "$@" "$package"; done <"$wpt_stage/needed"
+        stage_packages "$directory/root" "$@"
     fi
-    xargs timeout -k 10 1800 apk --cache-dir "$PWD/Build/tools/index" fetch -o "$directory/packages" <"$directory/needed"
-    apk verify "$directory/packages/"*.apk
-    # The two MariaDB development packages in Qt's closure share a header.
-    apk extract --no-chown --force-overwrite --destination "$PWD/$directory/root" "$directory/packages/"*.apk
+    mv "$wpt_stage/needed" "$directory/needed"
     : >"$directory/.extracted"
 }
 
 if [ ! -f Build/tools/.extracted ]; then
-    stage_packages Build/tools autoconf automake autoconf-archive libtool libdrm-dev libpciaccess-dev libxkbcommon-dev
+    stage_packages Build/tools/root autoconf automake autoconf-archive libtool libdrm-dev libpciaccess-dev libxkbcommon-dev
+    : >Build/tools/.extracted
 fi
 if [ ! -f Build/ninja/.extracted ]; then
-    mkdir -p Build/ninja/archives
-    timeout -k 10 600 apk --cache-dir "$PWD/Build/tools/index" fetch -o Build/ninja/archives ninja-build
-    apk verify Build/ninja/archives/*.apk
-    apk extract --no-chown --force-overwrite --destination "$PWD/Build/ninja" Build/ninja/archives/*.apk
+    stage_packages Build/ninja ninja-build
     : >Build/ninja/.extracted
 fi
 apk info -q >Build/tools/installed
@@ -141,21 +139,20 @@ python="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin"
 test -x "$python/python3" || { echo 'install CPython 3.13 with uv for the upstream test driver' >&2; exit 1; }
 export PATH="$python:$PWD/Build/ninja/usr/lib/ninja-build/bin:$PATH"
 
-save_config() (
+save_config() {
     target=$1
-    tmp=$(mktemp "$target.XXXXXXXX")
-    trap 'rm -f "$tmp"' EXIT
+    tmp="$wpt_stage/config"
     if [ "$#" -eq 2 ]; then
-        cat - "$2" >"$tmp"
+        run_job cat - "$2" >"$tmp"
     else
-        cat >"$tmp"
+        run_job cat >"$tmp"
     fi
     if [ -f "$target" ]; then
         if cmp -s "$tmp" "$target"; then return; else result=$?; fi
         test "$result" = 1 || exit "$result"
     fi
     mv "$tmp" "$target"
-)
+}
 
 # libedit assumes the ISO feature macros normally provided by glibc.
 mkdir -p Build/musl/libedit Build/compat
@@ -165,7 +162,7 @@ string(APPEND VCPKG_C_FLAGS " -include stdc-predef.h")
 string(APPEND VCPKG_CXX_FLAGS " -include stdc-predef.h")
 PORT
 overlay() {
-    bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
+    run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
         --bind "$PWD" "$PWD" --bind "$TMPDIR" "$TMPDIR" \
         --overlay-src /usr --overlay-src "$PWD/Build/tools/root/usr" "$@"
 }

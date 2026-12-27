@@ -3,8 +3,9 @@ set -eu
 
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot on Threadripper}"
 machine=$(hostname)
-test "$machine" = threadripper
+test "$machine" = threadripper || { echo 'Web qualification requires Threadripper' >&2; exit 2; }
 here=$(dirname "$0")
+. "$here/jobs.sh"
 cd "$here/../../../.."
 engine=$(cd -P "${VANADIUM_ROOT:-../vanadium}" && pwd -P)
 url=git+https://github.com/laputa-systems/vanadium
@@ -24,5 +25,5 @@ check_engine() {
 check_engine
 export TMPDIR="$engine/.work/tmp"
 mkdir -p "$TMPDIR"
-make -C "$engine" qualify-web
+run_job make -C "$engine" qualify-web
 check_engine

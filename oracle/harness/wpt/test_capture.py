@@ -43,6 +43,38 @@ def interrupt_probe() -> None:
     run_interruptible(run, force_on_second=True)
 
 
+class LinuxJobTest(unittest.TestCase):
+    def test_interruption_stops_the_job_group_before_removing_staging(self):
+        child = """
+            trap 'test -d "$stage" && echo stopped; wait; exit 0' TERM
+            sleep 8 &
+            kill -s "$interrupt" "$owner"
+            wait
+        """
+        owner = """
+            . "$1"
+            wpt_stage=$2
+            export owner=$$ stage=$2 interrupt=$3
+            run_job sh -ec 'trap "wait" TERM; sh -ec "$1" & wait' group "$4"
+        """
+        for sig in signal.SIGINT, signal.SIGTERM:
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory() as root:
+                stage = Path(root) / 'work'
+                stage.mkdir()
+                result = subprocess.run(
+                    ['sh', '-ec', owner, 'owner', ROOT / 'linux/jobs.sh', stage, sig.name[3:], child],
+                    capture_output=True, text=True, timeout=12)
+                self.assertEqual(result.returncode, -sig, result.stderr)
+                self.assertEqual(result.stdout, 'stopped\n', result.stderr)
+                self.assertFalse(stage.exists())
+
+    def test_job_preserves_input_and_failure_status(self):
+        result = subprocess.run(
+            ['sh', '-ec', '. "$1"; run_job sh -ec "cat; exit 71"; echo unexpected', 'owner', ROOT / 'linux/jobs.sh'],
+            input='port data\n', capture_output=True, text=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (71, 'port data\n'), result.stderr)
+
+
 class LocalComparisonTest(unittest.TestCase):
     def test_local_cli_requires_an_explicit_browser_and_accepts_one_comparison(self):
         def invoke(*args):
