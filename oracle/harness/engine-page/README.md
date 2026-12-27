@@ -152,7 +152,7 @@ The final evaluation returned `true:false:120:40|true:true:50:40|clicked`.
 Stop was acknowledged and the worker exited successfully. The untraced
 group peak at the last reply was 21270528 bytes in one run.
 
-## Paint and remaining gaps
+## Upstream compositor control
 
 Build the facade with the extra argument `--pixels`. Repeat the host
 build with `--build-pixels` in place of `--build-charged` and run the
@@ -169,13 +169,83 @@ strace -qq -f -s 0 -e signal=none \
     -o "$TMPDIR/engine-page.trace"
 ```
 
-The facade retains an opaque about:blank origin and a test page client.
-This probe uses string completions and well-formed Unicode. It has no
-origin installation, page identity, timers, persistence, asynchronous
-network callbacks, CDP sessions or Shadowdriver capture. These need
-separate integration checks.
+## Local recording, playback and HTTP replies
+
+Use the system allocator build above. Use Vanadium
+[`7ab92f0`](https://github.com/laputa-systems/vanadium/tree/7ab92f0/tools/libweb-probe)
+for these commands. Keep all paths free of spaces. GNU patch and bubblewrap
+with writable overlays are required. The build uses a temporary copy of
+the touched files. It leaves the upstream source and build untouched.
+All library paths are local to this test.
+
+```sh
+export PROBE="$VANADIUM/tools/libweb-probe"
+export STAGE="$VANADIUM/.work/tmp/host-page"
+mkdir -p "$STAGE"
+TMPDIR="$STAGE" agent-admit --memory-max 9G --wait 30m -- cpu-slot run --cpus 4 -- \
+    sh oracle/harness/engine-page/replay.sh
+TMPDIR="$STAGE" agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- sh -ec '
+    ulimit -c 0
+    "$PROBE/build.sh" "$LADYBIRD_ROOT" --local-page
+    cd "$TMPDIR/libweb-probe"
+    ulimit -t 10
+    timeout 15s unshare -Urn ./smoke
+    timeout 15s unshare -Urn ./requests
+    timeout 15s unshare -Urn ./pixels
+    timeout 15s unshare -Urn ./pixels --text
+'
+export LIBWEB_PROBE_DIR="$STAGE/libweb-probe"
+export LIBWEB_VARIANT="$STAGE/libweb-variant"
+agent-admit --memory-max 1G --wait 30m -- cpu-slot run --cpus 2 -- \
+    sh oracle/harness/engine-page/probe.sh --build-local-page
+agent-admit --memory-max 384M --pids-max 32 --wait 30m -- cpu-slot run --cpus 1 -- \
+    timeout -k 2 25 "$TMPDIR/engine-page/charged/debug/engine-page"
+```
+
+[record.patch](record.patch) takes LibWeb's existing synchronous test
+branch for viewport records only. The earlier variant made the first
+recording before confinement, then waited on the paint thread for
+subsequent records. In one traced run 163671 futex calls failed.
+Synchronous recording removed that repeated wait. A trace with both
+features recorded one denied futex wake after confinement. The page
+acknowledged Stop and exited. Startup can still create threads.
+
+Vanadium supplies a local replay entry point inside LibWeb. It borrows
+the recording under the read scope and uses the same font handles to
+paint on a CPU surface. Unsupported images, video, canvas and composited
+contexts stop replay. The page adapter composites premultiplied RGBA over
+white. It checks 800 by 600 sealed frames with two solid colors, a half
+transparent red sample (255, 127, 127, 255), 163 solid white pixels
+inside the text box with SerenitySans and none after text removal.
+Fontconfig still warned that it could not load a default configuration.
+
+[cookie-site.patch](cookie-site.patch) only creates an opaque site in
+the fallback branch. The original path needed 16 bytes of OS entropy
+before overwriting the site with the document's value. Vanadium uses
+the unique in-process FetchId to identify a local chain and drains
+Core events and HTML tasks directly. This avoids polling the OS event
+pipe. Draining Core without HTML left the request at ready state 1.
+
+One live document at a fixed test origin received the trusted click
+then issued a real XHR. The driver accepted only `/next`, checked the
+serial and liveness, and returned a sealed UTF-8 response. The DOM
+held the previous text until delivery. The handler and microtask
+produced `200:live π:4:200`. Abort, network error, an empty queue,
+all five frames and Stop passed in the same run.
+
+For the smaller request-only test, use `replay.sh --requests` in a
+separate stage, `build.sh "$LADYBIRD_ROOT" --requests` and
+`probe.sh --build-requests`. Unset `LIBWEB_VARIANT` to reproduce the
+first entropy refusal against stock LibWeb. Use the normal charged
+limit for either trial.
+
+The probe uses a test client, string completions and well-formed Unicode.
+It supplies the response from memory. Real browser navigation, network
+authorization, persistent storage, general timers, CDP and Shadowdriver
+remain separate checks.
 
 The [pinned upstream license](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/LICENSE)
 is BSD-2-Clause. Keep Ladybird's notices, the facade's license file and
 all applicable dependency licenses with any redistributed artifacts.
-This directory contains no upstream binary or vendored implementation.
+The patches retain upstream notices. See the [license](../engine-js/LICENSE.ladybird).
+This directory contains no upstream binary.

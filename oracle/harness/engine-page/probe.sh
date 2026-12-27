@@ -8,11 +8,14 @@ case "$#:${1:-}" in
         echo 'LIBWEB_PROBE_DIR set to the built facade directory. Linux x86-64 musl only.'
         echo '--build-charged builds a separate fixture for a 384 MiB no-swap leaf.'
         echo '--build-pixels enables frame requests on that fixture. Requires the pixels facade.'
+        echo '--build-requests enables host-supplied XHR replies. Requires the requests facade.'
+        echo 'For these variants set LIBWEB_VARIANT to an optional replay.sh output directory.'
+        echo '--build-local-page combines both and requires LIBWEB_VARIANT and the local-page facade.'
         echo 'Ctrl-C terminates the active build or test group. Synchronous checks can delay cleanup.'
         echo 'Discard interrupted output. Remaining group members are killed after five seconds.'
         exit 0 ;;
     0:) variant=live ;;
-    1:--build-charged|1:--build-pixels)
+    1:--build-charged|1:--build-pixels|1:--build-requests|1:--build-local-page)
         : "${LIBWEB_PROBE_DIR:?the charged fixture needs the live facade}"
         variant=${1#--build-} ;;
     *) echo 'Unexpected argument. Try --help.' >&2; exit 2 ;;
@@ -71,12 +74,27 @@ paths=$lib
 if [ -n "${LIBWEB_PROBE_DIR:-}" ]; then
     case $LIBWEB_PROBE_DIR in /*) ;; *) echo 'LIBWEB_PROBE_DIR must be absolute' >&2; exit 2 ;; esac
     library=libweb-probe.so
-    if [ "$variant" = pixels ]; then library=libweb-probe-pixels.so; fi
+    case $variant in
+        pixels|requests) library="libweb-probe-$variant.so" ;;
+        local-page)
+            : "${LIBWEB_VARIANT:?build with replay.sh first}"
+            library="libweb-probe-$variant.so" ;;
+    esac
     test -f "$LIBWEB_PROBE_DIR/$library" || { echo "Missing $LIBWEB_PROBE_DIR/$library" >&2; exit 1; }
     set -- "$@" --features "$variant" -- -L "native=$LIBWEB_PROBE_DIR"
     paths="$LIBWEB_PROBE_DIR:$paths"
 else
     set -- "$@" --
+fi
+if [ -n "${LIBWEB_VARIANT:-}" ]; then
+    case $variant in pixels|requests|local-page) ;; *) echo 'Variant needs --build-pixels or --build-requests' >&2; exit 2 ;; esac
+    case $LIBWEB_VARIANT in
+        *[!a-zA-Z0-9_./+-]*|[!/]*) echo 'Use a simple absolute path for LIBWEB_VARIANT' >&2; exit 2 ;;
+    esac
+    cmp -s "$LIBWEB_VARIANT/liblagom-web.so" "$LIBWEB_VARIANT/liblagom-web.so.0" || {
+        echo "Missing or mismatched LibWeb in $LIBWEB_VARIANT" >&2; exit 1;
+    }
+    paths="$LIBWEB_VARIANT:$paths"
 fi
 export RUSTC_WRAPPER=kache
 run_job cargo rustc "$@" -L "native=$lib" -C "link-arg=-Wl,-rpath,$paths"

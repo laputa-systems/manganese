@@ -4,9 +4,14 @@ set -eu
 wpt_stage=
 wpt_temp=
 wpt_job=
+wpt_overlay_work=
 
 wpt_cleanup() {
     wpt_errors=0
+    # OverlayFS leaves whiteouts in a mode-000 subdirectory after unmount.
+    if [ -n "$wpt_overlay_work" ] && [ -d "$wpt_overlay_work/work" ]; then
+        chmod u+rwx "$wpt_overlay_work/work" || wpt_errors=1
+    fi
     if [ -n "$wpt_temp" ]; then
         rm -f "$wpt_temp" || wpt_errors=1
     fi

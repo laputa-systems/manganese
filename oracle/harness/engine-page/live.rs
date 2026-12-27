@@ -7,8 +7,14 @@ use web_protocol::{Failure, FromPage, MouseAction, MouseInput, Primitive, ToPage
 
 use super::{Browser, Reply, ResultOf, packet};
 
-#[cfg_attr(feature = "pixels", link(name = "web-probe-pixels"))]
-#[cfg_attr(not(feature = "pixels"), link(name = "web-probe"))]
+#[cfg(feature = "requests")]
+#[path = "requests.rs"]
+mod requests;
+
+#[cfg_attr(all(feature = "pixels", feature = "requests"), link(name = "web-probe-local-page"))]
+#[cfg_attr(all(feature = "pixels", not(feature = "requests")), link(name = "web-probe-pixels"))]
+#[cfg_attr(all(feature = "requests", not(feature = "pixels")), link(name = "web-probe-requests"))]
+#[cfg_attr(not(any(feature = "pixels", feature = "requests")), link(name = "web-probe"))]
 unsafe extern "C" {
     unsafe fn lb_initialize() -> c_int;
     unsafe fn lb_open(html: *const u8, length: usize) -> *mut c_void;
@@ -99,12 +105,23 @@ impl Host {
                 let status = unsafe { lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written) };
                 check(status, written, rgba.len())?;
                 if written != rgba.len() { return Err(Failure::Internal); }
+                // The facade supplies premultiplied bytes. The page canvas is opaque white.
+                for pixel in rgba.chunks_exact_mut(4) {
+                    let background = 255 - pixel[3];
+                    for channel in &mut pixel[..3] {
+                        *channel = channel.checked_add(background).ok_or(Failure::Internal)?;
+                    }
+                    pixel[3] = 255;
+                }
                 Ok((FromPage::Frame { id, width: 800, height: 600 }, Some(rgba)))
             }
             (ToPage::Serialize { id }, None) => {
                 let dom = self.serialize()?;
                 Ok((FromPage::Serialized { id, bytes: dom.len() as u32 }, Some(dom)))
             }
+            #[cfg(feature = "requests")]
+            (request, data) => self.request(request, data),
+            #[cfg(not(feature = "requests"))]
             _ => Err(Failure::Unsupported),
         }
     }
@@ -177,6 +194,11 @@ impl Browser {
     #[cfg(feature = "pixels")]
     fn check_frame(&mut self, color: &str, expected: [u8; 4]) -> ResultOf<()> {
         self.evaluate(&format!("item.style.backgroundColor='{color}'; 'paint'"), "paint")?;
+        self.check_pixels(expected).map(|_| ())
+    }
+
+    #[cfg(feature = "pixels")]
+    fn check_pixels(&mut self, expected: [u8; 4]) -> ResultOf<usize> {
         let request = ToPage::Render { id: self.next_id, width: 800, height: 600 };
         let reply = self.exchange(request, None)?;
         let (FromPage::Frame { .. }, Some(rgba)) = reply else {
@@ -187,8 +209,11 @@ impl Browser {
             let pixel = &rgba[index..index + 4];
             if pixel != value { return Err(format!("at ({x},{y}) expected {value:?}, got {pixel:?}").into()); }
         }
-        println!("Frame: {} bytes, foreground {expected:?} on white", rgba.len());
-        Ok(())
+        let ink = rgba.chunks_exact(800 * 4).skip(30).take(24)
+            .flat_map(|row| row[40 * 4..104 * 4].chunks_exact(4))
+            .filter(|pixel| *pixel == [255; 4]).count();
+        println!("Frame: {} bytes, foreground {expected:?} on white, {ink} white text pixels", rgba.len());
+        Ok(ink)
     }
 
     pub(super) fn check_document(&mut self, result: Reply) -> ResultOf<()> {
@@ -206,10 +231,20 @@ impl Browser {
         if !text.contains(">λ🪶</p>") { return Err("lost DOM mutation".into()); }
         println!("Serialize: {text}");
         self.check_mouse()?;
+        #[cfg(feature = "requests")]
+        self.check_request()?;
         #[cfg(feature = "pixels")]
         {
+            self.evaluate("item.textContent=''", "")?;
             self.check_frame("#c8280a", [200, 40, 10, 255])?;
-            self.check_frame("#05acde", [5, 172, 222, 255])?;
+            self.check_frame("#ff000080", [255, 127, 127, 255])?;
+            let blue = [5, 172, 222, 255];
+            self.check_frame("#05acde", blue)?;
+            self.evaluate("item.style.font='20px/24px SerenitySans'; item.style.color='white'; item.textContent='Hello'", "Hello")?;
+            let ink = self.check_pixels(blue)?;
+            if ink != 163 { return Err(format!("expected 163 solid text pixels, got {ink}").into()); }
+            self.evaluate("item.textContent=''", "")?;
+            if self.check_pixels(blue)? != 0 { return Err("stale text pixels".into()); }
         }
         Ok(())
     }

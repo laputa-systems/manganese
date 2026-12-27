@@ -2,7 +2,8 @@
 //! on growth above the trusted engine's initial virtual reservations.
 
 use rustix::process::{DumpableBehavior, Resource, Rlimit};
-use std::{fs, io, path::{Path, PathBuf}};
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 const LIMIT: u64 = 384 << 20;
 

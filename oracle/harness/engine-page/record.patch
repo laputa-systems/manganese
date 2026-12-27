@@ -1,0 +1,17 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Rust/src/painting/recording_slot.rs
++++ b/Libraries/LibWeb/Rust/src/painting/recording_slot.rs
+@@ -268,8 +268,4 @@
+-    /// Records the frame with `inputs` on the Paint thread, and waits for what it recorded.
++    /// Record a synchronous viewport frame on the caller, as in the upstream unit tests.
+     pub(crate) fn run_on_paint_thread(self, inputs: RecordingInputs) -> RecordingAnswer {
+-        if cfg!(test) {
+-            return self.run(inputs, None);
+-        }
+-        release_held_recording_for_testing();
+-        crate::paint_stage::paint_thread().run(|| self.run(inputs, None))
++        self.run(inputs, None)
+     }

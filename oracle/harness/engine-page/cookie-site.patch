@@ -1,0 +1,15 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Fetch/Fetching/ClientContextSnapshots.cpp
++++ b/Libraries/LibWeb/Fetch/Fetching/ClientContextSnapshots.cpp
+@@ -117,5 +117,3 @@
+-    auto site_for_cookies = URL::Origin::create_opaque();
+-    if (document)
+-        site_for_cookies = document->site_for_cookies();
+-    else if (worker)
+-        site_for_cookies = worker->site_for_cookies();
++    auto site_for_cookies = document ? document->site_for_cookies()
++        : worker ? worker->site_for_cookies()
++                 : URL::Origin::create_opaque();
