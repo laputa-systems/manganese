@@ -44,9 +44,10 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,877,848 byte file with embedded fonts. All nineteen browser journeys,
+  163,877,568 byte file with embedded fonts. All twenty browser journeys,
+  including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 123,899,904 charged
+  pending request passed. The pool peaked at 124,813,312 charged
   bytes during the crawl. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused both a new tab and a replacement with 32 MiB free in
   the pool. Both live tabs survived. Both operations worked again
@@ -59,7 +60,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `3c996b0d`. Its
+  the protocol and facade from Vanadium `be19a341`. Its
   [style thread setting](../oracle/harness/engine-page/README.md#renderer-thread-count)
   keeps the renderer on one thread even with three or more CPUs.
   The Unicode journey passed at one, two, three, four and eight CPUs.

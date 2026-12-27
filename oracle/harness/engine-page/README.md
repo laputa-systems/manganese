@@ -496,8 +496,9 @@ DevTools endpoint. This affected both the local Unicode journey and
 Shadowdriver.
 
 The facade sets `LIBWEB_STYLE_THREADS=1` before initializing LibWeb.
-[The standalone tests](check-static.sh) supply four and check that
-initialization overrides it. [The pool check](pool.py) reads both
+[The standalone tests](check-static.sh) supply four.
+[The initialization check](https://github.com/laputa-systems/vanadium/blob/be19a34163ce1ff38940ec55af5bfcd546a3ba60/tools/libweb-probe/navigation.c#L379-L383)
+requires a single style thread after initialization. [The pool check](pool.py) reads both
 `cgroup.procs` and `cgroup.threads` in each sampled renderer leaf.
 No sandbox or CPU affinity change is needed. After building as above,
 repeat the boundary check on Threadripper with
@@ -559,12 +560,14 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `3c996b0dee1233a9ac26e1fe8111b4dbd34678be`, and `SHADOWDRIVER_SOURCE` to the
+at `be19a34163ce1ff38940ec55af5bfcd546a3ba60`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
 ```sh
 export TMPDIR="$PWD/.work/tmp"
+test "$(git -C "$VANADIUM" rev-parse HEAD)" = be19a34163ce1ff38940ec55af5bfcd546a3ba60 || exit 1
+git -C "$VANADIUM" diff --exit-code HEAD -- tools/libweb-probe crates/web-protocol || exit 1
 export PROBE="$VANADIUM/tools/libweb-probe"
 export LADYBIRD_ROOT SHADOWDRIVER_SOURCE
 p=oracle/harness/engine-page
@@ -583,7 +586,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard margins; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -631,7 +634,7 @@ file per reserved CPU.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/3c996b0dee1233a9ac26e1fe8111b4dbd34678be/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/be19a34163ce1ff38940ec55af5bfcd546a3ba60/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -994,6 +997,12 @@ fail before dispatch. Space scrolls while held and the browser
 observes one scrollend after release. At `bea13f23` the first
 key request returned CDP error -32601.
 
+The `insert` journey compares an empty text insertion at a caret
+with one over selected content. At a caret Hydrogen accepts the
+command without firing either input event. Over a selection it
+dispatches a trusted, cancellable beforeinput and deletes the text
+only if allowed. The embedded build matches those observations.
+
 The [facade check](https://github.com/laputa-systems/vanadium/tree/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe#keyboard-and-text-input)
 also moves focus inside handlers. For a combined stroke, changing
 focus during keydown edits the second field. The same is true of
@@ -1162,13 +1171,13 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 163,877,848 byte static PIE,
-SHA-256 `553111219585fdcee95a533b474973f6c0e5c67738d59c37dba25a909adf5f4e`.
+On 2026-12-27 the build above produced a 163,877,568 byte static PIE,
+SHA-256 `1fedb9f2d0ebdbb680eb84eab150bc7651fcb75459f206de53af501376158c3c`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
 * All fifteen facade checks and the missing-table control passed. The
-  browser passed all nineteen journey modes, including 19/19 local pages,
+  browser passed all twenty journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1177,9 +1186,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 103,092 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 123,899,904 bytes charged and the whole trial at
-  163,385,344. Neither limit recorded an event during either crawl.
+  page used 99,300 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,813,312 bytes charged and the whole trial at
+  164,913,152. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1189,7 +1198,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,872 KiB under
+  page or network worker. Network virtual size was 132,884 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1219,7 +1228,7 @@ contributed 55,035 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,271,690 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,271,095 |
 | Skia | 615 | 4,358,805 |
 | LibWeb C++ | 362 | 3,204,771 |
 | OpenSSL crypto | 858 | 3,461,957 |
