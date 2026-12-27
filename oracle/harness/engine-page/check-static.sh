@@ -33,6 +33,7 @@ for test in navigation smoke requests scroll pixels; do
     if [ "$test" = navigation ]; then
         check navigation --frame
         check navigation --missing-image
+        check navigation --scripts
     fi
     if [ "$test" = requests ]; then check requests --overlap; fi
     if [ "$test" = pixels ]; then check pixels --text; fi

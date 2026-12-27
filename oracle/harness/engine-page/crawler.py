@@ -1,6 +1,7 @@
 """Run exactly the pinned ten-tab test in the experimental release fixtures."""
 
 import argparse
+from enum import StrEnum
 import hashlib
 import os
 from pathlib import Path
@@ -13,8 +14,14 @@ import capture
 from resources_linux import prepare_loopback
 
 SCRATCH = capture.ROOT / '.work/tmp'
-TEST = 'crawler_captures_independent_pages_and_releases_them'
-ARGS = ('--nocapture', '--test-threads=1', '--exact', TEST)
+
+
+class Journey(StrEnum):
+    PASSIVE = 'crawler_captures_independent_pages_and_releases_them'
+    INSTRUMENTED = 'crawler_tracks_requests_across_instrumented_pages'
+
+    def arguments(self) -> tuple[str, ...]:
+        return '--nocapture', '--test-threads=1', '--exact', self
 
 
 def options(description: str, instructions: str, *sources: Path) -> capture.Parser:
@@ -51,8 +58,8 @@ def parse(parser: capture.Parser) -> argparse.Namespace:
     return args
 
 
-def verify(run: subprocess.CompletedProcess[str]) -> None:
+def verify(run: subprocess.CompletedProcess[str], journey: Journey) -> None:
     print(run.stdout, flush=True)
     run.check_returncode()
-    if 'test result: ok. 1 passed; 0 failed; 0 ignored;' not in run.stdout or TEST not in run.stdout:
+    if 'test result: ok. 1 passed; 0 failed; 0 ignored;' not in run.stdout or f'test {journey} ...' not in run.stdout:
         raise ValueError('expected exactly one passing crawler test')

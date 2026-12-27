@@ -32,6 +32,7 @@ mod tree;
 #[cfg_attr(not(any(feature = "pixels", feature = "requests")), link(name = "web-probe"))]
 unsafe extern "C" {
     unsafe fn lb_initialize() -> c_int;
+    #[cfg(not(feature = "requests"))]
     unsafe fn lb_open(html: *const u8, length: usize) -> *mut c_void;
     unsafe fn lb_serialize(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     #[cfg(feature = "local-page")]
@@ -49,6 +50,8 @@ pub(super) struct Host {
     page: *mut c_void,
     #[cfg(feature = "requests")]
     tree: tree::Tree,
+    #[cfg(feature = "requests")]
+    preloads: Vec<String>,
 }
 
 impl Drop for Host {
@@ -69,6 +72,8 @@ impl Host {
             page: std::ptr::null_mut(),
             #[cfg(feature = "requests")]
             tree: tree::Tree::default(),
+            #[cfg(feature = "requests")]
+            preloads: Vec::new(),
         })
     }
 
@@ -122,6 +127,7 @@ impl Host {
                 // SAFETY: the active page, borrowed selector and exclusive output live for the whole call.
                 let status = unsafe { lb_query(self.page, scope, selector.as_ptr(), selector.len(), &mut node) };
                 check(status, 0, 0)?;
+                if node as usize >= web_protocol::MAX_NODES { return Err(Failure::Limit); }
                 Ok((FromPage::Selected { id, node: std::num::NonZeroU32::new(node) }, None))
             }
             #[cfg(feature = "local-page")]
@@ -184,7 +190,10 @@ impl Host {
             let _turn = services::Turn::begin(&commit)?;
             // SAFETY: initialize succeeded, the sealed fixture remains readable
             // for this one open and the returned handle is released by Drop.
-            self.page = unsafe { lb_open(html.as_ptr(), html.len()) };
+            #[cfg(not(feature = "requests"))]
+            { self.page = unsafe { lb_open(html.as_ptr(), html.len()) }; }
+            #[cfg(feature = "requests")]
+            self.open(html);
         }
         let mut last = id;
         let mut reply = if self.page.is_null() { Err(Failure::Internal) } else {

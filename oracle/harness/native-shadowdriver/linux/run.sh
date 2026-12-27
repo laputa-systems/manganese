@@ -78,7 +78,8 @@ if [ "$mode" = build ] || [ "$mode" = release ]; then
     test_bin=$(jaq -esr '[.[] | select(.reason == "compiler-artifact" and .target.name == "manganese") | .executable | strings] | select(length == 1) | .[0]' "$stage/build.jsonl")
 fi
 "$test_bin" --list --format terse >"$stage/tests"
-grep -Fx 'crawler_captures_independent_pages_and_releases_them: test' "$stage/tests" >&2
+rg -Fx 'crawler_captures_independent_pages_and_releases_them: test' "$stage/tests" >&2
+rg -Fx 'crawler_tracks_requests_across_instrumented_pages: test' "$stage/tests" >&2
 if [ "$mode" = build ]; then
     printf '%s\n' "$test_bin"
     exit 0

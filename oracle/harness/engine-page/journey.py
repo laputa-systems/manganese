@@ -33,6 +33,8 @@ class Case(StrEnum):
     PAGES = 'pages'
     PROFILE = 'profile'
     ORDERS = 'orders'
+    SERVICES = 'services'
+    STARTUP = 'startup'
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
     TURNS = 'turns'
@@ -88,6 +90,10 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
             requests.put((self.path, self.headers.get('User-Agent', '')))
             if self.path == '/menu':
                 content, body = 'text/html', MENU
+            elif self.path == '/encoding':
+                content, body = 'text/html', b'<!doctype html><meta charset=windows-1252><p>legacy</p>'
+            elif self.path == '/startup':
+                content, body = 'text/html', b"<!doctype html><script>trace += 'I'</script>"
             elif self.path == '/frame':
                 content, body = 'text/html', b"<!doctype html><iframe srcdoc='example'></iframe>"
             elif self.path == '/background':
@@ -193,6 +199,82 @@ def replace(client: capture.Cdp, page: str, url: str, release: threading.Event, 
         raise ValueError('previous state survived replacement')
     if client.send('Network.getCookies', {'urls': [url + 'next']}, session=page).get('cookies') != []:
         raise ValueError('canceled response set a cookie')
+
+
+def timed_services(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, requests, _, _), capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('missing document for service callbacks')
+        text(client, page, """
+            let stages = [];
+            function store(name) {
+                try {
+                    localStorage.setItem('stage', name);
+                    document.cookie = 'stage=' + name + '; path=/';
+                    stages.push(localStorage.getItem('stage') + '|' + document.cookie);
+                } catch (error) {
+                    stages.push(error.name);
+                }
+            }
+            setTimeout(() => {
+                store('timeout');
+                requestAnimationFrame(() => {
+                    store('frame');
+                    fetch('/stock?item=coffee');
+                });
+            }, 50);
+            'armed'
+        """)
+        if requests.get(timeout=5)[0] != '/stock?item=coffee':
+            raise ValueError('missing animation callback')
+        observed = text(client, page, "stages.join('/')")
+        if observed != 'timeout|stage=timeout/frame|stage=frame':
+            raise ValueError(f'wrong timer and frame service results {observed!r}')
+        with capture.visit(client, url) as sibling:
+            if text(client, sibling, "localStorage.getItem('stage')+'|'+document.cookie") != 'frame|stage=frame':
+                raise ValueError('sibling did not see the committed values')
+        print('silent timer and animation frame wrote cookies and storage visible to a sibling', flush=True)
+
+
+def startup(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, requests, _, _), capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('missing initial document')
+        delayed = client.send('Page.addScriptToEvaluateOnNewDocument', {'source': "var delayed = 'yes'"}, session=page)
+        if text(client, page, "typeof delayed") != 'undefined':
+            raise ValueError('delayed script ran before navigation')
+        reply = client.send('Page.navigate', {'url': url}, session=page)
+        if reply.get('errorText') or not reply.get('loaderId'):
+            raise capture.NavigationError(reply)
+        if text(client, page, "delayed") != 'yes':
+            raise ValueError('missing preload after navigation')
+        client.send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': delayed['identifier']}, session=page)
+        scripts = [
+            """var trace = document.body === null && document.documentElement === null ? 'empty' : 'current';
+               queueMicrotask(() => trace += 'π');""",
+            "trace += 'B'; throw 3",
+            "trace += 'C'; localStorage.setItem('init', trace); document",
+        ]
+        ids = []
+        for source in scripts:
+            reply = client.send('Page.addScriptToEvaluateOnNewDocument',
+                                {'source': source, 'runImmediately': True}, session=page)
+            ids.append(reply['identifier'])
+        if text(client, page, 'trace') != 'currentπBC':
+            raise ValueError('document script was not installed on the current page')
+        target = url.removesuffix('menu') + 'startup'
+        reply = client.send('Page.navigate', {'url': target}, session=page)
+        if reply.get('errorText') or not reply.get('loaderId'):
+            raise capture.NavigationError(reply)
+        actual = text(client, page, "trace + '|' + localStorage.getItem('init')")
+        if actual != 'emptyπBCI|emptyπBC':
+            raise ValueError(f'document start script order {actual!r}')
+        client.send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': ids[1]}, session=page)
+        for options, expected in [({'scriptToEvaluateOnLoad': "trace += 'R'"}, 'emptyπCRI'), ({}, 'emptyπCI')]:
+            client.send('Page.reload', options, session=page)
+            if text(client, page, 'trace') != expected:
+                raise ValueError(f'expected reload trace {expected!r}')
+        print('immediate, document-start, removed and one-reload scripts passed', flush=True)
 
 
 def turns(client: capture.Cdp) -> None:
@@ -318,9 +400,7 @@ def silent_abort(client: capture.Cdp) -> None:
         if (not retry.get('requestId') or retry['requestId'] == sent['requestId']
                 or done.get('requestId') != retry['requestId']):
             raise ValueError(f'invalid transfer after abort {retry!r} {done!r}')
-        end = time.monotonic() + 5
-        while (observed := text(client, page, "item.textContent + '|' + resumed")) == 'aborted|undefined' and time.monotonic() < end:
-            time.sleep(.02)
+        observed = text(client, page, "item.textContent + '|' + resumed")
         if observed != 'aborted|200:reserved':
             raise ValueError(f'late response survived or next request failed {observed!r}')
         if client.send('Network.getCookies', {'urls': [url]}, session=page).get('cookies') != []:
@@ -407,9 +487,7 @@ def orders(browser: Path) -> None:
             completed = {client.wait_event('Network.loadingFinished', session=page, timeout=5)['requestId'] for _ in paths}
             if completed != {pickup['requestId']} | {v for k, v in sent.items() if k != root + '/api/promotions'}:
                 raise ValueError(f'wrong completed transfers {completed!r}')
-            end = time.monotonic() + 5
-            while (observed := text(client, page, probe)) == 'Checking stock' and time.monotonic() < end:
-                time.sleep(.02)
+            observed = text(client, page, probe)
             after = screenshot(client, page)
             if observed != expected or before == after:
                 raise ValueError(f'wrong receipt {observed!r} or unchanged pixels')
@@ -492,12 +570,13 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
 def incomplete(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, requests, _, _):
         root = menu.removesuffix('/menu')
-        try:
-            with capture.visit(client, root + '/frame'):
-                raise ValueError('unexpected success for an unhandled frame navigation')
-        except capture.NavigationError as error:
-            if error.cleanup_failed or error.kind != capture.NavigationFailure.UNSUPPORTED:
-                raise
+        for path in ['/encoding', '/frame']:
+            try:
+                with capture.visit(client, root + path):
+                    raise ValueError(f'unexpected navigation success for {path}')
+            except capture.NavigationError as error:
+                if error.cleanup_failed or error.kind != capture.NavigationFailure.UNSUPPORTED:
+                    raise
         with capture.visit(client, root + '/background') as page:
             try:
                 screenshot(client, page)
@@ -509,7 +588,7 @@ def incomplete(client: capture.Cdp) -> None:
                 raise ValueError('lost page after failed capture')
         with capture.visit(client, root + '/replacement') as page:
             screenshot(client, page)
-        for path in ['/frame', '/background', '/replacement']:
+        for path in ['/encoding', '/frame', '/background', '/replacement']:
             if requests.get(timeout=2)[0] != path:
                 raise ValueError(f'expected {path} without a separate image request')
         if not requests.empty():
@@ -648,7 +727,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
     parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, local pages, storage, properties, origins, page turns, script, Wasm, media or unsupported navigation and capture')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -682,6 +761,10 @@ def run(browser: Path, case: Case) -> None:
                     if text(client, page, "document.title+'|'+location.origin") != title + '|null':
                         raise ValueError(f'unexpected origin for {url}')
                     print(url, 'opaque origin serialized as null', flush=True)
+        elif case is Case.SERVICES:
+            timed_services(client)
+        elif case is Case.STARTUP:
+            startup(client)
         elif case is Case.TURNS:
             turns(client)
         elif case is Case.SILENT:

@@ -58,7 +58,8 @@ def check(files: set[Path], executable: Path) -> None:
     frames.check_returncode()
     if frames.stdout.count('Frame: 1920000 bytes') != 5 or 'Stop: acknowledged' not in frames.stdout:
         raise ValueError('missing sealed frames or worker acknowledgement')
-    crawler.verify(replay(files, executable, *crawler.ARGS))
+    case = crawler.Journey.PASSIVE
+    crawler.verify(replay(files, executable, *case.arguments()), case)
 
 
 def main() -> None:

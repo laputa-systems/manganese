@@ -3,12 +3,14 @@ use std::ffi::{c_int, c_uint, c_void};
 use std::io;
 use std::num::NonZeroU64;
 
-use web_protocol::{Failure, FromPage, RequestState, ToPage};
+use web_protocol::{Failure, FromPage, RequestState, ToPage, Utf16};
 
 use super::{Host, Reply, packet};
 use super::super::Span;
 
 unsafe extern "C" {
+    unsafe fn lb_open_with_scripts(html: *const u8, length: usize, scripts: *const Span, count: usize) -> *mut c_void;
+    unsafe fn lb_execute(page: *mut c_void, script: Span) -> c_int;
     unsafe fn lb_identity(agent: Span, platform: Span, languages: *const Span, count: usize) -> c_int;
     unsafe fn lb_address(data: *const u8, length: usize) -> c_int;
     unsafe fn lb_title(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
@@ -22,7 +24,7 @@ unsafe extern "C" {
 }
 
 impl Host {
-    pub(crate) fn prepare(&self, socket: &io::Stdin) -> io::Result<(ToPage, Option<Vec<u8>>)> {
+    pub(crate) fn prepare(&mut self, socket: &io::Stdin) -> io::Result<(ToPage, Option<Vec<u8>>)> {
         let (ToPage::SetIdentity { id, identity }, None) = packet::request(socket)? else {
             return Err(io::ErrorKind::InvalidData.into());
         };
@@ -33,23 +35,58 @@ impl Host {
         let status = unsafe {
             lb_identity(span(identity.user_agent()), span(identity.platform()), languages.as_ptr(), languages.len())
         };
-        if status != 0 { return reject(socket, id); }
+        if status != 0 { return reject(socket, id, Failure::Unsupported); }
         packet::reply(socket, &FromPage::IdentitySet { id }, None)?;
         let (request, Some(data)) = packet::request(socket)? else { return Err(io::ErrorKind::InvalidData.into()); };
         let address = request.address_text(&data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if request.id() <= id { return Err(io::ErrorKind::InvalidData.into()); }
         let id = request.id();
         // SAFETY: the host owns the initialized document. The URL is borrowed only for this call.
-        if unsafe { lb_address(address.as_ptr(), address.len()) } != 0 { return reject(socket, id); }
+        if unsafe { lb_address(address.as_ptr(), address.len()) } != 0 { return reject(socket, id, Failure::Unsupported); }
         packet::reply(socket, &FromPage::AddressSet { id }, None)?;
-        let commit = packet::request(socket)?;
-        if commit.0.id() <= id { return Err(io::ErrorKind::InvalidData.into()); }
-        Ok(commit)
+        let mut last = id;
+        let mut remaining = web_protocol::MAX_SCRIPT;
+        loop {
+            let (request, data) = packet::request(socket)?;
+            let id = request.id();
+            if id <= last { return Err(io::ErrorKind::InvalidData.into()); }
+            if !matches!(request, ToPage::Preload { .. }) { return Ok((request, data)); }
+            let bytes = data.ok_or(io::ErrorKind::InvalidData)?;
+            if self.preloads.len() == web_protocol::MAX_PRELOADS || bytes.len() > remaining {
+                return reject(socket, id, Failure::Limit);
+            }
+            let source = match script(&bytes) {
+                Ok(source) => source,
+                Err(reason) => return reject(socket, id, reason),
+            };
+            remaining -= bytes.len();
+            self.preloads.push(source);
+            packet::reply(socket, &FromPage::Prepared { id }, None)?;
+            last = id;
+        }
+    }
+
+    pub(super) fn open(&mut self, html: &[u8]) {
+        let scripts = std::mem::take(&mut self.preloads);
+        let spans: Vec<_> = scripts.iter().map(|source| Span { data: source.as_ptr(), size: source.len() }).collect();
+        // SAFETY: the sealed HTML, scripts and span array remain readable for this one
+        // synchronous open. The facade copies sources and Drop releases the live page.
+        self.page = unsafe { lb_open_with_scripts(html.as_ptr(), html.len(), spans.as_ptr(), spans.len()) };
     }
 
     pub(super) fn request(&mut self, request: ToPage, data: Option<Vec<u8>>) -> Result<Reply, Failure> {
         let id = request.id();
         let response = match (request, data) {
+            (ToPage::Execute { .. }, Some(bytes)) => {
+                let source = script(&bytes)?;
+                let span = Span { data: source.as_ptr(), size: source.len() };
+                // SAFETY: the live document is exclusive and the source remains valid during execution.
+                match unsafe { lb_execute(self.page, span) } {
+                    0 => FromPage::Executed { id },
+                    2 => return Err(Failure::Exception),
+                    _ => return Err(Failure::Internal),
+                }
+            }
             (ToPage::Title { .. }, None) => {
                 let mut text = vec![0; web_protocol::MAX_STRING];
                 let mut written = 0;
@@ -117,7 +154,12 @@ impl Host {
     }
 }
 
-fn reject(socket: &io::Stdin, id: NonZeroU64) -> io::Result<(ToPage, Option<Vec<u8>>)> {
-    packet::reply(socket, &FromPage::Failed { id, reason: Failure::Unsupported }, None)?;
+fn script(bytes: &[u8]) -> Result<String, Failure> {
+    let units = Utf16::Script.decode(bytes).map_err(|_| Failure::Internal)?;
+    String::from_utf16(&units).map_err(|_| Failure::Unsupported)
+}
+
+fn reject(socket: &io::Stdin, id: NonZeroU64, reason: Failure) -> io::Result<(ToPage, Option<Vec<u8>>)> {
+    packet::reply(socket, &FromPage::Failed { id, reason }, None)?;
     Err(io::ErrorKind::Unsupported.into())
 }

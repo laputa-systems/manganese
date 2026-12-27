@@ -217,7 +217,13 @@ fn png(image: &Value, width: u32, height: u32) -> Result<Vec<u8>> {
     Ok(png)
 }
 
-async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<CrawlerTab> {
+const TAB_READINESS: &str = include_str!("../ts/browser/generated/crawler/tab_readiness.js");
+
+async fn pending_xhr(tab: &CrawlerTab) -> Result<u32> {
+    integer(field(&tab.evaluate(TAB_READINESS).await?, "pendingXhr")?)
+}
+
+async fn open(session: &CrawlerSession, server: &LocalHttpServer, instrumentation: BrowserInstrumentation) -> Result<CrawlerTab> {
     let tab = session.new_tab(TabOptions {
         viewport_width: 800, viewport_height: 600, apply_stealth: false, ..Default::default()
     }).await?;
@@ -230,9 +236,17 @@ async fn open(session: &CrawlerSession, server: &LocalHttpServer) -> Result<Craw
     let request_id = text(field(&completed, "requestId")?)?;
     assert_eq!(tab.response_body(request_id, 4096).await?, menu().as_bytes());
     assert_eq!(text(&tab.evaluate("readiness").await?)?, "loadinginteractivecomplete");
-    let snapshot = tab.evaluate(include_str!("../ts/browser/generated/crawler/tab_readiness.js")).await?;
+    let snapshot = tab.evaluate(TAB_READINESS).await?;
     assert!(matches!(field(&snapshot, "documentReady")?, Value::Bool(true)));
-    for name in ["lastMutation", "pendingAnimationFrames", "pendingNetwork", "pendingTimers", "pendingXhr"] {
+    let mutation = match field(&snapshot, "lastMutation")? {
+        Value::Number(json::Number::F64(timestamp)) => *timestamp,
+        value => f64::from(integer(value)?),
+    };
+    match instrumentation {
+        BrowserInstrumentation::Passive => assert_eq!(mutation, 0.0),
+        BrowserInstrumentation::InstrumentedCapture => assert!(mutation.is_finite() && mutation >= 0.0),
+    }
+    for name in ["pendingAnimationFrames", "pendingNetwork", "pendingTimers", "pendingXhr"] {
         assert_eq!(integer(field(&snapshot, name)?)?, 0, "{name}");
     }
     assert_eq!(text(&tab.evaluate("document.getElementById('tea').className").await?)?, "open");
@@ -316,6 +330,16 @@ async fn order_below_fold(
 
 #[test]
 fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
+    crawl(BrowserInstrumentation::Passive)
+}
+
+#[test]
+fn crawler_tracks_requests_across_instrumented_pages() -> Result<()> {
+    crawl(BrowserInstrumentation::InstrumentedCapture)
+}
+
+fn crawl(instrumentation: BrowserInstrumentation) -> Result<()> {
+    let tracked = u32::from(instrumentation == BrowserInstrumentation::InstrumentedCapture);
     let (order, ordered) = mpsc::sync_channel(1);
     let server = LocalHttpServer::bind_handler(move |request: &Request| match request.target.as_str() {
         "/menu" if request.method == "GET" => Response::ok("text/html", menu())
@@ -338,10 +362,10 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
     let (mut browser, url) = Browser::launch()?;
     async_io::block_on(async {
         let session = CrawlerSession::connect_external_with_instrumentation(
-            url.clone(), false, BrowserInstrumentation::Passive,
+            url.clone(), false, instrumentation,
         ).await?;
         browser.sample(0)?;
-        let first = open(&session, &server).await?;
+        let first = open(&session, &server, instrumentation).await?;
         let identity = session.provenance().await?;
         assert!(identity.product.starts_with("Manganese/"), "product {}", identity.product);
         assert_eq!(identity.js_version, "Vanadium");
@@ -361,7 +385,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         browser.sample(1)?;
         let mut tabs = vec![first];
         for _ in 1..10 {
-            let page = open(&session, &server).await?;
+            let page = open(&session, &server, instrumentation).await?;
             assert!(capture(&page, Order::Open).await? == expected, "different pixels in a fresh tab");
             tabs.push(page);
         }
@@ -372,6 +396,8 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         }));
         tabs[0].human_click(20., 10.).await?;
         let release = ordered.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(pending_xhr(&tabs[0]).await?, tracked);
+        assert_eq!(pending_xhr(&tabs[9]).await?, 0);
         let pending = capture(&tabs[0], Order::Ordering).await?;
         assert_eq!(text(&tabs[9].evaluate("document.cookie").await?)?, "basket=tea");
         assert!(pending != expected, "click did not repaint");
@@ -386,6 +412,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         assert_eq!(tabs[0].response_body(id, 4096).await?, b"in stock");
 
         assert_eq!(text(&tabs[0].evaluate("document.getElementById('tea').className").await?)?, "served");
+        assert_eq!(pending_xhr(&tabs[0]).await?, 0);
         let served = capture(&tabs[0], Order::Served).await?;
         assert_eq!(text(&tabs[9].evaluate("localStorage.getItem('tea')").await?)?, "1");
         assert_eq!(text(&tabs[9].evaluate("document.cookie").await?)?, "");
@@ -429,6 +456,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
 
         tabs[3].human_click(20., 10.).await?;
         let release = ordered.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(pending_xhr(&tabs[3]).await?, tracked);
         assert!(capture(&tabs[3], Order::Ordering).await? == pending);
         tabs[3].human_click(20., 10.).await?;
         let aborted = failures.recv_timeout(Duration::from_secs(5))?;
@@ -438,6 +466,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         browser.sample(10)?;
         release.send(Response::ok("text/plain", "in stock")
             .with_header("Set-Cookie", "order=stale; Path=/stock; HttpOnly; SameSite=Strict"))?;
+        assert_eq!(pending_xhr(&tabs[3]).await?, 0);
         assert!(capture(&tabs[3], Order::Open).await? == expected);
         let current = tabs[3].command("Network.getCookies", json::from_str(&lookup)?).await?;
         let Value::Array(cookies) = field(&current, "cookies")? else { return Err("expected cookies".into()); };
@@ -453,9 +482,9 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         session.close(false).await;
         browser.sample(0)?;
         let reconnected = CrawlerSession::connect_external_with_instrumentation(
-            url, false, BrowserInstrumentation::Passive,
+            url, false, instrumentation,
         ).await?;
-        let page = open(&reconnected, &server).await?;
+        let page = open(&reconnected, &server, instrumentation).await?;
         assert_eq!(reconnected.provenance().await?.user_agent, identity.user_agent);
         assert!(capture(&page, Order::Open).await? == expected, "capture after reconnect differed");
         let history = receipts(&page, &server).await?;
@@ -467,9 +496,9 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
 
         let (mut restarted, endpoint) = Browser::launch()?;
         let restored = CrawlerSession::connect_external_with_instrumentation(
-            endpoint, false, BrowserInstrumentation::Passive,
+            endpoint, false, instrumentation,
         ).await?;
-        let page = open(&restored, &server).await?;
+        let page = open(&restored, &server, instrumentation).await?;
         assert!(receipts(&page, &server).await? == history, "order history changed after restart");
         page.close().await?;
         let requests = server.requests();

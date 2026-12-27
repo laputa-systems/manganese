@@ -14,6 +14,8 @@ const order = document.getElementById('order');
 const summary = document.getElementById('summary');
 
 function display(receipt) {
+    if (typeof receipt?.name !== 'string' || typeof receipt.price !== 'string' ||
+        typeof receipt.pickup !== 'string') throw Error('Invalid receipt');
     summary.textContent = receipt.name + ' · ' + receipt.price + ' · ' + receipt.pickup;
     summary.className = 'ready';
 }
@@ -45,8 +47,11 @@ order.addEventListener('click', async event => {
         const [rate, product, prices, stock] = await Promise.all([
             promotion(), read('/api/items/tea'), read('/api/prices?currency=USD'), read('/api/availability/tea')
         ]);
-        if (!stock.available) throw Error('Sold out');
+        if (stock?.available !== true) throw Error('Sold out');
+        if (typeof product?.id !== 'string' || typeof product.name !== 'string' ||
+            !Object.hasOwn(prices, rate) || typeof prices[rate] !== 'string') throw Error('Invalid offer');
         const slot = await read('/api/pickup?item=' + encodeURIComponent(product.id));
+        if (typeof slot?.time !== 'string') throw Error('Invalid pickup');
         const receipt = { name: product.name, price: prices[rate], pickup: slot.time };
         localStorage.setItem('lastOrder', JSON.stringify(receipt));
         display(receipt);

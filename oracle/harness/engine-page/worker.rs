@@ -112,6 +112,8 @@ pub(crate) fn run() -> io::Result<()> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     #[cfg(feature = "requests")]
+    let mut host = host;
+    #[cfg(feature = "requests")]
     let (request, data) = host.prepare(&socket)?;
     #[cfg(not(feature = "requests"))]
     let (request, data) = packet::request(&socket)?;
@@ -121,8 +123,14 @@ pub(crate) fn run() -> io::Result<()> {
     let bare = b"<p>no label";
     if prescan(bare).is_some() || prescan(b"<meta charset=utf-8>") != Some(b"UTF-8")
         || accepts(bare) != cfg!(feature = "requests") || accepts(b"<meta charset=windows-1252>")
-        || accepts(b"<meta charset=utf-8>\xff") || !accepts(&html) {
+        || accepts(b"<meta charset=utf-8>\xff") {
         return Err(io::ErrorKind::InvalidData.into());
+    }
+    if !accepts(&html) {
+        #[cfg(feature = "live")]
+        drop(host);
+        let reply = FromPage::Failed { id: request.id(), reason: web_protocol::Failure::Unsupported };
+        return packet::reply(&socket, &reply, None);
     }
     #[cfg(feature = "live")]
     { host.serve(&socket, request, &html) }

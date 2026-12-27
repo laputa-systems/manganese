@@ -211,7 +211,7 @@ def browser_death(pages: Path, host: Path) -> None:
         print('browser killed with XHR pending, page and network workers exited, budget reclaimed', flush=True)
 
 
-def standalone(pages: Path, executable: Path) -> list[str]:
+def standalone(pages: Path, executable: Path, case: crawler.Journey) -> list[str]:
     command = ['bwrap', '--die-with-parent', '--unshare-pid', '--unshare-ipc', '--clearenv',
                '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
                '--chdir', '/', '--setenv', 'MANGANESE', '/manganese',
@@ -220,7 +220,7 @@ def standalone(pages: Path, executable: Path) -> list[str]:
     for limit in ('memory.max', 'memory.swap.max'):
         path = str(pages.parent / limit)
         command.extend(['--ro-bind', path, path])
-    command.extend(['--bind', str(pages), str(pages), '--remount-ro', '/', '--', '/crawler', *crawler.ARGS])
+    command.extend(['--bind', str(pages), str(pages), '--remount-ro', '/', '--', '/crawler', *case.arguments()])
     return command
 
 
@@ -229,31 +229,34 @@ def main() -> None:
                              'or use --linkage static after replay.sh --static.', Path(__file__), Path(journey.__file__), Path(renderer_pool.__file__),
                              WPT / 'local.py', journey.capture.ROOT / 'oracle/launch/cdp.py')
     parser.add_argument('--linkage', type=Linkage, choices=Linkage, default=Linkage.SHARED,
-                        help='run the shared build (default) or the static browser and crawler without runtime files')
+                        help='run the passive crawler on a shared build (default), or both modes on a static browser in an empty root')
     args = crawler.parse(parser)
-    host = EMBEDDED if args.linkage is Linkage.STATIC else POOLED
+    static = args.linkage is Linkage.STATIC
+    host = EMBEDDED if static else POOLED
     with delegated() as pages, tempfile.TemporaryDirectory(dir=SCRATCH) as profile:
         env = dict(os.environ, MANGANESE=str(host), MANGANESE_TEST_PROFILE=profile)
-        command = standalone(pages, args.crawler) if args.linkage is Linkage.STATIC else [args.crawler, *crawler.ARGS]
-        with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True) as process:
-            try:
-                output, _ = process.communicate(timeout=90)
-            except BaseException:
+        cases = tuple(crawler.Journey) if static else (crawler.Journey.PASSIVE,)
+        for case in cases:
+            command = standalone(pages, args.crawler, case) if static else [args.crawler, *case.arguments()]
+            with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True) as process:
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                raise
-            crawler.verify(subprocess.CompletedProcess(command, process.returncode, output))
+                    output, _ = process.communicate(timeout=90)
+                except BaseException:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    raise
+                crawler.verify(subprocess.CompletedProcess(command, process.returncode, output), case)
+            leftovers = list(pages.glob('page-*'))
+            if leftovers:
+                raise ValueError(f'crawler left renderer groups: {leftovers}')
         print('crawler renderer peak', value(pages / 'memory.peak'), flush=True)
         print('crawler complete trial peak', value(pages.parent / 'memory.peak'), flush=True)
         events = counters(pages / 'memory.events')
         local = counters(pages / 'memory.events.local')
         print('crawler renderer events', events, 'pool only', local, flush=True)
-        leftovers = list(pages.glob('page-*'))
-        if leftovers:
-            raise ValueError(f'crawler left renderer groups: {leftovers}')
         if events['max']:
             raise ValueError(f"crawler reached a limit, pool events {local['max']}, leaf events {events['max'] - local['max']}")
         pressure(pages, host)

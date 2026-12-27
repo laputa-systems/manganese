@@ -506,7 +506,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `efb0cdd22be2bc35af97d4dd682fb1c714cc3c4b`, and `SHADOWDRIVER_SOURCE` to the
+at `2e22a29c7a88a43821928a0ed96a4de34201a75e`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -530,7 +530,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -557,10 +557,23 @@ also duplicated the Rust exception personality. Keep duplicate-symbol
 errors fatal. The newer compiler warns about upstream deprecated atomic
 methods. Remove the warning exception when the pin uses the new names.
 
+Each replay applies the patches to a new tree. Use [Cargo's content
+fingerprints](https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#checksum-freshness)
+for crate sources. The pinned nightly needs both
+`-Zchecksum-freshness` and `CARGO_BUILD_FINGERPRINT=content`. Build
+scripts also watch directory timestamps. Save the patched inputs
+before mounting the overlay and preserve timestamps only for trees
+that match byte for byte on the next run. Keep the generated Rust
+bindings at a stable path and replace them on any content change.
+The unchanged donor build reused all 244 Rust artifacts. Content
+fingerprinting alone rebuilt 12, including LibWeb and its bindings.
+Each C++ input uses its own response file. Compile at most one
+file per reserved CPU.
+
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/efb0cdd/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/2e22a29/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -634,14 +647,50 @@ work after a failed image. Removing the element cannot clear either
 condition. A new page starts with neither flag.
 
 Use `--case incomplete` for a child document with `srcdoc` and a
-background image on a separate page. The first navigation must report
-unsupported, the second must load and refuse a screenshot, and the
-browser must capture a fresh page afterward. Check the server log
-for exactly those three documents. The [facade test](https://github.com/laputa-systems/vanadium/blob/efb0cdd22be2bc35af97d4dd682fb1c714cc3c4b/tools/libweb-probe/navigation.c#L73)
+background image on a separate page. A separate page declares an unsupported
+encoding. The encoding and frame cases must report unsupported, the
+image case must load and refuse a screenshot, and a fresh page
+afterward must produce a screenshot. Check for just those four
+requests in the server log. The [facade test](https://github.com/laputa-systems/vanadium/blob/efb0cdd22be2bc35af97d4dd682fb1c714cc3c4b/tools/libweb-probe/navigation.c#L73)
 requires zero published bytes for both full and viewport captures.
 It repeats serialization and both captures after removing the iframe
 or stylesheet and rejects a title read after close. This tests error handling.
 Subframes and network image decoding remain open.
+
+### Scripts at document start and on a timer
+
+[The worker](requests.rs) accepts a sequence of sealed UTF-16 scripts
+between the address and the document. It checks increasing command IDs
+and applies the protocol limits of 128 scripts and 1 MiB in total before
+converting to UTF-8. Unsupported encoding and an unpaired surrogate
+produce a typed failure. An acknowledgment confirms installation only.
+At commit, LibWeb runs each classic script on the empty document before
+the parser sees the first token. The browser owns the list of scripts
+to send on the next navigation. Late execution uses the live document.
+
+The `startup` journey checks delayed installation, immediate execution,
+microtask order, storage access before parsing, a throw followed by
+another script, removal and a one-reload script. The previous worker
+closed its channel on a valid preload and on an unsupported encoding.
+The `services` journey waits for a GET from an animation callback
+without further commands. Both the preceding timer and that callback
+must read back their own cookie and local storage writes. A sibling
+checks the committed values. Both callbacks previously raised
+`InvalidStateError`. During a `TakeRequest` turn the same browser
+checks of command ID, service serial and document authority apply
+as during direct evaluation. This does not authorize nested loading
+of script or style resources on a timer.
+
+[The pool test](pool.py) runs both modes of the [pinned crawler](../native-shadowdriver/linux/crawler.rs)
+in separate empty roots. The passive control checks Shadowdriver's
+fallback values. The instrumented run uses the SDK's actual
+`document_start.js` and waits for application readiness. While the
+server holds a response, the active tab must report one pending XHR
+and the other tab none. Check that the count returns to zero after
+delivery and after abort. Check a mutation timestamp as a time in
+milliseconds, including fractions. The earlier browser at `e1c8ea78`
+passed the passive test but lost the page connection on the first
+instrumented navigation.
 
 ### Concurrent GETs and a persistent order
 
@@ -662,8 +711,10 @@ The [private host change](scheduling.patch) asks for the next deadline
 even with all four transfers pending. Without that last take the order
 timed out waiting for cancellation. A take can itself fire a timer.
 Drain the page's requests into unpolled futures, then check for
-cancellations before polling any of them. Checking an already taken
-serial and discarding an aborted reply must leave queued page tasks
+cancellations before polling any of them. A taken serial still occupies
+one of the page's four slots until host completion, even after abort.
+A fifth active transfer therefore fails in the page before the host
+can take it. Checking an already taken serial and discarding an aborted reply must leave queued page tasks
 alone. In `--case silent` an abort handler starts a replacement. As soon
 as it sees the replacement, the server sends the canceled response with
 a cookie, without waiting for a cancellation event. Checking aborts
@@ -731,28 +782,29 @@ JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 167,194,656 byte static PIE,
-SHA-256 `3423c0dd348451d052c91c3e9482ef3df755f6b647e768c7546963c4f7ca7eef`.
+On 2026-12-27 the build above produced a 167,200,696 byte static PIE,
+SHA-256 `569037ba3293b42f57460a6e3951b258126d9430ce3bf48df61990b3d6ef3e9f`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
-* All nine facade checks and the missing-table control passed. The
-  browser passed all thirteen journey modes, including 19/19 local pages,
+* All ten facade checks and the missing-table control passed. The
+  browser passed all fifteen journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build.
-* [The crawler](pool.py) ran the pinned Shadowdriver test with two
-  executables in the isolated root. Only the test and browser binaries
-  supplied application code and resources. The ten tabs and the initial
-  page used 103,484 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,310,656 bytes charged and the whole trial at
-  161,341,440. Neither limit recorded an event during the crawl.
+* [The crawler](pool.py) passed both passive and instrumented
+  Shadowdriver journeys. Each ran with two executables in a fresh
+  isolated root. Only the test and browser binaries
+  supplied application code and resources. In passive mode ten tabs and the initial
+  page used 103,620 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 129,851,392 bytes charged and the whole trial at
+  165,724,160. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,276 KiB under
+  page or network worker. Network virtual size was 135,272 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -778,7 +830,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 728 contributed 6,940,269 bytes
 of text across 21 Ladybird components. Four additional facade objects
-contributed 51,511 bytes. Some of the largest inputs follow.
+contributed 52,183 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

@@ -358,8 +358,8 @@ cancel the next navigation.
 
 Build the static release in this checkout first. Use the local
 Shadowdriver Git checkout and its cached Cargo dependencies. The
-[probe](../oracle/harness/native-shadowdriver/linux/crawler.rs) adds one
-integration test to a disposable export of Shadowdriver at
+[probe](../oracle/harness/native-shadowdriver/linux/crawler.rs) adds two
+integration tests to a disposable export of Shadowdriver at
 `401a3c99ed3f828f687366df5b3cbdb05b6f4ae2`. The client code and
 lockfile stay unchanged. Compile offline. The test and browser run in a
 new network namespace with only loopback enabled. A private PID
@@ -373,9 +373,17 @@ agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
     oracle/harness/native-shadowdriver/linux/run.sh
 ```
 
-The Rust crawler attaches to the browser's local WebSocket with passive
-instrumentation. It waits for document readiness on ten local menu
-tabs and verifies the document bytes and all three readiness states.
+The release command selects the passive test by its exact name.
+The [static engine trial](../oracle/harness/engine-page/README.md#static-browser)
+also runs the same journey with Shadowdriver's instrumentation enabled.
+Each test starts a fresh browser and profile. In the instrumented run
+Shadowdriver installs its generated script before parsing. The active tab
+must report one XHR while the server holds its response. A second tab
+must report none. Completion and cancellation must both clear the count.
+
+The passive crawler attaches to the browser's local WebSocket. It waits
+for document readiness on ten local menu tabs and verifies the document
+bytes and all three readiness states.
 In every tab it evaluates Shadowdriver's generated `tab_readiness.js`
 unchanged and checks each field of the object returned by value.
 The passive session has no instrumentation counters. Their zeros

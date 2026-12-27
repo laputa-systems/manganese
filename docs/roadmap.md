@@ -33,14 +33,14 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  167,194,656 byte file with embedded fonts. All thirteen browser journeys,
+  167,200,696 byte file with embedded fonts. All fifteen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,310,656 charged
+  pending request passed. The pool peaked at 129,851,392 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
-  from Vanadium `efb0cdd`. With no further client commands the page
+  from Vanadium `2e22a29`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
@@ -62,10 +62,15 @@ This is the single plan for this repository: all current and future work, and th
   started four transfers, canceled one and combined the other three.
   The receipt and pixels survived a restart. The host checks aborts
   after the last page turn and before polling the network.
-  Independent review of these callbacks closed. Next, address
-  document-start scripts, services during timers, failed viewport
-  changes and wrapped inline fragments. Finish host interface review
-  before H5 and continue removing native transports.
+  Independent review of these callbacks closed. [Document-start
+  scripts](../oracle/harness/engine-page/README.md#scripts-at-document-start-and-on-a-timer)
+  now run before parsing. Silent timer and frame callbacks can use
+  cookies and storage. Both passive and instrumented Shadowdriver
+  sessions completed the ten-tab journey. In the instrumented run
+  the source tab alone reported one pending XHR. Success and abort
+  each cleared the count. Next, fix viewport recovery and report
+  wrapped inline fragments. Finish host interface review before H5
+  and continue removing native transports.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -225,10 +230,10 @@ This is the single plan for this repository: all current and future work, and th
   ten across four release runs. Other observations were lower
   (9056 to 13056 and 45448 to 51444 KiB). The empty page sample
   varies too. Compare on one build under P4. Keep this passive crawler
-  journey separate from conformance. The same journey with instrumented
-  sessions stops at navigation. Loading Shadowdriver's generated
-  `document_start.js` in the page shell first needs JavaScript `Set`.
-  The SDK, render pool and Grab remain open.
+  journey separate from conformance. The control page shell cannot
+  load Shadowdriver's generated `document_start.js` without JavaScript
+  `Set`. The static candidate above passes the instrumented journey.
+  The full SDK, render pool and Grab remain open.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and
