@@ -146,13 +146,14 @@ if [ "$variant" = static ]; then
         Libraries/LibWasm/Engine/src/runtime/jit.rs Libraries/LibWasm/Engine/src/runtime/suspension.rs \
         Libraries/LibURL/PublicSuffixData.cpp Libraries/LibRequests/Request.cpp Libraries/LibWeb/Fetch/Fetching/AgentFetching.cpp \
         Libraries/LibWeb/Loader/ResourceLoader.cpp Libraries/LibWeb/WebRTC/HelperConnection.cpp \
+        Libraries/LibWeb/CSS/Parser/Rust/src/css/color_resolution.rs \
         Libraries/LibWeb/WebSockets/WebSocket.cpp \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client suffix; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client suffix caption; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     if [ -d "$out/inputs" ]; then

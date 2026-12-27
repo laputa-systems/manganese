@@ -1033,8 +1033,8 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,571,528 byte static PIE,
-SHA-256 `9f8a1dd1790e74e3846a03858a28957689355bc44330daad6439e609fc3ef55f`.
+On 2026-12-27 the build above produced a 165,571,576 byte static PIE,
+SHA-256 `9c9d87ca9bfec0ed606cb2a78003cd219936f901e9d594dc8620c3b05ae35534`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -1048,9 +1048,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 97,512 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 128,888,832 bytes charged and the whole trial at
-  168,517,632. Neither limit recorded an event during either crawl.
+  page used 99,388 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 125,255,680 bytes charged and the whole trial at
+  164,667,392. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1060,7 +1060,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,000 KiB under
+  page or network worker. Network virtual size was 134,020 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1328,7 +1328,7 @@ cannot load, or reports the wrong names. It scores reference pairs
 against the specified equality or inequality. Observations never
 increase either score. The summary requires identical per-document
 results. A protocol or cleanup error stops the run without a summary.
-Without `--area` the original 30-document sample is unchanged.
+With neither selector, the script runs the original 30-document sample.
 
 On the static browser in [Static results](#static-results), both
 profiles agreed on these whole areas.
@@ -1340,8 +1340,9 @@ profiles agreed on these whole areas.
 | dom/lists | 5 | 188/188 | 1 |
 | dom/traversal | 17 | 1599/1607 | 0 |
 | css/css-box | 16 | 0/16 | 0 |
+| css/css-color | 241 | 219/229 | 12 |
 
-Thirteen CSS pairs missed their reference relation. Three could
+Thirteen CSS Box pairs missed their reference relation. Three could
 not be captured. Three unsupported cross-realm TreeWalker pages account
 for the eight outstanding traversal cases.
 
@@ -1357,3 +1358,32 @@ still need separate qualification.
 These are browser measurements in addition to the development
 contracts. They leave both Vanadium's protected set and its
 independent engine scores untouched.
+
+### Protected web cases in the browser
+
+```sh
+run_page_trial "$p/sample.py" --limits delegated --browser "$browser" \
+    --engine "$VANADIUM" --contracts
+```
+
+Use Vanadium's [contract list](https://github.com/laputa-systems/vanadium/blob/c4c597b1cc5841ed250929bdd0da21bf2ce09344/conformance/web-contracts.tsv)
+with the same pinned targets as the sample. Both profiles must agree
+on every result. The command exits 1 and lists the documents with
+missing required passes. An empty list, a duplicate or a path without
+a required case in its protocol fails selection. Changing the current
+working copy of the list changes the selection.
+
+At `f98f2160` the browser met 172 of 178 relations. The
+[ActiveCaption change](caption.patch) brings that to 173.
+[CSS Color 4](https://www.w3.org/TR/css-color-4/#deprecated-system-colors)
+maps this deprecated system color to Canvas. The donor resolved it
+to CanvasText. In the `geometry` journey both light and dark styles
+failed before the change and passed afterward. Across the whole
+CSS Color area only `deprecated-sameas-002.html` changed, raising
+the required score from 218 to 219. Both full-area runs included
+the same 12 observations.
+
+The five remaining protected misses are in CSS Box. All five use
+`margin-trim`. The independent page shell still passed all 178
+contracts under strict Forge. Keep this browser comparison red
+until the renderer meets the same contracts.

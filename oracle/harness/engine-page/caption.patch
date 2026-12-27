@@ -1,0 +1,22 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/CSS/Parser/Rust/src/css/color_resolution.rs
++++ b/Libraries/LibWeb/CSS/Parser/Rust/src/css/color_resolution.rs
+@@ -625,6 +625,7 @@
+         }
+         keyword::BUTTONTEXT => Some(button_text(dark)),
+         keyword::CANVAS
++        | keyword::ACTIVECAPTION
+         | keyword::APPWORKSPACE
+         | keyword::BACKGROUND
+         | keyword::INACTIVECAPTION
+@@ -633,7 +634,6 @@
+         | keyword::SCROLLBAR
+         | keyword::WINDOW => Some(canvas(dark)),
+         keyword::CANVASTEXT
+-        | keyword::ACTIVECAPTION
+         | keyword::CAPTIONTEXT
+         | keyword::INFOTEXT
+         | keyword::MENUTEXT

@@ -1,4 +1,4 @@
-"""Compare the first required test per area or one whole pinned web area through browser CDP."""
+"""Compare pinned WPT samples, whole areas or protected web contracts through browser CDP."""
 import argparse
 from collections import Counter
 from dataclasses import dataclass
@@ -67,7 +67,20 @@ def table(program: str, source: Path, *args: str) -> dict | list:
         ['jaq', '-cn', '--from', 'tsv', *args, program, source], timeout=30))
 
 
-def select(engine: Path, pin: str, area: str | None = None) -> dict[tuple[str, str], Document | Reference]:
+def protected_paths(source: Path) -> dict[str, Protocol]:
+    header, *rows = table('[inputs]', source)
+    if header != ['# protocol', 'WPT document'] or not rows:
+        raise ValueError(f'expected nonempty web contracts in {source}')
+    paths = {}
+    for protocol, path in rows:
+        if path in paths:
+            raise ValueError(f'duplicate contract {path}')
+        paths[path] = Protocol(protocol)
+    return paths
+
+
+def select(engine: Path, pin: str, area: str | None = None, *,
+           contracts: bool = False) -> dict[tuple[str, str], Document | Reference]:
     conf = engine / 'conformance'
     areas: dict[str, Protocol] = {}
     for path, _, protocol, *_ in table('[inputs | select(.[0] != "# WPT path")]', conf / 'web.tsv'):
@@ -79,6 +92,9 @@ def select(engine: Path, pin: str, area: str | None = None) -> dict[tuple[str, s
             raise ValueError(f'unknown protocol {protocol!r} for {path}') from error
     if area is not None and area not in areas:
         raise ValueError(f'unknown web area {area!r}, see {conf / "web.tsv"}')
+    if contracts and area is not None:
+        raise ValueError('contracts cannot be restricted to one area')
+    protected = protected_paths(conf / 'web-contracts.tsv') if contracts else None
     plans: dict[tuple[str, str], Document | Reference] = {}
     for name, protocol in [('wpt', Protocol.TESTHARNESS), ('wpt-ref', Protocol.REFTEST)]:
         source = engine / '.work' / f'{name}.tsv'
@@ -86,22 +102,25 @@ def select(engine: Path, pin: str, area: str | None = None) -> dict[tuple[str, s
         digest = subprocess.check_output(['git', 'hash-object', '--no-filters', source], text=True, timeout=30).strip()
         if digest != expected:
             raise ValueError(f'wrong target digest for {source}')
-        group = {area: kind for area, kind in areas.items() if kind == protocol}
+        group = {owner: kind for owner, kind in areas.items() if kind == protocol}
         selection = table(Path(__file__).with_name('sample.jaq').read_text(), source,
                           '--argjson', 'areas', json.dumps(group), '--arg', 'observe', Basis.OBSERVE)
         if selection['source'][:2] != [f'{name}-v1', pin] or selection['entries'].keys() != group.keys():
             raise ValueError(f'wrong pin or missing {name} area')
-        if area is not None and area not in group:
+        if area is not None:
+            paths = {path: owner for path, owner in selection['owners'].items() if owner == area}
+        elif protected is not None:
+            paths = {path: owner for path, owner in selection['owners'].items() if protected.get(path) == protocol}
+        else:
+            paths = {path: owner for owner, path in selection['entries'].items()}
+        if not paths:
             continue
-        paths = {path: name for name, path in selection['entries'].items()}
         # The target is unquoted. Numeric inference loses leading zeros in UTF-16 hex names.
         rows = json.loads(subprocess.check_output([
             'jaq', '-Rcn', '--argjson', 'paths', json.dumps(paths),
-            '--argjson', 'area', json.dumps(area),
-            r'[inputs | split("\t") | select(if $area == null then $paths[.[0]] != null'
-            r' else (.[0] | startswith($area + "/")) end)]', source], timeout=30))
+            r'[inputs | split("\t") | select($paths[.[0]] != null)]', source], timeout=30))
         for path, basis, *data in rows:
-            key = (paths[path] if area is None else area, path)
+            key = (paths[path], path)
             if protocol == Protocol.TESTHARNESS:
                 doc = plans.setdefault(key, Document(path, {}))
                 case = bytes.fromhex(data[0]).decode('utf-16-be', errors='surrogatepass')
@@ -112,7 +131,11 @@ def select(engine: Path, pin: str, area: str | None = None) -> dict[tuple[str, s
                 if key in plans or (area is None and Basis(basis) == Basis.OBSERVE):
                     raise ValueError(f'unexpected reference in {path}')
                 plans[key] = Reference(path, Relation(data[0]), data[1], Basis(basis))
-    if not plans or {name for name, _ in plans} != (areas.keys() if area is None else {area}):
+    if protected is not None:
+        found = {item.path for item in plans.values() if item.required}
+        if missing := protected.keys() - found:
+            raise ValueError(f'no required cases for contracts {sorted(missing)}')
+    elif not plans or {name for name, _ in plans} != (areas.keys() if area is None else {area}):
         raise ValueError('incomplete sample')
     return plans
 
@@ -175,71 +198,25 @@ def run(client: capture.Cdp, origin: str, item: Document | Pair) -> Result:
         raise
 
 
+def required_passes(item: Document | Reference, result: Result) -> int:
+    if isinstance(item, Document):
+        return result.passes if result.outcome == Outcome.COMPLETE else 0
+    return int(item.required and result.outcome == Outcome.MATCH)
+
+
 def summary(area: str, plans: dict[tuple[str, str], Document | Reference],
             results: dict[tuple[str, str], Result]) -> str:
     passes = required = observed = 0
     for key, item in plans.items():
         required += item.required
-        if isinstance(item, Document):
-            passes += results[key].passes
-            observed += len(item.names) - item.required
-        else:
-            if item.required and results[key].outcome == Outcome.MATCH:
-                passes += 1
-            observed += 1 - item.required
+        passes += required_passes(item, results[key])
+        observed += (len(item.names) if isinstance(item, Document) else 1) - item.required
     return f'{area} both profiles {len(plans)} documents, {passes}/{required} required, observations {observed}'
 
 
-def main() -> None:
-    parser = capture.Parser(allow_abbrev=False, description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""Run on Threadripper under agent-admit and cpu-slot (CPU_SLOT_COUNT).
-Set TMPDIR to checkout scratch. Vanadium needs both pinned WPT targets and sources.
-  unshare -Urn python3 -B oracle/harness/engine-page/sample.py --engine ../vanadium --browser ./manganese
-  Add --area dom/abort to compare every document in that area, including observations.
-
-Ctrl-C interrupts the current case and exits by SIGINT (130) after cleanup.
-A second Ctrl-C forces exit. Restart the comparison from the beginning.
-
-{capture.FOOTER}""")
-    here = Path(__file__).resolve()
-    wpt = Path(capture.__file__).parent
-    modules = [here, here.with_suffix('.jaq'), Path(journey.__file__), Path(renderer_pool.__file__), wpt / 'capture.py', wpt / 'local.py',
-               wpt / 'references.py', wpt / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py']
-    revision = hashlib.sha256(b''.join(path.read_bytes() for path in modules)).hexdigest()[:12]
-    parser.add_argument('-v', '--version', action='version',
-                        version=f'%(prog)s 1 (source sha256 {revision})' + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
-    renderer_pool.add_limits(parser)
-    parser.add_argument('--engine', action='append', type=Path, required=True, help='Vanadium checkout (required once)')
-    parser.add_argument('--browser', action='append', type=Path, required=True, help='browser executable to test (required once)')
-    parser.add_argument('--area', action='append', help='one complete area from Vanadium conformance/web.tsv')
-    if not sys.argv[1:]:
-        parser.print_help()
-        return
-    args = parser.parse_args()
-    if len(args.browser) != 1 or len(args.engine) != 1:
-        parser.error('provide --engine and --browser exactly once')
-    if args.area and len(args.area) != 1:
-        parser.error('provide --area at most once')
-    area = args.area[0] if args.area else None
-    try:
-        browser = args.browser[0].resolve(strict=True)
-        if not browser.is_file() or not os.access(browser, os.X_OK):
-            parser.error(f'--browser {browser} must be executable')
-    except OSError as error:
-        parser.error(f'--browser: {error}')
-    try:
-        tree, pin = capture.pinned_tree(args.engine[0])
-        plans = select(args.engine[0], pin, area)
-        capture.documents(tree, sorted({item.path for item in plans.values()} |
-                                       {item.reference for item in plans.values() if isinstance(item, Pair)}))
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        parser.error(f'--engine: {error}')
-    if not os.getenv('CPU_SLOT_COUNT') or not os.getenv('TMPDIR'):
-        parser.error('run under cpu-slot with TMPDIR set')
-    journey.prepare_loopback()
-    print(f'WPT {pin} browser {browser}', flush=True)
-
-    def trial(origin: str) -> dict[tuple[str, str], Result]:
+def compare(browser: Path, origin: str,
+            plans: dict[tuple[str, str], Document | Reference]) -> dict[tuple[str, str], Result]:
+    def trial() -> dict[tuple[str, str], Result]:
         rows = {}
         with journey.connected(browser) as client:
             for key, item in plans.items():
@@ -257,14 +234,77 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
                 print(key[0], item.path, result.outcome, score, result.details, result.fingerprint, sep='\t', flush=True)
         return rows
 
-    with renderer_pool.budget(args.limits), capture.serve(tree) as origin:
-        first = trial(origin)
-        second = trial(origin)
+    first = trial()
+    second = trial()
     if mixed := [key[1] for key in plans if first[key] != second[key]]:
         raise ValueError(f'profiles differed in {mixed}')
+    return first
+
+
+def main() -> None:
+    parser = capture.Parser(allow_abbrev=False, description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""Run on Threadripper under agent-admit and cpu-slot (CPU_SLOT_COUNT).
+Set TMPDIR to checkout scratch. Vanadium needs both pinned WPT targets and sources.
+  unshare -Urn python3 -B oracle/harness/engine-page/sample.py --engine ../vanadium --browser ./manganese
+  Add --area dom/abort to compare every document in that area, including observations.
+  Use --contracts to check every protected document. A missing pass exits with status 1.
+
+Ctrl-C interrupts the current case and exits by SIGINT (130) after cleanup.
+A second Ctrl-C forces exit. Restart the comparison from the beginning.
+
+{capture.FOOTER}""")
+    here = Path(__file__).resolve()
+    wpt = Path(capture.__file__).parent
+    modules = [here, here.with_suffix('.jaq'), Path(journey.__file__), Path(renderer_pool.__file__), wpt / 'capture.py', wpt / 'local.py',
+               wpt / 'references.py', wpt / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py']
+    revision = hashlib.sha256(b''.join(path.read_bytes() for path in modules)).hexdigest()[:12]
+    parser.add_argument('-v', '--version', action='version',
+                        version=f'%(prog)s 1 (source sha256 {revision})' + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
+    renderer_pool.add_limits(parser)
+    parser.add_argument('--engine', action='append', type=Path, required=True, help='Vanadium checkout (required once)')
+    parser.add_argument('--browser', action='append', type=Path, required=True, help='browser executable to test (required once)')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--area', action='append', help='one complete area from Vanadium conformance/web.tsv')
+    selection.add_argument('--contracts', action='count', default=0, help='require the passes in web-contracts.tsv')
+    if not sys.argv[1:]:
+        parser.print_help()
+        return
+    args = parser.parse_args()
+    if len(args.browser) != 1 or len(args.engine) != 1:
+        parser.error('provide --engine and --browser exactly once')
+    if args.area and len(args.area) != 1:
+        parser.error('provide --area at most once')
+    if args.contracts > 1:
+        parser.error('provide --contracts at most once')
+    area = args.area[0] if args.area else None
+    try:
+        browser = args.browser[0].resolve(strict=True)
+        if not browser.is_file() or not os.access(browser, os.X_OK):
+            parser.error(f'--browser {browser} must be executable')
+    except OSError as error:
+        parser.error(f'--browser: {error}')
+    try:
+        tree, pin = capture.pinned_tree(args.engine[0])
+        plans = select(args.engine[0], pin, area, contracts=bool(args.contracts))
+        capture.documents(tree, sorted({item.path for item in plans.values()} |
+                                       {item.reference for item in plans.values() if isinstance(item, Pair)}))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(f'--engine: {error}')
+    if not os.getenv('CPU_SLOT_COUNT') or not os.getenv('TMPDIR'):
+        parser.error('run under cpu-slot with TMPDIR set')
+    journey.prepare_loopback()
+    print(f'WPT {pin} browser {browser}', flush=True)
+
+    with renderer_pool.budget(args.limits), capture.serve(tree) as origin:
+        first = compare(browser, origin, plans)
     if area is not None:
         print(summary(area, plans, first))
     print('both profiles', dict(Counter(row.outcome.value for row in first.values())))
+    if args.contracts:
+        print(summary('protected', plans, first), flush=True)
+        missing = [item.path for key, item in plans.items() if required_passes(item, first[key]) != item.required]
+        if missing:
+            raise ValueError(f'{len(missing)} protected documents missed: ' + ', '.join(missing))
 
 
 if __name__ == '__main__':

@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from pool import address_space, expect_request, initial_session, kill_browser
-from sample import Basis, CdpError, Document, Outcome, Pair, Reference, Relation, Result, capture, grade, journey, run, select, summary
+from sample import Basis, CdpError, Document, Outcome, Pair, Reference, Relation, Result, capture, compare, grade, journey, required_passes, run, select, summary
 
 HERE = Path(__file__).resolve().parent
 
@@ -187,7 +187,9 @@ class SampleTests(unittest.TestCase):
                 required = ['--browser', '.']
             cases = [([*required, '--bad'], '--bad')]
             if script == 'sample.py':
-                cases.append(([*required, '--area', 'dom/a', '--area', 'dom/a'], '--area'))
+                cases += [([*required, '--area', 'dom/a', '--area', 'dom/a'], '--area'),
+                          ([*required, '--contracts', '--contracts'], '--contracts'),
+                          ([*required, '--area', 'dom/a', '--contracts'], '--contracts')]
             if script in ('sample.py', 'journey.py'):
                 cases.append(([*required, '--limits', 'none'], '--limits'))
             if script == 'pool.py':
@@ -210,6 +212,23 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(result.returncode, -signal.SIGINT, result.stderr)
         self.assertIn(f'closed=1 sends=1 child={-signal.SIGKILL}\nInterrupted.', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
+
+    def test_protocol_errors_and_profile_differences_prevent_grading(self):
+        doc = Document('dom/a.html', {'one': Basis.HYDROGEN})
+        plans = {('dom', doc.path): doc}
+        success = Result(Outcome.COMPLETE, 1)
+        error = CdpError('Runtime.evaluate', {'code': -32000, 'message': 'lost renderer'})
+        with patch('journey.connected', return_value=nullcontext(Mock(events=[]))), patch('sample.run') as execute, \
+                patch('builtins.print'):
+            for reason in [error, TimeoutError('no reply')]:
+                execute.side_effect = [success, reason]
+                with self.assertRaisesRegex(RuntimeError, doc.path):
+                    compare(Path(), 'origin', plans)
+            execute.side_effect = [success, Result(Outcome.COMPLETE, 0)]
+            with self.assertRaisesRegex(ValueError, 'profiles differed'):
+                compare(Path(), 'origin', plans)
+            execute.side_effect = [success, success]
+            self.assertEqual(compare(Path(), 'origin', plans), {('dom', doc.path): success})
 
     def test_first_required_document_includes_observations(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -250,6 +269,23 @@ class SampleTests(unittest.TestCase):
             frames = dict(zip(css, [Result(Outcome.MATCH), Result(Outcome.MISS)], strict=True))
             self.assertEqual(summary('css/b', css, frames),
                              'css/b both profiles 2 documents, 0/1 required, observations 1')
+            contracts = conf / 'web-contracts.tsv'
+            header = '# protocol\tWPT document\n'
+            second = 'testharness\tdom/a/c.html\n'
+            contracts.write_text(header + second + 'reftest\tcss/b/b.html\ntestharness\tdom/a/b.html\n')
+            self.assertEqual(list(select(engine, 'pin', contracts=True).values()),
+                             [mixed, Document('dom/a/c.html', {'e': Basis.HYDROGEN}), reference])
+            self.assertEqual(required_passes(mixed, Result(Outcome.COMPLETE, 1)), 1)
+            self.assertEqual(required_passes(mixed, Result(Outcome.CRASH, 1)), 0)
+            self.assertEqual(required_passes(reference, Result(Outcome.MATCH)), 1)
+            self.assertEqual(required_passes(reference, Result(Outcome.UNSUPPORTED)), 0)
+            with self.assertRaisesRegex(ValueError, 'restricted'):
+                select(engine, 'pin', 'dom/a', contracts=True)
+            for bad in ['', second + second, 'reftest\tdom/a/b.html\n', 'testharness\tdom/a/missing.html\n',
+                        'testharness\tdom/a/a.html\n', 'reftest\tcss/b/a.html\n']:
+                contracts.write_text(header + bad)
+                with self.subTest(contracts=bad), self.assertRaises(ValueError):
+                    select(engine, 'pin', contracts=True)
             for partial in ['', 'dom', 'dom/a/']:
                 with self.assertRaisesRegex(ValueError, 'unknown web area'):
                     select(engine, 'pin', partial)

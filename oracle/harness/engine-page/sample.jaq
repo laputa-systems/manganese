@@ -6,17 +6,15 @@ def owner($areas):
 
 input as $header
 | reduce inputs as $row (
-    {source: $header, entries: {}, current: ""};
+    {source: $header, entries: {}, owners: {}, current: ""};
     $row[0] as $path
     | if .current == $path then .
-      elif $row[1] == $observe then .
-      else
-        ($path | owner($areas)) as $area
-        | .current = $path
-        | if .entries[$area] == null then
-            .entries[$area] = $path
-          else .
-          end
+      else .current = $path | .owners[$path] = ($path | owner($areas))
+      end
+    | .owners[$path] as $area
+    | if $row[1] != $observe and .entries[$area] == null then
+        .entries[$area] = $path
+      else .
       end
   )
 | del(.current)

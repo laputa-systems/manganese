@@ -33,9 +33,9 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,571,528 byte file with embedded fonts. All seventeen browser journeys,
+  165,571,576 byte file with embedded fonts. All seventeen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 128,888,832 charged
+  pending request passed. The pool peaked at 125,255,680 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
@@ -142,6 +142,13 @@ This is the single plan for this repository: all current and future work, and th
   for the eight unsupported cases. Both profiles repeated the other
   three scores. These measurements leave qualification and the
   independent control unchanged.
+
+  The [protected comparison](../oracle/harness/engine-page/README.md#protected-web-cases-in-the-browser)
+  now runs through CDP too. The browser matched 173/178 pairs after
+  correcting the ActiveCaption system color, up from 172. Both
+  profiles passed 219/229 required CSS Color cases. All five
+  outstanding protected pairs exercise `margin-trim`. Keep the
+  independent engine's 178/178 as the floor for replacement.
 
 - **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
   All seventeen required observations pass. The nineteen pages ran twice
