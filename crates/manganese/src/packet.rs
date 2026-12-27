@@ -26,7 +26,14 @@ fn protocol(error: web_protocol::Error) -> io::Error {
 fn seal(bytes: &[u8]) -> io::Result<File> {
     let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL;
     let file = File::from(memfd_create("manganese-page", flags)?);
-    file.write_all_at(bytes, 0)?;
+    // A new memfd is never in append mode. Use the filter's pwrite64
+    // directly because dynamic musl can lower FileExt writes to pwritev2.
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let count = rustix::io::retry_on_intr(|| rustix::io::pwrite(&file, &bytes[offset..], offset as u64))?;
+        if count == 0 { return Err(io::ErrorKind::WriteZero.into()); }
+        offset += count;
+    }
     fcntl_add_seals(&file, SEALS)?;
     Ok(file)
 }
