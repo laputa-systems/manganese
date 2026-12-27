@@ -315,9 +315,9 @@ Direct fixtures require an explicit UTF-8 label. The request adapter
 also accepts unlabeled UTF-8 for browser navigation. Both reject
 malformed bytes. The combined build handles the initial blank document,
 a fresh opaque `data:text/html,` document, credential-free HTTP
-URLs on 127.0.0.1 and up to four bodyless same-origin GETs on that
-origin with a browser resource service. XHR and Fetch use paths with
-an optional query, at most 4096 bytes in total. Reject credentials
+URLs on `127.0.0.1` or `localhost` and up to four bodyless same-origin
+GETs through the browser. XHR and Fetch use paths with an optional
+query, at most 4096 bytes in total. Reject credentials
 and repeated path separators. Without the service the standalone
 fixture still permits only one GET to `/next` or `/stock?item=...`.
 
@@ -506,7 +506,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `b6180908ba9aed0ac3944b6b5e475705a3861d14`, and `SHADOWDRIVER_SOURCE` to the
+at `4ea8ecac02ecee931ec1d06b5b1f895ca25c81ce`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -545,7 +545,8 @@ before launching the browser in the empty root.
 ### What the link changes
 
 [Replay](replay.sh) builds the ports selected by [ports.jaq](ports.jaq)
-in scratch. The pinned vcpkg manifest supplies ten direct packages.
+in scratch. The pinned vcpkg manifest supplies nine direct packages
+and 24 ports in all.
 Build Skia with FreeType, HarfBuzz and ICU. Omit Vulkan and Fontconfig.
 Keep the donor's generated C++ headers and style sheets. [The archive
 build](archives.sh) regenerates the Rust bindings and recompiles the
@@ -577,7 +578,7 @@ file per reserved CPU.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/b618090/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/4ea8eca/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -739,7 +740,7 @@ instrumented navigation.
 
 The `geometry` journey refuses a 1 by 1 capture with no room for
 scrollbars, then restores 800 by 600 and requires the original PNG.
-The [facade](https://github.com/laputa-systems/vanadium/blob/b6180908ba9aed0ac3944b6b5e475705a3861d14/tools/libweb-probe/scroll.c)
+The [facade](https://github.com/laputa-systems/vanadium/blob/4ea8ecac02ecee931ec1d06b5b1f895ca25c81ce/tools/libweb-probe/scroll.c)
 checks the same refusal 400 pixels down a document. A refusal used
 to leave LibWeb at the intermediate size. The facade restores both
 size and scroll position. The host checks the reply against the
@@ -837,6 +838,81 @@ check also clears the 400 ms alarm. Only a longer deadline or no
 deadline may remain. This passed 24 runs and failed without the last
 clear. A longer internal timer remained in the trial.
 
+### Sharing public suffix rules
+
+A numeric loopback address does not exercise suffix lookup. The static
+pool test also visits `localhost` with one and ten tabs. Both spellings
+must complete an XHR and a callback fetch on tab ten. The host supplies
+each response. The [named fixture](https://github.com/laputa-systems/vanadium/blob/4ea8ecac02ecee931ec1d06b5b1f895ca25c81ce/tools/libweb-probe/requests.md#concurrent-transfers)
+keeps preload decisions. The isolated HTTP-only origin has no dynamic
+HSTS history. Without the fixture provider a missing RequestServer
+upgraded every localhost XHR to HTTPS and the origin check rejected
+it. Other hosts and ports cannot use this channel. Real profiles need
+browser-owned policy.
+
+[LibURL](suffix.patch) still normalizes the host, handles the final
+dot and walks the domain labels. For each candidate suffix it lends
+the bytes to [the lookup](suffix.rs). [The generator](suffix-index.rs)
+uses the host's `publicsuffix` and IDNA versions with the [browser
+list](../../../crates/url/src/effective_tld_names.dat). For every listed
+name and parent it asks the host matcher about the name itself and an
+unlisted child. Check the exact name before inheriting a wildcard from
+the parent. This preserves explicit exceptions. A single unknown label
+is a suffix only when the caller requests the implicit star.
+
+[Build and test](suffix.sh) an immutable index in the private URL
+crate. Compare it against the host matcher with both star policies
+over the ASCII rules, parents, child and grandchild probes and
+trailing dots. The static facade tests need a separate URL archive.
+The browser links its existing URL crate once and rejects libpsl,
+libidn2 and libunistring in the map. The independent source review
+covered the callback and the fixture's provider lifetime.
+
+These three builds used Vanadium `8825808`, a blank tab and the
+same HTTP menu in fresh processes. The values sum renderer
+`RssAnon` in KiB from `/proc/PID/status`. Calling `suffix_lists()` in each
+page materialized two runtime lists. A ten-tab IP check missed the
+extra 38 MiB. The final table contains 10,725 names and offsets
+into read-only bytes. It needs no per-page list construction.
+
+| Page lookup | File bytes | One localhost tab | Ten localhost tabs | Ten IP tabs |
+|---|---:|---:|---:|---:|
+| Original libpsl | 165,956,376 | 15,296 | 85,936 | 85,944 |
+| Host runtime lists | 165,335,664 | 19,228 | 125,252 | 85,892 |
+| Host index | 165,565,864 | 15,288 | 85,848 | 85,860 |
+
+For the original comparison, link the pinned PublicSuffixData object
+and the three native archives from `35a9ee22` with that probe.
+For the runtime-list comparison use the host matcher from the index
+test as the callback. Run `pool.py` as above and compare the
+`with blank` lines. Pool charges, file mappings and browser RSS are
+separate measures. These observations establish no memory budget for
+real sites.
+
+The crawler and profile journey caught a separate regression at
+`8825808`. Serializing the host of a data URL triggered LibURL's
+missing-host assertion. The static `navigation --opaque` case now
+checks the exact URL and opaque origin. The final browser below
+checks the host only for HTTP.
+
+The change deliberately aligns the page with browser policy. For
+the comparison take both lists, remove `!` and leading `*.` from each
+rule, convert to ASCII, and add each base, `fixture.` child and
+`next.fixture.` grandchild. Include `local.invalid`, `invalid`, `test`,
+`localhost`, `co.uk`, `github.io`, `a.ck`, `www.ck` and `ck`. On 31,463
+distinct names, `psl_is_public_suffix2` with both sections and the
+implicit star differed from the host matcher 476 times. Applying
+the host matcher to the donor list instead changed 173 answers.
+The 307 same-list differences were all wildcard bases. For example,
+`*.kawasaki.jp` needs a label in place of the star under the
+[list format](https://github.com/publicsuffix/list/wiki/Format).
+The host rejects the bare base as a suffix.
+
+| Input | SHA-256 |
+|---|---|
+| Chromium list in the host | `d4d5c24befb4a21306ace7f28cb04d35121d90f300f8c56c442937f9d1b5e278` |
+| Donor `libpsl-public_suffix_list-bfd12e.dat` | `fec2c726dc5f1fe42e863e41299e58954565ddf85eec7681abade762274c236d` |
+
 ### Origin changes with a pending transfer
 
 After both crawls, [the static pool test](pool.py) opens two
@@ -873,17 +949,17 @@ a Rust static library's contents once, including bundled dependencies.
 Archive membership does not identify the language or prove a capability
 is available. The report excludes data, symbols and debug information.
 The map must retain the facade, LibGC, LibJS and LibWasm Engine.
-Control JS, either JIT, Fontconfig and Vulkan in the text inputs
-fail the build.
+Text from the control JS engine, either JIT, Fontconfig, Vulkan,
+libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,950,448 byte static PIE,
-SHA-256 `4ce8d09756911f0c99e865a788fa42445e51da6c2ac76526f8cb5b7eaedac64a`.
+On 2026-12-27 the build above produced a 165,565,736 byte static PIE,
+SHA-256 `27f70feaa1b23e0db8a1e9dc519b63bf130e3cbe1b17e26b2e7a36508e966363`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
-* All ten facade checks and the missing-table control passed. The
+* All twelve facade checks and the missing-table control passed. The
   browser passed all seventeen journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
@@ -892,9 +968,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 103,080 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 128,884,736 bytes charged and the whole trial at
-  163,311,616. Neither limit recorded an event during either crawl.
+  page used 101,228 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 130,461,696 bytes charged and the whole trial at
+  165,433,344. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -904,7 +980,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,360 KiB under
+  page or network worker. Network virtual size was 134,000 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -928,9 +1004,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 722 contributed 6,687,782 bytes
+Of 961 C++ inputs reported by Ninja, 722 contributed 6,687,051 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 54,631 bytes. Some of the largest inputs follow.
+contributed 55,777 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
@@ -944,7 +1020,7 @@ contributed 54,631 bytes. Some of the largest inputs follow.
 | LibFetch C++ | 52 | 548,252 |
 | GNU C++ library | 88 | 402,401 |
 | AK C++ | 39 | 400,888 |
-| LibWebCommon C++ | 78 | 376,340 |
+| LibWebCommon C++ | 78 | 376,298 |
 | LibUnicode C++ | 29 | 350,916 |
 | Compositor C++ | 15 | 303,006 |
 | LibCore C++ | 31 | 240,677 |

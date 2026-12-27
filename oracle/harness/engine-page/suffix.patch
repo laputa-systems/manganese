@@ -1,0 +1,48 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibURL/PublicSuffixData.cpp
++++ b/Libraries/LibURL/PublicSuffixData.cpp
+@@ -4,30 +4,15 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+
+-#include <AK/ByteString.h>
+ #include <AK/String.h>
+ #include <LibURL/Host.h>
+ #include <LibURL/Parser.h>
+ #include <LibURL/PublicSuffixData.h>
+
+-#include <libpsl.h>
++extern "C" bool manganese_page_public_suffix(u8 const*, size_t, bool);
+
+ namespace URL {
+
+-static psl_ctx_t const* public_suffix_context()
+-{
+-    static auto const* context = psl_builtin();
+-    VERIFY(context);
+-    return context;
+-}
+-
+-static constexpr auto public_suffix_match_types(PublicSuffixData::IncludeStarRule include_star_rule)
+-{
+-    if (include_star_rule == PublicSuffixData::IncludeStarRule::Yes)
+-        return PSL_TYPE_ANY;
+-    return PSL_TYPE_ANY | PSL_TYPE_NO_STAR_RULE;
+-}
+-
+ struct NormalizedDomain {
+     StringView host;
+     StringView trailing_dot;
+@@ -55,8 +40,7 @@
+
+ static bool is_matching_public_suffix_impl(StringView host, PublicSuffixData::IncludeStarRule include_star_rule)
+ {
+-    ByteString lookup_host { host };
+-    return psl_is_public_suffix2(public_suffix_context(), lookup_host.characters(), public_suffix_match_types(include_star_rule));
++    return manganese_page_public_suffix(host.bytes().data(), host.length(), include_star_rule == PublicSuffixData::IncludeStarRule::Yes);
+ }
+
+ bool PublicSuffixData::is_matching_public_suffix(StringView host, IncludeStarRule include_star_rule)

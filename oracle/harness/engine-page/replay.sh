@@ -141,7 +141,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Bindings/Rust/src/media_capture/media_devices.rs Libraries/LibWeb/MediaCapture/MediaDevices.cpp \
         Libraries/LibWasm/Engine/Cargo.toml Libraries/LibWasm/Engine/src/runtime/mod.rs \
         Libraries/LibWasm/Engine/src/runtime/jit.rs Libraries/LibWasm/Engine/src/runtime/suspension.rs \
-        Libraries/LibRequests/Request.cpp Libraries/LibWeb/Fetch/Fetching/AgentFetching.cpp \
+        Libraries/LibURL/PublicSuffixData.cpp Libraries/LibRequests/Request.cpp Libraries/LibWeb/Fetch/Fetching/AgentFetching.cpp \
         Libraries/LibWeb/Loader/ResourceLoader.cpp Libraries/LibWeb/WebRTC/HelperConnection.cpp \
         Libraries/LibWeb/WebSockets/WebSocket.cpp \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp; do
@@ -149,7 +149,7 @@ if [ "$variant" = static ]; then
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client suffix; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     if [ -d "$out/inputs" ]; then
@@ -177,6 +177,7 @@ if [ "$variant" = static ]; then
     cd "$project"
     unset LD_LIBRARY_PATH PKG_CONFIG_PATH CC CXX XDG_CACHE_HOME
     export PATH="$host_path" CARGO_HOME="$host_cargo"
+    run_job sh "$patches/suffix.sh" "$wpt_stage" "$out"
     run_job sh "$patches/check-static.sh" "$probe" "$wpt_stage"
     run_job sh "$patches/page-shell.sh" "$wpt_stage" "$out"
     run_job sh "$patches/browser.sh" "$wpt_stage" "$out"

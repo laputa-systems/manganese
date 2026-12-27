@@ -1,4 +1,5 @@
 """Check the experimental renderer pool with the real crawler and an isolated allocation failure."""
+from contextlib import ExitStack
 from enum import StrEnum
 import os
 from pathlib import Path
@@ -100,6 +101,46 @@ def expect_request(requests: SimpleQueue[tuple[str, str]], expected: str) -> Non
         raise TimeoutError(f'missing loopback request for {expected}') from error
     if path != expected:
         raise ValueError(f'expected request for {expected}, got {path}')
+
+
+def sample_hosts(pages: Path, host: Path) -> None:
+    for hostname in ['127.0.0.1', 'localhost']:
+        with (journey.connected(host) as client, journey.application('local') as app, ExitStack() as tabs):
+            menu, requests, _, _ = app
+            url = menu.replace('127.0.0.1', hostname, 1)
+            for count in range(1, 11):
+                page = tabs.enter_context(journey.capture.visit(client, url))
+                expect_request(requests, '/menu')
+                observed = journey.text(client, page, "[location.hostname,document.title,document.domain].join('|')")
+                if observed != f'{hostname}|Order|{hostname}':
+                    raise ValueError(f'wrong document on {hostname}: {observed}')
+                if count in (1, 10):
+                    workers = {inspect(leaf) for leaf in pages.glob('page-*')}
+                    if len(workers) != count + 1:
+                        raise ValueError('expected one renderer per tab and the initial blank page')
+                    anonymous = 0
+                    for pid in workers:
+                        status = (Path('/proc') / str(pid) / 'status').read_text()
+                        match = re.search(r'^RssAnon:\s+(\d+) kB$', status, re.MULTILINE)
+                        if not match:
+                            raise ValueError(f'missing anonymous RSS for {pid}')
+                        anonymous += int(match[1])
+                    print(hostname, 'tabs', count, 'with blank, anonymous KiB', anonymous,
+                          'pool bytes', value(pages / 'memory.current'), flush=True)
+
+            journey.text(client, page, """
+                const stock = new XMLHttpRequest();
+                stock.open('GET', '/stock?item=coffee');
+                stock.onload = () => fetch('/callback');
+                stock.send();
+                'started'
+            """)
+            expect_request(requests, '/stock?item=coffee')
+            expect_request(requests, '/callback')
+            if journey.text(client, page, "stock.status + ':' + stock.responseText") != '200:reserved':
+                raise ValueError(f'failed to read stock on {hostname}')
+        if list(pages.glob('page-*')) or counters(pages / 'memory.events')['max']:
+            raise ValueError(f'remaining renderers or memory limit reached on {hostname}')
 
 
 def switch_origin(pages: Path, host: Path) -> None:
@@ -325,6 +366,7 @@ def main() -> None:
             raise ValueError(f"crawler reached a limit, pool events {local['max']}, leaf events {events['max'] - local['max']}")
         if static:
             switch_origin(pages, host)
+            sample_hosts(pages, host)
         pressure(pages, host)
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)
         aggregate(pages, host)

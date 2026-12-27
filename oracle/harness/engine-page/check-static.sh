@@ -22,7 +22,7 @@ for test in navigation smoke requests scroll pixels; do
     if [ "$test" = requests ]; then set -- -DLB_MANUAL_TICK; fi
     clang -Wall -Wextra -Werror -fPIE -std=c11 "$@" -c "$source/$test.c" -o "$dir/test/$test.o"
     clang -fuse-ld=lld -L"$rustlib" -static-pie -Wl,--gc-sections,--threads="$CPU_SLOT_COUNT" \
-        "$dir/test/$test.o" "$dir/test/standalone-random.o" "-Wl,@$dir/page.rsp" -lgcc_eh -o "$dir/test/$test"
+        "$dir/test/$test.o" "$dir/test/standalone-random.o" "-Wl,@$dir/standalone.rsp" -lgcc_eh -o "$dir/test/$test"
     require_static_pie "$dir/test/$test" "$dir"
     echo "static $test"
     if [ "$test" = navigation ]; then
@@ -31,18 +31,22 @@ for test in navigation smoke requests scroll pixels; do
     fi
     check "$test"
     if [ "$test" = navigation ]; then
+        check navigation --opaque
         check navigation --frame
         check navigation --missing-image
         check navigation --scripts
     fi
-    if [ "$test" = requests ]; then check requests --overlap; fi
+    if [ "$test" = requests ]; then
+        check requests --overlap
+        check requests --localhost
+    fi
     if [ "$test" = pixels ]; then check pixels --text; fi
     rm "$dir/test/$test"
 done
 
 g="$dir/test"
 clang -fuse-ld=lld -L"$rustlib" -static-pie -Wl,--gc-sections,--threads="$CPU_SLOT_COUNT" \
-    "$dir/libweb-static/lifetime.o" "$g/standalone-random.o" "-Wl,@$dir/page.rsp" -lgcc_eh -o "$g/lifetime"
+    "$dir/libweb-static/lifetime.o" "$g/standalone-random.o" "-Wl,@$dir/standalone.rsp" -lgcc_eh -o "$g/lifetime"
 require_static_pie "$g/lifetime" "$g"
 prlimit --core=0:0 -- timeout -k 2 30 bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net \
     --clearenv --dev /dev --proc /proc --ro-bind "$g/lifetime" /test --remount-ro / -- /test --nonpage
@@ -53,7 +57,7 @@ check lifetime --stop-before-open
 check lifetime
 
 clang -fuse-ld=lld -L"$rustlib" -static-pie -Wl,--gc-sections,--threads="$CPU_SLOT_COUNT" \
-    "$g/standalone-random.o" "-Wl,@$dir/gc.rsp" "-Wl,@$dir/page.rsp" \
+    "$g/standalone-random.o" "-Wl,@$dir/gc.rsp" "-Wl,@$dir/standalone.rsp" \
     "-Wl,-Map=$g/gc.map" -lgcc_eh -o "$g/TestLibGC"
 require_static_pie "$g/TestLibGC" "$g"
 require_gc_link "$g/gc.map" "$dir"

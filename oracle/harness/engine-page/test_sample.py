@@ -91,6 +91,7 @@ class SampleTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertNotEqual(measure(rows.replace(old, new)).returncode, 0)
         for forbidden in ['libwasm_jit-b.0.o', 'libjs_jit-a.0.o', 'libvulkan.a(loader.o)', 'libfontconfig.a(font.o)',
+                          'libpsl.a(psl.o)', 'libidn2.a(lookup.o)', 'libunistring.a(fold.o)',
                           'libjs_engine-a.rlib(control.o)', 'libfont_match.rlib(control.o)',
                           'Libraries/LibRequests/CMakeFiles/LibRequests.dir/RequestClient.cpp.o',
                           'Libraries/LibRequests/CMakeFiles/LibRequests.dir/WebSocket.cpp.o',

@@ -41,7 +41,7 @@ jaq -ne -f "$patches/interpreter.jaq" "$stage/artifacts" >/dev/null || {
 jaq -er --arg root "$PWD" --arg ports "$ports" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
-test "$units" -eq 69 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+test "$units" -eq 70 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
 while IFS="$(printf '\t')" read -r object source flags; do
     mkdir -p "$stage/objects/${object%/*}"
     target="$stage/objects/$object"

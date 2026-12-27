@@ -34,6 +34,7 @@ LC_ALL=C awk '
         if (file ~ /\/(standalone-random[.]o$|lifetime[.]o$|liblibgc_api_test[.]a\()|\/Tests\/LibGC\//) bad=1
         if (file ~ /\/(RequestServer|LibRequests)\// && file !~ /\/LibRequests\/CMakeFiles\/LibRequests[.]dir\/Request[.]cpp[.]o$/) bad=1
         if (file ~ /\/(LibCamera\/|WebRTCClient\/|MediaCapture\/CameraVideoSource[.]cpp[.]o$)/) bad=1
+        if (file ~ /\/(libidn2|libpsl|libunistring)[.]a\(/) bad=1
         if (file ~ /libwasm_jit|libjs_jit|libjs_engine[.-]|libjs_heap[.-]|libweb_font[.-]|libfont_match[.-]|libfontconfig[.]a|libvulkan[.]a/) bad=1
         if (file ~ /\(libwasm_engine-[0-9a-f]+[.]/) wasm=1
         if (!seen[kind,file]++) count[kind]++

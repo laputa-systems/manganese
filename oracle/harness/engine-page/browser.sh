@@ -39,6 +39,7 @@ bwrap --die-with-parent --unshare-user --dev-bind / / \
     --ro-bind "$wpt_stage/crates/manganese/src/main.rs" "$PWD/crates/manganese/src/main.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/browser.rs" "$PWD/crates/manganese/src/browser.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/devtools.rs" "$PWD/crates/manganese/src/devtools.rs" \
+    --ro-bind "$wpt_stage/url.rs" "$PWD/crates/url/src/lib.rs" \
     --ro-bind "$wpt_stage/workspace.toml" "$PWD/Cargo.toml" \
     --ro-bind "$wpt_stage/Cargo.lock" "$PWD/Cargo.lock" \
     --ro-bind "$wpt_stage/Cargo.toml" "$PWD/$manifest" --ro-bind "$wpt_stage/scripts/native" "$PWD/scripts/native" \

@@ -14,7 +14,7 @@ rustc=$(rustup which rustc)
 set -- --edition=2024 --target=x86_64-unknown-linux-musl \
     -C panic=abort -C opt-level=2 -C force-frame-pointers=yes -C target-cpu=native -Csymbol-mangling-version=v0 \
     -C linker=clang -C link-arg=-fuse-ld=lld -C target-feature=+crt-static \
-    -C "link-arg=$dir/test/standalone-random.o" -C "link-arg=-Wl,@$dir/page.rsp" "$@"
+    -C "link-arg=$dir/test/standalone-random.o" -C "link-arg=-Wl,@$dir/standalone.rsp" "$@"
 kache "$rustc" --crate-name registry "$@" -o "$dir/registry" oracle/harness/engine-page/registry.rs
 require_static_pie "$dir/registry" "$dir"
 prlimit --core=0:0 -- timeout -k 2 30 bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net \

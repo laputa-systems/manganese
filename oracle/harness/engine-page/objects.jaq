@@ -7,6 +7,7 @@ select(($rel | startswith("Tests/LibGC/CMakeFiles/TestLibGC.dir/")) or
        ($rel | startswith("Libraries/LibTest/CMakeFiles/LibTest.dir/")) or
        ($rel | startswith("Libraries/LibTest/CMakeFiles/LibTestMain.dir/")) or
        ($rel | test("^Libraries/LibWeb/CMakeFiles/LibWeb[.]dir/(WebRTC/HelperConnection|Loader/ResourceLoader|WebSockets/WebSocket|Fetch/Fetching/AgentFetching|Page/Page|Internals/Internals|MediaCapture/MediaDevices|WebRTC/IncomingAudioThread|Bindings/MainThreadVM|CSS/FontLoading|CSS/Parser/RustSyntaxParsing|Fetch/Fetching/ClientContextSnapshots|HTML/Scripting/ScriptCompilation|HTML/LocalNavigable|HTML/EventLoop/EventLoop|Platform/ThreadPoolWork)[.]cpp[.]o$")) or
+       $rel=="Libraries/LibURL/CMakeFiles/LibURL.dir/PublicSuffixData.cpp.o" or
        $rel=="Libraries/LibRequests/CMakeFiles/LibRequests.dir/Request.cpp.o" or
        $rel=="Libraries/LibGfx/CMakeFiles/LibGfx.dir/Font/Typeface.cpp.o" or
        $rel=="AK/CMakeFiles/AK.dir/Assertions.cpp.o" or

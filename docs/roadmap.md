@@ -33,14 +33,14 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,950,448 byte file with embedded fonts. All seventeen browser journeys,
+  165,565,736 byte file with embedded fonts. All seventeen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 128,884,736 charged
+  pending request passed. The pool peaked at 130,461,696 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
-  from Vanadium `b618090`. With no further client commands the page
+  from Vanadium `4ea8eca`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
@@ -83,8 +83,13 @@ This is the single plan for this repository: all current and future work, and th
   scrolling. [Two origin changes](../oracle/harness/engine-page/README.md#origin-changes-with-a-pending-transfer)
   reaped the previous renderer before the server released each
   canceled response. The sibling stayed live, the two storage areas
-  stayed distinct and neither late cookie was accepted. Next,
-  compare domain rules before sharing the host's public suffix data.
+  stayed distinct and neither late cookie was accepted. The page now
+  uses a [read-only suffix index](../oracle/harness/engine-page/README.md#sharing-public-suffix-rules)
+  generated with the host's list and matcher. This removed libpsl,
+  libidn2 and libunistring from the static link. On ten localhost
+  tabs the index saved about 38 MiB of anonymous RSS over building
+  the host lists in each page. The IP fixture missed that cost.
+  The revised host check also preserves opaque data documents.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -1200,7 +1205,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 443 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 4,089,089 bytes of text. It dominates the
+The last row accounts for 4,089,047 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and
