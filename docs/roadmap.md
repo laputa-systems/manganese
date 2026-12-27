@@ -6,7 +6,14 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-27.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **H3 met the build limits.** Vanadium `06771e6` passed the same 28349 cases as `6ae3dc6` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **[E1 engine selection](#engine-selection) comes next, before H4.**
+  Test the cohesive Ladybird engine behind Manganese's page protocol.
+  Compare it with a reduced fork and the current browser. Keep H4
+  and broader JavaScript dispatch on hold pending the comparison and
+  independent heap review. Continue the shared page contracts and
+  consumer checks. No replacement engine has been selected.
+
+- **H3 met the build limits.** Vanadium `38344ee` passed the same 28349 cases as `06771e6` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -646,7 +653,7 @@ A personal browser for the Laputa desktop, the [extension suite](https://github.
 
 ### Owner decisions
 
-All settled by the owner on 2026-12-25. On 2026-12-26 the owner added: do as much as possible headlessly and without them, and leave Bluetooth to the end. The [Sequence](#sequence-1) follows that.
+The owner set the initial scope on 2026-12-25, authorized headless work through B1 on 2026-12-26 and requested the [engine comparison](#engine-selection) on 2026-12-27. Leave Bluetooth to the end.
 
 | ID | Decision | Consequence |
 |---|---|---|
@@ -656,8 +663,9 @@ All settled by the owner on 2026-12-25. On 2026-12-26 the owner added: do as muc
 | NE4 | WebAuthn stays | `navigator.credentials` create and get, with phones over Bluetooth and USB security keys over `hidraw`, and a browser-drawn QR code, PIN and touch prompt. See [Passkeys](#passkeys) |
 | NE5 | Build time of the development loop may be worked on before full correctness | For the loop only |
 | NE6 | The engine lives in its own repository, `vanadium` (provisional name) | Workers never load this one |
-| NE7 | The native browser drops retained Blink and V8. This replaces decision 18 for this campaign | No V8 C++ API and no prototype of it. The Blink witness stays in Git and does not ship here. DOM, CSS and layout are written from the standards. Decision 20, which keeps Chromium's video decoders, is unchanged |
+| NE7 | The native browser drops retained Blink and V8. This replaces decision 18 for this campaign | No V8 C++ API and no prototype of it. The Blink witness stays in Git and does not ship here. Standards govern DOM, CSS and layout, including imported implementations. Decision 20, which keeps Chromium's video decoders, is unchanged |
 | NE8 | The product is one static executable (2026-12-26). See [Shipping form](#shipping-form) | Replaces requirement T05, a musl-dynamic PIE, for this campaign |
+| NE9 | Compare Ladybird reuse before scaling JavaScript work (2026-12-27) | Try an integrated engine behind the existing host first. Preserve shipping requirements and the control during E1 |
 
 ### What is kept, and who needs it
 
@@ -764,7 +772,7 @@ counters, so S10 retains these diagnostics. Tracing stays excluded.
 - **No system access.** Engine crates get bytes and give messages. A lint rejects files, network, processes, threads, clock and environment in them; only the embedder has those.
 - **One typed protocol.** One module lists every message between a page and the browser process. It is part of the H2 contract and exists before parallel work starts. The browser side treats each message as hostile, and enforces origins, CORS, cookies and storage by what it knows itself.
 - **Sealed page processes.** Each is locked to one origin. Frames of other origins, shared workers and service workers have their own. While there is no compiler, the sandbox refuses executable memory.
-- **References.** JavaScript follows V8's source. DOM, CSS and layout follow the standards, with Hydrogen's behavior deciding where they leave room. Use the V8 ledger for port coverage and [completion](#completion) for acceptance.
+- **References.** Standards govern semantics. Use V8 for JavaScript compatibility, Hydrogen for retained consumer behavior and [completion](#completion) for acceptance. Ladybird is the first donor to investigate.
 - **Browser interface.** The engine draws it as a local page in its own sandboxed process, once it can.
 - **Reuse.** Manganese's landed network, TLS, font, image, media and storage crates are the starting point for everything outside the engine.
 
@@ -932,12 +940,74 @@ describe assertions, not the number of independent capabilities.
 
 ### Comparison with Ladybird
 
-[Ladybird](https://github.com/LadybirdBrowser/ladybird) and Chrome give independent comparisons. The standard decides normative behavior. Use Hydrogen for the retained consumers and where the standard leaves room. Resolve a disagreement against the relevant algorithm and the client's actual need. Never decide by majority.
+Compare with [Ladybird](https://github.com/LadybirdBrowser/ladybird) and Chrome. Where the candidate uses Ladybird code, count Ladybird as a shared reference. The standard decides normative behavior. Use Hydrogen for the retained consumers and where the standard leaves room. Resolve a disagreement against the relevant algorithm and the client's actual need. Never decide by majority.
 
 - **Web standards.** From W1, compare matching documents and subtest names with [pinned reports](../oracle/harness/wpt/README.md#comparison). Keep timeouts, incomplete reports and unmatched cases visible. A Ladybird pass missing in Hydrogen is a reason to check the standard. Use [the local replay](../oracle/harness/wpt/README.md#local-browser-contracts) with pinned Ladybird `1f8ec02e` on Threadripper. Compare identical inputs, scripts and document state. Keep raw parser tests separate from browser runs.
 - **Speed.** Use the pages of its [web-benchmarks](https://github.com/LadybirdBrowser/web-benchmarks), foremost MicroWeb (about 230 small tests of one operation each) and ReflowBench. Its runner already compares with Chromium without a compiler. Start when D1 can run them. Reserve performance qualification for P4 and use the same pinned build when practical.
 - **Benchmark licence.** Neither web-benchmarks nor js-benchmarks states one (checked 2026-12-26). Fetch them at a pinned commit into `.work/`, as the engine does with V8. Never commit their files.
-- **Tests.** Prefer tests that compare two pages of ours to stored screenshots. Web-platform-tests has thousands, so copy none from Ladybird.
+- **Tests.** Prefer page pairs over stored screenshots. Keep applicable upstream regressions with imported code, subject to their own licence and provenance. Keep the pinned web-platform-tests corpus independent.
+
+### Engine selection
+
+The goal is a competitive fleet browser. Keep Chromium's client contracts
+where consumers rely on them. Neither Chromium ancestry nor the amount
+of code we wrote earns a candidate credit. Start with [Ladybird at the
+comparison pin](../oracle/harness/wpt/ladybird.rev). Prefer adapting a
+working subsystem with its tests to implementing the algorithms again.
+
+Run one bounded comparison before H4. The next integration to try is
+**C**. Use A as its upstream baseline and B to find what can be removed.
+Keep the existing browser usable throughout. Experiments belong under
+`oracle/` until the selected engine meets the page boundary.
+
+| Build | What to demonstrate |
+|---|---|
+| Control | Manganese `1d08b666` with Vanadium `f75a160`. The static release is 31823336 bytes. Both debug and release passed 156 browser tests. The release passed the ten-tab crawler. Use the same driver for C. |
+| A. Upstream | Build headless Ladybird on Threadripper's musl host. The [pinned test-web build](../oracle/harness/wpt/README.md) already runs the local pages. Add its matching JS runner. |
+| B. Reduced fork | Build the smallest working headless target with the required page behavior. Record actual linked libraries, resource files, processes and services. Separate build tools from runtime costs and measure each removal against A. |
+| C. Embedded engine | Keep LibWeb, LibJS, LibGC and LibWasm together behind Vanadium's page protocol. Use Manganese for process launch, origin checks, network, storage, CDP and shutdown. Prove what can be embedded before committing to a fork. |
+
+Start C with one local application. Navigate with browser-supplied bytes,
+run a script against the live DOM, lay out and return pixels, accept input,
+complete an asynchronous browser-mediated request and read the changed
+page through CDP. Check storage across reload and cancellation during
+navigation. Run the existing ten-tab Shadowdriver capture unchanged.
+Record the first missing operation on each path. A screenshot from a
+second browser, an upstream JS shell score or a helper with direct
+network access cannot establish that the page boundary works.
+
+Use the same pinned inputs for all builds that can run them. Report
+admitted test262 case IDs and modes, WPT results by capability, local
+page results and consumer journeys separately. Record unsupported,
+unrun, failed, timed out and crashed cases. Compare cold and edit build
+costs, shipped bytes including libraries and resources, and memory and
+process counts on the same tab and frame workloads. Record build mode,
+CPU allocation and host load. Reserve performance acceptance for P4.
+
+Choose by **remaining work to ship**. For each gap, name the component
+to retain, remove or replace, the evidence for that estimate, and the
+test that would close it. Include ongoing upstream merges, redistribution
+terms, Tinyland, ALSA, extension support, isolation and [shipping
+form](#shipping-form). Distinguish a measured blocker from an untried
+configuration.
+
+- Prefer C if the integrated engine survives the host boundary and
+  needs less work to ship than either alternative.
+- Prefer B if the integration depends on Ladybird's browser services
+  and keeping them costs less than rebuilding those relationships.
+- Keep the control and transplant qualified components if both paths
+  lose their advantage under the product constraints. For HTML, compare
+  a tree builder writing directly to live nodes. The copying adapter
+  does not establish that cost.
+
+Record the decision and the rejected alternatives here and in
+[Vanadium's roadmap](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#engine-selection).
+Pin every import, retain applicable notices and tests, and document local
+changes. Recheck with independent implementations when sharing code with
+Ladybird. The experiment does not authorize a second shipping runtime,
+a weaker sandbox, executable mappings, extra native dependencies in the
+product or a change to the [requirements](native-requirements.md). Bring
+any necessary change to the owner before adopting it.
 
 ### Sequence
 
@@ -949,7 +1019,8 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | H2 | Architecture contract for the whole engine, reviewed by a second strong agent | Accepted 2026-12-26 |
 | S1 | [Version 4 draft](native-requirements.md), sign-in evidence, client trace on Hydrogen and revised requirement map | Done 2026-12-26. Owner review at O1 |
 | H3 | The engine's core runs scripts and test262's helper files, within the build limits | Core gate met 2026-12-26. See Status for helper limits |
-| H4 | A pilot of four worker lanes on 12 builtin units | H3 |
+| E1 | [Choose the engine](#engine-selection) from compiled comparisons and the cost to ship | H3 and a working page. In progress |
+| H4 | A pilot of four worker lanes on 12 builtin units for the current runtime | E1 and independent heap review. Revisit the unit plan if the runtime changes |
 | H5, H6 | All admitted test262 cases and mjsunit; then Intl and Wasm | H4 |
 | W1 | Pinned WPT comparison, feature contracts and the full canary. The page shell returns DOM, layout and pixels. Keep the area ownership table and the regression list with the engine | S1's draft. First protected pairs 2026-12-26. Script control and area coverage open |
 | D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1. First page done 2026-12-26 |
@@ -962,7 +1033,7 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | **O1** | **With the owner:** sign-in journeys, a phone and a USB key, the desktop by eye and ear, requirements version 4, and the compiler question | B1 |
 | R2 | Laputa ships it: its browser proof, kernel options and packages change, and Hydrogen stays installable. The owner approves the release | O1 |
 
-S1 and W1 do not wait for the engine, so they fill gaps while H3 runs. H2 already fixes the borders between the crates, so later steps add units, not new structure.
+W1, the page protocol and P1 consumer checks continue during E1. Keep the accepted H2 boundaries in the control. If E1 selects a different runtime, update the implementation plan and review the new heap and interfaces before dispatching workers.
 
 H3 to H6 are described in the engine's roadmap, the build loop and the pilot's pass mark too. The later steps are a first division, made on 2026-12-26. Split them into units when their turn comes.
 
