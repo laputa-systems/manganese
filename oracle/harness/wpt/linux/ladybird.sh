@@ -5,7 +5,7 @@ set -eu
 : "${TMPDIR:?set TMPDIR to the checkout scratch directory}"
 : "${LADYBIRD_ROOT:?set LADYBIRD_ROOT to a scratch checkout}"
 machine=$(hostname)
-test "$machine" = threadripper
+test "$machine" = threadripper || { echo 'Ladybird comparison builds require Threadripper' >&2; exit 2; }
 here=$(dirname "$0")
 pin=$(cat "$here/../ladybird.rev")
 export CMAKE_BUILD_PARALLEL_LEVEL="$CPU_SLOT_COUNT" CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
@@ -25,9 +25,9 @@ scratch "$TMPDIR"
 parent=$(dirname "$LADYBIRD_ROOT")
 scratch "$parent"
 case "$LADYBIRD_ROOT" in
-    "$parent"/.|"$parent"/..|*/|*//*) exit 2 ;;
+    "$parent"/.|"$parent"/..|*/|*//*) echo "invalid checkout path: $LADYBIRD_ROOT" >&2; exit 2 ;;
 esac
-test ! -L "$LADYBIRD_ROOT" || exit 2
+test ! -L "$LADYBIRD_ROOT" || { echo 'checkout cannot be a symbolic link' >&2; exit 2; }
 if [ ! -d "$LADYBIRD_ROOT" ]; then
     mkdir "$LADYBIRD_ROOT"
 fi
@@ -38,11 +38,11 @@ if [ ! -d .git ]; then
     contents=$(ls -A)
     test -z "$contents" || { echo 'expected an empty directory or Ladybird checkout' >&2; exit 1; }
     git init -q
-    git remote add origin https://github.com/LadybirdBrowser/ladybird.git
-    git config remote.origin.promisor true
-    git config remote.origin.partialclonefilter blob:none
 fi
 if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+    git config remote.origin.url https://github.com/LadybirdBrowser/ladybird.git
+    git config remote.origin.promisor true
+    git config remote.origin.partialclonefilter blob:none
     timeout -k 5 600 git fetch --no-tags --filter=blob:none --depth=1 origin "$pin"
     git ls-tree -r --name-only "$pin" Tests >.git/ladybird-tests
     awk '/\/(Cargo\.toml|CMakeLists\.txt)$/ && !/^(Tests|Tests\/LibWeb|Tests\/LibJS)\/CMakeLists\.txt$/ {
@@ -68,9 +68,9 @@ mkdir -p "$VCPKG_DOWNLOADS" "$VCPKG_DEFAULT_BINARY_CACHE" Build/tools/index
 baseline=$(jaq -er '."builtin-baseline"' vcpkg.json)
 if [ ! -d "$VCPKG_ROOT/.git" ]; then
     git init -q "$VCPKG_ROOT"
-    git -C "$VCPKG_ROOT" remote add origin https://github.com/microsoft/vcpkg.git
 fi
 if ! git -C "$VCPKG_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
+    git -C "$VCPKG_ROOT" config remote.origin.url https://github.com/microsoft/vcpkg.git
     timeout -k 5 1800 git -C "$VCPKG_ROOT" fetch --no-tags origin "$baseline"
     git -C "$VCPKG_ROOT" checkout -q --detach "$baseline"
 fi
@@ -78,7 +78,7 @@ actual=$(git -C "$VCPKG_ROOT" rev-parse HEAD)
 changes=$(git -C "$VCPKG_ROOT" status --porcelain)
 test "$actual" = "$baseline" && test -z "$changes" || { echo "expected clean vcpkg $baseline" >&2; exit 1; }
 if [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
-    "$VCPKG_ROOT/bootstrap-vcpkg.sh" -musl -disableMetrics
+    timeout -k 10 900 "$VCPKG_ROOT/bootstrap-vcpkg.sh" -musl -disableMetrics
 fi
 
 # Use signed Alpine packages in a read-only overlay. Leave the host and
@@ -87,7 +87,7 @@ stage_packages() {
     directory=$1
     shift
     mkdir -p "$directory/packages" "$directory/root"
-    apk --cache-dir "$PWD/Build/tools/index" fetch -o "$directory/packages" "$@"
+    timeout -k 10 600 apk --cache-dir "$PWD/Build/tools/index" fetch -o "$directory/packages" "$@"
     apk verify "$directory/packages/"*.apk
     apk extract --no-chown --force-overwrite --destination "$PWD/$directory/root" "$directory/packages/"*.apk
     : >"$directory/.extracted"
@@ -97,13 +97,21 @@ stage_closure() {
     directory=$1
     shift
     mkdir -p "$directory/packages" "$directory/root"
-    apk --cache-dir "$PWD/Build/tools/index" fetch --simulate --recursive "$@" >"$directory/closure"
+    timeout -k 10 600 apk --cache-dir "$PWD/Build/tools/index" fetch --simulate --recursive "$@" >"$directory/closure"
     awk '/^Downloading / {
         if (!sub(/-[0-9][^-]*-r[0-9]+$/, "", $2)) exit 1
         print $2
     }' "$directory/closure" >"$directory/all"
-    rg -vxF -f Build/tools/installed "$directory/all" >"$directory/needed"
-    xargs apk --cache-dir "$PWD/Build/tools/index" fetch -o "$directory/packages" <"$directory/needed"
+    rg -vxF -f Build/tools/installed "$directory/all" >"$directory/needed" || {
+        result=$?
+        test "$result" = 1 || exit "$result"
+    }
+    if [ ! -s "$directory/needed" ]; then
+        mkdir -p "$directory/root/usr"
+        : >"$directory/.extracted"
+        return
+    fi
+    xargs timeout -k 10 1800 apk --cache-dir "$PWD/Build/tools/index" fetch -o "$directory/packages" <"$directory/needed"
     apk verify "$directory/packages/"*.apk
     # The two MariaDB development packages in Qt's closure share a header.
     apk extract --no-chown --force-overwrite --destination "$PWD/$directory/root" "$directory/packages/"*.apk
@@ -115,7 +123,7 @@ if [ ! -f Build/tools/.extracted ]; then
 fi
 if [ ! -f Build/ninja/.extracted ]; then
     mkdir -p Build/ninja/archives
-    apk --cache-dir "$PWD/Build/tools/index" fetch -o Build/ninja/archives ninja-build
+    timeout -k 10 600 apk --cache-dir "$PWD/Build/tools/index" fetch -o Build/ninja/archives ninja-build
     apk verify Build/ninja/archives/*.apk
     apk extract --no-chown --force-overwrite --destination "$PWD/Build/ninja" Build/ninja/archives/*.apk
     : >Build/ninja/.extracted
@@ -133,14 +141,29 @@ python="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin"
 test -x "$python/python3" || { echo 'install CPython 3.13 with uv for the upstream test driver' >&2; exit 1; }
 export PATH="$python:$PWD/Build/ninja/usr/lib/ninja-build/bin:$PATH"
 
+save_config() (
+    target=$1
+    tmp=$(mktemp "$target.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    if [ "$#" -eq 2 ]; then
+        cat - "$2" >"$tmp"
+    else
+        cat >"$tmp"
+    fi
+    if [ -f "$target" ]; then
+        if cmp -s "$tmp" "$target"; then return; else result=$?; fi
+        test "$result" = 1 || exit "$result"
+    fi
+    mv "$tmp" "$target"
+)
+
 # libedit assumes the ISO feature macros normally provided by glibc.
 mkdir -p Build/musl/libedit Build/compat
-cp "$VCPKG_ROOT/ports/libedit/vcpkg.json" Build/musl/libedit/
-{
-    printf '%s\n' 'string(APPEND VCPKG_C_FLAGS " -include stdc-predef.h")' \
-        'string(APPEND VCPKG_CXX_FLAGS " -include stdc-predef.h")'
-    cat "$VCPKG_ROOT/ports/libedit/portfile.cmake"
-} >Build/musl/libedit/portfile.cmake
+save_config Build/musl/libedit/vcpkg.json <"$VCPKG_ROOT/ports/libedit/vcpkg.json"
+save_config Build/musl/libedit/portfile.cmake "$VCPKG_ROOT/ports/libedit/portfile.cmake" <<'PORT'
+string(APPEND VCPKG_C_FLAGS " -include stdc-predef.h")
+string(APPEND VCPKG_CXX_FLAGS " -include stdc-predef.h")
+PORT
 overlay() {
     bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
         --bind "$PWD" "$PWD" --bind "$TMPDIR" "$TMPDIR" \
@@ -149,23 +172,14 @@ overlay() {
 
 triplet=x64-linux-dynamic
 MAKEFLAGS="-j$CPU_SLOT_COUNT" VCPKG_BINARY_SOURCES="clear;files,$VCPKG_DEFAULT_BINARY_CACHE,readwrite" \
-    overlay --ro-overlay /usr -- Build/vcpkg/vcpkg install \
+    overlay --ro-overlay /usr -- timeout -k 30 7200 Build/vcpkg/vcpkg install \
         --triplet="$triplet" --host-triplet="$triplet" \
         --overlay-triplets="$PWD/Meta/CMake/vcpkg/release-triplets" --overlay-ports="$PWD/Build/musl" \
         --x-install-root="$PWD/Build/release-deps" --no-print-usage --clean-buildtrees-after-build --clean-packages-after-build
 
-write_config() {
-    cat >"$1.new"
-    if cmp -s "$1.new" "$1"; then
-        rm "$1.new"
-    else
-        mv "$1.new" "$1"
-    fi
-}
-
 # musl has no TEMP_FAILURE_RETRY. Confine the fallback and the ancillary
 # message signedness diagnostic to the one translation unit using them.
-write_config Build/compat/Retry.h <<'HEADER'
+save_config Build/compat/Retry.h <<'HEADER'
 #pragma once
 #include <errno.h>
 #ifndef TEMP_FAILURE_RETRY
@@ -176,7 +190,7 @@ write_config Build/compat/Retry.h <<'HEADER'
     }())
 #endif
 HEADER
-write_config Build/compat/import.cmake <<'CMAKE'
+save_config Build/compat/import.cmake <<'CMAKE'
 if(CMAKE_SOURCE_DIR STREQUAL "$ENV{LADYBIRD_SOURCE_DIR}")
     function(musl_host)
         set_property(SOURCE "${CMAKE_SOURCE_DIR}/Libraries/LibCore/Zygote.cpp"
@@ -213,5 +227,5 @@ set -- /usr/include/c++/*/x86_64-alpine-linux-musl
 test "$#" = 1 && test -d "$1" || { echo 'expected one Alpine C++ target include directory' >&2; exit 1; }
 release env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" cmake --build Build/release --target test-web --parallel "$CPU_SLOT_COUNT"
 changes=$(git status --porcelain)
-test -z "$changes"
+test -z "$changes" || { echo 'the build changed the Ladybird sources' >&2; exit 1; }
 sha256sum Build/release/bin/test-web

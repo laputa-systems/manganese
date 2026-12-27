@@ -91,8 +91,10 @@ agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 3 -- make native-c
 
 The [build script](linux/ladybird.sh) can start with an empty
 directory directly under a physical `.work/tmp`. Reuse that directory
-to resume a build or skip the build command when the executable is
-already available. The script checks the source and vcpkg revisions
+to resume after interrupted repository setup or dependency downloads.
+The generated configuration replaces each file atomically. Skip the
+build command when the executable is already available.
+The script checks the source and vcpkg revisions
 and refuses changes to either checkout. It needs network access on
 first use, the pinned musl toolchain (Rust 1.98.0), Clang, CMake,
 bubblewrap, Alpine package keys and CPython 3.13 installed through uv.
