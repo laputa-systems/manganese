@@ -90,6 +90,11 @@ This is the single plan for this repository: all current and future work, and th
   tabs the index saved about 38 MiB of anonymous RSS over building
   the host lists in each page. The IP fixture missed that cost.
   The revised host check also preserves opaque data documents.
+  In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
+  15 of 18 patches applied cleanly at Ladybird `495196aa`. Font
+  serialization, render scheduling and token cleanup changed. Keep
+  the current pin. Check the shell loader's text imports against the
+  21 failures before taking on a new dependency graph.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -1227,7 +1232,7 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | S1 | [Version 4 draft](native-requirements.md), sign-in evidence, client trace on Hydrogen and revised requirement map | Done 2026-12-26. Owner review at O1 |
 | H3 | The engine's core runs scripts and test262's helper files, within the build limits | Core gate met 2026-12-26. See Status for helper limits |
 | E1 | [Choose the engine](#engine-selection) from compiled comparisons and the cost to ship | C selected 2026-12-27 |
-| C1 | [Static interpreter and page](#bringing-the-engine-into-the-browser) with a measured plan to meet the shipping contract | First link and inventory 2026-12-27. Replacement trials and review open |
+| C1 | [Static interpreter and page](#bringing-the-engine-into-the-browser) with a measured plan to meet the shipping contract | Static link, scoped reviews and first update trial 2026-12-27. Native replacements and shipping review open |
 | H4 | A pilot of four worker lanes on 12 builtin units for the independent runtime | Parked. Requires returning to the control and its independent heap review |
 | H5, H6 | All admitted test262 cases and mjsunit, then Intl and Wasm | C1 and independent review of the candidate collector and host interface, or H4 if returning to the control |
 | W1 | Pinned WPT comparison, feature contracts and the full canary. The page shell returns DOM, layout and pixels. Keep the area ownership table and the regression list with the engine | S1's draft. First protected pairs 2026-12-26. Script control and area coverage open |

@@ -620,6 +620,45 @@ checks with accepted and forbidden inputs. Run the [standalone
 suite](../engine-wasm/interpreter.sh) separately to check dependency
 features and lockfile provenance in the isolated Wasm workspace.
 
+### Rehearsing an upstream update
+
+The December 27 rehearsal compared the [pin](../wpt/ladybird.rev) with
+[495196aa](https://github.com/LadybirdBrowser/ladybird/tree/495196aa4ade6d55b10223dcad6c07cdad18138d)
+about 33 hours later. Keep the current pin. Of the 18 patches used
+for the [static browser at f9f7ecf8](https://github.com/laputa-systems/manganese/tree/f9f7ecf8/oracle/harness/engine-page), all 18 applied at the
+pin and 15 applied at the newer revision. The trial examined source
+and manifests only. Successful application says nothing about the
+new build, generated bindings, object lifetimes or browser results.
+
+Reproduce against two clean scratch trees. Use
+`git diff --no-renames --name-status` between the two revisions.
+Apply the following patches in each tree with
+`patch -p1 --batch --forward -F0`, recording rejects and continuing
+only for this inspection. Use the donor root unless otherwise stated.
+
+1. From this directory use `cookie-site`, `decommit`, `queue`,
+   `record`, `services`, `embedded-fonts`, `page-tables`, `skia-cpu`,
+   `render-on-host`, `timers`, `page-entropy`, `weak-tokens` and
+   `capture-clients`.
+2. Use [no-js-jit](../engine-closure/no-js-jit.patch) in
+   `Libraries/LibJS/Rust/src`, the Vanadium probe's `client.patch`
+   and [interpreter](../engine-wasm/interpreter.patch).
+3. Apply `request-client` and `suffix` from this directory.
+
+| Rejected patch | What changed | Check at the next update |
+|---|---|---|
+| [Embedded fonts](embedded-fonts.patch) | Typeface serialization moved to [Rust](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibGfx/Rust/src/typeface_source.rs#L75). | Carry the embedded backing through the new path. Check both font captures without installed fonts. |
+| [Rendering](render-on-host.patch) | The [render clock](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibWeb/HTML/LocalNavigable.cpp#L3173) now asks Rust whether tests drive it. | Trace the new path before adapting the synchronous guard. Check single-thread rendering, timers, frames and idle turns. |
+| [Weak tokens](weak-tokens.patch) | [LibJS](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibJS/Rust/src/runtime/finalization_registry.rs#L378) clears dead tokens and invalidates its index. | Try removing the local change first. Repeat the [collector tests](#reproduce-the-collector-checks), including moving tokens, before accepting it. |
+
+The diff listed 2,516 paths, including 646 in LibWeb, 162 in LibJS,
+146 in LibWebCommon, 68 in the compositor service and seven in
+LibGC. Comparing sets of `name@version` in the full Cargo lockfiles
+gave 21 additions and 22 removals. These are workspace counts.
+Recompute the selected graph, native link inventory and notices
+before any upgrade. Repeat the independent lifetime and interface
+checks on changed paths and the entire static replay at the new pin.
+
 ### Camera and WebRTC clients
 
 [The static overlay](capture-clients.patch) uses Ladybird's `Nobody`
