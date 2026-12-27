@@ -503,7 +503,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `1e8a707a6ed693c7016099f53cb37ee5172fae81`, and `SHADOWDRIVER_SOURCE` to the
+at `cdf3c445ef34058df01e392e24f12461d240f7dd`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -527,7 +527,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -557,7 +557,7 @@ methods. Remove the warning exception when the pin uses the new names.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/1e8a707/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/cdf3c44/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -619,6 +619,26 @@ method, audio, media stream, Web Audio, Media Source and decoding
 capability bindings. This does not establish playback, recording,
 worker execution or hardware access.
 
+### Child navigation and CSS images
+
+The static facade creates LibWeb's resource loader before style
+initialization. It installs no RequestServer client. The page client
+ends a navigation the host cannot serve and marks the document as
+unsupported. Serializing that document or publishing pixels would
+make the harness count a partial page. The same rule applies to
+pixels after a missing network image. DOM reads on the parent still
+work after a failed image. Removing the element cannot clear either
+condition. A new page starts with neither flag.
+
+Use `--case incomplete` for a child document with `srcdoc` and a
+background image on a separate page. The first navigation must report
+unsupported, the second must load and refuse a screenshot, and the
+browser must capture a fresh page afterward. Check the server log
+for exactly those three documents. The [facade checks](check-static.sh)
+also require zero published bytes for both full and viewport captures
+and a working script call before teardown. This tests error handling.
+Subframes and network image decoding remain open.
+
 ### When the client is silent
 
 An empty request check can now return a single nonzero relative delay.
@@ -640,7 +660,9 @@ order, DOM and changed pixels. A separate timer aborts a pending
 request. Observe the cancellation before releasing the response and
 check that its late cookie never appears. The abort handler must
 start another GET on the same page, with a new request ID and the
-expected status and body. This checks that the browser consumed the
+expected status and body. A network completion can precede the
+script callback. Wait up to five seconds for that callback after
+the network event. This checks that the browser consumed the
 canceled serial and released the transfer slot. The previous browser at
 `2a2e63a6` timed out waiting for the abort. The earlier request-only
 test at `003c42c6` timed out waiting for the first GET. The test runner
@@ -677,28 +699,28 @@ JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 167,203,240 byte static PIE,
-SHA-256 `105101c4cc8369730f9b7ad090510b08296cc2b0e545e816d16e878649d7e98c`.
+On 2026-12-27 the build above produced a 167,201,648 byte static PIE,
+SHA-256 `6e87975159e0bd6be051803382c20d2eb7b811c09e9c17ef5610f9a7d2e72f00`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
-* All six facade checks and the missing-table control passed. The
-  browser passed all eleven journey modes, including 19/19 local pages,
+* All eight facade checks and the missing-table control passed. The
+  browser passed all twelve journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build.
 * [The crawler](pool.py) ran the pinned Shadowdriver test with two
   executables in the isolated root. Only the test and browser binaries
   supplied application code and resources. The ten tabs and the initial
-  page used 99,740 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 120,102,912 bytes charged and the whole trial at
-  155,156,480. Neither limit recorded an event during the crawl.
+  page used 103,512 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,358,656 bytes charged and the whole trial at
+  163,393,536. Neither limit recorded an event during the crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,256 KiB under
+  page or network worker. Network virtual size was 135,280 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -708,8 +730,11 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   passed 113/134. All ten previously complete documents matched their
   earlier results. Both observers, abort, ranges, selection and shadow DOM
   now complete. Custom elements, form directionality and a CSS background
-  case disconnected. On the [previous build](https://github.com/laputa-systems/manganese/tree/adde8d11/oracle/harness/engine-page#static-results)
+  case now report [unsupported](#child-navigation-and-css-images).
+  On an [earlier build](https://github.com/laputa-systems/manganese/tree/adde8d11/oracle/harness/engine-page#static-results)
   a process trace identified all three as renderer assertions.
+  Against `7bf882a6` only these rows changed across both profiles.
+  All decoded frame hashes matched.
   The first two called the default navigation handler at
   [Page.cpp:2218](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWeb/Page/Page.cpp#L2218).
   The CSS image required a resource loader at
@@ -719,15 +744,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 728 contributed 6,937,950 bytes
+Of 961 C++ inputs reported by Ninja, 728 contributed 6,940,269 bytes
 of text across 21 Ladybird components. Four additional facade objects
-contributed 50,062 bytes. Some of the largest inputs follow.
+contributed 50,702 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
 | LibWeb bindings archive including bundled Rust | 195 | 42,948,740 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 365 | 3,750,989 |
+| LibWeb C++ | 365 | 3,753,308 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
@@ -767,8 +792,12 @@ review covered the pinned LibGC tree
 `f114fdc47f108f084cd6f5bfe2b4690a56595696`, [inline reclamation](decommit.patch)
 and the [page-only tables](page-tables.patch) against Manganese
 `882a87c9` and Vanadium `d970dc0`. A follow-up covered the
-[weak-token change](weak-tokens.patch). The review did not qualify
-the control heap, the browser sandbox or all transitive host calls.
+[weak-token change](weak-tokens.patch). Independent review of
+collector lifetime closed for one page per process at Manganese
+`7bf882a6` and Vanadium `1562265`. That included callbacks, cancellation,
+paused tasks and Stop. Recheck changes that affect these paths. The
+review did not qualify VM reuse, the control heap, the browser sandbox,
+the final linked runtime or all transitive host calls.
 
 * The page thread owns the heap. The facade keeps explicit roots for
   the traversable and document. Borrowed data lasts for the synchronous
@@ -841,6 +870,13 @@ change the DOM and run its microtask. Ten runs recorded 31 collections
 each, including four minor ones. The old build retained a token after
 its last strong use. The fix passed both the indexed unregister checks
 and the [moving test](registry.rs).
+
+At Vanadium `1562265` the test releases the script's last reference
+to the active request, aborts before and after the host takes a
+request and closes with a transfer pending. It checks paused tasks
+and 97 microtasks that need several turns. Twelve runs delivered all
+97 in four turns, each with 35 collections including five young ones.
+The previous scheduler requested a wake even for a paused queue.
 
 [The shell build](page-shell.sh) selects the AK and LibJS artifacts
 from the same Cargo invocation as the page. To compare it with the

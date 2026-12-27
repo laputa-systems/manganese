@@ -33,14 +33,14 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  167,203,240 byte file with embedded fonts. All eleven browser journeys,
+  167,201,648 byte file with embedded fonts. All twelve browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 120,102,912 charged
+  pending request passed. The pool peaked at 124,358,656 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
-  from Vanadium `1e8a707`. With no further client commands the page
+  from Vanadium `cdf3c44`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
@@ -54,10 +54,12 @@ This is the single plan for this repository: all current and future work, and th
   with the page libraries repeated the 92983 passes and all 21
   diagnostics before and after that fix. Both LLVM and
   strict Forge passed 33 standalone tests in debug and release.
-  Next, handle the frame navigation and CSS image requests behind
-  three renderer assertions in the web sample. Trace the remaining
-  native transports. Finish independent review of the host and its
-  heap interfaces before H5.
+  Independent source review closed for one page per process at
+  `7bf882a6` with Vanadium `1562265`. The [child frame and image tests](../oracle/harness/engine-page/README.md#child-navigation-and-css-images)
+  now report three unsupported documents instead of losing the renderer.
+  No new passes. Keep both features open. Next, exercise concurrent
+  requests and remove the remaining native transports. Review the
+  host and its heap interfaces independently before H5.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 

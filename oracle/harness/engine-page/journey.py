@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
 import capture
 import local
 import renderer_pool
+from cdp import CdpError
 from resources_linux import prepare_loopback
 
 
@@ -36,6 +37,7 @@ class Case(StrEnum):
     TURNS = 'turns'
     SILENT = 'silent'
     MEDIA = 'media'
+    INCOMPLETE = 'incomplete'
     RUNTIME = 'runtime'
 
 
@@ -78,6 +80,11 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
             requests.put((self.path, self.headers.get('User-Agent', '')))
             if self.path == '/menu':
                 content, body = 'text/html', MENU
+            elif self.path == '/frame':
+                content, body = 'text/html', b"<!doctype html><iframe srcdoc='example'></iframe>"
+            elif self.path == '/background':
+                content = 'text/html'
+                body = b"<!doctype html><style>body{background:url(/unavailable.png)}</style><p>Still here</p>"
             elif self.path == '/basket':
                 content = 'text/html'
                 body = b"""<!doctype html><title>Basket</title><script>
@@ -290,8 +297,11 @@ def silent_abort(client: capture.Cdp) -> None:
         if (not retry.get('requestId') or retry['requestId'] == sent['requestId']
                 or done.get('requestId') != retry['requestId']):
             raise ValueError(f'invalid transfer after abort {retry!r} {done!r}')
-        if text(client, page, "item.textContent + '|' + resumed") != 'aborted|200:reserved':
-            raise ValueError('late response survived or next request failed')
+        end = time.monotonic() + 5
+        while (observed := text(client, page, "item.textContent + '|' + resumed")) == 'aborted|undefined' and time.monotonic() < end:
+            time.sleep(.02)
+        if observed != 'aborted|200:reserved':
+            raise ValueError(f'late response survived or next request failed {observed!r}')
         if client.send('Network.getCookies', {'urls': [url]}, session=page).get('cookies') != []:
             raise ValueError('aborted request set a cookie')
         print('timed abort discarded its late cookie and released the slot for a new GET', flush=True)
@@ -366,6 +376,34 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
             case other:
                 raise ValueError(f'expected the completion cookie, got {other!r}')
         print('completed', observed, after, flush=True)
+
+
+def incomplete(client: capture.Cdp) -> None:
+    with application(ANSWER) as (menu, requests, _, _):
+        root = menu.removesuffix('/menu')
+        try:
+            with capture.visit(client, root + '/frame'):
+                raise ValueError('unexpected success for an unhandled frame navigation')
+        except capture.NavigationError as error:
+            if error.cleanup_failed or error.kind != capture.NavigationFailure.UNSUPPORTED:
+                raise
+        with capture.visit(client, root + '/background') as page:
+            try:
+                screenshot(client, page)
+                raise ValueError('captured a partial frame without its image')
+            except CdpError as error:
+                if not error.unsupported_capture or error.cleanup_failed:
+                    raise
+            if text(client, page, 'document.body.innerText.trim()') != 'Still here':
+                raise ValueError('lost page after failed capture')
+        with capture.visit(client, root + '/replacement') as page:
+            screenshot(client, page)
+        for path in ['/frame', '/background', '/replacement']:
+            if requests.get(timeout=2)[0] != path:
+                raise ValueError(f'expected {path} without a separate image request')
+        if not requests.empty():
+            raise ValueError('unexpected additional request')
+        print('unsupported navigation and incomplete capture, live DOM and fresh page', flush=True)
 
 
 def media_surface(client: capture.Cdp) -> None:
@@ -498,7 +536,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
     parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, storage, properties, origins, active or silent page turns or a script and Wasm check')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, storage, properties, origins, page turns, script, Wasm, media or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -536,6 +574,8 @@ def run(browser: Path, case: Case) -> None:
             silent(client)
         elif case is Case.MEDIA:
             media_surface(client)
+        elif case is Case.INCOMPLETE:
+            incomplete(client)
         elif case is Case.RUNTIME:
             runtime(client)
         elif case is Case.PROPERTIES:

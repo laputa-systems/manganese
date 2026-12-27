@@ -30,6 +30,10 @@ for test in navigation smoke requests scroll pixels; do
             --clearenv --dev /dev --proc /proc --ro-bind "$dir/test/$test" /test --remount-ro / -- /test --without-page-tables
     fi
     check "$test"
+    if [ "$test" = navigation ]; then
+        check navigation --frame
+        check navigation --missing-image
+    fi
     if [ "$test" = pixels ]; then check pixels --text; fi
     rm "$dir/test/$test"
 done
