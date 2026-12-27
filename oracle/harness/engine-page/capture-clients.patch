@@ -1,0 +1,644 @@
+Copyright (c) 2022, Andrew Kaster <akaster@serenityos.org>
+Copyright (c) 2022, Linus Groh <linusg@serenityos.org>
+Copyright (c) 2024, Jamie Mansfield <jmansfield@cadixdev.org>
+Copyright (c) 2025, Jelle Raaijmakers <jelle@ladybird.org>
+Copyright (c) 2026-present, the Ladybird developers.
+Copyright (c) 2023, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2020, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2022, Sam Atkins <atkinssj@serenityos.org>
+Copyright (c) 2024-2025, Tim Ledbetter <tim.ledbetter@ladybird.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Meta/Generators/libweb_bindings/intrinsics.py
++++ b/Meta/Generators/libweb_bindings/intrinsics.py
+@@ -43,6 +43,8 @@
+         if exposed_value is None:
+             raise RuntimeError(f"Interface {interface.name} is missing extended attribute Exposed")
+
++        if interface.path.parent.name == "WebRTC" or interface.name in ("MediaDevices", "CanvasCaptureMediaStreamTrack"):
++            exposed_value = "Nobody"
+         exposures = parse_exposure_set(interface.name, exposed_value)
+
+         self.intrinsics.append(interface)
+--- a/Libraries/LibWeb/HTML/Navigator.idl
++++ b/Libraries/LibWeb/HTML/Navigator.idl
+@@ -24,14 +24,6 @@
+     // https://w3c.github.io/mediasession/#dom-navigator-mediasession
+     [SameObject] readonly attribute MediaSession mediaSession;
+
+-    // https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices
+-    [SecureContext, SameObject] readonly attribute MediaDevices mediaDevices;
+-
+-    // https://w3c.github.io/mediacapture-main/#dom-navigator-getusermedia
+-    // AD-HOC: The spec names this legacy method getUserMedia. Pages that tell a Chrome-like browser by its prefixed names
+-    //         look for webkitGetUserMedia, and otherwise take us for an old Safari (WebRTC adapter libraries, e.g.).
+-    [SecureContext] undefined webkitGetUserMedia(MediaStreamConstraints constraints, NavigatorUserMediaSuccessCallback successCallback, NavigatorUserMediaErrorCallback errorCallback);
+-
+     // https://w3c.github.io/webappsec-credential-management/#framework-credential-management
+     [SecureContext, SameObject] readonly attribute CredentialsContainer credentials;
+
+--- a/Libraries/LibWeb/HTML/HTMLCanvasElement.idl
++++ b/Libraries/LibWeb/HTML/HTMLCanvasElement.idl
+@@ -14,9 +14,6 @@
+     USVString toDataURL(optional DOMString type = "image/png", optional any quality);
+     undefined toBlob(BlobCallback _callback, optional DOMString type = "image/png", optional any quality);
+     OffscreenCanvas transferControlToOffscreen();
+-
+-    // https://w3c.github.io/mediacapture-fromelement/#html-canvas-element-media-capture-extensions
+-    MediaStream captureStream(optional double frameRequestRate);
+ };
+
+ callback BlobCallback = undefined (Blob? blob);
+--- a/Libraries/LibWeb/Internals/Internals.idl
++++ b/Libraries/LibWeb/Internals/Internals.idl
+@@ -757,9 +757,7 @@
+     boolean tabIsUsingMicrophone();
+     // Whether the AudioServer holds a capture stream for this window's tab, whatever the tab shows.
+     boolean tabIsCapturingAudio();
+-    // Whether the page of the tab holds a capture stream of a camera, and how many this process has, opening or open.
+     boolean tabIsCapturingVideo();
+-    unsigned long cameraCaptureStreamCount();
+     // Has the UI process hear of a capture stream of this process whose label names none of its pages.
+     undefined reportAudioCaptureOfUnknownPage(boolean capturing);
+     // The ID of the page that shows this page's Picture-in-Picture window.
+--- a/Libraries/LibWeb/Bindings/Rust/src/html/navigator.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/html/navigator.rs
+@@ -24,7 +24,6 @@
+ use liburl_rust::origin::Origin;
+ use libwebcommon_rust::fetch::cors::is_cors_safelisted_request_header;
+
+-use crate::bindings::callback::CallbackFunction;
+ use crate::bindings::conversions::{FrozenArray, UsvString};
+ use crate::bindings::dom_node::dom_exception;
+ use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
+@@ -54,15 +53,12 @@
+ use crate::html::user_activation::UserActivation;
+ use crate::html::window_or_worker_global_scope::global_scope_objects;
+ use crate::media_capabilities_api::media_capabilities::{self, MediaCapabilities};
+-use crate::media_capture::media_devices::MediaDevices;
+-use crate::media_capture::media_stream_constraints::MediaStreamConstraints;
+ use crate::media_session::media_session::MediaSession;
+ use crate::permissions_api::permissions::Permissions;
+ use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
+ use crate::service_worker::service_worker_container::ServiceWorkerContainer;
+ use crate::storage_api::storage_manager::StorageManager;
+ use crate::web_locks::lock_manager::LockManager;
+-use crate::webidl::promise::react_to_promise_with_callbacks;
+
+ unsafe extern "C" {
+     fn web_html_beacon_keepalive_maximum_size() -> u64;
+@@ -405,41 +401,6 @@
+             .get_or_init(|| MediaSession::create(vm, self.window.clone()))
+     }
+
+-    /// https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices
+-    pub(crate) fn media_devices(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<MediaDevices>> {
+-        Ok(self.window.media_devices())
+-    }
+-
+-    /// https://w3c.github.io/mediacapture-main/#dom-navigator-getusermedia
+-    pub(crate) fn webkit_get_user_media(
+-        &self,
+-        cx: &BrandedCallContext<'_>,
+-        constraints: MediaStreamConstraints,
+-        success_callback: CallbackFunction,
+-        error_callback: CallbackFunction,
+-    ) -> WebIdlResult<()> {
+-        // 1. Let constraints be the method's first argument.
+-        // 2. Let successCallback be the callback indicated by the method's second argument.
+-        // 3. Let errorCallback be the callback indicated by the method's third argument.
+-
+-        // 4. Run the steps specified by the getUserMedia() algorithm with constraints as the argument, and let p be the
+-        //    resulting promise.
+-        let p = StoredPromise::create(cx.vm(), self.window.realm());
+-        if let Err(exception) =
+-            MediaDevices::run_get_user_media_steps(self.window.media_devices(), cx.vm(), p, &constraints)
+-        {
+-            p.reject_with_exception(cx.vm(), exception);
+-        }
+-
+-        // 5. Upon fulfillment of p with value stream, run the following step:
+-        //     1. Invoke successCallback with stream as the argument.
+-        // 6. Upon rejection of p with reason r, run the following step:
+-        //     1. Invoke errorCallback with r as the argument.
+-        react_to_promise_with_callbacks(cx.vm(), p.raw(), success_callback, error_callback);
+-
+-        Ok(())
+-    }
+-
+     /// https://w3c.github.io/webappsec-credential-management/#framework-credential-management
+     pub(crate) fn credentials(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CredentialsContainer>> {
+         Ok(*self
+--- a/Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs
+@@ -50,7 +50,6 @@
+ use crate::html::image_bitmap_rendering_context_settings::ImageBitmapRenderingContextSettings;
+ use crate::html::offscreen_canvas::{OffscreenCanvas, PlaceholderLink, serialize_bitmap};
+ use crate::html::predefined_color_space::PredefinedColorSpace;
+-use crate::media_capture::media_stream::MediaStream;
+ use crate::web_gl::exports::create_context;
+ use crate::web_gl::state::{ContextRef, ContextState as WebGLContext, WebGLVersion, drawing_buffer_dimension};
+ use crate::web_gl::web_gl_rendering_context::WebGLRenderingContext;
+@@ -75,13 +74,7 @@
+     /// Tells the painting of the canvas element what the element shows.
+     fn web_html_canvas_element_push_paint_facts(canvas: *mut c_void);
+
+-    /// The MediaStream of a new capture of the canvas element at the frame request rate, if it has one, or null if
+-    /// the bitmap of the canvas element is not origin-clean.
+-    fn web_html_canvas_element_capture_stream(
+-        canvas: *mut c_void,
+-        has_frame_request_rate: bool,
+-        frame_request_rate: f64,
+-    ) -> *mut c_void;
++
+ }
+
+ thread_local! {
+@@ -629,40 +622,6 @@
+     set_dimension(this, cx, HEIGHT, value, 150)
+ }
+
+-/// https://w3c.github.io/mediacapture-fromelement/#dom-htmlcanvaselement-capturestream
+-pub(crate) fn capture_stream(
+-    this: &DomNode,
+-    _: &BrandedCallContext<'_>,
+-    frame_request_rate: Option<f64>,
+-) -> WebIdlResult<Ref<MediaStream>> {
+-    // This method throws a NotSupportedError if frameRequestRate is negative.
+-    if frame_request_rate.is_some_and(|rate| rate < 0.0 || rate.is_nan()) {
+-        return Err(Exception::Dom(
+-            "NotSupportedError",
+-            Utf16String::from_ascii(b"The frame rate can't be negative"),
+-        ));
+-    }
+-
+-    // This method throws a SecurityError exception if the canvas is not origin-clean.
+-    // SAFETY: The node is a live canvas element.
+-    let stream = unsafe {
+-        web_html_canvas_element_capture_stream(
+-            this.as_ptr(),
+-            frame_request_rate.is_some(),
+-            frame_request_rate.unwrap_or_default(),
+-        )
+-    };
+-    if stream.is_null() {
+-        return Err(Exception::Dom(
+-            "SecurityError",
+-            Utf16String::from_ascii(b"Canvas is not origin-clean"),
+-        ));
+-    }
+-
+-    // SAFETY: LibWeb returns the live cell of a MediaStream.
+-    Ok(unsafe { cell_from_abi(stream) })
+-}
+-
+ /// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-getcontext
+ pub(crate) fn get_context(
+     this: &DomNode,
+--- a/Libraries/LibWeb/Bindings/Rust/src/internals/internals.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/internals/internals.rs
+@@ -412,7 +412,6 @@
+     fn web_internals_media_element_is_fetching(element: *mut c_void) -> bool;
+     fn web_internals_wait_for_media_session_artwork(window: *mut c_void) -> *mut c_void;
+     fn web_internals_document_is_playing_audio(document: *mut c_void) -> bool;
+-    safe fn web_internals_camera_capture_stream_count() -> u32;
+     fn web_internals_picture_in_picture_window_page_id(window: *mut c_void) -> u64;
+     safe fn web_internals_audio_capture_stream_count() -> u64;
+     fn web_internals_tab_audibility_transitions(
+@@ -3244,10 +3243,6 @@
+         Ok(unsafe { web_internals_document_is_playing_audio(document.cell().as_ptr()) })
+     }
+
+-    pub(crate) fn camera_capture_stream_count(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+-        Ok(web_internals_camera_capture_stream_count())
+-    }
+-
+     pub(crate) fn picture_in_picture_window_page_id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
+         // SAFETY: The window is live.
+         Ok(unsafe { web_internals_picture_in_picture_window_page_id(self.window.as_ptr()) })
+--- a/Libraries/LibWeb/Bindings/Rust/src/webidl/promise.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/webidl/promise.rs
+@@ -18,7 +18,6 @@
+ use libweb_rust::dom::hooks::HookException;
+
+ use crate::bindings::WebIdlResult;
+-use crate::bindings::callback::CallbackFunction;
+ use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+ use crate::bindings::dom_node::{hook_exception_in_realm, wrap_wrappable};
+ use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
+@@ -592,57 +591,3 @@
+         (!on_rejected.is_null()).then_some(run_on_rejected as ReactionSteps<_>),
+     ))
+ }
+-
+-/// The callbacks that reacting to a promise invokes.
+-#[derive(Trace)]
+-struct PromiseReactionCallbacks {
+-    on_fulfilled: CallbackFunction,
+-    on_rejected: CallbackFunction,
+-}
+-
+-static PROMISE_REACTION_CALLBACKS_CLASS: EmbedderClass<PromiseReactionCallbacks> =
+-    EmbedderClass::new("PromiseReactionCallbacks");
+-
+-impl EmbedderValue for PromiseReactionCallbacks {
+-    const CLASS: &'static EmbedderClass<Self> = &PROMISE_REACTION_CALLBACKS_CLASS;
+-}
+-
+-/// https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
+-pub(crate) fn react_to_promise_with_callbacks(
+-    vm: &Vm,
+-    promise: WebIdlPromise,
+-    on_fulfilled: CallbackFunction,
+-    on_rejected: CallbackFunction,
+-) {
+-    let callbacks = PROMISE_REACTION_CALLBACKS_CLASS.allocate(vm, |_| PromiseReactionCallbacks {
+-        on_fulfilled,
+-        on_rejected,
+-    });
+-    react_to_promise(
+-        vm,
+-        promise,
+-        callbacks,
+-        Some(invoke_on_fulfilled_callback),
+-        Some(invoke_on_rejected_callback),
+-    );
+-}
+-
+-#[expect(clippy::unnecessary_wraps, reason = "reaction steps can throw")]
+-fn invoke_on_fulfilled_callback(
+-    cx: &BrandedCallContext<'_>,
+-    callbacks: Gc<EmbedderCell<PromiseReactionCallbacks>>,
+-    value: Value,
+-) -> WebIdlResult<Value> {
+-    callbacks.on_fulfilled.invoke_and_report(cx.vm(), (), (value,));
+-    Ok(Value::UNDEFINED)
+-}
+-
+-#[expect(clippy::unnecessary_wraps, reason = "reaction steps can throw")]
+-fn invoke_on_rejected_callback(
+-    cx: &BrandedCallContext<'_>,
+-    callbacks: Gc<EmbedderCell<PromiseReactionCallbacks>>,
+-    reason: Value,
+-) -> WebIdlResult<Value> {
+-    callbacks.on_rejected.invoke_and_report(cx.vm(), (), (reason,));
+-    Ok(Value::UNDEFINED)
+-}
+--- a/Libraries/LibWeb/Bindings/Rust/src/media_capture/media_devices.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/media_capture/media_devices.rs
+@@ -117,12 +117,6 @@
+     safe fn web_media_devices_has_audio_device_list() -> bool;
+     safe fn web_media_devices_request_fresh_audio_device_list() -> bool;
+
+-    fn web_media_devices_add_camera_list_listener(media_devices: *mut c_void) -> u64;
+-    safe fn web_media_devices_remove_camera_list_listener(listener_id: u64);
+-    safe fn web_media_devices_ensure_watching_cameras();
+-    safe fn web_media_devices_has_camera_list() -> bool;
+-    safe fn web_media_devices_request_fresh_camera_list() -> bool;
+-
+     fn web_media_devices_for_each_device(
+         kind: MediaDeviceKind,
+         devices: *mut c_void,
+@@ -742,12 +736,6 @@
+     with_temporary_execution_context_and_callbacks(promise.realm(), || promise.reject_with_exception(vm, exception));
+ }
+
+-#[derive(Clone, Copy, PartialEq, Eq)]
+-enum DeviceListAge {
+-    Any,
+-    Fresh,
+-}
+-
+ #[derive(Clone, Trace)]
+ struct PendingGetUserMediaRequest {
+     promise: StoredPromise,
+@@ -795,10 +783,8 @@
+     pending_enumerate_devices_requests: GcRefCell<Vec<StoredPromise>>,
+     pending_get_user_media_requests: GcRefCell<Vec<PendingGetUserMediaRequest>>,
+     awaiting_fresh_audio_device_list: GcRefCell<Vec<OnceSteps>>,
+-    awaiting_camera_list: GcRefCell<Vec<OnceSteps>>,
+
+     audio_device_list_listener: Cell<u64>,
+-    camera_list_listener: Cell<u64>,
+ }
+
+ impl Wrappable for MediaDevices {
+@@ -810,7 +796,6 @@
+
+     fn finalize(media_devices: Ref<Self>) {
+         web_media_devices_remove_audio_device_list_listener(media_devices.audio_device_list_listener.get());
+-        web_media_devices_remove_camera_list_listener(media_devices.camera_list_listener.get());
+     }
+ }
+
+@@ -843,9 +828,7 @@
+             pending_enumerate_devices_requests: GcRefCell::new(Vec::new()),
+             pending_get_user_media_requests: GcRefCell::new(Vec::new()),
+             awaiting_fresh_audio_device_list: GcRefCell::new(Vec::new()),
+-            awaiting_camera_list: GcRefCell::new(Vec::new()),
+             audio_device_list_listener: Cell::new(0),
+-            camera_list_listener: Cell::new(0),
+         });
+         media_devices.event_target.set_owner(media_devices);
+
+@@ -855,11 +838,6 @@
+             media_devices
+                 .audio_device_list_listener
+                 .set(web_media_devices_add_audio_device_list_listener(cell));
+-
+-            // NB: Listening asks for nothing: the CameraServer is first asked for its cameras when a page looks for one.
+-            media_devices
+-                .camera_list_listener
+-                .set(web_media_devices_add_camera_list_listener(cell));
+         }
+         Self::audio_device_list_changed(media_devices, vm);
+         Self::listen_for_request_state_changes(media_devices, vm);
+@@ -1076,9 +1054,7 @@
+             return Ok(());
+         }
+
+-        // AD-HOC: The cameras are the CameraServer's to list, and it is first asked when a page wants to know.
+-        web_media_devices_ensure_watching_cameras();
+-        if !web_media_devices_has_audio_device_list() || !web_media_devices_has_camera_list() {
++        if !web_media_devices_has_audio_device_list() {
+             this.pending_enumerate_devices_requests.borrow_mut(vm).push(promise);
+             return Ok(());
+         }
+@@ -1360,16 +1336,6 @@
+             return;
+         }
+
+-        // A request that waits for the cameras has them asked for now, as one made while it could not proceed hasn't.
+-        // NB: A server that can't be reached is reported as no cameras at once, to the listener that brings us back here,
+-        //     so they are asked for only while there is no list, which that report is.
+-        if !this.pending_enumerate_devices_requests.borrow().is_empty() && !web_media_devices_has_camera_list() {
+-            web_media_devices_ensure_watching_cameras();
+-            if !web_media_devices_has_camera_list() {
+-                return;
+-            }
+-        }
+-
+         let last_exposed_devices = this.stored_device_info_objects(vm);
+         Self::run_device_change_notification_steps(this, vm, current_device_snapshot(), &last_exposed_devices);
+
+@@ -1897,8 +1863,6 @@
+     ) {
+         // NB: These are the steps of getUserMedia() for the media type "video", from where the request may proceed.
+
+-        // AD-HOC: The cameras are the CameraServer's to list, and it is first asked when a page wants one.
+-        web_media_devices_ensure_watching_cameras();
+         let captures = (this, promise, stream, video_request);
+         let steps = OnceSteps::new(vm, captures, |vm, (this, promise, stream, video_request)| {
+             // 11.3.1 For each possible configuration of each possible source device of media of type kind, conceive a
+@@ -2024,11 +1988,11 @@
+                     let steps = OnceSteps::new(vm, captures.clone(), |vm, (this, promise, stream, video_request)| {
+                         Self::open_camera(this, vm, promise, stream, video_request);
+                     });
+-                    this.run_with_camera_list(vm, DeviceListAge::Fresh, steps);
++                    steps.run(vm);
+                 },
+             );
+         });
+-        this.run_with_camera_list(vm, DeviceListAge::Any, steps);
++        steps.run(vm);
+     }
+
+     // https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia
+@@ -2284,28 +2248,6 @@
+         }
+     }
+
+-    fn camera_list_changed(this: Ref<Self>, vm: &Vm) {
+-        Self::end_tracks_of_removed_devices(this, vm);
+-        Self::process_pending_enumerate_devices_requests(this, vm);
+-
+-        let awaiting = take_list(vm, &this.awaiting_camera_list);
+-        for steps in awaiting.values().iter() {
+-            steps.run(vm);
+-        }
+-    }
+-
+-    fn run_with_camera_list(&self, vm: &Vm, age: DeviceListAge, steps: OnceSteps) {
+-        let must_wait = match age {
+-            DeviceListAge::Any => !web_media_devices_has_camera_list(),
+-            DeviceListAge::Fresh => web_media_devices_request_fresh_camera_list(),
+-        };
+-        if !must_wait {
+-            steps.run(vm);
+-            return;
+-        }
+-        self.awaiting_camera_list.borrow_mut(vm).push(steps);
+-    }
+-
+     fn run_with_fresh_audio_device_list(&self, vm: &Vm, steps: OnceSteps) {
+         if !web_media_devices_request_fresh_audio_device_list() {
+             steps.run(vm);
+@@ -2741,11 +2683,6 @@
+ }
+
+ #[unsafe(no_mangle)]
+-pub extern "C" fn web_rust_media_devices_camera_list_changed(media_devices: &InterfaceCell) {
+-    MediaDevices::camera_list_changed(media_devices.object(), Vm::of_this_thread());
+-}
+-
+-#[unsafe(no_mangle)]
+ pub extern "C" fn web_rust_media_devices_end_tracks_without_permission(media_devices: &InterfaceCell) {
+     MediaDevices::end_tracks_without_permission(media_devices.object(), Vm::of_this_thread());
+ }
+--- a/Libraries/LibWeb/MediaCapture/MediaDevices.cpp
++++ b/Libraries/LibWeb/MediaCapture/MediaDevices.cpp
+@@ -5,7 +5,6 @@
+  */
+
+ #include <LibAudio/AudioDevices.h>
+-#include <LibCamera/Devices.h>
+ #include <LibCamera/StreamRequest.h>
+ #include <LibGC/Heap.h>
+ #include <LibGC/Root.h>
+@@ -63,7 +62,6 @@
+ // Defined in Bindings/Rust/src/media_capture/media_devices.rs.
+ HTML::Window* web_rust_media_devices_window(MediaDevices const*);
+ void web_rust_media_devices_audio_device_list_changed(MediaDevices*);
+-void web_rust_media_devices_camera_list_changed(MediaDevices*);
+ void web_rust_media_devices_end_tracks_without_permission(MediaDevices*);
+ void web_rust_media_devices_track_was_cloned(MediaDevices*, MediaStreamTrack* clone);
+ void web_rust_media_devices_track_source_ended(MediaDevices*, MediaStreamTrack*);
+@@ -76,11 +74,6 @@
+ void web_media_devices_remove_audio_device_list_listener(u64 listener_id);
+ bool web_media_devices_has_audio_device_list();
+ bool web_media_devices_request_fresh_audio_device_list();
+-u64 web_media_devices_add_camera_list_listener(MediaDevices*);
+-void web_media_devices_remove_camera_list_listener(u64 listener_id);
+-void web_media_devices_ensure_watching_cameras();
+-bool web_media_devices_has_camera_list();
+-bool web_media_devices_request_fresh_camera_list();
+ void web_media_devices_for_each_device(Bindings::MediaDeviceKind, void* devices, OnDevice);
+ void web_media_devices_request_device_id_salt(HTML::Window*, void* salt, void (*on_salt)(void*, ReadonlySpan<u8>));
+ void web_media_devices_tie_track(TrackMedia*, MediaDevices*, CaptureDeviceKind, FlatPtr platform_device_id);
+@@ -153,34 +146,6 @@
+     return Audio::AudioDevices::the().request_fresh_device_list();
+ }
+
+-u64 web_media_devices_add_camera_list_listener(MediaDevices* media_devices)
+-{
+-    return Camera::Devices::the().add_devices_changed_listener([weak_media_devices = GC::Weak { *media_devices }] {
+-        if (auto media_devices = weak_media_devices.ptr())
+-            web_rust_media_devices_camera_list_changed(media_devices.ptr());
+-    });
+-}
+-
+-void web_media_devices_remove_camera_list_listener(u64 listener_id)
+-{
+-    Camera::Devices::the().remove_devices_changed_listener(listener_id);
+-}
+-
+-void web_media_devices_ensure_watching_cameras()
+-{
+-    Camera::Devices::the().ensure_watching();
+-}
+-
+-bool web_media_devices_has_camera_list()
+-{
+-    return Camera::Devices::the().has_device_list();
+-}
+-
+-bool web_media_devices_request_fresh_camera_list()
+-{
+-    return Camera::Devices::the().request_fresh_device_list();
+-}
+-
+ template<typename Device>
+ static DeviceABI device_to_abi(Device const& device)
+ {
+@@ -214,8 +179,6 @@
+         for_each_audio_device(Audio::AudioDevices::the().output_devices(), devices, on_device);
+         return;
+     case Bindings::MediaDeviceKind::Videoinput:
+-        for (auto const& camera : Camera::Devices::the().devices())
+-            on_device(devices, device_to_abi(camera));
+         return;
+     }
+     VERIFY_NOT_REACHED();
+@@ -265,24 +228,9 @@
+     }));
+ }
+
+-void web_media_devices_open_camera(HTML::Window* window, FlatPtr platform_device_id, Camera::StreamRequest const* request, GC::Cell* opening, OnCameraOpened on_opened)
++void web_media_devices_open_camera(HTML::Window*, FlatPtr, Camera::StreamRequest const*, GC::Cell* opening, OnCameraOpened on_opened)
+ {
+-    auto device_id = Utf16String::from_raw(platform_device_id).to_byte_string();
+-    Camera::StreamRequest stream_request {
+-        .width = min(request->width, Camera::MAXIMUM_PICTURE_DIMENSION),
+-        .height = min(request->height, Camera::MAXIMUM_PICTURE_DIMENSION),
+-        .frame_rate = request->frame_rate,
+-    };
+-    auto source = CameraVideoSource::create();
+-    source->open(window->page(), device_id, stream_request,
+-        [opening = GC::Root<GC::Cell>(*opening), source, on_opened](ErrorOr<void> access) {
+-            Camera::StreamRequest settings {
+-                .width = source->width(),
+-                .height = source->height(),
+-                .frame_rate = source->frame_rate(),
+-            };
+-            on_opened(opening.ptr(), device_access(access), source.ptr(), settings);
+-        });
++    on_opened(opening, DeviceAccess::NotPermitted, nullptr, {});
+ }
+
+ void web_media_devices_set_camera_source(TrackMedia* track_media, CameraVideoSource* source)
+--- a/Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp
++++ b/Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp
+@@ -9,15 +9,9 @@
+ #include <AK/MutexProtected.h>
+ #include <AK/NeverDestroyed.h>
+ #include <AK/Traits.h>
+-#include <LibCore/EventLoop.h>
+-#include <LibCore/ThreadEventQueue.h>
+-#include <LibGC/HeapAccess.h>
+-#include <LibIPC/ConnectionToServer.h>
+-#include <LibThreading/Thread.h>
+ #include <LibWeb/WebRTC/IncomingAudioReceiver.h>
+ #include <LibWeb/WebRTC/IncomingAudioThread.h>
+-#include <WebRTCClient/ReceivedAudioReaderEndpoint.h>
+-#include <WebRTCClient/ReceivedAudioWriterEndpoint.h>
++#include <errno.h>
+
+ namespace Web::WebRTC {
+
+@@ -54,63 +48,9 @@
+         receiver.value()->remove_source(source_id);
+ }
+
+-// LibIPC pins a connection to the thread that makes it, so the thread that receives the packets makes and destroys it.
+-class ReceivedAudioConnection final : public IPC::ConnectionToServer<ReceivedAudioReaderEndpoint, ReceivedAudioWriterEndpoint> {
+-public:
+-    explicit ReceivedAudioConnection(NonnullOwnPtr<IPC::Transport> transport)
+-        : IPC::ConnectionToServer<ReceivedAudioReaderEndpoint, ReceivedAudioWriterEndpoint>(*this, move(transport))
+-    {
+-    }
+-
+-private:
+-    // The helper went away. The main thread learns of it on its own connection.
+-    virtual void die() override { Core::EventLoop::current().quit(0); }
+-
+-    virtual void packet_received(u64 pc_id, u64 receiver_id, u32 ssrc, Vector<u32> csrcs, Optional<u8> audio_level, Vector<u8> csrc_levels, u32 rtp_timestamp, u16 sequence_number, u8 payload_type, ByteBuffer payload) override
+-    {
+-        auto receiver = incoming_audio_receivers().with_locked([&](auto& receivers) -> RefPtr<IncomingAudioReceiver> {
+-            if (auto receiver = receivers.get({ pc_id, receiver_id }); receiver.has_value())
+-                return *receiver;
+-            return nullptr;
+-        });
+-        // The main thread may not have heard of the source yet, and then nothing can be playing it either.
+-        if (!receiver)
+-            return;
+-        EncodedFrame frame {
+-            .payload = move(payload),
+-            .ssrc = ssrc,
+-            .payload_type = payload_type,
+-            .rtp_timestamp = rtp_timestamp,
+-            .sequence_number = sequence_number,
+-            .video = {},
+-        };
+-        receiver->receive_packet(receiver_id, move(frame), csrcs, audio_level, csrc_levels);
+-    }
+-};
+-
+-static intptr_t run_incoming_audio_thread(NonnullOwnPtr<IPC::Transport> transport)
+-{
+-    GC::forbid_heap_access_on_this_thread();
+-
+-    Core::EventLoop event_loop;
+-    auto connection = adopt_ref(*new ReceivedAudioConnection(move(transport)));
+-    auto result = event_loop.exec();
+-
+-    // What is still queued on this thread holds references to the connection, which has to go before the event loop.
+-    while (Core::ThreadEventQueue::current().process() > 0) { }
+-    return result;
+-}
+-
+ ErrorOr<IPC::ChannelEnd<ReceivedAudioWriterEndpoint>> start_incoming_audio_thread()
+ {
+-    auto channel = TRY((IPC::create_channel<ReceivedAudioReaderEndpoint, ReceivedAudioWriterEndpoint>()));
+-    auto thread = TRY(Threading::Thread::try_create("Incoming Audio"sv, [transport = TRY(channel.first.handle().create_transport())] mutable -> intptr_t {
+-        return run_incoming_audio_thread(move(transport));
+-    }));
+-    thread->set_qos(Core::Platform::ThreadQoS::UserInteractive);
+-    TRY(thread->try_start());
+-    thread->detach();
+-    return move(channel.second);
++    return Error::from_errno(ENOTSUP);
+ }
+
+ }
+--- a/Libraries/LibWeb/Page/Page.cpp
++++ b/Libraries/LibWeb/Page/Page.cpp
+@@ -2630,7 +2630,7 @@
+
+ NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView, Camera::StreamRequest)
+ {
+-    return Camera::CaptureStream::CreatePromise::rejected(Error::from_errno(EIO));
++    VERIFY_NOT_REACHED();
+ }
+
+ NonnullRefPtr<Audio::RecordStream::CreatePromise> PageClient::create_audio_record_stream(StringView, Audio::RecordStream::RecordCallback)

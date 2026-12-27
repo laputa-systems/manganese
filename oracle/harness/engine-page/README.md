@@ -503,7 +503,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `add3e92d93cef6704a1a6da552ad1277a6647e43`, and `SHADOWDRIVER_SOURCE` to the
+at `1e8a707a6ed693c7016099f53cb37ee5172fae81`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -527,7 +527,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -544,10 +544,10 @@ before launching the browser in the empty root.
 [Replay](replay.sh) builds the ports selected by [ports.jaq](ports.jaq)
 in scratch. The pinned vcpkg manifest supplies ten direct packages.
 Build Skia with FreeType, HarfBuzz and ICU. Omit Vulkan and Fontconfig.
-Keep the donor's CMake-generated bindings, style sheets and other
-generated inputs. [The archive build](archives.sh) recompiles the software
-compositor, the affected page and heap files and the font bridge in
-a private overlay. Its 14 Rust archives come from one feature graph
+Keep the donor's generated C++ headers and style sheets. [The archive
+build](archives.sh) regenerates the Rust bindings and recompiles the
+software compositor, the affected page and heap files and the font
+bridge in a private overlay. Its 14 Rust archives come from one feature graph
 on Manganese's pinned nightly. Compiling them separately gave duplicate
 definitions. Mixing the donor's original toolchain with the browser's
 also duplicated the Rust exception personality. Keep duplicate-symbol
@@ -557,7 +557,7 @@ methods. Remove the warning exception when the pin uses the new names.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/add3e92/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/1e8a707/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -588,6 +588,36 @@ a timer, an animation callback, a microtask, a DOM change and a new PNG.
 The `runtime` case creates a detached document, samples Math.random
 and validates a small Wasm module and its truncated form. Its exported
 function returns 42 in each of 1,000 calls. This is an interpreter check.
+
+### Camera and WebRTC clients
+
+[The static overlay](capture-clients.patch) uses Ladybird's `Nobody`
+exposure set. The private generator takes the same 788 IDL inputs
+as the pinned build. Compare both generated C++ headers byte for byte
+before compiling. This preserves the interface numbers shared with
+the prebuilt C++ code. The Window exposure list loses 31 entries and
+the dedicated worker list loses nine. Removing the Navigator, canvas
+and test methods also removes four entries from the host member table.
+
+Removing the ten camera and WebRTC client inputs from the original
+link left 14 unresolved symbols. Putting the six immediate callers
+in separate function sections left the same 14. Removing the bindings
+left 12. The remaining paths included camera discovery, stream cleanup
+and an incoming audio thread. The trial removes the device watcher
+and denies camera opens before any stream can be created. Even a
+rejected promise in the default page client retained the stream's
+destructor. The client keeps its virtual slot and asserts if reached,
+as it does for microphone recording. Restore that method only with
+a supported capture service. The WebRTC helper now stops at the
+unsupported channel request before creating a thread.
+
+[The map check](measure.sh) rejects live text from LibCamera, the camera
+video source and WebRTC client endpoints. It does not prove the absence
+of every internal type or algorithm. The `media` journey tests absence
+on a secure loopback origin. It also checks the video element, play
+method, audio, media stream, Web Audio, Media Source and decoding
+capability bindings. This does not establish playback, recording,
+worker execution or hardware access.
 
 ### When the client is silent
 
@@ -647,28 +677,28 @@ JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 167,518,352 byte static PIE,
-SHA-256 `85a192ea62120a33240d11a7aacb974c508aee229c4796144aa2f2fc6ec66b32`.
+On 2026-12-27 the build above produced a 167,203,240 byte static PIE,
+SHA-256 `105101c4cc8369730f9b7ad090510b08296cc2b0e545e816d16e878649d7e98c`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
 * All six facade checks and the missing-table control passed. The
-  browser passed the ten journey modes, including 19/19 local pages,
+  browser passed all eleven journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build.
 * [The crawler](pool.py) ran the pinned Shadowdriver test with two
   executables in the isolated root. Only the test and browser binaries
   supplied application code and resources. The ten tabs and the initial
-  page used 103,684 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 120,893,440 bytes charged and the whole trial at
-  158,945,280. Neither limit recorded an event during the crawl.
+  page used 99,740 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 120,102,912 bytes charged and the whole trial at
+  155,156,480. Neither limit recorded an event during the crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,492 KiB under
+  page or network worker. Network virtual size was 135,256 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -678,20 +708,26 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   passed 113/134. All ten previously complete documents matched their
   earlier results. Both observers, abort, ranges, selection and shadow DOM
   now complete. Custom elements, form directionality and a CSS background
-  case disconnected. Four CSS relations still failed. The sample cannot
+  case disconnected. On the [previous build](https://github.com/laputa-systems/manganese/tree/adde8d11/oracle/harness/engine-page#static-results)
+  a process trace identified all three as renderer assertions.
+  The first two called the default navigation handler at
+  [Page.cpp:2218](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWeb/Page/Page.cpp#L2218).
+  The CSS image required a resource loader at
+  [Fetch.cpp:204](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWeb/CSS/Fetch.cpp#L204).
+  Four CSS relations still failed. The sample cannot
   promote a protected pass or qualify a web area.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 737 contributed 7,047,355 bytes
-of text across 23 Ladybird components. Four additional facade objects
-contributed 50,068 bytes. Some of the largest inputs follow.
+Of 961 C++ inputs reported by Ninja, 728 contributed 6,937,950 bytes
+of text across 21 Ladybird components. Four additional facade objects
+contributed 50,062 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 195 | 43,004,054 |
+| LibWeb bindings archive including bundled Rust | 195 | 42,948,740 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 366 | 3,801,148 |
+| LibWeb C++ | 365 | 3,750,989 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
@@ -699,10 +735,10 @@ contributed 50,068 bytes. Some of the largest inputs follow.
 | LibFetch C++ | 52 | 548,252 |
 | GNU C++ library | 88 | 402,401 |
 | AK C++ | 39 | 400,888 |
-| LibWebCommon C++ | 78 | 375,485 |
+| LibWebCommon C++ | 78 | 375,632 |
 | LibUnicode C++ | 29 | 350,916 |
-| Compositor C++ | 15 | 302,140 |
-| LibCore C++ | 31 | 240,182 |
+| Compositor C++ | 15 | 303,006 |
+| LibCore C++ | 31 | 240,677 |
 | LibGC C++ | 15 | 134,355 |
 
 The map also contains 27,687,488 bytes of ICU data outside the text

@@ -66,6 +66,8 @@ class SampleTests(unittest.TestCase):
                 self.assertNotEqual(measure(rows.replace(old, new)).returncode, 0)
         for forbidden in ['libjs_jit-a.0.o', 'libvulkan.a(loader.o)', 'libfontconfig.a(font.o)',
                           'libjs_engine-a.rlib(control.o)', 'libfont_match.rlib(control.o)',
+                          'Libraries/LibCamera/Devices.cpp.o', 'Services/WebRTCClient/ReceivedAudioReaderEndpoint.cpp.o',
+                          'Libraries/LibWeb/MediaCapture/CameraVideoSource.cpp.o',
                           'liblibgc_api_test.a(ffi.o)', 'standalone-random.o', 'lifetime.o', 'Tests/LibGC/api.cpp.o']:
             with self.subTest(forbidden=forbidden):
                 self.assertNotEqual(measure(rows + f'0x1e0 11 1 /lib/{forbidden}:(.text)\n').returncode, 0)

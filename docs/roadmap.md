@@ -33,18 +33,20 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  167,518,352 byte file with embedded fonts. All ten browser journeys,
+  167,203,240 byte file with embedded fonts. All eleven browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 120,893,440 charged
+  pending request passed. The pool peaked at 120,102,912 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
-  from Vanadium `add3e92`. With no further client commands the page
+  from Vanadium `1e8a707`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
-  abort also canceled a blocked transfer. The private build uses both
+  abort canceled a blocked transfer and a new GET finished on the
+  same page. The private build uses both
   the protocol and facade from that revision. The product pin stays
-  at `5db8c4a1`. The link still needs 737 Ladybird C++ objects,
+  at `5db8c4a1`. Removing the [camera and WebRTC clients](../oracle/harness/engine-page/README.md#camera-and-webrtc-clients)
+  cut 315,112 bytes. The link still needs 728 Ladybird C++ objects,
   four facade objects and native libraries beyond the shipping allowance.
   Keep it experimental. The [collector review](../oracle/harness/engine-page/README.md#collector-and-page-lifetime)
   found a weak token retained by LibJS. The fix passed the page
@@ -52,8 +54,10 @@ This is the single plan for this repository: all current and future work, and th
   with the page libraries repeated the 92983 passes and all 21
   diagnostics before and after that fix. Both LLVM and
   strict Forge passed 33 standalone tests in debug and release.
-  Next, remove camera and WebRTC clients. Finish independent review
-  of the host and its heap interfaces before H5.
+  Next, handle the frame navigation and CSS image requests behind
+  three renderer assertions in the web sample. Trace the remaining
+  native transports. Finish independent review of the host and its
+  heap interfaces before H5.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -1163,13 +1167,13 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 
 | Order | Ladybird C++ objects in the link | First proof required |
 |---|---:|---|
-| Host services | 94 | Remove camera and WebRTC clients first. Trace request server, IPC, HTTP, requests and Fetch users. Keep web Fetch semantics and browser mediation. Require cancellation, cookies and restart to survive with the donor transport gone. |
+| Host services | 86 | Camera and WebRTC clients removed. Trace request server, IPC, HTTP, requests and Fetch users. Keep web Fetch semantics and browser mediation. Require cancellation, cookies and restart to survive with the donor transport gone. |
 | Rendering and text | 76 | Use the existing software path without a compositor service. Check the recorded operations against the Rust painter before replacing Skia. Compare the existing shaping and raster stack on the same fonts before removing FreeType and HarfBuzz. Include Unicode and codecs. |
 | Media | 25 | Separate audio and media dispatch from the pinned decoder exceptions. Test the kept streams through the browser. |
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
-| LibWeb and LibWebCommon | 444 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
+| LibWeb and LibWebCommon | 443 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 4,210,897 bytes of text. It dominates the
+The last row accounts for 4,126,621 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

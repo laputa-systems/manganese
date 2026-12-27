@@ -134,11 +134,16 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/HTML/LocalNavigable.cpp Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp \
         Libraries/LibWeb/Rust/src/stage_thread.rs Libraries/LibWeb/Rust/src/layout/host_tables.rs \
         Libraries/LibWeb/Rust/src/render_state.rs Libraries/LibWeb/Rust/src/render_state/document_host.rs \
-        Libraries/LibCore/EventLoopImplementationUnix.cpp; do
+        Meta/Generators/libweb_bindings/intrinsics.py Libraries/LibWeb/Internals/Internals.idl \
+        Libraries/LibWeb/HTML/Navigator.idl Libraries/LibWeb/HTML/HTMLCanvasElement.idl \
+        Libraries/LibWeb/Bindings/Rust/src/html/navigator.rs Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs \
+        Libraries/LibWeb/Bindings/Rust/src/internals/internals.rs Libraries/LibWeb/Bindings/Rust/src/webidl/promise.rs \
+        Libraries/LibWeb/Bindings/Rust/src/media_capture/media_devices.rs Libraries/LibWeb/MediaCapture/MediaDevices.cpp \
+        Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python"

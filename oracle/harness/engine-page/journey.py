@@ -35,6 +35,7 @@ class Case(StrEnum):
     ORIGIN = 'origin'
     TURNS = 'turns'
     SILENT = 'silent'
+    MEDIA = 'media'
     RUNTIME = 'runtime'
 
 
@@ -367,6 +368,30 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
         print('completed', observed, after, flush=True)
 
 
+def media_surface(client: capture.Cdp) -> None:
+    with application(ANSWER) as (menu, _, _, _), capture.visit(client, menu) as page:
+        source = """(() => {
+            if (!isSecureContext) return 'insecure test origin';
+            const exposed = Object.getOwnPropertyNames(globalThis).filter(name =>
+                /^(RTC|webkitRTC|SFrame)/.test(name) ||
+                ['MediaDevices', 'CanvasCaptureMediaStreamTrack', 'KeyFrameRequestEvent', 'MediaRecorder'].includes(name));
+            for (const name of ['mediaDevices', 'getUserMedia', 'webkitGetUserMedia'])
+                if (name in navigator) exposed.push('navigator.' + name);
+            if ('captureStream' in HTMLCanvasElement.prototype) exposed.push('canvas.captureStream');
+            if (exposed.length) return exposed.sort().join(',');
+            const video = document.createElement('video');
+            return video instanceof HTMLVideoElement && typeof video.play === 'function'
+                && typeof Audio === 'function' && typeof MediaStream === 'function'
+                && typeof AudioContext === 'function' && typeof MediaSource === 'function'
+                && typeof navigator.mediaCapabilities.decodingInfo === 'function'
+                ? 'retained' : 'missing media binding';
+        })()"""
+        observed = text(client, page, source)
+        if observed != 'retained':
+            raise ValueError(f'wrong media surface on loopback: {observed}')
+        print('secure context has playback bindings without capture or WebRTC entry points', flush=True)
+
+
 def properties(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, _, _, _), capture.visit(client, menu.removesuffix('menu') + 'basket') as page:
         source = r"""document.cookie='hidden=\ud800; Path=/';
@@ -509,6 +534,8 @@ def run(browser: Path, case: Case) -> None:
         elif case is Case.SILENT:
             silent_abort(client)
             silent(client)
+        elif case is Case.MEDIA:
+            media_surface(client)
         elif case is Case.RUNTIME:
             runtime(client)
         elif case is Case.PROPERTIES:

@@ -32,6 +32,7 @@ LC_ALL=C awk '
         if (file ~ /\(libjs_rust-[0-9a-f]+[.]/) js=1
         if (file ~ /\(libgc_rust-[0-9a-f]+[.]/) gc=1
         if (file ~ /\/(standalone-random[.]o$|lifetime[.]o$|liblibgc_api_test[.]a\()|\/Tests\/LibGC\//) bad=1
+        if (file ~ /\/(LibCamera\/|WebRTCClient\/|MediaCapture\/CameraVideoSource[.]cpp[.]o$)/) bad=1
         if (file ~ /libjs_jit|libjs_engine[.-]|libjs_heap[.-]|libweb_font[.-]|libfont_match[.-]|libfontconfig[.]a|libvulkan[.]a/) bad=1
         if (file ~ /\(libwasm_jit-[0-9a-f]+[.]/) wasm+=$2
         if (!seen[kind,file]++) count[kind]++
