@@ -74,6 +74,41 @@ The program validates all filenames before emitting rows. Use
   collection. Inserting text before an already visible table must fail
   explicitly until the bridge can preserve its identity.
 
+## Reproduce the cost comparison
+
+After the regular driver has staged the pinned sources, run from the
+repository root. Use a single admitted CPU and check host load before
+and after for any absolute timing claim.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+export CARGO_TARGET_DIR="$TMPDIR/html-target"
+cd oracle/harness/html-parser
+export RUSTC_WRAPPER="$PWD/rustc-probe"
+agent-admit --memory-max 1G --wait 10m -- cpu-slot run --cpus 1 -- \
+    cargo test -j 1 --locked --offline --release --bin parser-probe \
+    cost::allocation_and_cpu -- --ignored --exact --nocapture --test-threads 1
+```
+
+The [cost test](linux/cost.rs) accepts a document only when all three
+produce the same tree dump and node count. It reports excluded names.
+The common set includes 55 of 58 small local inputs. Two additional
+documents repeat the same markup 128 and 512 times. Compare the
+complete path to a Vanadium tree, including the donor arena and its
+projection. There are no scripts, layouts, screenshots or network
+requests in a sample.
+
+Each batch gets a new thread and heap before the measurement starts.
+Heap teardown and serialization are outside it. The allocation samples
+count Rust system allocation and reallocation requests on the parsing
+thread, including the full new size for each reallocation. Two counts
+must agree. Requested bytes are cumulative, distinct from peak memory
+and live heap size. The CPU samples disable counting. The driver
+rotates order over nine rounds of eight batches and prints the paired
+ratios and raw thread CPU nanoseconds. This experiment measures these
+specific Rust adapters. Ladybird uses test strings and both adapters
+build a second tree. Neither adapter measures the production browser.
+
 ## Donor boundary
 
 [Ladybird](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWeb/HTML/Parser/Rust/src/parser.rs)
@@ -93,4 +128,7 @@ namespace and template support, bounded allocation, cancellation,
 and an audit of licensing, dependencies and update cost. html5ever
 offers a safe Rust sink and independent packaging but loses previously
 matching search-element cases at this pin. Keep one shipping parser.
-Neither experimental host measures production throughput or memory use.
+Neither adapter justified a switch on cost. At these pins both required
+more CPU time and requested more bytes on the common and repeated
+inputs. Prefer direct integration of the missing algorithms and
+retest after removing the intermediate tree.

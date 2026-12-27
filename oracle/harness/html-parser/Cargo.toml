@@ -10,6 +10,9 @@ publish = false
 [dev-dependencies]
 serde_json = "=1.0.157"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "=1.1.7", features = ["time"] }
+
 [dependencies]
 ak = { path = ".work/tmp/parser/AK/Rust" }
 libweb_html_tokenizer = { path = ".work/tmp/parser/Libraries/LibWeb/HTML/Parser/Rust" }

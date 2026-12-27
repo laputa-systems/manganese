@@ -567,6 +567,7 @@ dependencies = [
  "html5ever",
  "js-engine",
  "libweb_html_tokenizer",
+ "rustix",
  "serde_json",
  "web-api-dom",
  "web-dom",

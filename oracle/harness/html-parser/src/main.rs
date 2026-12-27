@@ -1,6 +1,9 @@
 //! Offline HTML tree comparison. Only live::test executes scripts.
 
 mod bridge;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../linux/cost.rs"]
+mod cost;
 mod lady;
 mod live;
 mod sink;

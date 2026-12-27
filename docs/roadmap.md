@@ -41,8 +41,11 @@ This is the single plan for this repository: all current and future work, and th
   reject foster parenting before an already published table. Use
   Ladybird as the first donor reference. Implement stable insertion
   and reparenting before deciding whether to port its tree builder.
-  Keep measuring recovery, tokenizer behavior, allocations and update
-  cost. Compare CSS syntax donors after the HTML decision.
+  Neither donor lost a matching token stream. The [cost comparison](../oracle/harness/html-parser/README.md#reproduce-the-cost-comparison)
+  found that building an intermediate tree and projecting it into
+  Vanadium cost more CPU time and allocation traffic on equivalent
+  trees. Keep the shipping parser while adapting the missing rules.
+  Check update cost and compare CSS syntax donors next.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
