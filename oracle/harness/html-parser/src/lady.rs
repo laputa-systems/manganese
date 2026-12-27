@@ -17,12 +17,12 @@ fn sink<'a>(parser: &'a HostParser<'_>) -> &'a Sink {
     unsafe { parser.context().cast::<Sink>().as_ref() }
 }
 
-fn id(node: TreeNode) -> Id { node.address().addr().get() - 1 }
+pub fn id(node: TreeNode) -> Id { node.address().addr().get() - 1 }
 
-fn node(id: Id) -> TreeNode {
+pub fn node(id: Id) -> TreeNode {
     let index = NonZeroUsize::new(id + 1).unwrap();
-    // SAFETY: TreeNode is opaque. HOST converts these 1-based indices back to
-    // arena offsets and never dereferences them.
+    // SAFETY: Both hosts treat the address as a one-based creation number
+    // and never dereference it.
     unsafe { TreeNode::from_address(NonNull::without_provenance(index)) }
 }
 
@@ -127,19 +127,38 @@ static HOST: TreeHost = TreeHost {
     set_script_text_from_parser: |_, _| {},
 };
 
-pub struct Parser {
+/// # Safety
+/// Callbacks must cast the context only to Self and keep all references
+/// within the current call. Handles must remain valid across parser turns.
+pub unsafe trait Backend {
+    const CALLBACKS: &'static TreeHost;
+}
+
+// SAFETY: HOST recovers a Sink via sink() and uses stable arena offsets.
+unsafe impl Backend for Sink {
+    const CALLBACKS: &'static TreeHost = &HOST;
+}
+
+pub struct Parser<H = Sink> {
     tree: TreeConstruction,
     tokenizer: HtmlTokenizer,
-    pub host: Sink,
+    host: H,
 }
 
 impl Parser {
-    pub fn new(source: &str) -> Self {
+    pub fn new(source: &str) -> Self { Self::with_host(source, Sink::default()) }
+}
+
+impl<H: Backend> Parser<H> {
+    pub fn host(&self) -> &H { &self.host }
+    pub fn into_host(self) -> H { self.host }
+
+    pub fn with_host(source: &str, host: H) -> Self {
         let units: Vec<_> = source.encode_utf16().collect();
         Self {
             tree: TreeConstruction::default(),
             tokenizer: HtmlTokenizer::new(Utf16View::Utf16(&units)),
-            host: Sink::default(),
+            host,
         }
     }
 
@@ -154,12 +173,15 @@ impl Parser {
 
     pub fn next(&mut self, stop_at_insertion_point: bool) -> Option<Id> {
         for _ in 0..1000 {
-            // SAFETY: The tree, tokenizer and sink are live and exclusively
-            // borrowed. The tree uses only HOST's handles. Callbacks finish
+            // SAFETY: H's callback table receives the address of this H.
+            // Nothing else touches the host until the synchronous run ends.
+            let host = unsafe { HostParser::new(NonNull::from(&mut self.host).cast()) };
+            // SAFETY: The tree, tokenizer and host are live and exclusively
+            // borrowed. Only H's callbacks create handles. Calls finish
             // before next returns a script to the caller.
             let state = unsafe {
-                TreeConstruction::run(&raw mut self.tree, &HOST, &raw mut self.tokenizer,
-                    HostParser::new(NonNull::from(&mut self.host).cast()), true, false, stop_at_insertion_point)
+                TreeConstruction::run(&raw mut self.tree, H::CALLBACKS, &raw mut self.tokenizer,
+                    host, true, false, stop_at_insertion_point)
             };
             match state {
                 RunResult::Ok => return None,

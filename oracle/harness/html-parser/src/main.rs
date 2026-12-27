@@ -1,6 +1,7 @@
 //! Offline HTML tree comparison. Only live::test executes scripts.
 
 mod bridge;
+mod direct;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../linux/cost.rs"]
 mod cost;
@@ -105,7 +106,11 @@ fn compare(cx: &Context, id: &str, source: &str, expected: &str) {
         };
         print!("\t{raw}\t{live}");
     }
-    println!();
+    let result = match direct::parse(cx, source) {
+        Ok(tree) => grade(dump(&tree), expected),
+        Err(reason) => Grade::Rejected(reason),
+    };
+    println!("\t{result}");
 }
 
 fn parse_dat(cx: &Context, name: &str, file: &str) {
@@ -153,7 +158,8 @@ fn markup(cx: &Context, name: &str, source: &str) {
         let output = project(cx, &arena).map(|tree| serialize(&tree));
         print!("\t{}", output.as_deref().unwrap_or_else(|reason| reason.label()));
     }
-    println!();
+    let output = direct::parse(cx, source).map(|tree| serialize(&tree));
+    println!("\t{}", output.as_deref().unwrap_or_else(|reason| reason.label()));
 }
 
 enum Input {

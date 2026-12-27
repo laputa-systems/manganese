@@ -17,7 +17,7 @@ rustix = { version = "=1.1.7", features = ["time"] }
 ak = { path = ".work/tmp/parser/AK/Rust" }
 libweb_html_tokenizer = { path = ".work/tmp/parser/Libraries/LibWeb/HTML/Parser/Rust" }
 html5ever = { version = "=0.40.1" }
-js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "320f47ad03375f8bbe244b05b374a55f64fec046" }
-web-api-dom = { git = "https://github.com/laputa-systems/vanadium", rev = "320f47ad03375f8bbe244b05b374a55f64fec046" }
-web-dom = { git = "https://github.com/laputa-systems/vanadium", rev = "320f47ad03375f8bbe244b05b374a55f64fec046" }
-web-html = { git = "https://github.com/laputa-systems/vanadium", rev = "320f47ad03375f8bbe244b05b374a55f64fec046" }
+js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "38344ee7a4f9f9d0e0f560370034852b2a95d6ea" }
+web-api-dom = { git = "https://github.com/laputa-systems/vanadium", rev = "38344ee7a4f9f9d0e0f560370034852b2a95d6ea" }
+web-dom = { git = "https://github.com/laputa-systems/vanadium", rev = "38344ee7a4f9f9d0e0f560370034852b2a95d6ea" }
+web-html = { git = "https://github.com/laputa-systems/vanadium", rev = "38344ee7a4f9f9d0e0f560370034852b2a95d6ea" }

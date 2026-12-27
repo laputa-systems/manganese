@@ -6,18 +6,18 @@ use html5ever::buffer_queue::BufferQueue;
 use js_engine::{Args, Context, Goal, JsResult, Value, evaluate, method};
 
 use crate::bridge::{Bridge, Rejection, Result};
-use crate::lady;
+use crate::{direct, lady};
 use crate::sink::{Arena, Id, Kind, Sink};
 
-enum Driver {
-    Ladybird(RefCell<lady::Parser>),
-    Html5ever(Parser<Sink>),
+enum Driver<'a> {
+    Ladybird(RefCell<lady::Parser>, RefCell<Bridge<'a>>),
+    Html5ever(Parser<Sink>, RefCell<Bridge<'a>>),
+    Direct(RefCell<direct::Live<'a>>),
 }
 
 struct Document<'a> {
     cx: &'a Context,
-    dom: RefCell<Bridge<'a>>,
-    driver: Driver,
+    driver: Driver<'a>,
     scripts: Cell<usize>,
 }
 
@@ -51,8 +51,15 @@ fn eval(cx: &Context, text: &str) -> Value {
 }
 
 impl Document<'_> {
-    fn publish(&self, arena: &Arena, script: Option<Id>, end: bool) -> Result<Option<String>> {
-        self.dom.borrow_mut().project(arena, end)?;
+    fn with_tree<T>(&self, read: impl FnOnce(&web_dom::Tree<'_>) -> T) -> T {
+        match &self.driver {
+            Driver::Ladybird(_, dom) | Driver::Html5ever(_, dom) => read(&dom.borrow().tree),
+            Driver::Direct(parser) => read(&parser.borrow().host().borrow().tree),
+        }
+    }
+
+    fn publish(dom: &RefCell<Bridge<'_>>, arena: &Arena, script: Option<Id>, end: bool) -> Result<Option<String>> {
+        dom.borrow_mut().project(arena, end)?;
         let Some(script) = script else { return Ok(None); };
         let mut source = String::new();
         for &child in &arena.nodes[script].children {
@@ -66,19 +73,21 @@ impl Document<'_> {
         let input = BufferQueue::default();
         if let Some(text) = inserted {
             match &self.driver {
-                Driver::Ladybird(parser) => parser.borrow_mut().insert(text),
-                Driver::Html5ever(_) => input.push_back(text.into()),
+                Driver::Ladybird(parser, _) => parser.borrow_mut().insert(text),
+                Driver::Html5ever(..) => input.push_back(text.into()),
+                Driver::Direct(parser) => parser.borrow_mut().insert(text),
             }
         }
         loop {
             let script = match &self.driver {
-                Driver::Ladybird(parser) => {
+                Driver::Direct(parser) => direct::resume(&mut parser.borrow_mut(), nested)?,
+                Driver::Ladybird(parser, dom) => {
                     let mut parser = parser.borrow_mut();
                     let id = parser.next(nested);
                     if nested && id.is_none() { parser.restore(); }
-                    self.publish(&parser.host.0.borrow(), id, !nested && id.is_none())?
+                    Self::publish(dom, &parser.host().0.borrow(), id, !nested && id.is_none())?
                 }
-                Driver::Html5ever(parser) => {
+                Driver::Html5ever(parser, dom) => {
                     let queue = if nested { &input } else { &parser.input_buffer };
                     let id = match parser.tokenizer.feed(queue) {
                         TokenizerResult::Script(id) => Some(id),
@@ -88,7 +97,7 @@ impl Document<'_> {
                         }
                         TokenizerResult::EncodingIndicator(_) => continue,
                     };
-                    self.publish(&parser.tokenizer.sink.sink.0.borrow(), id, !nested && id.is_none())?
+                    Self::publish(dom, &parser.tokenizer.sink.sink.0.borrow(), id, !nested && id.is_none())?
                 }
             };
             let Some(script) = script else { return Ok(()); };
@@ -103,7 +112,7 @@ impl Document<'_> {
     fn run(&self) -> Result<usize> {
         let cx = self.cx;
         js_engine::initialize_standard(cx).unwrap();
-        web_api_dom::install(cx, &self.dom.borrow().tree).unwrap();
+        self.with_tree(|tree| web_api_dom::install(cx, tree)).unwrap();
         let receiver = cx.get(cx.global(), cx.key("document").unwrap()).unwrap();
         cx.install(receiver, &[method("write", 1, write)]).unwrap();
         assert!(DOCUMENT.get().is_null());
@@ -111,11 +120,14 @@ impl Document<'_> {
         let _reset = Reset;
         self.feed(None)?;
         assert_eq!(eval(cx, "check").as_bool(), Some(true));
-        let html = web_html::serialize(&self.dom.borrow().tree).unwrap();
+        let html = self.with_tree(web_html::serialize).unwrap();
         assert!(html.contains("title=\"live\""));
         Ok(self.scripts.get())
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Candidate { Html5ever, Ladybird, Direct }
 
 pub fn test() {
     let early = concat!("<body><p id=a>early</p><script>",
@@ -131,27 +143,42 @@ pub fn test() {
     let nested = concat!("<script>var sequence='a';",
         "document.write(\"<script>sequence+='b';document.write('<i id=w>nested</i>')<\\/script>\");",
         "sequence+='c';ok=ok && sequence==='abc' && document.getElementById('w')!==null</script>");
-    let foster = "<table id=t><script>var seen=document.getElementById('t')</script>outside<tr><td>x</table>";
-    for bird in [false, true] {
+    let published = concat!("<table id=t><script>var seen=document.getElementById('t');",
+        "var before=seen.previousSibling;seen.setAttribute('title','saved');",
+        "var script=seen.firstChild;var list=seen.parentNode.childNodes;");
+    let identity = concat!("ok=ok && seen===document.getElementById('t') && seen.firstChild===script && ",
+        "seen.getAttribute('title')==='saved' && list===seen.parentNode.childNodes && ",
+        "list.item(list.length-2)===seen && seen.nextSibling.nodeName==='SCRIPT'");
+    let foster = format!("{published}</script>outside<tr><td>x</table><script>{identity} && \
+        seen.previousSibling.previousSibling===before && seen.previousSibling.nodeValue==='outside'</script>");
+    let written_foster = format!("{published}document.write('<div id=f><i>nested</i></div>');\
+        var inserted=document.getElementById('f');ok=ok && inserted!==null && inserted===seen.previousSibling && \
+        inserted.textContent==='nested' && inserted.previousSibling===before</script><tr><td>x</table>\
+        <script>{identity} && inserted===seen.previousSibling</script>");
+    for candidate in [Candidate::Html5ever, Candidate::Ladybird, Candidate::Direct] {
+        let moved = if candidate == Candidate::Direct { Ok(4) } else { Err(Rejection::PublishedMove) };
+        let written_table = (candidate == Candidate::Direct).then_some(("write-foster", written_foster.as_str(), Ok(4)));
         for (label, middle, expected) in [
             ("checkpoint", "", Ok(2)), ("write", written, Ok(3)), ("nested", nested, Ok(4)),
-            ("foster", foster, Err(Rejection::PublishedMove)),
-        ] {
+            ("foster", foster.as_str(), moved),
+        ].into_iter().chain(written_table) {
             let source = format!("{early}{middle}{late}");
             std::thread::Builder::new().stack_size(32 << 20).spawn(move || {
                 let cx = Context::new(64 << 20, false).unwrap();
-                let driver = if bird {
-                    Driver::Ladybird(RefCell::new(lady::Parser::new(&source)))
-                } else {
-                    let parser = parse_document(Sink::default(), Default::default());
-                    parser.input_buffer.push_back(source.into());
-                    Driver::Html5ever(parser)
+                let bridge = || RefCell::new(Bridge::new(&cx).unwrap());
+                let driver = match candidate {
+                    Candidate::Direct => Driver::Direct(RefCell::new(direct::new(&cx, &source).unwrap())),
+                    Candidate::Ladybird => Driver::Ladybird(RefCell::new(lady::Parser::new(&source)), bridge()),
+                    Candidate::Html5ever => {
+                        let parser = parse_document(Sink::default(), Default::default());
+                        parser.input_buffer.push_back(source.into());
+                        Driver::Html5ever(parser, bridge())
+                    }
                 };
-                let doc = Document { cx: &cx, driver, dom: RefCell::new(Bridge::new(&cx).unwrap()), scripts: Cell::new(0) };
+                let doc = Document { cx: &cx, driver, scripts: Cell::new(0) };
                 let result = doc.run();
-                let name = if bird { "Ladybird" } else { "html5ever" };
-                println!("{name} {label} {result:?}");
-                assert_eq!(result, expected);
+                println!("{candidate:?} {label} {result:?}");
+                assert_eq!(result, expected, "{candidate:?} {label}");
                 assert_eq!(cx.take_stop(), None);
             }).unwrap().join().unwrap();
         }

@@ -1,6 +1,8 @@
 # HTML parser comparison
 
 This experiment runs three parsers against the same full documents.
+Ladybird runs twice, once with an intermediate tree and once with
+[direct callbacks](src/direct.rs) into the live Vanadium document.
 The production dependency graph stays unchanged. Run it on Threadripper
 from the Manganese checkout, with the WPT source and frozen Hydrogen
 archive installed as for [WPT replay](../wpt/README.md).
@@ -9,7 +11,7 @@ archive installed as for [WPT replay](../wpt/README.md).
 export WPT_ROOT="$HOME/repos/laputa-systems/vanadium/.work/src/wpt"
 export TMPDIR="$PWD/.work/tmp"
 mkdir -p "$TMPDIR"
-agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 3 -- oracle/harness/html-parser/linux/run.sh
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- oracle/harness/html-parser/linux/run.sh
 ```
 
 The Linux driver uses a loopback network namespace, process groups and
@@ -57,11 +59,13 @@ The program validates all filenames before emitting rows. Use
   rows compare expected tree dumps, including namespaces, attribute
   order after sorting, text boundaries and template contents. They
   do not grade parse errors, tokenizer states or browser conformance.
-* The five result columns are Vanadium, Ladybird's host tree, its
-  projection into Vanadium, html5ever's host tree and its projection.
+* The six result columns are Vanadium, Ladybird's host tree, its
+  projection into Vanadium, html5ever's host tree, its projection
+  and Ladybird writing directly into Vanadium.
   A match in a donor's tree can disappear in projection. The bridge
   rejects unsupported node types, changes to published nodes, moves
-  and removals. A lost case matched Vanadium before projection.
+  and removals. Each loss list identifies native matches missed by
+  that adapter. The direct column reports the first rejected operation.
 * For each of the 58 local documents, compare Vanadium serialization
   with Hydrogen's inert parse and separately with the navigated DOM.
   Static adapters do not run scripts from these documents. Navigation
@@ -73,8 +77,46 @@ The program validates all filenames before emitting rows. Use
   execute the inline script, then resume. Two consecutive writes and a
   nested script verify synchronous visibility before the outer script
   returns. Earlier object identity and attribute changes must survive
-  collection. Inserting text before an already visible table must fail
-  explicitly until the bridge can preserve its identity.
+  collection. The two projections explicitly reject inserting text before
+  an already visible table. The direct path handles it and also inserts a
+  nested element there synchronously during a write. Scripts check the same
+  table, original script child, updated attribute, siblings and live child list.
+
+## Direct host results
+
+These controls use the same 1,725 graded full documents, 206 fragments,
+42 scripting-mode exclusions and 58 local pages. To reproduce the historical
+control, run the driver from Manganese commit
+`2b7aa15d4b60e7ad37546d75bca66c4be03cb5b1` with its original manifest
+and lockfile. That checkout pins Vanadium `320f47a`. This checkout pins
+`38344ee`, which includes native table insertion. Use a separate checkout
+and scratch directory for each.
+
+| Host | WPT tree matches | Hydrogen inert matches | Hydrogen navigation matches |
+| --- | ---: | ---: | ---: |
+| Historical native | 709 | 51 | 49 |
+| Current native | 740 | 53 | 51 |
+| Current Ladybird projected | 1,261 | 54 | 52 |
+| Current html5ever projected | 1,256 | 54 | 52 |
+| Current Ladybird direct | 1,180 | 54 | 52 |
+
+The two fresh Hydrogen profiles agreed. The direct path gains
+`table-markup-25` over current native for both comparisons. Both miss
+four select-scope cases and, on navigation, `select-markup-08` and
+`table-markup-29`. Debug and release agreed on all token, tree, live
+and serialization reports. The tree TSV SHA-256 was
+`425bf0798229ddba5f6897d379784f2791adda4b7a2fe806f4e5070b40ab2d73`.
+
+The direct path has 89 mismatches and 456 rejections. Of the 81 matches
+lost versus projected Ladybird, 53 require reparenting, 15 require removal,
+10 encounter foreign elements absent from the final projected tree and
+three append to closed elements. Two of these three match native Vanadium,
+`tests3.dat:3` and `webkit01.dat:36`. Both add content to a closed head
+after an intervening sibling. A parser operation for appending to closed
+parents would address these cases. The post-parse DOM move API requires
+a completed document. Adoption-agency recovery during parsing still
+needs a live move operation. Other rejections cover 210 more namespace
+cases, 124 templates and 41 unrepresentable doctypes.
 
 ## Reproduce the cost comparison
 
@@ -87,17 +129,22 @@ export TMPDIR="$PWD/.work/tmp"
 export CARGO_TARGET_DIR="$TMPDIR/html-target"
 cd oracle/harness/html-parser
 export RUSTC_WRAPPER="$PWD/rustc-probe"
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- \
+    cargo test -j 3 --locked --offline --release --bin parser-probe \
+    cost::allocations_only -- --ignored --exact --nocapture --test-threads 1
 agent-admit --memory-max 1G --wait 10m -- cpu-slot run --cpus 1 -- \
     cargo test -j 1 --locked --offline --release --bin parser-probe \
     cost::allocation_and_cpu -- --ignored --exact --nocapture --test-threads 1
 ```
 
-The [cost test](linux/cost.rs) accepts a document only when all three
+The [cost test](linux/cost.rs) accepts a document only when all four
 produce the same tree dump and node count. It reports excluded names.
-The common set includes 55 of 58 small local inputs. Two additional
+The current common set includes 57 of 58 small local inputs, excluding
+`table-markup-25`. The historical three-way control included 55.
+Two additional
 documents repeat the same markup 128 and 512 times. Compare the
 complete path to a Vanadium tree, including the donor arena and its
-projection. There are no scripts, layouts, screenshots or network
+projection where used. There are no scripts, layouts, screenshots or network
 requests in a sample.
 
 Each batch gets a new thread and heap before the measurement starts.
@@ -106,17 +153,36 @@ count Rust system allocation and reallocation requests on the parsing
 thread, including the full new size for each reallocation. Two counts
 must agree. Requested bytes are cumulative, distinct from peak memory
 and live heap size. The CPU samples disable counting. The driver
-rotates order over nine rounds of eight batches and prints the paired
+rotates order over twelve rounds of eight batches and prints the paired
 ratios and raw thread CPU nanoseconds. This experiment measures these
-specific Rust adapters. Ladybird uses test strings and both adapters
-build a second tree. Neither adapter measures the production browser.
+specific Rust adapters. Ladybird uses test strings. Only the projected
+adapters build a second tree.
+
+The release allocation-only test on Threadripper gave the following
+repeatable request counts and cumulative requested bytes. Each cell
+shows requests / bytes. The direct host saves allocations versus
+projected Ladybird but still exceeds native on all three inputs.
+These samples establish no speed or peak-memory result.
+
+| Workload | Native | Ladybird projected | html5ever projected | Ladybird direct |
+| --- | ---: | ---: | ---: | ---: |
+| 57 pages, 767 nodes | 4,742 / 681,748 | 10,179 / 1,116,570 | 5,704 / 1,028,296 | 8,445 / 802,174 |
+| 128 rows, 645 nodes | 4,821 / 959,394 | 11,799 / 1,371,914 | 4,859 / 1,307,072 | 9,713 / 1,013,194 |
+| 512 rows, 2,565 nodes | 19,106 / 2,212,730 | 46,828 / 3,858,146 | 19,152 / 3,602,968 | 38,590 / 2,421,538 |
 
 ## Donor boundary
 
 [Ladybird](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWeb/HTML/Parser/Rust/src/parser.rs)
-supplies the tokenizer and tree constructor. The host translates
+supplies the tokenizer and tree constructor. The projected host translates
 opaque handles to indices in the same arena used by
 [html5ever](https://docs.rs/html5ever/0.40.1/html5ever/).
+The direct host reserves the next creation key for a single pending
+token and resolves stable handles to current positions on demand. It
+uses the document's own child lists and appends to the open path or
+inserts before an open table and into its preceding subtree. It publishes
+open ranges before running script. Losing the current insertion point
+or encountering an unsupported callback rejects the document before
+the next script. No source from the donor is vendored here.
 `linux/sources.sh` narrows the upstream workspace without editing donor files.
 `rustc-probe` selects Ladybird's test string representation for that
 crate only. This removes the C++ flystring dependency for the experiment.
@@ -125,12 +191,11 @@ independent production string interface becomes available.
 
 Prefer Ladybird for studying insertion modes and checking recovery.
 It preserves the most existing matches in this comparison. A production
-port still needs a host with stable live insertion and reparenting,
+port still needs general live insertion and reparenting,
 namespace and template support, bounded allocation, cancellation,
 and an audit of licensing, dependencies and update cost. html5ever
 offers a safe Rust sink and independent packaging but loses previously
 matching search-element cases at this pin. Keep one shipping parser.
-Neither adapter justified a switch on cost. At these pins both required
-more CPU time and requested more bytes on the common and repeated
-inputs. Prefer direct integration of the missing algorithms and
-retest after removing the intermediate tree.
+The historical measurements found that both projections consumed more
+CPU time and requested more bytes than native. Measure direct CPU cost
+separately before using speed in an engine decision.

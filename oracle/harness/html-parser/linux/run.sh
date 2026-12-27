@@ -64,7 +64,10 @@ here=$(dirname "$0")
 cd "$here/.."
 run_phase ./linux/sources.sh
 export RUSTC_WRAPPER="$PWD/rustc-probe"
+control=$(jaq -er '.dependencies."web-html".rev' Cargo.toml)
+printf 'Vanadium control %s\n' "$control"
 run_phase cargo build --locked
+run_phase cargo test --locked --offline --bin parser-probe
 run_phase cargo test --locked --offline --test cli
 run_phase cargo build --locked --offline --release
 run_phase sh linux/tokenizer.sh
@@ -98,19 +101,23 @@ jaq -se --from tsv '
     length == 1973 and (unique_by(.[0]) | length == 1973)
     and (map(select(.[1]=="fragment" and length==2)) | length == 206)
     and (map(select(.[1]=="script-mode" and length==2)) | length == 42)
-    and (map(select(length==6)) | length == 1725)
+    and (map(select(length==7)) | length == 1725)
 ' "$out/release.tsv" >/dev/null
 jaq -s --from tsv '
     def counts: group_by(.) | map({(.[0]): length}) | add;
     def lost(i): map(select(.[1]=="pass" and .[i]!="pass") | .[0]);
-    map(select(length==6))
+    map(select(length==7))
     | { documents:length, vanadium:map(.[1])|counts,
         ladybird:map(.[2])|counts, ladybird_tree:map(.[3])|counts, lost_ladybird:lost(3),
-        html5ever:map(.[4])|counts, html5ever_tree:map(.[5])|counts, lost_html5ever:lost(5) }
+        html5ever:map(.[4])|counts, html5ever_tree:map(.[5])|counts, lost_html5ever:lost(5),
+        direct:map(.[6])|counts, lost_direct:lost(6),
+        projected_wins:map(select(.[3]=="pass" and .[6]!="pass")|.[6])|counts,
+        direct_wins:map(select(.[6]=="pass" and .[3]!="pass")|.[0]) }
 ' "$out/release.tsv"
 
 mkdir -p "$HOME/.s"
 private=$(mktemp -d "$HOME/.s/mhp-XXXXXXXX")
 ln -s "$out" "$private/run"
 export TMPDIR="$private/run"
-run_phase timeout -k 5 180 unshare -Urnp --mount-proc --kill-child python3 -B compare.py "$CARGO_TARGET_DIR/release/parser-probe"
+run_phase timeout -k 5 180 unshare -Urnp --mount-proc --kill-child python3 -B compare.py \
+    "$CARGO_TARGET_DIR/release/parser-probe" "$CARGO_TARGET_DIR/debug/parser-probe"

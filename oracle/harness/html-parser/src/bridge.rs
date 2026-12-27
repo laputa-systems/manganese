@@ -9,7 +9,7 @@ pub type Result<T> = std::result::Result<T, Rejection>;
 pub enum Rejection {
     Allocation, Cycle, PublishedMove, PublishedEdit, Fragment, Doctype, ProcessingInstruction,
     Template, Namespace, AttributeNamespace, Reopen, Close, Append, Removal, Checkpoint,
-    CloseElement, CloseDocument, ScriptBudget,
+    CloseElement, CloseDocument, ScriptBudget, Detached, Reparent, Attribute, CharacterData, Insertion,
 }
 
 impl Rejection {
@@ -33,6 +33,11 @@ impl Rejection {
             Self::CloseElement => "closing element",
             Self::CloseDocument => "closing document",
             Self::ScriptBudget => "script budget",
+            Self::Detached => "detached",
+            Self::Reparent => "reparent",
+            Self::Attribute => "attribute",
+            Self::CharacterData => "character-data",
+            Self::Insertion => "insertion",
         }
     }
 }
