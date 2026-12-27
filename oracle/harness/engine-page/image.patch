@@ -1,0 +1,42 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Bindings/Rust/src/html/shared_resource_request.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/html/shared_resource_request.rs
+@@ -17,3 +17,3 @@
+ use libcore_rust::anonymous_buffer::AnonymousBuffer;
+-use libimagedecoderclient_rust::client::{DecodeFailure, DecodedImage, share_encoded_data};
++use libimagedecoderclient_rust::client::{DecodeFailure, DecodedImage};
+ use libimagedecoderclient_rust::image::IntSize;
+@@ -318,3 +318,4 @@
+     /// Has a raster image decoded from the encoded data, which a still image keeps, so that it can be decoded again.
+-    fn decode_image(this: RequestRef, vm: &Vm, encoded_data: AnonymousBuffer, is_cors_cross_origin: bool) {
++    #[expect(dead_code, reason = "the local renderer receives complete frames without ImageDecoder IPC")]
++    fn decode_image(this: RequestRef, vm: &Vm, encoded_data: AnonymousBuffer, is_cors_cross_origin: bool) {
+         // SAFETY: The document is live.
+@@ -577,4 +578,14 @@
+ ) {
+-    let (vm, request) = lent(request);
+-    SharedResourceRequest::decode_image(request, vm, share_encoded_data(bytes.as_slice()), is_cors_cross_origin);
++    use crate::html::decoded_image_data::{decode_local_frame, local_bitmap};
++    let (_, request) = lent(request);
++    let root = CellRoot::new(request);
++    let image = decode_local_frame(bytes.as_slice());
++    libcore_rust::core_event_loop::CoreEventLoop::current().deferred_invoke_local(move || {
++        let vm = Vm::of_this_thread();
++        let request = root.cell();
++        match image {
++            Some(frame) => SharedResourceRequest::did_load(request, vm, local_bitmap(vm, frame), is_cors_cross_origin),
++            None => SharedResourceRequest::did_fail(request, vm),
++        }
++    });
+ }
+--- a/Libraries/LibWeb/Rust/src/html/bitmap_image.rs
++++ b/Libraries/LibWeb/Rust/src/html/bitmap_image.rs
+@@ -507,2 +507,3 @@
+-    let keeps_encoded_data =
+-        frame.is_none() || frame_is_reduced || natural_size_in_bytes >= MINIMUM_DISCARDABLE_FRAME_SIZE;
++    let keeps_encoded_data = frame.is_none()
++        || frame_is_reduced
++        || (encoded_data.size() != 0 && natural_size_in_bytes >= MINIMUM_DISCARDABLE_FRAME_SIZE);

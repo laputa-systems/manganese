@@ -560,14 +560,12 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `be19a34163ce1ff38940ec55af5bfcd546a3ba60`, and `SHADOWDRIVER_SOURCE` to the
+at the [recorded revision](vanadium.rev), and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
 ```sh
 export TMPDIR="$PWD/.work/tmp"
-test "$(git -C "$VANADIUM" rev-parse HEAD)" = be19a34163ce1ff38940ec55af5bfcd546a3ba60 || exit 1
-git -C "$VANADIUM" diff --exit-code HEAD -- tools/libweb-probe crates/web-protocol || exit 1
 export PROBE="$VANADIUM/tools/libweb-probe"
 export LADYBIRD_ROOT SHADOWDRIVER_SOURCE
 p=oracle/harness/engine-page
@@ -586,11 +584,16 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
 ```
+
+The static replay checks the Vanadium revision and requires clean
+protocol and facade sources, including untracked files. For local
+development with an unpublished Vanadium change, use `--static-dev`.
+That build reports its inputs and cannot qualify a pin.
 
 Both wrappers apply to every trial. The launcher needs a private leaf
 so the CPU reservation goes outside the memory admission for the runs.
@@ -708,7 +711,11 @@ Repeating with the static browser that trims block margins gave
 `no-js-jit` use `text-imports` and `view-extents` from
 [engine-js](../engine-js), then `listener-count` from the
 [Vanadium probe](https://github.com/laputa-systems/vanadium/tree/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe).
-After `suffix` use `caption`, `margin-trim` and `trim-layout`. Count
+After `suffix` use `caption`, `margin-trim` and `trim-layout`.
+Adding [the local image binding](image.patch) after `services`
+gave 25/25 and 21/25. The newer revision checks image opacity
+immediately after deciding whether to retain the source. Patch
+only that decision, so the check stays intact. Count
 only patches to Ladybird here. Check the separate source additions,
 generated files and host changes at build time.
 
@@ -820,7 +827,35 @@ requests in the server log. The [facade test](https://github.com/laputa-systems/
 requires zero published bytes for both full and viewport captures.
 It repeats serialization and both captures after removing the iframe
 or stylesheet and rejects a title read after close. This tests error handling.
-Subframes and network image decoding remain open.
+Subframes remain open.
+
+### Same-origin PNG files
+
+The static page uses the document's resource channel for images.
+The browser checks origin, method, path, a successful HTTP status
+and the `image/png` media type. The page receives a sealed binary
+attachment. Style sheets and scripts still require UTF-8.
+The [existing Rust decoder](png.rs) runs in the confined renderer.
+It accepts one noninterlaced, unmanaged frame up to 4 MiB encoded,
+8,192 pixels per side and 2,097,152 pixels total. It expands palettes
+and packed samples to 8-bit channels. Animated and ICC-tagged images
+remain unsupported. A local size-sealed file holds the straight RGBA
+pixels. LibCore needs a writable mapping, so the file stays inside
+the renderer. Files sent across the page socket keep the write seal.
+
+[The binding change](image.patch) queues the result with the live
+LibWeb request rooted. A complete frame with no retained source must
+stay available for repaint. The recording owns its image resources
+and the painter binds their IDs for one replay. There is no image
+worker or new renderer permission.
+
+Run `--case image` for a one-pixel red sample scaled to 96 by 96.
+Run `--case png` for a red and blue image and an indexed background.
+The two captures must match equivalent CSS boxes and survive hiding
+and showing the element. Bad bytes, a MIME mismatch and a missing
+file must leave the DOM usable but refuse partial screenshots, even
+after removing the element. The server log checks the exact requests.
+`--case incomplete` also checks a disallowed query with no image GET.
 
 ### Scripts at document start and on a timer
 
@@ -833,7 +868,7 @@ At commit, LibWeb runs each classic script on the empty document before
 the parser sees the first token. The browser owns the list of scripts
 to send on the next navigation. Late execution uses the live document.
 
-The static replay runs four host unit tests before linking. The
+The static replay runs seven host unit tests before linking. The
 script test fills the byte budget with characters that expand to
 1.5 MiB of UTF-8. It rejects another code unit, accepts empty scripts
 up to the count limit and checks that a failed decode spends no
@@ -1171,13 +1206,13 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 163,877,568 byte static PIE,
-SHA-256 `1fedb9f2d0ebdbb680eb84eab150bc7651fcb75459f206de53af501376158c3c`.
+On 2026-12-27 the build above produced a 163,906,056 byte static PIE,
+SHA-256 `5d4d310c144e218da3bc18bbb284b2d5da8f9fa0559f0f5f875a4426a6d2b3fa`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
 * All fifteen facade checks and the missing-table control passed. The
-  browser passed all twenty journey modes, including 19/19 local pages,
+  browser passed all 22 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1186,9 +1221,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,300 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,813,312 bytes charged and the whole trial at
-  164,913,152. Neither limit recorded an event during either crawl.
+  page used 95,844 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 140,513,280 bytes charged and the whole trial at
+  180,678,656. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1198,21 +1233,21 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,884 KiB under
+  page or network worker. Network virtual size was 132,888 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
 * Both profiles in the [web sample](#paired-web-sample) passed
-  127/134 required assertions and 8/12 CSS relations. The [first static
+  127/134 required assertions and 9/12 CSS relations. The [first static
   build](https://github.com/laputa-systems/manganese/tree/882a87c9/oracle/harness/engine-page#static-results)
   passed 113/134. All ten previously complete documents matched their
   earlier results. Both observers, abort, ranges, selection and shadow DOM
-  now complete. Custom elements, form directionality and a CSS background
-  case now report [unsupported](#child-navigation-and-css-images).
-  On an [earlier build](https://github.com/laputa-systems/manganese/tree/adde8d11/oracle/harness/engine-page#static-results)
-  a process trace identified all three as renderer assertions.
-  Against `7bf882a6` only these rows changed across both profiles.
-  All decoded frame hashes matched.
+  now complete. Custom elements and form directionality still report
+  [unsupported](#child-navigation-and-css-images). With
+  [indexed PNG](#same-origin-png-files) the fixed background image
+  matched its reference. A process trace on an
+  [earlier build](https://github.com/laputa-systems/manganese/tree/adde8d11/oracle/harness/engine-page#static-results)
+  identified all three as renderer assertions.
   The first two called the default navigation handler at
   [Page.cpp:2218](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWeb/Page/Page.cpp#L2218).
   The CSS image required a resource loader at
@@ -1222,15 +1257,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,053,901 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,044,749 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 55,035 bytes. Some of the largest inputs follow.
+contributed 57,096 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,271,095 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,234,044 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 362 | 3,204,771 |
+| LibWeb C++ | 362 | 3,195,827 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
@@ -1240,7 +1275,7 @@ contributed 55,035 bytes. Some of the largest inputs follow.
 | AK C++ | 39 | 400,581 |
 | LibWebCommon C++ | 75 | 374,057 |
 | LibUnicode C++ | 29 | 350,916 |
-| Compositor C++ | 12 | 180,382 |
+| Compositor C++ | 12 | 180,565 |
 | LibCore C++ | 31 | 240,677 |
 | LibGC C++ | 15 | 134,355 |
 
@@ -1468,8 +1503,9 @@ increase either score. The summary requires identical per-document
 results. A protocol or cleanup error stops the run without a summary.
 With neither selector, the script runs the original 30-document sample.
 
-On the static browser in [Static results](#static-results), both
-profiles agreed on these whole areas.
+Two profiles agreed on each of these whole areas across the static
+builds. CSS Box and CSS Backgrounds use the browser with image
+loading. The other rows retain their earlier measurements.
 
 | Area | Documents | Required passed | Observations |
 |---|---:|---:|---:|
@@ -1477,12 +1513,17 @@ profiles agreed on these whole areas.
 | dom/collections | 11 | 55/55 | 0 |
 | dom/lists | 5 | 188/188 | 1 |
 | dom/traversal | 17 | 1599/1607 | 0 |
-| css/css-box | 16 | 13/16 | 0 |
+| css/css-box | 16 | 16/16 | 0 |
+| css/css-backgrounds | 373 | 113/361 | 12 |
 | css/css-color | 241 | 219/229 | 12 |
 
-All thirteen captured CSS Box pairs met their relation. The three
-with replaced elements still report unsupported. Three unsupported cross-realm TreeWalker pages account
-for the eight outstanding traversal cases.
+The three CSS Box pairs with replaced elements required PNG images.
+Both profiles now meet all sixteen relations. In CSS Backgrounds
+both profiles met 113 relations, missed 33 and reported 227 pairs
+unsupported. Of those, 205 use vector background sizes. The PNG
+decoder does not provide SVG paint. Three unsupported cross-realm
+TreeWalker pages account for the eight outstanding
+traversal cases.
 
 At `f98f2160` the `dom/abort` renderer exited on `reason-constructor.html`.
 Event timing requested random bytes from OpenSSL after confinement

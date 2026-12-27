@@ -1,0 +1,119 @@
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -29 +29 @@
+-enum Kind { Document, Script, Style, Xhr }
++enum Kind { Document, Script, Style, Image, Xhr }
+@@ -40,3 +40,4 @@
+             Self::Document => MAX_HTML,
+-            Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
++            Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
++            Self::Image => 4 << 20,
+         }
+@@ -209,3 +210,3 @@
+     if matches!(head.response_code(), 204 | 205 | 206 | 300..=399)
+-        || (matches!(kind, Kind::Style | Kind::Script) && !(200..300).contains(&head.response_code())) {
++        || (matches!(kind, Kind::Style | Kind::Script | Kind::Image) && !(200..300).contains(&head.response_code())) {
+         return Err(io::Error::other("net::ERR_INVALID_RESPONSE"));
+@@ -220,3 +221,4 @@
+         Kind::Document => mime.eq_ignore_ascii_case(b"text/html"),
+-        Kind::Style => mime.eq_ignore_ascii_case(b"text/css"),
++        Kind::Style => mime.eq_ignore_ascii_case(b"text/css"),
++        Kind::Image => mime.eq_ignore_ascii_case(b"image/png"),
+         Kind::Script => mime.eq_ignore_ascii_case(b"text/javascript") || mime.eq_ignore_ascii_case(b"application/javascript"),
+@@ -259,3 +261,5 @@
+         if !http1::redirect::is_redirect_status(response.head.response_code()) {
+-            str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
++            if navigation.kind() != Kind::Image {
++                str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
++            }
+             source.accept(&fetch.document.session, &url, &response, navigation)?;
+@@ -314,3 +318,4 @@
+         web_protocol::Destination::ClassicScript => Kind::Script,
+-        web_protocol::Destination::Style => Kind::Style,
++        web_protocol::Destination::Style => Kind::Style,
++        web_protocol::Destination::Image => Kind::Image,
+     };
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -125,3 +125,4 @@
+             Kind::Script => "Script",
+-            Kind::Style => "Stylesheet",
++            Kind::Style => "Stylesheet",
++            Kind::Image => "Image",
+         }
+@@ -145,3 +146,3 @@
+             Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), "High"),
+-            Kind::Script | Kind::Style => (
++            Kind::Script | Kind::Style | Kind::Image => (
+                 format!(r#"{{"type":"parser","url":{}}}"#, string(document)),
+@@ -160,3 +161,3 @@
+                 Kind::Xhr => self.events.observe_resource(self.frame, self.loader, &self.request)?,
+-                Kind::Style | Kind::Script => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
++                Kind::Style | Kind::Script | Kind::Image => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
+             });
+--- a/crates/manganese/src/network/wire.rs
++++ b/crates/manganese/src/network/wire.rs
+@@ -80,3 +80,3 @@
+     for value in request.agent.overrides() { put(&mut data, value)?; }
+-    let code = match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4 };
++    let code = match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4, Kind::Image => 6 };
+     send(socket, turn, REQUEST_TAG | code, &data)
+@@ -115,3 +115,4 @@
+         3 => Kind::Style,
+-        4 => Kind::Xhr,
++        4 => Kind::Xhr,
++        6 => Kind::Image,
+         _ => return Err(invalid()),
+--- a/crates/manganese/src/network/h2.rs
++++ b/crates/manganese/src/network/h2.rs
+@@ -20,3 +20,3 @@
+         Kind::Document | Kind::Style => ("u=0, i", RequestPriority::Highest),
+-        Kind::Script | Kind::Xhr => ("u=1, i", RequestPriority::Medium),
++        Kind::Script | Kind::Image | Kind::Xhr => ("u=1, i", RequestPriority::Medium),
+     };
+--- a/crates/manganese/src/network/transport.rs
++++ b/crates/manganese/src/network/transport.rs
+@@ -51,3 +51,4 @@
+         Kind::Script | Kind::Xhr => "*/*",
+-        Kind::Style => "text/css,*/*;q=0.1",
++        Kind::Style => "text/css,*/*;q=0.1",
++        Kind::Image => "image/png",
+     });
+@@ -57,3 +58,4 @@
+             Kind::Xhr => ("same-origin", "cors", "empty"),
+-            Kind::Style => ("same-origin", "no-cors", "style"),
++            Kind::Style => ("same-origin", "no-cors", "style"),
++        Kind::Image => ("same-origin", "no-cors", "image"),
+             Kind::Script => ("same-origin", "no-cors", "script"),
+--- a/crates/manganese/src/resources.rs
++++ b/crates/manganese/src/resources.rs
+@@ -31,3 +31,4 @@
+     let allowed = match destination {
+-        Destination::Style => mime.matches("text", "css"),
++        Destination::Style => mime.matches("text", "css"),
++        Destination::Image => false,
+         Destination::ClassicScript => mime.matches("text", "javascript") || mime.matches("application", "javascript"),
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -26,2 +26,11 @@
+-fn seal(bytes: &[u8]) -> io::Result<File> {
++fn seal(bytes: &[u8]) -> io::Result<File> {
++    memory_file("manganese-page", bytes, SEALS)
++}
++
++pub(crate) fn image_pixels(bytes: &[u8]) -> io::Result<File> {
++    // LibCore maps this private buffer read/write. It never crosses the page socket.
++    memory_file("manganese-png", bytes, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)
++}
++
++fn memory_file(name: &str, bytes: &[u8], seals: SealFlags) -> io::Result<File> {
+     let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL;
+@@ -28,2 +37,2 @@
+-    let file = File::from(memfd_create("manganese-page", flags)?);
++    let file = File::from(memfd_create(name, flags)?);
+     // A new memfd is never in append mode. Use the filter's pwrite64
+@@ -36,3 +45,3 @@
+     }
+-    fcntl_add_seals(&file, SEALS)?;
++    fcntl_add_seals(&file, seals)?;
+     Ok(file)

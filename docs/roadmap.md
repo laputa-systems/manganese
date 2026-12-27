@@ -19,9 +19,10 @@ This is the single plan for this repository: all current and future work, and th
   Keep the Manganese host for the fleet build. A direct Ladybird
   fork with a CDP adapter now passes both shared ten-tab orders,
   profile restart and the ten-origin storage check. The staged
-  fork also painted the PNG and child frame that the embedded
-  host missed. It used eight executables, stopped at the original
-  crawler's process check and missed six protected web cases.
+  fork also painted a PNG and a child frame. The embedded
+  host has since matched the PNG. Child frames remain open.
+  The fork used eight executables, stopped at the original crawler's
+  process check and missed six protected web cases.
   Both hosts fit the 384 MiB trial group. Only Manganese applied
   the renderer budgets. Keep checking whole service boundaries
   and upstream updates before replacing native code.
@@ -53,23 +54,23 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,877,568 byte file with embedded fonts. All twenty browser journeys,
+  163,906,056 byte file with embedded fonts. All 22 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,813,312 charged
+  pending request passed. The pool peaked at 140,513,280 charged
   bytes during the crawl. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused both a new tab and a replacement with 32 MiB free in
   the pool. Both live tabs survived. Both operations worked again
   after restoring the limit. Concurrent growth remains subject to
   the hard caps. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
-  and eight of twelve CSS relations. The browser schedules another
+  and nine of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
   from Vanadium `2346f74`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `be19a341`. Its
+  the protocol and facade from Vanadium `31919673`. Its
   [style thread setting](../oracle/harness/engine-page/README.md#renderer-thread-count)
   keeps the renderer on one thread even with three or more CPUs.
   The Unicode journey passed at one, two, three, four and eight CPUs.
@@ -85,9 +86,12 @@ This is the single plan for this repository: all current and future work, and th
   diagnostics before and after that fix. Both LLVM and
   strict Forge passed 33 standalone tests in debug and release.
   Independent source review closed for one page per process at
-  `7bf882a6` with Vanadium `1562265`. The [child frame and image tests](../oracle/harness/engine-page/README.md#child-navigation-and-css-images)
-  now report three unsupported documents instead of losing the renderer.
-  No new passes. Keep both features open. A trusted click in the
+  `7bf882a6` with Vanadium `1562265`. [PNG files](../oracle/harness/engine-page/README.md#same-origin-png-files)
+  now load through the browser. A scaled image and an indexed CSS
+  background matched reference boxes. The fixed background case in
+  the web sample passed in both profiles. The [two documents with
+  child frames](../oracle/harness/engine-page/README.md#child-navigation-and-css-images)
+  remain unsupported. Keep general image loading open. A trusted click in the
   [tea order app](../oracle/harness/engine-page/README.md#concurrent-gets-and-a-persistent-order)
   started four transfers, canceled one and combined the other three.
   The receipt and pixels survived a restart. The host checks aborts
@@ -131,7 +135,7 @@ This is the single plan for this repository: all current and future work, and th
   still cross C++. Both traversals passed the same refusal and
   collection checks.
   In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
-  all 24 patches applied cleanly at the pin and 20 at Ladybird
+  all 25 patches applied cleanly at the pin and 21 at Ladybird
   `495196aa`, up from 15 of the first 18. Font serialization,
   render scheduling, token cleanup and column layout changed. Keep
   the current pin. The [shell loader](../oracle/harness/engine-js/README.md#text-modules)
@@ -182,8 +186,9 @@ This is the single plan for this repository: all current and future work, and th
   The [protected comparison](../oracle/harness/engine-page/README.md#protected-web-cases-in-the-browser)
   now passes all 178 pairs through CDP in both profiles. Correcting
   ActiveCaption took the browser from 172 to 173. [Trimming block margins](../oracle/harness/engine-page/README.md#trimming-block-margins)
-  closed the other five. CSS Box now passes 13/16 with three
-  unsupported replaced elements. CSS Color stayed at 219/229.
+  closed the other five. With the PNG loader, all three replaced
+  element pairs now match. CSS Box passes 16/16. CSS Color last
+  measured 219/229.
   Keep the independent engine's 178/178 as the floor for replacement.
 
 - **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
@@ -1284,7 +1289,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 437 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 3,578,828 bytes of text. It dominates the
+The last row accounts for 3,569,884 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

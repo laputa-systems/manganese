@@ -8,6 +8,10 @@ use web_protocol::{CookieFailure, Destination, FromPage, MAX_COOKIE, MAX_REFEREN
     StorageRequest, StorageResult, ToPage, Utf16};
 use super::packet;
 
+#[cfg(feature = "embedded")]
+#[path = "png.rs"]
+mod png;
+
 // The browser enforces these independently in packet.rs and web_page::MAX_PAGE_BYTES.
 const BYTES: usize = 64 << 20;
 const STORAGE_OPERATIONS: u32 = 16_384;
@@ -60,6 +64,8 @@ type Fetch = unsafe extern "C" fn(u32, *const u8, usize, *mut c_void, Sink) -> b
 unsafe extern "C" {
     unsafe fn lb_install_services(send: Option<Send>) -> bool;
     unsafe fn lb_install_resources(fetch: Fetch) -> bool;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_install_image_decoder(decode: unsafe extern "C" fn(*const u8, usize, *mut u32, *mut u32) -> i32) -> bool;
 }
 
 #[repr(i32)]
@@ -107,6 +113,11 @@ pub(super) fn install() -> io::Result<()> {
     if !unsafe { lb_install_services(Some(send)) && lb_install_resources(fetch) } {
         return Err(io::Error::other("service installation failed"));
     }
+    #[cfg(feature = "embedded")]
+    // SAFETY: the decoder outlives LibWeb and returns an owned renderer-local descriptor.
+    if !unsafe { lb_install_image_decoder(png::decode) } {
+        return Err(io::Error::other("image decoder installation failed"));
+    }
     Ok(())
 }
 
@@ -118,6 +129,8 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
     let destination = match kind {
         0 => Destination::Style,
         1 => Destination::ClassicScript,
+        #[cfg(feature = "embedded")]
+        2 => Destination::Image,
         _ => return false,
     };
     CURRENT.with(|slot| {

@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 from typing import NamedTuple
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
 import capture
@@ -51,6 +52,7 @@ class Case(StrEnum):
     KEYBOARD = 'keyboard'
     INSERT = 'insert'
     IMAGE = 'image'
+    PNG = 'png'
     CHILD = 'child'
     SILENT = 'silent'
     SOCKET = 'socket'
@@ -85,6 +87,23 @@ item.addEventListener('click', function(event) {
 ANSWER = 'available π'
 
 
+def striped_png(*, indexed: bool) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+
+    if indexed:
+        header = struct.pack('>IIBBBBB', 128, 96, 1, 3, 0, 0, 0)
+        palette = chunk(b'PLTE', b'\xff\0\0\0\0\xff')
+        red, blue = b'\0' * 17, b'\0' + b'\xff' * 16
+    else:
+        header = struct.pack('>IIBBBBB', 128, 96, 8, 6, 0, 0, 0)
+        palette = b''
+        red = b'\0' + b'\xff\0\0\xff' * 128
+        blue = b'\0' + b'\0\0\xff\xff' * 128
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + palette +
+            chunk(b'IDAT', zlib.compress(red * 48 + blue * 48)) + chunk(b'IEND', b''))
+
+
 @contextmanager
 def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
@@ -116,9 +135,20 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                     <span id=words>one two three four</span><div id=anchor></div>"""
             elif self.path == '/frame':
                 content, body = 'text/html', b"<!doctype html><iframe srcdoc='example'></iframe>"
+            elif self.path in ('/bad', '/wrong-type', '/missing', '/stripes'):
+                content = 'text/html'
+                body = (f'<!doctype html><style>body{{margin:0}}img{{display:block}}</style>'
+                        f'<img id=tile src="{self.path}.png">').encode()
+            elif self.path in ('/pattern', '/gone'):
+                content = 'text/html'
+                body = (f'<!doctype html><style>body{{margin:0}}#tile{{width:128px;height:96px;'
+                        f'background:url({self.path}.png) no-repeat}}</style><div id=tile></div>').encode()
+            elif self.path in ('/bad.png', '/wrong-type.png', '/missing.png', '/stripes.png', '/pattern.png'):
+                content = 'text/plain' if self.path == '/wrong-type.png' else 'image/png'
+                body = b'invalid' if self.path == '/bad.png' else striped_png(indexed=self.path == '/pattern.png')
             elif self.path == '/background':
                 content = 'text/html'
-                body = b"<!doctype html><style>body{background:url(/unavailable.png)}</style><p>Still here</p>"
+                body = b"<!doctype html><style>body{background:url(/unavailable.png?unsupported)}</style><p>Still here</p>"
             elif self.path == '/basket':
                 content = 'text/html'
                 body = b"""<!doctype html><title>Basket</title><script>
@@ -151,7 +181,7 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
             else:
                 self.send_error(404)
                 return
-            self.send_response(200)
+            self.send_response(404 if self.path == '/missing.png' else 200)
             self.send_header('Content-Type', f'{content}; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(body)))
@@ -287,11 +317,24 @@ def insert_text(client: capture.Cdp) -> None:
         client.send('Input.insertText', {'text': exact}, session=page)
         if text(client, page, 'keys.length+"|"+edits.length+"|"+field.value') != '0|5|é🌱' + exact:
             raise ValueError('insertion limit or event count changed')
-        text(client, page, "field.select(); 'selected'")
+        text(client, page, """window.observed=[];
+            for(const name of ['beforeinput','textInput','input'])field.addEventListener(name,e=>{
+                observed.push([e.type,e.data,e.cancelable,e.isTrusted]);
+            });
+            field.addEventListener('beforeinput',e=>e.preventDefault(),{once:true});
+            field.select(); 'selected'""")
         client.send('Input.insertText', {'text': ''}, session=page)
-        actual = json.loads(text(client, page, 'JSON.stringify([keys, edits.slice(5), field.value])'))
-        cleared = [[name, 'insertText', '', True] for name in ['beforeinput', 'input']]
-        if actual != [[], cleared, '']:
+        result = json.loads(text(client, page,
+            'JSON.stringify([observed,field.value,field.selectionStart,field.selectionEnd])'))
+        before = ['beforeinput', '', True, True]
+        selected = 'é🌱' + exact
+        if result != [[before], selected, 0, len(selected.encode('utf-16-le')) // 2]:
+            raise ValueError(f'canceled insertion changed the selection {result!r}')
+        client.send('Input.insertText', {'text': ''}, session=page)
+        actual = json.loads(text(client, page, 'JSON.stringify([keys, edits.slice(5), field.value, observed])'))
+        cleared = [[name, 'insertText', '', True] for name in ['beforeinput', 'beforeinput', 'input']]
+        sequence = [before, before, ['textInput', '', True, True], ['input', '', False, True]]
+        if actual != [[], cleared, '', sequence]:
             raise ValueError(f'unexpected selection replacement {actual!r}')
         print('trusted Unicode insertion, cancellation, selection and UTF-8 limits passed', flush=True)
 
@@ -878,6 +921,54 @@ def painted_resource(client: capture.Cdp, case: Case) -> None:
             print(f'{case} loaded and matched the red box {painted}', flush=True)
 
 
+def painted_stripes(client: capture.Cdp, page: str) -> None:
+    painted = screenshot(client, page)
+    text(client, page, "tile.style.visibility='hidden';'hidden'")
+    blank = screenshot(client, page)
+    text(client, page, "tile.style.visibility='visible';'shown'")
+    if painted == blank or screenshot(client, page) != painted:
+        raise ValueError('lost PNG on repaint')
+    text(client, page, """tile.outerHTML='<div style="width:128px;height:48px;background:red"></div>' +
+      '<div style="width:128px;height:48px;background:blue"></div>'; 'reference'""")
+    if screenshot(client, page) != painted:
+        raise ValueError('PNG rows do not match red and blue boxes')
+    print(f'painted stripes {painted}', flush=True)
+
+
+def network_png(client: capture.Cdp) -> None:
+    with application(ANSWER) as (menu, requests, _, _):
+        root = menu.removesuffix('/menu')
+        for path in ['/bad', '/wrong-type', '/missing', '/gone', '/stripes', '/pattern']:
+            with capture.visit(client, root + path) as page:
+                for expected in [path, path + '.png']:
+                    actual = requests.get(timeout=2)[0]
+                    if actual != expected:
+                        raise ValueError(f'expected {expected}, got {actual}')
+                if path not in ('/pattern', '/gone'):
+                    state = text(client, page, "[tile.complete,tile.naturalWidth,tile.naturalHeight].join()")
+                    expected = 'true,128,96' if path == '/stripes' else 'true,0,0'
+                    if state != expected:
+                        raise ValueError(f'image {path} reported {state}, expected {expected}')
+                if path in ('/stripes', '/pattern'):
+                    painted_stripes(client, page)
+                    continue
+                require_incomplete(client, page)
+                text(client, page, "tile.remove();'removed'")
+                require_incomplete(client, page)
+        if not requests.empty():
+            raise ValueError('unexpected image request or refetch')
+        print('PNG and CSS background dimensions, repaint, two colors, type, status and corrupt input passed', flush=True)
+
+
+def require_incomplete(client: capture.Cdp, page: str) -> None:
+    try:
+        screenshot(client, page)
+        raise ValueError('captured a partial frame without its image')
+    except CdpError as error:
+        if not error.unsupported_capture or error.cleanup_failed:
+            raise
+
+
 def incomplete(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, requests, _, _):
         root = menu.removesuffix('/menu')
@@ -889,12 +980,7 @@ def incomplete(client: capture.Cdp) -> None:
                 if error.cleanup_failed or error.kind != capture.NavigationFailure.UNSUPPORTED:
                     raise
         with capture.visit(client, root + '/background') as page:
-            try:
-                screenshot(client, page)
-                raise ValueError('captured a partial frame without its image')
-            except CdpError as error:
-                if not error.unsupported_capture or error.cleanup_failed:
-                    raise
+            require_incomplete(client, page)
             if text(client, page, 'document.body.innerText.trim()') != 'Still here':
                 raise ValueError('lost page after failed capture')
         with capture.visit(client, root + '/replacement') as page:
@@ -1218,6 +1304,8 @@ def run(browser: Path, case: Case) -> None:
                     print(url, 'opaque origin serialized as null', flush=True)
         elif case in (Case.IMAGE, Case.CHILD):
             painted_resource(client, case)
+        elif case is Case.PNG:
+            network_png(client)
         elif case is Case.INSERT:
             insert_text(client)
         elif case is Case.KEYBOARD:

@@ -11,13 +11,14 @@ fail() {
 case "$#:${1:-}" in
     0:) variant=pixels ;;
     1:--requests) variant=requests ;;
-    1:--static) variant=static ;;
+    1:--static|1:--static-dev) variant=static ;;
     1:-h|1:--help)
         echo 'With no arguments build local recording, replay, page services and single-thread collection.'
         echo 'Use --requests to build only the cookie site change.'
         echo 'Set LADYBIRD_ROOT to the system allocator pin, PROBE to tools/libweb-probe'
         echo 'and TMPDIR to an absolute checkout scratch directory. Shared outputs go in libweb-variant.'
         echo "Use --static with TMPDIR=$PWD/.work/tmp to link and test engine-static/page/manganese."
+        echo 'This checks the Vanadium pin and source. Use --static-dev to test local Vanadium changes.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;
@@ -46,6 +47,20 @@ if [ "$variant" != requests ]; then
     source=$(realpath "$probe/local.rs")
     navigation=$(realpath "$PROBE/navigation.rs")
     services=$(realpath "$PROBE/services.rs")
+fi
+if [ "$variant" = static ]; then
+    engine=$(git -C "$probe" rev-parse --show-toplevel)
+    test "$probe" = "$engine/tools/libweb-probe" || fail 'expected tools/libweb-probe under the Vanadium checkout'
+    revision=$(git -C "$engine" rev-parse HEAD)
+    changes=$(git -C "$engine" status --porcelain --untracked-files=all -- tools/libweb-probe crates/web-protocol)
+    expected=$(cat "$patches/vanadium.rev")
+    if [ "$1" = --static-dev ]; then
+        echo "Unqualified development build from Vanadium $revision" >&2
+        if [ -n "$changes" ]; then printf '%s\n' "$changes" >&2; fi
+    elif [ "$revision" != "$expected" ] || [ -n "$changes" ]; then
+        fail "expected clean Vanadium $expected for --static"
+    fi
+    export PROBE="$probe"
 fi
 pin=$(cat oracle/harness/wpt/ladybird.rev)
 cd -P "$LADYBIRD_ROOT"
@@ -121,6 +136,12 @@ if [ "$variant" = static ]; then
     mkdir -p "$root/${keys%/*}"
     cat "$keys" "$probe/keyboard.rs" >"$root/$keys"
     sha256sum "$probe/keyboard.rs"
+    images="$bindings/html"
+    cat "$images/decoded_image_data.rs" "$probe/local-image.rs" >"$root/$images/decoded_image_data.rs"
+    cp "$images/shared_resource_request.rs" "$root/$images/"
+    cp Libraries/LibWeb/Rust/src/html/bitmap_image.rs "$root/${keys%/*}/"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/image.patch"
+    sha256sum "$probe/local-image.rs" "$patches/image.patch"
     js=Libraries/LibJS/Rust/src
     for file in runtime/string_prototype.rs runtime/bound_function.rs runtime/data_view_prototype.rs \
         interpreter/slow_paths/mod.rs interpreter/vm.rs; do

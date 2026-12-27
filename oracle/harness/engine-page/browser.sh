@@ -15,6 +15,14 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/embedded.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scheduling.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/keyboard.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/target-budget.patch"
+set --
+mkdir -p "$wpt_stage/crates/manganese/src/network"
+for file in network.rs network/navigation.rs network/wire.rs network/h2.rs network/transport.rs resources.rs packet.rs; do
+    path="crates/manganese/src/$file"
+    cp "$path" "$wpt_stage/$path"
+    set -- "$@" --ro-bind "$wpt_stage/$path" "$PWD/$path"
+done
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/image-network.patch"
 child=crates/manganese/src/child.rs
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
@@ -39,7 +47,7 @@ jaq -e --from toml --to toml '
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"
 export ENGINE_POOL="$harness/pool.rs" PAGE_MAP="$wpt_stage/browser.map" PAGE_LINK="$wpt_stage/page.rsp"
-bwrap --die-with-parent --unshare-user --dev-bind / / \
+bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
     --ro-bind "$wpt_stage/crates/manganese/src/main.rs" "$PWD/crates/manganese/src/main.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/browser.rs" "$PWD/crates/manganese/src/browser.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/devtools.rs" "$PWD/crates/manganese/src/devtools.rs" \
