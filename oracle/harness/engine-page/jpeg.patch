@@ -1,0 +1,16 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Bindings/Rust/src/html/offscreen_canvas.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/html/offscreen_canvas.rs
+@@ -104 +104 @@
+-        .map(|quality| (quality * 100.0) as i32);
++        .map_or(92, |quality| (quality * 100.0).round() as i32);
+@@ -123,4 +123,4 @@
+             as_jpeg,
+-            jpeg_quality.is_some(),
+-            jpeg_quality.unwrap_or(0),
++            as_jpeg,
++            jpeg_quality,
+             (&raw mut receiver).cast(),

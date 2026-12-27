@@ -64,6 +64,11 @@ pub(super) unsafe extern "C" fn decode(data: *const u8, size: usize, width: *mut
     file.into_raw_fd()
 }
 
+pub(super) extern "C" fn blank(size: usize) -> i32 {
+    if size == 0 || size > MAX_PIXELS * 4 || !size.is_multiple_of(4) { return -1; }
+    super::packet::canvas_pixels(size).map_or(-1, IntoRawFd::into_raw_fd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +118,26 @@ mod tests {
         input.resize(MAX_INPUT + 1, 0);
         assert_eq!(unpack(&input, &mut w, &mut h), -1);
         assert_eq!((w, h), (1, 1));
+    }
+
+    #[test]
+    fn canvas_storage_is_empty_and_private() {
+        use std::os::unix::fs::FileExt;
+
+        for size in [0, 1, 7, MAX_PIXELS * 4 + 4, usize::MAX] {
+            assert_eq!(blank(size), -1);
+        }
+        let fd = blank(MAX_PIXELS * 4);
+        // SAFETY: blank returns one newly owned descriptor or -1.
+        let file = unsafe { private_pixels(fd, MAX_PIXELS * 4) };
+        let mut pixel = [255; 4];
+        for offset in [0, (MAX_PIXELS - 1) as u64 * 4] {
+            file.read_exact_at(&mut pixel, offset).unwrap();
+            assert_eq!(pixel, [0; 4]);
+            file.write_all_at(&[7; 4], offset).unwrap();
+            file.read_exact_at(&mut pixel, offset).unwrap();
+            assert_eq!(pixel, [7; 4]);
+        }
     }
 
     #[test]

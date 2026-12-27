@@ -53,6 +53,8 @@ class Case(StrEnum):
     INSERT = 'insert'
     IMAGE = 'image'
     PNG = 'png'
+    CANVAS = 'canvas'
+    JPEG = 'jpeg'
     CHILD = 'child'
     SILENT = 'silent'
     SOCKET = 'socket'
@@ -1036,6 +1038,93 @@ def painted_resource(client: capture.Cdp, case: Case) -> None:
             print(f'{case} loaded and matched the red box {painted}', flush=True)
 
 
+def canvas_jpeg(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        def compare(name: str, draw: str, normal: str, low: str, fraction: str, high: str) -> None:
+            actual = text(client, page, """
+                window.photo = document.createElement('canvas');
+                photo.width=23; photo.height=17;
+                window.pen=photo.getContext('2d');
+                """ + draw + "'ready'")
+            if actual != 'ready':
+                raise ValueError(f'failed to draw {name}')
+            for q, expected in [('undefined', normal), ('0', low), ('0.755', fraction), ('0.92', normal),
+                                ('1', high), ('4', normal)]:
+                url = text(client, page, f"photo.toDataURL('image/jpeg',{q})")
+                prefix, body = url.split(',', 1)
+                digest = hashlib.sha256(base64.b64decode(body, validate=True)).hexdigest()
+                if prefix != 'data:image/jpeg;base64' or digest != expected:
+                    raise ValueError(f'JPEG {name} at {q}: {prefix}, sha256 {digest}, expected {expected}')
+
+        compare('solid', "pen.fillStyle='#966a33';pen.fillRect(0,0,23,17);",
+                '5ba88f48fd20c95ec896d44de6f4b7a9c1e5aa5c853a2f67edd3d46c9a419a30',
+                '29f4ed05797411eed41e78b212abef3ca69fa89eca1592164ca700c94f86d2f5',
+                '85d51fdf3555689906e9ce70e40057cf15caed0ba85a700a7fa3de2d9647ab16',
+                'c8cfcb31c7b5256afeaec5c58a95205b3f2b60038d114e2793533adae0c47eb1')
+        compare('translucent', "pen.fillStyle='rgba(200,100,50,0.5)';pen.fillRect(0,0,23,17);",
+                'ba39f64ffa7e20154315499b0e32f5f1f4964b373cd129f414bedac1e1053592',
+                'c7902315be4a24f51e26b8c2bd9f3e2216c4c5038973d6820416060113e79b47',
+                '313c67e8457281b4d2cb3b16fc2eadd4f44ec35077196d940863a48e296a8aa7',
+                '61419913a0d74ae7612996b3c832eca8fc65fa4185fac4130b58c300013104ce')
+        compare('pattern', "pen.fillStyle='red';pen.fillRect(0,0,10,17);pen.fillStyle='blue';pen.fillRect(10,0,13,17);",
+                '6bfbbb6b9de33b267dc9246ffcf2570fbbb99c60c01ee3f3080d5ba8316bd31e',
+                '8e17d82787640d2486b5460ae212b673979e759b038934173b992bece1e8bbbb',
+                '928df2beacbb5bf2be7ffeb7a63c22a4b4e580cf50fcf58e23c1a0a22b3f2486',
+                'c13f112087da1d66ebe0cf6f1a76d36fa823ae84df2bb5984489ce85de617522')
+        print('all 18 JPEG exports matched Hydrogen r2 byte for byte', flush=True)
+
+
+def canvas_pixels(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        def check(source: str, expected: str) -> None:
+            actual = text(client, page, source)
+            if actual != expected:
+                raise ValueError(f'{source}: {actual!r}, expected {expected!r}')
+
+        check("""document.body.innerHTML='<canvas id=paper width=128 height=96 style="display:block"></canvas>';
+            document.body.style='background:white;margin:0';
+            window.paper=document.querySelector('canvas');
+            String(paper.toDataURL().startsWith('data:image/png;base64,'))""", 'true')
+        check("""window.brush=paper.getContext('2d');
+            window.sample=(x,y)=>brush.getImageData(x,y,1,1).data.join();
+            sample(1,1)""", '0,0,0,0')
+        empty = screenshot(client, page)
+        check("""brush.fillStyle='red'; brush.fillRect(0,0,128,96);
+            brush.save(); brush.translate(0,48); brush.beginPath();
+            brush.rect(0,0,128,48); brush.clip(); brush.fillStyle='blue';
+            brush.fillRect(0,-48,128,96); brush.restore();
+            sample(1,47)+'|'+sample(1,48)""", '255,0,0,255|0,0,255,255')
+        painted = screenshot(client, page)
+        if painted == empty:
+            raise ValueError('painted canvas was empty')
+        for mime, prefix in [('image/png', b'\x89PNG\r\n\x1a\n'), ('image/jpeg', b'\xff\xd8\xff')]:
+            encoded = text(client, page, f"paper.toDataURL('{mime}')")
+            kind, payload = encoded.split(',', 1)
+            data = base64.b64decode(payload, validate=True)
+            if kind != f'data:{mime};base64' or not data.startswith(prefix):
+                raise ValueError(f'missing {mime} export')
+            if mime == 'image/png' and struct.unpack_from('>II', data, 16) != (128, 96):
+                raise ValueError('wrong canvas export dimensions')
+            print(mime, len(data), hashlib.sha256(data).hexdigest(), flush=True)
+        check("""window.patch=brush.getImageData(2,64,1,1);brush.putImageData(patch,1,1);
+            sample(1,1)+'|'+sample(2,1)""", '0,0,255,255|255,0,0,255')
+        check("""window.other=new OffscreenCanvas(8,8);window.copy=other.getContext('2d');
+            copy.drawImage(paper,0,0);
+            copy.getImageData(1,1,2,1).data.join()""", '0,0,255,255,255,0,0,255')
+        check("""brush.clearRect(0,0,128,96); sample(1,1)+'|'+patch.data.join()""", '0,0,0,0|0,0,255,255')
+        if screenshot(client, page) != empty:
+            raise ValueError('clearRect did not clear visible pixels')
+        check("""brush.drawImage(other,0,0);sample(1,1)+'|'+sample(2,1)""", '0,0,255,255|255,0,0,255')
+        check("paper.width=128;sample(1,1)", '0,0,0,0')
+        if screenshot(client, page) != empty:
+            raise ValueError('canvas resize retained the old surface')
+        check("""paper.outerHTML='<div style="width:128px;height:48px;background:red"></div>' +
+            '<div style="width:128px;height:48px;background:blue"></div>'; 'reference'""", 'reference')
+        if screenshot(client, page) != painted:
+            raise ValueError('visible canvas differs from CSS boxes')
+        print('2D and offscreen canvas draw, read, export, clear and resize passed', flush=True)
+
+
 def painted_stripes(client: capture.Cdp, page: str) -> None:
     painted = screenshot(client, page)
     text(client, page, "tile.style.visibility='hidden';'hidden'")
@@ -1427,6 +1516,10 @@ def run(browser: Path, case: Case) -> None:
                     print(url, 'opaque origin serialized as null', flush=True)
         elif case in (Case.IMAGE, Case.CHILD):
             painted_resource(client, case)
+        elif case is Case.CANVAS:
+            canvas_pixels(client)
+        elif case is Case.JPEG:
+            canvas_jpeg(client)
         elif case is Case.PNG:
             network_png(client)
         elif case is Case.INSERT:

@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -610,8 +610,8 @@ before launching the browser in the empty root.
 ### What the link changes
 
 [Replay](replay.sh) builds the ports selected by [ports.jaq](ports.jaq)
-in scratch. The pinned vcpkg manifest supplies nine direct packages
-and 24 ports in all.
+in scratch. The pinned vcpkg manifest supplies eight direct packages
+and 22 ports in all.
 Build Skia with FreeType, HarfBuzz and ICU. Omit Vulkan and Fontconfig.
 Keep the donor's generated C++ headers and style sheets. [The archive
 build](archives.sh) regenerates the Rust bindings and recompiles the
@@ -731,7 +731,8 @@ Repeating with the static browser that trims block margins gave
 [Vanadium probe](https://github.com/laputa-systems/vanadium/tree/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe).
 After `suffix` use `caption`, `margin-trim` and `trim-layout`.
 Adding [the local image binding](image.patch) after `services`
-gave 25/25 and 21/25. The newer revision checks image opacity
+gave 25/25 and 21/25. Adding `canvas` and `jpeg` after `image`
+gave 27/27 and 23/27. The newer revision checks image opacity
 immediately after deciding whether to retain the source. Patch
 only that decision, so the check stays intact. Count
 only patches to Ladybird here. Check the separate source additions,
@@ -831,6 +832,39 @@ that socket. Only the final HTTP callback reaches the listener.
 This checks refusal and continued page service. WebSocket transport
 remains unsupported. Removing six native inputs reduced the static
 file by 613,144 bytes. The linked shell was byte-identical.
+
+### Software canvas and JPEG export
+
+The [canvas adapter](canvas.patch) gives LibWeb's recording code a
+local transport. [Vanadium](https://github.com/laputa-systems/vanadium/tree/ff0be386b83ed58e42629be017cfba5658fdd81b/tools/libweb-probe#canvas-replay)
+replays the drawing commands on the page thread and keeps a weak
+reference to each live surface for display list playback. Readback
+uses a new zeroed, fixed-size, non-executable pixel file. Keep these
+writable surfaces in the renderer. The browser accepts only sealed
+frames. The GPU service and compositor thread remain absent.
+
+Run `--case canvas` for a blank export, translated and clipped drawing,
+readback, putImageData, an OffscreenCanvas copy, clear and resize.
+The visible drawing must match CSS boxes. A previously copied image
+must survive a clear of the original. The direct host and Hydrogen
+also passed this journey.
+
+The donor's JPEG encoder differed from Hydrogen r2 on every export
+in `--case jpeg`. The static link now uses [the existing Rust encoder](jpeg.rs)
+and the sRGB profile from `jpeg-encode`. The renderer supplies
+premultiplied BGRA, so applying alpha again would darken translucent
+pixels. [The binding](jpeg.patch) uses quality 92 when no valid
+quality is supplied. Round valid fractions to the nearest percent.
+Only quality 100 uses 4:4:4 sampling. Solid, translucent and patterned
+23 by 17 canvases matched Hydrogen byte for byte with each of six
+quality arguments. The check hashes the JPEG bytes after base64 decoding,
+including metadata. It does not cover general image decoding.
+
+[The link check](measure.sh) requires `libimg_jpeg` and refuses the
+native JPEG archive and writer. The previous archive contributed
+73 objects with 322,246 bytes of text. The Rust library contributed
+two with 23,597 bytes of text. These counts exclude common dependencies.
+
 
 ### Child navigation and CSS images
 
@@ -1033,7 +1067,7 @@ opaque document still has none.
 
 ### Same-document history
 
-Before scripts run, the [static page](https://github.com/laputa-systems/vanadium/tree/26beb93dbf8f68b0977eb8ca87457c3d55a28219/tools/libweb-probe#same-document-history)
+Before scripts run, the [static page](https://github.com/laputa-systems/vanadium/tree/ff0be386b83ed58e42629be017cfba5658fdd81b/tools/libweb-probe#same-document-history)
 gives the document its current session entry. LibWeb had treated the
 first fragment change as an operation on the initial blank document.
 Run `--case history` for a fragment link followed by `replaceState`
@@ -1251,17 +1285,17 @@ Archive membership does not identify the language or prove a capability
 is available. The report excludes data, symbols and debug information.
 The map must retain the facade, LibGC, LibJS and LibWasm Engine.
 Text from the control JS engine, either JIT, Fontconfig, Vulkan,
-libpsl, libidn2 or libunistring fails the build.
+libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 163,889,648 byte static PIE,
-SHA-256 `13074027fe99b58b6ffd672575241a4a681cc5c9dec690add2f60767c50a112e`.
+On 2026-12-27 the build above produced a 163,511,736 byte static PIE,
+SHA-256 `8d2db60556d5742f189ab6bec3dba117f9923c1e49bfe9587447298bdc7ddb9a`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
-* All fifteen facade checks and the missing-table control passed. The
-  browser passed all 24 journey modes, including 19/19 local pages,
+* All sixteen facade checks and the missing-table control passed. The
+  browser passed all 26 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1270,11 +1304,11 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 101,252 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 123,084,800 bytes charged and the whole trial at
-  158,265,344. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,359,808 renderer bytes.
-  On the preceding build one passive crawl failed on admission with
+  page used 99,596 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,982,400 bytes charged and the whole trial at
+  158,330,880. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,707,968 renderer bytes.
+  On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
   bytes. No huge-page counter was collected on the failed run.
@@ -1289,7 +1323,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,884 KiB under
+  page or network worker. Network virtual size was 132,512 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1313,14 +1347,14 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,048,871 bytes
+Of 961 C++ inputs reported by Ninja, 712 contributed 6,047,168 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 58,256 bytes. Some of the largest inputs follow.
+contributed 61,917 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,215,235 |
-| Skia | 615 | 4,358,805 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,234,736 |
+| Skia | 615 | 4,359,252 |
 | LibWeb C++ | 362 | 3,199,949 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
@@ -1331,7 +1365,7 @@ contributed 58,256 bytes. Some of the largest inputs follow.
 | AK C++ | 39 | 400,581 |
 | LibWebCommon C++ | 75 | 374,057 |
 | LibUnicode C++ | 29 | 350,916 |
-| Compositor C++ | 12 | 180,565 |
+| Compositor C++ | 12 | 181,008 |
 | LibCore C++ | 31 | 240,677 |
 | LibGC C++ | 15 | 134,355 |
 

@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,889,648 byte file with embedded fonts. All 24 browser journeys,
+  163,511,736 byte file with embedded fonts. All 26 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 123,084,800 charged
-  bytes and at 122,359,808 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,982,400 charged
+  bytes and at 122,707,968 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `26beb93d`.
+  the protocol and facade from Vanadium `ff0be386`.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also
   lays out and reparents 2,048 siblings and reports source errors
@@ -87,7 +87,7 @@ This is the single plan for this repository: all current and future work, and th
   The product pin stays
   at `5db8c4a1`. Removing the [camera and WebRTC clients](../oracle/harness/engine-page/README.md#camera-and-webrtc-clients)
   cut 315,112 bytes. Dropping [unused compositor and media paths](../oracle/harness/engine-page/README.md#unused-compositor-and-media-paths)
-  saved another 497,032. The link still needs 713 Ladybird C++ objects,
+  saved another 497,032. The link still needs 712 Ladybird C++ objects,
   four facade objects and native libraries beyond the shipping allowance.
   Keep it experimental. The [collector review](../oracle/harness/engine-page/README.md#collector-and-page-lifetime)
   found a weak token retained by LibJS. The fix passed the page
@@ -101,7 +101,12 @@ This is the single plan for this repository: all current and future work, and th
   background matched reference boxes. The fixed background case in
   the web sample passed in both profiles. The [two documents with
   child frames](../oracle/harness/engine-page/README.md#child-navigation-and-css-images)
-  remain unsupported. Keep general image loading open. A trusted click in the
+  remain unsupported.
+  [Software canvas](../oracle/harness/engine-page/README.md#software-canvas-and-jpeg-export)
+  matched the CSS reference and all 18 Hydrogen JPEG files. The
+  static link replaced the native JPEG writer and codec with the
+  existing Rust encoder. Keep general image loading open.
+  A trusted click in the
   [tea order app](../oracle/harness/engine-page/README.md#concurrent-gets-and-a-persistent-order)
   started four transfers, canceled one and combined the other three.
   The receipt and pixels survived a restart. The host checks aborts
@@ -145,7 +150,7 @@ This is the single plan for this repository: all current and future work, and th
   still cross C++. Both traversals passed the same refusal and
   collection checks.
   In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
-  all 25 patches applied cleanly at the pin and 21 at Ladybird
+  all 27 patches applied cleanly at the pin and 23 at Ladybird
   `495196aa`, up from 15 of the first 18. Font serialization,
   render scheduling, token cleanup and column layout changed. Keep
   the current pin. The [shell loader](../oracle/harness/engine-js/README.md#text-modules)
@@ -1308,7 +1313,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Order | Ladybird C++ objects in the link | First proof required |
 |---|---:|---|
 | Host services | 80 | Camera, WebRTC and RequestServer clients removed. Trace the remaining request handle, IPC, HTTP and Fetch users. Keep web Fetch semantics and browser mediation. Require cancellation, cookies and restart to survive with the donor transport gone. |
-| Rendering and text | 73 | Use the existing software path without a compositor service. Check the recorded operations against the Rust painter before replacing Skia. Compare the existing shaping and raster stack on the same fonts before removing FreeType and HarfBuzz. Include Unicode and codecs. |
+| Rendering and text | 72 | Use the existing software path without a compositor service. Check the recorded operations against the Rust painter before replacing Skia. Compare the existing shaping and raster stack on the same fonts before removing FreeType and HarfBuzz. Include Unicode and codecs. |
 | Media | 25 | Separate audio and media dispatch from the pinned decoder exceptions. Test the kept streams through the browser. |
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 437 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |

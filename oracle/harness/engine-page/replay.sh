@@ -119,6 +119,10 @@ if [ "$variant" != requests ]; then
     mkdir -p "$root/$paint"
     patch -s --batch --forward -F0 -o "$root/$paint/recording_slot.rs" "$paint/recording_slot.rs" <"$patches/record.patch"
     cat "$paint/rasterize.rs" "$source" >"$root/$paint/rasterize.rs"
+    commands=Libraries/LibCompositing/Rust/src/display_list/canvas_2d_replay.rs
+    mkdir -p "$root/${commands%/*}"
+    cat "$commands" "$probe/canvas-surfaces.rs" >"$root/$commands"
+    sha256sum "$probe/canvas-surfaces.rs"
     scripts=Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs
     mkdir -p "$root/${scripts%/*}"
     cat "$scripts" "$navigation" >"$root/$scripts"
@@ -142,6 +146,18 @@ if [ "$variant" = static ]; then
     cp Libraries/LibWeb/Rust/src/html/bitmap_image.rs "$root/${keys%/*}/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/image.patch"
     sha256sum "$probe/local-image.rs" "$patches/image.patch"
+    canvas="$bindings/canvas_2d"
+    surface=Services/Compositor/Rust/src/surfaces/painting_surface.rs
+    mkdir -p "$root/$canvas" "$root/${surface%/*}"
+    cat "$surface" "$probe/canvas-register.rs" >"$root/$surface"
+    cat "$canvas/host.rs" "$probe/canvas-transport.rs" >"$root/$canvas/host.rs"
+    cp "$canvas/canvas.rs" "$canvas/context.rs" "$root/$canvas/"
+    cp "$images/canvas_bitmap.rs" "$root/$images/"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/canvas.patch"
+    sha256sum "$probe/canvas-register.rs" "$probe/canvas-transport.rs" "$patches/canvas.patch"
+    cp "$images/offscreen_canvas.rs" "$root/$images/"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/jpeg.patch"
+    sha256sum "$patches/jpeg.patch"
     js=Libraries/LibJS/Rust/src
     for file in runtime/string_prototype.rs runtime/bound_function.rs runtime/data_view_prototype.rs \
         interpreter/slow_paths/mod.rs interpreter/vm.rs; do

@@ -12,6 +12,10 @@ use super::packet;
 #[path = "png.rs"]
 mod png;
 
+#[cfg(feature = "embedded")]
+#[path = "jpeg.rs"]
+mod jpeg;
+
 // The browser enforces these independently in packet.rs and web_page::MAX_PAGE_BYTES.
 const BYTES: usize = 64 << 20;
 const STORAGE_OPERATIONS: u32 = 16_384;
@@ -65,7 +69,14 @@ unsafe extern "C" {
     unsafe fn lb_install_services(send: Option<Send>) -> bool;
     unsafe fn lb_install_resources(fetch: Fetch) -> bool;
     #[cfg(feature = "embedded")]
-    unsafe fn lb_install_image_decoder(decode: unsafe extern "C" fn(*const u8, usize, *mut u32, *mut u32) -> i32) -> bool;
+    unsafe fn lb_install_canvas(
+        blank: extern "C" fn(usize) -> i32,
+        encode: unsafe extern "C" fn(*const u8, u32, u32, u8, *mut c_void, Sink) -> bool,
+    ) -> bool;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_install_image_decoder(
+        decode: unsafe extern "C" fn(*const u8, usize, *mut u32, *mut u32) -> i32,
+    ) -> bool;
 }
 
 #[repr(i32)]
@@ -114,9 +125,9 @@ pub(super) fn install() -> io::Result<()> {
         return Err(io::Error::other("service installation failed"));
     }
     #[cfg(feature = "embedded")]
-    // SAFETY: the decoder outlives LibWeb and returns an owned renderer-local descriptor.
-    if !unsafe { lb_install_image_decoder(png::decode) } {
-        return Err(io::Error::other("image decoder installation failed"));
+    // SAFETY: The callbacks outlive LibWeb. No pixel or stream pointer escapes a callback.
+    if !unsafe { lb_install_image_decoder(png::decode) && lb_install_canvas(png::blank, jpeg::encode) } {
+        return Err(io::Error::other("image codec installation failed"));
     }
     Ok(())
 }

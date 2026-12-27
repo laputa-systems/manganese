@@ -37,6 +37,7 @@ cat "$wpt_stage/engine.json" >>"$wpt_stage/inputs.json"
 jaq -se --to toml '
     select(length == 3 and .[2].features."local-page" == ["pixels", "requests"]) |
     (.[1] | del(.dependencies."js-engine", .dependencies."font-match", .dependencies."web-font") |
+        .dependencies."img-jpeg" = {path: "../../vendor/img/codecs/jpeg"} |
         .dependencies.rand_chacha = "=0.3.1") +
         {features: (.[2].features + {embedded:["local-page"]})}' \
     "$wpt_stage/inputs.json" >"$wpt_stage/Cargo.toml"
@@ -44,7 +45,7 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["rand_chacha 0.3.1"]
+            .dependencies += ["img-jpeg","rand_chacha 0.3.1"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"

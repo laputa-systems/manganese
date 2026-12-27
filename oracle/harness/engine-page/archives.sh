@@ -94,6 +94,7 @@ test "$test_count" -eq 23 || { echo 'unexpected LibGC test inputs' >&2; exit 1; 
     while IFS= read -r object; do
         case "$object" in
             Tests/*|Libraries/LibTest/*) echo "test in page link: $object" >&2; exit 1 ;;
+            */LibGfx.dir/ImageFormats/JPEGWriter.cpp.o) continue ;;
             */LibRequests/*/Request.cpp.o) ;;
             */LibRequests/*|*/RequestServer/*) continue ;;
             */LibCamera/*|*/WebRTCClient/*|*/MediaCapture/CameraVideoSource.cpp.o) continue ;;
