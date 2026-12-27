@@ -44,6 +44,12 @@ def interrupt_probe() -> None:
 
 
 class LinuxJobTest(unittest.TestCase):
+    def test_job_preserves_failure_in_a_conditional(self):
+        result = subprocess.run(
+            ['sh', '-ec', '. "$1"; run_job sh -c "exit 71" || exit "$?"; echo unexpected', 'owner', ROOT / 'linux/jobs.sh'],
+            capture_output=True, text=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (71, ''), result.stderr)
+
     def test_interruption_stops_the_job_group_before_removing_staging(self):
         child = """
             trap 'test -d "$stage" && echo stopped; wait; exit 0' TERM

@@ -54,6 +54,8 @@ trap 'wpt_interrupt TERM' TERM
 run_job() {
     setsid "$@" <&8 8<&- &
     wpt_job=$!
-    wait "$wpt_job"
+    wpt_status=0
+    wait "$wpt_job" || wpt_status=$?
     wpt_job=
+    return "$wpt_status"
 } 8<&0

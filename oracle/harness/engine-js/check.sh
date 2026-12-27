@@ -4,8 +4,9 @@ set -eu
 : "${TMPDIR:?set TMPDIR to the checkout scratch directory}"
 test "$(hostname)" = threadripper
 test -x "$TMPDIR/engine-js"
-work=$(mktemp -d "$TMPDIR/libjs-test.XXXXXXXX")
-trap 'rm -f "$work"/*.js "$work/out" "$work/error" && rmdir "$work"' EXIT
+. oracle/harness/wpt/linux/jobs.sh
+wpt_stage=$(mktemp -d "$TMPDIR/libjs-test.XXXXXXXX")
+work=$wpt_stage
 export LIBJS_JIT=off LIBWASM_JIT=off
 
 expect() {
@@ -14,7 +15,7 @@ expect() {
     stderr=$3
     shift 3
     status=0
-    timeout -k 1 10 "$TMPDIR/engine-js" "$@" >"$work/out" 2>"$work/error" || status=$?
+    run_job timeout -k 1 10 "$TMPDIR/engine-js" "$@" >"$work/out" 2>"$work/error" || status=$?
     result=$(cat "$work/out")
     error=$(cat "$work/error")
     if [ "$status" != "$code" ] || [ "$result" != "$stdout" ]; then
