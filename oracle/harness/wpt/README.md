@@ -44,12 +44,19 @@ agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- make web T="-
 ```
 
 The second command still exits unsuccessfully for incomplete coverage.
-Inspect the control lines before interpreting a score. At release,
-also run the following in the same checkout and environment.
+Inspect the control lines before interpreting a score. To qualify the
+browser's web surface, use a clean Vanadium checkout at the revision
+locked by Manganese. From the Manganese root, run
 
 ```sh
-agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- make qualify-web
+export TMPDIR="$PWD/.work/tmp"
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- make native-qualify-web
 ```
+
+This runs the local browser contracts first. The engine checkout
+defaults to `../vanadium`. Set `VANADIUM_ROOT` to a pinned worktree
+when Vanadium has moved on. The command checks the engine revision
+and working tree before and after Vanadium's `make qualify-web`.
 
 Qualification rejects any open area unit or missing contract. It
 reruns all Hydrogen and standard cases in the verified exports,

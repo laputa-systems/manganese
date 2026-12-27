@@ -894,8 +894,10 @@ An event constructor or an isolated paint test cannot establish that.
   Every Hydrogen and standard case in the pinned targets is applicable.
   The owning unit must pass every such case in its areas. A missing
   harness, failed control or unsupported operation keeps the area open.
-  At R1, run [`make qualify-web`](https://github.com/laputa-systems/vanadium/blob/8c4ab60b1a0358e1121b2ebd6ac44b4f1c16a004/docs/page-shell.md#grading-a-page).
-  It requires a reviewed contract in each area, every responsible unit
+  At R1, run [`make native-qualify-web`](../oracle/harness/wpt/README.md#what-gates-the-native-build).
+  After local browser contracts it checks the locked engine revision
+  and runs [`make qualify-web`](https://github.com/laputa-systems/vanadium/blob/8c4ab60b1a0358e1121b2ebd6ac44b4f1c16a004/docs/page-shell.md#grading-a-page).
+  This requires a reviewed contract in each area, every responsible unit
   in the landing ledger and a fresh pass of all applicable cases.
 - **Progress.** Count each area in Vanadium's ownership table once.
   Report the number with every applicable case passing and the mean

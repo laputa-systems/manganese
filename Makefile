@@ -26,6 +26,10 @@ native native-test native-release:
 native-contracts native-compare: native
 	sh oracle/harness/wpt/linux/compare.sh $@
 
+.PHONY: native-qualify-web
+native-qualify-web: native-contracts
+	sh oracle/harness/wpt/linux/qualify.sh
+
 .PHONY: test
 test: check
 
