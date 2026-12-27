@@ -2,7 +2,6 @@
 """Drive the pinned Ladybird host over a private WebDriver session."""
 
 import argparse
-import ctypes
 from contextlib import ExitStack
 from hashlib import sha256
 from http.client import HTTPException
@@ -17,7 +16,8 @@ HERE = Path(__file__).resolve().parent
 WPT = HERE.parent / 'wpt'
 sys.path.insert(0, str(WPT))
 import capture
-from driver import reap, session
+from children_linux import adopt_descendants, reap
+from driver import session
 from runtime import replacements
 
 
@@ -94,7 +94,8 @@ interrupt cleanup. Restart with a fresh test profile. The adapter
 waits up to 30 seconds for a client to connect or reconnect.
 
 {capture.FOOTER}""")
-    inputs = [Path(__file__), HERE / 'driver.py', HERE / 'runtime.py', HERE / 'HostInspection.h', WPT / 'ladybird.rev']
+    inputs = [Path(__file__), HERE / 'children_linux.py', HERE / 'driver.py', HERE / 'runtime.py',
+              HERE / 'HostInspection.h', WPT / 'ladybird.rev']
     for pattern in ('*.sh', '*.rs', '*.patch', '*.jaq'):
         inputs.extend(sorted(HERE.glob(pattern)))
     version = sha256(b''.join(path.read_bytes() for path in inputs)).hexdigest()[:12]
@@ -128,13 +129,7 @@ waits up to 30 seconds for a client to connect or reconnect.
         if scratch not in profile.parents:
             parser.error('expected private test profile under TMPDIR')
         profile.mkdir(mode=0o700, exist_ok=True)
-        # Bubblewrap can exit before its PID namespace's init. Keep that
-        # child here until reaped, even when the caller is itself PID 1.
-        pr_set_child_subreaper = 36
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code))
+        adopt_descendants()
         try:
             run(source, profile, bridge)
         except BaseException:

@@ -4,41 +4,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException
 import json
-import os
-from pathlib import Path
 import select
-import signal
 import subprocess
 import sys
-import time
 from urllib.parse import quote
-
-
-def reap() -> None:
-    deadline = time.monotonic() + 3
-    forced = False
-    while True:
-        try:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
-        except ChildProcessError:
-            if forced:
-                raise TimeoutError('driver descendants required SIGKILL') from None
-            return
-        if pid:
-            continue
-        now = time.monotonic()
-        if now >= deadline:
-            if forced:
-                raise TimeoutError('driver descendants did not exit after SIGKILL')
-            forced = True
-            deadline = now + 3
-        if forced:
-            for child in Path('/proc/thread-self/children').read_text().split():
-                try:
-                    os.kill(int(child), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        time.sleep(0.01)
 
 
 def request(port: int, method: str, path: str, body: dict | None = None) -> object:
