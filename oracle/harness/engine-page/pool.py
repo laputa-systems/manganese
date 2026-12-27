@@ -1,6 +1,7 @@
 """Check the experimental renderer pool with the real crawler and an isolated allocation failure."""
 from contextlib import ExitStack
 from enum import StrEnum
+from http.client import HTTPConnection
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -223,6 +224,11 @@ def admission(pages: Path, host: Path, linkage: Linkage) -> None:
         workers = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
         if len(workers) != 2:
             raise ValueError('expected two live renderer groups')
+        if linkage is Linkage.STATIC:
+            for pid in workers.values():
+                status = (Path('/proc') / str(pid) / 'status').read_text()
+                if not re.search(r'^THP_enabled:\s+0$', status, re.MULTILINE):
+                    raise ValueError('renderer permits transparent huge pages')
         before = counters(pages / 'memory.events')
         original = value(limit)
         cap = value(pages / 'memory.current') + 32 * MIB
@@ -235,10 +241,18 @@ def admission(pages: Path, host: Path, linkage: Linkage) -> None:
                 try:
                     client.send('Target.createTarget', destination)
                 except CdpError as error:
-                    if error.error != {'code': -32000, 'message': 'Navigation consumer unavailable'}:
+                    if error.error != {'code': -32000, 'message': 'net::ERR_INSUFFICIENT_RESOURCES'}:
                         raise
                 else:
                     raise ValueError('acknowledged a tab before confirming its renderer budget')
+                connection = HTTPConnection(*client.socket.connection.getpeername()[:2], timeout=3)
+                try:
+                    connection.request('PUT', '/json/new?about:blank')
+                    response = connection.getresponse()
+                    if response.status != 503 or response.read() != b'net::ERR_INSUFFICIENT_RESOURCES':
+                        raise ValueError('HTTP target creation failed to report the full renderer pool')
+                finally:
+                    connection.close()
                 if client.send('Target.getTargets') != targets:
                     raise ValueError('refused tab changed the target list')
             reply = client.send('Page.navigate', destination, session=session)

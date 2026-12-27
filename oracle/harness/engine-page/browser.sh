@@ -9,8 +9,10 @@ harness=$PWD/oracle/harness/engine-page
 mkdir -p "$TMPDIR/target" "$out/host"
 inspector=crates/manganese/src/devtools/inspector.rs
 endpoint=crates/devtools-endpoint/src/endpoint.rs
+handler=crates/devtools-endpoint/src/handler.rs
+cdp=crates/devtools-endpoint/src/cdp.rs
 mkdir -p "$wpt_stage/crates/manganese/src/devtools" "$wpt_stage/scripts" "$wpt_stage/${endpoint%/*}"
-for file in "$endpoint" "$inspector" crates/manganese/src/main.rs crates/manganese/src/browser.rs crates/manganese/src/devtools.rs scripts/native; do cp "$file" "$wpt_stage/$file"; done
+for file in "$endpoint" "$handler" "$cdp" "$inspector" crates/manganese/src/main.rs crates/manganese/src/browser.rs crates/manganese/src/devtools.rs scripts/native; do cp "$file" "$wpt_stage/$file"; done
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/embedded.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scheduling.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/keyboard.patch"
@@ -52,6 +54,7 @@ bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
     --ro-bind "$wpt_stage/crates/manganese/src/browser.rs" "$PWD/crates/manganese/src/browser.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/devtools.rs" "$PWD/crates/manganese/src/devtools.rs" \
     --ro-bind "$wpt_stage/$endpoint" "$PWD/$endpoint" \
+    --ro-bind "$wpt_stage/$handler" "$PWD/$handler" --ro-bind "$wpt_stage/$cdp" "$PWD/$cdp" \
     --ro-bind "$wpt_stage/$inspector" "$PWD/$inspector" \
     --ro-bind "$wpt_stage/url.rs" "$PWD/crates/url/src/lib.rs" \
     --ro-bind "$wpt_stage/workspace.toml" "$PWD/Cargo.toml" \

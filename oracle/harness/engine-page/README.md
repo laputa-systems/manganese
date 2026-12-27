@@ -527,12 +527,18 @@ of free capacity, one full leaf budget. The [static endpoint](target-budget.patc
 also checks before acknowledging a new local target. The launch check
 still runs after queueing. These reads reserve no memory. Concurrent
 growth can still exhaust the pool. The kernel caps remain in force.
+Reject an empty pool budget, a cap above 256 MiB or any swap
+allowance. Before engine startup the static renderer opts out of
+transparent huge pages for its own address space. Sparse writes can
+otherwise charge entire huge pages. The test checks `THP_enabled` on
+each live renderer. It leaves the host's memory policy alone.
 
 With two active documents the test lowered the pool limit to the
 current charge plus 32 MiB. The old browser acknowledged a new tab
 and separately began a replacement. In the static trial the new
-target now fails with CDP error `-32000`. Navigation to a replacement
-returns `net::ERR_INSUFFICIENT_RESOURCES`. The target list, renderer
+target now fails with CDP error `-32000` or HTTP 503 for
+`PUT /json/new`. Both paths and replacement navigation report
+`net::ERR_INSUFFICIENT_RESOURCES`. The target list, renderer
 PIDs, page marker and sibling title survived. Both operations
 succeeded once the test restored the budget. The pool recorded no
 limit event during this test. [The pressure checks](pool.py) still
@@ -1249,8 +1255,8 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 163,902,248 byte static PIE,
-SHA-256 `da2fdb1af238e12e920909ee0e58bc1d1e534aebd57acebfde9cf9341ad98318`.
+On 2026-12-27 the build above produced a 163,889,648 byte static PIE,
+SHA-256 `13074027fe99b58b6ffd672575241a4a681cc5c9dec690add2f60767c50a112e`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -1264,14 +1270,16 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 165,052 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 209,793,024 bytes charged and the whole trial at
-  245,489,664. Neither limit recorded an event during either crawl
-  in that run. One earlier passive crawl failed on admission with
-  `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Two
-  further trials completed both orders with renderer peaks of
-  122,249,216 and 122,585,088 bytes. Keep admission failure visible
-  when comparing builds. A single successful run cannot set a budget.
+  page used 101,252 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 123,084,800 bytes charged and the whole trial at
+  158,265,344. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,359,808 renderer bytes.
+  On the preceding build one passive crawl failed on admission with
+  `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
+  successful trials spanned 122,249,216 to 209,793,024 renderer
+  bytes. No huge-page counter was collected on the failed run.
+  The opt-out removes one source of variation. The cause of that
+  refusal remains open.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1281,7 +1289,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,892 KiB under
+  page or network worker. Network virtual size was 132,884 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

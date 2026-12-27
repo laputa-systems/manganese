@@ -3,6 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const POOL_LIMIT: u64 = 256 * 1024 * 1024;
 const PAGE_LIMIT: u64 = 64 * 1024 * 1024;
 
 pub(super) struct Charge(PathBuf);
@@ -22,15 +23,21 @@ impl Charge {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, field.to_owned()))
         };
         let limit = read("memory.max")?;
-        if read("memory.swap.max")? != 0 || limit.saturating_sub(read("memory.current")?) < PAGE_LIMIT {
-            return Err(io::Error::other("net::ERR_INSUFFICIENT_RESOURCES"));
+        if limit == 0 || limit > POOL_LIMIT || read("memory.swap.max")? != 0 {
+            return Err(invalid());
+        }
+        if limit.saturating_sub(read("memory.current")?) < PAGE_LIMIT {
+            return Err(io::ErrorKind::OutOfMemory.into());
         }
         Ok(parent)
     }
 
     pub(super) fn reserve() -> io::Result<(Self, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let parent = Self::available_pool()?;
+        let parent = Self::available_pool().map_err(|error| match error.kind() {
+            io::ErrorKind::OutOfMemory => io::Error::new(error.kind(), "net::ERR_INSUFFICIENT_RESOURCES"),
+            _ => error,
+        })?;
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!("page-{}-{serial}", std::process::id()));
         fs::create_dir(&path)?;

@@ -2,7 +2,7 @@
 +++ b/child.rs
 @@ -18,1 +18,5 @@
 +mod pool { include!(env!("ENGINE_POOL")); }
-+pub(crate) fn can_open_page() -> bool { pool::Charge::available_pool().is_ok() }
++pub(crate) fn check_new_page() -> io::Result<()> { pool::Charge::available_pool().map(drop) }
 +
  pub struct Worker {
 +    _charge: Option<pool::Charge>,

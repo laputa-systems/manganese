@@ -104,6 +104,8 @@ extern "C" fn manganese_page_out_of_stack() -> ! {
 
 pub(crate) fn run() -> io::Result<()> {
     let socket = child::channel()?;
+    #[cfg(feature = "embedded")]
+    rustix::thread::disable_transparent_huge_pages(true)?;
     #[cfg(feature = "live")]
     let host = live::Host::initialize()?;
     let bytes = web_protocol::MAX_DOM.max(4 * web_protocol::MAX_PIXELS);

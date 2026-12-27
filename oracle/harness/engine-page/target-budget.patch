@@ -5,38 +5,32 @@
  }
 
 -enum PageHost { Network, Native }
-+enum PageHost { Network, Native(fn() -> bool) }
++enum PageHost { Network, Native(fn() -> io::Result<()>) }
 
  pub(crate) struct NavigationSender {
      host: PageHost,
-@@ -187,13 +187,20 @@
+@@ -187,7 +187,14 @@
  }
 
  impl NavigationSender {
 -    pub(crate) fn native(&self) -> bool { matches!(self.host, PageHost::Native) }
 +    pub(crate) fn native(&self) -> bool { matches!(self.host, PageHost::Native(_)) }
++
++    pub(crate) fn check_new_page(&self) -> io::Result<()> {
++        match self.host {
++            PageHost::Native(check) => check(),
++            PageHost::Network => Ok(()),
++        }
++    }
 
      pub(crate) fn needs_navigation(&self, url: &str) -> bool {
          self.native() || url.starts_with("http://") || url.starts_with("https://")
-     }
-
-     pub(crate) fn try_send(&self, mut command: PageCommand) -> bool {
-+        if let PageHost::Native(can_open) = self.host
-+            && let PageCommand::Navigate(navigation) = &command
-+            && matches!(navigation.reply.as_ref(), Some(NavigationReply::Local { .. }))
-+            && !can_open()
-+        {
-+            return false;
-+        }
-         if self.queued.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-             (count < NAVIGATION_CAPACITY).then_some(count + 1)
-         }).is_err() { return false; }
 @@ -999,9 +1006,9 @@
      /// # Errors
      /// Rejects non-loopback addresses and propagates listener and thread creation errors.
      pub fn start_browser_with_local_pages(
 -        address: SocketAddr, config: Config, registry: Registry,
-+        address: SocketAddr, config: Config, registry: Registry, can_open: fn() -> bool,
++        address: SocketAddr, config: Config, registry: Registry, can_open: fn() -> io::Result<()>,
      ) -> io::Result<(Self, NavigationReceiver)> {
 -        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, PageHost::Native)
 +        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, PageHost::Native(can_open))
@@ -50,7 +44,120 @@
      let initial = Target::new(&RandomIds.target_id(), TargetKind::Page, BLANK, BLANK);
      let registry = Registry::new(Box::new(RandomIds), None, vec![initial]);
 -    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry)?;
-+    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::can_open_page)?;
++    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::check_new_page)?;
      let browser = Browser {
          network: crate::network::Session::new(), storage: storage.clone(),
          requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -1,4 +1,5 @@
+ use std::collections::{HashMap, VecDeque};
++use std::io;
+ use std::net::SocketAddr;
+ use std::path::PathBuf;
+ use std::sync::Arc;
+@@ -29,6 +30,18 @@
+ use crate::url::target_url;
+
+ const PAGE_PREFIX: &[u8] = b"/devtools/page/";
++#[derive(Clone, Copy)]
++pub(crate) enum TargetError { Full, Unavailable }
++
++impl TargetError {
++    pub(crate) fn message(self) -> &'static str {
++        match self {
++            Self::Full => "net::ERR_INSUFFICIENT_RESOURCES",
++            Self::Unavailable => "Navigation consumer unavailable",
++        }
++    }
++}
++
+ const BROWSER_PREFIX: &str = "/devtools/browser";
+ const JSON_TYPE: &str = "application/json; charset=UTF-8";
+ const UNSAFE_HOST: &[u8] = b"Host header is specified and is not an IP address or localhost.";
+@@ -585,8 +598,8 @@
+         let url = target_url(&lossy(first));
+         let mut registry = self.registry();
+         let target = registry.create(&url);
+-        if !self.admit_target(&mut registry, &target) {
+-            return json_response(503, None, b"Navigation consumer unavailable");
++        if let Err(error) = self.admit_target(&mut registry, &target) {
++            return json_response(503, None, error.message().as_bytes());
+         }
+         drop(registry);
+         self.auto_created(&target);
+@@ -597,19 +610,26 @@
+         let mut registry = self.registry();
+         let pages: Vec<_> = registry.targets().iter().filter(|target| target.kind == crate::registry::TargetKind::Page).cloned().collect();
+         for target in pages {
+-            if !self.admit_target(&mut registry, &target) { return false; }
++            if self.admit_target(&mut registry, &target).is_err() { return false; }
+         }
+         true
+     }
+
+-    fn admit_target(&self, registry: &mut Registry, target: &Target) -> bool {
++    fn admit_target(&self, registry: &mut Registry, target: &Target) -> Result<(), TargetError> {
+         if let Some(sender) = &self.navigation
+             && sender.needs_navigation(&target.url)
+         {
++            if let Err(error) = sender.check_new_page() {
++                registry.close(&target.id);
++                return Err(match error.kind() {
++                    io::ErrorKind::OutOfMemory => TargetError::Full,
++                    _ => TargetError::Unavailable,
++                });
++            }
+             let reply = if sender.native() {
+                 let (commands, input) = smol::channel::bounded(crate::endpoint::RENDERER_CAPACITY);
+                 let commands = Arc::new(commands);
+-                let Some(page) = registry.get_mut(&target.id) else { return false; };
++                let page = registry.get_mut(&target.id).ok_or(TargetError::Unavailable)?;
+                 page.lifecycle.start(&commands);
+                 NavigationReply::Local { commands, input }
+             } else { NavigationReply::Initial };
+@@ -620,11 +640,11 @@
+                 registry: Arc::downgrade(&self.registry), admission: None };
+             if !sender.try_send(PageCommand::Navigate(command)) {
+                 registry.close(&target.id);
+-                return false;
++                return Err(TargetError::Unavailable);
+             }
+         }
+         registry.publish_created(target);
+-        true
++        Ok(())
+     }
+
+     fn activate_or_close(&self, activate: bool, target_id: &[u8]) -> Response {
+@@ -706,11 +726,12 @@
+         let mut answer = crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, attached, current_target);
+         let created = registry.targets().get(count).cloned();
+         let created = created.filter(|target| {
+-            if self.admit_target(&mut registry, target) { true } else {
++            if let Err(error) = self.admit_target(&mut registry, target) {
+                 let id = crate::cdp::create_target_call_id(message).expect("a created target has a command id");
+-                answer.reply = crate::cdp::navigation_error(id);
+-                false
++                answer.reply = crate::cdp::target_error(id, error);
++                return false;
+             }
++            true
+         });
+         let removed = closed.filter(|id| registry.get(id).is_none());
+         drop(registry);
+--- a/crates/devtools-endpoint/src/cdp.rs
++++ b/crates/devtools-endpoint/src/cdp.rs
+@@ -755,7 +755,11 @@
+ }
+
+ pub(crate) fn navigation_error(id: i32) -> Vec<u8> {
+-    Reply::error(Some(id), -32000, "Navigation consumer unavailable").serialize()
++    target_error(id, crate::handler::TargetError::Unavailable)
++}
++
++pub(crate) fn target_error(id: i32, error: crate::handler::TargetError) -> Vec<u8> {
++    Reply::error(Some(id), -32000, error.message()).serialize()
+ }
+
+ pub(crate) fn navigation_result(id: i32, result: &crate::endpoint::NavigationResult) -> Vec<u8> {
