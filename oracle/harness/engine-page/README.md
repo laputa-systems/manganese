@@ -993,8 +993,8 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,565,736 byte static PIE,
-SHA-256 `27f70feaa1b23e0db8a1e9dc519b63bf130e3cbe1b17e26b2e7a36508e966363`.
+On 2026-12-27 the build above produced a 165,567,712 byte static PIE,
+SHA-256 `c2a9f42ef4a1c127500f50da2a67532dc72d8e38a7abd3429e68a16ddef78872`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -1007,9 +1007,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 101,228 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 130,461,696 bytes charged and the whole trial at
-  165,433,344. Neither limit recorded an event during either crawl.
+  page used 97,588 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 129,204,224 bytes charged and the whole trial at
+  168,722,432. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1019,7 +1019,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,000 KiB under
+  page or network worker. Network virtual size was 134,004 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1049,7 +1049,7 @@ contributed 55,777 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,502,780 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,504,694 |
 | Skia | 615 | 4,358,805 |
 | LibWeb C++ | 365 | 3,712,749 |
 | OpenSSL crypto | 858 | 3,461,957 |
@@ -1184,15 +1184,16 @@ from the same Cargo invocation as the page. To compare it with the
 set `DONOR="$page/engine-js"` before entering the pinned grader's
 subshell. Export `MANGANESE_PAGE_TABLES=1`, `LIBGC_MARKER_THREADS=1`,
 `LIBGC_PRIMITIVE_STORAGE_CAGE_GIB=16`, `LIBJS_JIT=off` and
-`LIBWASM_JIT=off`. Run `grade 5 "$DONOR" page`. Compare the control,
-`reduced.log` and `page.log` with [compare.sh](../engine-js/compare.sh)
-and compare the lines starting with `test262/` for exact diagnostics.
+`LIBWASM_JIT=off`. Run `grade 2 "$DONOR" text` and `grade 4 "$DONOR" repeat-text`. Use the
+[comparison for this loader](../engine-js/README.md#text-modules).
 
 Both before and after the weak-token change, the shell linked with
 the page inputs passed the same 92,983 of 93,004 cases. It preserved
 all 28,349 control passes. The 21 failures had byte-identical
 diagnostics. The shell repeated that result after removing the
-Wasm compiler. This covers the shell, including its own module
+Wasm compiler. Adding [text imports](../engine-js/README.md#text-modules)
+raised the count to 92,990 on two runs. The 14 remaining cases
+exercise DataView. This covers the shell, including its own module
 loader. Browser execution and web conformance have separate checks.
 
 ## Paired web sample

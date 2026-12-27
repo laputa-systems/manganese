@@ -1,6 +1,7 @@
 # LibJS against Vanadium's JavaScript corpus
 
-At [Ladybird 1f8ec02](../wpt/ladybird.rev), the interpreter passed
+The [text module loader](#text-modules) raised the result to 92,990.
+At [Ladybird 1f8ec02](../wpt/ladybird.rev), the original interpreter passed
 92,983 of the 93,004 admitted cases. Keep this result separate from
 the browser and Vanadium's protected pass ledger.
 
@@ -204,3 +205,35 @@ before changing directories. After grading the control, run
 `static.log` and `reduced.log` to [compare.sh](compare.sh).
 Compare the lines beginning with `test262/` in both static logs
 and the dynamic donor log using `cmp` for the exact diagnostics.
+
+## Text modules
+
+The [static page build](../engine-page/README.md#static-browser)
+now applies [this patch](text-imports.patch) to the shared VM.
+The shell's file loader constructs a synthetic text module from
+the source. Its cache distinguishes the requested type as well as
+the resolved filename. An entry script may import its own source as
+text. A repeated import of the same type returns the same namespace.
+The browser supplies its own loading hooks. This gives pages no
+access to the shell's file loader.
+
+[Controls](check.sh) load one path as JavaScript and text, another
+as JSON and text, and a throwing script only as text. They also check
+invalid JSON and an unknown module type. The unmodified loader failed
+the mixed import. The new loader passed these controls and all seven
+previously failing text imports. Two runs passed 92,990 of 93,004.
+The remaining 14 failures matched the previous DataView IDs and
+modes. Every control pass survived.
+
+Use the static browser instructions to build and check the shell.
+In the [grader subshell](#reproduce-on-threadripper) use the
+[page environment](../engine-page/README.md#collector-and-page-lifetime)
+and run `grade 2 "$DONOR" text` then `grade 4 "$DONOR" repeat-text`.
+Use the original static `reduced.log` as the baseline.
+
+```sh
+out="$VANADIUM/.work/tmp"
+agent-admit --memory-max 256M --wait 30m -- cpu-slot run --cpus 1 -- \
+    sh oracle/harness/engine-js/compare.sh --text-modules \
+    "$out/control.log" "$out/reduced.log" "$out/text.log" "$out/repeat-text.log"
+```

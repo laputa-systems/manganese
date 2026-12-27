@@ -1,0 +1,106 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See LICENSE.ladybird.
+
+--- a/Libraries/LibJS/Rust/src/interpreter/vm.rs
++++ b/Libraries/LibJS/Rust/src/interpreter/vm.rs
+@@ -93,7 +93,7 @@
+ use crate::runtime::shape::{ConstructShapeCache, PrototypeTransitionCache};
+ use crate::runtime::source_text_module::SourceTextModule;
+ use crate::runtime::symbol::{self, GlobalSymbolRegistry, Symbol, enumerate_well_known_symbols};
+-use crate::runtime::synthetic_module::parse_json_module;
++use crate::runtime::synthetic_module::{create_text_module, parse_json_module};
+ use crate::source_code::SourceCode;
+ use crate::source_range::SourceRange;
+ use crate::utf16::Utf16View;
+@@ -3134,7 +3134,7 @@
+         import_meta
+     }
+
+-    fn get_stored_module(&self, filename: &str) -> Option<Gc<Module>> {
++    fn get_stored_module(&self, filename: &str, module_type: &str) -> Option<Gc<Module>> {
+         // Note the spec says:
+         // If this operation is called multiple times with the same (referrer, specifier) pair and it performs
+         // FinishLoadingImportedModule(referrer, specifier, payload, result) where result is a normal completion,
+@@ -3149,18 +3149,18 @@
+             .stored_modules
+             .borrow()
+             .iter()
+-            .find(|stored_module| stored_module.filename == filename)
++            .find(|stored_module| stored_module.filename == filename && stored_module.module_type == module_type)
+             .map(|stored_module| stored_module.module)
+     }
+
+-    fn store_module(&self, referrer: ImportedModuleReferrer, filename: String, module: Gc<Module>) {
++    fn store_module(&self, referrer: ImportedModuleReferrer, filename: String, module_type: String, module: Gc<Module>) {
+         self.loaded_modules()
+             .stored_modules
+             .borrow_mut(self)
+             .push(StoredModule {
+                 referrer,
+                 filename,
+-                module_type: String::new(),
++                module_type,
+                 module,
+                 has_once_started_linking: true,
+             });
+@@ -3170,11 +3170,12 @@
+         let filename = module.filename().to_string();
+         if !filename.is_empty() {
+             let absolute_filename = resolve_module_filename(&lexical_path::absolute_path(".", &filename), "");
+-            if self.get_stored_module(&absolute_filename).is_none() {
++            if self.get_stored_module(&absolute_filename, "").is_none() {
+                 // Register the entry module before loading dependencies so self-imports resolve to this Module Record.
+                 self.store_module(
+                     ImportedModuleReferrer::CyclicModule(module),
+                     absolute_filename,
++                    String::new(),
+                     module.upcast(),
+                 );
+             }
+@@ -3251,8 +3252,16 @@
+             .attributes()
+             .iter()
+             .find(|attribute| Utf16View::of_string(&attribute.key).to_utf8() == "type")
+-            .map(|attribute| Utf16View::of_string(&attribute.value).to_utf8())
+-            .unwrap_or_default();
++            .map(|attribute| Utf16View::of_string(&attribute.value).to_utf8());
++        let module_type = match module_type {
++            None => String::new(),
++            Some(value) if matches!(value.as_str(), "json" | "text") => value,
++            Some(_) => {
++                let error = vm.throw_completion_with_message(ErrorKind::TypeError, "Unsupported module type".to_string());
++                finish_loading_imported_module(vm, referrer, module_request, payload, error);
++                return;
++            }
++        };
+
+         let base_filename = match referrer {
+             ImportedModuleReferrer::Realm(_) => {
+@@ -3271,7 +3280,7 @@
+         let filename = lexical_path::absolute_path(&lexical_path::dirname(&base_filename), &module_specifier);
+         let filename = resolve_module_filename(&filename, &module_type);
+
+-        if let Some(loaded_module) = vm.get_stored_module(&filename) {
++        if let Some(loaded_module) = vm.get_stored_module(&filename, &module_type) {
+             finish_loading_imported_module(vm, referrer, module_request, payload, Ok(loaded_module));
+             return;
+         }
+@@ -3309,6 +3318,8 @@
+         // must either be the Completion Record returned by an invocation of ParseJSONModule or a throw completion.
+         let module: ThrowCompletionOr<Gc<Module>> = if module_type == "json" {
+             parse_json_module(vm, realm, Utf16View::Utf16(&source), filename).map(Gc::upcast)
++        } else if module_type == "text" {
++            Ok(create_text_module(vm, realm, Utf16View::Utf16(&source), filename).upcast())
+         } else {
+             // Note: We treat all files as module, so if a script does not have exports it just runs it.
+             let source_code = SourceCode::create(Utf16String::from_utf8(&filename), Utf16String::from_utf16(&source));
+@@ -3319,7 +3330,7 @@
+         };
+
+         if let Ok(module) = module {
+-            vm.store_module(referrer, module.filename().to_string(), module);
++            vm.store_module(referrer, module.filename().to_string(), module_type, module);
+         }
+
+         finish_loading_imported_module(vm, referrer, module_request, payload, module);

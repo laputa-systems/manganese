@@ -33,9 +33,9 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,565,736 byte file with embedded fonts. All seventeen browser journeys,
+  165,567,712 byte file with embedded fonts. All seventeen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 130,461,696 charged
+  pending request passed. The pool peaked at 129,204,224 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
@@ -93,8 +93,11 @@ This is the single plan for this repository: all current and future work, and th
   In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
   15 of 18 patches applied cleanly at Ladybird `495196aa`. Font
   serialization, render scheduling and token cleanup changed. Keep
-  the current pin. Check the shell loader's text imports against the
-  21 failures before taking on a new dependency graph.
+  the current pin. The [shell loader](../oracle/harness/engine-js/README.md#text-modules)
+  now distinguishes JavaScript, JSON and text at the same path.
+  Both runs passed 92,990 of 93,004 cases. All seven text imports
+  passed. Compare the remaining 14 DataView cases with the pinned
+  V8 and the published standard.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 

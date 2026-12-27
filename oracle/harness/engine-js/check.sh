@@ -67,4 +67,31 @@ expect 1 '' 'engine-js: module did not settle' --module=pending.js --script=last
 expect 1 '' 'engine-js: missing.js:' --script=missing.js
 expect 2 '' 'usage:' --other
 LIBJS_JIT='' expect 1 '' 'engine-js: set LIBJS_JIT=off' --script=last.js
+if [ "$#" -eq 1 ]; then
+    test "$1" = --text-modules || exit 2
+    printf '%s' 'globalThis.executed = (globalThis.executed || 0) + 1; export default 17;' >dual.js
+    printf '%s' '{"answer":"π"}' >dual.json
+    printf '%s' 'throw new Error("must stay text");' >raw.js
+    cat >mixed.js <<'EOF'
+import number from './dual.js';
+import source from './dual.js' with { type: 'text' };
+import raw from './raw.js' with { type: 'text' };
+import message from './dual.json' with { type: 'text' };
+import parsed from './dual.json' with { type: 'json' };
+import * as self from './mixed.js' with { type: 'text' };
+const again = await import('./mixed.js', { with: { type: 'text' } });
+const script = await import('./dual.js');
+const data = await import('./dual.json', { with: { type: 'json' } });
+print([number, executed, script.default, source.startsWith('globalThis.'), raw.startsWith('throw ')].join(' '));
+print([message, parsed.answer, data.default === parsed, self.default.startsWith('import '), self === again].join(' '));
+EOF
+    expect 0 '17 1 17 true true
+{"answer":"π"} π true true true' '' --module="$work/mixed.js"
+    printf '%s' "import invalid from './raw.js' with {type:'json'};" >invalid.js
+    expect 1 '' 'vsh: uncaught resolution SyntaxError:' --module="$work/invalid.js"
+    printf '%s' "import './raw.js' with {type:'unknown'};" >unknown.js
+    expect 1 '' 'vsh: uncaught resolution TypeError:' --module="$work/unknown.js"
+elif [ "$#" -ne 0 ]; then
+    exit 2
+fi
 echo 'LibJS shell controls passed'

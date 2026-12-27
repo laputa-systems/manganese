@@ -25,7 +25,7 @@ kache "$rustc" --crate-name engine_js "$@" -C "link-arg=-Wl,-Map=$dir/js.map" -o
 require_static_pie "$shell" "$dir"
 check_js_map "$dir/js.map" 0
 export MANGANESE_PAGE_TABLES=1 LIBGC_MARKER_THREADS=1 LIBGC_PRIMITIVE_STORAGE_CAGE_GIB=16
-TMPDIR="$dir" unshare -Urnp --mount-proc --kill-child prlimit --core=0:0 -- sh oracle/harness/engine-js/check.sh
+TMPDIR="$dir" unshare -Urnp --mount-proc --kill-child prlimit --core=0:0 -- sh oracle/harness/engine-js/check.sh --text-modules
 mv "$dir/js.map" "$dest/js.map"
 mv "$shell" "$dest/engine-js"
 sha256sum "$dest/engine-js"
