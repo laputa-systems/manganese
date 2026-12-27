@@ -691,6 +691,26 @@ method, audio, media stream, Web Audio, Media Source and decoding
 capability bindings. This does not establish playback, recording,
 worker execution or hardware access.
 
+### Unused compositor and media paths
+
+The [static build](archives.sh) recompiles five more [translation
+units](objects.jaq) with separate function and data sections. The
+linker can then discard unused callers. It no longer needs the
+compositor web content client, either render clock endpoint, the
+input trace codecs or MediaCapture's MediaStream. [The link check](measure.sh)
+rejects live text from any of these five inputs.
+
+Two smaller selections failed to link. Using the original RenderClock
+object kept endpoint references. Using the original HTMLCanvasElement
+kept a reference to `MediaStream::create`. The compositor web content
+server endpoint still has callers. Keep synchronous software playback
+and the remaining compositor code together for now.
+
+Against `bdb9d170` the whole browser shrank by 497,032 bytes.
+The number of live Ladybird C++ objects fell from 722 to 717 and
+their text shrank by 164,815 bytes. All 60 web sample rows matched,
+including decoded frame comparisons. This change retires no web API.
+
 ### Request clients
 
 The [static patch](request-client.patch) removes the page's clients
@@ -1079,8 +1099,8 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,673,752 byte static PIE,
-SHA-256 `b878967b82c8cf1aef0270528bd124d8e985855ac219bca605d8874a8c56d858`.
+On 2026-12-27 the build above produced a 165,176,720 byte static PIE,
+SHA-256 `7e1760307ddb75b3cf6fc359d83545896509daa180a384ee93fb171d435630a3`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -1094,9 +1114,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,356 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,735,488 bytes charged and the whole trial at
-  164,675,584. Neither limit recorded an event during either crawl.
+  page used 99,280 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,153,856 bytes charged and the whole trial at
+  158,978,048. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1106,7 +1126,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,100 KiB under
+  page or network worker. Network virtual size was 133,800 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1130,25 +1150,25 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 722 contributed 6,686,686 bytes
+Of 961 C++ inputs reported by Ninja, 717 contributed 6,521,871 bytes
 of text across 20 Ladybird components. Four additional facade objects
 contributed 55,003 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,584,966 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,569,003 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 365 | 3,712,384 |
+| LibWeb C++ | 364 | 3,670,692 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
 | FreeType | 29 | 551,034 |
 | LibFetch C++ | 52 | 548,252 |
 | GNU C++ library | 88 | 402,401 |
-| AK C++ | 39 | 400,888 |
-| LibWebCommon C++ | 78 | 376,298 |
+| AK C++ | 39 | 400,581 |
+| LibWebCommon C++ | 77 | 374,831 |
 | LibUnicode C++ | 29 | 350,916 |
-| Compositor C++ | 15 | 303,006 |
+| Compositor C++ | 12 | 181,657 |
 | LibCore C++ | 31 | 240,677 |
 | LibGC C++ | 15 | 134,355 |
 

@@ -33,9 +33,9 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,673,752 byte file with embedded fonts. All eighteen browser journeys,
+  165,176,720 byte file with embedded fonts. All eighteen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,735,488 charged
+  pending request passed. The pool peaked at 124,153,856 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
@@ -46,7 +46,8 @@ This is the single plan for this repository: all current and future work, and th
   same page. The private build uses both
   the protocol and facade from that revision. The product pin stays
   at `5db8c4a1`. Removing the [camera and WebRTC clients](../oracle/harness/engine-page/README.md#camera-and-webrtc-clients)
-  cut 315,112 bytes. The link still needs 722 Ladybird C++ objects,
+  cut 315,112 bytes. Dropping [unused compositor and media paths](../oracle/harness/engine-page/README.md#unused-compositor-and-media-paths)
+  saved another 497,032. The link still needs 717 Ladybird C++ objects,
   four facade objects and native libraries beyond the shipping allowance.
   Keep it experimental. The [collector review](../oracle/harness/engine-page/README.md#collector-and-page-lifetime)
   found a weak token retained by LibJS. The fix passed the page
@@ -1243,12 +1244,12 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Order | Ladybird C++ objects in the link | First proof required |
 |---|---:|---|
 | Host services | 80 | Camera, WebRTC and RequestServer clients removed. Trace the remaining request handle, IPC, HTTP and Fetch users. Keep web Fetch semantics and browser mediation. Require cancellation, cookies and restart to survive with the donor transport gone. |
-| Rendering and text | 76 | Use the existing software path without a compositor service. Check the recorded operations against the Rust painter before replacing Skia. Compare the existing shaping and raster stack on the same fonts before removing FreeType and HarfBuzz. Include Unicode and codecs. |
+| Rendering and text | 73 | Use the existing software path without a compositor service. Check the recorded operations against the Rust painter before replacing Skia. Compare the existing shaping and raster stack on the same fonts before removing FreeType and HarfBuzz. Include Unicode and codecs. |
 | Media | 25 | Separate audio and media dispatch from the pinned decoder exceptions. Test the kept streams through the browser. |
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
-| LibWeb and LibWebCommon | 443 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
+| LibWeb and LibWebCommon | 441 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 4,088,682 bytes of text. It dominates the
+The last row accounts for 4,045,523 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

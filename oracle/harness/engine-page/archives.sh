@@ -41,7 +41,7 @@ jaq -ne -f "$patches/interpreter.jaq" "$stage/artifacts" >/dev/null || {
 jaq -er --arg root "$PWD" --arg ports "$ports" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
-test "$units" -eq 70 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+test "$units" -eq 75 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
 while IFS="$(printf '\t')" read -r object source flags; do
     mkdir -p "$stage/objects/${object%/*}"
     target="$stage/objects/$object"
@@ -84,6 +84,8 @@ test "$test_count" -eq 23 || { echo 'unexpected LibGC test inputs' >&2; exit 1; 
             */LibRequests/*/Request.cpp.o) ;;
             */LibRequests/*|*/RequestServer/*) continue ;;
             */LibCamera/*|*/WebRTCClient/*|*/MediaCapture/CameraVideoSource.cpp.o) continue ;;
+            */Compositor/CompositorWebContentClientEndpoint.cpp.o|*/Compositor/RenderClockClientEndpoint.cpp.o|*/Compositor/RenderClockServerEndpoint.cpp.o) continue ;;
+            */Page/InputTraceCodecs.cpp.o|*/MediaCapture/MediaStream.cpp.o) continue ;;
             */SkiaVulkanMemoryAllocator.cpp.o|*/VulkanContext.cpp.o|*/VulkanImage.cpp.o|*/ImportedYCbCrVulkanImage.cpp.o|*/GlobalFontConfig.cpp.o) continue ;;
         esac
         if [ -f "$stage/objects/$object" ]; then

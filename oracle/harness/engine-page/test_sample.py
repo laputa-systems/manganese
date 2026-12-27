@@ -159,6 +159,11 @@ class SampleTests(unittest.TestCase):
                           'Services/RequestServer/RequestClientEndpoint.cpp.o',
                           'Libraries/LibCamera/Devices.cpp.o', 'Services/WebRTCClient/ReceivedAudioReaderEndpoint.cpp.o',
                           'Libraries/LibWeb/MediaCapture/CameraVideoSource.cpp.o',
+                          'Services/Compositor/CompositorWebContentClientEndpoint.cpp.o',
+                          'Services/Compositor/RenderClockClientEndpoint.cpp.o',
+                          'Services/Compositor/RenderClockServerEndpoint.cpp.o',
+                          'Libraries/LibWebCommon/Page/InputTraceCodecs.cpp.o',
+                          'Libraries/LibWeb/MediaCapture/MediaStream.cpp.o',
                           'liblibgc_api_test.a(ffi.o)', 'standalone-random.o', 'lifetime.o', 'Tests/LibGC/api.cpp.o']:
             with self.subTest(forbidden=forbidden):
                 self.assertNotEqual(measure(rows + f'0x1e0 11 1 /lib/{forbidden}:(.text)\n').returncode, 0)
