@@ -129,8 +129,6 @@ fn run() -> ResultOf<()> {
     let worker = child::Worker::spawn(child::Role::Page)?;
     let mut browser = Browser { worker, deadline, next_id: NonZeroU64::MIN };
     let result = browser.exercise();
-    #[cfg(feature = "charged")]
-    println!("Trial group peak so far: {} bytes", std::fs::read_to_string(leaf.join("memory.peak"))?.trim());
     if result.is_err() && Instant::now() >= deadline { return result; }
     if let Err(error) = smol::block_on(browser.worker.finish(deadline)) {
         if let Err(request) = result { eprintln!("page request: {request}"); }
@@ -138,6 +136,8 @@ fn run() -> ResultOf<()> {
     }
     result?;
     println!("Stop: acknowledged, worker exited successfully");
+    #[cfg(feature = "charged")]
+    println!("Trial group peak: {} bytes", charged::peak(&leaf)?);
     Ok(())
 }
 
