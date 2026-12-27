@@ -28,11 +28,13 @@ This is the single plan for this repository: all current and future work, and th
   can no longer close an area.
 
 - **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
-  All eleven required observations pass. The fifteen pages run twice
+  All eleven required observations pass. The seventeen pages run twice
   each in Hydrogen, Manganese and pinned Ladybird. Both controls match
-  all fifteen. Manganese reports unsupported navigation for active
-  formatting, foster parenting and Promise job order. `document.write`
-  throws TypeError. Keep the four diagnostics visible until verified
+  all seventeen. Manganese reports unsupported navigation for active
+  formatting, three foster-parenting cases and Promise job order.
+  The table cases check nested elements and a live list retained
+  across two script checkpoints. `document.write` throws TypeError.
+  Keep the six diagnostics visible until verified
   end to end and promote each with its fix.
 
 - **[HTML parser comparison](../oracle/harness/html-parser/README.md).**
