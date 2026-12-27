@@ -315,8 +315,11 @@ Direct fixtures require an explicit UTF-8 label. The request adapter
 also accepts unlabeled UTF-8 for browser navigation. Both reject
 malformed bytes. The combined build handles the initial blank document,
 a fresh opaque `data:text/html,` document, credential-free HTTP
-URLs on 127.0.0.1 and one same-origin XHR at a time. The XHR routes are `/next` without a query and `/stock` with
-a query beginning with `item=` of up to 64 bytes.
+URLs on 127.0.0.1 and up to four bodyless same-origin GETs on that
+origin with a browser resource service. XHR and Fetch use paths with
+an optional query, at most 4096 bytes in total. Reject credentials
+and repeated path separators. Without the service the standalone
+fixture still permits only one GET to `/next` or `/stock?item=...`.
 
 During document load the page can also ask for a linked stylesheet or
 classic script. The loader accepts a same-origin path without a query.
@@ -503,7 +506,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `cdf3c445ef34058df01e392e24f12461d240f7dd`, and `SHADOWDRIVER_SOURCE` to the
+at `efb0cdd22be2bc35af97d4dd682fb1c714cc3c4b`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -527,7 +530,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -557,7 +560,7 @@ methods. Remove the warning exception when the pin uses the new names.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/cdf3c44/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/efb0cdd/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -634,10 +637,39 @@ Use `--case incomplete` for a child document with `srcdoc` and a
 background image on a separate page. The first navigation must report
 unsupported, the second must load and refuse a screenshot, and the
 browser must capture a fresh page afterward. Check the server log
-for exactly those three documents. The [facade checks](check-static.sh)
-also require zero published bytes for both full and viewport captures
-and a working script call before teardown. This tests error handling.
+for exactly those three documents. The [facade test](https://github.com/laputa-systems/vanadium/blob/efb0cdd22be2bc35af97d4dd682fb1c714cc3c4b/tools/libweb-probe/navigation.c#L73)
+requires zero published bytes for both full and viewport captures.
+It repeats serialization and both captures after removing the iframe
+or stylesheet and rejects a title read after close. This tests error handling.
 Subframes and network image decoding remain open.
+
+### Concurrent GETs and a persistent order
+
+The [tea counter](order.html) runs on loopback. A trusted click starts
+a promotion XHR and three JSON fetches for a product, prices and stock.
+The server waits. The page aborts the promotion on a timer, and the
+client requires four different request IDs and the matching cancellation
+before releasing any response. `Promise.all` joins the other results.
+The app fetches the pickup time using the product ID, stores the receipt
+in local storage and updates the visible order. [The driver](journey.py)
+requires all four successful completions, changed pixels and no late
+cookie. It closes the browser and opens a new process on the same
+profile. The receipt and screenshot must match without another API call.
+The receipt read `Jasmine tea · $3 · 16:30`. The PNG hashes started with
+`761e7d88` before the click and `8a94f9fb` after it and on restart.
+
+The [private host change](scheduling.patch) asks for the next deadline
+even with all four transfers pending. Without that last take the order
+timed out waiting for cancellation. A take can itself fire a timer.
+Drain the page's requests into unpolled futures, then check for
+cancellations before polling any of them. Checking an already taken
+serial and discarding an aborted reply must leave queued page tasks
+alone. In `--case silent` an abort handler starts a replacement. As soon
+as it sees the replacement, the server sends the canceled response with
+a cookie, without waiting for a cancellation event. Checking aborts
+before the last take announced the new transfer first. The fixed browser
+announced cancellation first and rejected the late cookie in three
+consecutive runs. The earlier run showed reversed events only.
 
 ### When the client is silent
 
@@ -699,28 +731,28 @@ JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 167,201,648 byte static PIE,
-SHA-256 `6e87975159e0bd6be051803382c20d2eb7b811c09e9c17ef5610f9a7d2e72f00`.
+On 2026-12-27 the build above produced a 167,194,656 byte static PIE,
+SHA-256 `3423c0dd348451d052c91c3e9482ef3df755f6b647e768c7546963c4f7ca7eef`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
-* All eight facade checks and the missing-table control passed. The
-  browser passed all twelve journey modes, including 19/19 local pages,
+* All nine facade checks and the missing-table control passed. The
+  browser passed all thirteen journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build.
 * [The crawler](pool.py) ran the pinned Shadowdriver test with two
   executables in the isolated root. Only the test and browser binaries
   supplied application code and resources. The ten tabs and the initial
-  page used 103,512 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,358,656 bytes charged and the whole trial at
-  163,393,536. Neither limit recorded an event during the crawl.
+  page used 103,484 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,310,656 bytes charged and the whole trial at
+  161,341,440. Neither limit recorded an event during the crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,280 KiB under
+  page or network worker. Network virtual size was 135,276 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -746,7 +778,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 728 contributed 6,940,269 bytes
 of text across 21 Ladybird components. Four additional facade objects
-contributed 50,702 bytes. Some of the largest inputs follow.
+contributed 51,511 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

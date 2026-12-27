@@ -1,4 +1,4 @@
-//! One HTTP request at a time. Only the test client supplies response bytes.
+//! Browser-mediated GETs. Each serial identifies one in-flight response.
 use std::ffi::{c_int, c_uint, c_void};
 use std::io;
 use std::num::NonZeroU64;

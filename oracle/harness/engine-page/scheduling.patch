@@ -44,7 +44,35 @@
 
  use devtools_endpoint::cdp::{Identity, UserAgentOverride};
  use devtools_endpoint::endpoint::{
-@@ -108,10 +108,13 @@
+@@ -79,6 +79,14 @@
+     }
+
+     fn update_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
++        while let Some((serial, reference)) = self.page.take_request()? {
++            if self.pending.len() == MAX_ACTIVE_SUBRESOURCES || self.pending.iter().any(|item| item.serial == serial) {
++                return Err(io::ErrorKind::InvalidData.into());
++            }
++            let transfer = crate::network::xhr(events.clone(), self.frame.clone(), self.loader.clone(),
++                self.page.network_document().cloned(), reference);
++            self.pending.push(Pending { serial, transfer: Box::pin(transfer) });
++        }
+         for slot in (0..self.pending.len()).rev() {
+             let serial = self.pending[slot].serial;
+             if self.page.request_state(serial)? == web_protocol::RequestState::Aborted {
+@@ -86,12 +94,6 @@
+                 self.page.complete_request(serial, Err(io::ErrorKind::ConnectionAborted.into()))?;
+             }
+         }
+-        while self.pending.len() < MAX_ACTIVE_SUBRESOURCES {
+-            let Some((serial, reference)) = self.page.take_request()? else { break; };
+-            let transfer = crate::network::xhr(events.clone(), self.frame.clone(), self.loader.clone(),
+-                self.page.network_document().cloned(), reference);
+-            self.pending.push(Pending { serial, transfer: Box::pin(transfer) });
+-        }
+         Ok(())
+     }
+
+@@ -108,10 +110,13 @@
      Response { tab: usize, slot: usize, result: io::Result<crate::network::Load> },
      Page(Option<PageCommand>),
      Inspect(usize, Option<RendererCommand>),
@@ -58,7 +86,7 @@
      let inspector = poll_fn(|cx| {
          for (index, tab) in tabs.iter_mut().enumerate() {
              if let Some(document) = tab.page.network_document() { document.expire_idle_connection(); }
-@@ -121,6 +124,9 @@
+@@ -121,6 +126,9 @@
                      return Poll::Ready(Event::Response { tab: index, slot, result });
                  }
              }
@@ -68,7 +96,7 @@
              if let Poll::Ready(command) = tab.commands.as_mut().poll_next(cx) {
                  return Poll::Ready(Event::Inspect(index, command));
              }
-@@ -128,7 +134,7 @@
+@@ -128,7 +136,7 @@
          Poll::Pending
      });
      let stop = async {
@@ -77,7 +105,7 @@
          Event::Checkpoint
      };
      smol::future::or(async { Event::Page(requests.recv().await) }, smol::future::or(inspector, stop)).await
-@@ -294,6 +300,16 @@
+@@ -294,6 +302,16 @@
                      }
                      self.tabs.rotate_left(index + 1);
                  }

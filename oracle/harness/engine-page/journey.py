@@ -32,6 +32,7 @@ class Case(StrEnum):
     CANCEL = 'cancel'
     PAGES = 'pages'
     PROFILE = 'profile'
+    ORDERS = 'orders'
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
     TURNS = 'turns'
@@ -72,6 +73,13 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
     release = threading.Event()
     delivered = threading.Event()
+    receipts = {
+        '/api/promotions': b'discount',
+        '/api/items/tea': b'{"id":"tea","name":"Jasmine tea"}',
+        '/api/prices?currency=USD': b'{"regular":"$3","discount":"$2"}',
+        '/api/availability/tea': b'{"available":true}',
+        '/api/pickup?item=tea': b'{"time":"16:30"}',
+    }
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
@@ -92,6 +100,19 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                 </script>"""
             elif self.path == '/replacement':
                 content, body = 'text/html', b'<!doctype html><title>Replacement</title><p>New order</p>'
+            elif self.path == '/order':
+                content, body = 'text/html', Path(__file__).with_name('order.html').read_bytes()
+            elif self.path in receipts:
+                if not release.wait(timeout=8):
+                    self.send_error(504)
+                    return
+                content, body = 'application/json', receipts[self.path]
+            elif self.path == '/after-abort':
+                release.set()
+                if not delivered.wait(timeout=5):
+                    self.send_error(504)
+                    return
+                content, body = 'text/plain', b'replaced'
             elif self.path == '/stock?item=coffee':
                 content, body = 'text/plain', b'reserved'
             elif self.path == '/next':
@@ -106,7 +127,7 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
             self.send_header('Content-Type', f'{content}; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(body)))
-            if self.path == '/next':
+            if self.path in ('/next', '/api/promotions'):
                 self.send_header('Set-Cookie', 'late=one; Path=/; HttpOnly; SameSite=Strict')
             elif self.path == '/basket':
                 self.send_header('Set-Cookie', 'hidden=yes; Path=/; HttpOnly; SameSite=Strict')
@@ -114,9 +135,9 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                 self.end_headers()
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
-                if self.path != '/next':
+                if self.path not in ('/next', '/api/promotions'):
                     raise
-            if self.path == '/next':
+            if self.path in ('/next', '/api/promotions'):
                 delivered.set()
 
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
@@ -307,6 +328,100 @@ def silent_abort(client: capture.Cdp) -> None:
         print('timed abort discarded its late cookie and released the slot for a new GET', flush=True)
 
 
+def abort_with_replacement(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, requests, release, delivered), capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('expected a menu navigation')
+        client.send('Network.enable', session=page)
+        observed = text(client, page, """
+            let request = new XMLHttpRequest();
+            request.open('GET', '/next');
+            request.onabort = () => fetch('/after-abort');
+            request.send();
+            'started'
+        """)
+        if observed != 'started' or requests.get(timeout=5)[0] != '/next':
+            raise ValueError('missing first transfer')
+        sent = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+        text(client, page, "setTimeout(() => request.abort(), 60); 'scheduled'")
+        if requests.get(timeout=5)[0] != '/after-abort':
+            raise ValueError('missing replacement in abort callback')
+        if not delivered.wait(timeout=5):
+            raise ValueError('server did not finish the canceled request')
+        done = client.wait_event('Network.loadingFinished', session=page, timeout=5)
+        cookies = client.send('Network.getCookies', {'urls': [url]}, session=page).get('cookies')
+        if cookies != [] or done.get('requestId') == sent['requestId']:
+            raise ValueError(f'browser accepted the aborted transfer {cookies!r} {done!r}')
+        order = [event['method'] for event in client.events if event.get('sessionId') == page
+                 and event.get('method') in ('Network.loadingFailed', 'Network.requestWillBeSent')]
+        if order != ['Network.loadingFailed', 'Network.requestWillBeSent']:
+            raise ValueError(f'expected cancellation before replacement, got {order}')
+        failed = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+        retry = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+        if (failed.get('requestId') != sent['requestId'] or failed.get('canceled') is not True
+                or done.get('requestId') != retry['requestId'] or retry['requestId'] == sent['requestId']):
+            raise ValueError(f'wrong transfer after abort {failed!r} {retry!r} {done!r}')
+        print('abort callback started a replacement without committing the old response', flush=True)
+
+
+def click_order(client: capture.Cdp, page: str) -> None:
+    for event in ['mouseMoved', 'mousePressed', 'mouseReleased']:
+        params = {'type': event, 'x': 41, 'y': 38}
+        if event != 'mouseMoved':
+            params.update(button='left', clickCount=1)
+        client.send('Input.dispatchMouseEvent', params, session=page)
+
+
+def orders(browser: Path) -> None:
+    expected = 'Jasmine tea · $3 · 16:30'
+    probe = "document.getElementById('summary').textContent"
+    paths = {'/api/promotions', '/api/items/tea', '/api/prices?currency=USD', '/api/availability/tea'}
+    with tempfile.TemporaryDirectory() as directory, application(ANSWER) as (menu, requests, release, delivered):
+        root = menu.removesuffix('/menu')
+        url = root + '/order'
+        profile = Path(directory)
+        with connected(browser, profile) as client, capture.visit(client, url) as page:
+            if requests.get(timeout=5)[0] != '/order' or text(client, page, probe) != 'No saved order':
+                raise ValueError('expected a fresh order')
+            before = screenshot(client, page)
+            client.send('Network.enable', session=page)
+            click_order(client, page)
+            received = {requests.get(timeout=5)[0] for _ in paths}
+            if received != paths:
+                raise ValueError(f'expected four pending requests, got {received!r}')
+            sent = {}
+            for _ in paths:
+                event = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+                sent[event['request']['url']] = event['requestId']
+            if set(sent) != {root + path for path in paths} or len(set(sent.values())) != 4:
+                raise ValueError(f'expected four distinct transfers {sent!r}')
+            failure = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+            if failure.get('requestId') != sent[root + '/api/promotions'] or failure.get('canceled') is not True:
+                raise ValueError(f'wrong cancellation {failure!r}')
+            release.set()
+            if not delivered.wait(timeout=5) or requests.get(timeout=5)[0] != '/api/pickup?item=tea':
+                raise ValueError('expected a follow-up query with the loaded product')
+            pickup = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+            if pickup['requestId'] in sent.values() or pickup['request']['url'] != root + '/api/pickup?item=tea':
+                raise ValueError(f'unexpected pickup transfer {pickup!r}')
+            completed = {client.wait_event('Network.loadingFinished', session=page, timeout=5)['requestId'] for _ in paths}
+            if completed != {pickup['requestId']} | {v for k, v in sent.items() if k != root + '/api/promotions'}:
+                raise ValueError(f'wrong completed transfers {completed!r}')
+            end = time.monotonic() + 5
+            while (observed := text(client, page, probe)) == 'Checking stock' and time.monotonic() < end:
+                time.sleep(.02)
+            after = screenshot(client, page)
+            if observed != expected or before == after:
+                raise ValueError(f'wrong receipt {observed!r} or unchanged pixels')
+            if client.send('Network.getCookies', {'urls': [url]}, session=page).get('cookies') != []:
+                raise ValueError('canceled promotion set a cookie')
+        with connected(browser, profile) as client, capture.visit(client, url) as page:
+            if (text(client, page, probe) != expected or screenshot(client, page) != after
+                    or requests.get(timeout=5)[0] != '/order' or not requests.empty()):
+                raise ValueError('saved receipt or its pixels changed across restart')
+        print('saved order', expected, before, after, flush=True)
+
+
 def runtime(client: capture.Cdp) -> None:
     with application(ANSWER) as (url, requests, _, _), capture.visit(client, url) as page:
         if requests.get(timeout=5)[0] != '/menu':
@@ -345,11 +460,7 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
         client.send('Network.enable', session=page)
         before = '' if cancel else screenshot(client, page)
         print('loaded', initial, before, flush=True)
-        for event in ['mouseMoved', 'mousePressed', 'mouseReleased']:
-            params = {'type': event, 'x': 41, 'y': 38}
-            if event != 'mouseMoved':
-                params.update(button='left', clickCount=1)
-            client.send('Input.dispatchMouseEvent', params, session=page)
+        click_order(client, page)
         pending = text(client, page, probe)
         if pending != 'waiting|Order tea|' or requests.get(timeout=5) != ('/next', agent):
             raise ValueError(f'wrong pending request state {pending!r}')
@@ -486,9 +597,10 @@ def profile(client: capture.Cdp) -> None:
 
 
 @contextmanager
-def running(browser: Path) -> Iterator[tuple[subprocess.Popen[bytes], capture.Cdp]]:
+def running(browser: Path, profile: Path | None = None) -> Iterator[tuple[subprocess.Popen[bytes], capture.Cdp]]:
+    options = [] if profile is None else [f'--user-data-dir={profile}']
     with tempfile.TemporaryFile() as log, subprocess.Popen(
-        [browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', 'about:blank'],
+        [browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', *options, 'about:blank'],
         stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
     ) as process:
         try:
@@ -507,8 +619,8 @@ def running(browser: Path) -> Iterator[tuple[subprocess.Popen[bytes], capture.Cd
 
 
 @contextmanager
-def connected(browser: Path) -> Iterator[capture.Cdp]:
-    with running(browser) as (process, client):
+def connected(browser: Path, profile: Path | None = None) -> Iterator[capture.Cdp]:
+    with running(browser, profile) as (process, client):
         yield client
         client.send('Browser.close')
         if process.wait(timeout=10):
@@ -526,7 +638,7 @@ Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a she
 A second Ctrl-C forces exit. Restart from the beginning.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
+    modules = (Path(__file__), Path(__file__).with_name('order.html'), Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
                local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'
@@ -536,7 +648,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
     parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, storage, properties, origins, page turns, script, Wasm, media or unsupported navigation and capture')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, local pages, storage, properties, origins, page turns, script, Wasm, media or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -552,6 +664,9 @@ A second Ctrl-C forces exit. Restart from the beginning.
 
 
 def run(browser: Path, case: Case) -> None:
+    if case is Case.ORDERS:
+        orders(browser)
+        return
     if case is Case.PAGES:
         with tempfile.TemporaryDirectory() as directory:
             expected, required = local.fixtures(Path(directory))
@@ -570,6 +685,7 @@ def run(browser: Path, case: Case) -> None:
         elif case is Case.TURNS:
             turns(client)
         elif case is Case.SILENT:
+            abort_with_replacement(client)
             silent_abort(client)
             silent(client)
         elif case is Case.MEDIA:

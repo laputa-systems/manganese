@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Tea counter</title>
+<style>
+  body { margin: 0; font: 20px sans-serif }
+  button { width: 180px; height: 64px; background: #f5dc91; font: inherit }
+  #summary { width: 360px; padding: 16px; background: #eee }
+  #summary.ready { background: #baf2b0 }
+</style>
+<button id="order">Order tea</button>
+<section id="summary">No saved order</section>
+<script>
+const order = document.getElementById('order');
+const summary = document.getElementById('summary');
+
+function display(receipt) {
+    summary.textContent = receipt.name + ' · ' + receipt.price + ' · ' + receipt.pickup;
+    summary.className = 'ready';
+}
+
+async function read(path) {
+    const response = await fetch(path);
+    if (!response.ok) throw Error('Status ' + response.status);
+    return response.json();
+}
+
+function promotion() {
+    return new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        request.open('GET', '/api/promotions');
+        request.onload = () => resolve(request.responseText);
+        request.onabort = () => resolve('regular');
+        request.onerror = () => reject(Error('Promotion failed'));
+        request.send();
+        setTimeout(() => request.abort(), 1000);
+    });
+}
+
+const saved = localStorage.getItem('lastOrder');
+if (saved) display(JSON.parse(saved));
+order.addEventListener('click', async event => {
+    if (!event.isTrusted) return;
+    summary.textContent = 'Checking stock';
+    try {
+        const [rate, product, prices, stock] = await Promise.all([
+            promotion(), read('/api/items/tea'), read('/api/prices?currency=USD'), read('/api/availability/tea')
+        ]);
+        if (!stock.available) throw Error('Sold out');
+        const slot = await read('/api/pickup?item=' + encodeURIComponent(product.id));
+        const receipt = { name: product.name, price: prices[rate], pickup: slot.time };
+        localStorage.setItem('lastOrder', JSON.stringify(receipt));
+        display(receipt);
+    } catch (error) {
+        summary.textContent = error.message;
+    }
+});
+</script>

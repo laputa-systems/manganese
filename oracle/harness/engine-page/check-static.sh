@@ -34,6 +34,7 @@ for test in navigation smoke requests scroll pixels; do
         check navigation --frame
         check navigation --missing-image
     fi
+    if [ "$test" = requests ]; then check requests --overlap; fi
     if [ "$test" = pixels ]; then check pixels --text; fi
     rm "$dir/test/$test"
 done
