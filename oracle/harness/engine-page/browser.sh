@@ -25,6 +25,7 @@ for file in network.rs network/navigation.rs network/wire.rs network/h2.rs netwo
     set -- "$@" --ro-bind "$wpt_stage/$path" "$PWD/$path"
 done
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/image-network.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/wasm-response.patch"
 child=crates/manganese/src/child.rs
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")

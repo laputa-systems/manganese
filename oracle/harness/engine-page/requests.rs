@@ -3,7 +3,7 @@ use std::ffi::{c_int, c_uint, c_void};
 use std::io;
 use std::num::NonZeroU64;
 
-use web_protocol::{Failure, FromPage, RequestState, ToPage, Utf16};
+use web_protocol::{Failure, FromPage, RequestState, ResponseFormat, ToPage, Utf16};
 
 use super::{Host, Reply, packet};
 use super::super::Span;
@@ -19,7 +19,7 @@ unsafe extern "C" {
     #[cfg(feature = "embedded")]
     unsafe fn lb_next_wake(page: *mut c_void, milliseconds: &mut u32) -> c_int;
     unsafe fn lb_check_request(page: *mut c_void, serial: u64, active: &mut c_int) -> c_int;
-    unsafe fn lb_response(page: *mut c_void, serial: u64, status: c_uint, body: *const u8, length: usize) -> c_int;
+    unsafe fn lb_response(page: *mut c_void, serial: u64, status: c_uint, format: c_uint, body: *const u8, length: usize) -> c_int;
     unsafe fn lb_network_error(page: *mut c_void, serial: u64) -> c_int;
 }
 
@@ -129,10 +129,13 @@ impl Host {
                 };
                 FromPage::RequestState { id, serial, state }
             }
-            (message @ ToPage::Response { serial, status, .. }, Some(data)) => {
-                let text = message.response_text(&data).map_err(|_| Failure::Internal)?;
+            (message @ ToPage::Response { serial, status, format, .. }, Some(data)) => {
+                let (kind, body) = match format {
+                    ResponseFormat::Text => (0, message.response_text(&data).map_err(|_| Failure::Internal)?.as_bytes()),
+                    ResponseFormat::Wasm => (1, message.wasm_bytes(&data).map_err(|_| Failure::Internal)?),
+                };
                 // SAFETY: the open page consumes the borrowed response bytes synchronously.
-                if unsafe { lb_response(self.page, serial.get(), status.into(), text.as_ptr(), text.len()) } != 0 {
+                if unsafe { lb_response(self.page, serial.get(), status.into(), kind, body.as_ptr(), body.len()) } != 0 {
                     return Err(Failure::Internal);
                 }
                 FromPage::Completed { id }

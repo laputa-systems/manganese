@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,511,736 byte file with embedded fonts. All 26 browser journeys,
+  163,506,912 byte file with embedded fonts. All 26 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,982,400 charged
-  bytes and at 122,707,968 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,368,000 charged
+  bytes and at 124,903,424 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,12 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `ff0be386`.
+  the protocol and facade from Vanadium `1ddfcb00`. The
+  [Loupe reader](../oracle/harness/engine-page/README.md#loupe-reader)
+  fetched its generated Wasm module. All eight extractor names and
+  the article, Markdown and metadata matched Hydrogen and the
+  direct host. Extension installation and general Wasm qualification
+  remain open.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also
   lays out and reparents 2,048 siblings and reports source errors

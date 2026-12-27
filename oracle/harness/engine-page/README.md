@@ -677,7 +677,13 @@ reject the job, use the greater of this measurement and the settled
 depth. Keep the 1 MiB reserve and 16 KiB per level. A cycle, invalid
 index or failed allocation denies the job. The `wide` test inserts
 2,048 siblings and moves them under a new parent. Both layouts must
-remain 4,096 pixels tall.
+remain 4,096 pixels tall. The [static runner](check-static.sh)
+uses an 8 MiB stack. Both `--tree-wide` and `--tree-deep` start by
+laying out 768 siblings. The second moves those elements into a
+single chain in the same turn. It must exit with 73 at the next
+layout read. The projection supplies the full set of rows at
+each publication, including pending moves. Count the deepest of
+those snapshots before the render state applies them.
 
 The static facade starts a visible page with an input queue. Each request
 check [dispatches expired timers](timers.patch) and offers a frame after
@@ -832,6 +838,51 @@ that socket. Only the final HTTP callback reaches the listener.
 This checks refusal and continued page service. WebSocket transport
 remains unsupported. Removing six native inputs reduced the static
 file by 613,144 bytes. The linked shell was byte-identical.
+
+### Loupe reader
+
+Run the same generated JavaScript loader and Wasm module used by
+[Tansu](https://github.com/joshuarli/tansu/blob/2474e3631de15c7efa524dc161e2a50d5e08d823/extension-loupe/src/defuddle-wasm-client.ts).
+Use a clean Tansu checkout at that revision and set `DEFUDDLE_RS_DIR`
+to a clean [defuddle-rs checkout](https://github.com/joshuarli/defuddle-rs/tree/d13d3e40f1598fc880f09a31e1a7d821dcd9a0d4).
+Set `TANSU` to the absolute path of the Tansu checkout. Use the
+`wasm32-unknown-unknown` target on nightly 2026-11-09, wasm-bindgen
+0.2.130 (`WASM_BINDGEN`) and Binaryen 133 (`WASM_OPT`). The Linux
+musl bindgen archive had SHA-256
+`9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f`.
+The x86-64 Linux Binaryen archive had SHA-256
+`2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489`.
+
+From the [static browser](#static-browser) checkout with the shell
+variables and helper above, export those paths and run
+
+```sh
+agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 3 -- sh -ec '
+    export RUSTUP_TOOLCHAIN=nightly-2026-11-09-x86_64-unknown-linux-musl RUSTC_WRAPPER=kache
+    export CARGO_TARGET_DIR="$TMPDIR/defuddle-target" CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
+    export BINARYEN_CORES="$CPU_SLOT_COUNT" RAYON_NUM_THREADS="$CPU_SLOT_COUNT"
+    node "$TANSU/scripts/build-defuddle-wasm.mjs"
+'
+run_page_trial "$p/journey.py" --limits delegated --browser "$browser" \
+    --loupe "$TANSU/extension-loupe/.generated/defuddle-wasm"
+```
+
+[The fixture](loupe.py) pins both files by length and SHA-256.
+It serves the unmodified module and loader on loopback. The test
+requires both GETs, eight extractor names in order and every field
+from `parse_page`, including the exact HTML and Markdown after
+stripping an iframe. Hydrogen r2 and the direct host agreed.
+The previous browser received HTTP 200 but rejected the module
+as invalid text. Loading the same bytes from memory worked.
+
+[The browser](wasm-response.patch) now selects binary delivery for
+an exact `application/wasm` response on the asynchronous GET path.
+A duplicate, parameter or other MIME type cannot select it. Other
+responses retain UTF-8 checks. The [page](requests.rs) requires
+the matching representation and exact length before copying the
+sealed bytes into Fetch. The Wasm interpreter still validates the
+module. This covers the reader, leaving the extension, other MIME
+types and general Wasm conformance open.
 
 ### Software canvas and JPEG export
 
@@ -1067,7 +1118,7 @@ opaque document still has none.
 
 ### Same-document history
 
-Before scripts run, the [static page](https://github.com/laputa-systems/vanadium/tree/ff0be386b83ed58e42629be017cfba5658fdd81b/tools/libweb-probe#same-document-history)
+Before scripts run, the [static page](https://github.com/laputa-systems/vanadium/tree/1ddfcb00175485df19b4611aa34835a4ba9dfbc4/tools/libweb-probe#same-document-history)
 gives the document its current session entry. LibWeb had treated the
 first fragment change as an operation on the initial blank document.
 Run `--case history` for a fragment link followed by `replaceState`
@@ -1289,12 +1340,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 163,511,736 byte static PIE,
-SHA-256 `8d2db60556d5742f189ab6bec3dba117f9923c1e49bfe9587447298bdc7ddb9a`.
-This identifies one local build. The experiment uses the host CPU
-and reuses pinned build outputs. Reproducible release bytes remain open.
+On 2026-12-27 the browser linked a 163,506,912 byte static PIE,
+SHA-256 `75a8c281bcb57e45361b49d4f9f0d4e41883b4c5067d3107249113ce0b25ec49`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/1ddfcb00175485df19b4611aa34835a4ba9dfbc4/tools/libweb-probe)
+and host were rebuilt against the unchanged donor inputs from
+`8e374bf2`. The static controls above used the same link inputs.
+Reproducible release bytes remain open.
 
-* All sixteen facade checks and the missing-table control passed. The
+* The facade passed the sixteen previous checks and the new wide-tree
+  check. Both deep-tree and missing-table refusals passed. The
   browser passed all 26 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
@@ -1304,10 +1358,10 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,596 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,982,400 bytes charged and the whole trial at
-  158,330,880. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,707,968 renderer bytes.
+  page used 101,456 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,368,000 bytes charged and the whole trial at
+  157,720,576. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 124,903,424 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1323,7 +1377,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,512 KiB under
+  page or network worker. Network virtual size was 132,516 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1349,7 +1403,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 712 contributed 6,047,168 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 61,917 bytes. Some of the largest inputs follow.
+contributed 62,045 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

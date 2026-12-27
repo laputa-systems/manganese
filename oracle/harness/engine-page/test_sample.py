@@ -14,6 +14,7 @@ import unittest
 import zlib
 from unittest.mock import Mock, patch
 
+import loupe
 import pixels
 from sample import Protocol, browser_digest, controls, coverage, frame, report, verify_canary
 from corpus import chunk, filtered
@@ -73,6 +74,18 @@ def contracts_probe(reference: str) -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_loupe_reader_rejects_wrong_or_trailing_module_bytes(self):
+        with tempfile.TemporaryDirectory() as root:
+            module = Path(root) / 'reader.wasm'
+            original = b'\0asm'
+            expected = hashlib.sha256(original).hexdigest()
+            module.write_bytes(original)
+            self.assertEqual(loupe.pinned(module, 4, expected), original)
+            for data in (b'\0asy', b'\0as', b'\0asm\xff'):
+                module.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, 'unexpected Loupe input'):
+                    loupe.pinned(module, 4, expected)
+
     def test_canary_counts_include_observations_and_blocked_areas(self):
         with tempfile.TemporaryDirectory() as folder:
             engine = Path(folder)

@@ -11,7 +11,7 @@ mkdir -p "$dir/test"
 check() {
     name=$1
     shift
-    prlimit --core=0:0 -- timeout -k 2 30 bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net \
+    prlimit --core=0:0 --stack=8388608:8388608 -- timeout -k 2 30 bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net \
         --clearenv --dev /dev --proc /proc --ro-bind "$dir/test/$name" /test --remount-ro / \
         --setenv LIBGC_VERIFY_MINOR_GC 1 --setenv MANGANESE_PAGE_TABLES 1 --setenv LIBGC_MARKER_THREADS 3 --setenv LIBWEB_STYLE_THREADS 4 \
         --setenv LIBGC_PRIMITIVE_STORAGE_CAGE_GIB 16 -- /test "$@"
@@ -38,6 +38,13 @@ for test in navigation smoke requests scroll pixels; do
         check navigation --frame
         check navigation --missing-image
         check navigation --scripts
+        check navigation --tree-wide
+        code=0
+        check navigation --tree-deep || code=$?
+        if [ "$code" -ne 73 ]; then
+            echo "deep publication returned $code, expected the render stack guard (73)" >&2
+            exit 1
+        fi
     fi
     if [ "$test" = requests ]; then
         check requests --overlap

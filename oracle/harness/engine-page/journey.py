@@ -25,6 +25,7 @@ import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
 import capture
 import todos
+import loupe
 import local
 import renderer_pool
 from cdp import CdpError
@@ -111,7 +112,7 @@ def striped_png(*, indexed: bool, oversized: bool = False) -> bytes:
 
 @contextmanager
 def application(
-    answer: str, *, image_origin: str | None = None,
+    answer: str, *, image_origin: str | None = None, assets: dict[str, tuple[str, bytes]] | None = None,
 ) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
     release = threading.Event()
@@ -129,7 +130,9 @@ def application(
 
         def do_GET(self) -> None:
             requests.put((self.path, self.headers.get('User-Agent', '')))
-            if self.path == '/menu':
+            if assets is not None and self.path in assets:
+                content, body = assets[self.path]
+            elif self.path == '/menu':
                 content, body = 'text/html', MENU
             elif self.path == '/encoding':
                 content, body = 'text/html', b'<!doctype html><meta charset=windows-1252><p>legacy</p>'
@@ -193,7 +196,7 @@ def application(
                 self.send_error(404)
                 return
             self.send_response(404 if self.path == '/missing.png' else 200)
-            self.send_header('Content-Type', f'{content}; charset=utf-8')
+            self.send_header('Content-Type', content if content == 'application/wasm' else f'{content}; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(body)))
             if self.path in ('/next', '/api/promotions'):
@@ -404,6 +407,7 @@ def media_elements(client: capture.Cdp) -> None:
             'requested'
         """)
         deadline = time.monotonic() + 3
+        result = ''
         while time.monotonic() < deadline:
             result = text(client, page, "failures.slice().sort().join('|')")
             if '|' in result:
@@ -796,6 +800,27 @@ def todo_observation(reply: str) -> TodoObservation:
             return TodoObservation(None if status is None else TodoState(status), count, tuple(errors))
         case _:
             raise ValueError(f'invalid TodoMVC observation {reply!r}')
+
+
+def loupe_reader(client: capture.Cdp, source: Path) -> None:
+    files = loupe.assets(source)
+    with application('', assets=files) as (url, requests, _, _):
+        with capture.visit(client, url.removesuffix('/menu') + '/loupe') as session:
+            deadline = time.monotonic() + 15
+            while (result := text(client, session, 'window.outcome')) == 'pending':
+                if time.monotonic() >= deadline:
+                    raise ValueError('Loupe did not finish loading the Wasm module')
+                time.sleep(0.05)
+            if result.startswith('failed:') or json.loads(result) != loupe.EXPECTED:
+                raise ValueError(f'Loupe extraction mismatch: {result[:1024]}')
+            fetched = []
+            while not requests.empty():
+                path, _ = requests.get_nowait()
+                if path in files:
+                    fetched.append(path)
+            if fetched != ['/loupe', loupe.JS, loupe.WASM]:
+                raise ValueError(f'unexpected Loupe requests: {fetched}')
+            print('Loupe fetched JS and Wasm, matched all extractors, metadata, article HTML and Markdown')
 
 
 def todo_applications(browser: Path, source: Path) -> None:
@@ -1464,7 +1489,7 @@ Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a she
 A second Ctrl-C forces exit. Restart from the beginning.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), Path(todos.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, MARGIN_CASES,
+    modules = (Path(__file__), Path(todos.__file__), Path(loupe.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, MARGIN_CASES,
                Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
                local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
@@ -1475,6 +1500,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--loupe', type=Path, metavar='DIR', help='exercise the generated Loupe reader and Wasm module')
     mode.add_argument('--todos', type=Path, metavar='DIR', help='exercise the pinned TinySpeedo applications in the live DOM')
     mode.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
                         help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, trusted keys, text insertion, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media, socket refusal or unsupported navigation and capture')
@@ -1489,7 +1515,10 @@ A second Ctrl-C forces exit. Restart from the beginning.
     browser = args.browser[0].resolve(strict=True)
     prepare_loopback()
     with renderer_pool.budget(args.limits):
-        if args.todos:
+        if args.loupe:
+            with connected(browser) as client:
+                loupe_reader(client, args.loupe)
+        elif args.todos:
             todo_applications(browser, args.todos)
         else:
             run(browser, args.case)

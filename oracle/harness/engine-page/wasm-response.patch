@@ -1,0 +1,66 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -238,5 +238,6 @@
+                 let status = load.status;
+                 let bytes = u32::try_from(load.body.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+-                (ToPage::Response { id, serial, status, bytes }, Some(load.body.as_slice()))
++                let format = load.request_format.ok_or(io::ErrorKind::InvalidData)?;
++                (ToPage::Response { id, serial, status, format, bytes }, Some(load.body.as_slice()))
+             }
+             _ => (ToPage::NetworkError { id, serial }, None),
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -231,5 +231,13 @@
+ }
+
++fn request_format(head: &HttpResponseHeaders, kind: Kind) -> Option<web_protocol::ResponseFormat> {
++    if kind != Kind::Xhr { return None; }
++    let wasm = head.normalized_header(b"Content-Type")
++        .is_some_and(|mime| mime.eq_ignore_ascii_case(b"application/wasm"));
++    Some(if wasm { web_protocol::ResponseFormat::Wasm } else { web_protocol::ResponseFormat::Text })
++}
++
+ pub struct Load {
++    pub request_format: Option<web_protocol::ResponseFormat>,
+     pub url: Url,
+     pub status: u16,
+@@ -260,9 +268,11 @@
+         delivery(&response.head, navigation.kind())?;
+         if !http1::redirect::is_redirect_status(response.head.response_code()) {
+-            if navigation.kind() != Kind::Image {
++            let request_format = request_format(&response.head, navigation.kind());
++            if navigation.kind() != Kind::Image && request_format != Some(web_protocol::ResponseFormat::Wasm) {
+                 str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
+             }
+             source.accept(&fetch.document.session, &url, &response, navigation)?;
+             return Ok(Load {
++                request_format,
+                 url, status: u16::try_from(response.head.response_code()).map_err(|_| io::ErrorKind::InvalidData)?,
+                 body: response.body,
+--- a/crates/manganese/src/network/wire.rs
++++ b/crates/manganese/src/network/wire.rs
+@@ -486,4 +486,24 @@
+
+     #[test]
++    fn only_exact_wasm_responses_enable_binary_request_delivery() {
++        use web_protocol::ResponseFormat;
++        for (line, expected) in [
++            ("Content-Type: Application/WASM", ResponseFormat::Wasm),
++            ("Content-Type: application/wasm; charset=utf-8", ResponseFormat::Text),
++            ("Content-Type: application/wasm-extra", ResponseFormat::Text),
++            ("Content-Type: application/wasm\r\nContent-Type: text/plain", ResponseFormat::Text),
++            ("Content-Type: text/plain", ResponseFormat::Text),
++            ("Content-Length: 1", ResponseFormat::Text),
++        ] {
++            let response = format!("HTTP/1.1 200 OK\r\n{line}\r\n\r\n");
++            let head = HttpResponseHeaders::try_to_create(response.as_bytes()).unwrap();
++            assert_eq!(super::super::request_format(&head, Kind::Xhr), Some(expected), "{line}");
++            for kind in [Kind::Document, Kind::Style, Kind::Script, Kind::Image] {
++                assert_eq!(super::super::request_format(&head, kind), None);
++            }
++        }
++    }
++
++    #[test]
+     fn image_reply_bounds_encoded_and_delivered_bytes_independently() {
+         let (a, b) = sockets();
