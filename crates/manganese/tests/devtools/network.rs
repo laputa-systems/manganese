@@ -834,6 +834,48 @@ fn overlapping_xhr_completes_by_serial_and_cancels_only_aborted_transfers() {
 }
 
 #[test]
+fn parser_insertions_do_not_replay_blocking_stylesheets() {
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let markup = concat!(
+        "<!doctype html><table id=t><td><link rel=stylesheet href=a.css>",
+        "<script>var held=document.getElementById('t'),first=held===document.body.firstElementChild</script>",
+        "</td></tr><div id=badge><span>x</span></div><td>cell<link rel=stylesheet href=b.css>",
+        "<script src=check.js></script><link rel=stylesheet href=final.css></table>",
+    );
+    with_peer(move || {
+        for (path, mime, body) in [
+            ("page", "text/html", markup),
+            ("a.css", "text/css", "body{color:green}"),
+            ("b.css", "text/css", "body{color:red}"),
+            ("check.js", "text/javascript", "var badge=document.getElementById('badge'),moved=held.previousSibling===badge"),
+            ("final.css", "text/css", "body{color:blue}"),
+        ] {
+            let (socket, fields) = request(&listener);
+            assert!(fields.starts_with(&format!("GET /{path} ")), "{fields}");
+            reply(socket, &format!("200 OK\r\nCache-Control: no-store\r\nContent-Type: {mime}"), body);
+        }
+    }, || {
+        let mut client = Client::open();
+        let tab = &client.initial();
+        client.call(tab, "Network.enable", json!({}));
+        let nav = client.call(tab, "Page.navigate", json!({"url":format!("{origin}/page")}));
+        assert!(nav["loaderId"].is_string(), "{nav}");
+        let proof = "first && moved && document.body.firstElementChild===badge && \
+            badge.textContent==='x' && held===document.getElementById('t')";
+        assert_eq!(client.eval(tab, proof)["value"], true);
+        let requests = client.events.iter().filter(|event| event["method"] == "Network.requestWillBeSent")
+            .map(|event| {
+                let params = &event["params"];
+                assert_eq!(params["loaderId"], nav["loaderId"]);
+                params["request"]["url"].as_str().unwrap().strip_prefix(&origin).unwrap()
+            }).collect::<Vec<_>>();
+        assert_eq!(requests, ["/page", "/a.css", "/b.css", "/check.js", "/final.css"]);
+        client.close();
+    });
+}
+
+#[test]
 fn parser_requests_retain_bodies_on_their_own_loader_across_redirects() {
     let listener = server();
     let origin = format!("http://{}", listener.local_addr().unwrap());

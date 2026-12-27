@@ -75,6 +75,11 @@ signal. Discard partial output and repeat the invocation.
 The native browser understands normal-flow blocks with solid borders,
 embedded styles, inline classic scripts and UTF-8 `data:` scripts and
 stylesheets. Script and style references are limited to 4096 bytes.
+When the parser moves misplaced content before a table, live lists
+see the insertion and existing node handles keep their identity.
+Blocking stylesheets load once per link in parser creation order.
+Two links to the same URL remain distinct even if the HTTP cache
+can satisfy the second request.
 The browser shapes left-to-right Roman words in the default 16 px Noto
 Sans face and paints grayscale glyph masks at quarter-pixel positions.
 Other fonts and sizes, fallback, complex inline formatting, scrollbars,

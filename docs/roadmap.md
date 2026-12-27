@@ -19,8 +19,8 @@ This is the single plan for this repository: all current and future work, and th
   requirements and 356 observations. Both targets are installed in
   Vanadium. At `3affd3d` the [development contracts](https://github.com/laputa-systems/vanadium/blob/3affd3d079826ffd4dc787cce6aced72da12b0dc/conformance/web-contracts.tsv)
   protect 178 reference pairs on every landing. All passed. The
-  full canary at `57dd52e` kept all 173 passes from `8c4ab60` and gained
-  five CSS Box pairs. That brings the total to 178 of 177296. No area
+  full canary at `f75a160` kept the same 178 of 177296 as `57dd52e`,
+  including five CSS Box pairs gained since `8c4ab60`. No area
   passed all applicable cases. Across 30 equally weighted areas,
   the mean rose from 2.49% to 3.53%. The paint control passed. The script control
   failed. All 1699 scripted documents still need more JavaScript,
@@ -29,26 +29,25 @@ This is the single plan for this repository: all current and future work, and th
   can no longer close an area.
 
 - **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
-  All eleven required observations pass. The seventeen pages run twice
+  All fourteen required observations pass. The nineteen pages run twice
   each in Hydrogen, Manganese and pinned Ladybird. Both controls match
-  all seventeen. Manganese reports unsupported navigation for active
-  formatting, three foster-parenting cases and Promise job order.
-  The table cases check nested elements and a live list retained
-  across two script checkpoints. `document.write` throws TypeError.
-  Keep the six diagnostics visible until verified
-  end to end and promote each with its fix.
+  all nineteen. Three new requirements cover foster parenting, including
+  nested elements and a live list retained across two script checkpoints.
+  The browser also checks that inserting before a table never repeats a
+  blocking stylesheet request. Manganese still fails to load the two
+  formatting cases, the connected move and the Promise job case.
+  `document.write` throws TypeError. Promote each with its verified fix.
 
 - **[HTML parser comparison](../oracle/harness/html-parser/README.md).**
   Both experimental hosts can pause for a script, write more input
   synchronously and resume with the same live Vanadium nodes. Both
-  reject foster parenting before an already published table. Use
-  Ladybird as the first donor reference. Implement stable insertion
-  and reparenting before deciding whether to port its tree builder.
+  reject foster parenting before an already published table.
   Neither donor lost a matching token stream. The [cost comparison](../oracle/harness/html-parser/README.md#reproduce-the-cost-comparison)
   found that building an intermediate tree and projecting it into
   Vanadium cost more CPU time and allocation traffic on equivalent
-  trees. Keep the shipping parser while adapting the missing rules.
-  Check the cost of updating the tree after parser insertion lands.
+  trees. The native parser now handles insertion before a published
+  table. Test Ladybird's tree builder directly against the live DOM.
+  The intermediate tree measurement cannot decide that comparison.
 
 - **[CSS syntax comparison](../oracle/harness/css-syntax/README.md).**
   Ladybird and cssparser both passed 16 component checks. Hydrogen
@@ -60,7 +59,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `3affd3d`, including the shared shaping and raster libraries. Filtered
+  `f75a160`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, return primitives
