@@ -172,7 +172,7 @@ strace -qq -f -s 0 -e signal=none \
 ## Local recording, playback and HTTP replies
 
 Use the system allocator build above. Use Vanadium
-[`7ab92f0`](https://github.com/laputa-systems/vanadium/tree/7ab92f0/tools/libweb-probe)
+[`2f8aec8`](https://github.com/laputa-systems/vanadium/tree/2f8aec8/tools/libweb-probe)
 for these commands. Keep all paths free of spaces. GNU patch and bubblewrap
 with writable overlays are required. The build uses a temporary copy of
 the touched files. It leaves the upstream source and build untouched.
@@ -239,10 +239,40 @@ separate stage, `build.sh "$LADYBIRD_ROOT" --requests` and
 first entropy refusal against stock LibWeb. Use the normal charged
 limit for either trial.
 
-The probe uses a test client, string completions and well-formed Unicode.
-It supplies the response from memory. Real browser navigation, network
-authorization, persistent storage, general timers, CDP and Shadowdriver
-remain separate checks.
+## Browser journey
+
+After the combined build above, run in the Manganese checkout with
+`TMPDIR=$PWD/.work/tmp`. Use only these trusted local pages. [host.sh](host.sh)
+builds the static debug browser in a separate target directory with
+[one change to process launch](launch.patch) mounted for the build.
+The browser execs the absolute path of the dynamic page worker for
+`--page` and still uses its own executable for the network worker.
+Keep the worker and libraries in place for the entire run. Rebuild
+the browser after moving the checkout.
+
+```sh
+agent-admit --memory-max 4G --wait 30m -- cpu-slot run --cpus 4 -- \
+    sh oracle/harness/engine-page/host.sh
+browser="$TMPDIR/engine-page/browser/x86_64-unknown-linux-musl/debug/manganese"
+agent-admit --memory-max 384M --pids-max 64 --wait 30m -- cpu-slot run --cpus 2 -- \
+    timeout -k 3 45 unshare -Urn python3 -B oracle/harness/engine-page/journey.py --browser "$browser"
+```
+
+Repeat with `--ascii` and with the control release from `make native-release`
+as `--browser`. [journey.py](journey.py) creates a fresh profile and serves
+two responses in a private network namespace. It checks the page URL,
+title and navigator identity against the navigation and XHR headers.
+It reads a pending state before releasing the response and checks
+the DOM after the handler and microtask, two different 800 by 600
+PNGs and a clean browser exit. Both engines passed with `available p`.
+The embedded engine also passed with `available π`. The control
+returned the expected text but rejected the last screenshot.
+
+The adapter handles well-formed UTF-8, string completions, an initial
+blank document and credential-free HTTP URLs on 127.0.0.1. The request
+path allows a single same-origin GET to `/next` at a time. In the
+unchanged Shadowdriver crawler the parser reported `complete` inside
+the first inline script. Storage and general timers remain unqualified.
 
 The [pinned upstream license](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/LICENSE)
 is BSD-2-Clause. Keep Ladybird's notices, the facade's license file and

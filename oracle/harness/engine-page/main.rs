@@ -60,11 +60,16 @@ fn page() -> io::Result<()> {
     if !matches!(std::fs::File::open("/"), Err(e) if e.raw_os_error() == Some(libc::EPERM)) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    #[cfg(feature = "requests")]
+    let (request, data) = host.prepare(&socket)?;
+    #[cfg(not(feature = "requests"))]
     let (request, data) = packet::request(&socket)?;
     let (ToPage::Commit { id, .. }, Some(html)) = (request, data) else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    if prescan(&html) != Some(b"UTF-8") || prescan(b"<p>no label").is_some() {
+    let encoding = prescan(&html);
+    if encoding.is_some_and(|label| label != b"UTF-8") || prescan(b"<p>no label").is_some()
+        || prescan(b"<meta charset=utf-8>") != Some(b"UTF-8") {
         return Err(io::ErrorKind::InvalidData.into());
     }
     #[cfg(feature = "live")]
@@ -104,6 +109,8 @@ impl Browser {
     }
 
     fn exercise(&mut self) -> ResultOf<()> {
+        #[cfg(feature = "requests")]
+        self.configure()?;
         let html = b"<!doctype html><meta charset=utf-8><title>local</title><p>first</p>";
         let commit = ToPage::Commit { id: self.next_id, path: "/local".into(), bytes: html.len().try_into()? };
         println!("Commit: sending {} sealed bytes", html.len());

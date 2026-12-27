@@ -1,0 +1,7 @@
+--- a/crates/manganese/src/child.rs
++++ b/crates/manganese/src/child.rs
+@@ -59,2 +59,2 @@
+-        // Linux keeps this link bound to the running binary across upgrades.
+-        let mut command = Command::new("/proc/self/exe");
++        let executable = if role == "--page" { env!("ENGINE_PAGE") } else { "/proc/self/exe" };
++        let mut command = Command::new(executable);

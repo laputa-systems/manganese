@@ -11,11 +11,11 @@ This is the single plan for this repository: all current and future work, and th
   92983 of 93004 cases twice through Vanadium's grader. All 28349
   control passes survived. Keep the current browser usable and defer
   broader JavaScript dispatch. The [embedded page](../oracle/harness/engine-page/README.md)
-  now receives sealed HTML, runs JavaScript, measures layout and
-  responds to trusted mouse input. It needs a different memory policy.
-  Try synchronous software replay next. Compare browser-mediated
-  requests, persistence, navigation, cancellation and a full ten-tab
-  capture before selecting an engine.
+  now navigates through the browser, responds to a trusted click,
+  makes an asynchronous request and returns new pixels through CDP.
+  The unchanged Shadowdriver crawler first failed on parser readiness.
+  Check persistence, cancellation during navigation and the full
+  ten-tab capture. Resolve memory limits before selecting an engine.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -969,9 +969,9 @@ Keep the existing browser usable throughout. Experiments belong under
 
 | Build | What to demonstrate |
 |---|---|
-| Control | Manganese `1d08b666` with Vanadium `f75a160`. The static release is 31823336 bytes. Both debug and release passed 156 browser tests. The release passed the ten-tab crawler. Use the same driver for C. |
+| Control | Manganese `3db923bc` with Vanadium `5db8c4a1`. The static release is 31929432 bytes. Debug and release each passed 165 browser tests. The release passed 17 of 19 local pages and the ten-tab crawler. |
 | A. Upstream | The [pinned test-web build](../oracle/harness/wpt/README.md) runs the local pages on Threadripper's musl host. Its matching js and test262-runner built. The [LibJS comparison](../oracle/harness/engine-js/README.md) leaves 14 DataView cases with different expectations from the current draft and seven text import cases. Keep all 21 in the denominator. |
-| B. Reduced fork | The [packaging experiment](../oracle/harness/engine-closure/README.md) kept all 21 checks with 449872447 regular file bytes, down from 525242079. It removed eight helpers. Source reduction, helper shutdown and consumer behavior remain open. |
+| B. Reduced fork | The [packaging experiment](../oracle/harness/engine-closure/README.md) kept all 21 checks with 449872447 regular file bytes, down from 525242079. It removed eight helpers. Direct launch without the zygote closed all 60 traced tasks in two runs. Source reduction and consumer behavior remain open. |
 | C. Embedded engine | Keep LibWeb, LibJS, LibGC and LibWasm together behind Vanadium's page protocol. Use Manganese for process launch, origin checks, network, storage, CDP and shutdown. Prove what can be embedded before committing to a fork. |
 
 The [C trial](../oracle/harness/engine-page/README.md) at Vanadium
@@ -988,8 +988,20 @@ second click inside hit the element and changed the text. Both events
 were trusted. The page acknowledged Stop. Rendering through the
 upstream software compositor produced two correct sample frames
 outside confinement. The confined Render request tried to create
-a thread and timed out. The test uses a single opaque origin and
-a test client. It does not exercise the browser's network or storage.
+a thread and timed out. With synchronous recording and local replay,
+the confined page returned five sealed frames including text, alpha
+blending and a cleared text box.
+
+At Vanadium `2f8aec8`, a test build of the Manganese browser launched
+the embedded engine for page processes. A loopback application loaded
+through the browser network service. CDP input triggered a trusted
+click. While the server held the response, the page remained readable.
+The XHR load handler and a microtask updated the DOM and the next
+screenshot changed. Both browsers passed the ASCII journey. With
+Greek text the control updated the DOM but could not paint the result.
+The embedded engine painted both versions. The ten-tab crawler stopped
+at its first page. Its inline script read `complete` before
+`DOMContentLoaded`, where the control read `loading`.
 
 The [direct HTML host](../oracle/harness/html-parser/README.md) runs
 the donor tree builder against live Vanadium nodes. The isolated
@@ -998,11 +1010,8 @@ binaries and rejects the expected invalid one at validation. It rewrites
 owned code and prepares interpreter tables. Budget for that interface
 when comparing independent ports with a complete engine.
 
-Start C with one local application. Navigate with browser-supplied bytes,
-run a script against the live DOM, lay out and return pixels, accept input,
-complete an asynchronous browser-mediated request and read the changed
-page through CDP. Check storage across reload and cancellation during
-navigation. Run the existing ten-tab Shadowdriver capture unchanged.
+Continue C with parser readiness, storage across reload and cancellation
+during navigation. Run the existing ten-tab Shadowdriver capture unchanged.
 Record the first missing operation on each path. A screenshot from a
 second browser, an upstream JS shell score or a helper with direct
 network access cannot establish that the page boundary works.

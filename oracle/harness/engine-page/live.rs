@@ -70,15 +70,13 @@ impl Host {
             lb_eval(self.page, source.as_ptr(), source.len(), output.as_mut_ptr(), output.len(), &mut written)
         };
         check(status, written, output.len())?;
-        let text = std::str::from_utf8(&output[..written]).map_err(|_| Failure::Internal)?;
-        let units: Vec<_> = text.encode_utf16().collect();
-        Utf16::String.encode(&units).map_err(|_| Failure::Limit)
+        encode_text(&output[..written])
     }
 
     fn dispatch(&mut self, request: ToPage, data: Option<Vec<u8>>) -> Result<Reply, Failure> {
         if self.page.is_null() { return Err(Failure::Internal); }
         match (request, data) {
-            (ToPage::Evaluate { id, .. }, Some(bytes)) => {
+            (ToPage::Evaluate { id, .. } | ToPage::EvaluateByValue { id, .. }, Some(bytes)) => {
                 let result = self.evaluate(&bytes)?;
                 let value = Primitive::String { bytes: result.len() as u32 };
                 Ok((FromPage::Evaluated { id, value }, Some(result)))
@@ -147,6 +145,12 @@ impl Host {
             reply = self.dispatch(request, data);
         }
     }
+}
+
+fn encode_text(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Failure::Internal)?;
+    let units: Vec<_> = text.encode_utf16().collect();
+    Utf16::String.encode(&units).map_err(|_| Failure::Limit)
 }
 
 fn check(status: c_int, written: usize, capacity: usize) -> Result<(), Failure> {
@@ -219,6 +223,8 @@ impl Browser {
     pub(super) fn check_document(&mut self, result: Reply) -> ResultOf<()> {
         let (FromPage::Loaded { .. }, Some(dom)) = result else { return Err(format!("unexpected Commit reply {:?}", result.0).into()); };
         if !std::str::from_utf8(&dom)?.contains("<p>first</p>") { return Err("missing initial paragraph".into()); }
+        #[cfg(feature = "requests")]
+        self.check_identity()?;
         self.evaluate("let item = document.querySelector('p'); item.textContent", "first")?;
         self.evaluate("item.style.width = '47px'; item.textContent='λ🪶'", "λ🪶")?;
         self.evaluate("String(item === document.querySelector('p')) + ':' + item.offsetWidth + ':' + item.textContent",

@@ -87,7 +87,7 @@ else
     set -- "$@" --
 fi
 if [ -n "${LIBWEB_VARIANT:-}" ]; then
-    case $variant in pixels|requests|local-page) ;; *) echo 'Variant needs --build-pixels or --build-requests' >&2; exit 2 ;; esac
+    case $variant in pixels|requests|local-page) ;; *) echo 'Variant needs --build-pixels, --build-requests or --build-local-page' >&2; exit 2 ;; esac
     case $LIBWEB_VARIANT in
         *[!a-zA-Z0-9_./+-]*|[!/]*) echo 'Use a simple absolute path for LIBWEB_VARIANT' >&2; exit 2 ;;
     esac

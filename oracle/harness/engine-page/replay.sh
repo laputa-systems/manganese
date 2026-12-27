@@ -20,12 +20,14 @@ case "$#:${1:-}" in
         exit 0 ;;
     *) fail 'Try --help.' ;;
 esac
-test "$(hostname)" = threadripper || fail 'requires Threadripper'
+host=$(hostname)
+test "$host" = threadripper || fail 'requires Threadripper'
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot}"
 : "${LADYBIRD_ROOT:?build with ladybird.sh --system-allocator first}"
 : "${TMPDIR:?set TMPDIR to a dedicated checkout scratch directory}"
 case $TMPDIR in /*/.work/tmp|*/.work/tmp/*) ;; *) fail 'expected checkout scratch directory' ;; esac
-test "$(cd -P "$TMPDIR" && pwd)" = "$TMPDIR" || fail 'use a physical TMPDIR'
+scratch=$(cd -P "$TMPDIR" && pwd)
+test "$scratch" = "$TMPDIR" || fail 'use a physical TMPDIR'
 patches="$PWD/oracle/harness/engine-page"
 if [ "$variant" = pixels ]; then
     : "${PROBE:?set PROBE to the Vanadium facade directory}"
@@ -40,7 +42,9 @@ flock -n 9 || fail 'checkout is busy'
 revision=$(git rev-parse HEAD)
 changes=$(git status --porcelain)
 build=$(cat Build/release/COMMIT)
-test "$revision" = "$pin" && test "$build" = "$pin" && test -z "$changes" || fail "expected clean Ladybird $pin"
+if [ "$revision" != "$pin" ] || [ "$build" != "$pin" ] || [ -n "$changes" ]; then
+    fail "expected clean Ladybird $pin"
+fi
 rg -qx 'ENABLE_LADYBIRD_ALLOCATOR:BOOL=OFF' Build/release/CMakeCache.txt || fail 'expected system allocator'
 export LADYBIRD_SOURCE_DIR="$PWD" CC=clang CXX=clang++
 export CMAKE_BUILD_PARALLEL_LEVEL="$CPU_SLOT_COUNT" CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
@@ -57,7 +61,7 @@ bin="$HOME/.rustup/toolchains/$RUSTUP_TOOLCHAIN/bin"
 python="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin"
 export PATH="$bin:$python:$PWD/Build/ninja/usr/lib/ninja-build/bin:$PATH"
 set -- /usr/include/c++/*/x86_64-alpine-linux-musl
-test "$#" = 1 && test -d "$1" || fail 'expected one Alpine C++ target include directory'
+if [ "$#" != 1 ] || [ ! -d "$1" ]; then fail 'expected one Alpine C++ target include directory'; fi
 
 out="$TMPDIR/libweb-variant"
 mkdir -p "$out"
