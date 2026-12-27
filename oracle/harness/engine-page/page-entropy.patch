@@ -9,17 +9,16 @@ See ../engine-js/LICENSE.ladybird.
 
 --- a/AK/Rust/src/lib.rs
 +++ b/AK/Rust/src/lib.rs
-@@ -6,6 +6,17 @@
+@@ -6,6 +6,16 @@
 
  //! Rust views of shared AK data structures.
 
 +pub fn page_random_bytes(output: &mut [u8]) {
 +    unsafe extern "C" {
-+        fn manganese_page_random_word() -> u64;
++        safe fn manganese_page_random_word() -> u64;
 +    }
 +    for chunk in output.chunks_mut(8) {
-+        // SAFETY: the host installs the process seed before initializing the engine.
-+        let word = unsafe { manganese_page_random_word() }.to_ne_bytes();
++        let word = manganese_page_random_word().to_ne_bytes();
 +        chunk.copy_from_slice(&word[..chunk.len()]);
 +    }
 +}
@@ -29,25 +28,57 @@ See ../engine-js/LICENSE.ladybird.
  pub mod error;
 --- a/AK/Random.cpp
 +++ b/AK/Random.cpp
-@@ -88,6 +88,8 @@
-     return random_value % max_bounds;
- }
+@@ -10,42 +10,18 @@
+ #include <AK/Random.h>
+ #include <AK/String.h>
 
+-#if defined(AK_OS_LINUX)
+-#    include <sys/random.h>
+-#endif
+-
+-#if defined(AK_OS_WINDOWS)
+-#    include <AK/Windows.h>
+-#endif
 +extern "C" u64 manganese_page_random_word();
-+
- // https://w3c.github.io/webcrypto/#dfn-generate-a-random-uuid
- String generate_random_uuid()
+
+ static inline ErrorOr<void> csprng(void* const buf, size_t size)
  {
-@@ -95,7 +97,8 @@
-     Array<u8, 16> bytes;
-
-     // 2. Fill bytes with cryptographically secure random bytes.
--    fill_with_random(bytes.span());
-+    u64 words[2] { manganese_page_random_word(), manganese_page_random_word() };
-+    __builtin_memcpy(bytes.data(), words, sizeof(words));
-
-     return generate_uuid_from_bytes(bytes);
+-    // We shouldn't use OpenSSL's RAND_bytes function here, because we want to avoid adding dependencies to AK.
+-    // Therefore, we will use the best platform-specific CSPRNG.
+-#if defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID) || defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || AK_LIBC_GLIBC_PREREQ(2, 36)
+-    // This target also covers MacOS and iOS and they both seem to support arc4random_buf
+-    arc4random_buf(buf, size);
+-#elif defined(AK_OS_LINUX)
+-    unsigned char* out = (unsigned char*)buf;
+-    while (size > 0u) {
+-        // EINTR can be handled safely by just trying again. Others are fatal
+-        // See manual for more details
+-        int ret = getrandom(out, size, 0);
+-        if (ret == -1 && errno != EINTR) [[unlikely]]
+-            return Error::from_errno(errno);
+-
+-        // If ret > 0 then ret indicates how much was copied
+-        if (ret > 0) [[likely]] {
+-            size -= ret;
+-            out += ret;
+-        }
++    auto* out = static_cast<unsigned char*>(buf);
++    while (size) {
++        u64 word = manganese_page_random_word();
++        auto count = min(size, sizeof(word));
++        __builtin_memcpy(out, &word, count);
++        size -= count;
++        out += count;
+     }
+-#elif defined(AK_OS_WINDOWS)
+-    // Documented to always return TRUE
+-    g_system.ProcessPrng((PBYTE)buf, size);
+-#else
+-    static_assert(false, "This build target doesn't have a valid CSPRNG interface specified in AK/Random.cpp.");
+-#endif
+     return {};
  }
+
 --- a/Libraries/LibURL/Rust/src/origin.rs
 +++ b/Libraries/LibURL/Rust/src/origin.rs
 @@ -102,7 +102,7 @@

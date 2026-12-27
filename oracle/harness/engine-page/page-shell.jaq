@@ -1,0 +1,7 @@
+[.[] | select(.reason == "compiler-artifact") | .filenames[] | select(test("[.](rlib|so)$"))] as $libs |
+([$libs[] | select(test("/lib(ak|libjs_rust)-[a-f0-9]+[.]rlib$"))]) as $inputs |
+select(($inputs | length) == 2) |
+($libs | map(split("/")[:-1] | join("/")) | unique[] | "-Ldependency=" + .),
+($inputs[] | split("/")[-1] as $file |
+    ($file | ltrimstr("lib") | split("-")[0]) as $name |
+    "--extern", ($name + "=" + .), "--extern", ($name + "=" + (rtrimstr(".rlib") + ".rmeta")))

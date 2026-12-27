@@ -503,7 +503,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `e6390ead5ea6b35734a930bbcc8727f16f79de44`, and `SHADOWDRIVER_SOURCE` to the
+at `381614a84bb5d710b332f40cc91dc8cf792e4b94`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -569,9 +569,16 @@ futex operations. The guard in [charged.rs](charged.rs) rejects a second
 thread before confinement. The embedded role initializes its style index
 on startup, seeds a [per-process generator](page_entropy.rs) from the OS
 and supplies [random words](page-entropy.patch) to the donor after startup.
-The private manifest uses the existing locked rand_chacha 0.3.1. A traced
-Greek journey had one denied futex wake and no repeated waits. The filter
-is unchanged. Deep layout that exceeds the page stack remains a risk.
+Both AK entry points draw from the same generator. The private manifest
+uses the existing locked rand_chacha 0.3.1. A traced Greek journey had
+one denied futex wake and no repeated waits. The filter is unchanged.
+
+A page that fails to seed exits with 70. A missing seed, a generator
+already in use or a render call with too little stack left terminates
+the worker with 71, 72 or 73 respectively. A callback can hold heap
+borrows. Unwinding through the foreign call or switching threads would
+violate that contract. The browser reaps the worker. Deep layout can
+still exhaust the stack outside this guard.
 
 The static facade starts a visible page with an input queue. Each request
 check [dispatches expired timers](timers.patch) and offers a frame after
@@ -602,8 +609,8 @@ JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 167,510,504 byte static PIE,
-SHA-256 `1b784fbcb2d170c590f943eca83af4ada12d32cf7a63f936610b6bdf2b82158d`.
+On 2026-12-27 the build above produced a 167,514,752 byte static PIE,
+SHA-256 `bcfb14387dcd6154491d7fc59f43c1f37169f1d3571389b97831dfedd865d238`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -615,15 +622,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * [The crawler](pool.py) ran the pinned Shadowdriver test with two
   executables in the isolated root. Only the test and browser binaries
   supplied application code and resources. The ten tabs and the initial
-  page used 103,628 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,358,656 bytes charged and the whole trial at
-  163,418,112. Neither limit recorded an event during the crawl.
+  page used 103,608 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,588,032 bytes charged and the whole trial at
+  163,102,720. Neither limit recorded an event during the crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,492 KiB under
+  page or network worker. Network virtual size was 135,488 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -638,13 +645,13 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 737 contributed 7,047,031 bytes
+Of 961 C++ inputs reported by Ninja, 737 contributed 7,046,860 bytes
 of text across 23 Ladybird components. Four additional facade objects
-contributed 49,500 bytes. Some of the largest inputs follow.
+contributed 49,748 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 195 | 43,013,487 |
+| LibWeb bindings archive including bundled Rust | 195 | 43,004,054 |
 | Skia | 615 | 4,358,805 |
 | LibWeb C++ | 366 | 3,801,148 |
 | OpenSSL crypto | 858 | 3,461,957 |
@@ -653,7 +660,7 @@ contributed 49,500 bytes. Some of the largest inputs follow.
 | FreeType | 29 | 551,034 |
 | LibFetch C++ | 52 | 548,252 |
 | GNU C++ library | 88 | 402,401 |
-| AK C++ | 39 | 401,059 |
+| AK C++ | 39 | 400,888 |
 | LibWebCommon C++ | 78 | 375,485 |
 | LibUnicode C++ | 29 | 350,916 |
 | Compositor C++ | 15 | 302,140 |
@@ -678,6 +685,104 @@ headers and the installed vcpkg `share/*/copyright` files with the
 corresponding sources for review. This trial has no distribution bundle
 or clearance. The [integration plan](../../../docs/roadmap.md#bringing-the-engine-into-the-browser)
 orders removals and replacements by the actual consumers.
+
+## Collector and page lifetime
+
+The embedded experiment uses Ladybird's LibGC. The independent source
+review covered the pinned LibGC tree
+`f114fdc47f108f084cd6f5bfe2b4690a56595696`, [inline reclamation](decommit.patch)
+and the [page-only tables](page-tables.patch) against Manganese
+`882a87c9` and Vanadium `d970dc0`. A follow-up covered the
+[weak-token change](weak-tokens.patch). The review did not qualify
+the control heap, the browser sandbox or all transitive host calls.
+
+* The page thread owns the heap. The facade keeps explicit roots for
+  the traversable and document. Borrowed data lasts for the synchronous
+  call. A Rust container that keeps a cell longer needs an explicit
+  root or a traced edge. Stores into old objects must dirty the owner
+  card, including references in external storage.
+* Host frames can hold temporary cells. Keep stack scanning enabled
+  during page calls. Only [the isolated interpreter test](registry.rs)
+  forces movement, between scripts while the VM owns the active global
+  context. It compares addresses before and after collection and uses
+  the previously registered tokens again.
+* Only the page role reserves the descriptor and card tables. The
+  marker count must be one before any code caches it. Reclaim discarded
+  blocks inline. Linux can retain the pages after a lazy discard.
+  Continue to enforce the page and pool charge limits.
+* A worker closes its outstanding requests and drops both roots at Stop.
+  Process exit ends the lifetime. Do not reuse the VM after Stop or
+  initialization failure.
+
+The mixed test found a retention difference. Registering a target as
+its own unregister token kept it alive through full collections. A
+dead token could also remain reachable through a live target.
+[ECMAScript](https://tc39.es/ecma262/multipage/managing-memory.html#sec-finalization-registry.prototype.register)
+distinguishes these weak references from the held value. The patch
+visits only the held value strongly, clears each dead slot at sweep
+and retains live token chains by identity. It registers surviving
+slots with the moving collector. Only dead targets queue cleanup.
+No Web API promises a cleanup deadline.
+
+### Reproduce the collector checks
+
+Use [the static browser environment](#reproduce-on-threadripper).
+Set `FORGE_ROOT` to Vanadium's unpacked
+[compiler pin](https://github.com/laputa-systems/vanadium/blob/844c839/docs/roadmap.md).
+Run the two compiler checks on Threadripper.
+
+```sh
+export FORGE_ROOT
+for compiler in llvm forge; do
+    agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
+        sh "$p/gc-tests.sh" "$compiler" || exit 1
+done
+```
+
+[The standalone tests](gc-tests.sh) use the upstream Rust unit
+configuration, the pinned inputs and a pruned lock with identical
+package versions and checksums. They do not link the browser allocator
+or AK's C++ math shim. Both LLVM and strict Forge passed 33 tests in
+debug and release. With the inline reclamation patch removed all 32
+upstream cases passed and [the added case](block-reuse.rs) detected a
+decommit thread. It checks 16 discard and reuse cycles in one pool.
+
+The static build also runs the upstream C++ and Rust API tests against
+the browser's actual link inputs. [Both link maps](gc-link.sh) must
+retain the patched table initializer and Rust reclamation code.
+`LIBGC_VERIFY_MINOR_GC=1` makes the collector check reachability
+during young collections. The full suite uses the upstream default
+virtual reservation. The tail-capacity test requests that entire
+range. Applying the page's 16 GiB primitive storage limit to it fails.
+Run the upstream `cage_*` subset separately at 16 GiB, as the donor's
+CMake configuration does. The browser keeps the smaller reservation.
+All 168 checks passed, as did the two smaller reservation checks.
+
+The [lifetime test](https://github.com/laputa-systems/vanadium/blob/381614a84bb5d710b332f40cc91dc8cf792e4b94/tools/libweb-probe/lifetime.cpp)
+checks both table pointers before use, refuses a second initialization
+and refuses to reopen after Stop. It keeps an HTTP request pending
+across allocations and collection, checks a chain of weak maps and
+inspects the object fields through the facade. The response must still
+change the DOM and run its microtask. Ten runs recorded 31 collections
+each, including four minor ones. The old build retained a token after
+its last strong use. The fix passed both the indexed unregister checks
+and the [moving test](registry.rs).
+
+[The shell build](page-shell.sh) selects the AK and LibJS artifacts
+from the same Cargo invocation as the page. To compare it with the
+[static interpreter](../engine-js/README.md#static-interpreter),
+set `DONOR="$page/engine-js"` before entering the pinned grader's
+subshell. Export `MANGANESE_PAGE_TABLES=1`, `LIBGC_MARKER_THREADS=1`,
+`LIBGC_PRIMITIVE_STORAGE_CAGE_GIB=16`, `LIBJS_JIT=off` and
+`LIBWASM_JIT=off`. Run `grade 5 "$DONOR" page`. Compare the control,
+`reduced.log` and `page.log` with [compare.sh](../engine-js/compare.sh)
+and compare the lines starting with `test262/` for exact diagnostics.
+
+Both before and after the weak-token change, the shell linked with
+the page inputs passed the same 92,983 of 93,004 cases. It preserved
+all 28,349 control passes. The 21 failures had byte-identical
+diagnostics. This result covers the shell, including its own module
+loader. Browser execution and web conformance have separate checks.
 
 ## Paired web sample
 

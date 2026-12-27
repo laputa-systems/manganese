@@ -49,10 +49,46 @@ fn accepts(html: &[u8]) -> bool {
     utf8 && std::str::from_utf8(html).is_ok()
 }
 
+#[cfg(feature = "embedded")]
+#[repr(u8)]
+enum ResourceExit {
+    SeedFailure = 70,
+    MissingSeed = 71,
+    GeneratorUnavailable = 72,
+    RenderStack = 73,
+}
+
+#[cfg(feature = "embedded")]
+impl ResourceExit {
+    fn terminate(self) -> ! {
+        // A donor call can hold heap borrows and has no return value for refusal.
+        // The browser owns the worker, its descriptors and its charge group.
+        std::process::exit(i32::from(self as u8))
+    }
+}
+
+#[cfg(feature = "embedded")]
+pub(crate) fn embedded() -> std::process::ExitCode {
+    if let Err(error) = page_entropy::seed() {
+        eprintln!("could not seed the page generator: {error}");
+        return std::process::ExitCode::from(ResourceExit::SeedFailure as u8);
+    }
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(_) => std::process::ExitCode::FAILURE,
+    }
+}
+
+// SAFETY: the embedded page role supplies the only definition. A render call with
+// borrowed VM cells cannot unwind over the FFI or fall back to another thread.
+#[cfg(feature = "embedded")]
+#[unsafe(no_mangle)]
+extern "C" fn manganese_page_out_of_stack() -> ! {
+    ResourceExit::RenderStack.terminate()
+}
+
 pub(crate) fn run() -> io::Result<()> {
     let socket = child::channel()?;
-    #[cfg(feature = "embedded")]
-    page_entropy::seed()?;
     #[cfg(feature = "live")]
     let host = live::Host::initialize()?;
     let bytes = web_protocol::MAX_DOM.max(4 * web_protocol::MAX_PIXELS);

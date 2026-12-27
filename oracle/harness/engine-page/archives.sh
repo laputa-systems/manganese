@@ -16,17 +16,17 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/usr/bin/clang
 export LADYBIRD_LINKS_AK=1 LADYBIRD_PYTHON="$python/python3.13" LADYBIRD_STATIC_FLY_STRINGS="$build/AK/Utf16StaticFlyStrings.rs"
 export LLVM_LIBC_INCLUDE_DIR="$deps/include/llvm-libc"
 export LIBWEB_RUST_BINDINGS="$build/Libraries/LibWeb/Bindings/RustBindings.rs" LIBWEB_PREPARSED_UA_STYLESHEETS="$build/Libraries/LibWeb/CSS/PreparsedUserAgentStyleSheets.rs"
-cargo build --release --lib --locked --offline --target=x86_64-unknown-linux-musl \
+cargo build --release --lib --locked --offline --message-format=json-render-diagnostics --target=x86_64-unknown-linux-musl \
     --target-dir "$out/static-cargo" --no-default-features \
-    -p compositor_core -p libcompositing_rust -p libfetch_rust -p libgc_rust -p libgfx_rust -p libhttp_rust \
+    -p compositor_core -p libcompositing_rust -p libfetch_rust -p libgc_rust -p libgc_api_test -p libgfx_rust -p libhttp_rust \
     -p libipc_rust -p libregex_rust -p libtextcodec_rust -p libunicode_rust -p liburl_rust -p libwebcommon_rust \
     -p libxml_rust -p libweb_bindings_rust \
-    --features=allocator,libhttp_rust/cpp,libfetch_rust/cpp,libipc_rust/cpp_transport,libunicode_rust/idna
+    --features=allocator,libhttp_rust/cpp,libfetch_rust/cpp,libipc_rust/cpp_transport,libunicode_rust/idna >"$stage/artifacts"
 
 jaq -er --arg root "$PWD" --arg ports "$ports" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
-test "$units" -eq 37 || { echo 'unexpected CPU or LibWeb objects' >&2; exit 1; }
+test "$units" -eq 60 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
 while IFS="$(printf '\t')" read -r object source flags; do
     mkdir -p "$stage/objects/${object%/*}"
     printf '%s\n' "$flags" >"$stage/flags"
@@ -49,11 +49,21 @@ input() {
     printf '%s\n' "$1"
 }
 builtins=$(clang -print-libgcc-file-name)
+rg '^(Tests/LibGC|Libraries/LibTest)/' "$stage/units" >"$stage/gc-units"
+test_count=$(wc -l <"$stage/gc-units")
+test "$test_count" -eq 23 || { echo 'unexpected LibGC test inputs' >&2; exit 1; }
+{
+    while IFS="$(printf '\t')" read -r object _; do
+        input "$stage/objects/$object"
+    done <"$stage/gc-units"
+    input "$out/static-cargo/$triple/release/liblibgc_api_test.a"
+} >"$stage/gc.rsp"
 {
     input "$stage/libweb-static/libweb-probe.a"
     printf '%s\n' --start-lib
     while IFS= read -r object; do
         case "$object" in
+            Tests/*|Libraries/LibTest/*) echo "test in page link: $object" >&2; exit 1 ;;
             */SkiaVulkanMemoryAllocator.cpp.o|*/VulkanContext.cpp.o|*/VulkanImage.cpp.o|*/ImportedYCbCrVulkanImage.cpp.o|*/GlobalFontConfig.cpp.o) continue ;;
         esac
         if [ -f "$stage/objects/$object" ]; then

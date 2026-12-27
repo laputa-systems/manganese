@@ -1,6 +1,7 @@
 """Delegate renderer memory limits for one local comparison."""
+from argparse import ArgumentParser
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from enum import StrEnum
 import os
 from pathlib import Path
@@ -17,12 +18,12 @@ class Limits(StrEnum):
     DELEGATED = 'delegated'
 
 
-def add_limits(parser) -> None:
+def add_limits(parser: ArgumentParser) -> None:
     parser.add_argument('--limits', type=Limits, choices=Limits, default=Limits.SHARED,
                         help='share the current group (default) or delegate a private 384 MiB leaf to the renderer pool')
 
 
-def budget(limits: Limits):
+def budget(limits: Limits) -> AbstractContextManager[Path | None]:
     return delegated() if limits is Limits.DELEGATED else nullcontext()
 
 

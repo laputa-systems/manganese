@@ -65,9 +65,34 @@ class SampleTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertNotEqual(measure(rows.replace(old, new)).returncode, 0)
         for forbidden in ['libjs_jit-a.0.o', 'libvulkan.a(loader.o)', 'libfontconfig.a(font.o)',
-                          'libjs_engine-a.rlib(control.o)', 'libfont_match.rlib(control.o)']:
+                          'libjs_engine-a.rlib(control.o)', 'libfont_match.rlib(control.o)',
+                          'liblibgc_api_test.a(ffi.o)', 'standalone-random.o', 'lifetime.o', 'Tests/LibGC/api.cpp.o']:
             with self.subTest(forbidden=forbidden):
                 self.assertNotEqual(measure(rows + f'0x1e0 11 1 /lib/{forbidden}:(.text)\n').returncode, 0)
+
+    def test_gc_inputs_must_come_from_the_page_build(self):
+        rows = [
+            '/build/objects/Libraries/LibGC/CMakeFiles/LibGC.dir/HeapBlock.cpp.o:(.text.startup)',
+            'liblibgc_rust.a(libgc_rust-1.o):(.text.10block_pool9BlockPool7reclaim)',
+            ' 0000 GC::g_block_descriptors',
+            ' 0008 gc_card_table',
+        ]
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'link.map'
+
+            def check(content, root='/build'):
+                path.write_text('\n'.join(content))
+                return subprocess.run(['sh', '-ec', '. "$1"; require_gc_link "$2" "$3"',
+                                       'check', HERE / 'gc-link.sh', path, root],
+                                      capture_output=True, text=True, timeout=5)
+
+            self.assertEqual(check(rows).returncode, 0)
+            self.assertNotEqual(check(rows, '/different').returncode, 0)
+            for missing in rows:
+                with self.subTest(missing=missing):
+                    failure = check([row for row in rows if row != missing])
+                    self.assertNotEqual(failure.returncode, 0)
+                    self.assertIn('missing page table setup or block reclamation', failure.stderr)
 
     def test_worker_mapping_must_fit_the_hard_limit(self):
         with tempfile.TemporaryDirectory() as directory:

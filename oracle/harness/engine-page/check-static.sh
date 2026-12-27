@@ -2,6 +2,7 @@
 # Repeat the facade checks against exactly the inputs sent to the browser linker.
 set -eu
 . oracle/harness/engine-js/static.sh
+. oracle/harness/engine-page/gc-link.sh
 source=$1
 dir=$2
 toolchain=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
@@ -12,7 +13,7 @@ check() {
     shift
     prlimit --core=0:0 -- timeout -k 2 30 bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net \
         --clearenv --dev /dev --proc /proc --ro-bind "$dir/test/$name" /test --remount-ro / \
-        --setenv MANGANESE_PAGE_TABLES 1 --setenv LIBGC_MARKER_THREADS 3 --setenv LIBGC_PRIMITIVE_STORAGE_CAGE_GIB 16 -- /test "$@"
+        --setenv LIBGC_VERIFY_MINOR_GC 1 --setenv MANGANESE_PAGE_TABLES 1 --setenv LIBGC_MARKER_THREADS 3 --setenv LIBGC_PRIMITIVE_STORAGE_CAGE_GIB 16 -- /test "$@"
 }
 clang -Wall -Wextra -Werror -fPIE -std=c11 -c "$source/standalone-random.c" -o "$dir/test/standalone-random.o"
 for test in navigation smoke requests scroll pixels; do
@@ -31,3 +32,33 @@ for test in navigation smoke requests scroll pixels; do
     if [ "$test" = pixels ]; then check pixels --text; fi
     rm "$dir/test/$test"
 done
+
+g="$dir/test"
+clang -fuse-ld=lld -L"$rustlib" -static-pie -Wl,--gc-sections,--threads="$CPU_SLOT_COUNT" \
+    "$dir/libweb-static/lifetime.o" "$g/standalone-random.o" "-Wl,@$dir/page.rsp" -lgcc_eh -o "$g/lifetime"
+require_static_pie "$g/lifetime" "$g"
+prlimit --core=0:0 -- timeout -k 2 30 bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net \
+    --clearenv --dev /dev --proc /proc --ro-bind "$g/lifetime" /test --remount-ro / -- /test --nonpage
+check lifetime --stop-before-open
+check lifetime
+
+clang -fuse-ld=lld -L"$rustlib" -static-pie -Wl,--gc-sections,--threads="$CPU_SLOT_COUNT" \
+    "$g/standalone-random.o" "-Wl,@$dir/gc.rsp" "-Wl,@$dir/page.rsp" \
+    "-Wl,-Map=$g/gc.map" -lgcc_eh -o "$g/TestLibGC"
+require_static_pie "$g/TestLibGC" "$g"
+require_gc_link "$g/gc.map" "$dir"
+mkdir "$g/work"
+run_gc() {
+    expected=$1
+    shift
+    prlimit --core=0:0 -- timeout -k 2 60 bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net \
+        --clearenv --dev /dev --proc /proc --ro-bind "$g/TestLibGC" /test --bind "$g/work" /tmp --chdir /tmp --remount-ro / \
+        --setenv MANGANESE_PAGE_TABLES 1 --setenv LIBGC_MARKER_THREADS 1 --setenv LIBGC_VERIFY_MINOR_GC 1 \
+        "$@" >"$g/result" 2>&1 || { cat "$g/result" >&2; return 1; }
+    awk -v expected="$expected" '
+        /^All [0-9]+ tests passed[.]$/ { passed += $2 }
+        END { print "TestLibGC", passed+0, "/", expected; exit (passed != expected) }
+    ' "$g/result" || { cat "$g/result" >&2; return 1; }
+}
+run_gc 168 -- /test --jobs 1
+run_gc 2 --setenv LIBGC_PRIMITIVE_STORAGE_CAGE_GIB 16 -- /test --jobs 1 'cage_*'

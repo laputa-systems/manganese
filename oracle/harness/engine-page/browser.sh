@@ -2,6 +2,7 @@
 # Link through the normal release path with a private manifest, lockfile and target directory.
 set -eu
 . oracle/harness/engine-js/static.sh
+. oracle/harness/engine-page/gc-link.sh
 wpt_stage=$1
 out=$2
 harness=$PWD/oracle/harness/engine-page
@@ -37,6 +38,7 @@ bwrap --die-with-parent --unshare-user --dev-bind / / \
     --chdir "$PWD" -- sh scripts/native native-release >&2
 binary="$out/host/x86_64-unknown-linux-musl/release/manganese"
 require_static_pie "$binary" "$wpt_stage"
+require_gc_link "$PAGE_MAP" "$wpt_stage"
 sh "$harness/measure.sh" "$PAGE_MAP" >"$wpt_stage/link.tsv"
 cp "$binary" "$wpt_stage/manganese"
 mv "$PAGE_MAP" "$out/browser.map"

@@ -128,6 +128,7 @@ if [ "$variant" = static ]; then
         Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
         AK/Rust/src/lib.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
+        Libraries/LibJS/Rust/src/runtime/finalization_registry.rs \
         Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
         Libraries/LibWeb/Rust/src/css/style/random_bases.rs Libraries/LibWasm/Engine/src/runtime/memory.rs \
         Libraries/LibWeb/HTML/LocalNavigable.cpp Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp \
@@ -137,7 +138,7 @@ if [ "$variant" = static ]; then
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python"
@@ -154,6 +155,7 @@ if [ "$variant" = static ]; then
     unset LD_LIBRARY_PATH PKG_CONFIG_PATH CC CXX XDG_CACHE_HOME
     export PATH="$host_path" CARGO_HOME="$host_cargo"
     run_job sh "$patches/check-static.sh" "$probe" "$wpt_stage"
+    run_job sh "$patches/page-shell.sh" "$wpt_stage" "$out"
     run_job sh "$patches/browser.sh" "$wpt_stage" "$out"
     exit
 fi

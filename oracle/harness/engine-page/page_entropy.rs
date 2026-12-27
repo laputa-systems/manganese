@@ -1,5 +1,6 @@
 //! Supply document-local randomness after the renderer has given up system access.
 use rand_chacha::{ChaCha20Rng, rand_core::{OsRng, RngCore, SeedableRng}};
+use super::ResourceExit;
 use std::io;
 use std::sync::{Mutex, OnceLock};
 
@@ -13,9 +14,8 @@ pub(super) fn seed() -> io::Result<()> {
 // SAFETY: the embedded page role supplies the only definition of this donor import.
 #[unsafe(no_mangle)]
 extern "C" fn manganese_page_random_word() -> u64 {
-    let Some(mut source) = SOURCE.get().and_then(|rng| rng.try_lock().ok()) else {
-        std::process::exit(1);
-    };
+    let Some(source) = SOURCE.get() else { ResourceExit::MissingSeed.terminate() };
+    let Ok(mut source) = source.try_lock() else { ResourceExit::GeneratorUnavailable.terminate() };
     source.next_u64()
 }
 

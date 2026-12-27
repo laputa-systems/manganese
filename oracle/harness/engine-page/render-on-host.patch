@@ -71,18 +71,23 @@ See ../engine-js/LICENSE.ladybird.
  pub(crate) use owner::{process_style, release_unused_memory_of_style_layout_threads};
  mod wait;
 
-@@ -948,6 +950,10 @@
+@@ -948,6 +950,15 @@
      if cfg!(test) {
          return job();
      }
 +    if RENDER_ON_HOST {
-+        assert!(stack_has_room_for_render_job(tree_depth), "render job exceeds page stack");
++        if !stack_has_room_for_render_job(tree_depth) {
++            unsafe extern "C" {
++                safe fn manganese_page_out_of_stack() -> !;
++            }
++            manganese_page_out_of_stack();
++        }
 +        return owner::hold(job);
 +    }
      let thread = crate::stage_thread::render_thread();
      if thread.is_current() || owner::is_held_here() {
          return job();
-@@ -966,7 +972,7 @@
+@@ -966,7 +977,7 @@
  /// Waits until the Render thread has run the jobs handed to it before. A thread that holds the render owner's slot
  /// waits for nothing: no job on the render states runs elsewhere meanwhile, and one waiting for the slot waits for it.
  fn wait_for_render_side() {
@@ -91,7 +96,7 @@ See ../engine-js/LICENSE.ladybird.
          return;
      }
      crate::stage_thread::render_thread().run(|| ());
-@@ -1006,6 +1012,9 @@
+@@ -1006,6 +1017,9 @@
      if cfg!(test) {
          return job();
      }

@@ -32,7 +32,7 @@
      let args: Vec<_> = std::env::args_os().skip(1).collect();
 -    if let [role] = args.as_slice() && role == "--page" { return page_main(); }
 +    if let [role] = args.as_slice() && role == "--page" {
-+        return if page::run().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
++        return page::embedded();
 +    }
      if let [role] = args.as_slice() && role == "--network" {
          return if network::run().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
