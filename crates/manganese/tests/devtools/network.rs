@@ -27,6 +27,27 @@ fn with_peer(serve: impl FnOnce() + Send, browse: impl FnOnce()) {
     });
 }
 
+#[test]
+fn response_mutations_reach_the_observer_before_another_command() {
+    let listener = server();
+    let mut client = Client::open();
+    let tab = &client.initial();
+    local_page(&mut client, tab, &listener, "<!doctype html><body><p id=out>old</p>");
+    let root = client.call(tab, "DOM.getDocument", json!({"depth":-1}));
+    let text = &root["root"]["children"][1]["children"][1]["children"][0]["children"][0];
+    assert_eq!(text["nodeValue"], "old");
+    client.eval(tab, "var xhr=new XMLHttpRequest(); xhr.open('GET','/text'); \
+        xhr.onload=function(){document.getElementById('out').firstChild.data=xhr.responseText};xhr.send()");
+    let (socket, line) = request(&listener);
+    assert!(line.starts_with("GET /text HTTP/1.1"));
+    reply(socket, "200 OK\r\nContent-Type: text/plain", "arrived");
+    let event: serde_json::Value = serde_json::from_slice(&client.receive()).unwrap();
+    assert_eq!(event["sessionId"], *tab);
+    assert_eq!(event["method"], "DOM.characterDataModified");
+    assert_eq!(event["params"], json!({"nodeId":text["nodeId"],"characterData":"arrived"}));
+    client.close();
+}
+
 fn accept(listener: &TcpListener) -> TcpStream {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 

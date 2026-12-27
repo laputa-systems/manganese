@@ -262,7 +262,9 @@ The browser assigns backend IDs by the document's stable creation keys.
 A snapshot's traversal indices are local to that snapshot. When the
 inspector observes a text node reduced to hidden whitespace it retires
 the frontend ID on that attachment. An attachment including all
-whitespace retains its ID. Automatic mutation events remain open.
+whitespace retains its ID. A visible node moved with `appendChild` or
+`insertBefore` keeps its backend ID. A client that saw it removed must
+use the new frontend ID, even if the node ends up where it started.
 Committing a replacement invalidates both frontend and backend IDs and
 sends `DOM.documentUpdated` to active attachments. `DOM.disable`
 discards the attachment's bindings and subscription.
@@ -293,9 +295,21 @@ the document and reads the offset before returning can still see
 the old position until layout runs. A new page starts at the origin.
 Partial reveal rectangles remain open.
 
-The page keeps a fixed tree structure after parsing. Inspector snapshots therefore
-use the document's preorder indices internally. Adding structural edits
-requires stable page identifiers and change notifications.
+The first `DOM.getDocument` starts observation. Each script, input and
+network response turn drains changes before the next command. The
+browser validates the entire batch against the baseline's document
+keys, parent links, node kinds and attributes before publishing events.
+A later attachment reads the shared tree and gets its own bindings.
+Expanded parents receive child removal and insertion messages. Other
+bound parents receive updated child counts. Bound nodes receive
+attribute and character data events in order, including intermediate
+values. A drain can hold 4096 edits and 1 MiB of changed strings. If
+the journal overflows or the snapshot or event data exceeds 8 MiB,
+the browser drops the baseline and sends `DOM.documentUpdated` to each
+attachment. Request the document again to resume. A malformed edit
+ends the page.
+
+
 `Memory.getDOMCounters` reads the document's node and listener counts
 directly from the page process. The node count includes whitespace.
 The listener count tracks registrations on the window, document and its nodes

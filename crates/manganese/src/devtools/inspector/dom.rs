@@ -1,3 +1,4 @@
+mod changes;
 mod geometry;
 
 use std::cell::Cell;
@@ -111,11 +112,12 @@ impl Attachment {
 pub(in crate::devtools) struct Dom {
     backend: Bindings,
     sessions: Vec<Attachment>,
+    observed: Option<Document>,
 }
 
 impl Dom {
     pub(in crate::devtools) fn new(ids: NodeIds) -> Self {
-        Self { backend: Bindings::new(ids), sessions: Vec::new() }
+        Self { backend: Bindings::new(ids), sessions: Vec::new(), observed: None }
     }
 
     pub(in crate::devtools) fn inherit(&mut self, previous: Self) {
@@ -129,12 +131,12 @@ impl Dom {
         }
     }
 
-    fn session(&mut self, client: &RendererClient) -> &mut Attachment {
+    fn session_index(&mut self, client: &RendererClient) -> usize {
         if let Some(index) = self.sessions.iter().position(|s| client.same_session(&s.client)) {
-            return &mut self.sessions[index];
+            return index;
         }
         self.sessions.push(Attachment::new(client, self.backend.pool.clone()));
-        self.sessions.last_mut().expect("just inserted the attachment")
+        self.sessions.len() - 1
     }
 
     fn backend(&mut self, nodes: &[Node]) -> Result<Vec<i32>> {
@@ -142,10 +144,18 @@ impl Dom {
     }
 }
 
-struct Tree<'a> {
+struct Document {
     nodes: Vec<Node>,
     children: Vec<Vec<usize>>,
     backend: Vec<i32>,
+    hidden: Vec<bool>,
+}
+
+struct Tree<'a> {
+    nodes: &'a [Node],
+    children: &'a [Vec<usize>],
+    backend: &'a [i32],
+    hidden: &'a [bool],
     frame: &'a str,
     url: &'a str,
 }
@@ -166,17 +176,28 @@ fn attributes(pairs: &[(String, String)]) -> String {
     out
 }
 
-impl<'a> Tree<'a> {
-    fn new(nodes: Vec<Node>, backend: Vec<i32>, frame: &'a str, url: &'a str, session: &mut Attachment) -> Self {
+impl Document {
+    fn new(nodes: Vec<Node>, backend: Vec<i32>) -> Self {
         let mut children = vec![Vec::new(); nodes.len()];
         for (index, node) in nodes.iter().enumerate().skip(1) {
-            if !session.whitespace && matches!(&node.kind, NodeKind::Text(text) if whitespace(text)) {
-                session.bindings.unbind(node.key);
-                continue;
-            }
             children[node.parent as usize].push(index);
         }
-        Self { nodes, children, backend, frame, url }
+        let hidden = nodes.iter().map(|node| matches!(&node.kind, NodeKind::Text(text) if whitespace(text))).collect();
+        Self { nodes, children, backend, hidden }
+    }
+
+    fn tree<'a>(&'a self, frame: &'a str, url: &'a str) -> Tree<'a> {
+        Tree { nodes: &self.nodes, children: &self.children, backend: &self.backend, hidden: &self.hidden, frame, url }
+    }
+}
+
+impl Tree<'_> {
+    fn shown(&self, index: usize, session: &Attachment) -> std::borrow::Cow<'_, [usize]> {
+        let children = &self.children[index];
+        if session.whitespace || !children.iter().any(|&i| self.hidden[i]) {
+            return std::borrow::Cow::Borrowed(children);
+        }
+        std::borrow::Cow::Owned(children.iter().copied().filter(|&i| !self.hidden[i]).collect())
     }
 
     fn node(&self, session: &Attachment, params: Option<&[u8]>) -> Result<usize> {
@@ -185,7 +206,7 @@ impl<'a> Tree<'a> {
             optional("objectId", FieldKind::String),
         ])?;
         match (front, back, object) {
-            (Some(FieldValue::Int(id)), None, None) => session.bindings.lookup(&self.nodes, id),
+            (Some(FieldValue::Int(id)), None, None) => session.bindings.lookup(self.nodes, id),
             (None, Some(FieldValue::Int(id)), None) => {
                 self.backend.iter().position(|&value| value == id).ok_or_else(missing)
             }
@@ -247,9 +268,9 @@ impl<'a> Tree<'a> {
                     let id = if bind { session.bindings.bind(node.key)? } else { session.bindings.get(node) };
                     self.header(&mut out, index, id, parent);
                     if matches!(self.nodes[index].kind, NodeKind::Document | NodeKind::Element { .. }) {
-                        let children = &self.children[index];
+                        let children = self.shown(index, session);
                         out.push_str(&format!(r#","childNodeCount":{}"#, children.len()));
-                        let text = matches!(children.as_slice(), [only] if matches!(self.nodes[*only].kind, NodeKind::Text(_)));
+                        let text = matches!(children.as_ref(), [only] if matches!(self.nodes[*only].kind, NodeKind::Text(_)));
                         if depth > 0 || text {
                             if bind { session.expanded.insert(node.key); }
                             out.push_str(r#","children":["#);
@@ -271,17 +292,18 @@ impl<'a> Tree<'a> {
     fn expand(&self, session: &mut Attachment, root: usize, depth: usize) -> Result<()> {
         let mut work = vec![(root, depth)];
         while let Some((index, depth)) = work.pop() {
-            if depth == 0 || self.children[index].is_empty() { continue; }
+            let children = self.shown(index, session);
+            if depth == 0 || children.is_empty() { continue; }
             if session.expanded.contains(&self.nodes[index].key)
-                && self.children[index].iter().all(|&child| session.bindings.get(&self.nodes[child]) != 0) {
+                && children.iter().all(|&child| session.bindings.get(&self.nodes[child]) != 0) {
                 if depth > 1 {
-                    work.extend(self.children[index].iter().rev().map(|child| (*child, depth - 1)));
+                    work.extend(children.iter().rev().map(|child| (*child, depth - 1)));
                 }
                 continue;
             }
             let parent = session.bindings.get(&self.nodes[index]);
             let mut event = format!(r#"{{"method":"DOM.setChildNodes","params":{{"parentId":{parent},"nodes":["#);
-            for (n, &child) in self.children[index].iter().enumerate() {
+            for (n, &child) in children.iter().enumerate() {
                 if n > 0 { event.push(','); }
                 event.push_str(&self.subtree(session, child, depth - 1, Exposure::Bind, Some(parent))?);
             }
@@ -322,7 +344,7 @@ fn depth(params: Option<&[u8]>, default: usize) -> Result<usize> {
 fn frontend(tree: &Tree<'_>, session: &Attachment, params: Option<&[u8]>) -> Result<usize> {
     let [id] = fields(params, [required("nodeId", FieldKind::Int)])?;
     let Some(FieldValue::Int(id)) = id else { return Err(Error::Invalid("nodeId".into())); };
-    session.bindings.lookup(&tree.nodes, id)
+    session.bindings.lookup(tree.nodes, id)
 }
 
 impl Tab {
@@ -337,7 +359,8 @@ impl Tab {
                     Some(FieldValue::String(value)) if value == "all" => true,
                     _ => return Err(Error::Invalid("Invalid includeWhitespace".into())),
                 };
-                let session = self.dom.session(client);
+                let index = self.dom.session_index(client);
+                let session = &mut self.dom.sessions[index];
                 if session.whitespace != include {
                     session.reset();
                     session.whitespace = include;
@@ -346,6 +369,9 @@ impl Tab {
             }
             Command::Disable => {
                 self.dom.sessions.retain(|s| !client.same_session(&s.client));
+                if self.dom.sessions.is_empty() && self.dom.observed.take().is_some() {
+                    self.page.disable_changes()?;
+                }
                 return Ok("{}".into());
             }
             Command::Counters => {
@@ -354,11 +380,16 @@ impl Tab {
             }
             Command::Document => {
                 let depth = depth(params, 2)?;
-                let nodes = self.page.snapshot()?;
-                let backend = self.dom.backend(&nodes)?;
-                let session = self.dom.session(client);
+                if self.dom.observed.is_none() {
+                    let nodes = self.page.observe_changes()?;
+                    let backend = self.dom.backend(&nodes)?;
+                    self.dom.observed = Some(Document::new(nodes, backend));
+                }
+                let index = self.dom.session_index(client);
+                let session = &mut self.dom.sessions[index];
                 session.reset();
-                let tree = Tree::new(nodes, backend, &self.frame, self.document.url(), session);
+                let document = self.dom.observed.as_ref().expect("started observing the document");
+                let tree = document.tree(&self.frame, self.document.url());
                 let root = tree.subtree(session, 0, depth, Exposure::Bind, None)?;
                 return Ok(format!(r#"{{"root":{root}}}"#));
             }
@@ -368,7 +399,8 @@ impl Tab {
         let backend = self.dom.backend(&nodes)?;
         let mut transient = Attachment::new(client, self.dom.backend.pool.clone());
         let session = self.dom.sessions.iter_mut().find(|s| client.same_session(&s.client)).unwrap_or(&mut transient);
-        let tree = Tree::new(nodes, backend, &self.frame, self.document.url(), session);
+        let document = Document::new(nodes, backend);
+        let tree = document.tree(&self.frame, self.document.url());
         match inspection {
             Inspection::Describe => {
                 let index = tree.node(session, params)?;

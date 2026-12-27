@@ -376,6 +376,11 @@ impl Tab {
         let id = request.id;
         let result = self.handle(events, &request, &mut poll_requests);
         let follow_up = if poll_requests { self.poll_requests(events) } else { Ok(()) };
+        let result = match (&follow_up, result) {
+            (Err(error), Ok(_)) if error.kind() == std::io::ErrorKind::InvalidData =>
+                Err(Error::Unavailable("Invalid page reply".into())),
+            (_, result) => result,
+        };
         match result {
             Ok(value) => request.respond(format!(r#"{{"id":{id},"result":{value}}}"#).as_bytes()),
             Err(error) => {

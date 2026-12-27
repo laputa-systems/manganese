@@ -269,7 +269,32 @@ impl Page {
     }
 
     pub fn snapshot(&mut self) -> io::Result<Vec<web_protocol::Node>> {
-        let (_, bytes) = self.process.call(ToPage::Snapshot { id: self.process.next }, None)?;
+        self.read_snapshot(ToPage::Snapshot { id: self.process.next })
+    }
+
+    pub fn observe_changes(&mut self) -> io::Result<Vec<web_protocol::Node>> {
+        self.read_snapshot(ToPage::ObserveChanges { id: self.process.next })
+    }
+
+    pub fn drain_changes(&mut self) -> io::Result<web_protocol::Changes> {
+        let (_, bytes) = self.process.call(ToPage::DrainChanges { id: self.process.next }, None)?;
+        web_protocol::decode_changes(&bytes.ok_or(io::ErrorKind::InvalidData)?)
+            .inspect_err(|_| self.process.worker.terminate())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    pub fn terminate(&mut self) { self.process.worker.terminate(); }
+
+    pub fn disable_changes(&mut self) -> io::Result<()> {
+        let (reply, _) = self.process.call(ToPage::DisableChanges { id: self.process.next }, None)?;
+        match reply {
+            FromPage::ChangesDisabled { .. } => Ok(()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    fn read_snapshot(&mut self, request: ToPage) -> io::Result<Vec<web_protocol::Node>> {
+        let (_, bytes) = self.process.call(request, None)?;
         web_protocol::decode_snapshot(&bytes.ok_or(io::ErrorKind::InvalidData)?)
             .inspect_err(|_| self.process.worker.terminate())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))

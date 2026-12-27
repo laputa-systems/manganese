@@ -335,9 +335,14 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
-            ToPage::Snapshot { .. } => {
+            ToPage::Snapshot { .. } | ToPage::ObserveChanges { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-                match page.snapshot().and_then(|nodes| {
+                let nodes = if matches!(request, ToPage::ObserveChanges { .. }) {
+                    page.observe_changes()
+                } else {
+                    page.snapshot()
+                };
+                match nodes.and_then(|nodes| {
                     web_protocol::encode_snapshot(nodes.as_slice()).map_err(|_| Error::Limit)
                 }) {
                     Ok(data) => {
@@ -348,6 +353,21 @@ pub fn run() -> io::Result<()> {
                     Err(error) => failure(error),
                 }
             }
+            ToPage::DrainChanges { .. } => {
+                let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                let data = web_protocol::encode_changes(&page.drain_protocol_changes())
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                let bytes = data.len() as u32;
+                packet::reply(&socket, &FromPage::Changes { id, bytes }, Some(&data))?;
+                continue;
+            }
+            ToPage::DisableChanges { .. } => {
+                page.as_ref().ok_or(io::ErrorKind::InvalidData)?.disable_changes();
+                packet::reply(&socket, &FromPage::ChangesDisabled { id }, None)?;
+                continue;
+            }
+            ToPage::CreateWorld { .. } | ToPage::EvaluateWorld { .. }
+            | ToPage::EvaluateWorldByValue { .. } => Failure::Unsupported,
             ToPage::Query { scope, .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
                 let selector = Utf16::Selector.decode(&data.ok_or(io::ErrorKind::InvalidData)?)

@@ -40,14 +40,13 @@ This is the single plan for this repository: all current and future work, and th
   can no longer close an area.
 
 - **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
-  All fourteen required observations pass. The nineteen pages run twice
-  each in Hydrogen, Manganese and pinned Ladybird. Both controls match
-  all nineteen. Three new requirements cover foster parenting, including
-  nested elements and a live list retained across two script checkpoints.
-  The browser also checks that inserting before a table never repeats a
-  blocking stylesheet request. Manganese still fails to load the two
-  formatting cases, the connected move and the Promise job case.
-  `document.write` throws TypeError. Promote each with its verified fix.
+  All seventeen required observations pass. The nineteen pages ran twice
+  each in Hydrogen, Manganese and pinned Ladybird. Both controls matched
+  all nineteen. The three new requirements check reconstruction of
+  formatting elements, original attributes after a script edit and live
+  node identity across a connected subtree move. Manganese still fails
+  to load the Promise job case. `document.write` throws TypeError.
+  Promote each with its verified fix.
 
 - **[HTML parser comparison](../oracle/harness/html-parser/README.md).**
   Both experimental hosts can pause for a script, write more input
@@ -57,8 +56,10 @@ This is the single plan for this repository: all current and future work, and th
   found that building an intermediate tree and projecting it into
   Vanadium cost more CPU time and allocation traffic on equivalent
   trees. The native parser now handles insertion before a published
-  table. Test Ladybird's tree builder directly against the live DOM.
-  The intermediate tree measurement cannot decide that comparison.
+  table. Ladybird's direct host produced 1180 matching trees out of 1725,
+  with 89 mismatches and 456 rejections. The direct host matched 54
+  of 58 inert Hydrogen trees and 52 of 58 navigated ones. It still
+  needs insertion into a closed head and more general reparenting.
 
 - **[CSS syntax comparison](../oracle/harness/css-syntax/README.md).**
   Ladybird and cssparser both passed 16 component checks. Hydrogen
@@ -70,7 +71,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `f75a160`, including the shared shaping and raster libraries. Filtered
+  `5db8c4a`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, return primitives
@@ -107,9 +108,11 @@ This is the single plan for this repository: all current and future work, and th
   and HTML. The page reports node and listener counts and JavaScript
   heap usage. DevTools can request collection between script turns.
   Backend node IDs follow document-local keys. Frontend IDs belong
-  to an attachment and both kinds expire on reload. Send ordered
-  mutation events and retire frontend IDs on removal before enabling
-  subtree moves.
+  to an attachment and both kinds expire on reload. Connected subtree
+  moves preserve backend IDs and retire removed frontend IDs. DevTools
+  delivers ordered attribute, text, comment and move events, including
+  edits made in an asynchronous response callback. Overflow invalidates
+  every observing attachment and the next document read starts fresh.
   Clients can inspect blocks and wrapped inline fragments before or
   after attaching the DOM inspector. Mouse events and location queries
   use the same fragments. A page retains its layout across scrolling,
@@ -146,8 +149,8 @@ This is the single plan for this repository: all current and future work, and th
   Inspector quads follow individual text nodes, wrapped lines and
   hard breaks across scrolling and text edits. The document box
   remains fixed. Check ink overhangs, collapsed text and break boxes
-  against Hydrogen. Continue with node identity for structural edits,
-  isolated worlds, command-line bindings, script scrolling and font fallback.
+  against Hydrogen. Continue with detached nodes, isolated worlds,
+  command-line bindings, script scrolling and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
   completed the local menu journey in repeated release runs. It checked

@@ -1,3 +1,6 @@
+#[path = "dom/changes.rs"]
+mod changes;
+
 use super::{Client, Value, json};
 
 const DOCUMENT: &str = "data:text/html,<!doctype html><title>DOM</title><body> <div id=t>Hi<!--yo--><b>here</b></div> </body>";

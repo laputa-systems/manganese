@@ -68,6 +68,12 @@ impl Tab {
 
     fn poll_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
         if self.document.is_closed() { return Ok(()); }
+        let result = self.update_requests(events);
+        self.report_changes()?;
+        result
+    }
+
+    fn update_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
         for slot in (0..self.pending.len()).rev() {
             let serial = self.pending[slot].serial;
             if self.page.request_state(serial)? == web_protocol::RequestState::Aborted {
