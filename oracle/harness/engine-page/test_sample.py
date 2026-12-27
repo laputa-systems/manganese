@@ -11,8 +11,11 @@ from queue import Empty
 import runpy
 import tempfile
 import unittest
+import zlib
 from unittest.mock import Mock, patch
 
+import pixels
+from sample import Protocol, controls, coverage
 from pool import address_space, expect_request, initial_session, kill_browser
 from sample import Basis, CdpError, Document, Outcome, Pair, Reference, Relation, Result, Scope, capture, compare, grade, journey, required_passes, run, select, summary
 
@@ -69,6 +72,89 @@ def contracts_probe(reference: str) -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_canary_counts_include_observations_and_blocked_areas(self):
+        with tempfile.TemporaryDirectory() as folder:
+            engine = Path(folder)
+            conf = write_targets(engine)
+            areas = conf / 'web.tsv'
+            areas.write_text('dom/a\tunit\ttestharness\t3\t1\t1\t2\ncss/b\tunit\treftest\t2\t1\t0\t1\n')
+            plans = select(engine, 'pin', Scope.CANARY)
+            self.assertEqual(len(plans), 5)
+            results = dict.fromkeys(plans, Result(Outcome.UNSUPPORTED))
+            results[('css/b', 'css/b/a.html')] = Result(Outcome.MATCH)
+            results[('dom/a', 'dom/a/b.html')] = Result(Outcome.COMPLETE, 1)
+            self.assertEqual(coverage(plans, results), '0/2 complete areas, equal-weight mean 25.00%, 1/3 required')
+            results[('css/b', 'css/b/b.html')] = Result(Outcome.MATCH)
+            self.assertEqual(coverage(plans, results), '1/2 complete areas, equal-weight mean 75.00%, 2/3 required')
+            results.pop(('dom/a', 'dom/a/a.html'))
+            with self.assertRaisesRegex(ValueError, 'incomplete canary'):
+                coverage(plans, results)
+            areas.write_text(areas.read_text().replace('testharness\t3', 'testharness\t2'))
+            with self.assertRaisesRegex(ValueError, 'disagree'):
+                select(engine, 'pin', Scope.CANARY)
+
+    def test_canary_allows_a_two_second_page_timer_but_bounds_a_pending_result(self):
+        doc = Document('delayed.html', {'finished': Basis.STANDARD})
+        done = json.dumps({'harness': 0, 'cases': [['finished', 0]]})
+        for canary, elapsed, outcome in [
+            (False, 2.1, Outcome.TIMEOUT),
+            (True, 2.1, Outcome.COMPLETE),
+            (True, 20, Outcome.TIMEOUT),
+        ]:
+            with patch('capture.visit', return_value=nullcontext('page')), patch('sample.time.sleep'), \
+                    patch('sample.time.monotonic', side_effect=[0, 0, elapsed]), \
+                    patch('journey.text', side_effect=['waiting', 'undefined', done]):
+                result = run(Mock(), 'http://control', doc, canary=canary)
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(required_passes(doc, result), int(outcome == Outcome.COMPLETE))
+
+    def test_controls_require_both_named_statuses_and_correct_pixels(self):
+        client = Mock(events=[])
+        with tempfile.TemporaryDirectory() as folder, patch('capture.serve', return_value=nullcontext('http://control')):
+            tree = Path(folder)
+            (tree / 'resources').mkdir()
+            for name in ['testharness.js', 'testharnessreport.js']:
+                (tree / 'resources' / name).touch()
+            for actual in [[['pass', 1], ['fail', 0]], [['pass', 0], ['fail', 0]], [['pass', 0]]]:
+                with patch('sample.secrets.token_hex', side_effect=['pass', 'fail']), \
+                        patch('capture.visit', return_value=nullcontext('page')), \
+                        patch('journey.text', side_effect=['waiting', json.dumps({'harness': 0, 'cases': actual})]):
+                    with self.assertRaisesRegex(ValueError, 'named pass or failure'):
+                        controls(client, tree, {Protocol.TESTHARNESS})
+            with patch('capture.visit', return_value=nullcontext('page')), patch('sample.frame', return_value='wrong'):
+                with self.assertRaisesRegex(ValueError, 'wrong pixels'):
+                    controls(client, tree, {Protocol.REFTEST})
+
+    def test_nonready_frame_never_meets_a_relation(self):
+        for state in ['error', 'unready']:
+            with patch('capture.visit', return_value=nullcontext('page')), \
+                    patch('journey.text', side_effect=['started', state]), patch('journey.screenshot_png') as capture_png:
+                result = run(Mock(), 'origin', Pair('test', Relation.MISMATCH, 'ref'), canary=True)
+                self.assertEqual(result.outcome, Outcome.INCOMPLETE)
+                capture_png.assert_not_called()
+
+    def test_decoded_pixels_ignore_compression_and_filters(self):
+        from corpus import chunk, filtered
+        line = bytes(range(256)) * 12 + bytes(range(128))
+        self.assertEqual(len(line), pixels.WIDTH * 4)
+        expected = hashlib.sha256(line * pixels.HEIGHT).hexdigest()
+        first = b'\0' + line
+        up = b'\2' + bytes(len(line))
+        for mode in range(5):
+            raw = first + filtered(line, line, 4, mode) + up * (pixels.HEIGHT - 2)
+            body = zlib.compress(raw, level=mode)
+            image = pixels.HEADER + chunk(b'IDAT', body[:5]) + chunk(b'IDAT', body[5:]) + pixels.END
+            self.assertEqual(pixels.digest(image), expected)
+        bad = bytearray(image)
+        bad[-13] ^= 1
+        for data in [image[:-1], bad, image + b'x', image[1:]]:
+            with self.assertRaises(ValueError):
+                pixels.digest(data)
+        for packed in [body[:-1], body + zlib.compress(b''), zlib.compress(raw + b'x'),
+                       zlib.compress(raw[:-1]), zlib.compress(b'\5' + raw[1:]), b'corrupt']:
+            with self.assertRaises(ValueError):
+                pixels.digest(pixels.HEADER + chunk(b'IDAT', packed) + pixels.END)
+
     def test_todo_observations(self):
         observation = journey.todo_observation
         self.assertEqual(observation('{"status":null,"errors":[],"count":0}'),
@@ -257,6 +343,7 @@ class SampleTests(unittest.TestCase):
             if script == 'sample.py':
                 cases += [([*required, '--area', 'dom/a', '--area', 'dom/a'], '--area'),
                           ([*required, '--contracts', '--contracts'], '--contracts'),
+                          ([*required, '--canary', '--canary'], '--canary'),
                           ([*required, '--area', 'dom/a', '--contracts'], '--contracts')]
             if script in ('sample.py', 'journey.py'):
                 cases.append(([*required, '--limits', 'none'], '--limits'))
@@ -391,6 +478,24 @@ class SampleTests(unittest.TestCase):
             else:
                 self.assertEqual(run(client, '', pair).outcome, Outcome.UNSUPPORTED)
             self.assertEqual(client.send.call_args_list[-2].args[0], 'Page.captureScreenshot')
+
+    def test_canary_records_a_lost_renderer_only_during_observation(self):
+        doc = Document('page', {'one': Basis.HYDROGEN})
+        pair = Pair('test', Relation.MATCH, 'ref')
+        for item, observer, method in [(doc, 'journey.text', 'Runtime.evaluate'),
+                                        (pair, 'sample.frame', 'Page.captureScreenshot')]:
+            for message in ('Broken pipe (os error 32)', 'unexpected end of file'):
+                failure = CdpError(method, {'code': -32000, 'message': message})
+                with patch('capture.visit', side_effect=failure), self.assertRaises(CdpError):
+                    run(None, '', item, canary=True)
+                with patch('capture.visit', return_value=nullcontext('page')), patch(observer, side_effect=failure):
+                    self.assertEqual(run(None, '', item, canary=True).outcome, Outcome.DISCONNECTED)
+                    if item == doc:
+                        with self.assertRaises(CdpError):
+                            run(None, '', item)
+                    failure.cleanup_failed = True
+                    with self.assertRaises(CdpError):
+                        run(None, '', item, canary=True)
 
     def test_only_classify_recognized_renderer_errors(self):
         doc = Document('page', {'one': Basis.HYDROGEN})

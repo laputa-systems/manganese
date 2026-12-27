@@ -1,20 +1,37 @@
 # Ladybird with its own browser host
 
-This headless experiment asks which host to keep. It runs the pinned
+This headless build is the integration control for the embedded engine. It runs the pinned
 Ladybird Hub, renderers, network service, cookie jar, storage, compositor
 and process manager. Shadowdriver connects to a separate CDP adapter.
 The [embedded browser](../engine-page/README.md#static-browser) instead
 runs the engine inside a Manganese page process. Neither experiment
 changes the product pin.
 
-## Which host to keep
+## Host choice
 
 CDP works on either host. Keep the embedded one for the fleet build.
 It already runs as one static executable with browser-owned requests,
 bounded page processes and a narrower set of services. Keep this
 direct build as the comparison for integrations where replacing those
-services costs the most. Start with image loading and child documents.
-A fork can already paint both. Neither host qualifies for accounts.
+services costs the most. Only Manganese targets deployment.
+Neither host qualifies for accounts.
+
+## How to isolate a missing capability
+
+Start with one local consumer fixture, such as an image, a frame
+or a worker. Run the same input and assertions through both hosts
+at the same donor revision. Inspect the direct path through LibWeb
+and its services before designing replacement behavior. If it works,
+preserve that implementation where possible and test the smaller
+interface it needs from Manganese. Keep the browser in charge of
+system access. If both hosts fail, check the adapter and the test
+itself before assuming an engine defect.
+
+Use standards for semantics and the pinned Hydrogen behavior for
+consumer compatibility. A deliberate refusal, a missing command
+and a browser failure have different meanings. Preserve the result
+on each host. Rebuild the control at donor updates or when a service
+boundary changes. There is no second release package.
 
 The first fork trial [repackaged test-web](../engine-closure/README.md).
 Here the driver starts the [real browser services](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Documentation/ProcessArchitecture.md).
@@ -303,3 +320,29 @@ For an individual browser case use `direct_check journey.py --case orders`.
 See `journey.py --help` for the other cases. A staged run may need
 more files for other pages. Repeat with `HOST_RUNTIME` unset to
 separate staging errors from browser behavior.
+
+To isolate scripted failures on the [full canary](../engine-page/README.md#embedded-web-canary),
+use the staged root above and repeat with the embedded binary under
+its normal delegated limits. The direct run identifies the launcher
+by hash. Record the runtime's `files.tsv` and adapter revision too.
+
+```sh
+direct_check sample.py --canary --engine "$VANADIUM" --area dom/ranges
+direct_check sample.py --canary --engine "$VANADIUM" --area shadow-dom
+```
+
+At `57f0eaaa` with donor `1f8ec02e`, both staged profiles passed
+44,492/44,651 required cases in DOM Range. Shadow DOM gave
+8,610/8,661 after using the Hydrogen report window. One report
+(`reference-target/tentative/event-path.html`) remained incomplete
+and earned none of its twelve cases. Neither figure covers the
+whole web platform.
+
+Both direct profiles returned 1,840/1,840 on each of
+`Range-insertNode.html` and `Range-surroundContents.html`, and
+6,908/6,908 on `shadow-dom/declarative/gethtml.html`. The embedded
+control at `b0ba7e9b` did not support the two iframe navigations
+and lost the Shadow DOM renderer. The first two use two independent
+children loaded from `Range-test-iframe.html`. Test parent access
+to both documents, script execution in each one and load order
+separately from painting.

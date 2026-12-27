@@ -25,7 +25,10 @@ This is the single plan for this repository: all current and future work, and th
   process check and missed six protected web cases.
   Both hosts fit the 384 MiB trial group. Only Manganese applied
   the renderer budgets. Keep checking whole service boundaries
-  and upstream updates before replacing native code.
+  and upstream updates before replacing native code. Use the
+  [direct host as a standing control](../oracle/harness/engine-host/README.md#how-to-isolate-a-missing-capability)
+  when a missing capability crosses the host boundary. Keep the
+  embedded browser as the sole deployment target.
 
 - **[E1 selected C](#engine-selection) for integration on 2026-12-27.**
   Keep Manganese's host. Bring up LibWeb, LibJS, LibGC and LibWasm
@@ -163,7 +166,7 @@ This is the single plan for this repository: all current and future work, and th
   requirements and 356 observations. Both targets are installed in
   Vanadium. At `3affd3d` the [development contracts](https://github.com/laputa-systems/vanadium/blob/3affd3d079826ffd4dc787cce6aced72da12b0dc/conformance/web-contracts.tsv)
   protect 178 reference pairs on every landing. All passed. The
-  full canary at `cdb363f` kept the same 178 of 177296 as `f75a160`,
+  independent engine's canary at `cdb363f` kept the same 178 of 177296 as `f75a160`,
   including five CSS Box pairs gained since `8c4ab60`. No area
   passed all applicable cases. Across 30 equally weighted areas,
   the mean rose from 2.49% to 3.53%. The paint control passed. The script control
@@ -172,7 +175,21 @@ This is the single plan for this repository: all current and future work, and th
   contracts and five open units. Passing the development set alone
   can no longer close an area.
 
-  The embedded browser now compares [whole areas](../oracle/harness/engine-page/README.md#whole-web-areas)
+  The [embedded canary](../oracle/harness/engine-page/README.md#embedded-web-canary)
+  runs the same 30 areas through CDP. The static browser passed
+  both live controls and all 178 protected cases in two clean
+  profiles. DOM lists repeated 188/188. DOM events passed 485/690
+  in both profiles. One failed fragment navigation accounted for
+  132 missing cases and the command failed on renderer loss.
+  In the first full trial at `b0ba7e9b`, each profile counted
+  159,792/173,804 script passes and 2,539/3,492 reference passes.
+  The mean across 30 areas was 80.89% in each. Only DOM abort,
+  collections and lists passed all requirements. Eleven documents
+  lost the renderer per profile and one observation differed. The
+  run failed. Require matching profiles before reporting a joint
+  score and keep the independent engine's results separate.
+
+  The embedded browser also compares [whole areas](../oracle/harness/engine-page/README.md#whole-web-areas)
   in two fresh profiles. At `f98f2160` it passed 55/55 required cases
   in DOM collections and 188/188 in DOM lists. The lists observation
   stays separate. CSS Box scored 0/16, with 13 mismatches and three

@@ -225,14 +225,18 @@ def text(client: capture.Cdp, session: str, source: str) -> str:
     return value
 
 
-def screenshot(client: capture.Cdp, session: str) -> str:
+def screenshot_png(client: capture.Cdp, session: str) -> bytes:
     data = client.send('Page.captureScreenshot', {'format': 'png'}, session=session).get('data')
     if not isinstance(data, str):
         raise ValueError('missing PNG data')
     png = base64.b64decode(data, validate=True)
     if len(png) < 24 or not png.startswith(b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR') or struct.unpack_from('>II', png, 16) != (800, 600):
         raise ValueError('expected an 800 by 600 PNG')
-    return hashlib.sha256(png).hexdigest()
+    return png
+
+
+def screenshot(client: capture.Cdp, session: str) -> str:
+    return hashlib.sha256(screenshot_png(client, session)).hexdigest()
 
 
 def replace(client: capture.Cdp, page: str, url: str, destination: str) -> None:

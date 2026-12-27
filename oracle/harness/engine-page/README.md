@@ -1548,6 +1548,68 @@ These are browser measurements in addition to the development
 contracts. They leave both Vanadium's protected set and its
 independent engine scores untouched.
 
+### Embedded web canary
+
+Install the same pinned inputs as for the sample. From the checkout root,
+use a longer slot for the full run and a private scratch directory for
+both profiles. The browser must remain unchanged until the run finishes.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+p=oracle/harness/engine-page
+browser="$TMPDIR/engine-static/page/manganese"
+cpu-slot run --cpus 1 --timeout 7h -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
+    unshare -Urn python3 -B "$p/sample.py" --limits delegated --canary \
+    --browser "$browser" --engine "$VANADIUM" >"$TMPDIR/canary.tsv"
+```
+
+For a shorter check add `--contracts` or one `--area dom/lists`.
+Neither selector reports an overall score. The protected check still
+requires every protected pass. Without `--canary` the original sample
+and comparison commands keep their existing capture protocol.
+
+The full run checks the target digests and reconciles every area with
+Vanadium's `conformance/web.tsv`. It visits all 1,699 scripted documents
+and both sides of all 3,848 reference pairs per profile. Each profile
+must first report a fresh named pass and intentional failure from the
+pinned harness and reproduce known pixels in a fresh control page.
+The script names must match the target exactly. A report fingerprint
+covers observations as well as requirements.
+
+The canary gives the page up to 20 seconds to return its script
+report, as in [the Hydrogen grader](../wpt/capture.py). A two-second
+poll raced a two-second timer in the inert base element case in
+Shadow DOM. It passed once and timed out once on the direct host.
+The shorter sample still polls for two seconds. Keep timeouts,
+disconnections and incomplete reports distinct. A late or missing
+report earns no passes.
+
+Each reference capture uses the WPT readiness check for fonts, two
+animation frames, viewport and pixel ratio, pending tests and running
+animations. [The host decoder](pixels.py) validates the static browser's
+800 by 600 RGBA screenshots and hashes decoded bytes. A missing or
+unready capture cannot satisfy either a match or a mismatch.
+
+Read each document row as area, path, outcome, script score or marker,
+details and report fingerprint, separated by tabs. Unreported cases
+stay in the denominator. A lost renderer earns zero for the page and
+makes the command fail. The canary can continue after a closed renderer
+channel during observation. Unexpected protocol errors and failed
+cleanup stop it immediately. Different profiles prevent a joint score,
+even if the pass totals match. On agreement, compare all 30 area
+fractions at equal weight alongside the total out of 177,296. These
+results leave the separate feature contracts and their qualification
+rules unchanged.
+
+The initial two-second trial used the static browser at `b0ba7e9b`
+(SHA-256 `1fedb9f2d0ebdbb680eb84eab150bc7651fcb75459f206de53af501376158c3c`).
+Both profiles visited all 5,547 documents. Each counted 162,331
+required passes, with 10 script disconnections and one lost reference
+case. The pool reported two group kills. The observation-only
+`intersection-observer/animating.html` timed out once and completed
+once. The command returned failure. Repeat with the full reporting
+interval before comparing newer builds.
+
 ### Protected web cases in the browser
 
 ```sh
