@@ -71,8 +71,27 @@ needs a clean [pinned Ladybird](ladybird.rev) checkout with a built
 export TMPDIR="$PWD/.work/tmp"
 agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 3 -- make native-contracts
 export LADYBIRD_ROOT="$TMPDIR/ladybird-1f8ec02"
+agent-admit --memory-max 9G --wait 10m -- cpu-slot run --cpus 6 -- sh oracle/harness/wpt/linux/ladybird.sh
 agent-admit --memory-max 3G --wait 10m -- cpu-slot run --cpus 3 -- make native-compare
 ```
+
+The [build script](linux/ladybird.sh) can start with an empty
+directory directly under a physical `.work/tmp`. Reuse that directory
+to resume a build or skip the build command when the executable is
+already available. The script checks the source and vcpkg revisions
+and refuses changes to either checkout. It needs network access on
+first use, the pinned musl toolchain (Rust 1.98.0), Clang, CMake,
+bubblewrap, Alpine package keys and CPython 3.13 installed through uv.
+The package selection follows the host Alpine repositories. Keep
+the binary digest with each comparison.
+
+The script extracts signed development packages to scratch and mounts
+them over a read-only host for the build. It uses Alpine Ninja for
+upstream build rules. Two workarounds live under the ignored `Build`
+directory. Drop the libedit port overlay when its build supplies the
+ISO feature macros on musl. Drop the forced retry header and signedness
+exception when LibCore's Zygote compiles directly against musl. Neither
+changes the web engine sources.
 
 The runner disables external networking, records executable digests
 and uses two fresh runs per browser. Hydrogen and Manganese visit a
