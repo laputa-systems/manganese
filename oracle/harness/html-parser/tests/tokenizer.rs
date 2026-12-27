@@ -276,6 +276,7 @@ fn states_markup_and_errors_are_distinguishable() {
     let other = json!({"input":"<!DOCTYPE svg>", "output":[["DOCTYPE","svg",null,null,true]]});
     assert_eq!(compare(&other, Initial::Data), [Unsupported, Match, Match]);
     assert!(vanadium("<!DOCTYPE html SYSTEM 'about:legacy-compat'>", Initial::Data).is_none());
+    assert!(vanadium("<!DOCTYPE html PUBLIC 'example'>", Initial::Data).is_none());
     let start = json!({"input":"<b A='a' a='b'>ab&amp;c", "output":[["StartTag","b",{"a":"a"}],["Character","ab&c"]]});
     assert_eq!(compare(&start, Initial::Data), [Match; 3]);
     let changed = json!({"input":"<b>A", "output":[["StartTag","b",{}],["Character","B"]]});

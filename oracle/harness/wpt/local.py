@@ -26,9 +26,12 @@ def digest(binary: Path) -> str:
 
 
 def fixtures(root: Path) -> tuple[dict[str, str], set[str]]:
+    return write_pages(root, json.loads((HERE / 'local.json').read_text(encoding='utf-8')))
+
+
+def write_pages(root: Path, cases: object) -> tuple[dict[str, str], set[str]]:
     required: set[str] = set()
     expected: dict[str, str] = {}
-    cases = json.loads((HERE / 'local.json').read_text(encoding='utf-8'))
     if not isinstance(cases, list):
         raise ValueError('expected a list of browser contracts')
     for index, case in enumerate(cases, 1):
@@ -191,11 +194,16 @@ def report(expected: dict[str, str], required: set[str], engines: dict[str, dict
         raise ValueError(f'lost browser contracts: {failures}')
 
 
-def compare(manganese: Path, bird: Path | None) -> None:
-    prepare_loopback()
+def hydrogen() -> Path:
     with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as staging:
         browser = capture.verified_root(capture.frozen_archive('hydrogen-r2-amd64', Path(staging))) / 'chromium'
     print('Hydrogen', capture.verify_browser(browser))
+    return browser
+
+
+def compare(manganese: Path, bird: Path | None) -> None:
+    prepare_loopback()
+    browser = hydrogen()
     print('Manganese', digest(manganese))
     with workspace() as root:
         pages = root / 'pages'

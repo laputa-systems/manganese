@@ -1,0 +1,16 @@
+[workspace]
+exclude = [".work"]
+
+[package]
+name = "syntax-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+serde_json = "=1.0.157"
+cssparser = "=0.38.0"
+libweb_css_syntax = { path = ".work/tmp/ladybird/Libraries/LibWeb/CSS/Syntax/Rust" }
+js-engine = { git = "https://github.com/laputa-systems/vanadium", rev = "50b16cc99f243aaee3d0c5e6e04878a3f94d9b91" }
+web-css = { git = "https://github.com/laputa-systems/vanadium", rev = "50b16cc99f243aaee3d0c5e6e04878a3f94d9b91" }
+web-dom = { git = "https://github.com/laputa-systems/vanadium", rev = "50b16cc99f243aaee3d0c5e6e04878a3f94d9b91" }

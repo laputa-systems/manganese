@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
-if [ "${CARGO_PKG_NAME-}" = libweb_html_tokenizer ] && [ "${CARGO_CRATE_NAME-}" = libweb_html_tokenizer ]; then
-    exec kache "$@" --cfg test
-fi
+case "${CARGO_PKG_NAME-}/${CARGO_CRATE_NAME-}" in
+    libweb_html_tokenizer/libweb_html_tokenizer|libweb_css_syntax/libweb_css_syntax)
+        exec kache "$@" --cfg test ;;
+esac
 exec kache "$@"

@@ -45,7 +45,14 @@ This is the single plan for this repository: all current and future work, and th
   found that building an intermediate tree and projecting it into
   Vanadium cost more CPU time and allocation traffic on equivalent
   trees. Keep the shipping parser while adapting the missing rules.
-  Check update cost and compare CSS syntax donors next.
+  Check the cost of updating the tree after parser insertion lands.
+
+- **[CSS syntax comparison](../oracle/harness/css-syntax/README.md).**
+  Ladybird and cssparser both passed 16 component checks. Hydrogen
+  and Ladybird agreed on 26 final colors. Vanadium `50b16cc` matched
+  six and reported 20 unsupported. Compare a bounded cssparser adapter
+  with native recovery before changing the shipping dependency graph.
+  Check comments, escapes and continuation after invalid declarations.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
