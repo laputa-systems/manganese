@@ -79,6 +79,11 @@ are observations, not events the product should induce.
 
 ### Reproducing the traces
 
+These steps reproduce the historical S1 inventory. Step 5 uses Python
+only from that historical checkout. For the active appliance clients,
+see the [manifest 3.1 replay](../oracle/launch/contract/shadowdriver/README.md).
+The native crawler uses a separate [Rust export](development.md#shadowdriver-crawler).
+
 Use `scripts/artifact` to verify the x86-64 Hydrogen r2 archive
 `chromium-156.0.8078.79-r2-linux-x86_64-musl.tar.xz`. Run on Threadripper
 under `agent-admit` and `cpu-slot`. Use fresh profiles and local fixtures.

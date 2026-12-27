@@ -46,9 +46,7 @@ def run(directory: Path, browser_root: Path, image: str, preferences: Callable[[
                 command = ['node', '/src/onefile-cli/src/cli.ts', 'save', 'http://forms.test/workload',
                            '--backend', 'helium', '--cdp-url', endpoint, '--out', output]
             else:
-                command = ['env', 'ALL_PROXY=socks5h://127.0.0.1:1080', 'grab', '--control-url',
-                           endpoint, '--single', '--no-sitemap', '--no-ublock', '--no-stealth',
-                           '--out', output, 'http://forms.test/workload']
+                command = trace.command(endpoint, ['/bin/xsh', '/launch/contract/shadowdriver/capture.xsh', '--', output])
             outputs.append(session.sidecar(command, {directory:'/evidence'}, image=image, timeout=150))
             files = list((directory / f'capture-{cycle}').rglob('*.html'))
             if not files or not any(b'Client workload' in path.read_bytes() for path in files):

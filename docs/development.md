@@ -356,12 +356,15 @@ cancel the next navigation.
 
 ### Shadowdriver crawler
 
+For appliance clause 7.5, follow the [XSH client instructions](../oracle/launch/contract/shadowdriver/README.md). They cover the pinned runtime, the historical Python replay and the differential check. The native crawler below uses a separate Rust pin.
+
 Build the static release in this checkout first. Use the local
 Shadowdriver Git checkout and its cached Cargo dependencies. The
 [probe](../oracle/harness/native-shadowdriver/linux/crawler.rs) adds two
 integration tests to a disposable export of Shadowdriver at
-`401a3c99ed3f828f687366df5b3cbdb05b6f4ae2`. The client code and
-lockfile stay unchanged. Compile offline. The test and browser run in a
+`401a3c99ed3f828f687366df5b3cbdb05b6f4ae2`. The export keeps the Rust client code and all
+retained package versions. It excludes the Python workspace member
+and checks the resulting lockfile digest. Compile offline. The test and browser run in a
 new network namespace with only loopback enabled. A private PID
 namespace contains the test and its descendants. The export and
 private browser profile live in a scratch directory. On interruption
@@ -707,5 +710,5 @@ offline builds.
 
 ## Optional access
 
-- Read access to the private `joshuarli/shadowdriver` repository, through `GH_TOKEN`, for the Shadowdriver client workloads.
+- Read access to the private `joshuarli/shadowdriver` repository, with both client revisions available in the local Git checkout at `~/repos/shadowdriver`.
 - `stuff` credentials, for publishing corpora and goldens.

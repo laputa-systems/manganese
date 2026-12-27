@@ -6,6 +6,15 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-27.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
+- **[Appliance 3.1](../oracle/launch/contract/shadowdriver/README.md), 2026-12-27.**
+  The owner approved switching clause 7.5 after matching manifest 3.
+  XSH drives Shadowdriver's Rust SDK and Grab at `31e5919`. Both
+  versions passed all eleven SDK checks and ten captures against
+  Hydrogen r2. The two-run inventories retained all 67 methods and
+  44 events. Neither the active appliance client nor the native
+  crawler needs Shadowdriver's Python package. Keep version 3 at
+  `6b48c3d6` for historical replay and version 4 reserved for O1.
+
 - **[Host comparison](../oracle/harness/engine-host/README.md), 2026-12-27.**
   Keep the Manganese host for the fleet build. A direct Ladybird
   fork with a CDP adapter now passes both shared ten-tab orders,
@@ -1428,7 +1437,7 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 
 N6 was resolved on 2026-12-01 for the corpus in `a7461c6`. The HSTS preload snapshot and license passed public readback on December 2 from OCI generation `593c7d7e24d098cbdc05e3b9`. Each new or changed pin still needs publication and public readback.
 
-N5 was resolved on 2026-12-01. The frozen Shadowdriver image's 796 tracked inputs matched revision `ee03cdbd33ef3d096ef41d855c8a670444baa4a5`. Both the SDK and crawler passed ten attach/detach cycles with zero live sockets before and after. Clause 7.5 runs the pinned clients with `make contract CLAUSES=7.5` on the selected archive.
+N5 was resolved on 2026-12-01. The version 3 Shadowdriver image's 796 tracked inputs matched revision `ee03cdbd33ef3d096ef41d855c8a670444baa4a5`. Both the SDK and crawler passed ten attach/detach cycles with zero live sockets before and after. Clause 7.5 runs the pinned clients with `make contract CLAUSES=7.5` on the selected archive.
 
 N3 (arm64 parity) is withdrawn by decision 17, so it has no row.
 

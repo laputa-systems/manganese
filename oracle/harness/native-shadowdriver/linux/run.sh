@@ -65,9 +65,8 @@ trap 'interrupt INT' INT
 trap 'interrupt TERM' TERM
 if [ "$mode" = build ] || [ "$mode" = release ]; then
     source=${SHADOWDRIVER_SOURCE:?set SHADOWDRIVER_SOURCE to the Shadowdriver Git checkout}
-    git -C "$source" archive --output="$stage/source.tar" "$revision"
-    mkdir "$stage/source"
-    tar -xf "$stage/source.tar" -C "$stage/source"
+    CARGO_NET_OFFLINE=true sh "$probe/rust-source.sh" "$source" "$revision" "$stage/source" \
+        abb8b74bc54513a12a8a0d70ca30dbdeb121c43cc11d62cff1d3e6626eee73b0 tests
     patch -s --batch --forward -F0 "$stage/source/tests/support/http.rs" <"$probe/listener.patch"
     cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"
     mkdir "$stage/source/tests/manganese"
