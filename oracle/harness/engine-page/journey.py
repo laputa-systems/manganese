@@ -265,7 +265,7 @@ def profile(client: capture.Cdp) -> None:
 
 
 @contextmanager
-def connected(browser: Path) -> Iterator[capture.Cdp]:
+def running(browser: Path) -> Iterator[tuple[subprocess.Popen[bytes], capture.Cdp]]:
     with tempfile.TemporaryFile() as log, subprocess.Popen(
         [browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', 'about:blank'],
         stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
@@ -273,11 +273,7 @@ def connected(browser: Path) -> Iterator[capture.Cdp]:
         try:
             client = capture.Cdp(local.endpoint(process, log.fileno()))
             try:
-                yield client
-                client.send('Browser.close')
-                if process.wait(timeout=10):
-                    raise RuntimeError('browser failed during shutdown')
-                print('closed')
+                yield process, client
             finally:
                 client.close()
         finally:
@@ -287,6 +283,16 @@ def connected(browser: Path) -> Iterator[capture.Cdp]:
             if process.returncode:
                 log.seek(0)
                 sys.stderr.buffer.write(log.read(4096))
+
+
+@contextmanager
+def connected(browser: Path) -> Iterator[capture.Cdp]:
+    with running(browser) as (process, client):
+        yield client
+        client.send('Browser.close')
+        if process.wait(timeout=10):
+            raise RuntimeError('browser failed during shutdown')
+        print('closed')
 
 
 def main() -> None:

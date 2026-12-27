@@ -456,7 +456,12 @@ Thread creation remains forbidden.
 * The crawler peaked at 143,650,816 bytes charged to renderers and
   169,873,408 in the whole trial. No renderer reached its limit.
   The counters include charged cache and kernel memory. Shared files
-  can be charged to another group. Recheck cold and warm starts.
+  can be charged to another group. In a later run the crawler passed
+  but the budget check failed with nine limit events and no OOM.
+  The pool peak was 205,709,312 bytes. A repeat peaked at 143,089,664
+  bytes with zero limit events. The test now records the local and
+  hierarchical counters separately. Keep the zero-event check and
+  repeat cold and warm starts before setting production limits.
 * A separate document filled 2, 8 and 24 MiB arrays. A 60 MiB fill
   exhausted just its leaf. The page connection closed. One group
   kill was recorded. Both other PIDs survived, the sibling still
@@ -466,10 +471,15 @@ Thread creation remains forbidden.
   8 MiB, below the leaf limit. A 24 MiB fill then triggered a local
   pool OOM. We restored the pool and loaded a new page. No test hit
   the outer limit.
+* With a same-origin XHR pending on the server, the launcher opened
+  PID descriptors for the renderer and network worker. It killed
+  only the browser. Both descriptors reported exit within five seconds.
+  The launcher checked that the pool was empty, removed the remaining
+  leaf and checked for survivors in the manager group.
 
 These are test budgets. A production policy needs a trusted launcher
 with delegation independent of agent-admit, limits before untrusted
-input, cleanup after browser death and an explicit policy for refusing
+input, the same cleanup after browser death and an explicit policy for refusing
 new tabs before the aggregate is exhausted. Charge physical memory
 across renderer and worker processes, bound address growth separately,
 and retain the origin boundary, sandbox and existing time, descriptor

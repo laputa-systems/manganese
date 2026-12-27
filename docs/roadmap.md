@@ -1054,8 +1054,11 @@ swap. One ten-tab run peaked at 137 MiB for renderers and 162 MiB
 overall. A large collection needed a thread. Running reclamation
 synchronously preserved the filter. Exhausting one leaf left both
 siblings alive. An independent pool limit forced a kill even below
-the individual limit. New tabs worked after both failures. Production
-budgets, delegation, browser death and independent review remain open.
+the individual limit. New tabs worked after both failures. Killing the
+browser during a held XHR ended both the page and network worker.
+The test launcher removed the empty group. Another crawler run logged
+nine limit events without an OOM. The repeat passed at the same caps.
+Production budgets, delegation, cold starts and review remain open.
 
 The [direct HTML host](../oracle/harness/html-parser/README.md) runs
 the donor tree builder against live Vanadium nodes. The isolated

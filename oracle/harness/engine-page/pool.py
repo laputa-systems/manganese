@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from collections.abc import Iterator
 import os
 from pathlib import Path
+from queue import Empty
 import re
 import select
 import signal
@@ -189,6 +190,62 @@ def aggregate(pages: Path) -> None:
     print('aggregate cap', cap, 'events', events, flush=True)
 
 
+def browser_death(pages: Path) -> None:
+    manager = pages.parent / 'manager/cgroup.procs'
+    with journey.application('late') as (url, requests, _, _), journey.running(HOST) as (process, client):
+        start, = client.send('Target.getTargets')['targetInfos']
+        tab = client.send('Target.attachToTarget', {'targetId': start['targetId'], 'flatten': True})['sessionId']
+        result = client.send('Page.navigate', {'url': url}, session=tab)
+        if result.get('errorText') or not result.get('loaderId') or journey.text(client, tab, 'state') != 'ready':
+            raise ValueError(f'failed to load the pending request fixture: {result}')
+        if journey.text(client, tab, """
+                let request = new XMLHttpRequest();
+                request.open('GET', '/next');
+                request.send();
+                'sent'
+            """) != 'sent':
+            raise ValueError('could not send the pending request')
+        try:
+            if [requests.get(timeout=5)[0] for _ in range(2)] != ['/menu', '/next']:
+                raise ValueError('unexpected requests before browser death')
+        except Empty as error:
+            raise TimeoutError('the request did not reach the server') from error
+        leaf, = pages.glob('page-*')
+        page = inspect(leaf)
+        network = set(map(int, manager.read_text().split())) - {os.getpid(), process.pid}
+        if not network or any((Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')[1:] != [b'--network', b'']
+                              for pid in network):
+            raise ValueError(f'expected network workers in the manager: {network}')
+        with cleanup() as stack:
+            poll = select.poll()
+            pending = {}
+            for pid in [page, *network]:
+                fd = os.pidfd_open(pid)
+                stack.callback(os.close, fd)
+                poll.register(fd, select.POLLIN)
+                pending[fd] = pid
+            if poll.poll(0):
+                raise ValueError('a worker died before its parent')
+            process.kill()
+            if process.wait(timeout=5) != -signal.SIGKILL:
+                raise ValueError('expected the browser to die by SIGKILL')
+            deadline = time.monotonic() + 5
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f'workers survived the browser: {list(pending.values())}')
+                for fd, event in poll.poll(remaining * 1000):
+                    if not event & select.POLLIN:
+                        raise ValueError(f'unexpected event {event} for worker {pending[fd]}')
+                    poll.unregister(fd)
+                    del pending[fd]
+        wait_empty(pages)
+        if manager.read_text().split() != [str(os.getpid())]:
+            raise ValueError('unexpected surviving manager process')
+        leaf.rmdir()
+        print('browser killed with XHR pending, page and network workers exited, budget reclaimed', flush=True)
+
+
 def main() -> None:
     executable = crawler.executable(__doc__, 'Use cpu-slot outside a 384 MiB agent-admit leaf. Requires host.sh --pool.',
                                     Path(__file__), Path(journey.__file__), WPT / 'local.py',
@@ -209,11 +266,18 @@ def main() -> None:
             crawler.verify(subprocess.CompletedProcess(command, process.returncode, output))
         print('crawler renderer peak', value(pages / 'memory.peak'), flush=True)
         print('crawler complete trial peak', value(pages.parent / 'memory.peak'), flush=True)
-        if counters(pages / 'memory.events')['max'] or list(pages.glob('page-*')):
-            raise ValueError('crawler hit a limit or left a renderer')
+        events = counters(pages / 'memory.events')
+        local = counters(pages / 'memory.events.local')
+        print('crawler renderer events', events, 'pool only', local, flush=True)
+        leftovers = list(pages.glob('page-*'))
+        if leftovers:
+            raise ValueError(f'crawler left renderer groups: {leftovers}')
+        if events['max']:
+            raise ValueError(f"crawler reached a limit, pool events {local['max']}, leaf events {events['max'] - local['max']}")
         pressure(pages)
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)
         aggregate(pages)
+        browser_death(pages)
         if counters(pages.parent / 'memory.events.local')['max']:
             raise ValueError('the trial hit the outer group limit')
 
