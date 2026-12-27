@@ -852,10 +852,16 @@ worker or new renderer permission.
 Run `--case image` for a one-pixel red sample scaled to 96 by 96.
 Run `--case png` for a red and blue image and an indexed background.
 The two captures must match equivalent CSS boxes and survive hiding
-and showing the element. Bad bytes, a MIME mismatch and a missing
-file must leave the DOM usable but refuse partial screenshots, even
-after removing the element. The server log checks the exact requests.
-`--case incomplete` also checks a disallowed query with no image GET.
+and showing the element. Bad bytes, a MIME mismatch, a missing file
+and a PNG over 4 MiB must leave the DOM usable but refuse partial
+screenshots, even after removing the element. The server log must
+show no GET for an image on another origin. `--case incomplete`
+also checks a disallowed query with no image GET.
+
+The packet tests require immutable attachments between processes.
+The decoder test checks that LibCore can update the renderer's private
+pixels in place. It cannot truncate or extend the file. Neither kind
+of file permits execution.
 
 ### Scripts at document start and on a timer
 
@@ -868,7 +874,7 @@ At commit, LibWeb runs each classic script on the empty document before
 the parser sees the first token. The browser owns the list of scripts
 to send on the next navigation. Late execution uses the live document.
 
-The static replay runs seven host unit tests before linking. The
+The static replay runs the page and packet tests before linking. The
 script test fills the byte budget with characters that expand to
 1.5 MiB of UTF-8. It rejects another code unit, accepts empty scripts
 up to the count limit and checks that a failed decode spends no

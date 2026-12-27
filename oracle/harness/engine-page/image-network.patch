@@ -83,7 +83,7 @@
              Kind::Xhr => ("same-origin", "cors", "empty"),
 -            Kind::Style => ("same-origin", "no-cors", "style"),
 +            Kind::Style => ("same-origin", "no-cors", "style"),
-+        Kind::Image => ("same-origin", "no-cors", "image"),
++            Kind::Image => ("same-origin", "no-cors", "image"),
              Kind::Script => ("same-origin", "no-cors", "script"),
 --- a/crates/manganese/src/resources.rs
 +++ b/crates/manganese/src/resources.rs

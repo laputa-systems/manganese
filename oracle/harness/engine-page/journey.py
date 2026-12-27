@@ -87,7 +87,7 @@ item.addEventListener('click', function(event) {
 ANSWER = 'available π'
 
 
-def striped_png(*, indexed: bool) -> bytes:
+def striped_png(*, indexed: bool, oversized: bool = False) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
 
@@ -100,7 +100,8 @@ def striped_png(*, indexed: bool) -> bytes:
         palette = b''
         red = b'\0' + b'\xff\0\0\xff' * 128
         blue = b'\0' + b'\0\0\xff\xff' * 128
-    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + palette +
+    padding = chunk(b'paDd', bytes(4 << 20)) if oversized else b''
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + palette + padding +
             chunk(b'IDAT', zlib.compress(red * 48 + blue * 48)) + chunk(b'IEND', b''))
 
 
@@ -135,7 +136,10 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                     <span id=words>one two three four</span><div id=anchor></div>"""
             elif self.path == '/frame':
                 content, body = 'text/html', b"<!doctype html><iframe srcdoc='example'></iframe>"
-            elif self.path in ('/bad', '/wrong-type', '/missing', '/stripes'):
+            elif self.path == '/cross':
+                content = 'text/html'
+                body = f'<!doctype html><img id=tile src="http://localhost:{server.server_port}/stripes.png">'.encode()
+            elif self.path in ('/bad', '/wrong-type', '/missing', '/large', '/stripes'):
                 content = 'text/html'
                 body = (f'<!doctype html><style>body{{margin:0}}img{{display:block}}</style>'
                         f'<img id=tile src="{self.path}.png">').encode()
@@ -143,9 +147,10 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                 content = 'text/html'
                 body = (f'<!doctype html><style>body{{margin:0}}#tile{{width:128px;height:96px;'
                         f'background:url({self.path}.png) no-repeat}}</style><div id=tile></div>').encode()
-            elif self.path in ('/bad.png', '/wrong-type.png', '/missing.png', '/stripes.png', '/pattern.png'):
+            elif self.path in ('/bad.png', '/wrong-type.png', '/missing.png', '/large.png', '/stripes.png', '/pattern.png'):
                 content = 'text/plain' if self.path == '/wrong-type.png' else 'image/png'
-                body = b'invalid' if self.path == '/bad.png' else striped_png(indexed=self.path == '/pattern.png')
+                body = b'invalid' if self.path == '/bad.png' else striped_png(
+                    indexed=self.path == '/pattern.png', oversized=self.path == '/large.png')
             elif self.path == '/background':
                 content = 'text/html'
                 body = b"<!doctype html><style>body{background:url(/unavailable.png?unsupported)}</style><p>Still here</p>"
@@ -193,7 +198,7 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                 self.end_headers()
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
-                if self.path not in ('/next', '/api/promotions'):
+                if self.path not in ('/next', '/api/promotions', '/large.png'):
                     raise
             if self.path in ('/next', '/api/promotions'):
                 delivered.set()
@@ -938,9 +943,10 @@ def painted_stripes(client: capture.Cdp, page: str) -> None:
 def network_png(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, requests, _, _):
         root = menu.removesuffix('/menu')
-        for path in ['/bad', '/wrong-type', '/missing', '/gone', '/stripes', '/pattern']:
+        for path in ['/bad', '/wrong-type', '/missing', '/large', '/cross', '/gone', '/stripes', '/pattern']:
             with capture.visit(client, root + path) as page:
-                for expected in [path, path + '.png']:
+                paths = [path] if path == '/cross' else [path, path + '.png']
+                for expected in paths:
                     actual = requests.get(timeout=2)[0]
                     if actual != expected:
                         raise ValueError(f'expected {expected}, got {actual}')
@@ -957,7 +963,7 @@ def network_png(client: capture.Cdp) -> None:
                 require_incomplete(client, page)
         if not requests.empty():
             raise ValueError('unexpected image request or refetch')
-        print('PNG and CSS background dimensions, repaint, two colors, type, status and corrupt input passed', flush=True)
+        print('PNG and CSS background dimensions, repaint, colors, origin, size, type, status and corrupt input passed', flush=True)
 
 
 def require_incomplete(client: capture.Cdp, page: str) -> None:

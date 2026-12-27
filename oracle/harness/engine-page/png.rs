@@ -43,6 +43,13 @@ fn rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, out))
 }
 
+/// Decode one PNG. Return -1 without changing the outputs on failure.
+///
+/// # Safety
+///
+/// Supply a readable, immutable `size`-byte span and two separate, aligned
+/// writable outputs outside that span for this call. On success the caller
+/// owns the descriptor. The writable pixel file stays in this renderer.
 pub(super) unsafe extern "C" fn decode(data: *const u8, size: usize, width: *mut u32, height: *mut u32) -> i32 {
     if data.is_null() || width.is_null() || height.is_null() || size == 0 || size > MAX_INPUT { return -1; }
     // SAFETY: lb_local_image lends a complete immutable span for this call.
@@ -61,6 +68,48 @@ pub(super) unsafe extern "C" fn decode(data: *const u8, size: usize, width: *mut
 mod tests {
     use super::*;
     use img_png::BitDepth;
+
+    fn private_pixels(fd: i32, size: usize) -> std::fs::File {
+        use rustix::fs::{SealFlags, fcntl_get_seals};
+        use std::fs::File;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::FileExt;
+
+        assert!(fd >= 0);
+        // SAFETY: Both test callers transfer one newly created descriptor on success.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let seals = fcntl_get_seals(&file).unwrap();
+        assert!(seals.contains(SealFlags::SEAL | SealFlags::EXEC | SealFlags::GROW | SealFlags::SHRINK));
+        assert!(!seals.contains(SealFlags::WRITE));
+        assert_eq!(file.metadata().unwrap().len(), size as u64);
+        assert!(file.set_len(0).is_err());
+        assert!(file.write_all_at(&[1], size as u64).is_err());
+        file
+    }
+
+    #[test]
+    fn decoded_pixels_are_writable_only_inside_a_fixed_extent() {
+        use std::os::unix::fs::FileExt;
+
+        let pixel = [21, 42, 63, 84];
+        let mut input = img_png::encode(1, 1, ColorType::Rgba, BitDepth::Eight, &pixel, img_png::Compression::Low).unwrap();
+        let unpack = |bytes: &[u8], width: &mut u32, height: &mut u32| {
+            // SAFETY: The slice and two distinct outputs are live and disjoint throughout decode.
+            unsafe { decode(bytes.as_ptr(), bytes.len(), width, height) }
+        };
+        let (mut w, mut h) = (0, 0);
+        let file = private_pixels(unpack(&input, &mut w, &mut h), 4);
+        assert_eq!((w, h), (1, 1));
+        let mut data = [0; 4];
+        file.read_exact_at(&mut data, 0).unwrap();
+        assert_eq!(data, pixel);
+        file.write_all_at(&[5], 3).unwrap();
+        file.read_exact_at(&mut data, 0).unwrap();
+        assert_eq!(data, [21, 42, 63, 5]);
+        input.resize(MAX_INPUT + 1, 0);
+        assert_eq!(unpack(&input, &mut w, &mut h), -1);
+        assert_eq!((w, h), (1, 1));
+    }
 
     #[test]
     fn samples_and_transparency_survive_expansion() {
@@ -96,5 +145,8 @@ mod tests {
         assert_eq!(rgba(&encoded), Some((96, 96, pixels)));
         let wide = img_png::encode(8193, 1, ColorType::Grayscale, BitDepth::Eight, &[0; 8193], img_png::Compression::Low).unwrap();
         assert!(rgba(&wide).is_none());
+        let area = img_png::encode(2049, 1024, ColorType::Grayscale, BitDepth::Eight, &vec![0; 2049 * 1024],
+            img_png::Compression::Low).unwrap();
+        assert!(rgba(&area).is_none());
     }
 }

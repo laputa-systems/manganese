@@ -51,7 +51,7 @@
  esac
 -cargo build --locked --offline --target "$triple" -p manganese "$@"
 +unshare -Urn cargo test --locked --offline --release --target "$triple" -p manganese --features embedded \
-+    --bin manganese -- page::
++    --bin manganese -- page:: packet::tests::
 +cargo rustc --locked --offline --target "$triple" -p manganese --features embedded "$@" -- \
 +    -C "link-arg=-Wl,@$PAGE_LINK" -C "link-arg=-Wl,-Map=$PAGE_MAP"
  binary="$CARGO_TARGET_DIR/$triple/$mode/manganese"
