@@ -77,14 +77,16 @@
          Event::Checkpoint
      };
      smol::future::or(async { Event::Page(requests.recv().await) }, smol::future::or(inspector, stop)).await
-@@ -294,6 +300,14 @@
+@@ -294,6 +300,16 @@
                      }
                      self.tabs.rotate_left(index + 1);
                  }
 +                Event::Wake(index) => {
 +                    let tab = &mut self.tabs[index];
 +                    tab.page.wake = None;
-+                    if let Err(error) = tab.sync_identity(&self.events, None).and_then(|()| tab.poll_requests(&self.events)) {
++                    if let Err(error) = tab.sync_identity(&self.events, None).and_then(|()| tab.poll_requests(&self.events))
++                        && !(error.kind() == io::ErrorKind::ConnectionAborted
++                            && (self.requests.is_shutdown() || tab.document.is_closed())) {
 +                        eprintln!("manganese: failed to advance the page: {error}");
 +                    }
 +                    self.tabs.rotate_left(index + 1);

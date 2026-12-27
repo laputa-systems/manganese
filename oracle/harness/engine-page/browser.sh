@@ -14,11 +14,8 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scheduling.patch"
 child=crates/manganese/src/child.rs
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
-# shellcheck disable=SC2016 # jaq binds $source and $protocol.
-jaq -e --from toml --to toml --arg protocol "$protocol" '
-    .workspace.dependencies."web-protocol".git as $source |
-    select(.patch[$source] == null) | .patch[$source] = {"web-protocol":{path:$protocol}}
-' Cargo.toml >"$wpt_stage/workspace.toml"
+jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \
+    Cargo.toml >"$wpt_stage/workspace.toml"
 manifest=crates/manganese/Cargo.toml
 jaq --from toml . Cargo.toml "$manifest" >"$wpt_stage/inputs.json"
 jaq -s -e --arg root "$PWD" -f "$harness/manifest.jaq" "$wpt_stage/inputs.json" >"$wpt_stage/engine.json"

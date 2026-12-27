@@ -608,16 +608,22 @@ and frame. A microtask starts a second GET. Check the server paths,
 user agent, request IDs, both status codes and bodies, callback
 order, DOM and changed pixels. A separate timer aborts a pending
 request. Observe the cancellation before releasing the response and
-check that its late cookie never appears. The previous browser at
+check that its late cookie never appears. The abort handler must
+start another GET on the same page, with a new request ID and the
+expected status and body. This checks that the browser consumed the
+canceled serial and released the transfer slot. The previous browser at
 `2a2e63a6` timed out waiting for the abort. The earlier request-only
 test at `003c42c6` timed out waiting for the first GET. The test runner
 terminates the browser on failure and drains empty page groups.
 
-A [separate facade check](https://github.com/laputa-systems/vanadium/blob/ac9d7e32a06fb3493f9c7cbd8f75fb33bce58969/tools/libweb-probe/requests.c)
+A [separate facade check](https://github.com/laputa-systems/vanadium/blob/1e8a707a6ed693c7016099f53cb37ee5172fae81/tools/libweb-probe/requests.c)
 arms 400 ms and 30 ms alarms. The earlier deadline must win and
 clearing it must restore the later deadline. Twelve runs passed
 against the static archives. Moving the early alarm to 600 ms failed
-the first check. Omitting cancellation failed the second.
+the first check. Omitting cancellation failed the second. The final
+check also clears the 400 ms alarm. Only a longer deadline or no
+deadline may remain. This passed 24 runs and failed without the last
+clear. A longer internal timer remained in the trial.
 
 ### Address limits and link checks
 

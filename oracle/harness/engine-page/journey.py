@@ -261,7 +261,16 @@ def silent_abort(client: capture.Cdp) -> None:
         client.send('Network.enable', session=page)
         source = """const blocked = new XMLHttpRequest();
             blocked.open('GET', '/next');
-            blocked.onabort = () => item.textContent = 'aborted';
+            let resumed;
+            blocked.onabort = () => {
+                item.textContent = 'aborted';
+                setTimeout(() => {
+                    const next = new XMLHttpRequest();
+                    next.open('GET', '/stock?item=coffee');
+                    next.onload = () => resumed = next.status + ':' + next.responseText;
+                    next.send();
+                }, 60);
+            };
             blocked.send(); 'waiting'"""
         if text(client, page, source) != 'waiting' or requests.get(timeout=5)[0] != '/next':
             raise ValueError('expected a pending request')
@@ -273,11 +282,18 @@ def silent_abort(client: capture.Cdp) -> None:
                 or failure.get('canceled') is not True or failure.get('errorText') != 'net::ERR_ABORTED'):
             raise ValueError(f'timed abort failed {failure!r}')
         release.set()
-        if not delivered.wait(timeout=5) or text(client, page, 'item.textContent') != 'aborted':
-            raise ValueError('late response survived timed abort')
+        if not delivered.wait(timeout=5) or requests.get(timeout=5)[0] != '/stock?item=coffee':
+            raise ValueError('expected another request after timed abort')
+        retry = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+        done = client.wait_event('Network.loadingFinished', session=page, timeout=5)
+        if (not retry.get('requestId') or retry['requestId'] == sent['requestId']
+                or done.get('requestId') != retry['requestId']):
+            raise ValueError(f'invalid transfer after abort {retry!r} {done!r}')
+        if text(client, page, "item.textContent + '|' + resumed") != 'aborted|200:reserved':
+            raise ValueError('late response survived or next request failed')
         if client.send('Network.getCookies', {'urls': [url]}, session=page).get('cookies') != []:
             raise ValueError('aborted request set a cookie')
-        print('timed abort canceled the transfer and discarded its late cookie', flush=True)
+        print('timed abort discarded its late cookie and released the slot for a new GET', flush=True)
 
 
 def runtime(client: capture.Cdp) -> None:

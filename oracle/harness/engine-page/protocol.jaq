@@ -1,0 +1,4 @@
+.workspace.dependencies."web-protocol".git as $source |
+select($source | type == "string" and length > 0) |
+select(.patch[$source] == null) |
+.patch[$source] = {"web-protocol":{path:$protocol}}
