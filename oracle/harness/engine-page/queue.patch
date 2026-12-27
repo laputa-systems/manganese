@@ -1,0 +1,24 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Platform/ThreadPoolWork.h
++++ b/Libraries/LibWeb/Platform/ThreadPoolWork.h
+@@ -29,2 +29,2 @@
+-// Runs `work` on the thread pool and passes its result to `on_complete` on the event loop of this thread, unless that
++// Runs `work` on the caller and passes its result to `on_complete` on the event loop of this thread, unless that
+ // event loop or the agent of this thread has gone away by then.
+@@ -38,10 +38,5 @@
+-    Threading::ThreadPool::the().submit([work = move(work), completion_id, event_loop = Core::EventLoop::current_weak()]() mutable {
+-        GC::forbid_heap_access_on_this_thread();
+-        Result result = work();
+-
+-        event_loop->deferred_invoke([completion_id, result = move(result)]() mutable {
+-            if (auto completion = take_thread_pool_completion(completion_id))
+-                completion(&result);
+-        });
++    Core::EventLoop::current().deferred_invoke([completion_id, result = work()]() mutable {
++        if (auto completion = take_thread_pool_completion(completion_id))
++            completion(&result);
+     });
+ }

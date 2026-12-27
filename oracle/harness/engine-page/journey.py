@@ -62,6 +62,11 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
             requests.put((self.path, self.headers.get('User-Agent', '')))
             if self.path == '/menu':
                 content, body = 'text/html', MENU
+            elif self.path == '/basket':
+                content = 'text/html'
+                body = b"""<!doctype html><title>Basket</title><script>
+                let saved = localStorage.getItem('tea') + '|' + document.cookie;
+                </script>"""
             elif self.path == '/replacement':
                 content, body = 'text/html', b'<!doctype html><title>Replacement</title><p>New order</p>'
             elif self.path == '/next':
@@ -78,6 +83,8 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
             self.send_header('Content-Length', str(len(body)))
             if self.path == '/next':
                 self.send_header('Set-Cookie', 'late=one; Path=/; HttpOnly; SameSite=Strict')
+            elif self.path == '/basket':
+                self.send_header('Set-Cookie', 'hidden=yes; Path=/; HttpOnly; SameSite=Strict')
             try:
                 self.end_headers()
                 self.wfile.write(body)
@@ -191,6 +198,44 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
         print('completed', observed, after, flush=True)
 
 
+def profile(client: capture.Cdp) -> None:
+    def expect(page: str, source: str, expected: str) -> None:
+        actual = text(client, page, source)
+        if actual != expected:
+            raise ValueError(f'{source}: got {actual!r}, expected {expected!r}')
+
+    with application(ANSWER) as (menu, requests, _, _):
+        url = menu.removesuffix('menu') + 'basket'
+        with capture.visit(client, url) as first, capture.visit(client, url) as sibling:
+            expect(first, "saved+'|'+localStorage.length", 'null||0')
+            expect(sibling, "saved+'|'+localStorage.length", 'null||0')
+            expect(first, """document.cookie='hidden=no; Path=/';document.cookie='basket=one; Path=/basket';
+                localStorage.setItem('tea','π');localStorage.setItem('','');
+                localStorage.key(0)+'|'+localStorage.key(1)+'|'+localStorage.key(2)""", 'tea||null')
+            expect(sibling, """localStorage.getItem('tea')+'|'+localStorage.getItem('')+'|'+document.cookie""",
+                   'π||basket=one')
+            cookies = client.send('Network.getCookies', {'urls': [url]}, session=sibling)['cookies']
+            fields = sorted((item['name'], item['value'], item['httpOnly']) for item in cookies)
+            if fields != [('basket', 'one', False), ('hidden', 'yes', True)]:
+                raise ValueError(f'cookie policy mismatch {fields!r}')
+            expect(sibling, r"""localStorage.removeItem('');localStorage.setItem('tea','two');
+                localStorage.setItem('\ud800','\udfff');''+localStorage.length""", '2')
+            expect(first, r"""''+(localStorage.getItem('\ud800')==='\udfff')""", 'true')
+            client.send('Page.reload', session=first)
+            expect(first, 'saved', 'two|basket=one')
+            if [requests.get(timeout=5)[0] for _ in range(3)] != ['/basket'] * 3 or not requests.empty():
+                raise ValueError('unexpected profile navigation')
+            with application(ANSWER) as (other, _, _, _), capture.visit(client, other.removesuffix('menu') + 'basket') as page:
+                expect(page, "saved+'|'+localStorage.length", 'null|basket=one|0')
+            with capture.visit(client, 'data:text/html,<title>Opaque</title>') as page:
+                expect(page, "document.title+'|'+document.URL", 'Opaque|data:text/html,<title>Opaque</title>')
+                expect(page, "try{localStorage.length+''}catch(e){e.name}", 'SecurityError')
+            expect(first, """document.cookie='basket=; Path=/basket; Max-Age=0';localStorage.clear();
+                ''+localStorage.length""", '0')
+            expect(sibling, """document.cookie+'|'+localStorage.getItem('tea')+'|'+localStorage.length""", '|null|0')
+            print('cross-tab storage, reload, port isolation and HttpOnly protection passed', flush=True)
+
+
 def main() -> None:
     parser = capture.Parser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
                             epilog=f"""In the admitted Threadripper group with TMPDIR set to checkout scratch:
@@ -200,17 +245,16 @@ Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a she
 A second Ctrl-C forces exit. Restart from the beginning.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__))
+    modules = (Path(__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
+               local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'
     parser.add_argument('-v', '--version', action='version',
                         version=version + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--ascii', action='store_true', help='use Latin p in place of Greek pi for the control')
-    mode.add_argument('--cancel', action='store_true', help='navigate away while the XHR is pending')
-    mode.add_argument('--pages', action='store_true', help='run the shared local contracts in two fresh browsers')
+    parser.add_argument('--case', choices=('unicode', 'ascii', 'cancel', 'pages', 'profile', 'origin'), default='unicode',
+                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, shared storage or opaque origin')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -221,7 +265,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
         parser.error('set TMPDIR to checkout scratch')
     browser = args.browser[0].resolve(strict=True)
     prepare_loopback()
-    if args.pages:
+    if args.case == 'pages':
         with tempfile.TemporaryDirectory() as directory:
             expected, required = local.fixtures(Path(directory))
             names = sorted(expected)
@@ -236,7 +280,15 @@ A second Ctrl-C forces exit. Restart from the beginning.
         try:
             client = capture.Cdp(local.endpoint(process, log.fileno()))
             try:
-                check(client, 'available p' if args.ascii else ANSWER, args.cancel)
+                if args.case == 'origin':
+                    with capture.visit(client, 'data:text/html,<title>Opaque</title>') as page:
+                        if text(client, page, "document.title+'|'+location.origin") != 'Opaque|null':
+                            raise ValueError('unexpected origin for a data document')
+                        print('opaque origin serialized as null', flush=True)
+                elif args.case == 'profile':
+                    profile(client)
+                else:
+                    check(client, 'available p' if args.case == 'ascii' else ANSWER, args.case == 'cancel')
                 client.send('Browser.close')
                 if process.wait(timeout=10):
                     raise RuntimeError('browser failed during shutdown')

@@ -1,0 +1,213 @@
+//! Synchronous LibWeb callbacks. The outer protocol message owns all authority.
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::io;
+use std::num::NonZeroU32;
+
+use web_protocol::{CookieFailure, Destination, FromPage, MAX_COOKIE, MAX_REFERENCE, MAX_STORAGE_BYTES,
+    StorageRequest, StorageResult, ToPage, Utf16};
+use super::packet;
+
+// The browser enforces these independently in packet.rs and web_page::MAX_PAGE_BYTES.
+const BYTES: usize = 64 << 20;
+const STORAGE_OPERATIONS: u32 = 16_384;
+
+#[repr(C)]
+struct Request {
+    operation: u32,
+    index: u32,
+    key: *const u16,
+    key_length: usize,
+    value: *const u16,
+    value_length: usize,
+}
+
+type Text = unsafe extern "C" fn(*mut c_void, *const u16, usize) -> bool;
+type Send = unsafe extern "C" fn(&Request, *mut c_void, Text) -> i32;
+type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool;
+type Fetch = unsafe extern "C" fn(u32, *const u8, usize, *mut c_void, Sink) -> bool;
+
+unsafe extern "C" {
+    unsafe fn lb_install_services(send: Send) -> bool;
+    unsafe fn lb_install_resources(fetch: Fetch) -> bool;
+}
+
+#[repr(i32)]
+enum Error {
+    Missing = -1,
+    Denied = -2,
+    Quota = -3,
+    Limit = -4,
+    Internal = -5,
+}
+
+struct Pending {
+    parent: ToPage,
+    fetch: NonZeroU32,
+    cookie: NonZeroU32,
+    storage: NonZeroU32,
+    remaining: usize,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Pending>> = const { RefCell::new(None) };
+}
+
+pub(super) struct Turn(());
+
+impl Turn {
+    pub(super) fn begin(parent: &ToPage) -> io::Result<Self> {
+        CURRENT.with_borrow_mut(|slot| {
+            if slot.is_some() { return Err(io::ErrorKind::InvalidData.into()); }
+            *slot = Some(Pending {
+                parent: parent.clone(), fetch: NonZeroU32::MIN, cookie: NonZeroU32::MIN,
+                storage: NonZeroU32::MIN, remaining: BYTES,
+            });
+            Ok(Self(()))
+        })
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) { CURRENT.set(None); }
+}
+
+pub(super) fn install() -> io::Result<()> {
+    // SAFETY: the probe installs this process-lifetime callback on its initial thread before page input.
+    if !unsafe { lb_install_services(send) && lb_install_resources(fetch) } {
+        return Err(io::Error::other("service installation failed"));
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut c_void, emit: Sink) -> bool {
+    if path.is_null() || len > MAX_REFERENCE { return false; }
+    // SAFETY: the loader lends the complete path bytes until fetch returns.
+    let bytes = unsafe { std::slice::from_raw_parts(path, len) };
+    let Ok(reference) = std::str::from_utf8(bytes) else { return false; };
+    let destination = match kind {
+        0 => Destination::Style,
+        1 => Destination::ClassicScript,
+        _ => return false,
+    };
+    CURRENT.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else { return false; };
+        let Some(turn) = slot.as_mut() else { return false; };
+        let serial = turn.fetch;
+        let request = FromPage::Fetch { id: turn.parent.id(), serial, destination, reference: reference.into() };
+        if request.validate_fetch(&turn.parent, serial).is_err() { return false; }
+        let Some(next) = serial.checked_add(1) else { return false; };
+        turn.fetch = next;
+        let Ok((reply, Some(body))) = exchange(&request, None) else { return false; };
+        if reply.validate_fetch_reply(&request).is_err() { return false; }
+        let ToPage::Fetched { path, .. } = reply else { return false; };
+        if path != reference { return false; }
+        // SAFETY: the loader supplies a non-null synchronous copy function and its exclusive slot.
+        unsafe { emit(context, body.as_ptr(), body.len()) }
+    })
+}
+
+unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> i32 {
+    CURRENT.with(|slot| {
+        let mut slot = slot.try_borrow_mut().map_err(|_| Error::Internal)?;
+        let turn = slot.as_mut().ok_or(Error::Internal)?;
+        if input.key.is_null() || input.value.is_null() { return Err(Error::Internal); }
+        if input.key_length.saturating_add(input.value_length) > MAX_STORAGE_BYTES / 2 {
+            return Err(if input.operation == 5 { Error::Quota } else { Error::Limit });
+        }
+        // SAFETY: the matching LibWeb binding lends both bounded spans until this callback returns.
+        let key = unsafe { std::slice::from_raw_parts(input.key, input.key_length) };
+        // SAFETY: the binding supplies a valid aligned pointer even for the empty slice.
+        let value = unsafe { std::slice::from_raw_parts(input.value, input.value_length) };
+        let emit = |units: &[u16]| {
+            // SAFETY: send owns this output slot for one synchronous call. The sink copies all units.
+            if unsafe { text(context, units.as_ptr(), units.len()) } { Ok(0) } else { Err(Error::Internal) }
+        };
+        match input.operation {
+            0 => turn.cookie(None, emit),
+            1 => {
+                if value.len() > MAX_COOKIE { return Err(Error::Limit); }
+                let line = String::from_utf16(value).map_err(|_| Error::Internal)?;
+                if line.len() > MAX_COOKIE { return Err(Error::Limit); }
+                turn.cookie(Some(&line), emit)
+            }
+            2 => turn.storage(StorageRequest::Length, None, emit),
+            3 => turn.storage(StorageRequest::Key { index: input.index }, None, emit),
+            4..=6 => {
+                let mut bytes = Utf16::Storage.encode(key).map_err(|_| Error::Limit)?;
+                let key_bytes = bytes.len() as u32;
+                let request = match input.operation {
+                    4 => StorageRequest::Get { key_bytes },
+                    5 => {
+                        let encoded = Utf16::Storage.encode(value).map_err(|_| Error::Limit)?;
+                        bytes.extend_from_slice(&encoded);
+                        StorageRequest::Set { key_bytes, value_bytes: encoded.len() as u32 }
+                    }
+                    _ => StorageRequest::Remove { key_bytes },
+                };
+                turn.storage(request, Some(&bytes), emit)
+            }
+            7 => turn.storage(StorageRequest::Clear, None, emit),
+            _ => Err(Error::Internal),
+        }
+    }).unwrap_or_else(|error| error as i32)
+}
+
+fn exchange(message: &FromPage, body: Option<&[u8]>) -> Result<(ToPage, Option<Vec<u8>>), Error> {
+    let socket = io::stdin();
+    packet::reply(&socket, message, body).map_err(|_| Error::Internal)?;
+    packet::request(&socket).map_err(|_| Error::Internal)
+}
+
+impl Pending {
+    fn cookie(&mut self, line: Option<&str>, emit: impl FnOnce(&[u16]) -> Result<i32, Error>) -> Result<i32, Error> {
+        let id = self.parent.id();
+        let serial = self.cookie;
+        if serial.get() as usize > BYTES / MAX_COOKIE { return Err(Error::Limit); }
+        let message = match line {
+            Some(text) => FromPage::WriteCookie { id, serial, bytes: text.len() as u32 },
+            None => FromPage::ReadCookie { id, serial },
+        };
+        message.validate_cookie(&self.parent, serial).map_err(|_| Error::Internal)?;
+        self.cookie = serial.checked_add(1).ok_or(Error::Limit)?;
+        let (reply, data) = exchange(&message, line.map(str::as_bytes))?;
+        reply.validate_cookie_reply(&message).map_err(|_| Error::Internal)?;
+        match reply {
+            ToPage::CookieFailed { reason: CookieFailure::Denied, .. } => Err(Error::Denied),
+            ToPage::CookieFailed { reason: CookieFailure::Limit, .. } => Err(Error::Limit),
+            _ if line.is_some() => Ok(0),
+            _ => {
+                let bytes = data.as_deref().ok_or(Error::Internal)?;
+                let value = reply.cookie_text(bytes).map_err(|_| Error::Internal)?;
+                emit(&value.encode_utf16().collect::<Vec<_>>())
+            }
+        }
+    }
+
+    fn storage(&mut self, request: StorageRequest, bytes: Option<&[u8]>,
+        emit: impl FnOnce(&[u16]) -> Result<i32, Error>) -> Result<i32, Error> {
+        let serial = self.storage;
+        if serial.get() > STORAGE_OPERATIONS { return Err(Error::Limit); }
+        let message = FromPage::LocalStorage { id: self.parent.id(), serial, request };
+        message.validate_storage(&self.parent, serial).map_err(|_| Error::Internal)?;
+        self.remaining = self.remaining.checked_sub(bytes.map_or(0, <[u8]>::len)).ok_or(Error::Limit)?;
+        self.storage = serial.checked_add(1).ok_or(Error::Limit)?;
+        let (reply, data) = exchange(&message, bytes)?;
+        reply.validate_storage_reply(&message).map_err(|_| Error::Internal)?;
+        let ToPage::StorageResult { result, .. } = reply else { return Err(Error::Internal); };
+        match result {
+            StorageResult::Length(count) => i32::try_from(count).map_err(|_| Error::Limit),
+            StorageResult::Done => Ok(0),
+            StorageResult::Text { .. } => {
+                let bytes = data.ok_or(Error::Internal)?;
+                self.remaining = self.remaining.checked_sub(bytes.len()).ok_or(Error::Internal)?;
+                emit(&Utf16::Storage.decode(&bytes).map_err(|_| Error::Internal)?)
+            }
+            StorageResult::Missing => Err(Error::Missing),
+            StorageResult::Denied => Err(Error::Denied),
+            StorageResult::Limit => Err(Error::Limit),
+            StorageResult::Quota => Err(Error::Quota),
+            StorageResult::Internal => Err(Error::Internal),
+        }
+    }
+}

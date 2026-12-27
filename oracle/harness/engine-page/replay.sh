@@ -33,6 +33,7 @@ if [ "$variant" = pixels ]; then
     : "${PROBE:?set PROBE to the Vanadium facade directory}"
     source=$(realpath "$PROBE/local.rs")
     navigation=$(realpath "$PROBE/navigation.rs")
+    services=$(realpath "$PROBE/services.rs")
 fi
 pin=$(cat oracle/harness/wpt/ladybird.rev)
 cd -P "$LADYBIRD_ROOT"
@@ -75,6 +76,9 @@ site=Libraries/LibWeb/Fetch/Fetching/ClientContextSnapshots.cpp
 mkdir -p "$root/${site%/*}" "$wpt_overlay_work"
 patch -s --batch --forward -F0 -o "$root/$site" "$site" <"$patches/cookie-site.patch"
 if [ "$variant" = pixels ]; then
+    queue=Libraries/LibWeb/Platform/ThreadPoolWork.h
+    mkdir -p "$root/${queue%/*}"
+    patch -s --batch --forward -F0 -o "$root/$queue" "$queue" <"$patches/queue.patch"
     paint=Libraries/LibWeb/Rust/src/painting
     mkdir -p "$root/$paint"
     patch -s --batch --forward -F0 -o "$root/$paint/recording_slot.rs" "$paint/recording_slot.rs" <"$patches/record.patch"
@@ -82,7 +86,14 @@ if [ "$variant" = pixels ]; then
     scripts=Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs
     mkdir -p "$root/${scripts%/*}"
     cat "$scripts" "$navigation" >"$root/$scripts"
-    sha256sum "$source" "$navigation" "$patches/record.patch"
+    bindings=Libraries/LibWeb/Bindings/Rust/src
+    mkdir -p "$root/$bindings/dom"
+    for file in html/storage.rs html/window.rs html/location.rs dom/document.rs; do
+        cp "$bindings/$file" "$root/$bindings/$file"
+    done
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/services.patch"
+    cat "$services" >>"$root/$bindings/html/storage.rs"
+    sha256sum "$source" "$navigation" "$services" "$patches/record.patch" "$patches/services.patch" "$patches/queue.patch"
 fi
 run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
     --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay "$root" "$wpt_overlay_work" "$PWD" \
@@ -92,7 +103,7 @@ run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /
 lib="$root/Build/release/lib/liblagom-web.so.0.1.0"
 llvm-readelf -W --dyn-syms "$lib" >"$wpt_stage/symbols"
 if [ "$variant" = pixels ]; then
-    for symbol in lb_local_raster_with_fonts lb_begin_loading lb_read_script; do
+    for symbol in lb_local_raster_frame lb_begin_loading lb_read_script lb_install_services lb_query_selector; do
         rg -q " FUNC +GLOBAL +DEFAULT +[0-9]+ $symbol\$" "$wpt_stage/symbols" || fail "missing $symbol"
     done
 fi

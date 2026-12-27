@@ -54,8 +54,13 @@ impl Snapshot<'_> {
         if self.positions.insert(record.id, position).is_some() { return None; }
         let parent = *self.positions.get(&record.parent)?;
         let next = NonZeroU32::new(self.keys.len() as u32 + 1)?;
-        let key = *self.keys.entry(record.id).or_insert(next);
-        if key.get() as usize > MAX_NODES { return None; }
+        let key = match self.keys.entry(record.id) {
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                if next.get() as usize > MAX_NODES { return None; }
+                *entry.insert(next)
+            }
+        };
         let kind = match record.kind {
             1 => NodeKind::Element { tag: name, attributes: Vec::new() },
             3 => NodeKind::Text(value),
@@ -111,13 +116,17 @@ impl Host {
             ToPage::ObserveChanges { .. } | ToPage::Snapshot { .. } => {
                 let observe = matches!(request, ToPage::ObserveChanges { .. });
                 if observe { self.tree.baseline = None; }
+                let prior = self.tree.keys.len();
                 let mut snapshot = Snapshot {
                     keys: &mut self.tree.keys, positions: BTreeMap::new(), nodes: Vec::new(), remaining: MAX_DOM,
                 };
                 // SAFETY: the traversal is synchronous. The callback copies data and never enters the VM.
                 let status = unsafe { lb_snapshot(self.page, std::ptr::from_mut(&mut snapshot).cast(), visit) };
-                if status != 0 { return Err(Failure::Unsupported); }
-                let data = encode_snapshot(&snapshot.nodes).map_err(|_| Failure::Unsupported)?;
+                let data = if status == 0 { encode_snapshot(&snapshot.nodes).ok() } else { None };
+                let Some(data) = data else {
+                    snapshot.keys.retain(|_, key| key.get() as usize <= prior);
+                    return Err(Failure::Unsupported);
+                };
                 if observe { self.tree.baseline = Some(self.versions()?); }
                 return Ok((FromPage::Snapshot { id, bytes: data.len() as u32 }, Some(data)));
             }

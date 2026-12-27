@@ -48,6 +48,14 @@ fn prescan(bytes: &[u8]) -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(name, len) })
 }
 
+fn accepts(html: &[u8]) -> bool {
+    let utf8 = match prescan(html) {
+        Some(label) => label == b"UTF-8",
+        None => cfg!(feature = "requests"),
+    };
+    utf8 && std::str::from_utf8(html).is_ok()
+}
+
 fn page() -> io::Result<()> {
     let socket = child::channel()?;
     #[cfg(feature = "live")]
@@ -64,21 +72,20 @@ fn page() -> io::Result<()> {
     let (request, data) = host.prepare(&socket)?;
     #[cfg(not(feature = "requests"))]
     let (request, data) = packet::request(&socket)?;
-    let (ToPage::Commit { id, .. }, Some(html)) = (request, data) else {
+    let (ToPage::Commit { .. }, Some(html)) = (&request, data) else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    let encoding = prescan(&html);
-    let utf8 = match encoding {
-        Some(label) => label == b"UTF-8",
-        None => cfg!(feature = "requests"),
-    };
-    if !utf8 || std::str::from_utf8(&html).is_err() {
+    let bare = b"<p>no label";
+    if prescan(bare).is_some() || prescan(b"<meta charset=utf-8>") != Some(b"UTF-8")
+        || accepts(bare) != cfg!(feature = "requests") || accepts(b"<meta charset=windows-1252>")
+        || accepts(b"<meta charset=utf-8>\xff") || !accepts(&html) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     #[cfg(feature = "live")]
-    { host.serve(&socket, id, &html) }
+    { host.serve(&socket, request, &html) }
     #[cfg(not(feature = "live"))]
     {
+        let id = request.id();
         packet::reply(&socket, &FromPage::Failed { id, reason: web_protocol::Failure::Unsupported }, None)?;
         match packet::request(&socket)? {
             (ToPage::Stop { id: next }, None) if next > id =>

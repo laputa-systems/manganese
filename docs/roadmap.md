@@ -15,9 +15,11 @@ This is the single plan for this repository: all current and future work, and th
   makes an asynchronous request and returns new pixels through CDP.
   Two runs matched 19 of 19 local pages. Both browsers canceled a
   pending request on navigation and discarded the late cookie.
-  The unchanged Shadowdriver crawler reached the first viewport
-  query. Next check geometry, persistence and the full ten-tab
-  capture. Resolve memory limits before selecting an engine.
+  The unchanged ten-tab Shadowdriver crawler passed twice, including
+  below-fold interaction, cancellation and a profile restart. The
+  embedded page processes used about 115 MiB of anonymous RSS against
+  63 MiB for the debug control. Compare shipping dependencies, memory
+  isolation and remaining integration work before selecting an engine.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -1012,8 +1014,25 @@ during startup let the combined worker match all 19 local pages twice,
 including Promise ordering and `document.write`. The control matched 17.
 On both builds, replacing the page canceled a pending XHR by request
 ID. A cookie from the late response was absent. A normal completion
-stored it. The unchanged crawler got through readiness, DOM inspection
-and memory queries before the first missing `Viewport` reply.
+stored it. The first missing crawler reply was `Viewport`.
+
+At Vanadium `b8f0bc2`, LibWeb supplies layout metrics, element bounds,
+scroll offsets, wheel dispatch and whole-document capture. The browser
+answers nested requests for cookies, localStorage, stylesheets and
+scripts. CSS loading attempted to start a thread after confinement.
+The test runs that work on the page thread with deferred completion.
+The unchanged crawler passed twice through the browser's CDP interface.
+It checked 22 requests, ten tabs, screenshots before and after an
+order, a below-fold click, abort, teardown and a persistent profile
+after restart. The static release and debug controls also passed.
+At the first ten-tab sample the page processes including the blank
+page used 115.2 MiB of anonymous RSS against 62.9 MiB for the debug
+control. File-backed pages and other processes are separate.
+
+Even at the smallest configurable size LibGC reserves a 16 GiB
+primitive cage, a 32 GiB guard and a 32 GiB cell region. Keep those
+guards. Compare a bounded, charged renderer with the current address
+limit before changing any policy.
 
 The [direct HTML host](../oracle/harness/html-parser/README.md) runs
 the donor tree builder against live Vanadium nodes. The isolated
@@ -1022,8 +1041,8 @@ binaries and rejects the expected invalid one at validation. It rewrites
 owned code and prepares interpreter tables. Budget for that interface
 when comparing independent ports with a complete engine.
 
-Continue C with viewport metrics, resizing and storage across reload.
-Run the existing ten-tab Shadowdriver capture unchanged.
+Continue C with the dependency inventory, memory accounting and the
+cost of replacing the remaining upstream services.
 Record the first missing operation on each path. A screenshot from a
 second browser, an upstream JS shell score or a helper with direct
 network access cannot establish that the page boundary works.

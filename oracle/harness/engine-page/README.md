@@ -172,7 +172,7 @@ strace -qq -f -s 0 -e signal=none \
 ## Local recording, playback and HTTP replies
 
 Use the system allocator build above. Use Vanadium
-[`c2a849f`](https://github.com/laputa-systems/vanadium/tree/c2a849f/tools/libweb-probe)
+[`b8f0bc2`](https://github.com/laputa-systems/vanadium/tree/b8f0bc2/tools/libweb-probe)
 for these commands. Keep all paths free of spaces. GNU patch and bubblewrap
 with writable overlays are required. The build uses a temporary copy of
 the touched files. It leaves the upstream source and build untouched.
@@ -192,6 +192,7 @@ TMPDIR="$STAGE" agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 
     timeout 15s unshare -Urn ./smoke
     timeout 15s unshare -Urn ./requests
     timeout 15s unshare -Urn ./navigation
+    timeout 15s unshare -Urn ./scroll
     timeout 15s unshare -Urn ./pixels
     timeout 15s unshare -Urn ./pixels --text
 '
@@ -259,7 +260,7 @@ agent-admit --memory-max 384M --pids-max 64 --wait 30m -- cpu-slot run --cpus 2 
     timeout -k 3 45 unshare -Urn python3 -B oracle/harness/engine-page/journey.py --browser "$browser"
 ```
 
-Repeat with `--ascii` and with the control release from `make native-release`
+Repeat with `--case ascii` and with the control release from `make native-release`
 as `--browser`. [journey.py](journey.py) creates a fresh profile and serves
 two responses in a private network namespace. It checks the page URL,
 title and navigator identity against the navigation and XHR headers.
@@ -269,22 +270,54 @@ PNGs and a clean browser exit. Both engines passed with `available p`.
 The embedded engine also passed with `available π`. The control
 returned the expected text but rejected the last screenshot.
 
-With `--cancel`, the test replaces the document while the server holds
+With `--case cancel`, the test replaces the document while the server holds
 the XHR. It checks the canceled request ID, the replacement load event,
 the absence of previous script state and rejection of a late HttpOnly
 cookie. The normal journey requires the browser to store that cookie.
-Both browsers passed. Use `--pages` to run the same 19
+Both browsers passed. Use `--case pages` to run the same 19
 [local cases](../wpt/local.json) twice with a fresh browser each time.
 The combined trial matched all 19. The release control matched 17.
 The trial needed the built-in SVG sheet at startup. Without it the
 first select control requested entropy after confinement.
 
+Use `--case profile` to check two tabs on one origin, a reload and
+a separate port. A script in the initial markup reads the stored value
+and visible cookies. The checks cover empty strings, missing entries,
+key order, unpaired UTF-16 surrogates and clearing the store. The
+browser must also protect an HttpOnly cookie from reads and writes.
+The port change keeps cookies for the host and selects separate local
+storage. A fresh data document must throw SecurityError on localStorage
+access. This check does not cover storage events or sessionStorage.
+Use `--case origin` separately for the data document's `location.origin`.
+That getter tried to create an opaque origin just to serialize it.
+It now returns the literal `null` for data and about URLs after the
+existing access check. The release control lacks this getter.
+
+[services.patch](services.patch) sends document cookies and localStorage
+through a synchronous callback after the native document checks. The
+page sends nested protocol requests with the active command ID and an
+independent sequence for each service. The browser owns the origin,
+authorization, quotas, attached bytes and saved values. The test variant
+uses the same packet validation for the requests and replies. Without
+an installed callback the upstream bindings keep their normal behavior.
+
 Direct fixtures require an explicit UTF-8 label. The request adapter
 also accepts unlabeled UTF-8 for browser navigation. Both reject
 malformed bytes. The combined build handles the initial blank document,
-credential-free HTTP URLs on 127.0.0.1 and one same-origin GET to
-`/next` at a time. The result reader accepts primitives and plain
-objects of primitive data properties. It rejects accessors and proxies.
+a fresh opaque `data:text/html,` document, credential-free HTTP
+URLs on 127.0.0.1 and one same-origin XHR at a time. The XHR routes are `/next` without a query and `/stock` with
+a query beginning with `item=` of up to 64 bytes.
+
+During document load the page can also ask for a linked stylesheet or
+classic script. The loader accepts a same-origin path without a query.
+[services.rs](services.rs) requires the matching command, serial and
+path on the sealed reply. CSS loading used to start a thread after
+confinement. [queue.patch](queue.patch) computes the result on the
+caller and queues the completion on the normal event loop. Long tasks can
+now block input. The trial has no general timer or scheduling guarantee.
+
+The result reader accepts primitives and plain objects of primitive
+data properties. It rejects accessors and proxies.
 The worker reports allocated cell bytes including local runs and total
 heap block bytes. It uses LibWeb node IDs to preserve live keys.
 Tree or text edits invalidate the observation, so DevTools needs a new
@@ -302,13 +335,38 @@ driver=oracle/harness/native-shadowdriver/linux/run.sh
 test_bin=$(agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 3 -- sh "$driver" --build-only)
 agent-admit --memory-max 384M --pids-max 128 --wait 30m -- cpu-slot run --cpus 2 -- \
     sh "$driver" --engine-page "$test_bin"
+# For the debug control, build make native in this checkout first.
+agent-admit --memory-max 384M --pids-max 128 --wait 30m -- cpu-slot run --cpus 2 -- \
+    sh "$driver" --control-page "$test_bin"
 ```
 
 The first run reported `complete` inside the parser script. Setting
 the loading state before parsing gave the expected sequence of events.
-The test then passed the readiness object, heap, listener and DOM checks
-before the unsupported 800 by 600 viewport query. Storage and general
-timers remain unqualified.
+[viewport.rs](viewport.rs) now provides sizing, reveal, scrolling,
+a single element box, wheel dispatch and full-document capture. The
+viewport reserves a 15 pixel gutter on each overflowing axis with a
+simple proportional thumb. The test covers integer movement and one
+block box. It leaves fragmented text, nested scrollers and exact
+scrollbar appearance open.
+
+The unchanged crawler passed twice. It checked 22 requests, ten
+independent menus, a delayed response, network failure, navigation
+and script cancellation, linked CSS and JavaScript, a below-fold
+order, screenshots, tab cleanup and persistent state across restart.
+Both debug builds used two allocated CPUs and the same 384 MiB group
+limit. The static release control also passed.
+
+| Debug page processes including the initial blank | 0 tabs | 1 tab | 10 tabs | Later at 10 | Back to 0 |
+|---|---:|---:|---:|---:|---:|
+| Control, anonymous KiB | 5208 | 11140 | 64460 | 64320 | 5208 |
+| Embedded, anonymous KiB | 8796 | 18092 | 117936 | 116676 | 8796 |
+| Embedded repeat, anonymous KiB | 8804 | 18108 | 117968 | 116688 | 8804 |
+
+These are sums of anonymous RSS for one local workload. Browser,
+network and file-backed pages are outside this table. At the first
+ten-tab sample the embedded page processes also reported 877868 KiB
+of file RSS, which can count the same library in multiple processes.
+Neither figure measures the memory charged to the entire browser.
 
 The [pinned upstream license](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/LICENSE)
 is BSD-2-Clause. Keep Ladybird's notices, the facade's license file and

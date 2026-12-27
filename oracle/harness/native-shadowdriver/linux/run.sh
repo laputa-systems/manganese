@@ -5,11 +5,13 @@ case "$#:${1:-}" in
     0:) mode=release ;;
     1:--build-only) mode=build ;;
     2:--engine-page) mode=trial; test_bin=$2 ;;
+    2:--control-page) mode=control; test_bin=$2 ;;
     1:-h|1:--help)
         echo 'Run on Threadripper under agent-admit and cpu-slot.'
         echo 'Default: build and run the crawler against make native-release.'
         echo 'Use --build-only to print the compiled test path, then --engine-page PATH'
         echo 'in a 384 MiB no-swap group to test the local engine-page browser.'
+        echo 'Use --control-page PATH in a matching group to compare make native.'
         echo 'Set SHADOWDRIVER_SOURCE to the Shadowdriver checkout for either build.'
         echo 'Ctrl-C stops the group, cleans up and exits with SIGINT (130).'
         echo 'A second Ctrl-C can stop cleanup. Rerun from the beginning.'
@@ -28,13 +30,18 @@ export CARGO_TARGET_DIR="$TMPDIR/shadowdriver-target"
 case $mode in
     release)
         test -x "$MANGANESE" || { echo 'build make native-release first' >&2; exit 1; } ;;
-    trial)
+    trial|control)
         case $test_bin in
             "$CARGO_TARGET_DIR"/*) ;;
             *) echo 'Pass the path printed by --build-only in this checkout' >&2; exit 2 ;;
         esac
-        export MANGANESE="$TMPDIR/engine-page/browser/x86_64-unknown-linux-musl/debug/manganese"
-        test -x "$MANGANESE" || { echo 'build engine-page/host.sh first' >&2; exit 1; } ;;
+        if [ "$mode" = trial ]; then
+            export MANGANESE="$TMPDIR/engine-page/browser/x86_64-unknown-linux-musl/debug/manganese"
+            test -x "$MANGANESE" || { echo 'build engine-page/host.sh first' >&2; exit 1; }
+        else
+            export MANGANESE="$TMPDIR/target/x86_64-unknown-linux-musl/debug/manganese"
+            test -x "$MANGANESE" || { echo 'build make native first' >&2; exit 1; }
+        fi ;;
 esac
 revision=401a3c99ed3f828f687366df5b3cbdb05b6f4ae2
 stage=$(mktemp -d "$TMPDIR/shadowdriver.XXXXXXXX")
@@ -56,7 +63,7 @@ trap cleanup EXIT
 trap 'interrupt HUP' HUP
 trap 'interrupt INT' INT
 trap 'interrupt TERM' TERM
-if [ "$mode" != trial ]; then
+if [ "$mode" = build ] || [ "$mode" = release ]; then
     source=${SHADOWDRIVER_SOURCE:?set SHADOWDRIVER_SOURCE to the Shadowdriver Git checkout}
     git -C "$source" archive --output="$stage/source.tar" "$revision"
     mkdir "$stage/source"

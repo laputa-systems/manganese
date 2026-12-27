@@ -94,6 +94,7 @@ if [ -n "${LIBWEB_VARIANT:-}" ]; then
     cmp -s "$LIBWEB_VARIANT/liblagom-web.so" "$LIBWEB_VARIANT/liblagom-web.so.0" || {
         echo "Missing or mismatched LibWeb in $LIBWEB_VARIANT" >&2; exit 1;
     }
+    set -- "$@" -L "native=$LIBWEB_VARIANT"
     paths="$LIBWEB_VARIANT:$paths"
 fi
 export RUSTC_WRAPPER=kache

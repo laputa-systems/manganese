@@ -1,7 +1,6 @@
 //! One initialized Ladybird document on the page worker's initial thread.
 use std::ffi::{c_int, c_void};
 use std::io;
-use std::num::NonZeroU64;
 
 use web_protocol::{Failure, FromPage, MouseAction, MouseInput, Primitive, ToPage, Utf16};
 
@@ -10,6 +9,14 @@ use super::{Browser, Reply, ResultOf, packet};
 #[cfg(feature = "local-page")]
 #[path = "inspection.rs"]
 mod inspection;
+
+#[cfg(feature = "local-page")]
+#[path = "services.rs"]
+mod services;
+
+#[cfg(feature = "local-page")]
+#[path = "viewport.rs"]
+mod viewport;
 
 #[cfg(feature = "requests")]
 #[path = "requests.rs"]
@@ -27,6 +34,8 @@ unsafe extern "C" {
     unsafe fn lb_initialize() -> c_int;
     unsafe fn lb_open(html: *const u8, length: usize) -> *mut c_void;
     unsafe fn lb_serialize(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
+    #[cfg(feature = "local-page")]
+    unsafe fn lb_query(page: *mut c_void, scope: u32, selector: *const u16, length: usize, node: &mut u32) -> c_int;
     #[cfg(not(feature = "local-page"))]
     unsafe fn lb_eval(page: *mut c_void, source: *const u8, length: usize,
         output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
@@ -54,6 +63,8 @@ impl Host {
     pub(super) fn initialize() -> io::Result<Self> {
         // SAFETY: fresh single-threaded worker, before any page input.
         if unsafe { lb_initialize() } != 0 { return Err(io::Error::other("lb_initialize failed")); }
+        #[cfg(feature = "local-page")]
+        services::install()?;
         Ok(Self {
             page: std::ptr::null_mut(),
             #[cfg(feature = "requests")]
@@ -104,7 +115,24 @@ impl Host {
                     Ok((FromPage::Evaluated { id, value }, Some(result)))
                 }
             }
-            (ToPage::Mouse { id, width: 800, height: 600, input }, None) => {
+            #[cfg(feature = "local-page")]
+            (ToPage::Query { id, scope, .. }, Some(bytes)) => {
+                let selector = Utf16::Selector.decode(&bytes).map_err(|_| Failure::Internal)?;
+                let mut node = 0;
+                // SAFETY: the active page, borrowed selector and exclusive output live for the whole call.
+                let status = unsafe { lb_query(self.page, scope, selector.as_ptr(), selector.len(), &mut node) };
+                if status != 0 { return Err(Failure::Unsupported); }
+                Ok((FromPage::Selected { id, node: std::num::NonZeroU32::new(node) }, None))
+            }
+            #[cfg(feature = "local-page")]
+            (request @ (ToPage::Viewport { .. } | ToPage::Scroll { .. } | ToPage::Reveal { .. }
+                | ToPage::Wheel { .. } | ToPage::ContentQuads { .. } | ToPage::Capture { .. }), None) =>
+                self.geometry(request),
+            (ToPage::Mouse { id, width, height, input }, None) => {
+                #[cfg(feature = "local-page")]
+                self.viewport(width, height)?;
+                #[cfg(not(feature = "local-page"))]
+                if (width, height) != (800, 600) { return Err(Failure::Unsupported); }
                 let (action, count) = match input.action() {
                     MouseAction::Move => (0, 0),
                     MouseAction::Press { click_count } => (1, click_count),
@@ -119,22 +147,19 @@ impl Host {
                 }
             }
             #[cfg(feature = "pixels")]
-            (ToPage::Render { id, width: 800, height: 600 }, None) => {
-                let mut rgba = vec![0; 800 * 600 * 4];
+            (ToPage::Render { id, width, height }, None) => {
+                #[cfg(feature = "local-page")]
+                let metrics = self.viewport(width, height)?;
+                #[cfg(not(feature = "local-page"))]
+                if (width, height) != (800, 600) { return Err(Failure::Unsupported); }
+                let mut rgba = vec![0; width as usize * height as usize * 4];
                 let mut written = 0;
                 // SAFETY: the open document and both writable outputs are exclusive.
                 let status = unsafe { lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written) };
-                check(status, written, rgba.len())?;
-                if written != rgba.len() { return Err(Failure::Internal); }
-                // The facade supplies premultiplied bytes. The page canvas is opaque white.
-                for pixel in rgba.chunks_exact_mut(4) {
-                    let background = 255 - pixel[3];
-                    for channel in &mut pixel[..3] {
-                        *channel = channel.checked_add(background).ok_or(Failure::Internal)?;
-                    }
-                    pixel[3] = 255;
-                }
-                Ok((FromPage::Frame { id, width: 800, height: 600 }, Some(rgba)))
+                compose(status, written, &mut rgba)?;
+                #[cfg(feature = "local-page")]
+                viewport::gutters(&mut rgba, width, height, metrics);
+                Ok((FromPage::Frame { id, width, height }, Some(rgba)))
             }
             #[cfg(feature = "requests")]
             (request @ (ToPage::Counters { .. } | ToPage::HeapUsage { .. } | ToPage::ObserveChanges { .. }
@@ -151,10 +176,15 @@ impl Host {
         }
     }
 
-    pub(super) fn serve(mut self, socket: &io::Stdin, id: NonZeroU64, html: &[u8]) -> io::Result<()> {
-        // SAFETY: initialize succeeded, the sealed fixture remains readable
-        // for this one open and the returned handle is released by Drop.
-        self.page = unsafe { lb_open(html.as_ptr(), html.len()) };
+    pub(super) fn serve(mut self, socket: &io::Stdin, commit: ToPage, html: &[u8]) -> io::Result<()> {
+        let id = commit.id();
+        {
+            #[cfg(feature = "local-page")]
+            let _turn = services::Turn::begin(&commit)?;
+            // SAFETY: initialize succeeded, the sealed fixture remains readable
+            // for this one open and the returned handle is released by Drop.
+            self.page = unsafe { lb_open(html.as_ptr(), html.len()) };
+        }
         let mut last = id;
         let mut reply = if self.page.is_null() { Err(Failure::Internal) } else {
             self.serialize().map(|dom| (FromPage::Loaded { id, bytes: dom.len() as u32 }, Some(dom)))
@@ -169,6 +199,8 @@ impl Host {
                 drop(self);
                 return packet::reply(socket, &FromPage::Stopped { id }, None);
             }
+            #[cfg(feature = "local-page")]
+            let _turn = services::Turn::begin(&request)?;
             reply = self.dispatch(request, data);
         }
     }
@@ -178,6 +210,21 @@ fn encode_text(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     let text = std::str::from_utf8(bytes).map_err(|_| Failure::Internal)?;
     let units: Vec<_> = text.encode_utf16().collect();
     Utf16::String.encode(&units).map_err(|_| Failure::Limit)
+}
+
+#[cfg(feature = "pixels")]
+fn compose(status: c_int, written: usize, rgba: &mut [u8]) -> Result<(), Failure> {
+    check(status, written, rgba.len())?;
+    if written != rgba.len() { return Err(Failure::Internal); }
+    // The facade supplies premultiplied bytes. The page canvas is opaque white.
+    for pixel in rgba.chunks_exact_mut(4) {
+        let background = 255 - pixel[3];
+        for channel in &mut pixel[..3] {
+            *channel = channel.checked_add(background).ok_or(Failure::Internal)?;
+        }
+        pixel[3] = 255;
+    }
+    Ok(())
 }
 
 fn check(status: c_int, written: usize, capacity: usize) -> Result<(), Failure> {
