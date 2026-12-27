@@ -53,6 +53,7 @@ prlimit --core=0:0 -- timeout -k 2 30 bwrap --die-with-parent --unshare-user --u
 code=0
 check lifetime --unknown || code=$?
 test "$code" = 2 || { echo "unexpected lifetime argument status $code" >&2; exit 1; }
+check lifetime --hsts
 check lifetime --stop-before-open
 check lifetime
 

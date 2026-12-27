@@ -506,7 +506,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `4ea8ecac02ecee931ec1d06b5b1f895ca25c81ce`, and `SHADOWDRIVER_SOURCE` to the
+at `6d8bb479944b9bf321ba175ab45337c809a3bdf5`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -578,7 +578,7 @@ file per reserved CPU.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/4ea8eca/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/6d8bb47/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -779,7 +779,7 @@ instrumented navigation.
 
 The `geometry` journey refuses a 1 by 1 capture with no room for
 scrollbars, then restores 800 by 600 and requires the original PNG.
-The [facade](https://github.com/laputa-systems/vanadium/blob/4ea8ecac02ecee931ec1d06b5b1f895ca25c81ce/tools/libweb-probe/scroll.c)
+The [facade](https://github.com/laputa-systems/vanadium/blob/6d8bb479944b9bf321ba175ab45337c809a3bdf5/tools/libweb-probe/scroll.c)
 checks the same refusal 400 pixels down a document. A refusal used
 to leave LibWeb at the intermediate size. The facade restores both
 size and scroll position. The host checks the reply against the
@@ -839,6 +839,39 @@ test installs a mutation observer that signals when the receipt is
 ready. Wait for those requests on the local server before reading
 page state, without sending polling commands to the renderer.
 
+### Four TodoMVC applications
+
+Put [js-benchmarks at 1c2ebe95](https://github.com/LadybirdBrowser/js-benchmarks/tree/1c2ebe95ccc8da2c72b2a3d9c2234615ceb68cd6/TinySpeedo)
+under `$VANADIUM/.work/src/js-benchmarks`. Keep the sources out of
+Git. In the [static trial shell](#reproduce-on-threadripper) run
+
+```sh
+run_page_trial "$p/journey.py" --limits delegated --browser "$browser" \
+    --todos "$VANADIUM/.work/src/js-benchmarks/TinySpeedo"
+```
+
+[The stager](todos.py) verifies each file by SHA-256 and serves
+only the distribution scripts marked as verbatim copies from
+Speedometer 3, with local markup and style. The benchmark driver
+and its simulated DOM never run. These are functional checks.
+There is no timing or Speedometer score.
+
+All four applications (vanilla ES6, Svelte, Vue 3 and React 17)
+submitted `Buy tea`, completed the item and cleared it. The test
+checks the live DOM, page errors and three distinct screenshots.
+Submission uses a script to set the value and dispatch input, Enter
+and change events. Both button actions use real coordinates through
+CDP. The page must observe a trusted click on the checkbox and on
+the clear button. The applications use no persistent store. The
+orders and profile journeys check persistence separately.
+
+At `97e92db3` the first three passed but the renderer exited during
+React startup. A lookup of `navigation.currentEntry` hit an assertion
+before the navigation entry list had been initialized. The [facade](https://github.com/laputa-systems/vanadium/tree/6d8bb479944b9bf321ba175ab45337c809a3bdf5/tools/libweb-probe)
+now sets the entry URL and origin and initializes navigation history
+before preloads. The page has one current entry at index zero. The
+opaque document still has none.
+
 ### When the client is silent
 
 An empty request check can now return a single nonzero relative delay.
@@ -882,16 +915,21 @@ clear. A longer internal timer remained in the trial.
 A numeric loopback address does not exercise suffix lookup. The static
 pool test also visits `localhost` with one and ten tabs. Both spellings
 must complete an XHR and a callback fetch on tab ten. The host supplies
-each response. The [named fixture](https://github.com/laputa-systems/vanadium/blob/4ea8ecac02ecee931ec1d06b5b1f895ca25c81ce/tools/libweb-probe/requests.md#concurrent-transfers)
+each response. The [named fixture](https://github.com/laputa-systems/vanadium/blob/6d8bb479944b9bf321ba175ab45337c809a3bdf5/tools/libweb-probe/requests.md#concurrent-transfers)
 keeps preload decisions. The isolated HTTP-only origin has no dynamic
 HSTS history. Without the fixture provider a missing RequestServer
 upgraded every localhost XHR to HTTPS and the origin check rejected
 it. Other hosts and ports cannot use this channel. Real profiles need
-browser-owned policy.
+browser-owned policy. The [HSTS control](https://github.com/laputa-systems/vanadium/blob/6d8bb479944b9bf321ba175ab45337c809a3bdf5/tools/libweb-probe/lifetime.cpp)
+keeps the provider's answer before activation, for other hosts and
+after teardown. A positive preload answer still takes precedence on
+the active fixture host.
 
 [LibURL](suffix.patch) still normalizes the host, handles the final
 dot and walks the domain labels. For each candidate suffix it lends
-the bytes to [the lookup](suffix.rs). [The generator](suffix-index.rs)
+the bytes to [the lookup](suffix.rs). The boundary rejects null,
+empty and oversized spans before reading. A lone dot is never a
+suffix. [The generator](suffix-index.rs)
 uses the host's `publicsuffix` and IDNA versions with the [browser
 list](../../../crates/url/src/effective_tld_names.dat). For every listed
 name and parent it asks the host matcher about the name itself and an
@@ -993,23 +1031,24 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,574,384 byte static PIE,
-SHA-256 `8221bd2a750adb8df89ebda6ff0bf526e947aa9f522e473f2c9796ea2c5be632`.
+On 2026-12-27 the build above produced a 165,575,040 byte static PIE,
+SHA-256 `dc1de09bc8f2899dc0b24bd37a0714a373710bd791750f58a1c187b160492e8c`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
-* All twelve facade checks and the missing-table control passed. The
+* All thirteen facade checks and the missing-table control passed. The
   browser passed all seventeen journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
-  `4fbff8eb` to `ce7683ec`, matching the shared build.
+  `4fbff8eb` to `ce7683ec`, matching the shared build. All four
+  [TodoMVC applications](#four-todomvc-applications) also passed.
 * [The crawler](pool.py) passed both passive and instrumented
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 101,232 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 127,082,496 bytes charged and the whole trial at
-  166,604,800. Neither limit recorded an event during either crawl.
+  page used 99,420 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 126,623,744 bytes charged and the whole trial at
+  161,447,936. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1019,7 +1058,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,016 KiB under
+  page or network worker. Network virtual size was 133,924 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1043,15 +1082,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 722 contributed 6,687,051 bytes
+Of 961 C++ inputs reported by Ninja, 722 contributed 6,686,624 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 55,777 bytes. Some of the largest inputs follow.
+contributed 56,726 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
 | LibWeb bindings archive including bundled Rust | 178 | 42,502,935 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 365 | 3,712,749 |
+| LibWeb C++ | 365 | 3,712,322 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |

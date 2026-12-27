@@ -33,14 +33,14 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,574,384 byte file with embedded fonts. All seventeen browser journeys,
+  165,575,040 byte file with embedded fonts. All seventeen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 127,082,496 charged
+  pending request passed. The pool peaked at 126,623,744 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
-  from Vanadium `4ea8eca`. With no further client commands the page
+  from Vanadium `6d8bb47`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
@@ -90,6 +90,11 @@ This is the single plan for this repository: all current and future work, and th
   tabs the index saved about 38 MiB of anonymous RSS over building
   the host lists in each page. The IP fixture missed that cost.
   The revised host check also preserves opaque data documents.
+  After a renderer exit during React startup, the page initializes its
+  active history entry before the first preload. The [TodoMVC trial](../oracle/harness/engine-page/README.md#four-todomvc-applications)
+  passed on vanilla ES6, Svelte, Vue 3 and React 17. Scripted form
+  entry and two trusted clicks produced three distinct frames in
+  each application.
   In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
   15 of 18 patches applied cleanly at Ladybird `495196aa`. Font
   serialization, render scheduling and token cleanup changed. Keep
@@ -1220,7 +1225,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 443 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 4,089,047 bytes of text. It dominates the
+The last row accounts for 4,088,620 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

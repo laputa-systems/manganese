@@ -174,7 +174,7 @@ def switch_origin(pages: Path, host: Path) -> None:
                 destination = target[0].removesuffix('menu')
                 leaf, pid = current()
                 if source is first:
-                    journey.click_order(client, page)
+                    journey.click(client, page, 41, 38)
                 else:
                     journey.text(client, page, """
                         let pending = new XMLHttpRequest();

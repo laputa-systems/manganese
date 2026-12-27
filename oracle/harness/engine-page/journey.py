@@ -21,6 +21,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
 import capture
+import todos
 import local
 import renderer_pool
 from cdp import CdpError
@@ -469,12 +470,72 @@ def abort_with_replacement(client: capture.Cdp) -> None:
         print('abort callback started a replacement without committing the old response', flush=True)
 
 
-def click_order(client: capture.Cdp, page: str) -> None:
+def click(client: capture.Cdp, page: str, x: float, y: float) -> None:
     for event in ['mouseMoved', 'mousePressed', 'mouseReleased']:
-        params = {'type': event, 'x': 41, 'y': 38}
+        params = {'type': event, 'x': x, 'y': y}
         if event != 'mouseMoved':
             params.update(button='left', clickCount=1)
         client.send('Input.dispatchMouseEvent', params, session=page)
+
+
+def todo_applications(browser: Path, source: Path) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        tree = Path(directory)
+        todos.stage(source, tree)
+        with connected(browser) as client, capture.serve(tree) as root:
+            for name in todos.APPLICATIONS:
+                with capture.visit(client, f'{root}/{name}.html') as page:
+                    def wait_for(expected: str) -> None:
+                        deadline = time.monotonic() + 4
+                        while True:
+                            state = text(client, page, """(() => {
+                                if (window.errors.length) return JSON.stringify(window.errors);
+                                if (!document.querySelector('.new-todo')) return 'no input';
+                                const rows = document.querySelectorAll('.todo-list li');
+                                if (rows.length === 0) return 'empty';
+                                if (rows.length !== 1 || !rows[0].textContent.includes('Buy tea'))
+                                    return document.body.innerText.slice(0,200);
+                                if (!rows[0].classList.contains('completed')) return 'pending';
+                                return window.trustedToggle ? 'complete' : 'untrusted';
+                            })()""")
+                            if state == expected:
+                                break
+                            if time.monotonic() >= deadline:
+                                raise ValueError(f'{name} expected {expected}, saw {state!r}')
+                            time.sleep(0.02)
+
+                    def press(selector: str) -> None:
+                        center = text(client, page, f"""(() => {{
+                            const rect = document.querySelector({json.dumps(selector)}).getBoundingClientRect();
+                            return JSON.stringify([rect.x+rect.width/2,rect.y+rect.height/2]);
+                        }})()""")
+                        x, y = json.loads(center)
+                        click(client, page, x, y)
+
+                    wait_for('empty')
+                    before = screenshot(client, page)
+                    text(client, page, """(() => {
+                        const input = document.querySelector('.new-todo');
+                        input.focus();
+                        input.value = 'Buy tea';
+                        input.dispatchEvent(new Event('input', {bubbles:true}));
+                        for (const type of ['keydown','keyup'])
+                            input.dispatchEvent(new KeyboardEvent(type,{key:'Enter',bubbles:true}));
+                        if (input.value) input.dispatchEvent(new Event('change',{bubbles:true}));
+                        return 'submitted';
+                    })()""")
+                    wait_for('pending')
+                    pending = screenshot(client, page)
+                    press('.todo-list input.toggle')
+                    wait_for('complete')
+                    complete = screenshot(client, page)
+                    if len({before, pending, complete}) != 3:
+                        raise ValueError(f'{name} had identical frames for distinct states')
+                    press('button.clear-completed')
+                    wait_for('empty')
+                    if text(client, page, 'String(window.trustedClear)') != 'true':
+                        raise ValueError(f'{name} cleared without a trusted click')
+                    print(name, 'submitted, toggled and cleared', before, pending, complete, flush=True)
 
 
 def orders(browser: Path) -> None:
@@ -498,7 +559,7 @@ def orders(browser: Path) -> None:
                 'watching'
             """)
             client.send('Network.enable', session=page)
-            click_order(client, page)
+            click(client, page, 41, 38)
             received = {requests.get(timeout=5)[0] for _ in paths}
             if received != paths:
                 raise ValueError(f'expected four pending requests, got {received!r}')
@@ -577,7 +638,7 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
         client.send('Network.enable', session=page)
         before = '' if cancel else screenshot(client, page)
         print('loaded', initial, before, flush=True)
-        click_order(client, page)
+        click(client, page, 41, 38)
         pending = text(client, page, probe)
         if pending != 'waiting|Order tea|' or requests.get(timeout=5) != ('/next', agent):
             raise ValueError(f'wrong pending request state {pending!r}')
@@ -859,7 +920,8 @@ Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a she
 A second Ctrl-C forces exit. Restart from the beginning.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
+    modules = (Path(__file__), Path(todos.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS,
+               Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
                local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'
@@ -868,7 +930,9 @@ A second Ctrl-C forces exit. Restart from the beginning.
     renderer_pool.add_limits(parser)
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
-    parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--todos', type=Path, metavar='DIR', help='exercise the pinned TinySpeedo applications in the live DOM')
+    mode.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
                         help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media, socket refusal or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
@@ -881,7 +945,10 @@ A second Ctrl-C forces exit. Restart from the beginning.
     browser = args.browser[0].resolve(strict=True)
     prepare_loopback()
     with renderer_pool.budget(args.limits):
-        run(browser, args.case)
+        if args.todos:
+            todo_applications(browser, args.todos)
+        else:
+            run(browser, args.case)
 
 
 def run(browser: Path, case: Case) -> None:

@@ -17,13 +17,23 @@ impl SuffixEntry {
     }
 }
 
-// SAFETY: The static page provides the only implementation. PublicSuffixData.cpp
-// passes a nonempty normalized domain borrowed from the current host.
+/// Check a normalized domain supplied by LibURL.
+///
+/// # Safety
+/// Null, empty and longer-than-isize spans are rejected without reading.
+/// Otherwise `bytes` must point into one live allocation containing at
+/// least `length` initialized bytes, immutable until this call returns.
+/// Byte alignment is sufficient. The span must not wrap the address space.
+///
+/// SAFETY: PublicSuffixData.cpp is the sole caller and the static page
+/// supplies the only definition of this symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn manganese_page_public_suffix(bytes: *const u8, length: usize, include_star: bool) -> bool {
-    // SAFETY: the C++ caller keeps its StringView valid through this synchronous lookup.
+    if bytes.is_null() || length == 0 || length > isize::MAX as usize { return false; }
+    // SAFETY: the caller lends the checked span for this synchronous lookup.
     let domain = unsafe { std::slice::from_raw_parts(bytes, length) };
     let name = domain.strip_suffix(b".").unwrap_or(domain);
+    if name.is_empty() { return false; }
     if include_star && !name.contains(&b'.') { return true; }
     if let Some(entry) = SuffixEntry::lookup(name) {
         return entry.exact;
@@ -41,7 +51,8 @@ fn page_suffix_agrees_with_host() {
         let rule = line.trim();
         if rule.is_empty() || rule.starts_with("//") { continue; }
         let ascii = idna::domain_to_ascii(rule.trim_start_matches('!')).unwrap();
-        for i in std::iter::once(0).chain(ascii.match_indices('.').map(|(i, _)| i + 1)) {
+        let starts = std::iter::once(0).chain(ascii.match_indices('.').map(|(i, _)| i + 1));
+        for i in starts {
             names.insert(ascii[i..].to_owned());
         }
     }
@@ -65,7 +76,17 @@ fn page_suffix_rule_types() {
         // SAFETY: these normalized domains outlive the call.
         unsafe { manganese_page_public_suffix(domain.as_ptr(), domain.len(), star) }
     }
+    let tail = &b".com"[1..];
+    // SAFETY: the callback rejects null pointers and oversized spans before
+    // reading. The final call borrows three initialized bytes of a static.
+    unsafe {
+        assert!(!manganese_page_public_suffix(std::ptr::null(), 1, true));
+        assert!(!manganese_page_public_suffix(tail.as_ptr(), usize::MAX, true));
+        assert!(manganese_page_public_suffix(tail.as_ptr(), tail.len(), false));
+    }
     for (domain, known, implicit) in [
+        ("", false, false),
+        (".", false, false),
         ("com", true, true),
         ("example.com", false, false),
         ("github.io", true, true),
