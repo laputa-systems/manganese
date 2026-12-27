@@ -12,16 +12,35 @@ import capture
 import local
 
 
+def contracts(cases: object) -> list[dict[str, object]]:
+    if not isinstance(cases, list):
+        raise ValueError('expected an array of color probes')
+    rows = []
+    for index, case in enumerate(cases, 1):
+        match case:
+            case {'name': str(name), 'css': str(css), 'rgb': [r, g, b]} if len(case) == 3 and all(
+                    type(channel) is int and 0 <= channel <= 255 for channel in (r, g, b)):
+                rows.append(dict(name=name, required=True,
+                                 markup=f'<style>{css}</style><p id=probe class=box>text</p>',
+                                 read="getComputedStyle(document.getElementById('probe')).color",
+                                 expected=f'rgb({r}, {g}, {b})'))
+            case _:
+                raise ValueError(f'invalid color probe at row {index}')
+    return rows
+
+
 class Colors(unittest.TestCase):
+    def test_reject_malformed_rgb(self) -> None:
+        for rgb in ([0, 1], [1, 2, 3, 4], [1, 2, True], [-1, 2, 3], [1, 2, 256], '123'):
+            with self.subTest(rgb=rgb), self.assertRaises(ValueError):
+                contracts([dict(name='test', css='p{}', rgb=rgb)])
+
     def test_computed_colors(self) -> None:
         local.prepare_loopback()
         hydrogen = local.hydrogen()
         bird = Path(os.environ['LADYBIRD_ROOT']).resolve(strict=True)
         cases = json.loads((HERE / 'cases.json').read_text(encoding='utf-8'))
-        rows = [dict(name=case['name'], required=True,
-                     markup=f'<style>{case["css"]}</style><p id=probe class=box>text</p>',
-                     read="getComputedStyle(document.getElementById('probe')).color",
-                     expected='rgb(%d, %d, %d)' % tuple(case['rgb'])) for case in cases]
+        rows = contracts(cases)
         with local.workspace() as root:
             pages = root / 'pages'
             pages.mkdir()

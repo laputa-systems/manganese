@@ -18,7 +18,7 @@ enum Part {
     Block(char, Vec<Part>),
 }
 
-use Part::*;
+use Part::{BadString, BadUrl, Block, Call, Dimension, Id, Ident, Punct, Space, Text, Url};
 
 fn text(name: &ParserString) -> String { String::from_utf16(name.as_ref()).unwrap() }
 
