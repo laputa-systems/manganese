@@ -87,6 +87,7 @@ pub enum Value {
     Null,
     Boolean(bool),
     Number(f64),
+    BigInt(String),
     String(Vec<u16>),
 }
 
@@ -107,6 +108,21 @@ pub struct Page {
 
 #[derive(Debug)]
 pub enum Capture { Viewport, Document }
+
+fn decode_primitive(value: Primitive, data: Option<Vec<u8>>) -> io::Result<Value> {
+    Ok(match value {
+        Primitive::Undefined => Value::Undefined,
+        Primitive::Null => Value::Null,
+        Primitive::Boolean(value) => Value::Boolean(value),
+        Primitive::Number(bits) => Value::Number(f64::from_bits(bits)),
+        Primitive::String { .. } => Value::String(decode_string(data)?),
+        Primitive::BigInt { .. } => {
+            let bytes = data.ok_or(io::ErrorKind::InvalidData)?;
+            let text = value.bigint_text(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Value::BigInt(text.to_owned())
+        }
+    })
+}
 
 fn decode_string(data: Option<Vec<u8>>) -> io::Result<Vec<u16>> {
     Utf16::String.decode(&data.ok_or(io::ErrorKind::InvalidData)?)
@@ -362,15 +378,7 @@ impl Page {
                 .and_then(|bytes| web_protocol::decode_value(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
                 .map(Evaluation::ByValue).inspect_err(|_| self.process.worker.terminate());
         }
-        let decode = |value| -> io::Result<Value> {
-            Ok(match value {
-                Primitive::Undefined => Value::Undefined,
-                Primitive::Null => Value::Null,
-                Primitive::Boolean(value) => Value::Boolean(value),
-                Primitive::Number(bits) => Value::Number(f64::from_bits(bits)),
-                Primitive::String { .. } => Value::String(decode_string(data)?),
-            })
-        };
+        let decode = |value| decode_primitive(value, data).inspect_err(|_| self.process.worker.terminate());
         match reply {
             FromPage::Evaluated { value, .. } => Ok(Evaluation::Returned(decode(value)?)),
             FromPage::ValueError { reason, .. } => Ok(Evaluation::ValueError(reason)),
@@ -381,6 +389,16 @@ impl Page {
     }
 
     pub fn stop(self) -> io::Result<()> { self.process.stop() }
+}
+
+#[test]
+fn inspector_rejects_noncanonical_bigint_attachments() {
+    let value = Primitive::BigInt { bytes: 2 };
+    for data in [None, Some(b"9".to_vec()), Some(b"01".to_vec()), Some(b"-0".to_vec()),
+        Some(b"1n".to_vec()), Some(vec![0xff, 0xfe])] {
+        assert!(matches!(decode_primitive(value, data), Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    }
+    assert!(matches!(decode_primitive(value, Some(b"-2".to_vec())), Ok(Value::BigInt(text)) if text == "-2"));
 }
 
 #[test]

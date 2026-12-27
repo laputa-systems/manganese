@@ -57,11 +57,13 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `06771e6`, including the shared shaping and raster libraries. Filtered
+  `6840831`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, return primitives
-  and bounded object snapshots, and capture PNGs. Shadowdriver's
+  and bounded object snapshots, and capture PNGs. DevTools preserves
+  decimal BigInts returned or thrown in either evaluation mode.
+  Shadowdriver's
   generated readiness query returns an object on each of ten tabs. Every window exposes the selected browser identity
   before scripts run. DevTools can override it on a live page and
   subsequent network requests. Document-start scripts see the final

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 
-use js_engine::{Context, EvaluationError, JsString, Stop, Value};
+use js_engine::{BigInt, Context, EvaluationError, JsString, Stop, Value};
 use web_page::{Answer, Error, FormResponse, Host, NavigatorIdentity, Page, Viewport};
 use web_protocol::{Failure, FetchFailure, FromPage, Primitive, ToPage, Utf16};
 
@@ -97,6 +97,14 @@ fn primitive(cx: &Context, result: Value) -> Result<(Primitive, Option<Vec<u8>>)
         Primitive::Boolean(value)
     } else if let Some(n) = result.as_number() {
         Primitive::Number(n.to_bits())
+    } else if let Some(integer) = result.downcast::<BigInt>() {
+        let number = integer.borrow().ok_or(Failure::Internal)?.number.get();
+        let number = number.get();
+        if number.bit_len() > 4 * web_protocol::MAX_BIGINT_BYTES { return Err(Failure::Limit); }
+        let decimal = number.to_radix(10, || cx.poll()).map_err(|_| script_failure(cx))?
+            .ok_or(Failure::Limit)?;
+        if decimal.len() > web_protocol::MAX_BIGINT_BYTES { return Err(Failure::Limit); }
+        return Ok((Primitive::BigInt { bytes: decimal.len() as u32 }, Some(decimal.into_bytes())));
     } else if result.downcast::<JsString>().is_some() {
         let data = cx.with_str(result, |units| Utf16::String.encode(units))
             .map_err(|_| script_failure(cx))?.map_err(|_| Failure::Limit)?;

@@ -194,6 +194,10 @@ globals and DOM wrappers with page scripts. It returns the script's
 primitive completion value and reports thrown primitives in
 `exceptionDetails`. A declaration leaves the previous value intact,
 so `4; var b = 3` returns 4. A declaration alone returns undefined.
+Returned and thrown BigInts keep their decimal digits in both
+`unserializableValue` and `description`, with a final `n`. The browser
+validates the canonical signed decimal bytes (up to 1 MiB) before
+adding that suffix. A BigInt inside an object cannot be copied by value.
 With `returnByValue: true`, an object result is copied once after the
 evaluation's microtask checkpoint. Arrays retain their length. Holes,
 undefined array entries and nested nonfinite numbers become null.

@@ -305,6 +305,31 @@ fn evaluation_copies_a_bounded_snapshot_after_the_job_checkpoint() {
 }
 
 #[test]
+fn bigint_results_keep_all_digits_in_both_evaluation_modes() {
+    let mut client = Client::open();
+    let page = &client.initial();
+    for (expression, expected) in [
+        ("0n", "0n"),
+        ("-0n", "0n"),
+        ("9007199254740993n + 2n", "9007199254740995n"),
+        ("-1234567890123456789012345678901234567890n", "-1234567890123456789012345678901234567890n"),
+        ("1n << 128n", "340282366920938463463374607431768211456n"),
+    ] {
+        let value = json!({"type":"bigint","unserializableValue":expected,"description":expected});
+        for by_value in [false, true] {
+            let result = client.call(page, "Runtime.evaluate", json!({"expression":expression,"returnByValue":by_value}));
+            assert_eq!(result["result"], value, "{expression}");
+            let thrown = client.call(page, "Runtime.evaluate", json!({
+                "expression":format!("throw {expression}"),"returnByValue":by_value
+            }));
+            assert_eq!(thrown["result"], value);
+            assert_eq!(thrown["exceptionDetails"]["exception"], value);
+        }
+    }
+    client.close();
+}
+
+#[test]
 fn evaluation_copy_errors_do_not_poison_the_session() {
     let mut client = Client::open();
     let page = &client.initial();
@@ -320,6 +345,35 @@ fn evaluation_copy_errors_do_not_poison_the_session() {
     assert_eq!(client.eval(page, "({ran:x.ran,ok:x===x.circular})")["value"], json!({"ran":true,"ok":true}));
     let thrown = client.call(page, "Runtime.evaluate", json!({"expression":"throw 7","returnByValue":true}));
     assert_eq!(thrown["exceptionDetails"]["exception"]["value"], 7);
+    client.close();
+}
+
+#[test]
+fn evaluation_enforces_copy_limits_without_losing_the_page() {
+    use web_protocol::{MAX_VALUE_DEPTH, MAX_VALUE_NODES};
+
+    let mut client = Client::open();
+    let page = &client.initial();
+    let expression = format!("var deep=[];for(var i=1;i<{MAX_VALUE_DEPTH};i++)deep=[deep];deep");
+    let deep = client.eval(page, &expression);
+    let mut leaf = &deep["value"];
+    for _ in 1..MAX_VALUE_DEPTH {
+        assert_eq!(leaf.as_array().unwrap().len(), 1);
+        leaf = &leaf[0];
+    }
+    assert_eq!(leaf, &json!([]));
+    let sparse = client.eval(page, &format!("var sparse=[];sparse.length={};sparse", MAX_VALUE_NODES - 1));
+    let entries = sparse["value"].as_array().unwrap();
+    assert_eq!(entries.len(), MAX_VALUE_NODES - 1);
+    assert!(entries.iter().all(Value::is_null));
+    for (source, message) in [
+        ("[deep]", "Object reference chain is too long"),
+        ("sparse.length++;sparse", "Object couldn't be returned by value"),
+    ] {
+        let reply = client.request(page, "Runtime.evaluate", json!({"expression":source,"returnByValue":true}));
+        assert_eq!(reply["error"], json!({"code":-32000,"message":message}));
+    }
+    assert_eq!(client.eval(page, "sparse.length")["value"], MAX_VALUE_NODES);
     client.close();
 }
 

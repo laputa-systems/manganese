@@ -84,6 +84,11 @@ fn remote_object(value: Value) -> String {
             text.push('}');
             text
         }
+        Value::BigInt(mut digits) => {
+            digits.push('n');
+            let value = quote(&digits);
+            format!(r#"{{"type":"bigint","unserializableValue":{value},"description":{value}}}"#)
+        }
         Value::Number(n) => {
             let special = if n.is_nan() { Some("NaN") }
                 else if n == f64::INFINITY { Some("Infinity") }
