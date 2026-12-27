@@ -150,10 +150,7 @@ def run(client: capture.Cdp, origin: str, item: Document | Pair) -> Result:
             return Result(Outcome.TIMEOUT, details='navigation')
         return Result(Outcome.FAILED, details=error.reason)
     except CdpError as error:
-        if error.cleanup_failed or error.error.get('code') != -32000:
-            raise
-        kind = capture.NavigationFailure.from_wire(error.error.get('message'))
-        if kind == capture.NavigationFailure.UNSUPPORTED:
+        if error.unsupported_capture and not error.cleanup_failed:
             return Result(Outcome.UNSUPPORTED)
         raise
 
@@ -183,8 +180,6 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
     args = parser.parse_args()
     if len(args.browser) != 1 or len(args.engine) != 1:
         parser.error('provide --engine and --browser exactly once')
-    if not os.getenv('CPU_SLOT_COUNT') or not os.getenv('TMPDIR'):
-        parser.error('run under cpu-slot with TMPDIR set')
     try:
         browser = args.browser[0].resolve(strict=True)
         if not browser.is_file() or not os.access(browser, os.X_OK):
@@ -198,6 +193,8 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
                                        {item.reference for item in plans.values() if isinstance(item, Pair)}))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(f'--engine: {error}')
+    if not os.getenv('CPU_SLOT_COUNT') or not os.getenv('TMPDIR'):
+        parser.error('run under cpu-slot with TMPDIR set')
     journey.prepare_loopback()
     print(f'WPT {pin} browser {browser}', flush=True)
 

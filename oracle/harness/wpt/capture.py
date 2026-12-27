@@ -237,19 +237,15 @@ class NavigationFailure(StrEnum):
     DISCONNECTED = 'unexpected end of file'
     FAILED = 'failed'
 
-    @classmethod
-    def from_wire(cls, reason: object) -> 'NavigationFailure':
-        try:
-            return cls(reason)
-        except ValueError:
-            return cls.FAILED
-
 
 class NavigationError(RuntimeError):
     def __init__(self, reply: dict[str, object]) -> None:
         super().__init__(f'could not navigate: {reply}')
         self.reason = str(reply.get('errorText') or 'missing loader ID')
-        self.kind = NavigationFailure.from_wire(self.reason)
+        try:
+            self.kind = NavigationFailure(self.reason)
+        except ValueError:
+            self.kind = NavigationFailure.FAILED
         self.cleanup_failed = False
 
 

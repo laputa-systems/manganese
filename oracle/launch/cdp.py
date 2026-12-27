@@ -88,6 +88,9 @@ class CdpError(RuntimeError):
         super().__init__(f"{method}: {error.get('message')} ({error.get('code')})")
         self.error = error
         self.cleanup_failed = False
+        self.unsupported_capture = method == "Page.captureScreenshot" and error == {
+            "code": -32000, "message": "unsupported page feature",
+        }
 
 
 class Cdp:

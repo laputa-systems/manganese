@@ -104,6 +104,9 @@ class SampleTests(unittest.TestCase):
             (conf / 'web.tsv').write_text('dom/a\tunit\tother\n')
             with self.assertRaisesRegex(ValueError, 'unknown protocol.*other.*dom/a'):
                 select(engine, 'pin')
+            (conf / 'web.tsv').write_text('dom/a\tunit\treftest\ndom/a\tunit\ttestharness\n')
+            with self.assertRaisesRegex(ValueError, 'duplicate web area dom/a'):
+                select(engine, 'pin')
 
     def test_exact_names_and_statuses(self):
         doc = Document('p', {'one': Basis.HYDROGEN, 'two': Basis.STANDARD, 'extra': Basis.OBSERVE})
@@ -127,16 +130,28 @@ class SampleTests(unittest.TestCase):
             self.assertEqual(run(None, '', pair).outcome, Outcome.MISS)
             self.assertEqual(run(None, '', pair).outcome, Outcome.MATCH)
 
+    def test_control_multicol_reply_with_and_without_close_failure(self):
+        pair = Pair('css/css-multicol/abspos-containing-block-outside-spanner.html', Relation.MATCH, 'ref')
+        for fail_close in [False, True]:
+            client = Mock()
+            failure = CdpError('Page.captureScreenshot', {'code': -32000, 'message': 'unsupported page feature'})
+            client.send.side_effect = [{'targetId': 'id'}, {'sessionId': 'tab'}, {}, {}, {}, {'loaderId': 'loader'},
+                                       failure, RuntimeError('close failed') if fail_close else {}]
+            client.wait_event.side_effect = [{'loaderId': 'loader', 'name': 'load'}, {'sessionId': 'tab'}]
+            if fail_close:
+                with self.assertRaises(CdpError) as result:
+                    run(client, '', pair)
+                self.assertTrue(result.exception.cleanup_failed)
+            else:
+                self.assertEqual(run(client, '', pair).outcome, Outcome.UNSUPPORTED)
+            self.assertEqual(client.send.call_args_list[-2].args[0], 'Page.captureScreenshot')
+
     def test_only_classify_recognized_renderer_errors(self):
         doc = Document('page', {'one': Basis.HYDROGEN})
-        failure = CdpError('Page.captureScreenshot', {'code': -32000, 'message': 'unsupported page feature'})
-        with patch('sample.script', side_effect=failure):
-            self.assertEqual(run(None, '', doc).outcome, Outcome.UNSUPPORTED)
-            failure.cleanup_failed = True
-            with self.assertRaises(CdpError):
-                run(None, '', doc)
-        for code, message in [(-32602, 'unsupported page feature'), (-32000, 'unknown failure')]:
-            with patch('sample.script', side_effect=CdpError('Page.captureScreenshot', {'code': code, 'message': message})):
+        for method, code, message in [('Page.captureScreenshot', -32602, 'unsupported page feature'),
+                                      ('Page.captureScreenshot', -32000, 'unknown failure'),
+                                      ('Runtime.evaluate', -32000, 'unsupported page feature')]:
+            with patch('sample.script', side_effect=CdpError(method, {'code': code, 'message': message})):
                 with self.assertRaises(CdpError):
                     run(None, '', doc)
 
