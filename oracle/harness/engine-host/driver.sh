@@ -7,14 +7,18 @@ test "$(hostname)" = threadripper
 script=$(realpath "$0")
 here=$(dirname "$script")
 pin=$(cat "$here/../wpt/ladybird.rev")
+cd "$here/../../.."
+. oracle/harness/wpt/linux/jobs.sh
 cd -P "$LADYBIRD_ROOT"
+lock_donor "$PWD"
 build=$PWD/Build/release
 test "$(git rev-parse HEAD)" = "$pin"
 test "$(cat "$build/COMMIT")" = "$pin"
 changes=$(git status --porcelain)
 test -z "$changes"
 rg -qx 'ENABLE_JS_JIT:BOOL=OFF' "$build/CMakeCache.txt"
-out=$(mktemp -d "$TMPDIR/host.XXXXXXXX")
+wpt_stage=$(mktemp -d "$TMPDIR/host.XXXXXXXX")
+out=$wpt_stage
 ninja() {
     "$PWD/Build/ninja/usr/lib/ninja-build/bin/ninja" -C "$build" -t commands -s "$@"
 }
@@ -41,18 +45,17 @@ test "$#" = 1 && test -d "$1"
 export CPLUS_INCLUDE_PATH="$1"
 unit=Services/WebDriver/BiDiSession.cpp
 patch -s --batch --forward -F0 -o "$out/BiDiSession.cpp" "$unit" <"$here/driver.patch"
-bwrap --die-with-parent --unshare-all --ro-bind / / --dev /dev --proc /proc \
+run_job bwrap --die-with-parent --unshare-all --ro-bind / / --dev /dev --proc /proc \
     --ro-bind "$out/BiDiSession.cpp" "$PWD/$unit" --bind "$out" "$out" --chdir "$out" --setenv TMPDIR "$out" \
     --overlay-src /usr --overlay-src "$PWD/Build/tools/root/usr" \
     --overlay-src "$PWD/Build/qt/root/usr" --overlay-src "$PWD/Build/media/root/usr" \
-    --ro-overlay /usr -- sh -es <<'BUILD'
-tr "\n" "\000" <jobs >compile
-xargs -0 -n 1 -P "$CPU_SLOT_COUNT" sh -ec <compile
-sh -e link-socket
-sh -e link-driver
-BUILD
+    --ro-overlay /usr -- sh "$here/driver-build.sh"
 test -x "$out/bin/ladybird-driver"
 test -s "$out/$lib"
-ln -s liblagom-websocket.so.0.1.0 "$out/lib/liblagom-websocket.so.0"
-sha256sum "$out/bin/ladybird-driver" "$out/$lib"
-printf '%s\n' "$out"
+mkdir -p "$out/result/bin" "$out/result/lib"
+mv "$out/bin/ladybird-driver" "$out/result/bin/"
+mv "$out/$lib" "$out/result/lib/"
+sha256sum "$out/result/bin/ladybird-driver" "$out/result/$lib"
+test ! -e "$out.ready"
+mv "$out/result" "$out.ready"
+printf '%s\n' "$out.ready"

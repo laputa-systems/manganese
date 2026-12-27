@@ -120,4 +120,5 @@ step equivalence-selftest python3 -B oracle/probes/equivalence/selftest.py
 step wpt-selftest python3 -B oracle/harness/wpt/test_capture.py
 step engine-sample-selftest python3 -B oracle/harness/engine-page/test_sample.py
 step engine-closure-selftest python3 -B oracle/harness/engine-closure/test_run.py
+step engine-host-selftest python3 -B oracle/harness/engine-host/test_launch.py
 exit $failed

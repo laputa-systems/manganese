@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
 
-use crate::{Driver, Page, Result, text};
+use crate::{Driver, Method, Page, Result, text};
 
 fn by_value(remote: &Value) -> Result<Value> {
     let value = &remote["value"];
@@ -126,21 +126,32 @@ impl Page {
     }
 }
 
-pub(super) async fn command(driver: &mut Driver, context: &str, page: &mut Page, method: &str, args: &Value) -> Result<Value> {
+fn after_removal(result: Result<Value>, cleanup: Result<()>) -> Result<Value> {
+    match (result, cleanup) {
+        (Err(primary), Err(secondary)) => {
+            eprintln!("removing preload after command failure: {secondary}");
+            Err(primary)
+        }
+        (Ok(_), Err(error)) => Err(error),
+        (result, Ok(())) => result,
+    }
+}
+
+pub(super) async fn command(driver: &mut Driver, context: &str, page: &mut Page, method: &Method, args: &Value) -> Result<Value> {
     match method {
-        "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText" => {
+        Method::InputDispatchMouseEvent | Method::InputDispatchKeyEvent | Method::InputInsertText => {
             return crate::input::dispatch(driver, context, method, args).await;
         }
-        "Network.enable" => {
+        Method::NetworkEnable => {
             if page.network.is_none() {
                 driver.call("manganese.watchNetwork", json!({"context":context})).await?;
                 page.network = Some(crate::network::Network::default());
             }
         }
-        "Network.getResponseBody" => {
+        Method::NetworkGetResponseBody => {
             return page.network.as_ref().ok_or("network inspection disabled")?.body(text(args, "requestId")?);
         }
-        "Network.getCookies" => {
+        Method::NetworkGetCookies => {
             let url = match args.get("urls") {
                 None => "",
                 Some(Value::Array(urls)) if urls.len() == 1 => urls[0].as_str().ok_or("expected cookie URL")?,
@@ -148,7 +159,7 @@ pub(super) async fn command(driver: &mut Driver, context: &str, page: &mut Page,
             };
             return driver.call("manganese.getCookies", json!({"context":context,"url":url})).await;
         }
-        "Page.addScriptToEvaluateOnNewDocument" if args.get("worldName").is_none() => {
+        Method::PageAddScriptToEvaluateOnNewDocument if args.get("worldName").is_none() => {
             let script = text(args, "source")?;
             let id = register(driver, context, script).await?;
             if args["runImmediately"] == true {
@@ -157,42 +168,41 @@ pub(super) async fn command(driver: &mut Driver, context: &str, page: &mut Page,
                     "serializationOptions":{"maxObjectDepth":0,"maxDomDepth":0}
                 })).await;
                 if let Err(error) = execution {
-                    remove(driver, &id).await?;
-                    return Err(error);
+                    return after_removal(Err(error), remove(driver, &id).await);
                 }
             }
             return Ok(json!({"identifier":id}));
         }
-        "Page.removeScriptToEvaluateOnNewDocument" => {
+        Method::PageRemoveScriptToEvaluateOnNewDocument => {
             remove(driver, text(args, "identifier")?).await?;
         }
-        "Page.reload" => {
+        Method::PageReload => {
             let once = match args.get("scriptToEvaluateOnLoad") {
                 Some(Value::String(source)) => Some(register(driver, context, source).await?),
                 Some(_) => return Err("expected source text".into()),
                 None => None,
             };
             let result = driver.call("browsingContext.reload", json!({"context":context,"wait":"complete"})).await;
-            if let Some(id) = once {
-                remove(driver, &id).await?;
-            }
-            let next = result?;
+            let next = match once {
+                Some(id) => after_removal(result, remove(driver, &id).await)?,
+                None => result?,
+            };
             page.loader = text(&next, "navigation")?.to_owned();
         }
-        "Page.enable" => page.enabled = true,
-        "Page.setLifecycleEventsEnabled" => page.lifecycle = args["enabled"].as_bool().ok_or("missing enabled")?,
-        "Emulation.setDeviceMetricsOverride" if args["mobile"] == false && args["deviceScaleFactor"].as_f64() == Some(1.0) => {
+        Method::PageEnable => page.enabled = true,
+        Method::PageSetLifecycleEventsEnabled => page.lifecycle = args["enabled"].as_bool().ok_or("missing enabled")?,
+        Method::EmulationSetDeviceMetricsOverride if args["mobile"] == false && args["deviceScaleFactor"].as_f64() == Some(1.0) => {
             driver.call("browsingContext.setViewport", json!({
                 "context":context,"viewport":{"width":args["width"],"height":args["height"]},
                 "devicePixelRatio":args["deviceScaleFactor"]
             })).await?;
         }
-        "Emulation.clearDeviceMetricsOverride" => {
+        Method::EmulationClearDeviceMetricsOverride => {
             driver.call("browsingContext.setViewport", json!({
                 "context":context,"viewport":null,"devicePixelRatio":null
             })).await?;
         }
-        "Page.getLayoutMetrics" => {
+        Method::PageGetLayoutMetrics => {
             let metrics = r#"(() => {
                 const root = document.scrollingElement ?? document.documentElement;
                 const layout = {pageX:scrollX,pageY:scrollY,clientWidth:root.clientWidth,clientHeight:root.clientHeight};
@@ -212,27 +222,27 @@ pub(super) async fn command(driver: &mut Driver, context: &str, page: &mut Page,
             }
             return by_value(&response["result"]);
         }
-        "Page.navigate" => {
+        Method::PageNavigate => {
             let result = driver.call("browsingContext.navigate", json!({
                 "context":context,"url":text(args, "url")?,"wait":"complete"
             })).await?;
             page.loader = text(&result,"navigation")?.to_owned();
             return Ok(json!({"frameId":context,"loaderId":page.loader}));
         }
-        "Page.captureScreenshot" if args["format"] == "png" && args.get("clip").is_none() => {
+        Method::PageCaptureScreenshot if args["format"] == "png" && args.get("clip").is_none() => {
             activate(driver, context).await?;
             let origin = if args["captureBeyondViewport"] == true { "document" } else { "viewport" };
             let result = driver.call("browsingContext.captureScreenshot", json!({"context":context,"origin":origin})).await?;
             return Ok(json!({"data":text(&result,"data")?}));
         }
-        "Runtime.evaluate" if args["returnByValue"] == true => {
+        Method::RuntimeEvaluate if args["returnByValue"] == true => {
             let result = driver.call("script.evaluate", json!({
                 "target":page.evaluation_target(context, args)?,"expression":text(args, "expression")?,
                 "awaitPromise":args["awaitPromise"] == true
             })).await?;
             return evaluated(&result);
         }
-        _ => return Err(format!("unsupported page command {method}").into()),
+        _ => return Err(format!("unsupported page command {method:?}").into()),
     }
     Ok(json!({}))
 }
@@ -240,6 +250,14 @@ pub(super) async fn command(driver: &mut Driver, context: &str, page: &mut Page,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_reports_its_own_error_only_after_a_successful_command() {
+        let result = after_removal(Err("reload".into()), Err("cleanup".into()));
+        assert_eq!(result.unwrap_err().to_string(), "reload");
+        let result = after_removal(Ok(Value::Null), Err("cleanup".into()));
+        assert_eq!(result.unwrap_err().to_string(), "cleanup");
+    }
 
     #[test]
     fn old_execution_contexts_cannot_fall_back_to_the_active_document() {

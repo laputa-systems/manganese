@@ -37,7 +37,10 @@ def stage(source: Path, logs: Path, work: Path) -> None:
         if target.is_symlink() or not target.resolve().is_relative_to(root):
             raise ValueError(f'unexpected alias for {dest}')
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(path, target)
+        target.unlink(missing_ok=True)
+        with path.open('rb') as source_file, target.open('xb') as destination:
+            shutil.copyfileobj(source_file, destination)
+            os.fchmod(destination.fileno(), os.fstat(source_file.fileno()).st_mode & 0o777)
     files = sorted(path for path in root.rglob('*') if path.is_file() and not path.is_symlink())
     total = 0
     with (work / 'files.tsv').open('w') as out:

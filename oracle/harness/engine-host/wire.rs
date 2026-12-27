@@ -1,10 +1,14 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use devtools_endpoint::{request::{Parsed, Request}, websocket::{accept_key, handshake_response}};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use devtools_endpoint::request::{Parsed, Request};
+use devtools_endpoint::websocket::{accept_key, handshake_response};
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Role, WebSocketWrite, after_handshake_split};
-use smol::{io::{AsyncReadExt as _, AsyncWriteExt as _}, lock::Mutex, net::TcpStream};
+use smol::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use smol::lock::Mutex;
+use smol::net::TcpStream;
 
 use crate::Result;
 

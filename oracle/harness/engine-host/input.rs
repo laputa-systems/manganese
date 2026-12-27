@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::{Driver, Result, text};
+use crate::{Driver, Method, Result, text};
 
 fn coordinate(args: &Value, name: &str) -> Result<i32> {
     let n = args[name].as_f64().ok_or("expected pointer coordinate")?.round();
@@ -54,12 +54,12 @@ fn insertion(args: &Value) -> Result<&str> {
     Ok(value)
 }
 
-pub(super) async fn dispatch(driver: &mut Driver, context: &str, method: &str, args: &Value) -> Result<Value> {
+pub(super) async fn dispatch(driver: &mut Driver, context: &str, method: &Method, args: &Value) -> Result<Value> {
     if args.get("modifiers").is_some_and(|value| value != 0) {
         return Err("unsupported modifiers".into());
     }
     let source = match method {
-        "Input.insertText" => {
+        Method::InputInsertText => {
             let text = insertion(args)?;
             if !text.is_empty() {
                 crate::page::activate(driver, context).await?;
@@ -67,8 +67,8 @@ pub(super) async fn dispatch(driver: &mut Driver, context: &str, method: &str, a
             }
             return Ok(json!({}));
         }
-        "Input.dispatchMouseEvent" => mouse(args)?,
-        "Input.dispatchKeyEvent" => keyboard(args)?,
+        Method::InputDispatchMouseEvent => mouse(args)?,
+        Method::InputDispatchKeyEvent => keyboard(args)?,
         _ => return Err("unsupported input command".into()),
     };
     crate::page::activate(driver, context).await?;

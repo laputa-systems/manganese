@@ -103,6 +103,12 @@ executables. All three crawler checks, both paint probes and four
 applications passed in this root. The embedded executable was
 163877848 bytes with fonts. It has a smaller feature set.
 
+The launcher adopts any driver descendants orphaned at shutdown.
+It waits for them after the bridge exits, including on a client timeout
+or an interrupt. In a fresh PID namespace, interrupting the launcher
+after the DevTools announcement or leaving it without a client until
+the accept timeout left no children of the launching process.
+
 All three Ladybird patches applied with zero fuzz at the pin and
 at `495196aa4ade6d55b10223dcad6c07cdad18138d`. Check with
 `patch --dry-run --batch --forward -F0 -p1` from each clean donor
@@ -129,8 +135,11 @@ objects or successful subtests alone cannot decide between the hosts.
   It runs the Hub under the name the driver expects. Ladybird's
   [headless entry](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/UI/Qt/main.cpp)
   also enters the Hub without a Qt window. Driver and adapter listen
-  on loopback inside a fresh network namespace. Use only local test
-  pages and private scratch profiles.
+  on loopback inside a fresh network namespace. A client must connect
+  or reconnect within 30 seconds. On exit, the [session owner](driver.py)
+  deletes the driver session, including when startup has returned a
+  session ID with unusable capabilities. Use only local test pages
+  and private scratch profiles.
 * [WebDriver BiDi](https://www.w3.org/TR/webdriver-bidi/) carries tab,
   navigation, script, preload, input, viewport and screenshot commands.
   The client sees real Ladybird and LibJS identities. A requested
@@ -158,7 +167,12 @@ objects or successful subtests alone cannot decide between the hosts.
 
 Use the donor [license](../engine-js/LICENSE.ladybird) and the notices
 on the patches. The local adapter and header live outside the checkout.
-The patches only enter temporary build trees. The driver build drops
+The patches only enter temporary build trees. The driver and Hub
+builds publish the required files in fresh `.ready` directories after
+linking. Each build holds the donor lock. Run them in sequence.
+Ctrl-C stops the active compiler group and cleans its stage. Run that
+step again to resume. Use the last line of each successful build's
+output to find its files. The driver build drops
 the WebSocket target's unused DNS link input and requires all its
 symbols to resolve. The library build uses the pinned Ninja graph and
 compiler flags. The runtime binds the two modified libraries at

@@ -2,23 +2,22 @@
 """Drive the pinned Ladybird host over a private WebDriver session."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+import ctypes
+from contextlib import ExitStack
 from hashlib import sha256
-from http.client import HTTPConnection
-import json
+from http.client import HTTPException
 import os
 from pathlib import Path
-import select
 import socket
 import subprocess
 import sys
 import tempfile
-from typing import Iterator
 
 HERE = Path(__file__).resolve().parent
 WPT = HERE.parent / 'wpt'
 sys.path.insert(0, str(WPT))
 import capture
+from driver import reap, session
 from runtime import replacements
 
 
@@ -62,48 +61,6 @@ def command(source: Path, profile: Path) -> list[str]:
     return [*result, '--', *program]
 
 
-def request(port: int, method: str, path: str, body: dict | None = None) -> object:
-    connection = HTTPConnection('127.0.0.1', port, timeout=8)
-    try:
-        connection.request(method, path, json.dumps(body) if body is not None else None,
-                           {'Content-Type': 'application/json'})
-        response = connection.getresponse()
-        encoded = response.read(65537)
-        if response.status != 200 or len(encoded) > 65536:
-            raise ValueError(f'{method} {path} returned {response.status}: {encoded[:256]!r}')
-        data = json.loads(encoded)
-        if not isinstance(data, dict) or 'value' not in data:
-            raise ValueError('invalid WebDriver response')
-        return data['value']
-    finally:
-        connection.close()
-
-
-@contextmanager
-def session(proc: subprocess.Popen) -> Iterator[tuple[str, str, str]]:
-    if not select.select([proc.stdout], [], [], 5)[0]:
-        raise TimeoutError('no driver endpoint')
-    line = proc.stdout.readline(256)
-    prefix = b'Listening on 127.0.0.1:'
-    if not line.startswith(prefix) or not line.endswith(b'\n'):
-        raise ValueError(f'expected driver address, got {line!r}')
-    port = int(line[len(prefix):])
-    response = request(port, 'POST', '/session', {'capabilities': {'alwaysMatch': {'webSocketUrl': True}}})
-    if not isinstance(response, dict) or not isinstance(response.get('capabilities'), dict):
-        raise ValueError('driver did not create a session')
-    key, url = response.get('sessionId'), response['capabilities'].get('webSocketUrl')
-    if not isinstance(key, str) or not isinstance(url, str) or not url.endswith('/session/' + key):
-        raise ValueError('missing BiDi session URL')
-    try:
-        agent = response['capabilities'].get('userAgent')
-        version = response['capabilities'].get('browserVersion')
-        if not all(isinstance(field, str) and field for field in (agent, version)):
-            raise ValueError('missing browser identity')
-        yield url, agent, version
-    finally:
-        request(port, 'DELETE', '/session/' + key)
-
-
 def run(source: Path, profile: Path, bridge: Path) -> None:
     with tempfile.TemporaryFile() as log, subprocess.Popen(
         command(source, profile), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
@@ -132,12 +89,17 @@ Set LADYBIRD_ROOT to the pinned build, HOST_DRIVER to driver.sh output,
 HOST_LIBS to webview.sh output, and TMPDIR to this checkout's scratch directory. Build the adapter with bridge.sh first.
   launch.py --headless --remote-debugging-port=0 about:blank
 
-Ctrl-C ends the local trial. Restart with a fresh test profile.
+Ctrl-C stops the local trial and exits 130. A second Ctrl-C may
+interrupt cleanup. Restart with a fresh test profile. The adapter
+waits up to 30 seconds for a client to connect or reconnect.
 
 {capture.FOOTER}""")
-    inputs = [Path(__file__), HERE / 'bridge.sh', HERE / 'driver.sh', *sorted(HERE.glob('*.rs')), WPT / 'ladybird.rev']
+    inputs = [Path(__file__), HERE / 'driver.py', HERE / 'runtime.py', HERE / 'HostInspection.h', WPT / 'ladybird.rev']
+    for pattern in ('*.sh', '*.rs', '*.patch', '*.jaq'):
+        inputs.extend(sorted(HERE.glob(pattern)))
     version = sha256(b''.join(path.read_bytes() for path in inputs)).hexdigest()[:12]
-    parser.add_argument('-v', '--version', action='version', version=f'%(prog)s 1 (source sha256 {version})')
+    parser.add_argument('-v', '--version', action='version', version=f'%(prog)s 1 (source sha256 {version})'
+                        + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
     parser.add_argument('--headless', action='store_true', required=True)
     parser.add_argument('--remote-debugging-port', choices=['0'], required=True)
     parser.add_argument('--remote-debugging-address', choices=['127.0.0.1'])
@@ -166,11 +128,26 @@ Ctrl-C ends the local trial. Restart with a fresh test profile.
         if scratch not in profile.parents:
             parser.error('expected private test profile under TMPDIR')
         profile.mkdir(mode=0o700, exist_ok=True)
-        run(source, profile, bridge)
+        # Bubblewrap can exit before its PID namespace's init. Keep that
+        # child here until reaped, even when the caller is itself PID 1.
+        pr_set_child_subreaper = 36
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        try:
+            run(source, profile, bridge)
+        except BaseException:
+            try:
+                reap()
+            except OSError as error:
+                print(f'launch.py: also failed to reap: {error}', file=sys.stderr)
+            raise
+        reap()
 
 
 if __name__ == '__main__':
     try:
         capture.run_interruptible(main, force_on_second=True)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+    except (HTTPException, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f'launch.py: {error}')

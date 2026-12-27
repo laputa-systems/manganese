@@ -7,9 +7,13 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use devtools_endpoint::{cdp::{self, Identity}, dispatchable::Dispatchable, json_parser::to_cbor, registry::{IdSource, RandomIds, Registry}};
+use devtools_endpoint::cdp::{self, Identity};
+use devtools_endpoint::dispatchable::Dispatchable;
+use devtools_endpoint::json_parser::to_cbor;
+use devtools_endpoint::registry::{IdSource, RandomIds, Registry};
 use serde_json::{Value, json};
-use smol::{Timer, future, net::TcpListener};
+use smol::net::TcpListener;
+use smol::{Timer, future};
 use wire::Wire;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -58,9 +62,70 @@ impl Driver {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Method {
+    BrowserClose,
+    BrowserGetVersion,
+    EmulationClearDeviceMetricsOverride,
+    EmulationSetDeviceMetricsOverride,
+    InputDispatchKeyEvent,
+    InputDispatchMouseEvent,
+    InputInsertText,
+    NetworkEnable,
+    NetworkGetCookies,
+    NetworkGetResponseBody,
+    PageAddScriptToEvaluateOnNewDocument,
+    PageCaptureScreenshot,
+    PageEnable,
+    PageGetLayoutMetrics,
+    PageNavigate,
+    PageReload,
+    PageRemoveScriptToEvaluateOnNewDocument,
+    PageSetLifecycleEventsEnabled,
+    RuntimeEnable,
+    RuntimeEvaluate,
+    TargetAttachToTarget,
+    TargetCloseTarget,
+    TargetCreateTarget,
+    TargetGetTargets,
+    Unsupported(String),
+}
+
+impl From<&str> for Method {
+    fn from(method: &str) -> Self {
+        match method {
+            "Browser.close" => Self::BrowserClose,
+            "Browser.getVersion" => Self::BrowserGetVersion,
+            "Emulation.clearDeviceMetricsOverride" => Self::EmulationClearDeviceMetricsOverride,
+            "Emulation.setDeviceMetricsOverride" => Self::EmulationSetDeviceMetricsOverride,
+            "Input.dispatchKeyEvent" => Self::InputDispatchKeyEvent,
+            "Input.dispatchMouseEvent" => Self::InputDispatchMouseEvent,
+            "Input.insertText" => Self::InputInsertText,
+            "Network.enable" => Self::NetworkEnable,
+            "Network.getCookies" => Self::NetworkGetCookies,
+            "Network.getResponseBody" => Self::NetworkGetResponseBody,
+            "Page.addScriptToEvaluateOnNewDocument" => Self::PageAddScriptToEvaluateOnNewDocument,
+            "Page.captureScreenshot" => Self::PageCaptureScreenshot,
+            "Page.enable" => Self::PageEnable,
+            "Page.getLayoutMetrics" => Self::PageGetLayoutMetrics,
+            "Page.navigate" => Self::PageNavigate,
+            "Page.reload" => Self::PageReload,
+            "Page.removeScriptToEvaluateOnNewDocument" => Self::PageRemoveScriptToEvaluateOnNewDocument,
+            "Page.setLifecycleEventsEnabled" => Self::PageSetLifecycleEventsEnabled,
+            "Runtime.enable" => Self::RuntimeEnable,
+            "Runtime.evaluate" => Self::RuntimeEvaluate,
+            "Target.attachToTarget" => Self::TargetAttachToTarget,
+            "Target.closeTarget" => Self::TargetCloseTarget,
+            "Target.createTarget" => Self::TargetCreateTarget,
+            "Target.getTargets" => Self::TargetGetTargets,
+            other => Self::Unsupported(other.to_owned()),
+        }
+    }
+}
+
 struct Command {
     id: i32,
-    method: String,
+    method: Method,
     session: Option<String>,
     params: Value,
 }
@@ -73,7 +138,7 @@ impl Command {
         let session = std::str::from_utf8(parsed.session_id())?;
         Ok(Self {
             id: parsed.call_id().ok_or("missing command id")?,
-            method: std::str::from_utf8(parsed.method())?.to_owned(),
+            method: std::str::from_utf8(parsed.method())?.into(),
             session: (!session.is_empty()).then(|| session.to_owned()),
             params: value.get_mut("params").map(Value::take).unwrap_or_else(|| json!({})),
         })
@@ -119,7 +184,7 @@ impl Browser {
         if let Some(session) = &cmd.session {
             let (context, page) = self.pages.iter_mut().find(|(_, page)| page.session == *session)
                 .ok_or("unknown page session")?;
-            if cmd.method == "Runtime.enable" {
+            if cmd.method == Method::RuntimeEnable {
                 if !page.runtime {
                     let response = self.driver.call("script.getRealms", json!({"context":context,"type":"window"})).await?;
                     let realms = response["realms"].as_array().ok_or("missing realm inventory")?;
@@ -134,8 +199,8 @@ impl Browser {
             }
             return page::command(&mut self.driver, context, page, &cmd.method, args).await;
         }
-        match cmd.method.as_str() {
-            "Target.getTargets" => {
+        match &cmd.method {
+            Method::TargetGetTargets => {
                 let tree = self.driver.call("browsingContext.getTree", json!({"maxDepth":0})).await?;
                 let mut targets = Vec::new();
                 for item in tree["contexts"].as_array().ok_or("missing contexts")? {
@@ -145,11 +210,11 @@ impl Browser {
                 }
                 Ok(json!({"targetInfos":targets}))
             }
-            "Target.createTarget" if args["url"] == "about:blank" => {
+            Method::TargetCreateTarget if args["url"] == "about:blank" => {
                 let reply = self.driver.call("browsingContext.create", json!({"type":"tab"})).await?;
                 Ok(json!({"targetId":text(&reply, "context")?}))
             }
-            "Target.attachToTarget" if args.get("flatten").is_none_or(|value| value == true) => {
+            Method::TargetAttachToTarget if args.get("flatten").is_none_or(|value| value == true) => {
                 let target = text(args, "targetId")?;
                 let tree = self.driver.call("browsingContext.getTree", json!({"root":target,"maxDepth":0})).await?;
                 if tree["contexts"][0]["context"] != target || self.pages.contains_key(target) {
@@ -162,7 +227,7 @@ impl Browser {
                 });
                 Ok(json!({"sessionId":session}))
             }
-            "Target.closeTarget" => {
+            Method::TargetCloseTarget => {
                 let target = text(args, "targetId")?;
                 self.driver.call("browsingContext.close", json!({"context":target})).await?;
                 if let Some(page) = self.pages.remove(target) {
@@ -171,8 +236,8 @@ impl Browser {
                 }
                 Ok(json!({"success":true}))
             }
-            "Browser.close" => Ok(json!({})),
-            _ => Err(format!("unsupported browser command {}", cmd.method).into()),
+            Method::BrowserClose => Ok(json!({})),
+            _ => Err(format!("unsupported browser command {:?}", cmd.method).into()),
         }
     }
 
@@ -238,7 +303,7 @@ impl Browser {
                 }
             };
             let cmd = Command::parse(&bytes)?;
-            if cmd.method == "Browser.getVersion" && cmd.session.is_none() {
+            if cmd.method == Method::BrowserGetVersion && cmd.session.is_none() {
                 let mut registry = Registry::new(Box::new(RandomIds), None, Vec::new());
                 let answer = cdp::handle_message(&bytes, &mut registry, &self.driver.identity);
                 client.send(&serde_json::from_slice(&answer.reply)?).await?;
@@ -248,10 +313,10 @@ impl Browser {
                 async { Some(self.command(&cmd).await) },
                 async { Timer::after(Duration::from_secs(20)).await; None },
             ).await else {
-                return Err(format!("{} timed out", cmd.method).into());
+                return Err(format!("{:?} timed out", cmd.method).into());
             };
             if let Err(error) = &answer {
-                eprintln!("{}: {error}", cmd.method);
+                eprintln!("{:?}: {error}", cmd.method);
             }
             client.send(&cmd.reply(answer)).await?;
             self.driver.queued = 0;
@@ -261,7 +326,7 @@ impl Browser {
             for event in self.pending.drain(..) {
                 client.send(&event).await?;
             }
-            if cmd.session.is_none() && cmd.method == "Browser.close" {
+            if cmd.session.is_none() && cmd.method == Method::BrowserClose {
                 return Ok(true);
             }
         }
@@ -276,7 +341,10 @@ async fn run(url: &str, identity: Identity) -> Result<()> {
     let path = format!("/devtools/browser/{}", RandomIds.target_id());
     eprintln!("DevTools listening on ws://{}{path}", listener.local_addr()?);
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, _) = future::or(listener.accept(), async {
+            Timer::after(Duration::from_secs(30)).await;
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no CDP client"))
+        }).await?;
         let client = future::or(Wire::client(socket, &path), async {
             Timer::after(Duration::from_secs(5)).await;
             Err("CDP handshake timed out".into())
@@ -308,6 +376,9 @@ mod tests {
     fn envelope_rejects_duplicate_ids_and_keeps_sessions() {
         assert!(Command::parse(br#"{"method":"Page.enable","id":1,"id":2}"#).is_err());
         let cmd = Command::parse(br#"{"id":5,"method":"Page.enable","sessionId":"abc"}"#).unwrap();
+        assert_eq!(cmd.method, Method::PageEnable);
+        let unknown = Command::parse(br#"{"id":6,"method":"Test.unknown"}"#).unwrap();
+        assert_eq!(unknown.method, Method::Unsupported("Test.unknown".into()));
         assert_eq!(cmd.reply(Ok(json!({}))), json!({"id":5,"sessionId":"abc","result":{}}));
     }
 }

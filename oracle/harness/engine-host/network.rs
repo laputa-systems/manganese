@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use devtools_endpoint::{endpoint::monotonic_timestamp, registry::{IdSource, RandomIds}};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use devtools_endpoint::endpoint::monotonic_timestamp;
+use devtools_endpoint::registry::{IdSource, RandomIds};
 use serde_json::{Value, json};
 
 use crate::{Result, text};
@@ -18,7 +20,7 @@ enum Capture {
 struct Transfer {
     key: String,
     request: String,
-    kind: &'static str,
+    kind: Resource,
     url: String,
     capture: Capture,
     finished: bool,
@@ -29,18 +31,36 @@ pub struct Network {
     requests: VecDeque<Transfer>,
 }
 
-fn kind(packet: &Value) -> Result<&'static str> {
-    if packet["navigation"].as_bool().ok_or("missing navigation flag")? {
-        return Ok("Document");
+#[derive(Clone, Copy)]
+enum Resource { Document, Xhr, Fetch, Script, Image, Other }
+
+impl Resource {
+    fn parse(packet: &Value) -> Result<Self> {
+        if packet["navigation"].as_bool().ok_or("missing navigation flag")? {
+            return Ok(Self::Document);
+        }
+        Ok(match packet["initiator"].as_str() {
+            Some("xmlhttprequest") => Self::Xhr,
+            Some("fetch") => Self::Fetch,
+            Some("script") => Self::Script,
+            Some("img") => Self::Image,
+            _ => Self::Other,
+        })
     }
-    Ok(match packet["initiator"].as_str() {
-        Some("xmlhttprequest") => "XHR",
-        Some("fetch") => "Fetch",
-        Some("script") => "Script",
-        Some("img") => "Image",
-        _ => "Other",
-    })
+
+    fn cdp(self) -> &'static str {
+        match self {
+            Self::Document => "Document",
+            Self::Xhr => "XHR",
+            Self::Fetch => "Fetch",
+            Self::Script => "Script",
+            Self::Image => "Image",
+            Self::Other => "Other",
+        }
+    }
 }
+
+enum Phase { Headers, Body, End }
 
 impl Network {
     pub fn body(&self, request: &str) -> Result<Value> {
@@ -54,28 +74,14 @@ impl Network {
 
     pub fn packet(&mut self, context: &str, loader: &str, packet: &Value) -> Result<Option<Value>> {
         let key = text(packet, "request")?;
-        let phase = text(packet, "phase")?;
         let timestamp = monotonic_timestamp();
-        if phase == "start" {
-            if self.requests.iter().any(|record| !record.finished && record.key == key) {
-                return Err("duplicate active transfer".into());
-            }
-            if self.requests.len() == ENTRIES {
-                let old = self.requests.iter().position(|record| record.finished).ok_or("too many active transfers")?;
-                self.requests.remove(old);
-            }
-            let request = RandomIds.target_id();
-            let kind = kind(packet)?;
-            let url = text(packet, "url")?;
-            let event = json!({"method":"Network.requestWillBeSent","params":{
-                "requestId":request,"loaderId":loader,"frameId":context,"type":kind,"timestamp":timestamp,
-                "request":{"url":url,"method":text(packet, "method")?}
-            }});
-            self.requests.push_back(Transfer {
-                key: key.to_owned(), request, kind, url: url.to_owned(), capture: Capture::Pending(Vec::new()), finished: false,
-            });
-            return Ok(Some(event));
-        }
+        let phase = match text(packet, "phase")? {
+            "headers" => Phase::Headers,
+            "body" => Phase::Body,
+            "end" => Phase::End,
+            "start" => return self.start(context, loader, packet, key, timestamp),
+            other => return Err(format!("unknown inspection phase {other}").into()),
+        };
         let remaining = MAX_BYTES - self.requests.iter().map(|record| match &record.capture {
             Capture::Complete(bytes) | Capture::Pending(bytes) => bytes.len(),
             Capture::Unavailable => 0,
@@ -83,13 +89,13 @@ impl Network {
         let record = self.requests.iter_mut().find(|record| record.key == key && !record.finished)
             .ok_or("missing active transfer")?;
         let id = &record.request;
-        let kind = record.kind;
+        let kind = record.kind.cdp();
         let event = match phase {
-            "headers" => json!({"method":"Network.responseReceived","params":{
+            Phase::Headers => json!({"method":"Network.responseReceived","params":{
                 "requestId":id,"frameId":context,"loaderId":loader,"type":kind,"timestamp":timestamp,
                 "response":{"url":record.url,"status":packet["status"].as_u64().ok_or("missing status")?}
             }}),
-            "body" => {
+            Phase::Body => {
                 if let Capture::Pending(bytes) = &mut record.capture {
                     let chunk = STANDARD.decode(text(packet, "base64")?)?;
                     if chunk.len() <= remaining {
@@ -100,7 +106,7 @@ impl Network {
                 }
                 return Ok(None);
             }
-            "end" => {
+            Phase::End => {
                 let failed = packet["failed"].as_bool().ok_or("missing transfer result")?;
                 let canceled = packet["canceled"].as_bool().ok_or("missing cancellation status")?;
                 let count = packet["bytes"].as_u64().ok_or("missing transfer size")?;
@@ -120,8 +126,29 @@ impl Network {
                     }})
                 }
             }
-            _ => return Err("unknown inspection phase".into()),
         };
+        Ok(Some(event))
+    }
+
+    fn start(&mut self, context: &str, loader: &str, packet: &Value, key: &str, timestamp: f64) -> Result<Option<Value>> {
+        if self.requests.iter().any(|record| !record.finished && record.key == key) {
+            return Err("duplicate active transfer".into());
+        }
+        let kind = Resource::parse(packet)?;
+        let url = text(packet, "url")?;
+        let method = text(packet, "method")?;
+        if self.requests.len() == ENTRIES {
+            let old = self.requests.iter().position(|record| record.finished).ok_or("too many active transfers")?;
+            self.requests.remove(old);
+        }
+        let request = RandomIds.target_id();
+        let event = json!({"method":"Network.requestWillBeSent","params":{
+            "requestId":request,"loaderId":loader,"frameId":context,"type":kind.cdp(),"timestamp":timestamp,
+            "request":{"url":url,"method":method}
+        }});
+        self.requests.push_back(Transfer {
+            key: key.to_owned(), request, kind, url: url.to_owned(), capture: Capture::Pending(Vec::new()), finished: false,
+        });
         Ok(Some(event))
     }
 }
@@ -157,6 +184,15 @@ mod tests {
         let failed = b.packet("b","y",&end).unwrap().unwrap();
         assert_eq!(failed["params"]["errorText"],"net::ERR_ABORTED");
         assert!(b.body(text(&other["params"],"requestId").unwrap()).is_err());
+    }
+
+    #[test]
+    fn unknown_events_leave_the_transfer_open() {
+        let mut net = Network::default();
+        net.packet("a","x",&start()).unwrap();
+        assert!(net.packet("a","x",&json!({"phase":"unexpected","request":"1"})).is_err());
+        let end = json!({"phase":"end","request":"1","failed":false,"canceled":false,"bytes":0});
+        assert!(net.packet("a","x",&end).unwrap().is_some());
     }
 
     #[test]

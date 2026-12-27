@@ -1,5 +1,13 @@
-use super::*;
 use std::collections::BTreeSet;
+use std::fs;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use miniserde::json::{self, Value};
+use shadowdriver::{BrowserInstrumentation, CrawlerSession};
+
+use super::support::http::{LocalHttpServer, Response};
+use super::{Browser, Result, field, integer, menu, open, order_server, pending_xhr, resident, screenshot, text};
 
 fn sample(browser: &Browser, tabs: usize) -> Result<()> {
     let mut pending = vec![browser.0.id()];
@@ -121,7 +129,7 @@ fn compare(mode: BrowserInstrumentation) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(3);
         while text(&tabs[0].evaluate("document.getElementById('tea').className").await?)? != "served" {
             if Instant::now() >= deadline { return Err("order was not delivered".into()); }
-            std::thread::sleep(Duration::from_millis(20));
+            async_io::Timer::after(Duration::from_millis(20)).await;
         }
         assert_eq!(pending_xhr(&tabs[0]).await?, 0);
         assert_eq!(text(&tabs[9].evaluate("localStorage.getItem('tea')").await?)?, "1");

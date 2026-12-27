@@ -1,0 +1,3 @@
+.[1]."dev-dependencies".serde_json as $json | select($json != null) |
+.[0] | select(."dev-dependencies" == null and .example == null) |
+."dev-dependencies" = {serde_json:$json} | .example = [{name:"host-cdp",path:$path}]
