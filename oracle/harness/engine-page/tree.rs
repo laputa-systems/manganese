@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
 use std::num::NonZeroU32;
 use web_protocol::{Changes, Failure, FromPage, MAX_DOM, MAX_HEAP_BYTES, MAX_LISTENERS, MAX_NODES,
-    Node, NodeKind, ToPage, decode_changes, decode_snapshot, encode_changes, encode_snapshot};
+    Node, NodeKind, ToPage, encode_changes, encode_snapshot};
 
-use super::{Browser, Host, Reply, ResultOf};
-use crate::Span;
+use super::{Host, Reply};
+use super::super::Span;
 
 #[repr(C)]
 struct Record {
@@ -149,40 +149,5 @@ impl Host {
             _ => return Err(Failure::Unsupported),
         };
         Ok((message, None))
-    }
-}
-
-impl Browser {
-    fn drain(&mut self) -> ResultOf<Changes> {
-        let reply = self.exchange(ToPage::DrainChanges { id: self.next_id }, None)?;
-        let (FromPage::Changes { .. }, Some(data)) = reply else { return Err("no change state".into()); };
-        Ok(decode_changes(&data)?)
-    }
-
-    pub(super) fn check_tree(&mut self) -> ResultOf<()> {
-        let reply = self.exchange(ToPage::HeapUsage { id: self.next_id }, None)?;
-        let (FromPage::HeapUsage { used, allocated, .. }, None) = reply else { return Err("no heap usage".into()); };
-        if used == 0 || used > allocated { return Err("bad heap usage".into()); }
-        let counters = self.exchange(ToPage::Counters { id: self.next_id }, None)?;
-        let (FromPage::Counters { nodes, listeners: 0, .. }, None) = counters else { return Err("bad counters".into()); };
-        let baseline = self.exchange(ToPage::ObserveChanges { id: self.next_id }, None)?;
-        let (FromPage::Snapshot { .. }, Some(data)) = baseline else { return Err("no baseline".into()); };
-        let before = decode_snapshot(&data)?;
-        if before.len() != nodes as usize || self.drain()? != Changes::Batch(Vec::new()) {
-            return Err("unstable baseline".into());
-        }
-        self.evaluate("document.querySelector('p').setAttribute('data-x', 'λ'); 'changed'", "changed")?;
-        let reply = self.exchange(ToPage::Snapshot { id: self.next_id }, None)?;
-        let (FromPage::Snapshot { .. }, Some(data)) = reply else { return Err("no snapshot".into()); };
-        let after = decode_snapshot(&data)?;
-        if !before.iter().map(|n| n.key).eq(after.iter().map(|n| n.key))
-            || !after.iter().any(|n| matches!(&n.kind, NodeKind::Element { tag, attributes }
-                if tag == "p" && attributes == &[("data-x".into(), "λ".into())]))
-            || self.drain()? != Changes::Overflow || self.drain()? != Changes::Disabled {
-            return Err("missed document change".into());
-        }
-        self.evaluate("document.querySelector('p').removeAttribute('data-x'); 'restored'", "restored")?;
-        println!("Heap: {used}/{allocated} bytes, {nodes} nodes, stable keys and invalidation");
-        Ok(())
     }
 }

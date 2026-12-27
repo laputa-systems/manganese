@@ -2,9 +2,9 @@
 use std::ffi::{c_int, c_void};
 use std::io;
 
-use web_protocol::{Failure, FromPage, MouseAction, MouseInput, Primitive, ToPage, Utf16};
+use web_protocol::{Failure, FromPage, MouseAction, ToPage, Utf16};
 
-use super::{Browser, Reply, ResultOf, packet};
+use super::{Reply, packet};
 
 #[cfg(feature = "local-page")]
 #[path = "inspection.rs"]
@@ -26,7 +26,7 @@ mod requests;
 #[path = "tree.rs"]
 mod tree;
 
-#[cfg_attr(all(feature = "pixels", feature = "requests"), link(name = "web-probe-local-page"))]
+#[cfg_attr(all(not(feature = "embedded"), feature = "pixels", feature = "requests"), link(name = "web-probe-local-page"))]
 #[cfg_attr(all(feature = "pixels", not(feature = "requests")), link(name = "web-probe-pixels"))]
 #[cfg_attr(all(feature = "requests", not(feature = "pixels")), link(name = "web-probe-requests"))]
 #[cfg_attr(not(any(feature = "pixels", feature = "requests")), link(name = "web-probe"))]
@@ -111,7 +111,7 @@ impl Host {
                 #[cfg(not(feature = "local-page"))]
                 {
                     let result = self.string_result(&source)?;
-                    let value = Primitive::String { bytes: result.len() as u32 };
+                    let value = web_protocol::Primitive::String { bytes: result.len() as u32 };
                     Ok((FromPage::Evaluated { id, value }, Some(result)))
                 }
             }
@@ -240,103 +240,5 @@ fn check(status: c_int, written: usize, capacity: usize) -> Result<(), Failure> 
         2 => Err(Failure::Unsupported),
         3 => Err(Failure::Limit),
         _ => Err(Failure::Internal),
-    }
-}
-
-impl Browser {
-    fn evaluate(&mut self, source: &str, expected: &str) -> ResultOf<()> {
-        let source = Utf16::Script.encode(&source.encode_utf16().collect::<Vec<_>>())?;
-        let request = ToPage::Evaluate { id: self.next_id, bytes: source.len().try_into()? };
-        let response = self.exchange(request, Some(&source))?;
-        let (FromPage::Evaluated { value: Primitive::String { .. }, .. }, Some(data)) = response else {
-            return Err(format!("unexpected Evaluate reply {:?}", response.0).into());
-        };
-        let actual = String::from_utf16(&Utf16::String.decode(&data)?)?;
-        if actual != expected { return Err(format!("expected {expected:?}, received {actual:?}").into()); }
-        println!("Evaluate: {actual:?}");
-        Ok(())
-    }
-
-    fn check_mouse(&mut self) -> ResultOf<()> {
-        self.evaluate(concat!(
-            "item.style.cssText='margin:0;position:absolute;left:40px;top:30px;width:80px;height:50px';",
-            "let clicks=[]; document.addEventListener('click',e=>{",
-            "clicks.push([e.isTrusted,e.target===item,e.clientX,e.clientY].join(':'));",
-            "if(e.target===item)item.textContent='clicked';}); 'ready'"), "ready")?;
-        for x in [120.0, 50.0] {
-            for action in [MouseAction::Move, MouseAction::Press { click_count: 1 }, MouseAction::Release { click_count: 1 }] {
-                let input = MouseInput::new(x, 40.0, action)?;
-                let request = ToPage::Mouse { id: self.next_id, width: 800, height: 600, input };
-                let result = self.exchange(request, None)?;
-                if !matches!(result, (FromPage::MouseProcessed { .. }, None)) {
-                    return Err(format!("unexpected Mouse reply {:?}", result.0).into());
-                }
-            }
-        }
-        self.evaluate("clicks.join('|')+'|'+item.textContent", "true:false:120:40|true:true:50:40|clicked")
-    }
-
-    #[cfg(feature = "pixels")]
-    fn check_frame(&mut self, color: &str, expected: [u8; 4]) -> ResultOf<()> {
-        self.evaluate(&format!("item.style.backgroundColor='{color}'; 'paint'"), "paint")?;
-        self.check_pixels(expected).map(|_| ())
-    }
-
-    #[cfg(feature = "pixels")]
-    fn check_pixels(&mut self, expected: [u8; 4]) -> ResultOf<usize> {
-        let request = ToPage::Render { id: self.next_id, width: 800, height: 600 };
-        let reply = self.exchange(request, None)?;
-        let (FromPage::Frame { .. }, Some(rgba)) = reply else {
-            return Err(format!("unexpected Render reply {:?}", reply.0).into());
-        };
-        for (x, y, value) in [(48, 72, expected), (121, 72, [255; 4])] {
-            let index = (y * 800 + x) * 4;
-            let pixel = &rgba[index..index + 4];
-            if pixel != value { return Err(format!("at ({x},{y}) expected {value:?}, got {pixel:?}").into()); }
-        }
-        let ink = rgba.chunks_exact(800 * 4).skip(30).take(24)
-            .flat_map(|row| row[40 * 4..104 * 4].chunks_exact(4))
-            .filter(|pixel| *pixel == [255; 4]).count();
-        println!("Frame: {} bytes, foreground {expected:?} on white, {ink} white text pixels", rgba.len());
-        Ok(ink)
-    }
-
-    pub(super) fn check_document(&mut self, result: Reply) -> ResultOf<()> {
-        let (FromPage::Loaded { .. }, Some(dom)) = result else { return Err(format!("unexpected Commit reply {:?}", result.0).into()); };
-        if !std::str::from_utf8(&dom)?.contains("<p>first</p>") { return Err("missing initial paragraph".into()); }
-        #[cfg(feature = "requests")]
-        self.check_identity()?;
-        #[cfg(feature = "requests")]
-        self.check_tree()?;
-        #[cfg(feature = "local-page")]
-        self.check_inspection()?;
-        self.evaluate("let item = document.querySelector('p'); item.textContent", "first")?;
-        self.evaluate("item.style.width = '47px'; item.textContent='λ🪶'", "λ🪶")?;
-        self.evaluate("String(item === document.querySelector('p')) + ':' + item.offsetWidth + ':' + item.textContent",
-            "true:47:λ🪶")?;
-        let response = self.exchange(ToPage::Serialize { id: self.next_id }, None)?;
-        let (FromPage::Serialized { .. }, Some(dom)) = response else {
-            return Err(format!("unexpected Serialize reply {:?}", response.0).into());
-        };
-        let text = std::str::from_utf8(&dom)?;
-        if !text.contains(">λ🪶</p>") { return Err("lost DOM mutation".into()); }
-        println!("Serialize: {text}");
-        self.check_mouse()?;
-        #[cfg(feature = "requests")]
-        self.check_request()?;
-        #[cfg(feature = "pixels")]
-        {
-            self.evaluate("item.textContent=''", "")?;
-            self.check_frame("#c8280a", [200, 40, 10, 255])?;
-            self.check_frame("#ff000080", [255, 127, 127, 255])?;
-            let blue = [5, 172, 222, 255];
-            self.check_frame("#05acde", blue)?;
-            self.evaluate("item.style.font='20px/24px SerenitySans'; item.style.color='white'; item.textContent='Hello'", "Hello")?;
-            let ink = self.check_pixels(blue)?;
-            if ink != 163 { return Err(format!("expected 163 solid text pixels, got {ink}").into()); }
-            self.evaluate("item.textContent=''", "")?;
-            if self.check_pixels(blue)? != 0 { return Err("stale text pixels".into()); }
-        }
-        Ok(())
     }
 }

@@ -23,6 +23,7 @@ fn read(path: impl AsRef<Path>) -> io::Result<String> {
     fs::read_to_string(path).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
+#[cfg(not(feature = "embedded"))]
 pub(super) fn peak(leaf: &Budget) -> io::Result<u64> {
     let path = leaf.path.join("memory.peak");
     read(&path)?.trim().parse().map_err(|error| io::Error::new(
@@ -45,19 +46,20 @@ pub(super) fn budget() -> io::Result<Budget> {
     let valid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
     if !valid(label) { return Err(invalid()); }
     let path = PathBuf::from("/sys/fs/cgroup/experimental/agent").join(label);
-    capped(&path, LIMIT)?;
-    match (names.next(), names.next(), names.next()) {
-        (None, None, None) => Ok(Budget { path, growth: LIMIT }),
+    let budget = match (names.next(), names.next(), names.next()) {
+        (None, None, None) if !cfg!(feature = "embedded") => Budget { path, growth: LIMIT },
         (Some("renderers"), Some(page), None) if page.starts_with("page-") && valid(page) => {
+            capped(&path, LIMIT)?;
             let pool = path.join("renderers");
             capped(&pool, POOL)?;
             let path = pool.join(page);
-            capped(&path, PAGE)?;
             if read(path.join("memory.oom.group"))?.trim() != "1" { return Err(invalid()); }
-            Ok(Budget { path, growth: PAGE })
+            Budget { path, growth: PAGE }
         }
-        _ => Err(invalid()),
-    }
+        _ => return Err(invalid()),
+    };
+    capped(&budget.path, budget.growth)?;
+    Ok(budget)
 }
 
 pub(super) fn restrict(bytes: u64) -> io::Result<()> {

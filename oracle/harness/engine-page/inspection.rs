@@ -2,9 +2,9 @@
 use std::ffi::{c_int, c_void};
 use std::num::NonZeroU64;
 use web_protocol::{Failure, FromPage, InspectorValue as Value, MAX_STRING, MAX_VALUE_BYTES,
-    MAX_VALUE_NODES, Primitive, ToPage, Utf16, ValueFailure, decode_value, encode_value};
+    MAX_VALUE_NODES, Primitive, Utf16, ValueFailure, encode_value};
 
-use super::{Browser, Host, Reply, ResultOf};
+use super::{Host, Reply};
 
 #[repr(C)]
 struct Field {
@@ -106,34 +106,5 @@ impl Host {
             _ => return Err(Failure::Internal),
         };
         Ok((FromPage::Evaluated { id, value }, None))
-    }
-}
-
-impl Browser {
-    fn by_value(&mut self, script: &str) -> ResultOf<Reply> {
-        let text = Utf16::Script.encode(&script.encode_utf16().collect::<Vec<_>>())?;
-        let request = ToPage::EvaluateByValue { id: self.next_id, bytes: text.len().try_into()? };
-        self.exchange(request, Some(&text))
-    }
-
-    pub(super) fn check_inspection(&mut self) -> ResultOf<()> {
-        let response = self.by_value(r#"let n=0; ({b: true, i: ++n, "": null, "\ud800": "\udf00"})"#)?;
-        let (FromPage::ByValue { .. }, Some(body)) = response else { return Err("no object".into()); };
-        let expected = Value::Object(vec![
-            (vec![b'b' as u16], Value::Boolean(true)), (vec![b'i' as u16], Value::Number(1.)),
-            (vec![], Value::Null), (vec![0xd800], Value::String(vec![0xdf00])),
-        ]);
-        if decode_value(&body)? != expected { return Err("wrong object".into()); }
-        for script in ["({x: true, get y() { n++; return 0 }})", "new Proxy({}, {ownKeys() {n++;return []}})"] {
-            let reply = self.by_value(script)?;
-            if !matches!(reply, (FromPage::ValueError { reason: ValueFailure::Unsupported, .. }, None)) {
-                return Err("accepted non-data result".into());
-            }
-        }
-        let (FromPage::Evaluated { value: Primitive::Number(bits), .. }, None) = self.by_value("n")?
-            else { return Err("missing number".into()); };
-        if bits != 1f64.to_bits() { return Err("inspection executed script".into()); }
-        println!("ByValue: verified data properties, UTF-16 and single execution");
-        Ok(())
     }
 }

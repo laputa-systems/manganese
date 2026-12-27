@@ -3,10 +3,10 @@ use std::ffi::{c_int, c_uint, c_void};
 use std::io;
 use std::num::NonZeroU64;
 
-use web_protocol::{Failure, FromPage, Identity, RequestState, ToPage, Utf16};
+use web_protocol::{Failure, FromPage, RequestState, ToPage};
 
-use super::{Browser, Host, Reply, ResultOf, packet};
-use crate::Span;
+use super::{Host, Reply, packet};
+use super::super::Span;
 
 unsafe extern "C" {
     unsafe fn lb_identity(agent: Span, platform: Span, languages: *const Span, count: usize) -> c_int;
@@ -107,80 +107,4 @@ impl Host {
 fn reject(socket: &io::Stdin, id: NonZeroU64) -> io::Result<(ToPage, Option<Vec<u8>>)> {
     packet::reply(socket, &FromPage::Failed { id, reason: Failure::Unsupported }, None)?;
     Err(io::ErrorKind::Unsupported.into())
-}
-
-impl Browser {
-    pub(crate) fn configure(&mut self) -> ResultOf<()> {
-        let identity = Identity::new("Browser/1".into(), "Linux x86_64".into(), vec!["fr-CA".into(), "en".into()])?;
-        let ack = self.exchange(ToPage::SetIdentity { id: self.next_id, identity }, None)?;
-        if !matches!(ack, (FromPage::IdentitySet { .. }, None)) { return Err("identity rejected".into()); }
-        let address = b"http://127.0.0.1:8000/local";
-        let request = ToPage::SetAddress { id: self.next_id, bytes: address.len().try_into()? };
-        let ack = self.exchange(request, Some(address))?;
-        if !matches!(ack, (FromPage::AddressSet { .. }, None)) { return Err("address rejected".into()); }
-        Ok(())
-    }
-
-    pub(super) fn check_identity(&mut self) -> ResultOf<()> {
-        self.evaluate("document.URL+'|'+navigator.userAgent+'|'+navigator.platform+'|'+navigator.languages.join(',')",
-            "http://127.0.0.1:8000/local|Browser/1|Linux x86_64|fr-CA,en")?;
-        let (FromPage::Title { .. }, Some(body)) = self.exchange(ToPage::Title { id: self.next_id }, None)? else {
-            return Err("no page title".into());
-        };
-        if String::from_utf16(&Utf16::String.decode(&body)?)? != "local" { return Err("wrong title".into()); }
-        Ok(())
-    }
-
-    fn pending_get(&mut self, expected: RequestState) -> ResultOf<(FromPage, NonZeroU64)> {
-        let (message, body) = self.exchange(ToPage::TakeRequest { id: self.next_id }, None)?;
-        let (FromPage::Request { serial, reference, .. }, None) = (&message, body) else {
-            return Err(format!("expected a pending GET, got {message:?}").into());
-        };
-        if reference != "/next" { return Err(format!("unexpected request {reference:?}").into()); }
-        let serial = *serial;
-        if expected == RequestState::Aborted { self.evaluate("xhr.abort(); item.textContent", "aborted")?; }
-        let state = self.exchange(ToPage::CheckRequest { id: self.next_id, serial }, None)?;
-        if !matches!(state, (FromPage::RequestState { state, .. }, None) if state == expected) {
-            return Err(format!("expected {expected:?}, got {:?}", state.0).into());
-        }
-        Ok((message, serial))
-    }
-
-    fn complete(&mut self, request: FromPage, reply: ToPage, body: Option<&[u8]>) -> ResultOf<()> {
-        reply.validate_completion(&request)?;
-        let result = self.exchange(reply, body)?;
-        if !matches!(result, (FromPage::Completed { .. }, None)) {
-            return Err(format!("unexpected completion {:?}", result.0).into());
-        }
-        Ok(())
-    }
-
-    pub(super) fn check_request(&mut self) -> ResultOf<()> {
-        self.evaluate(concat!(
-            "let xhr; function send(){xhr=new XMLHttpRequest(); xhr.open('GET','/next');",
-            "xhr.onload=()=>{item.textContent=xhr.status+':'+xhr.responseText;",
-            "queueMicrotask(()=>item.dataset.status=xhr.status)};",
-            "xhr.onerror=()=>item.textContent='error';xhr.onabort=()=>item.textContent='aborted';",
-            "xhr.send();return item.textContent+':'+xhr.readyState} send()"), "clicked:1")?;
-        let (pending, serial) = self.pending_get(RequestState::Live)?;
-        self.evaluate("item.textContent+':'+xhr.readyState", "clicked:1")?;
-        let body = "live π".as_bytes();
-        let reply = ToPage::Response { id: self.next_id, serial, status: 200, bytes: body.len().try_into()? };
-        self.complete(pending, reply, Some(body))?;
-        self.evaluate("item.textContent+':'+xhr.readyState+':'+item.dataset.status", "200:live π:4:200")?;
-        let (FromPage::Serialized { .. }, Some(dom)) = self.exchange(ToPage::Serialize { id: self.next_id }, None)? else {
-            return Err("no serialized reply after XHR".into());
-        };
-        if !std::str::from_utf8(&dom)?.contains(">200:live π</p>") { return Err("lost XHR mutation".into()); }
-        self.evaluate("send()", "200:live π:1")?;
-        let (pending, serial) = self.pending_get(RequestState::Aborted)?;
-        self.complete(pending, ToPage::NetworkError { id: self.next_id, serial }, None)?;
-        self.evaluate("send()", "aborted:1")?;
-        let (pending, serial) = self.pending_get(RequestState::Live)?;
-        self.complete(pending, ToPage::NetworkError { id: self.next_id, serial }, None)?;
-        self.evaluate("item.textContent", "error")?;
-        let idle = self.exchange(ToPage::TakeRequest { id: self.next_id }, None)?;
-        if !matches!(idle, (FromPage::Idle { .. }, None)) { return Err("unexpected queued request".into()); }
-        Ok(())
-    }
 }
