@@ -1002,10 +1002,10 @@ pub(crate) struct AutoAttachRequest {
     pub filter: DiscoveryFilter,
 }
 
-pub(crate) fn auto_attach_request(message: &[u8]) -> Option<Result<AutoAttachRequest, Vec<u8>>> {
+pub(crate) fn auto_attach_request(message: &[u8], scope: &crate::handler::Session, attached: bool) -> Option<Result<AutoAttachRequest, Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
-    if command.method() != b"Target.setAutoAttach" || !command.session_id().is_empty() { return None; }
+    if command.method() != b"Target.setAutoAttach" || (!attached && !command.session_id().is_empty()) { return None; }
     let id = command.call_id()?;
     let fields = [
         Field { name: "autoAttach", kind: FieldKind::Bool, optional: false },
@@ -1017,11 +1017,13 @@ pub(crate) fn auto_attach_request(message: &[u8]) -> Option<Result<AutoAttachReq
         Ok(values) => values,
         Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
     };
-    if values[2] != Some(FieldValue::Bool(true)) {
-        return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Only flatten protocol is supported with browser level auto-attach").serialize()));
-    }
-    if values[1] == Some(FieldValue::Bool(true)) {
-        return Some(Err(Reply::error(Some(id), -32000, "Waiting for debugger is not supported").serialize()));
+    if matches!(scope, crate::handler::Session::Browser) {
+        if values[2] != Some(FieldValue::Bool(true)) {
+            return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Only flatten protocol is supported with browser level auto-attach").serialize()));
+        }
+        if values[1] == Some(FieldValue::Bool(true)) {
+            return Some(Err(Reply::error(Some(id), -32000, "Waiting for debugger is not supported").serialize()));
+        }
     }
     let mut filter = Vec::new();
     if let Some(FieldValue::Array(bytes)) = &values[3] {

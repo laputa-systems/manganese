@@ -254,6 +254,16 @@ This is the single plan for this repository: all current and future work, and th
   with native recovery before changing the shipping dependency graph.
   Check comments, escapes and continuation after invalid declarations.
 
+- **P1 Shadowdriver render pool.** The pinned Rust SDK at `401a3c99`
+  also asks each page session to auto-attach to related targets.
+  Match Hydrogen for direct and flattened sessions. Neither a sibling
+  page nor browser UI belongs to this subscription. No worker targets
+  are available yet. The browser session still requires flattened
+  delivery and refuses debugger suspension. Run the endpoint tests
+  with `make native-test`. The SDK now passes this setup call on the
+  static experiment. Live emulation and the four concurrent captures
+  remain open independently of the passing crawler.
+
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds

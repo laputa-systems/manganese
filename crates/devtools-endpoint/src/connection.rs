@@ -311,11 +311,6 @@ impl Connection {
                     {
                         reply = crate::cdp::discovery_reply(id);
                         self.browser_close = BrowserClose::Requested;
-                    } else if *session == Session::Browser && let Some(request) = crate::cdp::auto_attach_request(&message) {
-                        match request {
-                            Ok(request) => { let id = request.id; handler.set_auto_attach(root, request); reply = crate::cdp::discovery_reply(id); }
-                            Err(error) => reply = error,
-                        }
                     } else if *session == Session::Browser && let Some(request) = crate::cdp::discovery_request(&message) {
                         match request {
                             Ok((id, filter)) => { handler.set_discovery(root, filter); reply = crate::cdp::discovery_reply(id); }

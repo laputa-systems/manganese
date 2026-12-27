@@ -93,6 +93,37 @@ fn auto_attach_tracks_cross_connection_targets_and_preserves_explicit_sessions()
 }
 
 #[test]
+fn page_auto_attach_is_limited_to_related_targets() {
+    let endpoint = endpoint();
+    let mut owner = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    let enable = r#"{"id":1,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":true}}"#;
+    send_command(&mut page, enable);
+    assert_eq!(next_message(&mut page), r#"{"id":1,"result":{}}"#);
+    send_command(&mut owner, &format!(r#"{{"id":2,"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
+    let session = field(&next_message(&mut owner), "sessionId");
+    assert_eq!(field(&next_message(&mut owner), "sessionId"), session);
+    send_command(&mut owner, &format!(r#"{{"id":3,"method":"Target.setAutoAttach","params":{{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}},"sessionId":"{session}"}}"#));
+    let answer = next_message(&mut owner);
+    assert_eq!(field(&answer, "sessionId"), session);
+    assert!(answer.contains(r#""id":3,"result":{}"#), "{answer}");
+    send_command(&mut owner, r#"{"id":4,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    let created = next_message(&mut owner);
+    assert!(created.contains(r#""id":4,"result""#), "{created}");
+    let sibling = field(&created, "targetId");
+    send_command(&mut owner, &format!(r#"{{"id":5,"method":"Target.getTargetInfo","params":{{"targetId":"{sibling}"}}}}"#));
+    let info = next_message(&mut owner);
+    assert!(info.contains(r#""attached":false"#), "{info}");
+    send_command(&mut page, r#"{"id":6,"method":"Target.setAutoAttach","params":{"autoAttach":false,"waitForDebuggerOnStart":false}}"#);
+    assert_eq!(next_message(&mut page), r#"{"id":6,"result":{}}"#);
+    for params in [r#"{"autoAttach":true}"#, r#"{"autoAttach":true,"waitForDebuggerOnStart":false,"filter":[-1]}"#] {
+        send_command(&mut page, &format!(r#"{{"id":7,"method":"Target.setAutoAttach","params":{params}}}"#));
+        let error = next_message(&mut page);
+        assert!(error.contains(r#""code":-32602"#), "{error}");
+    }
+}
+
+#[test]
 fn auto_attach_defaults_to_supported_targets_and_rejects_unimplemented_wait() {
     let endpoint = endpoint();
     let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");

@@ -132,9 +132,22 @@ pub(crate) struct Attachment {
 }
 
 struct AutoSubscription {
+    scope: Session,
     root: Weak<SessionSink>,
     filter: crate::registry::DiscoveryFilter,
     flattened: bool,
+}
+
+impl AutoSubscription {
+    fn matches(&self, target: &Target) -> bool {
+        let related = match self.scope {
+            Session::Browser => true,
+            Session::Page(_) => match target.kind {
+                TargetKind::Page | TargetKind::BrowserUi => false,
+            },
+        };
+        related && self.filter.matches(target)
+    }
 }
 
 struct SessionQueue {
@@ -356,7 +369,7 @@ impl Handler {
         }
     }
 
-    pub(crate) fn set_auto_attach(&self, root: &Arc<SessionSink>, request: crate::cdp::AutoAttachRequest) {
+    fn set_auto_attach(&self, scope: &Session, root: &Arc<SessionSink>, request: crate::cdp::AutoAttachRequest) {
         let mut subscriptions = self.auto.lock().expect("auto attachment registry is not poisoned");
         subscriptions.retain(|subscription| subscription.root.strong_count() > 0 && !subscription.root.ptr_eq(&Arc::downgrade(root)));
         let removed = if request.enabled { Vec::new() } else {
@@ -374,9 +387,12 @@ impl Handler {
             root.push(event.as_bytes());
         }
         if request.enabled {
-            let targets: Vec<_> = self.registry().targets().iter().filter(|target| request.filter.matches(target)).map(|target| target.id.clone()).collect();
+            let subscription = AutoSubscription {
+                scope: scope.clone(), root: Arc::downgrade(root), filter: request.filter, flattened: request.flattened,
+            };
+            let targets: Vec<_> = self.registry().targets().iter().filter(|target| subscription.matches(target)).map(|target| target.id.clone()).collect();
             for target in targets { self.auto_attach(root, &target, request.flattened); }
-            subscriptions.push(AutoSubscription { root: Arc::downgrade(root), filter: request.filter, flattened: request.flattened });
+            subscriptions.push(subscription);
         }
     }
 
@@ -384,7 +400,7 @@ impl Handler {
         let mut subscriptions = self.auto.lock().expect("auto attachment registry is not poisoned");
         subscriptions.retain(|subscription| subscription.root.strong_count() > 0);
         for subscription in subscriptions.iter() {
-            if subscription.filter.matches(target) && let Some(root) = subscription.root.upgrade() {
+            if subscription.matches(target) && let Some(root) = subscription.root.upgrade() {
                 self.auto_attach(&root, &target.id, subscription.flattened);
             }
         }
@@ -775,6 +791,17 @@ impl Handler {
     }
 
     pub(crate) fn handle_session_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
+        if sink.is_active() && let Some(result) = crate::cdp::auto_attach_request(message, session, sink.session_id.is_some()) {
+            let reply = match result {
+                Ok(request) => {
+                    let id = request.id;
+                    self.set_auto_attach(session, sink, request);
+                    crate::cdp::discovery_reply(id)
+                }
+                Err(error) => error,
+            };
+            return Some(Answer { reply, enabled_network: false });
+        }
         if self.navigation.is_some() && sink.is_active() && let Some(result) = crate::cdp::download_command(message, sink.session_id.is_some(), |id| id == self.registry().context_id()) {
             let reply = match result {
                 Ok((id, crate::cdp::DownloadCommand::Set(policy, events))) => {
