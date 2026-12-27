@@ -1,12 +1,12 @@
 type Report = {ok: Bool, archive: Str, clients: Map[Any]}
-type Observation = {status: Str, evidence: Map[Any]}
+enum ReportStatus: Str { Matches = "ok", Differs = "oracle-differs" }
+type Observation = {status: ReportStatus, evidence: Map[Any]}
 type Sessions = {cycles: Int, before: List[Any], after: List[Any], outputs: List[Any]}
 
 proc accepted(name: Str, item: Observation) {
   match item.status {
-    "ok" => { fail f"missing {name} evidence" if item.evidence.is_empty() }
-    "oracle-differs" => { fail f"{name} differed from the oracle" }
-    else => { fail f"invalid {name} status" }
+    Matches => { fail f"missing {name} evidence" if item.evidence.is_empty() }
+    Differs => { fail f"{name} differed from the oracle" }
   }
 }
 

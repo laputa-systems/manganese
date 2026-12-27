@@ -26,6 +26,47 @@ struct Event {
     params: json::Value,
 }
 
+macro_rules! commands {
+    ($kind:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+        enum $kind { $($variant),+ }
+
+        impl $kind {
+            fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $($wire => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            fn name(self) -> &'static str {
+                match self { $(Self::$variant => $wire,)+ }
+            }
+        }
+    };
+}
+
+commands!(SessionCommand {
+    GetVersion => "Browser.getVersion",
+    SetDownloadBehavior => "Browser.setDownloadBehavior",
+    GetTargets => "Target.getTargets",
+    SetDiscoverTargets => "Target.setDiscoverTargets",
+    CloseTarget => "Target.closeTarget",
+});
+
+commands!(TabCommand {
+    GetFullAXTree => "Accessibility.getFullAXTree",
+    CaptureScreenshot => "Page.captureScreenshot",
+    BringToFront => "Page.bringToFront",
+    Enable => "Page.enable",
+    HandleJavaScriptDialog => "Page.handleJavaScriptDialog",
+    GetNodeForLocation => "DOM.getNodeForLocation",
+    DescribeNode => "DOM.describeNode",
+    GetDocument => "DOM.getDocument",
+    QuerySelector => "DOM.querySelector",
+    SetFileInputFiles => "DOM.setFileInputFiles",
+    DispatchMouseEvent => "Input.dispatchMouseEvent",
+});
+
 enum Call {
     Detach,
     Events,
@@ -34,8 +75,8 @@ enum Call {
     Cookies,
     Activate,
     Click(Point),
-    Session(String, json::Value),
-    Tab(String, json::Value),
+    Session(SessionCommand, json::Value),
+    Tab(TabCommand, json::Value),
 }
 
 fn parse(line: &str) -> Result<Call> {
@@ -48,13 +89,15 @@ fn parse(line: &str) -> Result<Call> {
         ("cookies", json::Value::Null) => Call::Cookies,
         ("activate", json::Value::Null) => Call::Activate,
         ("click", point) => Call::Click(json::from_str(&json::to_string(&point))?),
-        ("Browser.getVersion" | "Browser.setDownloadBehavior" | "Target.getTargets"
-            | "Target.setDiscoverTargets" | "Target.closeTarget", params) => Call::Session(method, params),
-        ("Accessibility.getFullAXTree" | "Page.captureScreenshot" | "Page.bringToFront"
-            | "Page.enable" | "Page.handleJavaScriptDialog" | "DOM.getNodeForLocation"
-            | "DOM.describeNode" | "DOM.getDocument" | "DOM.querySelector"
-            | "DOM.setFileInputFiles" | "Input.dispatchMouseEvent", params) => Call::Tab(method, params),
-        _ => return Err("invalid SDK request".into()),
+        (name, params) => {
+            if let Some(command) = SessionCommand::parse(name) {
+                Call::Session(command, params)
+            } else if let Some(command) = TabCommand::parse(name) {
+                Call::Tab(command, params)
+            } else {
+                return Err("invalid SDK request".into());
+            }
+        }
     })
 }
 
@@ -131,8 +174,8 @@ async fn exchange(
                 tab.human_click(x, y).await?;
                 json::Value::Null
             }
-            Call::Session(method, params) => session.command(&method, params).await?,
-            Call::Tab(method, params) => tab.command(&method, params).await?,
+            Call::Session(method, params) => session.command(method.name(), params).await?,
+            Call::Tab(method, params) => tab.command(method.name(), params).await?,
         };
         println!("{}", json::to_string(&reply));
     }
@@ -194,8 +237,34 @@ mod tests {
 
     #[test]
     fn only_contract_calls_reach_the_sdk() {
-        assert!(matches!(parse(r#"{"method":"Browser.getVersion","params":{}}"#), Ok(Call::Session(..))));
-        assert!(matches!(parse(r#"{"method":"Page.enable","params":{}}"#), Ok(Call::Tab(..))));
+        for name in [
+            "Browser.getVersion",
+            "Browser.setDownloadBehavior",
+            "Target.getTargets",
+            "Target.setDiscoverTargets",
+            "Target.closeTarget",
+        ] {
+            let request = format!(r#"{{"method":"{name}","params":{{}}}}"#);
+            let Call::Session(method, _) = parse(&request).unwrap() else { panic!("{name}") };
+            assert_eq!(method.name(), name);
+        }
+        for name in [
+            "Accessibility.getFullAXTree",
+            "Page.captureScreenshot",
+            "Page.bringToFront",
+            "Page.enable",
+            "Page.handleJavaScriptDialog",
+            "DOM.getNodeForLocation",
+            "DOM.describeNode",
+            "DOM.getDocument",
+            "DOM.querySelector",
+            "DOM.setFileInputFiles",
+            "Input.dispatchMouseEvent",
+        ] {
+            let request = format!(r#"{{"method":"{name}","params":{{}}}}"#);
+            let Call::Tab(method, _) = parse(&request).unwrap() else { panic!("{name}") };
+            assert_eq!(method.name(), name);
+        }
         assert!(parse(r#"{"method":"detach","params":{}}"#).is_err());
         assert!(parse(r#"{"method":"Page.unknown","params":null}"#).is_err());
     }

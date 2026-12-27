@@ -3,7 +3,10 @@ use driver
 enum Stage { Seed, Read }
 
 proc visit(client: ProcessHandle, step: Stage) -> Result[Any] {
-  let query = if step is Seed { "?seed" } else { "" }
+  let query = match step {
+    Seed => "?seed"
+    Read => ""
+  }
   let _ = driver.request(client, "navigate", "http://forms.test/profile" + query)?
   let cookies = driver.request(client, "cookies", null)?
   let found = json.get(cookies, ["cookies"])?.require(List[Any])? |> any { |cookie|
