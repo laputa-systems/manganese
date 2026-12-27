@@ -113,7 +113,17 @@ The browser accepts storage messages only during the matching script
 turn and in order. It derives the origin from the final document URL.
 The turn allows 16,384 storage messages and 64 MiB of combined request
 and reply data. Sealed UTF-16 attachments keep lone surrogates and
-empty strings distinct from missing keys. The page binding is pending.
+empty strings distinct from missing keys. A fatal cookie or storage
+exchange aborts the turn. Unstarted jobs from that turn cannot write
+during a later command. Previously committed operations remain visible.
+An access or quota exception can be caught without aborting a turn.
+
+Page scripts use `window.localStorage` with `length`, `key`, `getItem`,
+`setItem`, `removeItem` and `clear`. Access from an opaque origin throws
+`SecurityError`. A script write beyond the origin quota throws
+`QuotaExceededError`. A page and its same-origin peers see each
+committed update immediately. Named properties and the page's
+`storage` event remain unsupported.
 
 The origin budget is 5,242,880 UTF-16 code units including keys and
 values, with up to 16,384 entries. The browser keeps at most 1,024
@@ -321,8 +331,9 @@ integration test to a disposable export of Shadowdriver at
 `401a3c99ed3f828f687366df5b3cbdb05b6f4ae2`. The client code and
 lockfile stay unchanged. Compile offline. The test and browser run in a
 new network namespace with only loopback enabled. A private PID
-namespace contains the test and its descendants. Interrupting a build
-stops the Cargo process group before removing the export.
+namespace contains the test and its descendants. The export and
+private browser profile live in a scratch directory. On interruption
+the launcher stops the active process group before cleanup.
 
 ```sh
 export SHADOWDRIVER_SOURCE="$HOME/repos/shadowdriver"
@@ -372,8 +383,12 @@ Full-document PNGs must agree across scrolling and change after
 the order. The crawler compares browser provenance with
 the page navigator and all received user-agent headers. The earlier
 order retains its pixels. The test closes all tabs,
-checks for leftover processes, reconnects, repeats the capture and
-closes the browser.
+checks for leftover processes, reconnects and repeats the capture.
+Each successful order increments a counter in page local storage.
+The crawler checks the count from a peer and opens a receipt page.
+After closing the browser it launches a new one with the same profile.
+The receipt must still show two orders and paint the same pixels.
+The server checks all 22 requests, including the second launch.
 
 The printed samples use Linux `/proc/PID/status` at zero, one and ten
 application tabs and again after closing them. The initial blank page is

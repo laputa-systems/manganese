@@ -35,9 +35,16 @@ const SCRIPT: &str = concat!(
     "xhr.onload=function(){if (this.status===200 && this.responseText==='in stock'){",
     "const stock=document.getElementById('stock');stock.firstChild.data=this.responseText;",
     "stock.className='available';",
-    "queueMicrotask(()=>{document.cookie='basket=; Path=/menu; Max-Age=0';tea.className='served'})}};",
+    "queueMicrotask(()=>{document.cookie='basket=; Path=/menu; Max-Age=0';",
+    "let count=+localStorage.getItem('tea');localStorage.setItem('tea',count+1);tea.className='served'})}};",
     "xhr.onerror=function(){if(this.status===0)tea.className='unavailable'};xhr.send()});",
     "},{once:true})",
+);
+
+const HISTORY: &str = concat!(
+    "<!doctype html><title>Receipts</title><div id=orders>No orders</div>",
+    "<script>let count=localStorage.getItem('tea');if(count){",
+    "document.getElementById('orders').firstChild.data='Tea orders: '+count}</script>",
 );
 
 fn menu() -> String {
@@ -61,7 +68,9 @@ impl Drop for Browser {
 impl Browser {
     fn launch() -> Result<(Self, String)> {
         let mut browser = Self(Command::new(std::env::var_os("MANGANESE").ok_or("missing MANGANESE")?)
-            .args(["--headless", "--remote-debugging-port=0", "about:blank"])
+            .args(["--headless", "--remote-debugging-port=0", "--user-data-dir"])
+            .arg(std::env::var_os("MANGANESE_TEST_PROFILE").ok_or("missing private test profile")?)
+            .arg("about:blank")
             .stdin(Stdio::null()).stderr(Stdio::piped()).spawn()?);
         let mut line = String::new();
         BufReader::new(browser.0.stderr.as_mut().ok_or("missing browser log")?).read_line(&mut line)?;
@@ -238,6 +247,13 @@ async fn wheel(tab: &CrawlerTab, delta: i32, y: u32, document: &[u8]) -> Result<
     Ok(visible)
 }
 
+async fn receipts(tab: &CrawlerTab, server: &LocalHttpServer) -> Result<Vec<u8>> {
+    tab.navigate(&server.url("/history"), "complete", Duration::from_secs(5)).await?;
+    assert_eq!(text(&tab.evaluate("document.title").await?)?, "Receipts");
+    assert_eq!(text(&tab.evaluate("document.getElementById('orders').textContent").await?)?, "Tea orders: 2");
+    screenshot(tab, 800, 600).await
+}
+
 async fn order_below_fold(
     tab: &CrawlerTab, server: &LocalHttpServer, orders: &mpsc::Receiver<mpsc::SyncSender<Response>>,
 ) -> Result<()> {
@@ -304,6 +320,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
     let server = LocalHttpServer::bind_handler(move |request: &Request| match request.target.as_str() {
         "/menu" if request.method == "GET" => Response::ok("text/html", menu())
             .with_header("Set-Cookie", "order=tea; Path=/stock; HttpOnly; SameSite=Strict"),
+        "/history" if request.method == "GET" => Response::ok("text/html", HISTORY),
         "/menu/long" if request.method == "GET" => Response::ok("text/html", long_menu()),
         "/menu/menu.css" if request.method == "GET" => Response::ok("text/css", STYLE),
         "/menu/menu.js" if request.method == "GET" => Response::ok("text/javascript", SCRIPT),
@@ -331,6 +348,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         assert_eq!(identity.user_agent, text(&first.evaluate("navigator.userAgent").await?)?);
         assert!(identity.observed_extension_ids.is_empty(), "extensions {:?}", identity.observed_extension_ids);
         let expected = capture(&first, Order::Open).await?;
+        assert_eq!(integer(&first.evaluate("localStorage.length").await?)?, 0);
         let menu = first.command("Network.getCookies", json::from_str("{}")?).await?;
         assert_eq!(json::to_string(field(&menu, "cookies")?), "[]");
         let lookup = format!(r#"{{"urls":["{}"]}}"#, server.url("/stock?item=tea"));
@@ -369,6 +387,7 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
 
         assert_eq!(text(&tabs[0].evaluate("document.getElementById('tea').className").await?)?, "served");
         let served = capture(&tabs[0], Order::Served).await?;
+        assert_eq!(text(&tabs[9].evaluate("localStorage.getItem('tea')").await?)?, "1");
         assert_eq!(text(&tabs[9].evaluate("document.cookie").await?)?, "");
         assert!(served != pending && served != expected, "order response did not repaint");
         for other in &tabs[1..] {
@@ -426,7 +445,9 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         assert_eq!(text(field(&cookies[0], "value")?)?, "tea");
         drop(handlers);
 
+        assert_eq!(text(&tabs[0].evaluate("localStorage.getItem('tea')").await?)?, "1");
         order_below_fold(&tabs[9], &server, &ordered).await?;
+        assert_eq!(text(&tabs[0].evaluate("localStorage.getItem('tea')").await?)?, "2");
         assert!(capture(&tabs[0], Order::Served).await? == served, "scroll leaked into another tab");
         for tab in tabs { tab.close().await?; }
         session.close(false).await;
@@ -437,6 +458,19 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         let page = open(&reconnected, &server).await?;
         assert_eq!(reconnected.provenance().await?.user_agent, identity.user_agent);
         assert!(capture(&page, Order::Open).await? == expected, "capture after reconnect differed");
+        let history = receipts(&page, &server).await?;
+        assert!(history != expected, "order history did not paint");
+        page.close().await?;
+        reconnected.command("Browser.close", json::from_str("{}")?).await?;
+        reconnected.close(false).await;
+        browser.exited()?;
+
+        let (mut restarted, endpoint) = Browser::launch()?;
+        let restored = CrawlerSession::connect_external_with_instrumentation(
+            endpoint, false, BrowserInstrumentation::Passive,
+        ).await?;
+        let page = open(&restored, &server).await?;
+        assert!(receipts(&page, &server).await? == history, "order history changed after restart");
         page.close().await?;
         let requests = server.requests();
         for record in &requests {
@@ -448,9 +482,10 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
         let mut expected_paths = vec!["/menu"; 10];
         expected_paths.extend(["/stock?item=tea"; 4]);
         expected_paths.extend(["/menu/long", "/menu/menu.css", "/menu/menu.js", "/stock?item=tea", "/menu"]);
+        expected_paths.extend(["/history", "/menu", "/history"]);
         assert_eq!(paths, expected_paths);
-        reconnected.command("Browser.close", json::from_str("{}")?).await?;
-        reconnected.close(false).await;
-        browser.exited()
+        restored.command("Browser.close", json::from_str("{}")?).await?;
+        restored.close(false).await;
+        restarted.exited()
     })
 }

@@ -50,7 +50,7 @@ This is the single plan for this repository: all current and future work, and th
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
   blocks. The [native browser](development.md#native-browser) embeds
-  `97c213e`, including the shared shaping and raster libraries. Filtered
+  `06771e6`, including the shared shaping and raster libraries. Filtered
   page processes run classic scripts and render
   repeated frames. Loopback DevTools can drive independent tabs, load
   HTML data URLs, run main-world document scripts, return primitives
@@ -104,12 +104,11 @@ This is the single plan for this repository: all current and future work, and th
   Document scripts read and write the same jar through the browser.
   Selection uses the final document URL. Scripts cannot read or
   replace HttpOnly entries.
-  DevTools can edit first-party local storage across tabs. An explicit
-  [private profile](development.md#native-browser) preserves it on
-  restart. The browser can now answer typed storage operations during
-  an active script turn. Finish the JavaScript binding and check the
-  same store through a real page, DevTools and a restart. Session
-  storage remains open.
+  Page scripts and DevTools share first-party local storage across
+  tabs through the browser. An explicit
+  [private profile](development.md#native-browser) preserves committed
+  writes through restart and interruption. Named property access,
+  page storage events and session storage remain open.
   A private memory cache serves fresh GETs for documents, scripts,
   styles and XHR. It checks outgoing cookies and Vary, preserves
   response bodies and honors reload and DevTools cache controls.
@@ -119,9 +118,8 @@ This is the single plan for this repository: all current and future work, and th
   Full PNG captures use the measured document extent without changing
   the scroll position or the layout viewport. The inline line breaker
   now accounts for a single 1/64 CSS pixel of rounding at the edge.
-  Continue with structured script results,
-  page access to storage, isolated worlds, command-line bindings,
-  text-node quads and font fallback.
+  Continue with node identity for structural edits, isolated worlds,
+  command-line bindings, text-node quads and font fallback.
   The initial process tests do not complete the sandbox or its security
   review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
   completed the local menu journey in repeated release runs. It checked
@@ -136,6 +134,9 @@ This is the single plan for this repository: all current and future work, and th
   it and checks the response text in the live DOM at the same scroll
   position. Wheel round trips before and after the menu grows restore
   the button's viewport image without changing full-page captures.
+  Only successful orders increment the count in local storage. A
+  separate receipt page renders the same count and pixels after a
+  browser restart with the private profile.
   Scripts can cancel or reopen a stalled
   XHR without waiting for the old transfer to finish.
   In earlier measurements browser and page anonymous RSS totaled
@@ -146,8 +147,7 @@ This is the single plan for this repository: all current and future work, and th
   journey separate from conformance. The same journey with instrumented
   sessions stops at navigation. Loading Shadowdriver's generated
   `document_start.js` in the page shell first needs JavaScript `Set`.
-  The readiness probe also needs object results from
-  `Runtime.evaluate`. The SDK, render pool and Grab remain open.
+  The SDK, render pool and Grab remain open.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and

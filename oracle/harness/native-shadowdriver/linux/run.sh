@@ -47,6 +47,8 @@ grep -Fx 'crawler_captures_independent_pages_and_releases_them: test' "$stage/te
 cd "$probe"
 TMPDIR=$(dirname "$stage")
 export TMPDIR
-cleanup
-trap - EXIT HUP INT TERM
-exec timeout -k 5 90 unshare -Urnp --mount-proc --kill-child sh "$probe/loopback.sh" "$test_bin"
+export MANGANESE_TEST_PROFILE="$stage/profile"
+setsid timeout -k 5 90 unshare -Urnp --mount-proc --kill-child sh "$probe/loopback.sh" "$test_bin" &
+builder=$!
+wait "$builder"
+builder=

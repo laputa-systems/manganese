@@ -1,4 +1,6 @@
 mod cookies;
+mod storage;
+mod turn;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -23,6 +25,8 @@ impl Host for Resources<'_> {
     fn document_address(&self) -> Option<&str> { Some(self.address) }
 
     fn cookie_hooks(&self) -> Option<web_page::CookieHooks> { Some(cookies::HOOKS) }
+
+    fn storage_hooks(&self) -> Option<web_page::StorageHooks> { Some(storage::HOOKS) }
 
     fn load(&mut self, _: &str, reference: &str, destination: web_page::Destination)
         -> Result<web_page::Resource<Self::Bytes>, Error> {
@@ -68,7 +72,7 @@ fn failure(error: Error) -> Failure {
         Error::Unsupported(_) => Failure::Unsupported,
         Error::Unavailable(_) => Failure::Resource,
         Error::Interrupted => Failure::Interrupted,
-        Error::Failed(_) | Error::CookieHost => Failure::Internal,
+        Error::Failed(_) | Error::CookieHost | Error::StorageHost => Failure::Internal,
     }
 }
 
@@ -154,7 +158,7 @@ pub fn run() -> io::Result<()> {
         let id = request.id();
         if id.get() <= last { return Err(io::ErrorKind::InvalidData.into()); }
         last = id.get();
-        let _turn = cookies::Turn::begin(id)?;
+        let _turn = turn::Turn::begin(id)?;
         let reason = match request {
             ToPage::SetIdentity { identity, .. } => {
                 if let Some(page) = &mut page {
@@ -429,10 +433,11 @@ pub fn run() -> io::Result<()> {
                 } else {
                     evaluate(&cx, page, id, &source, matches!(request, ToPage::EvaluateByValue { .. }))
                 };
-                match page.cookie_error() {
-                    Some(web_page::CookieError::Limit) => Failure::Limit,
-                    Some(web_page::CookieError::Internal) => Failure::Internal,
-                    Some(web_page::CookieError::Denied) | None => match result {
+                match (page.cookie_error(), page.storage_error()) {
+                    (Some(web_page::CookieError::Internal), _) | (_, Some(web_page::StorageError::Internal)) => Failure::Internal,
+                    (Some(web_page::CookieError::Limit), _) | (_, Some(web_page::StorageError::Limit)) => Failure::Limit,
+                    (None | Some(web_page::CookieError::Denied),
+                        None | Some(web_page::StorageError::Denied | web_page::StorageError::Quota)) => match result {
                         Ok((message, bytes)) => {
                             packet::reply(&socket, &message, bytes.as_deref())?;
                             continue;
