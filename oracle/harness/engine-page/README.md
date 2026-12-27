@@ -476,6 +476,73 @@ and retain the origin boundary, sandbox and existing time, descriptor
 and attachment limits. Test hostile navigation, subframes, background
 buffers and repeated exhaustion before changing production defaults.
 
+## Paired web sample
+
+After the combined release build, install both verified WPT targets
+in [Vanadium](https://github.com/laputa-systems/vanadium/blob/c3bca06/docs/page-shell.md#grading-a-page).
+Set `VANADIUM` to that checkout and `CONTROL` to the static release
+from Manganese `3db923bc`. Run both on Threadripper.
+
+```sh
+candidate="$TMPDIR/engine-page/browser/x86_64-unknown-linux-musl/release/manganese"
+for browser in "$CONTROL" "$candidate"; do
+    agent-admit --memory-max 384M --pids-max 64 --wait 30m -- cpu-slot run --cpus 2 -- \
+        timeout -k 3 360 unshare -Urn python3 -B oracle/harness/engine-page/sample.py \
+        --engine "$VANADIUM" --browser "$browser"
+done
+```
+
+[sample.jaq](sample.jaq) chooses the first document with a required
+case in each area of `conformance/web.tsv`, in verified export order.
+[sample.py](sample.py) checks the pin, both target digests, and the
+document set. Two new browser processes use the same loopback server.
+They must agree on outcomes, all names and statuses in complete reports,
+and both frame hashes for each captured pair.
+
+Use the unmodified upstream testharness and the same report promise
+as the Hydrogen replay. A script reads the result in a later CDP
+turn. Allow two seconds for the promise after load. A missing,
+duplicate, extra or renamed case, including an observation, denies
+the entire report credit. Compare all case statuses, but count only
+the required names. For static pairs, compare PNG bytes from the same
+encoder at 800 by 600 after load. The sample lacks the oracle's
+two-animation-frame readiness check and decoded pixel comparison.
+Equal screenshots can share a defect. No sample alters the WPT targets,
+the protection list or area closure.
+
+| Pinned area sample | Embedded browser | Control |
+|---|---:|---:|
+| Scripted documents completed | 10/18 | 0/18 |
+| Required assertions passed | 113/134 | 0/134 |
+| CSS relations met | 7/12 | 1/12 |
+| CSS relations missed | 4 | 0 |
+| Unsupported documents or pairs | 0 | 29 |
+| Timed out | 4 | 0 |
+| Connection closed during navigation | 5 | 0 |
+
+All required names passed in the ten complete reports. They cover
+collections, events, lists, nodes, traversal, DOM parsing, editing,
+HTML DOM, tables and HTML parsing. Publishing MathML's user agent
+sheet before confinement turned a timeout on `Attr-prefix.html`
+into six passes. The remaining gaps separate into three groups.
+
+* Ranges and Shadow DOM timed out during navigation. Creating a
+  document in the Range case requested a new opaque origin's nonce
+  after confinement. Intersection and resize observers loaded but
+  their promises stayed pending.
+* Custom elements, abort, forms, selection and CSS backgrounds lost
+  the page connection. In the abort fixture the first child frame
+  needed entropy for an environment ID. The trace does not establish
+  a common cause for every disconnect.
+* CSS Box, Flexbox, Multicolumn and Position missed their relations.
+  Cascade, Color, Display, Grid, Sizing, Tables and Transforms met
+  theirs. Transforms required different images. Only Color matched
+  on the control.
+
+Use the per-area paths in the output to reproduce the individual
+observations. Keep this small comparison separate from the full
+[canary](../wpt/README.md#what-gates-the-native-build).
+
 The [pinned upstream license](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/LICENSE)
 is BSD-2-Clause. Keep Ladybird's notices, the facade's license file and
 all applicable dependency licenses with any redistributed artifacts.

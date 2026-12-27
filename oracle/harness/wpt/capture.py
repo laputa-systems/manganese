@@ -232,16 +232,18 @@ def results(report: object) -> Cases:
 
 
 class NavigationFailure(StrEnum):
-    # Page.navigate exposes web_protocol::Failure in CDP's errorText field.
     UNSUPPORTED = 'unsupported page feature'
+    TIMEOUT = 'timed out'
+    DISCONNECTED = 'unexpected end of file'
     FAILED = 'failed'
 
 
 class NavigationError(RuntimeError):
     def __init__(self, reply: dict[str, object]) -> None:
         super().__init__(f'could not navigate: {reply}')
+        self.reason = str(reply.get('errorText') or 'missing loader ID')
         try:
-            self.kind = NavigationFailure(reply.get('errorText'))
+            self.kind = NavigationFailure(self.reason)
         except ValueError:
             self.kind = NavigationFailure.FAILED
         self.cleanup_failed = False

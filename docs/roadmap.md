@@ -20,8 +20,10 @@ This is the single plan for this repository: all current and future work, and th
   embedded page processes used about 115 MiB of anonymous RSS against
   63 MiB for the debug control. The [release trial](../oracle/harness/engine-page/README.md#release-dependency-and-resource-checks)
   passed with 53 files and separate limits for address growth, each
-  renderer and the renderer pool. Compare the remaining work to ship
-  before selecting an engine.
+  renderer and the renderer pool. In a [sample](../oracle/harness/engine-page/README.md#paired-web-sample)
+  spanning 30 web areas the embedded browser passed 113 of 134
+  required scripted cases and met seven of twelve CSS relations.
+  Compare the remaining work to ship before selecting an engine.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -1058,8 +1060,16 @@ binaries and rejects the expected invalid one at validation. It rewrites
 owned code and prepares interpreter tables. Budget for that interface
 when comparing independent ports with a complete engine.
 
-Continue C with web results by capability and the cost of replacing
-the remaining upstream services and dependencies.
+In the [web sample](../oracle/harness/engine-page/README.md#paired-web-sample)
+two fresh processes agreed on every result. C returned ten complete
+reports from eighteen scripted documents. All 113 required names
+in those reports passed. Four other documents timed out. Four lost
+their connection. C met seven of twelve CSS relations, missed four
+and lost one connection. The control met one relation and reported
+the remaining 29 samples unsupported. This exercises CDP. It grants
+no new protected passes or completed areas.
+
+Compare the cost of replacing the remaining upstream services and dependencies.
 Record the first missing operation on each path. A screenshot from a
 second browser, an upstream JS shell score or a helper with direct
 network access cannot establish that the page boundary works.
