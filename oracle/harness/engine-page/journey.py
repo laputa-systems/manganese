@@ -41,6 +41,7 @@ class Case(StrEnum):
     TURNS = 'turns'
     GEOMETRY = 'geometry'
     SILENT = 'silent'
+    SOCKET = 'socket'
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
     RUNTIME = 'runtime'
@@ -127,6 +128,8 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                 content, body = 'text/plain', b'replaced'
             elif self.path == '/stock?item=coffee':
                 content, body = 'text/plain', b'reserved'
+            elif self.path == '/callback':
+                content, body = 'text/plain', b'ack'
             elif self.path == '/next':
                 if not release.wait(timeout=10):
                     self.send_error(504)
@@ -602,6 +605,31 @@ def incomplete(client: capture.Cdp) -> None:
         print('unsupported navigation and incomplete capture, live DOM and fresh page', flush=True)
 
 
+def socket_failure(client: capture.Cdp) -> None:
+    with application(ANSWER) as (menu, requests, _, _), capture.visit(client, menu) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('missing socket test document')
+        observed = text(client, page, """
+            let socketEvents = [];
+            let socket = new WebSocket('ws://' + location.host + '/test', 'order');
+            socket.onopen = () => socketEvents.push('open');
+            socket.onerror = () => socketEvents.push('error');
+            socket.onclose = e => {
+                socketEvents.push('close', e.code, e.wasClean, socket.readyState);
+                fetch('/callback');
+            };
+            String(socket.readyState)
+        """)
+        if observed != '0':
+            raise ValueError(f'unexpected initial socket state {observed}')
+        if requests.get(timeout=5)[0] != '/callback':
+            raise ValueError('expected only the callback request after the socket closed')
+        events = text(client, page, "socketEvents.join(',')")
+        if events != 'error,close,1006,false,3' or not requests.empty():
+            raise ValueError(f'unexpected socket events or network request: {events}')
+        print('socket failed asynchronously without a direct request', flush=True)
+
+
 def media_surface(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, _, _, _), capture.visit(client, menu) as page:
         source = """(() => {
@@ -787,7 +815,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
     parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media or unsupported navigation and capture')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media, socket refusal or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -831,6 +859,8 @@ def run(browser: Path, case: Case) -> None:
             abort_with_replacement(client)
             silent_abort(client)
             silent(client)
+        elif case is Case.SOCKET:
+            socket_failure(client)
         elif case is Case.MEDIA:
             media_surface(client)
         elif case is Case.INCOMPLETE:

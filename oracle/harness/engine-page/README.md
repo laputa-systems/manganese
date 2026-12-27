@@ -530,7 +530,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -563,7 +563,10 @@ for crate sources. The pinned nightly needs both
 `-Zchecksum-freshness` and `CARGO_BUILD_FINGERPRINT=content`. Build
 scripts also watch directory timestamps. Save the patched inputs
 before mounting the overlay and preserve timestamps only for trees
-that match byte for byte on the next run. Keep the generated Rust
+that match byte for byte on the next run. Compare LibWeb one
+subdirectory at a time so a loader edit leaves binding inputs intact.
+Stage the complete snapshot before moving the old one aside. A
+missing snapshot after interruption costs a rebuild. Keep the generated Rust
 bindings at a stable path and replace them on any content change.
 The unchanged donor build reused all 244 Rust artifacts. Content
 fingerprinting alone rebuilt 12, including LibWeb and its bindings.
@@ -638,6 +641,26 @@ on a secure loopback origin. It also checks the video element, play
 method, audio, media stream, Web Audio, Media Source and decoding
 capability bindings. This does not establish playback, recording,
 worker execution or hardware access.
+
+### Request clients
+
+The [static patch](request-client.patch) removes the page's clients
+for RequestServer. No server supplies a transferable response body,
+DNS reply or socket to this page. Manganese still supplies the
+response bytes to Fetch and XHR. The [link check](measure.sh) rejects
+any RequestServer object or LibRequests object other than Request.cpp.
+The latter contributes 5,136 text bytes. A transport handle still has
+to stop and release its lease on destruction, even though this host
+never hands it a donor request. Removing that last object failed to
+link the loader and the handle.
+
+The `socket` journey opens a WebSocket to a local listener. At
+`58f20740` the page disconnected. Now the script observes CONNECTING,
+then an error and an unclean close with code 1006 and state CLOSED.
+Only the HTTP callback from the close handler reaches the listener.
+This checks refusal and continued page service. WebSocket transport
+remains unsupported. Removing six native inputs reduced the static
+file by 613,144 bytes. The linked shell was byte-identical.
 
 ### Child navigation and CSS images
 
@@ -810,13 +833,13 @@ fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 166,559,680 byte static PIE,
-SHA-256 `2cf4b502eccf462e50c60545540f497250751a9327632bb11ce61dbaf56c8836`.
+On 2026-12-27 the build above produced a 165,946,536 byte static PIE,
+SHA-256 `2896ee14c44b6e140abe8e42553933979ac1f934a747113014c33d880f808e69`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
 * All ten facade checks and the missing-table control passed. The
-  browser passed all sixteen journey modes, including 19/19 local pages,
+  browser passed all seventeen journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build.
@@ -824,15 +847,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 103,324 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 127,098,880 bytes charged and the whole trial at
-  161,677,312. Neither limit recorded an event during either crawl.
+  page used 103,108 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 128,741,376 bytes charged and the whole trial at
+  163,291,136. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,740 KiB under
+  page or network worker. Network virtual size was 134,368 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -856,15 +879,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 728 contributed 6,940,269 bytes
-of text across 21 Ladybird components. Four additional facade objects
+Of 961 C++ inputs reported by Ninja, 722 contributed 6,687,782 bytes
+of text across 20 Ladybird components. Four additional facade objects
 contributed 54,631 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,507,584 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,502,780 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 365 | 3,753,308 |
+| LibWeb C++ | 365 | 3,712,749 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
@@ -872,7 +895,7 @@ contributed 54,631 bytes. Some of the largest inputs follow.
 | LibFetch C++ | 52 | 548,252 |
 | GNU C++ library | 88 | 402,401 |
 | AK C++ | 39 | 400,888 |
-| LibWebCommon C++ | 78 | 375,632 |
+| LibWebCommon C++ | 78 | 376,340 |
 | LibUnicode C++ | 29 | 350,916 |
 | Compositor C++ | 15 | 303,006 |
 | LibCore C++ | 31 | 240,677 |

@@ -1,0 +1,440 @@
+Copyright (c) 2018-2024, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2022, Dex♪ <dexes.ttp@gmail.com>
+Copyright (c) 2022-2023, Linus Groh <linusg@serenityos.org>
+Copyright (c) 2023, Luke Wilde <lukew@serenityos.org>
+Copyright (c) 2023, Sam Atkins <atkinssj@serenityos.org>
+Copyright (c) 2024, Jamie Mansfield <jmansfield@cadixdev.org>
+Copyright (c) 2025, Shannon Booth <shannon@serenityos.org>
+Copyright (c) 2025, Kenneth Myhra <kennethmyhra@serenityos.org>
+Copyright (c) 2021-2022, Dex♪ <dexes.ttp@gmail.com>
+Copyright (c) 2023, Kenneth Myhra <kennethmyhra@serenityos.org>
+Copyright (c) 2026-present, the Ladybird developers.
+Copyright (c) 2018-2020, Andreas Kling <andreas@ladybird.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Loader/ResourceLoader.cpp
++++ b/Libraries/LibWeb/Loader/ResourceLoader.cpp
+@@ -145,30 +145,14 @@
+     web_html_set_source_text_syntaxes(mode == NavigatorCompatibilityMode::Chrome);
+ }
+
+-void ResourceLoader::set_client(Optional<Utf16String> const& top_level_site, NonnullRefPtr<Requests::RequestClient> request_client)
++RefPtr<Requests::RequestClient> ResourceLoader::request_client_for(Optional<HTTP::NetworkIsolationKey> const&) const
+ {
+-    request_client->on_request_server_died = [this, top_level_site, disconnected_client = request_client->make_weak_ptr<Requests::RequestClient>()]() {
+-        auto& client = ensure_client_for(top_level_site);
+-        if (client.ptr() == disconnected_client.ptr())
+-            client = nullptr;
+-    };
+-    ensure_client_for(top_level_site) = move(request_client);
++    return nullptr;
+ }
+
+-RefPtr<Requests::RequestClient> ResourceLoader::request_client_for(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key) const
++RefPtr<Requests::RequestClient> ResourceLoader::request_client_for_top_level_site(Optional<Utf16String> const&) const
+ {
+-    if (!network_isolation_key.has_value())
+-        return m_request_client;
+-    return request_client_for_top_level_site(network_isolation_key->top_level_site);
+-}
+-
+-RefPtr<Requests::RequestClient> ResourceLoader::request_client_for_top_level_site(Optional<Utf16String> const& top_level_site) const
+-{
+-    if (top_level_site.has_value()) {
+-        if (auto it = m_site_request_clients.find(*top_level_site); it != m_site_request_clients.end())
+-            return it->value;
+-    }
+-    return m_request_client;
++    return nullptr;
+ }
+
+ RefPtr<Requests::RequestClient>& ResourceLoader::ensure_client_for(Optional<Utf16String> const& top_level_site)
+--- a/Libraries/LibWeb/Fetch/Fetching/AgentFetching.cpp
++++ b/Libraries/LibWeb/Fetch/Fetching/AgentFetching.cpp
+@@ -98,24 +98,6 @@
+     on_response_available.function()(response);
+ }
+
+-// The view of the body of response, for the document that loads it, which takes the channel the body's bytes arrive
+-// through.
+-static GC::Ptr<Infrastructure::Body> create_body_view(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Response& response)
+-{
+-    auto body = response.body();
+-    if (!body.has_value())
+-        return {};
+-
+-    auto stream = Streams::ReadableStream::create(settings_object);
+-    if (auto const* bytes = body->bytes().get_pointer<Core::ImmutableBytes>())
+-        return Infrastructure::Body::create_over_bytes(stream, *bytes);
+-
+-    auto channel = body->bytes().get<NonnullRefPtr<Engine::FetchByteChannel>>();
+-    auto length = body->length();
+-    response.set_body(Infrastructure::ResponseBody { Infrastructure::ResponseBody::ReadThroughStream {}, length });
+-    return create_body_from_channel(stream, nullptr, move(channel));
+-}
+-
+ using CreateBodyStreamSteps = Infrastructure::FetchController::CreateBodyStreamSteps;
+
+ static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::EnvironmentSettingsObject&, Infrastructure::Request&, Infrastructure::FetchAlgorithms const&, UseParallelQueue, CreateResponseBodyTransferLease, GC::Ptr<CreateBodyStreamSteps>);
+@@ -818,121 +800,9 @@
+     }
+ }
+
+-GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Response& response, Optional<Utf16String> const& request_server_top_level_site, Requests::RequestTransferLeaseKey transfer_lease, RefPtr<Infrastructure::FetchTimingInfo> timing_info, GC::Ref<GC::Function<void(Optional<StringView> error)>> on_network_settled, GC::Ptr<GC::Function<void(Engine::Event::TransportActivity::Activity)>> report_network_activity)
++GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(HTML::EnvironmentSettingsObject&, Infrastructure::Response&, Optional<Utf16String> const&, Requests::RequestTransferLeaseKey, RefPtr<Infrastructure::FetchTimingInfo>, GC::Ref<GC::Function<void(Optional<StringView> error)>>, GC::Ptr<GC::Function<void(Engine::Event::TransportActivity::Activity)>>)
+ {
+-    if (!ResourceLoader::is_initialized())
+-        return {};
+-
+-    // The UI process moved the response to the RequestServer of the given top-level site.
+-    auto request_client = ResourceLoader::the().request_client_for_top_level_site(request_server_top_level_site);
+-    if (!request_client)
+-        return {};
+-
+-    auto request = request_client->adopt_request(transfer_lease.source_client_id, transfer_lease.source_request_id, Requests::RequestClient::TransferLease::No);
+-    if (!request)
+-        return {};
+-
+-    HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+-
+-    // Every document reads the whole body of its navigation response, so holding that body back saves no memory. It
+-    // only makes the rest of the body wait until the document gets to read the start of it.
+-    static constexpr Engine::FetchByteChannel::Watermarks navigation_body_watermarks { .low = 4 * MiB, .high = 16 * MiB };
+-
+-    // No bytes are delivered until the document is created.
+-    auto body_pump = NetworkBodyPump::create(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held, navigation_body_watermarks);
+-    body_pump->set_response(response);
+-
+-    auto network_transport = Engine::NetworkTransportHandle::create(*request);
+-    body_pump->delivery_gate()->attach_transport(network_transport);
+-    auto& fetch_executor = *HTML::relevant_agent(settings_object).fetch_executor;
+-    network_transport->set_control_executor(fetch_executor);
+-    Engine::Command::NavigationBodyAdopted adopted { network_transport, body_pump->delivery_gate() };
+-    fetch_executor.post(move(adopted));
+-
+-    // The observer hears the body's end at most once. A stop the agent requests is reported in the call, unless the
+-    // body ended first.
+-    auto network_settled = GC::make_root(on_network_settled);
+-    network_transport->set_on_stop_requested([network_settled] {
+-        network_settled->function()("Transferred navigation response was stopped"sv);
+-    });
+-    auto weak_network_transport = network_transport->make_weak_ptr<Engine::NetworkTransportHandle>();
+-    auto take_stopped_report = [weak_network_transport]() -> Function<void()> {
+-        auto handle = weak_network_transport.strong_ref();
+-        if (!handle)
+-            return {};
+-        return handle->take_on_stop_requested();
+-    };
+-    network_transport->set_on_teardown([body_pump, take_stopped_report](Requests::Request::TeardownReason reason) {
+-        body_pump->handle_network_teardown(reason);
+-        auto report_stopped = take_stopped_report();
+-        // A body that moves to another owner is reported there.
+-        if (reason == Requests::Request::TeardownReason::Stopped && report_stopped)
+-            report_stopped();
+-    });
+-
+-    // Until a stop the agent requested reaches the request, the body takes none of its data, and ends as stopped if the
+-    // request finishes first.
+-    auto is_stop_requested = [weak_network_transport] {
+-        auto handle = weak_network_transport.strong_ref();
+-        return handle && handle->is_stop_requested();
+-    };
+-
+-    auto cross_origin_isolated_capability = settings_object.cross_origin_isolated_capability();
+-    // NB: The Hub gives DevTools' id for the request only to a response whose request DevTools shows, which another
+-    //     process than this one can display.
+-    auto devtools_report = GC::make_root(report_network_activity);
+-    auto reports_to_devtools = [devtools_report] { return static_cast<bool>(devtools_report); };
+-    request->set_unbuffered_request_callbacks(
+-        [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) { },
+-        [body_pump, is_stop_requested, devtools_report, reports_to_devtools](Requests::ResponseData data) {
+-            if (is_stop_requested())
+-                return;
+-            if (reports_to_devtools()) {
+-                auto const* file_backed_slice = data.file_backed_slice();
+-                auto bytes = file_backed_slice ? file_backed_slice->slice : MUST(Core::ImmutableBytes::copy(data.bytes()));
+-                devtools_report->function()(Engine::Event::TransportActivity::ResponseBodyBytes { move(bytes) });
+-            }
+-            body_pump->handle_network_data(move(data));
+-        },
+-        [body_pump](Core::ImmutableBytes data) {
+-            body_pump->set_cached_response_body(move(data));
+-        },
+-        [body_pump, timing_info, cross_origin_isolated_capability, network_settled, is_stop_requested, take_stopped_report, devtools_report, reports_to_devtools](u64 total_size, Requests::RequestTimingInfo const& request_timing_info, Optional<Requests::NetworkError> network_error) {
+-            // A stop requested after the body ended reports nothing.
+-            (void)take_stopped_report();
+-            if (is_stop_requested()) {
+-                body_pump->handle_network_teardown(Requests::Request::TeardownReason::Stopped);
+-                return;
+-            }
+-            if (reports_to_devtools()) {
+-                devtools_report->function()(Engine::Event::TransportActivity::RequestFinished {
+-                    .total_size = total_size,
+-                    .timing_info = request_timing_info,
+-                    .network_error = network_error,
+-                });
+-            }
+-            if (network_error.has_value()) {
+-                network_settled->function()("Transferred navigation response failed"sv);
+-                body_pump->handle_network_error("Transferred navigation response failed"sv);
+-            } else {
+-                // AD-HOC: Nothing reports timing for a navigation fetch, so record the network phases and end time
+-                //         here for the Document's navigation timing entry.
+-                if (timing_info) {
+-                    timing_info->update_final_timings(request_timing_info, cross_origin_isolated_capability);
+-                    timing_info->set_end_time(HighResolutionTime::unsafe_shared_current_time());
+-                }
+-                body_pump->handle_network_complete(request_timing_info.encoded_body_size);
+-                network_settled->function()({});
+-            }
+-        });
+-
+-    response.set_body(Infrastructure::ResponseBody { body_pump->channel(), {} });
+-    response.set_network_transport({
+-        .handle = move(network_transport),
+-        .body_delivery_gate = body_pump->delivery_gate(),
+-        .body_channel = body_pump->channel(),
+-    });
+-    return create_body_view(settings_object, response);
++    return {};
+ }
+
+ void clear_http_memory_cache()
+--- a/Libraries/LibWeb/WebSockets/WebSocket.cpp
++++ b/Libraries/LibWeb/WebSockets/WebSocket.cpp
+@@ -49,25 +49,15 @@
+     void establish(URL::URL const& url_record, Vector<Utf16String> protocols, HTML::EnvironmentSettingsObject& client);
+     void fail_to_connect();
+
+-    bool has_websocket() const { return m_websocket; }
+-    Requests::WebSocket& websocket() { return *m_websocket; }
+-
+-    void close(u16 code, ByteString reason)
+-    {
+-        m_close_requested = true;
+-        if (m_websocket)
+-            m_websocket->close(code, move(reason));
+-    }
++    void close() { m_close_requested = true; }
+
+ private:
+     virtual void visit_edges(Cell::Visitor&) override;
+-    virtual void finalize() override;
+
+     ErrorOr<void> establish_web_socket_connection(URL::URL const& url_record, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client);
+     ErrorOr<void> connect(NonnullRefPtr<Fetch::Infrastructure::Request> const&, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const&);
+
+     GC::Ref<GC::Cell> m_web_socket;
+-    RefPtr<Requests::WebSocket> m_websocket;
+     bool m_close_requested { false };
+ };
+
+@@ -123,29 +113,24 @@
+     connection_from_abi(connection).establish(url_record, move(protocols), *settings);
+ }
+
+-bool web_web_socket_has_connection(void* connection)
++bool web_web_socket_has_connection(void*)
+ {
+-    return connection_from_abi(connection).has_websocket();
++    return false;
+ }
+
+-size_t web_web_socket_subprotocol_in_use(void* connection)
++size_t web_web_socket_subprotocol_in_use(void*)
+ {
+-    auto subprotocol = connection_from_abi(connection).websocket().subprotocol_in_use();
+-    return Utf16String::from_utf8(StringView { subprotocol.bytes() }).into_raw();
++    return Utf16String {}.into_raw();
+ }
+
+-void web_web_socket_close(void* connection, u16 code, ReadonlyBytes reason)
++void web_web_socket_close(void* connection, u16, ReadonlyBytes)
+ {
+-    connection_from_abi(connection).close(code, ByteString { reason });
++    connection_from_abi(connection).close();
+ }
+
+-void web_web_socket_send(void* connection, ReadonlyBytes bytes, bool is_text)
++void web_web_socket_send(void* connection, ReadonlyBytes, bool)
+ {
+-    auto& websocket = connection_from_abi(connection).websocket();
+-    if (is_text)
+-        websocket.send(StringView { bytes });
+-    else
+-        websocket.send(bytes, false);
++    connection_from_abi(connection).fail_to_connect();
+ }
+
+ void WebSocketConnection::visit_edges(Cell::Visitor& visitor)
+@@ -154,23 +139,6 @@
+     visitor.visit(m_web_socket);
+ }
+
+-// https://html.spec.whatwg.org/multipage/server-sent-events.html#garbage-collection
+-void WebSocketConnection::finalize()
+-{
+-    Base::finalize();
+-
+-    // If a WebSocket object is garbage collected while its connection is still open, the user agent must start the
+-    // WebSocket closing handshake, with no status code for the Close message. [WSP]
+-    // NB: The WebSocket dies with this cell, so the state of the connection says whether it is still open.
+-    if (!m_websocket || m_close_requested)
+-        return;
+-    auto ready_state = m_websocket->ready_state();
+-    if (ready_state != Requests::WebSocket::ReadyState::Closing && ready_state != Requests::WebSocket::ReadyState::Closed) {
+-        // FIXME: LibProtocol does not yet support sending empty Close messages, so we use default values for now
+-        m_websocket->close(1000);
+-    }
+-}
+-
+ // https://websockets.spec.whatwg.org/#dom-websocket-websocket
+ void WebSocketConnection::establish(URL::URL const& url_record, Vector<Utf16String> protocols, HTML::EnvironmentSettingsObject& client)
+ {
+@@ -238,71 +206,14 @@
+     return {};
+ }
+
+-ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::Request> const& request, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const& loader_config)
++ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::Request> const&, Vector<Utf16String> const&, HTML::EnvironmentSettingsObject&, NonnullRefPtr<LoaderConfigSnapshot const> const&)
+ {
+     auto may_connect = web_web_socket_may_connect(m_web_socket.ptr());
+-    if (may_connect == MayConnect::ClosedBeforeConnecting)
++    if (m_close_requested || may_connect == MayConnect::ClosedBeforeConnecting)
+         return Error::from_string_literal("The WebSocket was closed before it connected");
+-
+-    // AD-HOC: Connect to the URL that the request was upgraded to, if any, with its scheme mapped back to "ws" or
+-    //         "wss".
+-    auto connection_url = request->current_url();
+-    connection_url.set_scheme(connection_url.scheme() == "http"sv ? "ws"sv : "wss"sv);
+-
+     if (may_connect == MayConnect::Disappeared)
+         return Error::from_string_literal("The document of the WebSocket was unloaded before it connected");
+-
+-    auto origin_string = client.origin().serialize().to_byte_string();
+-
+-    Vector<ByteString> protocol_byte_strings;
+-    for (auto const& protocol : protocols)
+-        TRY(protocol_byte_strings.try_append(protocol.to_utf8().to_byte_string()));
+-
+-    auto user_agent = Fetch::Infrastructure::default_user_agent_value(loader_config->config, request);
+-    request->header_list()->append({ "User-Agent"sv, user_agent.to_byte_string() });
+-
+-    if (ResourceLoader::proxy_autoconfig_url().has_value()) {
+-        dbgln("FIXME: Evaluate the PAC file to find the proxy for {}; failing the WebSocket connection", connection_url);
+-        return Error::from_string_literal("PAC proxy configurations are not supported");
+-    }
+-
+-    auto network_isolation_key = Fetch::Fetching::determine_the_network_partition_key(client);
+-    auto request_client = ResourceLoader::the().request_client_for(network_isolation_key);
+-
+-    // FIXME: We could put this request in a queue until the client connection is re-established.
+-    if (!request_client)
+-        return Error::from_string_literal("RequestServer is currently unavailable");
+-
+-    // NB: As for its requests, a worker's page has no top-level traversable or browser page ID.
+-    auto& page = client.page();
+-    auto originating_page_id = page.has_top_level_traversable() ? page.client().id().value() : 0;
+-
+-    // NB: The webRequest listeners of extensions see the connection as a request of the document that opens it.
+-    auto client_context = Fetch::Fetching::snapshot_client_context(client);
+-    auto document_id = client_context->document_id;
+-    m_websocket = request_client->websocket_connect(connection_url, move(network_isolation_key), origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true }, HTTP::Cookie::IncludeCredentials::Yes, "websocket"sv, client_context->content_blocker_source_url, document_id.map([](auto id) { return id.namespace_id; }), document_id.map([](auto id) { return id.local_id; }));
+-
+-    m_websocket->on_open = GC::weak_callback(*this, [](auto& self) {
+-        web_web_socket_on_open(self.m_web_socket.ptr());
+-    });
+-    m_websocket->on_message = GC::weak_callback(*this, [](auto& self, auto message) {
+-        web_web_socket_on_message(self.m_web_socket.ptr(), message.data, message.is_text);
+-    });
+-    m_websocket->on_message_bytes_transmitted = GC::weak_callback(*this, [](auto& self, u64 byte_count) {
+-        web_web_socket_on_message_bytes_transmitted(self.m_web_socket.ptr(), byte_count);
+-    });
+-    m_websocket->on_close = GC::weak_callback(*this, [](auto& self, auto code, auto reason, bool was_clean) {
+-        web_web_socket_on_close(self.m_web_socket.ptr(), code, Utf16String::from_utf8(StringView { reason.bytes() }).into_raw(), was_clean);
+-    });
+-    m_websocket->on_error = GC::weak_callback(*this, [](auto& self, auto) {
+-        web_web_socket_on_error(self.m_web_socket.ptr());
+-    });
+-    m_websocket->on_ready_state_change = GC::weak_callback(*this, [](auto& self) {
+-        if (self.m_websocket->ready_state() == Requests::WebSocket::ReadyState::Closing)
+-            web_web_socket_on_closing_handshake_started(self.m_web_socket.ptr());
+-    });
+-
+-    return {};
++    return Error::from_string_literal("RequestServer is currently unavailable");
+ }
+
+ void WebSocketConnection::fail_to_connect()
+--- a/Libraries/LibRequests/Request.cpp
++++ b/Libraries/LibRequests/Request.cpp
+@@ -75,26 +75,15 @@
+     return m_client->request_server_client_id();
+ }
+
+-bool Request::stop(StopReason reason)
++bool Request::stop(StopReason)
+ {
+     RefPtr keep_alive = *this;
+-
+-    // The client may already be gone if the RequestServer connection was lost while this request was in flight.
+-    auto client = m_client.strong_ref();
+-    auto had_active_request = client && client->stop_request({}, *this, reason);
+-    if (!had_active_request)
+-        release_transfer_lease();
+-    auto on_stop = move(m_on_stop);
++    release_transfer_lease();
+     auto teardown = move(on_teardown);
+-
+     tear_down();
+-
+-    if (had_active_request && on_stop)
+-        on_stop();
+     if (teardown)
+         teardown(TeardownReason::Stopped);
+-
+-    return had_active_request;
++    return false;
+ }
+
+ void Request::set_body_delivery_paused(bool paused)
+@@ -137,13 +126,7 @@
+
+ void Request::release_transfer_lease()
+ {
+-    if (!m_transfer_lease.has_value())
+-        return;
+-
+-    // Releasing the lease can unregister this request from its client, which may hold the last reference to it.
+-    NonnullRefPtr protector { *this };
+-    if (auto client = m_client.strong_ref())
+-        client->release_request_transfer_lease({}, *this, m_transfer_lease.release_value());
++    m_transfer_lease.clear();
+ }
+
+ bool Request::has_file_backed_response_body() const
+--- a/Libraries/LibWeb/WebRTC/HelperConnection.cpp
++++ b/Libraries/LibWeb/WebRTC/HelperConnection.cpp
+@@ -153,19 +153,10 @@
+     RustHostLookupReply* m_reply { nullptr };
+ };
+
+-void web_rtc_resolve_host_for_helper(RustHostLookupReply* rust_reply, ReadonlyBytes host)
++void web_rtc_resolve_host_for_helper(RustHostLookupReply* rust_reply, ReadonlyBytes)
+ {
+     HostLookupReply reply { rust_reply };
+-
+-    // NB: A lookup carries no site's state, so it goes to the RequestServer with no site.
+-    auto request_client = ResourceLoader::the().request_client_for_top_level_site({});
+-    if (!request_client) {
+-        reply.send({});
+-        return;
+-    }
+-    request_client->resolve_host(ByteString { StringView { host } }, Requests::RequestClient::HostCacheUse::Normal, [reply = move(reply)](Vector<ByteString> addresses, ByteString) mutable {
+-        reply.send(addresses);
+-    });
++    reply.send({});
+ }
+
+ }

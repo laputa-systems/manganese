@@ -141,24 +141,29 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Bindings/Rust/src/media_capture/media_devices.rs Libraries/LibWeb/MediaCapture/MediaDevices.cpp \
         Libraries/LibWasm/Engine/Cargo.toml Libraries/LibWasm/Engine/src/runtime/mod.rs \
         Libraries/LibWasm/Engine/src/runtime/jit.rs Libraries/LibWasm/Engine/src/runtime/suspension.rs \
+        Libraries/LibRequests/Request.cpp Libraries/LibWeb/Fetch/Fetching/AgentFetching.cpp \
+        Libraries/LibWeb/Loader/ResourceLoader.cpp Libraries/LibWeb/WebRTC/HelperConnection.cpp \
+        Libraries/LibWeb/WebSockets/WebSocket.cpp \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     if [ -d "$out/inputs" ]; then
-        for dir in "$root/AK" "$root/Meta" "$root/Services" "$root"/Libraries/*; do
+        for dir in "$root/AK" "$root/Meta" "$root/Services" "$root"/Libraries/* "$root"/Libraries/LibWeb/*; do
+            if [ "$dir" = "$root/Libraries/LibWeb" ]; then continue; fi
             previous="$out/inputs/${dir#"$root"/}"
             if [ -d "$previous" ] && diff -qr --no-dereference "$previous" "$dir" >/dev/null; then
                 cp -Rp "$previous" "${dir%/*}"
             fi
         done
-        mv "$out/inputs" "$wpt_stage/previous"
     fi
-    cp -Rp "$root" "$out/inputs"
+    cp -Rp "$root" "$wpt_stage/next"
+    if [ -d "$out/inputs" ]; then mv "$out/inputs" "$wpt_stage/previous"; fi
+    mv "$wpt_stage/next" "$out/inputs"
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python"
 else
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" cmake --build Build/release --target LibWeb --parallel "$CPU_SLOT_COUNT"
