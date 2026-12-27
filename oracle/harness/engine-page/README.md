@@ -855,9 +855,13 @@ The two captures must match equivalent CSS boxes and survive hiding
 and showing the element. Bad bytes, a MIME mismatch, a missing file
 and a PNG over 4 MiB must leave the DOM usable but refuse partial
 screenshots, even after removing the element. The server log must
-show no GET for an image on another origin. `--case incomplete`
+show no GET for an image on a second loopback port, then a successful
+GET when that port serves its own page. `--case incomplete`
 also checks a disallowed query with no image GET.
 
+The network tests send sealed replies through the worker socket. Both
+lengths at 4 MiB must pass. One extra byte in either the encoded length
+or the delivered body must fail before any image decoding.
 The packet tests require immutable attachments between processes.
 The decoder test checks that LibCore can update the renderer's private
 pixels in place. It cannot truncate or extend the file. Neither kind

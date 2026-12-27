@@ -69,14 +69,16 @@ mod tests {
     use super::*;
     use img_png::BitDepth;
 
-    fn private_pixels(fd: i32, size: usize) -> std::fs::File {
+    /// # Safety
+    /// Every nonnegative descriptor must be open and transferred to this call exactly once.
+    unsafe fn private_pixels(fd: i32, size: usize) -> std::fs::File {
         use rustix::fs::{SealFlags, fcntl_get_seals};
         use std::fs::File;
         use std::os::fd::FromRawFd;
         use std::os::unix::fs::FileExt;
 
         assert!(fd >= 0);
-        // SAFETY: Both test callers transfer one newly created descriptor on success.
+        // SAFETY: The caller relinquished the sole ownership of this nonnegative descriptor.
         let file = unsafe { File::from_raw_fd(fd) };
         let seals = fcntl_get_seals(&file).unwrap();
         assert!(seals.contains(SealFlags::SEAL | SealFlags::EXEC | SealFlags::GROW | SealFlags::SHRINK));
@@ -98,7 +100,9 @@ mod tests {
             unsafe { decode(bytes.as_ptr(), bytes.len(), width, height) }
         };
         let (mut w, mut h) = (0, 0);
-        let file = private_pixels(unpack(&input, &mut w, &mut h), 4);
+        let fd = unpack(&input, &mut w, &mut h);
+        // SAFETY: Successful decode returns an owned descriptor, transferred here once.
+        let file = unsafe { private_pixels(fd, 4) };
         assert_eq!((w, h), (1, 1));
         let mut data = [0; 4];
         file.read_exact_at(&mut data, 0).unwrap();

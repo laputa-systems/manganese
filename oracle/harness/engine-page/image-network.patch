@@ -64,6 +64,29 @@
 +        4 => Kind::Xhr,
 +        6 => Kind::Image,
          _ => return Err(invalid()),
+@@ -486,2 +487,22 @@
++    #[test]
++    fn image_reply_bounds_encoded_and_delivered_bytes_independently() {
++        let (a, b) = sockets();
++        let max = 4 << 20;
++        for (encoded, delivered, accepted) in [
++            (max, max, true),
++            (max + 1, 1, false),
++            (1, max + 1, false),
++        ] {
++            let mut data = Vec::new();
++            put(&mut data, b"HTTP/1.1 200 OK\0Content-Encoding: gzip\0Content-Type: image/png\0\0").unwrap();
++            put(&mut data, b"").unwrap();
++            data.extend_from_slice(&(encoded as u32).to_le_bytes());
++            data.resize(data.len() + delivered, 0xfa);
++            send(&a, Turn::FIRST, 4, &data).unwrap();
++            let result = response(&b, Turn::FIRST, Kind::Image, false);
++            assert_eq!(result.is_ok(), accepted, "encoded {encoded}, delivered {delivered}");
++        }
++    }
++
+     #[test]
+     fn response_lengths_must_match_the_delivered_representation() {
 --- a/crates/manganese/src/network/h2.rs
 +++ b/crates/manganese/src/network/h2.rs
 @@ -20,3 +20,3 @@

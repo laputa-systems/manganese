@@ -106,7 +106,9 @@ def striped_png(*, indexed: bool, oversized: bool = False) -> bytes:
 
 
 @contextmanager
-def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
+def application(
+    answer: str, *, image_origin: str | None = None,
+) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
     release = threading.Event()
     delivered = threading.Event()
@@ -136,9 +138,9 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                     <span id=words>one two three four</span><div id=anchor></div>"""
             elif self.path == '/frame':
                 content, body = 'text/html', b"<!doctype html><iframe srcdoc='example'></iframe>"
-            elif self.path == '/cross':
+            elif self.path == '/cross' and image_origin is not None:
                 content = 'text/html'
-                body = f'<!doctype html><img id=tile src="http://localhost:{server.server_port}/stripes.png">'.encode()
+                body = f'<!doctype html><img id=tile src="{image_origin}/stripes.png">'.encode()
             elif self.path in ('/bad', '/wrong-type', '/missing', '/large', '/stripes'):
                 content = 'text/html'
                 body = (f'<!doctype html><style>body{{margin:0}}img{{display:block}}</style>'
@@ -941,7 +943,10 @@ def painted_stripes(client: capture.Cdp, page: str) -> None:
 
 
 def network_png(client: capture.Cdp) -> None:
-    with application(ANSWER) as (menu, requests, _, _):
+    with (
+        application(ANSWER) as (other, peer, _, _),
+        application(ANSWER, image_origin=other.removesuffix('/menu')) as (menu, requests, _, _),
+    ):
         root = menu.removesuffix('/menu')
         for path in ['/bad', '/wrong-type', '/missing', '/large', '/cross', '/gone', '/stripes', '/pattern']:
             with capture.visit(client, root + path) as page:
@@ -961,8 +966,12 @@ def network_png(client: capture.Cdp) -> None:
                 require_incomplete(client, page)
                 text(client, page, "tile.remove();'removed'")
                 require_incomplete(client, page)
-        if not requests.empty():
+        if not requests.empty() or not peer.empty():
             raise ValueError('unexpected image request or refetch')
+        with capture.visit(client, other.removesuffix('/menu') + '/stripes') as page:
+            painted_stripes(client, page)
+        if [peer.get(timeout=2)[0] for _ in range(2)] != ['/stripes', '/stripes.png'] or not peer.empty():
+            raise ValueError('second origin must serve its own image exactly once')
         print('PNG and CSS background dimensions, repaint, colors, origin, size, type, status and corrupt input passed', flush=True)
 
 
