@@ -8,11 +8,13 @@ case "$#:${1-}" in
     0:) targets=web ;;
     1:--javascript) targets=js ;;
     1:--system-allocator) targets=system ;;
-    *) echo 'usage: ladybird.sh [--javascript | --system-allocator]' >&2; exit 2 ;;
+    1:--no-js-jit) targets=reduced ;;
+    *) echo 'usage: ladybird.sh [--javascript | --system-allocator | --no-js-jit]' >&2; exit 2 ;;
 esac
 machine=$(hostname)
 test "$machine" = threadripper || { echo 'Ladybird comparison builds require Threadripper' >&2; exit 2; }
-here=$(dirname "$0")
+script=$(realpath "$0")
+here=$(dirname "$script")
 . "$here/jobs.sh"
 pin=$(cat "$here/../ladybird.rev")
 export CMAKE_BUILD_PARALLEL_LEVEL="$CPU_SLOT_COUNT" CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
@@ -211,8 +213,23 @@ if(CMAKE_SOURCE_DIR STREQUAL "$ENV{LADYBIRD_SOURCE_DIR}")
 endif()
 CMAKE
 
+if [ "$targets" = reduced ]; then
+    js="$PWD/Libraries/LibJS/Rust/src"
+    for file in runtime/string_prototype.rs runtime/bound_function.rs interpreter/slow_paths/mod.rs; do
+        mkdir -p "$wpt_stage/${file%/*}"
+        cp "$js/$file" "$wpt_stage/$file"
+    done
+    patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$here/../../engine-closure/no-js-jit.patch"
+fi
+
 release() {
-    overlay --overlay-src "$PWD/Build/qt/root/usr" --overlay-src "$PWD/Build/media/root/usr" --ro-overlay /usr -- "$@"
+    set -- -- "$@"
+    if [ "$targets" = reduced ]; then
+        for file in runtime/string_prototype.rs runtime/bound_function.rs interpreter/slow_paths/mod.rs; do
+            set -- --ro-bind "$wpt_stage/$file" "$js/$file" "$@"
+        done
+    fi
+    overlay --overlay-src "$PWD/Build/qt/root/usr" --overlay-src "$PWD/Build/media/root/usr" --ro-overlay /usr "$@"
 }
 export CARGO_HOME="$PWD/Build/caches/cargo" PYTHONPYCACHEPREFIX="$PWD/Build/caches/pycache"
 mkdir -p "$CARGO_HOME"
@@ -226,8 +243,12 @@ bin="$HOME/.rustup/toolchains/$RUSTUP_TOOLCHAIN/bin"
 test -x "$bin/cargo" || { echo "missing Rust $RUSTUP_TOOLCHAIN" >&2; exit 1; }
 export PATH="$bin:$PATH"
 allocator=ON
-if [ "$targets" = system ]; then allocator=OFF; fi
-release cmake --preset Release -DENABLE_LADYBIRD_ALLOCATOR="$allocator" -DVCPKG_MANIFEST_INSTALL=OFF -DVCPKG_INSTALLED_DIR="$PWD/Build/release-deps" \
+jit=ON
+case "$targets" in
+    system) allocator=OFF ;;
+    reduced) jit=OFF ;;
+esac
+release cmake --preset Release -DENABLE_JS_JIT="$jit" -DENABLE_LADYBIRD_ALLOCATOR="$allocator" -DVCPKG_MANIFEST_INSTALL=OFF -DVCPKG_INSTALLED_DIR="$PWD/Build/release-deps" \
     -DVCPKG_TARGET_TRIPLET="$triplet" -DVCPKG_HOST_TRIPLET="$triplet" -DLADYBIRD_ENABLE_CCACHE=OFF \
     -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O2 -g0 -DNDEBUG" \
     -DCMAKE_C_FLAGS_RELEASE="-O2 -g0 -DNDEBUG" -URUST_TARGET_TRIPLE -DRUST_RUSTC="$bin/rustc" \
@@ -242,9 +263,10 @@ case "$targets" in
     js) set -- js test262-runner ;;
     system) set -- LibWeb copy_fonts_resources_to_build compositorservice \
         cargo/build/x86_64-unknown-linux-musl/release/libcompositor_core.a ;;
-    web) set -- test-web ;;
+    web|reduced) set -- test-web ;;
 esac
 release env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$target_include" cmake --build Build/release --target "$@" --parallel "$CPU_SLOT_COUNT"
+rg -Fxq "ENABLE_JS_JIT:BOOL=$jit" Build/release/CMakeCache.txt
 changes=$(git status --porcelain)
 test -z "$changes" || { echo 'the build changed the Ladybird sources' >&2; exit 1; }
 if [ "$targets" = system ]; then

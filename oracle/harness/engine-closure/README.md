@@ -137,4 +137,44 @@ This is a workload-specific reduction. It does not establish minimality,
 safe redistribution, a smaller compilation graph, fleet memory, speed,
 sandbox qualification, real media support or the page protocol. Other
 pages, fonts, optional drivers and dynamic loading paths may require
-omitted files. A source-level B fork and C integration remain separate.
+omitted files. The [embedded worker](../engine-page/README.md) runs a different workload.
+
+## Source reduction
+
+Rebuild a separate warm checkout at the same pin with the normal
+allocator and `ENABLE_JS_JIT=OFF`. This reconfigures its build directory.
+Use the same checkout for the subsequent inventory. Without the option,
+the script explicitly selects the normal JIT-enabled build.
+
+```sh
+agent-admit --memory-max 9G --wait 30m -- cpu-slot run --cpus 4 -- \
+    sh oracle/harness/wpt/linux/ladybird.sh --no-js-jit
+agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
+    python3 -B oracle/harness/engine-closure/run.py --ladybird "$LADYBIRD_ROOT"
+```
+
+The unmodified pin failed to compile without the JS compiler.
+[no-js-jit.patch](no-js-jit.patch) imports `Must` in both modes and
+gates a slow path re-export and three bound-function offsets on the
+JIT feature. The build mounts the three files read-only from a temporary
+directory. It leaves warnings fatal and the pinned Git tree unchanged.
+The [notice](../engine-js/LICENSE.ladybird) applies to the overlay.
+
+| Measurement | Original | Without JS JIT |
+|---|---:|---:|
+| LibWeb bytes | 94,100,944 | 90,946,800 |
+| Candidate pool bytes | 525,242,079 | 522,087,935 |
+| Reduced filesystem bytes | 449,872,447 | 446,718,303 |
+| LibWeb symbols containing `libjs_jit::` | 1,907 | 0 |
+| LibWeb symbols containing `libwasm_jit::` | 332 | 332 |
+
+Use `nm -C` on `Build/release/lib/liblagom-web.so`. The reduced
+SHA-256 was `6610dbf4bbb16e1a7c16a3bb2d48b0427d58911bd9c663b9c6d5002e713ae9f2`.
+Ninja's `test-web` inputs dropped the LibJS JIT archive and kept
+LibWasm's JIT. Both runs kept all five helpers. The smaller build
+passed the same 21 local checks through the isolated filesystem and
+direct launch, including 60 normal task exits on the latter. Removing
+the required WebView library still stopped the loader. The [interpreter
+comparison](../engine-js/README.md) also retained every passing case.
+Removing JS code generation alone saves 3,154,144 bytes. It leaves the
+service graph and the separate Wasm compiler in place.

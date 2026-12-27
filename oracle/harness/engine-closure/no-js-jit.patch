@@ -1,0 +1,33 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/runtime/string_prototype.rs
++++ b/runtime/string_prototype.rs
+@@ -23,5 +23,4 @@
+ use crate::runtime::array::Array;
+ use crate::runtime::common_property_names::NAMES;
+-#[cfg(feature = "jit")]
+ use crate::runtime::completion::Must;
+ use crate::runtime::completion::ThrowCompletionOr;
+--- a/interpreter/slow_paths/mod.rs
++++ b/interpreter/slow_paths/mod.rs
+@@ -40,5 +40,7 @@
+     get_super_constructor, new_class, new_function, new_function_wide, set_function_name, stack_overflow, super_call,
+-    super_call_with_argument_array, super_call_with_forwarded_arguments, super_call_with_spread_arguments,
++    super_call_with_forwarded_arguments, super_call_with_spread_arguments,
+     try_inline_call,
+ };
++#[cfg(feature = "jit")]
++pub(crate) use calls::super_call_with_argument_array;
+ pub(crate) use control::{
+--- a/runtime/bound_function.rs
++++ b/runtime/bound_function.rs
+@@ -94,4 +94,7 @@
+ impl BoundFunction {
++    #[cfg(feature = "jit")]
+     pub(crate) const TARGET_OFFSET: usize = core::mem::offset_of!(Self, bound_target_function);
++    #[cfg(feature = "jit")]
+     pub(crate) const THIS_OFFSET: usize = core::mem::offset_of!(Self, bound_this);
++    #[cfg(feature = "jit")]
+     pub(crate) const ARGUMENT_COUNT_OFFSET: usize = core::mem::offset_of!(Self, bound_arguments.count);

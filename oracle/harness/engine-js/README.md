@@ -9,8 +9,9 @@ the browser and Vanadium's protected pass ledger.
 | Vanadium 38344ee | 28,349 | 0 | 64,655 | 0 |
 | LibJS, 6 CPUs | 92,983 | 21 | 0 | 0 |
 | LibJS, 4 CPUs | 92,983 | 21 | 0 | 0 |
+| LibJS built without JS JIT, 4 CPUs | 92,983 | 21 | 0 | 0 |
 
-The two donor runs had identical nonpassing IDs, including mode.
+All three donor runs had identical nonpassing IDs, including mode.
 Every control pass survived. All 64,634 new passes came from cases
 the control reported unsupported. Nothing was skipped. These counts
 use the [pinned suite](https://github.com/laputa-systems/vanadium/blob/38344ee7a4f9f9d0e0f560370034852b2a95d6ea/conformance/suite.tsv)
@@ -90,6 +91,12 @@ out="$VANADIUM/.work/tmp"
 agent-admit --memory-max 256M --wait 30m -- cpu-slot run --cpus 1 -- \
     sh oracle/harness/engine-js/compare.sh "$out/control.log" "$out/donor.log" "$out/repeat.log"
 ```
+
+For the third result, use the [source reduction](../engine-closure/README.md#source-reduction)
+in a separate checkout in place of the Ladybird build above. Run
+`build.sh` and `check.sh`, then grade its shell as the repeat. The
+bridge uses the exact LibJS and AK inputs of `test-web` from Ninja.
+Cached archives for other feature sets can coexist in the same directory.
 
 [compare.sh](compare.sh) checks the pin-specific counts, rejects
 duplicate and missing nonpasses, compares both lists and checks for

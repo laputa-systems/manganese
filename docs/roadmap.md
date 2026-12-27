@@ -8,8 +8,8 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[E1 engine selection](#engine-selection) is in progress, before H4.**
   The [LibJS interpreter](../oracle/harness/engine-js/README.md) passed
-  92983 of 93004 cases twice through Vanadium's grader. All 28349
-  control passes survived. Keep the current browser usable and defer
+  92983 of 93004 cases twice through Vanadium's grader and again
+  with the JS JIT compiled out. All 28349 control passes survived. Keep the current browser usable and defer
   broader JavaScript dispatch. The [embedded page](../oracle/harness/engine-page/README.md)
   now navigates through the browser, responds to a trusted click,
   makes an asynchronous request and returns new pixels through CDP.
@@ -975,7 +975,7 @@ Keep the existing browser usable throughout. Experiments belong under
 |---|---|
 | Control | Manganese `3db923bc` with Vanadium `5db8c4a1`. The static release is 31929432 bytes. Debug and release each passed 165 browser tests. The release passed 17 of 19 local pages and the ten-tab crawler. |
 | A. Upstream | The [pinned test-web build](../oracle/harness/wpt/README.md) runs the local pages on Threadripper's musl host. Its matching js and test262-runner built. The [LibJS comparison](../oracle/harness/engine-js/README.md) leaves 14 DataView cases with different expectations from the current draft and seven text import cases. Keep all 21 in the denominator. |
-| B. Reduced fork | The [packaging experiment](../oracle/harness/engine-closure/README.md) kept all 21 checks with 449872447 regular file bytes, down from 525242079. It removed eight helpers. Direct launch without the zygote closed all 60 traced tasks in two runs. Source reduction and consumer behavior remain open. |
+| B. Reduced fork | The [packaging experiment](../oracle/harness/engine-closure/README.md) kept all 21 checks with 449872447 regular file bytes, down from 525242079. It removed eight helpers. Direct launch without the zygote closed all 60 traced tasks in two runs. Building without the JS JIT kept all 21 checks and the same test262 result. It reduced the packaged test runtime by 3154144 bytes to 446718303. The Wasm JIT and five services remain. Browser integration is untested on this build. |
 | C. Embedded engine | Keep LibWeb, LibJS, LibGC and LibWasm together behind Vanadium's page protocol. Use Manganese for process launch, origin checks, network, storage, CDP and shutdown. Prove what can be embedded before committing to a fork. |
 
 The [C trial](../oracle/harness/engine-page/README.md) at Vanadium

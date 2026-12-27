@@ -18,12 +18,18 @@ export RUSTUP_TOOLCHAIN="$channel-x86_64-unknown-linux-musl"
 build="$root/Build/release"
 web="$build/cargo/libweb_bindings_rust"
 deps="$web/x86_64-unknown-linux-musl/release/deps"
-set -- "$deps"/liblibjs_rust-*.rlib "$deps"/libak-*.rlib
-test "$#" = 2 && test -f "$1" && test -f "$2" || { echo 'expected one LibJS and AK build from test-web' >&2; exit 1; }
+inputs=$("$root/Build/ninja/usr/lib/ninja-build/bin/ninja" -C "$build" -t inputs test-web)
+library() {
+    relative=$(printf '%s\n' "$inputs" | rg "^cargo/libweb_bindings_rust/x86_64-unknown-linux-musl/release/deps/lib$1-[0-9a-f]+\\.rlib$")
+    test -f "$build/$relative" || { echo "expected one $1 library from test-web" >&2; return 1; }
+    printf '%s\n' "$build/$relative"
+}
+libjs=$(library libjs_rust)
+ak=$(library ak)
 
 kache "$HOME/.rustup/toolchains/$RUSTUP_TOOLCHAIN/bin/rustc" --crate-name engine_js --edition=2024 \
     -C panic=abort -C opt-level=2 -C target-feature=-crt-static -C linker=clang -C link-arg=-fuse-ld=lld \
-    -L dependency="$deps" -L dependency="$web/release/deps" -L native="$build/lib" --extern libjs_rust="$1" --extern ak="$2" \
+    -L dependency="$deps" -L dependency="$web/release/deps" -L native="$build/lib" --extern libjs_rust="$libjs" --extern ak="$ak" \
     -llagom-gc -llagom-unicode -llagom-ak \
     -C "link-arg=-Wl,-rpath,$build/lib:$root/Build/release-deps/x64-linux-dynamic/lib" \
     -o "$TMPDIR/engine-js" "$here/main.rs"
