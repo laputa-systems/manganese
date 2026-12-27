@@ -37,6 +37,19 @@ def interrupt_probe() -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_wasm_artifacts(self):
+        engine = 'libwasm_engine'
+        jit = 'libwasm_jit'
+        for names, accepted in [([], False), ([engine], True), ([jit], False), ([engine, jit], False)]:
+            with self.subTest(names=names):
+                artifacts = [{'reason': 'compiler-artifact', 'target': {'name': name}} for name in names]
+                artifacts.append({'reason': 'build-finished', 'success': True})
+                result = subprocess.run(['jaq', '-ne', '-f', HERE / 'interpreter.jaq'],
+                                        input='\n'.join(map(json.dumps, artifacts)), text=True,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout), accepted)
+
     def test_static_link_inputs(self):
         rows = """               VMA       Size Align Out     In      Symbol
              0x100         12     4         /build/libweb-probe.a(probe.o):(.text.startup)
@@ -49,6 +62,7 @@ class SampleTests(unittest.TestCase):
              0x1a0          7     1         /lib/libsample.rlib(sample.0.rcgu.o):(.text)
              0x1b0          0     1         /lib/empty.cpp.o:(.text)
              0x1c0         27     1         /lib/data.cpp.o:(.rodata)
+             0x1e0         34     4         /build/Libraries/LibRequests/CMakeFiles/LibRequests.dir/Request.cpp.o:(.text.stop)
 """
         def measure(data):
             return subprocess.run(['sh', HERE / 'measure.sh', '-'], input=data, text=True, capture_output=True, timeout=5)
@@ -59,6 +73,7 @@ class SampleTests(unittest.TestCase):
         self.assertCountEqual(result.stdout.splitlines(), [
             'input\tobjects\ttext_bytes', 'libweb-probe.a\t2\t28', 'cpp/LibGC\t1\t48',
             'liblibweb_bindings_rust.a\t2\t28', 'liblibgc_rust.a\t1\t15', 'libsample.rlib\t1\t7',
+            'cpp/LibRequests\t1\t34',
         ])
         for old, new in [('VMA', 'Addr'), ('14     4', '0xe    4'), ('Heap.cpp.o:', 'Heap.o:'),
                          ('libwasm_engine-abc', 'libother-abc'), ('libgc_rust-456', 'libother-456'), ('libjs_rust-123', 'libother-123')]:

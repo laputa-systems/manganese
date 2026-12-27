@@ -34,8 +34,7 @@ CARGO_BUILD_FINGERPRINT=content cargo build -Zchecksum-freshness --release --lib
     -p libxml_rust -p libweb_bindings_rust \
     --features=allocator,libhttp_rust/cpp,libfetch_rust/cpp,libipc_rust/cpp_transport,libunicode_rust/idna >"$stage/artifacts"
 
-jaq -ne '[inputs | select(.reason == "compiler-artifact") | .target.name] |
-    index("libwasm_engine") != null and index("libwasm_jit") == null' "$stage/artifacts" >/dev/null || {
+jaq -ne -f "$patches/interpreter.jaq" "$stage/artifacts" >/dev/null || {
     echo 'expected only the Wasm interpreter' >&2
     exit 1
 }

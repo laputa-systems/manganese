@@ -628,11 +628,22 @@ def socket_failure(client: capture.Cdp) -> None:
         observed = text(client, page, """
             let socketEvents = [];
             let socket = new WebSocket('ws://' + location.host + '/test', 'order');
+            try { socket.send('connecting') } catch (error) { socketEvents.push(error.name); }
             socket.onopen = () => socketEvents.push('open');
             socket.onerror = () => socketEvents.push('error');
             socket.onclose = e => {
                 socketEvents.push('close', e.code, e.wasClean, socket.readyState);
-                fetch('/callback');
+                socket.send('closed');
+                socket.close();
+                let other = new WebSocket('ws://' + location.host + '/other');
+                other.onerror = () => socketEvents.push('error');
+                other.onclose = event => {
+                    socketEvents.push('close', event.code, event.wasClean, other.readyState);
+                    fetch('/callback');
+                };
+                other.close();
+                socketEvents.push(other.readyState);
+                other.send('closing');
             };
             String(socket.readyState)
         """)
@@ -641,7 +652,7 @@ def socket_failure(client: capture.Cdp) -> None:
         if requests.get(timeout=5)[0] != '/callback':
             raise ValueError('expected only the callback request after the socket closed')
         events = text(client, page, "socketEvents.join(',')")
-        if events != 'error,close,1006,false,3' or not requests.empty():
+        if events != 'InvalidStateError,error,close,1006,false,3,2,error,close,1006,false,3' or not requests.empty():
             raise ValueError(f'unexpected socket events or network request: {events}')
         print('socket failed asynchronously without a direct request', flush=True)
 

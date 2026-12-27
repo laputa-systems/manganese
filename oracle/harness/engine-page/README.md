@@ -613,6 +613,12 @@ the Cargo build. Even with compilation requested in the environment,
 91 upstream checks passed in debug and release. The browser still
 rejects requests for executable mappings.
 
+[Replay](replay.sh) checks [Cargo's artifact list](interpreter.jaq)
+and the linked objects separately. `make check` exercises both
+checks with accepted and forbidden inputs. Run the [standalone
+suite](../engine-wasm/interpreter.sh) separately to check dependency
+features and lockfile provenance in the isolated Wasm workspace.
+
 ### Camera and WebRTC clients
 
 [The static overlay](capture-clients.patch) uses Ladybird's `Nobody`
@@ -658,7 +664,10 @@ link the loader and the handle.
 The `socket` journey opens a WebSocket to a local listener. At
 `58f20740` the page disconnected. Now the script observes CONNECTING,
 then an error and an unclean close with code 1006 and state CLOSED.
-Only the HTTP callback from the close handler reaches the listener.
+Sending while connecting throws InvalidStateError. Sending after
+close or while a second socket is closing sends no bytes. Closing
+the second socket immediately produces just one error and close for
+that socket. Only the final HTTP callback reaches the listener.
 This checks refusal and continued page service. WebSocket transport
 remains unsupported. Removing six native inputs reduced the static
 file by 613,144 bytes. The linked shell was byte-identical.
