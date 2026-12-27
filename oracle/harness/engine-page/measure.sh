@@ -2,8 +2,14 @@
 # mold reports decimal input sizes and a section suffix after each object.
 set -eu
 LC_ALL=C awk '
-    NR == 1 { header = ($1 == "VMA" && $2 == "Size" && $5 == "In") }
-    $1 ~ /^0x[0-9a-f]+$/ && $2 ~ /^[0-9]+$/ && $4 ~ /:\(\.text([.)]|$)/ && $2 > 0 {
+    NR == 1 { header = (NF == 6 && $1 == "VMA" && $2 == "Size" && $3 == "Align" && $4 == "Out" && $5 == "In" && $6 == "Symbol") }
+    /:\(\.text/ {
+        if (NF != 4 || $1 !~ /^0x[0-9a-f]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^.+:\(\.text(\..+)?\)$/) {
+            print "invalid mold text input at line " NR > "/dev/stderr"
+            bad=1
+            exit 1
+        }
+        if ($2 == 0) next
         file=$4
         sub(/:\(.*/, "", file)
         kind=file
@@ -25,7 +31,7 @@ LC_ALL=C awk '
         }
         if (file ~ /\(libjs_rust-[0-9a-f]+[.]/) js=1
         if (file ~ /\(libgc_rust-[0-9a-f]+[.]/) gc=1
-        if (file ~ /libjs_jit|libjs_engine-|libjs_heap-|libweb_font-|libfont_match-|libfontconfig[.]a|libvulkan[.]a/) bad=1
+        if (file ~ /libjs_jit|libjs_engine[.-]|libjs_heap[.-]|libweb_font[.-]|libfont_match[.-]|libfontconfig[.]a|libvulkan[.]a/) bad=1
         if (file ~ /\(libwasm_jit-[0-9a-f]+[.]/) wasm+=$2
         if (!seen[kind,file]++) count[kind]++
         bytes[kind]+=$2

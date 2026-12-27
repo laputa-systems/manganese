@@ -1,7 +1,6 @@
 """Compare the first required test in each pinned web area through browser CDP."""
 import argparse
 from collections import Counter
-from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 import hashlib
@@ -174,7 +173,7 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
     revision = hashlib.sha256(b''.join(path.read_bytes() for path in modules)).hexdigest()[:12]
     parser.add_argument('-v', '--version', action='version',
                         version=f'%(prog)s 1 (source sha256 {revision})' + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
-    parser.add_argument('--pool', action='store_true', help='delegate the private 384 MiB agent-admit leaf for page workers')
+    renderer_pool.add_limits(parser)
     parser.add_argument('--engine', action='append', type=Path, required=True, help='Vanadium checkout (required once)')
     parser.add_argument('--browser', action='append', type=Path, required=True, help='browser executable to test (required once)')
     if not sys.argv[1:]:
@@ -217,7 +216,7 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
                 print(area, item.path, result.outcome, score, result.details, result.fingerprint, sep='\t', flush=True)
         return rows
 
-    with (renderer_pool.delegated() if args.pool else nullcontext()), capture.serve(tree) as origin:
+    with renderer_pool.budget(args.limits), capture.serve(tree) as origin:
         first = trial(origin)
         second = trial(origin)
     if mixed := [area for area in plans if first[area] != second[area]]:

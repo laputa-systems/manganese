@@ -33,15 +33,17 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  168,287,104 byte file with embedded fonts. It passed seven browser
-  journeys, the ten-tab crawler, both pressure controls and teardown
-  during a pending request. The pool peaked at 125,661,184 charged
-  bytes during the crawl. Both profiles matched the earlier sample
-  totals. The link still needs 737 Ladybird C++ objects, four facade
-  objects and native libraries beyond the shipping allowance.
-  Keep it experimental. Next, qualify synchronous rendering and timer
-  delivery, replace the first unused services and measure the change.
-  Review the selected heap and host interface independently before H5.
+  167,510,504 byte file with embedded fonts. All nine browser journeys,
+  the ten-tab crawler, both pressure controls and teardown during a
+  pending request passed. The pool peaked at 124,358,656 charged
+  bytes during the crawl. With synchronous rendering and active
+  page timers both profiles passed 127 of 134 scripted assertions
+  and seven of twelve CSS relations. DevTools queries still drive
+  the callback test. The link still needs 737 Ladybird C++ objects,
+  four facade objects and native libraries beyond the shipping allowance.
+  Keep it experimental. Next, verify collection across host calls,
+  deliver pending work during client silence and remove the first
+  unused services. Review the heap and host independently before H5.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor needs its own collector review. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 

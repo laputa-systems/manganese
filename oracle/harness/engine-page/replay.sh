@@ -126,11 +126,18 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root/$js" -p1 <"$patches/../engine-closure/no-js-jit.patch"
     for file in Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
         Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
-        Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp; do
+        Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
+        AK/Rust/src/lib.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
+        Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
+        Libraries/LibWeb/Rust/src/css/style/random_bases.rs Libraries/LibWasm/Engine/src/runtime/memory.rs \
+        Libraries/LibWeb/HTML/LocalNavigable.cpp Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp \
+        Libraries/LibWeb/Rust/src/stage_thread.rs Libraries/LibWeb/Rust/src/layout/host_tables.rs \
+        Libraries/LibWeb/Rust/src/render_state.rs Libraries/LibWeb/Rust/src/render_state/document_host.rs \
+        Libraries/LibCore/EventLoopImplementationUnix.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
-    for change in embedded-fonts page-tables skia-cpu; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python"

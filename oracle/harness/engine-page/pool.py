@@ -1,4 +1,5 @@
 """Check the experimental renderer pool with the real crawler and an isolated allocation failure."""
+from enum import StrEnum
 import os
 from pathlib import Path
 from queue import Empty
@@ -19,6 +20,11 @@ from crawler import SCRATCH, WPT
 
 POOLED = SCRATCH / 'engine-page/pooled/x86_64-unknown-linux-musl/release/manganese'
 EMBEDDED = SCRATCH / 'engine-static/page/manganese'
+
+
+class Linkage(StrEnum):
+    SHARED = 'shared'
+    STATIC = 'static'
 
 
 def address_space(proc: Path) -> tuple[int, int]:
@@ -220,15 +226,15 @@ def standalone(pages: Path, executable: Path) -> list[str]:
 
 def main() -> None:
     parser = crawler.options(__doc__, 'Use cpu-slot outside a 384 MiB agent-admit leaf. Build with host.sh --pool '
-                             'or use --static after replay.sh --static.', Path(__file__), Path(journey.__file__), Path(renderer_pool.__file__),
+                             'or use --linkage static after replay.sh --static.', Path(__file__), Path(journey.__file__), Path(renderer_pool.__file__),
                              WPT / 'local.py', journey.capture.ROOT / 'oracle/launch/cdp.py')
-    parser.add_argument('--static', action='store_true',
-                        help='run the single executable, with no runtime files for the crawler')
+    parser.add_argument('--linkage', type=Linkage, choices=Linkage, default=Linkage.SHARED,
+                        help='run the shared build (default) or the static browser and crawler without runtime files')
     args = crawler.parse(parser)
-    host = EMBEDDED if args.static else POOLED
+    host = EMBEDDED if args.linkage is Linkage.STATIC else POOLED
     with delegated() as pages, tempfile.TemporaryDirectory(dir=SCRATCH) as profile:
         env = dict(os.environ, MANGANESE=str(host), MANGANESE_TEST_PROFILE=profile)
-        command = standalone(pages, args.crawler) if args.static else [args.crawler, *crawler.ARGS]
+        command = standalone(pages, args.crawler) if args.linkage is Linkage.STATIC else [args.crawler, *crawler.ARGS]
         with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True) as process:
             try:

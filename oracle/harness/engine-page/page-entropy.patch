@@ -1,0 +1,105 @@
+Copyright (c) 2021, Idan Horowitz <idan.horowitz@serenityos.org>
+Copyright (c) 2021, the SerenityOS developers.
+Copyright (c) 2022, stelar7 <dudedbz@gmail.com>
+Copyright (c) 2024-present, the Ladybird developers.
+Copyright (c) 2025-2026, Colleirose <criticskate@pm.me>
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/AK/Rust/src/lib.rs
++++ b/AK/Rust/src/lib.rs
+@@ -6,6 +6,17 @@
+
+ //! Rust views of shared AK data structures.
+
++pub fn page_random_bytes(output: &mut [u8]) {
++    unsafe extern "C" {
++        fn manganese_page_random_word() -> u64;
++    }
++    for chunk in output.chunks_mut(8) {
++        // SAFETY: the host installs the process seed before initializing the engine.
++        let word = unsafe { manganese_page_random_word() }.to_ne_bytes();
++        chunk.copy_from_slice(&word[..chunk.len()]);
++    }
++}
++
+ pub mod character_types;
+ mod column;
+ pub mod error;
+--- a/AK/Random.cpp
++++ b/AK/Random.cpp
+@@ -88,6 +88,8 @@
+     return random_value % max_bounds;
+ }
+
++extern "C" u64 manganese_page_random_word();
++
+ // https://w3c.github.io/webcrypto/#dfn-generate-a-random-uuid
+ String generate_random_uuid()
+ {
+@@ -95,7 +97,8 @@
+     Array<u8, 16> bytes;
+
+     // 2. Fill bytes with cryptographically secure random bytes.
+-    fill_with_random(bytes.span());
++    u64 words[2] { manganese_page_random_word(), manganese_page_random_word() };
++    __builtin_memcpy(bytes.data(), words, sizeof(words));
+
+     return generate_uuid_from_bytes(bytes);
+ }
+--- a/Libraries/LibURL/Rust/src/origin.rs
++++ b/Libraries/LibURL/Rust/src/origin.rs
+@@ -102,7 +102,7 @@
+ impl Origin {
+     pub fn new_opaque(kind: OpaqueOriginKind) -> Self {
+         let mut nonce = Nonce::default();
+-        getrandom::fill(&mut nonce).expect("the platform CSPRNG fills buffers");
++        ak::page_random_bytes(&mut nonce);
+         Self::Opaque {
+             nonce,
+             kind,
+--- a/Libraries/LibJS/Rust/src/random.rs
++++ b/Libraries/LibJS/Rust/src/random.rs
+@@ -9,7 +9,7 @@
+
+ /// AK's csprng(): fills `buffer` from the best CSPRNG of the platform.
+ fn csprng(buffer: &mut [u8]) {
+-    getrandom::fill(buffer).expect("the platform CSPRNG fills buffers");
++    ak::page_random_bytes(buffer);
+ }
+
+ /// AK::get_random<u64>().
+--- a/Libraries/LibWeb/Rust/src/crypto/crypto.rs
++++ b/Libraries/LibWeb/Rust/src/crypto/crypto.rs
+@@ -14,7 +14,7 @@
+     let mut bytes = [0u8; 16];
+
+     // 2. Fill bytes with cryptographically secure random bytes.
+-    getrandom::fill(&mut bytes).expect("the platform CSPRNG fills buffers");
++    ak::page_random_bytes(&mut bytes);
+
+     // 3. Set the 4 most significant bits of bytes[6], which represent the UUID version, to 0100.
+     bytes[6] = (bytes[6] & 0x0f) | 0x40;
+--- a/Libraries/LibWeb/Rust/src/css/style/random_bases.rs
++++ b/Libraries/LibWeb/Rust/src/css/style/random_bases.rs
+@@ -46,7 +46,7 @@
+ impl Default for RandomSource {
+     fn default() -> Self {
+         let mut seed = [0u8; 8];
+-        getrandom::fill(&mut seed).expect("the platform CSPRNG fills buffers");
++        ak::page_random_bytes(&mut seed);
+         Self {
+             state: u64::from_ne_bytes(seed),
+         }
+--- a/Libraries/LibWasm/Engine/src/runtime/memory.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/memory.rs
+@@ -212,7 +212,7 @@
+         // NB: An id that a message carries must not be guessable, as a message can come from another process.
+         let random_id = || {
+             let mut bytes = [0u8; 8];
+-            getrandom::fill(&mut bytes).expect("the platform CSPRNG fills buffers");
++            ak::page_random_bytes(&mut bytes);
+             u64::from_ne_bytes(bytes)
+         };
+         let mut id = random_id();

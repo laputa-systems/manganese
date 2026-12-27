@@ -1,0 +1,114 @@
+Copyright (c) 2022-2024, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2023-2025, Aliaksandr Kalenik <kalenik.aliaksandr@gmail.com>
+Copyright (c) 2025, Luke Wilde <luke@ladybird.org>
+Copyright (c) 2021, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2022, the SerenityOS developers.
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/HTML/LocalNavigable.cpp
++++ b/Libraries/LibWeb/HTML/LocalNavigable.cpp
+@@ -4194,13 +4194,15 @@
+ // them.
+ void LocalNavigable::arm_clock_lane(TickNow tick_now)
+ {
++    if (!has_compositor_context())
++        return;
+     // A test injects its ticks itself. The lanes of a same-process iframe's document still hear of the pointer moves the
+     // lane of the document around it hands them, which wait for a tick the test injects.
+     bool const manual = Compositor::RenderClock::the().is_manual_for_testing();
+     if (manual && is_local_root())
+         return;
+     auto document = active_document();
+-    if (!document || !has_compositor_context())
++    if (!document)
+         return;
+     auto* arena = document->layout_node_arena_if_created();
+     if (!arena)
+--- a/Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp
++++ b/Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp
+@@ -1133,6 +1133,7 @@
+ // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+ void EventLoop::update_the_rendering()
+ {
++    TemporaryChange synchronous_rendering_update { m_running_synchronous_rendering_update, true };
+     VERIFY(!m_running_rendering_task);
+     m_running_rendering_task = true;
+     for (auto const& page : pages_of_local_roots())
+--- a/Libraries/LibWeb/Rust/src/stage_thread.rs
++++ b/Libraries/LibWeb/Rust/src/stage_thread.rs
+@@ -931,6 +931,10 @@
+
+ static RENDER_THREAD: OnceLock<StageThread> = OnceLock::new();
+
++pub(crate) fn is_render_thread() -> bool {
++    RENDER_THREAD.get().is_some_and(StageThread::is_current)
++}
++
+ /// The Render thread, which runs the jobs on every document's render state that the host does not run itself.
+ pub(crate) fn render_thread() -> &'static StageThread {
+     RENDER_THREAD.get_or_init(|| {
+--- a/Libraries/LibWeb/Rust/src/layout/host_tables.rs
++++ b/Libraries/LibWeb/Rust/src/layout/host_tables.rs
+@@ -117,7 +117,7 @@
+             return std::ptr::null_mut();
+         };
+         assert!(
+-            !crate::stage_thread::render_thread().is_current(),
++            !crate::stage_thread::is_render_thread(),
+             "a layout node is made on the main thread, whose heap it is allocated from"
+         );
+         // SAFETY: Registration and unregistration keep the factory context live. The factory's
+--- a/Libraries/LibWeb/Rust/src/render_state.rs
++++ b/Libraries/LibWeb/Rust/src/render_state.rs
+@@ -20,6 +20,8 @@
+ pub(crate) mod devtools;
+ mod document_host;
+ mod owner;
++
++const RENDER_ON_HOST: bool = true;
+ pub(crate) use owner::{process_style, release_unused_memory_of_style_layout_threads};
+ mod wait;
+
+@@ -948,6 +950,10 @@
+     if cfg!(test) {
+         return job();
+     }
++    if RENDER_ON_HOST {
++        assert!(stack_has_room_for_render_job(tree_depth), "render job exceeds page stack");
++        return owner::hold(job);
++    }
+     let thread = crate::stage_thread::render_thread();
+     if thread.is_current() || owner::is_held_here() {
+         return job();
+@@ -966,7 +972,7 @@
+ /// Waits until the Render thread has run the jobs handed to it before. A thread that holds the render owner's slot
+ /// waits for nothing: no job on the render states runs elsewhere meanwhile, and one waiting for the slot waits for it.
+ fn wait_for_render_side() {
+-    if cfg!(test) || owner::is_held_here() {
++    if RENDER_ON_HOST || cfg!(test) || owner::is_held_here() {
+         return;
+     }
+     crate::stage_thread::render_thread().run(|| ());
+@@ -1006,6 +1012,9 @@
+     if cfg!(test) {
+         return job();
+     }
++    if RENDER_ON_HOST {
++        return owner::hold(job);
++    }
+     crate::stage_thread::render_thread().post(job);
+ }
+
+--- a/Libraries/LibWeb/Rust/src/render_state/document_host.rs
++++ b/Libraries/LibWeb/Rust/src/render_state/document_host.rs
+@@ -393,7 +393,7 @@
+     fn post_stream(&self, changes: Vec<ArenaChange>) {
+         self.streamed.set(true);
+         let (document, seed) = (self.document, self.seed.take());
+-        if cfg!(test) {
++        if super::RENDER_ON_HOST || cfg!(test) {
+             return post_to_render_side(move || {
+                 super::clock::note_host_write(document);
+                 owner::with_state(document, seed, |state| state.apply_streamed(changes));

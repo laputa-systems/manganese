@@ -9,6 +9,9 @@ use crate::{child, packet};
 #[cfg(feature = "live")]
 #[path = "live.rs"]
 mod live;
+#[cfg(feature = "embedded")]
+#[path = "page_entropy.rs"]
+mod page_entropy;
 
 pub(crate) type Reply = (FromPage, Option<Vec<u8>>);
 
@@ -48,6 +51,8 @@ fn accepts(html: &[u8]) -> bool {
 
 pub(crate) fn run() -> io::Result<()> {
     let socket = child::channel()?;
+    #[cfg(feature = "embedded")]
+    page_entropy::seed()?;
     #[cfg(feature = "live")]
     let host = live::Host::initialize()?;
     let bytes = web_protocol::MAX_DOM.max(4 * web_protocol::MAX_PIXELS);

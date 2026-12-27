@@ -1,0 +1,23 @@
+Copyright (c) 2023, Andreas Kling <andreas@ladybird.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibCore/EventLoopImplementationUnix.cpp
++++ b/Libraries/LibCore/EventLoopImplementationUnix.cpp
+@@ -236,6 +236,16 @@
+ #endif
+ }
+
++extern "C" void lb_fire_expired_timers();
++extern "C" void lb_fire_expired_timers()
++{
++    auto& thread_data = ThreadData::the();
++    MutexLocker locker(thread_data.mutex);
++    auto now = MonotonicTime::now();
++    thread_data.timeouts.absolutize_relative_timeouts(now);
++    thread_data.timeouts.fire_expired(now);
++}
++
+ void EventLoopManagerUnix::wait_for_events(EventLoopImplementation::PumpMode mode)
+ {
+     auto& thread_data = ThreadData::the();

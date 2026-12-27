@@ -503,7 +503,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `d970dc0`, and `SHADOWDRIVER_SOURCE` to the
+at `e6390ead5ea6b35734a930bbcc8727f16f79de44`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -526,11 +526,11 @@ run_page_trial() {
     cpu-slot run --cpus 2 --timeout 350s -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
         unshare -Urn python3 -B "$@"
 }
-run_page_trial "$p/pool.py" --static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages; do
-    run_page_trial "$p/journey.py" --pool --browser "$browser" --case "$case_name"
+run_page_trial "$p/pool.py" --linkage static "$test_bin"
+for case_name in unicode ascii cancel profile properties origin pages turns runtime; do
+    run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
-run_page_trial "$p/sample.py" --pool --browser "$browser" --engine "$VANADIUM"
+run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
 ```
 
 Both wrappers apply to every trial. The launcher needs a private leaf
@@ -561,8 +561,26 @@ dependencies, and keeps the locked package sources. It uses kache and
 mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
 have static storage and never cross a process boundary as typeface
-objects. Viewport recording runs synchronously. LibWeb can still start a
-render thread and a stylesheet indexer before confinement.
+objects.
+
+[The page thread](render-on-host.patch) owns style, layout and synchronous
+recording. Starting a render thread left both sides waiting on denied
+futex operations. The guard in [charged.rs](charged.rs) rejects a second
+thread before confinement. The embedded role initializes its style index
+on startup, seeds a [per-process generator](page_entropy.rs) from the OS
+and supplies [random words](page-entropy.patch) to the donor after startup.
+The private manifest uses the existing locked rand_chacha 0.3.1. A traced
+Greek journey had one denied futex wake and no repeated waits. The filter
+is unchanged. Deep layout that exceeds the page stack remains a risk.
+
+The static facade starts a visible page with an input queue. Each request
+check [dispatches expired timers](timers.patch) and offers a frame after
+at least 1/60 second. The `turns` test checks cancellation, a promise,
+a timer, an animation callback, a microtask, a DOM change and a new PNG.
+It failed on the previous executable. DevTools queries still drive these
+turns. The `runtime` case creates a detached document, samples Math.random
+and validates a small Wasm module and its truncated form. Its exported
+function returns 42 in each of 1,000 calls. This is an interpreter check.
 
 LibGC originally reserved 1200 MiB of sparse tables in **every**
 process before entering `main`. The network worker then faulted while
@@ -584,60 +602,62 @@ JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 168,287,104 byte static PIE,
-SHA-256 `1b5ecf8033343c0ba9288f6f39f640bde09cab324918b404735fb5ea67153e5e`.
+On 2026-12-27 the build above produced a 167,510,504 byte static PIE,
+SHA-256 `1b784fbcb2d170c590f943eca83af4ada12d32cf7a63f936610b6bdf2b82158d`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
 * All six facade checks and the missing-table control passed. The
-  browser passed the seven journey modes, including 19/19 local pages,
+  browser passed the nine journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build.
 * [The crawler](pool.py) ran the pinned Shadowdriver test with two
   executables in the isolated root. Only the test and browser binaries
   supplied application code and resources. The ten tabs and the initial
-  page used 103,560 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 125,661,184 bytes charged and the whole trial at
-  163,516,416. Neither limit recorded an event during the crawl.
+  page used 103,628 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,358,656 bytes charged and the whole trial at
+  163,418,112. Neither limit recorded an event during the crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,884 KiB under
+  page or network worker. Network virtual size was 135,492 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
-* Both profiles in the [web sample](#paired-web-sample) reproduced
-  113/134 required assertions and 7/12 CSS relations. Six scripted
-  pages and one CSS case disconnected. Intersection and resize observers
-  timed out. Range adoption and shadow DOM changed from timeout to
-  disconnection compared with the shared build. Keep both as unresolved.
-  The sample cannot promote any protected pass or qualify a web area.
+* Both profiles in the [web sample](#paired-web-sample) passed
+  127/134 required assertions and 7/12 CSS relations. The [first static
+  build](https://github.com/laputa-systems/manganese/tree/882a87c9/oracle/harness/engine-page#static-results)
+  passed 113/134. All ten previously complete documents matched their
+  earlier results. Both observers, abort, ranges, selection and shadow DOM
+  now complete. Custom elements, form directionality and a CSS background
+  case disconnected. Four CSS relations still failed. The sample cannot
+  promote a protected pass or qualify a web area.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 737 contributed 7,082,633 bytes
+Of 961 C++ inputs reported by Ninja, 737 contributed 7,047,031 bytes
 of text across 23 Ladybird components. Four additional facade objects
-contributed 48,550 bytes. Some of the largest inputs follow.
+contributed 49,500 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 195 | 43,485,867 |
+| LibWeb bindings archive including bundled Rust | 195 | 43,013,487 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 366 | 3,835,412 |
+| LibWeb C++ | 366 | 3,801,148 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
 | FreeType | 29 | 551,034 |
 | LibFetch C++ | 52 | 548,252 |
 | GNU C++ library | 88 | 402,401 |
-| AK C++ | 39 | 401,838 |
+| AK C++ | 39 | 401,059 |
 | LibWebCommon C++ | 78 | 375,485 |
 | LibUnicode C++ | 29 | 350,916 |
 | Compositor C++ | 15 | 302,140 |
-| LibCore C++ | 31 | 240,741 |
+| LibCore C++ | 31 | 240,182 |
 | LibGC C++ | 15 | 134,355 |
 
 The map also contains 27,687,488 bytes of ICU data outside the text

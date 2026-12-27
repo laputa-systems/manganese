@@ -2,9 +2,11 @@
 .[] | select(.directory==$build) |
 .output as $output |
 ($output | ltrimstr($build + "/")) as $rel |
-select(($rel | test("^Libraries/LibWeb/CMakeFiles/LibWeb[.]dir/(Bindings/MainThreadVM|CSS/FontLoading|CSS/Parser/RustSyntaxParsing|Fetch/Fetching/ClientContextSnapshots|HTML/Scripting/ScriptCompilation|Platform/ThreadPoolWork)[.]cpp[.]o$")) or
+select(($rel | test("^Libraries/LibWeb/CMakeFiles/LibWeb[.]dir/(Bindings/MainThreadVM|CSS/FontLoading|CSS/Parser/RustSyntaxParsing|Fetch/Fetching/ClientContextSnapshots|HTML/Scripting/ScriptCompilation|HTML/LocalNavigable|HTML/EventLoop/EventLoop|Platform/ThreadPoolWork)[.]cpp[.]o$")) or
        $rel=="Libraries/LibGfx/CMakeFiles/LibGfx.dir/Font/Typeface.cpp.o" or
        $rel=="AK/CMakeFiles/AK.dir/Assertions.cpp.o" or
+       $rel=="AK/CMakeFiles/AK.dir/Random.cpp.o" or
+       $rel=="Libraries/LibCore/CMakeFiles/LibCore.dir/EventLoopImplementationUnix.cpp.o" or
        $rel=="Libraries/LibGC/CMakeFiles/LibGC.dir/Heap.cpp.o" or
        $rel=="Libraries/LibGC/CMakeFiles/LibGC.dir/HeapBlock.cpp.o" or
        (($rel | startswith("Services/Compositor/CMakeFiles/compositorservice.dir/")) and

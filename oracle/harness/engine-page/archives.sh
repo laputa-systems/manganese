@@ -25,7 +25,8 @@ cargo build --release --lib --locked --offline --target=x86_64-unknown-linux-mus
 
 jaq -er --arg root "$PWD" --arg ports "$ports" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
-test "$(wc -l <"$stage/units")" -eq 33 || { echo 'unexpected CPU or LibWeb objects' >&2; exit 1; }
+units=$(wc -l <"$stage/units")
+test "$units" -eq 37 || { echo 'unexpected CPU or LibWeb objects' >&2; exit 1; }
 while IFS="$(printf '\t')" read -r object source flags; do
     mkdir -p "$stage/objects/${object%/*}"
     printf '%s\n' "$flags" >"$stage/flags"
@@ -37,10 +38,12 @@ triple=x86_64-unknown-linux-musl
     "cargo/build/$triple/release/libcompositor_core.a" >"$stage/inputs"
 rg '[.]cpp[.]o$' "$stage/inputs" >"$stage/cpp"
 rg "^cargo/[^/]+/$triple/release/[^/]+[.]a$" "$stage/inputs" >"$stage/archives"
-test "$(wc -l <"$stage/cpp")" -eq 961 && test "$(wc -l <"$stage/archives")" -eq 14 || {
+cpp_count=$(wc -l <"$stage/cpp")
+archive_count=$(wc -l <"$stage/archives")
+if [ "$cpp_count" -ne 961 ] || [ "$archive_count" -ne 14 ]; then
     echo 'unexpected static page link inputs' >&2
     exit 1
-}
+fi
 input() {
     test -f "$1" || { echo "missing $1" >&2; exit 1; }
     printf '%s\n' "$1"

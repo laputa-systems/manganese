@@ -37,6 +37,38 @@ def interrupt_probe() -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_static_link_inputs(self):
+        rows = """               VMA       Size Align Out     In      Symbol
+             0x100         12     4         /build/libweb-probe.a(probe.o):(.text.startup)
+             0x110         14     4         /build/libweb-probe.a(probe.o):(.text.first)
+             0x120          2     1         /build/libweb-probe.a(local-raster.o):(.text)
+             0x130         48    16         /build/Libraries/LibGC/Heap.cpp.o:(.text.Heap)
+             0x160         10    16         /lib/liblibweb_bindings_rust.a(libjs_rust-123.0.rcgu.o):(.text.js)
+             0x170         15    16         /lib/liblibgc_rust.a(libgc_rust-456.1.rcgu.o):(.text.gc)
+             0x180         18    16         /lib/liblibweb_bindings_rust.a(libwasm_jit-abc.0.rcgu.o):(.text.wasm)
+             0x1a0          7     1         /lib/libsample.rlib(sample.0.rcgu.o):(.text)
+             0x1b0          0     1         /lib/empty.cpp.o:(.text)
+             0x1c0         27     1         /lib/data.cpp.o:(.rodata)
+"""
+        def measure(data):
+            return subprocess.run(['sh', HERE / 'measure.sh', '-'], input=data, text=True, capture_output=True, timeout=5)
+
+        result = measure(rows)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, 'Wasm JIT text bytes within the archives: 18\n')
+        self.assertCountEqual(result.stdout.splitlines(), [
+            'input\tobjects\ttext_bytes', 'libweb-probe.a\t2\t28', 'cpp/LibGC\t1\t48',
+            'liblibweb_bindings_rust.a\t2\t28', 'liblibgc_rust.a\t1\t15', 'libsample.rlib\t1\t7',
+        ])
+        for old, new in [('VMA', 'Addr'), ('14     4', '0xe    4'), ('Heap.cpp.o:', 'Heap.o:'),
+                         ('libgc_rust-456', 'libother-456'), ('libjs_rust-123', 'libother-123')]:
+            with self.subTest(old=old):
+                self.assertNotEqual(measure(rows.replace(old, new)).returncode, 0)
+        for forbidden in ['libjs_jit-a.0.o', 'libvulkan.a(loader.o)', 'libfontconfig.a(font.o)',
+                          'libjs_engine-a.rlib(control.o)', 'libfont_match.rlib(control.o)']:
+            with self.subTest(forbidden=forbidden):
+                self.assertNotEqual(measure(rows + f'0x1e0 11 1 /lib/{forbidden}:(.text)\n').returncode, 0)
+
     def test_worker_mapping_must_fit_the_hard_limit(self):
         with tempfile.TemporaryDirectory() as directory:
             proc = Path(directory)
@@ -74,7 +106,7 @@ class SampleTests(unittest.TestCase):
                         process.kill()
 
     def test_help_version_and_usage(self):
-        for script in ('sample.py', 'pool.py', 'closure.py'):
+        for script in ('sample.py', 'pool.py', 'closure.py', 'journey.py'):
             def cli(*args):
                 return subprocess.run([sys.executable, '-B', script, *args], cwd=HERE, capture_output=True,
                                       text=True, timeout=10)
@@ -90,7 +122,13 @@ class SampleTests(unittest.TestCase):
                 self.assertTrue(version.stdout.startswith(script + ' 1 '))
                 self.assertRegex(version.stdout, r'\(source sha256 [0-9a-f]{12}\)\n$')
             required = ['--engine', '.', '--browser', '.'] if script == 'sample.py' else ['.']
+            if script == 'journey.py':
+                required = ['--browser', '.']
             cases = [([*required, '--bad'], '--bad')]
+            if script in ('sample.py', 'journey.py'):
+                cases.append(([*required, '--limits', 'none'], '--limits'))
+            if script == 'pool.py':
+                cases.append(([*required, '--linkage', 'mixed'], '--linkage'))
             if script == 'sample.py':
                 cases += [(['--engine', '.', '--browser', 'missing'], '--browser'),
                           (['--engine', '.', '--browser', sys.executable], '--engine'),

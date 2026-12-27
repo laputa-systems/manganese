@@ -65,6 +65,10 @@ pub(super) fn budget() -> io::Result<Budget> {
 pub(super) fn restrict(bytes: u64) -> io::Result<()> {
     let limit = budget()?;
     let status = read("/proc/self/status")?;
+    #[cfg(feature = "embedded")]
+    if !status.lines().any(|line| line.strip_prefix("Threads:").is_some_and(|n| n.trim() == "1")) {
+        return Err(io::Error::other("expected a single page thread before confinement"));
+    }
     let bad_size = || io::Error::new(io::ErrorKind::InvalidData, "/proc/self/status: missing or invalid VmSize");
     let kib = status.lines().find_map(|line| line.strip_prefix("VmSize:"))
         .and_then(|line| line.trim().strip_suffix(" kB"))

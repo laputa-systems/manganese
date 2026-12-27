@@ -3,7 +3,7 @@
 import argparse
 import base64
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from enum import StrEnum
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +33,8 @@ class Case(StrEnum):
     PROFILE = 'profile'
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
+    TURNS = 'turns'
+    RUNTIME = 'runtime'
 
 
 MENU = b"""<!doctype html><meta charset=utf-8><title>Order</title>
@@ -159,6 +161,62 @@ def replace(client: capture.Cdp, page: str, url: str, release: threading.Event, 
         raise ValueError('previous state survived replacement')
     if client.send('Network.getCookies', {'urls': [url + 'next']}, session=page).get('cookies') != []:
         raise ValueError('canceled response set a cookie')
+
+
+def turns(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, requests, _, _), capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('expected a single menu navigation')
+        before = screenshot(client, page)
+        source = """let order = [];
+            clearTimeout(setTimeout(() => order.push('cancelled'), 0));
+            cancelAnimationFrame(requestAnimationFrame(() => order.push('cancelled')));
+            async function task() { order.push(await Promise.resolve('promise')); }
+            task();
+            setTimeout(() => {
+                order.push('timer');
+                requestAnimationFrame(stamp => {
+                    if (Number.isFinite(stamp)) order.push('frame');
+                    queueMicrotask(() => {
+                        item.textContent = 'Done';
+                        item.className = 'served';
+                        order.push('paint');
+                    });
+                });
+            }, 10);
+            document.visibilityState + '|' + order.length"""
+        if text(client, page, source) != 'visible|0':
+            raise ValueError('expected a visible page and deferred callbacks')
+        end = time.monotonic() + 5
+        while 'paint' not in (status := text(client, page, "order.join('|')")) and time.monotonic() < end:
+            time.sleep(.02)
+        if status != 'promise|timer|frame|paint' or text(client, page, 'item.textContent') != 'Done':
+            raise ValueError(f'unexpected callback order or DOM after rendering {status!r}')
+        if before == screenshot(client, page) or not requests.empty():
+            raise ValueError('frame had no visible effect or made an unexpected request')
+        print('page turns', status, flush=True)
+
+
+def runtime(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, requests, _, _), capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('expected a single menu navigation')
+        result = text(client, page, """(() => {
+            const child = document.implementation.createHTMLDocument('child');
+            const samples = Array.from({length: 8}, () => Math.random());
+            const valid = samples.every(x => 0 <= x && x < 1) && new Set(samples).size > 1;
+            const bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,
+                7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);
+            const module = new WebAssembly.Module(bytes);
+            const instance = new WebAssembly.Instance(module);
+            let sum = 0;
+            for (let i = 0; i < 1000; ++i) sum += instance.exports.f();
+            return [child.title, document.title, valid, WebAssembly.validate(bytes),
+                WebAssembly.validate(bytes.subarray(0, bytes.length - 1)), sum].join('|');
+        })()""")
+        if result != 'child|Order|true|true|false|42000' or not requests.empty():
+            raise ValueError(f'unexpected detached document, random values or Wasm result {result!r}')
+        print('script and module', result, flush=True)
 
 
 def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
@@ -298,7 +356,8 @@ def connected(browser: Path) -> Iterator[capture.Cdp]:
 
 def main() -> None:
     parser = capture.Parser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
-                            epilog=f"""In the admitted Threadripper group with TMPDIR set to checkout scratch:
+                            epilog=f"""Run on Threadripper under agent-admit and cpu-slot, which supplies CPU_SLOT_COUNT.
+Set TMPDIR to checkout scratch.
   unshare -Urn python3 -B oracle/harness/engine-page/journey.py --browser ./manganese
 
 Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a shell).
@@ -311,22 +370,22 @@ A second Ctrl-C forces exit. Restart from the beginning.
     version = f'%(prog)s 1 (source sha256 {revision})'
     parser.add_argument('-v', '--version', action='version',
                         version=version + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
-    parser.add_argument('--pool', action='store_true', help='delegate the private 384 MiB agent-admit leaf for page workers')
+    renderer_pool.add_limits(parser)
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
     parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, shared storage, named properties or opaque origin')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, storage, properties, origins, active page turns or a script and Wasm check')
     if not sys.argv[1:]:
         parser.print_help()
         return
     args = parser.parse_args()
     if len(args.browser) != 1:
         parser.error('supply --browser once')
-    if not os.getenv('TMPDIR'):
-        parser.error('set TMPDIR to checkout scratch')
+    if not os.getenv('TMPDIR') or not os.getenv('CPU_SLOT_COUNT'):
+        parser.error('run under cpu-slot with TMPDIR set to checkout scratch')
     browser = args.browser[0].resolve(strict=True)
     prepare_loopback()
-    with renderer_pool.delegated() if args.pool else nullcontext():
+    with renderer_pool.budget(args.limits):
         run(browser, args.case)
 
 
@@ -346,6 +405,10 @@ def run(browser: Path, case: Case) -> None:
                     if text(client, page, "document.title+'|'+location.origin") != title + '|null':
                         raise ValueError(f'unexpected origin for {url}')
                     print(url, 'opaque origin serialized as null', flush=True)
+        elif case is Case.TURNS:
+            turns(client)
+        elif case is Case.RUNTIME:
+            runtime(client)
         elif case is Case.PROPERTIES:
             properties(client)
         elif case is Case.PROFILE:
