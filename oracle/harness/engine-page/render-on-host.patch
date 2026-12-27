@@ -108,7 +108,34 @@ See ../engine-js/LICENSE.ladybird.
 
 --- a/Libraries/LibWeb/Rust/src/render_state/document_host.rs
 +++ b/Libraries/LibWeb/Rust/src/render_state/document_host.rs
-@@ -393,7 +393,7 @@
+@@ -60,6 +60,7 @@
+     /// How deep the document's style tree may be once the frame in flight applied what it flies with, where the host
+     /// takes the frame back to run it itself.
+     away_tree_depth: Cell<u32>,
++    deepest_publication: Cell<u32>,
+     /// Whether the host waits for the frame: it flies, or a layout round that flew with it is not paid yet. The host's
+     /// scopes of a read and its document's layout read it where it is (see [`document_host_read_scope_view`]).
+     waits_for_frame: Cell<bool>,
+@@ -233,6 +234,7 @@
+             shared,
+             away: RefCell::default(),
+             away_tree_depth: Cell::new(0),
++            deepest_publication: Cell::new(0),
+             waits_for_frame: Cell::new(false),
+             host_tables: HostTables::default(),
+             recording: RefCell::default(),
+@@ -367,6 +369,10 @@
+     /// render state applies reads the rows as of the barrier before it.
+     pub(crate) fn publish_element_writes(&self) {
+         if let Some(publication) = self.engine_memo.take_publication() {
++            if publication.link_rows_written() != 0 {
++                let depth = publication.parent_depth().unwrap_or(u32::MAX);
++                self.deepest_publication.set(self.deepest_publication.get().max(depth));
++            }
+             self.queue_change(ArenaChange::Engine(
+                 crate::css::style::engine_calls::EngineWrite::Publish(Box::new(publication)),
+             ));
+@@ -393,7 +399,7 @@
      fn post_stream(&self, changes: Vec<ArenaChange>) {
          self.streamed.set(true);
          let (document, seed) = (self.document, self.seed.take());
@@ -117,3 +144,56 @@ See ../engine-js/LICENSE.ladybird.
              return post_to_render_side(move || {
                  super::clock::note_host_write(document);
                  owner::with_state(document, seed, |state| state.apply_streamed(changes));
+@@ -1468,11 +1474,16 @@
+                 _ => 0,
+             })
+             .sum::<usize>();
+-        self.shared
+-            .deepest_element
+-            .load(Ordering::Relaxed)
++        let measured = self.deepest_publication.get();
++        let settled = self.shared.deepest_element.load(Ordering::Relaxed);
++        let estimate = settled
+             .saturating_add(self.shared.link_rows_written.load(Ordering::Relaxed))
+-            .saturating_add(u32::try_from(queued_tree_deltas).unwrap_or(u32::MAX))
++            .saturating_add(u32::try_from(queued_tree_deltas).unwrap_or(u32::MAX));
++        if measured == u32::MAX || !super::stack_has_room_for_render_job(estimate) {
++            settled.max(measured)
++        } else {
++            estimate.max(measured)
++        }
+     }
+
+     /// Answers `read` of the document's render state, spending `wait`, as of every write the host queued. A read leaves
+--- a/Libraries/LibWeb/Rust/src/css/style/engine_calls.rs
++++ b/Libraries/LibWeb/Rust/src/css/style/engine_calls.rs
+@@ -156,6 +156,10 @@
+ }
+
+ impl HostPublication {
++    pub(crate) fn parent_depth(&self) -> Option<u32> {
++        self.projection.parent_depth()
++    }
++
+     /// How many elements' links the publication wrote, each of which may deepen the tree by a level.
+     pub(crate) fn link_rows_written(&self) -> usize {
+         self.projection.link_rows_written()
+--- a/Libraries/LibWeb/Rust/src/css/style/pipeline/projection/writer.rs
++++ b/Libraries/LibWeb/Rust/src/css/style/pipeline/projection/writer.rs
+@@ -197,7 +197,16 @@
+     pub(in crate::css::style) counts: SmallVec<[(Counter, u64); 4]>,
+ }
+
++mod publication_depth;
++
+ impl ProjectionPublication {
++    pub(in crate::css::style) fn parent_depth(&self) -> Option<u32> {
++        publication_depth::depth(self.slot_count, |slot| {
++            let row = self.rows.get(slot)?;
++            row.has_relations().then_some(row.links.parent).flatten().map(|node| node.element_slot())
++        })
++    }
++
+     /// How many elements' links the publication wrote, each of which may deepen the tree by a level.
+     #[must_use]
+     pub(in crate::css::style) fn link_rows_written(&self) -> usize {

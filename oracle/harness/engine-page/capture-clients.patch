@@ -631,8 +631,44 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  }
+--- a/Libraries/LibMediaClient/Rust/src/ffi.rs
++++ b/Libraries/LibMediaClient/Rust/src/ffi.rs
+@@ -303,11 +303,11 @@
+
+ #[unsafe(no_mangle)]
+ pub extern "C" fn media_client_playback_manager_create(
+-    audio_group: u64,
+-    mode: PlaybackMode,
++    _audio_group: u64,
++    _mode: PlaybackMode,
+ ) -> *const RemotePlaybackManager {
+-    Rc::into_raw(RemotePlaybackManager::create(PlaybackGroupId::new(audio_group), mode))
++    Rc::into_raw(RemotePlaybackManager::create_without_media_server())
+ }
+
+ // One more reference to the playback manager, for Rust code that C++ lends the facade's manager to.
+ pub unsafe fn playback_manager_from_facade(
 --- a/Libraries/LibWeb/Page/Page.cpp
 +++ b/Libraries/LibWeb/Page/Page.cpp
+@@ -2223,14 +2223,14 @@
+     VERIFY_NOT_REACHED();
+ }
+
+-MediaClient::OwnedRemotePlaybackManager PageClient::create_media_playback_manager(MediaClient::PlaybackMode)
++MediaClient::OwnedRemotePlaybackManager PageClient::create_media_playback_manager(MediaClient::PlaybackMode mode)
+ {
+-    VERIFY_NOT_REACHED();
++    return MediaClient::OwnedRemotePlaybackManager::create(Audio::PlaybackGroupId { id().value() }, mode);
+ }
+
+-void PageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager const&)
++void PageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager const& manager)
+ {
+-    VERIFY_NOT_REACHED();
++    manager.set_audio_group(Audio::PlaybackGroupId { id().value() });
+ }
+
+ TranslationLanguageSample Page::translation_language_sample()
 @@ -2630,7 +2630,7 @@
 
  NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView, Camera::StreamRequest)

@@ -12,6 +12,9 @@ mod live;
 #[cfg(feature = "embedded")]
 #[path = "page_entropy.rs"]
 mod page_entropy;
+#[cfg(all(test, feature = "embedded"))]
+#[path = "publication_depth.rs"]
+mod publication_depth;
 
 pub(crate) type Reply = (FromPage, Option<Vec<u8>>);
 

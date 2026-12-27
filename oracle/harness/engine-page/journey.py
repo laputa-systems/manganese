@@ -58,6 +58,8 @@ class Case(StrEnum):
     SOCKET = 'socket'
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
+    HISTORY = 'history'
+    WIDE = 'wide'
     RUNTIME = 'runtime'
 
 
@@ -306,6 +308,108 @@ def editing(client: capture.Cdp) -> Iterator[str]:
             </script>""", encoding='utf-8')
         with capture.serve(root) as origin, capture.visit(client, origin + '/edit.html') as page:
             yield page
+
+
+def session_history(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        text(client, page, """
+            window.begin = history.length;
+            window.original = navigation.currentEntry;
+            window.changes = [];
+            addEventListener('hashchange', event => changes.push(event.newURL));
+            window.link = document.createElement('a');
+            link.href = '#review';
+            document.body.appendChild(link);
+            link.click();
+            'clicked'
+        """)
+        deadline = time.monotonic() + 3
+        while text(client, page, 'String(changes.length)') == '0' and time.monotonic() < deadline:
+            time.sleep(.02)
+        fragment = text(client, page, """[location.hash, history.length - begin, navigation.entries().length,
+            navigation.currentEntry.index, original === navigation.currentEntry, changes.length,
+            changes[0] === location.href, navigation.currentEntry.url === location.href].join('|')""")
+        if fragment != '#review|1|2|1|false|1|true|true':
+            raise ValueError(f'unexpected fragment transition: {fragment}')
+        state = text(client, page, """
+            history.replaceState(7, '', '#replace');
+            const replacement = [location.hash, history.state, history.length - begin, navigation.currentEntry.index];
+            history.pushState(9, '', '#push');
+            [...replacement, location.hash, history.state, history.length - begin, navigation.currentEntry.index,
+                navigation.entries().length, changes.length, document.querySelector('a') === link].join('|')
+        """)
+        if state != '#replace|7|1|1|#push|9|2|2|3|1|true':
+            raise ValueError(f'unexpected history update: {state}')
+        print('fragment hashchange, replaceState, pushState', state, flush=True)
+
+
+def shallow_tree(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        inserted = text(client, page, """
+            window.list = document.createElement('div');
+            const group = document.createDocumentFragment();
+            for (let i = 0; i < 2048; ++i) {
+                const row = document.createElement('div');
+                row.style.height = '2px';
+                group.appendChild(row);
+            }
+            list.appendChild(group);
+            document.body.appendChild(list);
+            [list.childElementCount, list.offsetHeight].join('|')
+        """)
+        if inserted != '2048|4096':
+            raise ValueError(f'wide sibling layout: {inserted}')
+        moved = text(client, page, """
+            const column = document.createElement('div');
+            list.appendChild(column);
+            while (list.firstElementChild !== column) column.appendChild(list.firstElementChild);
+            [list.childElementCount, column.childElementCount, list.offsetHeight].join('|')
+        """)
+        if moved != '1|2048|4096':
+            raise ValueError(f'wide sibling reparenting: {moved}')
+        print('shallow layout', inserted, moved, flush=True)
+
+
+def media_elements(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        values = text(client, page, """
+            const audio = new Audio();
+            const video = document.createElement('video');
+            video.poster = '';
+            video.autoplay = true;
+            audio.defaultMuted = true;
+            video.preload = 'none';
+            document.body.append(audio, video);
+            const other = document.implementation.createHTMLDocument();
+            other.body.append(audio);
+            document.body.append(audio);
+            [video.getAttribute('preload'), video.hasAttribute('autoplay'), video.readyState, video.paused,
+                audio.hasAttribute('muted'), audio.readyState, audio.paused, audio.ownerDocument === document].join('|')
+        """)
+        if values != 'none|true|0|true|true|0|true|true':
+            raise ValueError(f'unloaded audio and video: {values}')
+        print('unloaded audio and video', values, flush=True)
+        text(client, page, """
+            window.failures = [];
+            for (const tag of ['audio', 'video']) {
+                const element = document.querySelector(tag);
+                element.addEventListener('error', event => failures.push(
+                    [tag, event.target === element, element.error.code, element.readyState, element.networkState].join(':')
+                ), {once:true});
+                element.src = 'data:' + tag + '/mp4;base64,AA==';
+                element.load();
+            }
+            'requested'
+        """)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            result = text(client, page, "failures.slice().sort().join('|')")
+            if '|' in result:
+                break
+            time.sleep(.03)
+        if result != 'audio:true:4:0:3|video:true:4:0:3':
+            raise ValueError(f'invalid media responses: {result}')
+        print('rejected malformed media', result, flush=True)
 
 
 def insert_text(client: capture.Cdp) -> None:
@@ -1343,8 +1447,13 @@ def run(browser: Path, case: Case) -> None:
             socket_failure(client)
         elif case is Case.MEDIA:
             media_surface(client)
+            media_elements(client)
         elif case is Case.INCOMPLETE:
             incomplete(client)
+        elif case is Case.HISTORY:
+            session_history(client)
+        elif case is Case.WIDE:
+            shallow_tree(client)
         elif case is Case.RUNTIME:
             runtime(client)
         elif case is Case.MARGINS:

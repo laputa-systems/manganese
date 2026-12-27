@@ -584,7 +584,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -660,6 +660,18 @@ the worker with 71, 72 or 73 respectively. A callback can hold heap
 borrows. The page exits at this boundary without running exit handlers
 or unwinding through the donor. The browser reaps the worker. Deep
 layout can still exhaust the stack outside this guard.
+
+The donor counts each pending link change as another possible
+level until the style engine settles the tree. That estimate would
+send a wide, shallow tree to a render thread. With no such thread
+the renderer exited with 73. For each immutable publication that
+changes links, [measure the parent chains](publication_depth.rs)
+iteratively and remember the greatest depth. If the estimate would
+reject the job, use the greater of this measurement and the settled
+depth. Keep the 1 MiB reserve and 16 KiB per level. A cycle, invalid
+index or failed allocation denies the job. The `wide` test inserts
+2,048 siblings and moves them under a new parent. Both layouts must
+remain 4,096 pixels tall.
 
 The static facade starts a visible page with an input queue. Each request
 check [dispatches expired timers](timers.patch) and offers a frame after
@@ -763,6 +775,13 @@ on a secure loopback origin. It also checks the video element, play
 method, audio, media stream, Web Audio, Media Source and decoding
 capability bindings. This does not establish playback, recording,
 worker execution or hardware access.
+
+The same journey creates an audio and a video element with no source,
+then supplies invalid media bytes to both. The static host uses
+LibMediaClient's manager for a page without a media server. Each
+element must report a source error on the element itself, ready state
+zero and network state three, as on Hydrogen. This exercises error
+delivery and leaves playback open.
 
 ### Unused compositor and media paths
 
@@ -1006,6 +1025,20 @@ now sets the entry URL and origin and initializes navigation history
 before preloads. The page has one current entry at index zero. The
 opaque document still has none.
 
+### Same-document history
+
+Before scripts run, the [static page](https://github.com/laputa-systems/vanadium/tree/26beb93dbf8f68b0977eb8ca87457c3d55a28219/tools/libweb-probe#same-document-history)
+gives the document its current session entry. LibWeb had treated the
+first fragment change as an operation on the initial blank document.
+Run `--case history` for a fragment link followed by `replaceState`
+and `pushState`. Observe one hash change and history length deltas
+of one, one and two. Hydrogen also counts its initial blank entry.
+Traversal and new documents still need browser decisions. The
+initial entry of a same-origin blank iframe can be replaced without
+advancing the parent's history. Rejecting that update cost two
+sample documents. With it, both profiles returned to 127/134 and
+passed 6,908/6,908 in Shadow DOM's declarative getHTML test.
+
 ### Reading the live document
 
 The static page sends its active document to [one Rust traversal](https://github.com/laputa-systems/vanadium/tree/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe#reading-the-live-document).
@@ -1216,13 +1249,13 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 163,906,056 byte static PIE,
-SHA-256 `5d4d310c144e218da3bc18bbb284b2d5da8f9fa0559f0f5f875a4426a6d2b3fa`.
+On 2026-12-27 the build above produced a 163,902,248 byte static PIE,
+SHA-256 `da2fdb1af238e12e920909ee0e58bc1d1e534aebd57acebfde9cf9341ad98318`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
 * All fifteen facade checks and the missing-table control passed. The
-  browser passed all 22 journey modes, including 19/19 local pages,
+  browser passed all 24 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1231,9 +1264,14 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 95,844 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 140,513,280 bytes charged and the whole trial at
-  180,678,656. Neither limit recorded an event during either crawl.
+  page used 165,052 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 209,793,024 bytes charged and the whole trial at
+  245,489,664. Neither limit recorded an event during either crawl
+  in that run. One earlier passive crawl failed on admission with
+  `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Two
+  further trials completed both orders with renderer peaks of
+  122,249,216 and 122,585,088 bytes. Keep admission failure visible
+  when comparing builds. A single successful run cannot set a budget.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1243,7 +1281,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,888 KiB under
+  page or network worker. Network virtual size was 132,892 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1267,15 +1305,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,044,749 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,048,871 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 57,096 bytes. Some of the largest inputs follow.
+contributed 58,256 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,234,044 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,215,235 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 362 | 3,195,827 |
+| LibWeb C++ | 362 | 3,199,949 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |

@@ -158,6 +158,10 @@ if [ "$variant" = static ]; then
     cp "$dom/mod.rs" "$dom/event_listeners.rs" "$root/$dom/"
     printf '\nmod probe_snapshot;\n' >>"$root/$dom/mod.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$probe/listener-count.patch"
+    projection=Libraries/LibWeb/Rust/src/css/style/pipeline/projection
+    mkdir -p "$root/$projection/writer"
+    cp "$patches/publication_depth.rs" "$root/$projection/writer/"
+    sha256sum "$patches/publication_depth.rs"
     for file in Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
         Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
@@ -168,6 +172,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/HTML/LocalNavigable.cpp Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp \
         Libraries/LibWeb/Rust/src/stage_thread.rs Libraries/LibWeb/Rust/src/layout/host_tables.rs \
         Libraries/LibWeb/Rust/src/render_state.rs Libraries/LibWeb/Rust/src/render_state/document_host.rs \
+        Libraries/LibWeb/Rust/src/css/style/engine_calls.rs "$projection/writer.rs" \
         Meta/Generators/libweb_bindings/intrinsics.py Libraries/LibWeb/Internals/Internals.idl \
         Libraries/LibWeb/HTML/Navigator.idl Libraries/LibWeb/HTML/HTMLCanvasElement.idl \
         Libraries/LibWeb/Bindings/Rust/src/html/navigator.rs Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs \
@@ -183,6 +188,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Rust/src/css/computed_value_views.rs Libraries/LibWeb/Rust/src/css/table_group_builder.rs \
         Libraries/LibWeb/Rust/src/layout/block_formatting_context.rs \
         Libraries/LibWeb/WebSockets/WebSocket.cpp \
+        Libraries/LibMediaClient/Rust/src/ffi.rs \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
