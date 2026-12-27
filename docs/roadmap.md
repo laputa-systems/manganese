@@ -33,14 +33,14 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,597,816 byte file with embedded fonts. All eighteen browser journeys,
+  165,673,752 byte file with embedded fonts. All eighteen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,231,680 charged
+  pending request passed. The pool peaked at 124,735,488 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
-  from Vanadium `d58a1ce`. With no further client commands the page
+  from Vanadium `2346f74`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
@@ -96,7 +96,10 @@ This is the single plan for this repository: all current and future work, and th
   now drives submission, completion and clearing in all four. A
   separate check covers Unicode entry, canceled input and Space
   scrolling. A focus change during keypress still differs from
-  Hydrogen.
+  Hydrogen. [Rust now reads the live document](../oracle/harness/engine-page/README.md#reading-the-live-document)
+  for static snapshots and listener counts. Heap and version queries
+  still cross C++. Both traversals passed the same refusal and
+  collection checks.
   In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
   15 of 18 patches applied cleanly at Ladybird `495196aa`. Font
   serialization, render scheduling and token cleanup changed. Keep
@@ -1245,7 +1248,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 443 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 4,088,620 bytes of text. It dominates the
+The last row accounts for 4,088,682 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

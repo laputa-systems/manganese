@@ -3,10 +3,10 @@
 use devtools_endpoint::dispatchable::{FieldKind, FieldValue};
 use web_protocol::{KeyboardInput, MAX_INSERT_TEXT};
 
-use super::{Error, Result, fields, optional, required};
+use super::{Error, Result};
 
 pub(super) fn insert(params: Option<&[u8]>) -> Result<KeyboardInput> {
-    let [Some(FieldValue::Utf16(units))] = fields(params, [required("text", FieldKind::Utf16)])? else {
+    let [Some(FieldValue::Utf16(units))] = super::fields(params, [super::required("text", FieldKind::Utf16)])? else {
         return Err(Error::Invalid("Missing text".into()));
     };
     let text = String::from_utf16(&units).map_err(|_| Error::Invalid("Invalid text".into()))?;
@@ -19,12 +19,12 @@ pub(super) fn insert(params: Option<&[u8]>) -> Result<KeyboardInput> {
 pub(super) fn event(params: Option<&[u8]>) -> Result<KeyboardInput> {
     use FieldKind::{Array, Bool, Int, String as Text};
     let [kind, key, code, text, unmodified, windows, native, modifiers, repeat, keypad, system, location, commands] =
-        fields(params, [
-            required("type", Text), required("key", Text), optional("code", Text),
-            optional("text", Text), optional("unmodifiedText", Text),
-            optional("windowsVirtualKeyCode", Int), optional("nativeVirtualKeyCode", Int),
-            optional("modifiers", Int), optional("autoRepeat", Bool), optional("isKeypad", Bool),
-            optional("isSystemKey", Bool), optional("location", Int), optional("commands", Array),
+        super::fields(params, [
+            super::required("type", Text), super::required("key", Text), super::optional("code", Text),
+            super::optional("text", Text), super::optional("unmodifiedText", Text),
+            super::optional("windowsVirtualKeyCode", Int), super::optional("nativeVirtualKeyCode", Int),
+            super::optional("modifiers", Int), super::optional("autoRepeat", Bool), super::optional("isKeypad", Bool),
+            super::optional("isSystemKey", Bool), super::optional("location", Int), super::optional("commands", Array),
         ])?;
     if [modifiers, location].into_iter().flatten().any(|v| v != FieldValue::Int(0))
         || [repeat, keypad, system].into_iter().flatten().any(|v| v != FieldValue::Bool(false))

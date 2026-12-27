@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
 import capture
@@ -224,7 +225,14 @@ def check_late_response(client: capture.Cdp, page: str, url: str, release: threa
         raise ValueError('canceled response set a cookie')
 
 
-def send_key(client: capture.Cdp, page: str, kind: str, key: str, code: str, number: int, typed: str = '') -> None:
+class KeyPhase(StrEnum):
+    DOWN = 'keyDown'
+    RAW = 'rawKeyDown'
+    CHARACTER = 'char'
+    UP = 'keyUp'
+
+
+def send_key(client: capture.Cdp, page: str, kind: KeyPhase, key: str, code: str, number: int, typed: str = '') -> None:
     params = dict(type=kind, key=key, code=code, windowsVirtualKeyCode=number)
     if typed:
         params.update(text=typed, unmodifiedText=typed)
@@ -250,8 +258,8 @@ def keyboard(client: capture.Cdp) -> None:
             field.focus();
             </script>""", encoding='utf-8')
         with capture.serve(root) as origin, capture.visit(client, origin + '/edit.html') as page:
-            for kind in ['rawKeyDown', 'char', 'keyUp']:
-                char = kind == 'char'
+            for kind in (KeyPhase.RAW, KeyPhase.CHARACTER, KeyPhase.UP):
+                char = kind is KeyPhase.CHARACTER
                 send_key(client, page, kind, 'a', 'KeyA', 97 if char else 65, 'a' if char else '')
             events = json.loads(text(client, page, 'JSON.stringify(keys)'))
             if events != [[name, 'a', True] for name in ['keydown', 'keypress', 'keyup']]:
@@ -278,6 +286,13 @@ def keyboard(client: capture.Cdp) -> None:
                     raise ValueError(f'{method} accepted invalid input')
             if text(client, page, "keys.length+'|'+edits.length+'|'+field.value") != '3|5|aé🌱':
                 raise ValueError('canceled input changed the value or invalid input reached the document')
+            client.send('Input.insertText', {'text': ''}, session=page)
+            if text(client, page, 'field.value') != 'aé🌱':
+                raise ValueError('empty insertion changed the field')
+            limit = '🌱' * 1024
+            client.send('Input.insertText', {'text': limit}, session=page)
+            if text(client, page, 'field.value') != 'aé🌱' + limit:
+                raise ValueError('insertion at the UTF-8 limit was lost or truncated')
             print('trusted keys, Unicode insertion, cancellation and invalid input checked', flush=True)
             content = text(client, page, """(() => {
                 field.blur();
@@ -288,7 +303,7 @@ def keyboard(client: capture.Cdp) -> None:
             })()""")
             if content != 'true':
                 raise ValueError('expected scrollable keyboard fixture')
-            send_key(client, page, 'keyDown', ' ', 'Space', 32, ' ')
+            send_key(client, page, KeyPhase.DOWN, ' ', 'Space', 32, ' ')
             deadline = time.monotonic() + 3
             while text(client, page, 'String(scrollY > 0)') != 'true':
                 if time.monotonic() >= deadline:
@@ -296,7 +311,7 @@ def keyboard(client: capture.Cdp) -> None:
                 time.sleep(0.02)
             if text(client, page, 'String(released)') != '0':
                 raise ValueError('space scroll finished before release')
-            send_key(client, page, 'keyUp', ' ', 'Space', 32)
+            send_key(client, page, KeyPhase.UP, ' ', 'Space', 32)
             deadline = time.monotonic() + 3
             while text(client, page, 'String(released)') != '1':
                 if time.monotonic() >= deadline:
@@ -567,6 +582,21 @@ class TodoState(StrEnum):
     COMPLETE = 'complete'
 
 
+class TodoObservation(NamedTuple):
+    status: TodoState | None
+    count: int
+    errors: tuple[str, ...]
+
+
+def todo_observation(reply: str) -> TodoObservation:
+    match json.loads(reply):
+        case {'status': status, 'count': count, 'errors': list(errors)} if (
+                type(count) is int and count >= 0 and all(isinstance(message, str) for message in errors)):
+            return TodoObservation(None if status is None else TodoState(status), count, tuple(errors))
+        case _:
+            raise ValueError(f'invalid TodoMVC observation {reply!r}')
+
+
 def todo_applications(browser: Path, source: Path) -> None:
     with tempfile.TemporaryDirectory() as directory:
         tree = Path(directory)
@@ -577,7 +607,7 @@ def todo_applications(browser: Path, source: Path) -> None:
                     def wait_for(expected: TodoState) -> None:
                         deadline = time.monotonic() + 4
                         while True:
-                            state = json.loads(text(client, page, """(() => {
+                            state = todo_observation(text(client, page, """(() => {
                                 const rows = document.querySelectorAll('.todo-list li');
                                 const ready = !!document.querySelector('.new-todo');
                                 let status = null;
@@ -588,9 +618,9 @@ def todo_applications(browser: Path, source: Path) -> None:
                                 }
                                 return JSON.stringify({status, errors: window.errors, count: rows.length});
                             })()"""))
-                            if state['errors']:
-                                raise ValueError(f'{name} script errors {state["errors"]!r}')
-                            if state['status'] == expected:
+                            if state.errors:
+                                raise ValueError(f'{name} script errors {state.errors!r}')
+                            if state.status is expected:
                                 break
                             if time.monotonic() >= deadline:
                                 raise ValueError(f'{name} expected {expected}, saw {state!r}')
@@ -611,8 +641,8 @@ def todo_applications(browser: Path, source: Path) -> None:
                     before = screenshot(client, page)
                     press('.new-todo')
                     client.send('Input.insertText', {'text': 'Buy tea'}, session=page)
-                    send_key(client, page, 'keyDown', 'Enter', 'Enter', 13, '\r')
-                    send_key(client, page, 'keyUp', 'Enter', 'Enter', 13)
+                    send_key(client, page, KeyPhase.DOWN, 'Enter', 'Enter', 13, '\r')
+                    send_key(client, page, KeyPhase.UP, 'Enter', 'Enter', 13)
                     click(client, page, 10, 10)
                     if text(client, page, 'String(window.trustedEdit && window.trustedEnter)') != 'true':
                         raise ValueError(f'{name} missed trusted input or Enter')

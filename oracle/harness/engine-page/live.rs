@@ -140,12 +140,13 @@ impl Host {
             (ToPage::Keyboard { id, input }, None) => {
                 use web_protocol::KeyboardInput;
                 let (phase, key, units) = match input {
-                    KeyboardInput::Text(text) => (0, 0, Some(text.encode_utf16().collect::<Vec<_>>())),
-                    KeyboardInput::RawDown(c) => (1, c as u8, None),
-                    KeyboardInput::Down(c) => (2, c as u8, None),
-                    KeyboardInput::Character(c) => (3, c as u8, None),
-                    KeyboardInput::Up(c) => (4, c as u8, None),
+                    KeyboardInput::Text(text) => (0, '\0', Some(text.encode_utf16().collect::<Vec<_>>())),
+                    KeyboardInput::RawDown(c) => (1, c, None),
+                    KeyboardInput::Down(c) => (2, c, None),
+                    KeyboardInput::Character(c) => (3, c, None),
+                    KeyboardInput::Up(c) => (4, c, None),
                 };
+                let key = u8::try_from(key).map_err(|_| Failure::Unsupported)?;
                 let (data, len) = units.as_ref().map_or((std::ptr::null(), 0), |text| (text.as_ptr(), text.len()));
                 // SAFETY: decoding checked the key and size. The active page is
                 // exclusive on this thread and units are live through dispatch.

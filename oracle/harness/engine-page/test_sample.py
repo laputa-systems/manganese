@@ -69,6 +69,19 @@ def contracts_probe(reference: str) -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_todo_observations(self):
+        observation = journey.todo_observation
+        self.assertEqual(observation('{"status":null,"errors":[],"count":0}'),
+                         journey.TodoObservation(None, 0, ()))
+        self.assertIs(observation('{"status":"complete","errors":[],"count":1}').status,
+                      journey.TodoState.COMPLETE)
+        for field, invalid in [('status', 'unknown'), ('count', False), ('count', -1), ('errors', {}),
+                               ('errors', [False])]:
+            record = {'status': 'empty', 'errors': [], 'count': 0}
+            record[field] = invalid
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                observation(json.dumps(record))
+
     def test_contracts_exit_after_both_profiles(self):
         with tempfile.TemporaryDirectory() as directory:
             conf = write_targets(Path(directory))

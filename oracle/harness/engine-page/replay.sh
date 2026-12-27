@@ -131,6 +131,12 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root/$js" -p1 <"$patches/../engine-closure/no-js-jit.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-js/text-imports.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-js/view-extents.patch"
+    dom=Libraries/LibWeb/Rust/src/dom
+    mkdir -p "$root/$dom"
+    cp "$probe/snapshot.rs" "$root/$dom/probe_snapshot.rs"
+    cp "$dom/mod.rs" "$dom/event_listeners.rs" "$root/$dom/"
+    printf '\nmod probe_snapshot;\n' >>"$root/$dom/mod.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$probe/listener-count.patch"
     for file in Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
         Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \

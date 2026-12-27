@@ -506,7 +506,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2`, and `SHADOWDRIVER_SOURCE` to the
+at `2346f74308377f555acd07e8d1dc9a69fd258d66`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -578,7 +578,7 @@ file per reserved CPU.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/d58a1ce/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/2346f74/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -781,7 +781,7 @@ instrumented navigation.
 
 The `geometry` journey refuses a 1 by 1 capture with no room for
 scrollbars, then restores 800 by 600 and requires the original PNG.
-The [facade](https://github.com/laputa-systems/vanadium/blob/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe/scroll.c)
+The [facade](https://github.com/laputa-systems/vanadium/blob/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe/scroll.c)
 checks the same refusal 400 pixels down a document. A refusal used
 to leave LibWeb at the intermediate size. The facade restores both
 size and scroll position. The host checks the reply against the
@@ -870,10 +870,29 @@ journeys check persistence separately.
 
 At `97e92db3` the first three passed but the renderer exited during
 React startup. A lookup of `navigation.currentEntry` hit an assertion
-before the navigation entry list had been initialized. The [facade](https://github.com/laputa-systems/vanadium/tree/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe)
+before the navigation entry list had been initialized. The [facade](https://github.com/laputa-systems/vanadium/tree/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe)
 now sets the entry URL and origin and initializes navigation history
 before preloads. The page has one current entry at index zero. The
 opaque document still has none.
+
+### Reading the live document
+
+The static page sends its active document to [one Rust traversal](https://github.com/laputa-systems/vanadium/tree/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe#reading-the-live-document).
+It enumerates connected nodes and attributes and counts listeners.
+The host still validates each record and owns the serialized result.
+A callback can refuse a record. The walker stops before reading the
+next one. The page uses the donor's abort-on-panic release profile
+for inspection and key dispatch. Neither may unwind through C++.
+
+The old and new walkers both passed `navigation --snapshot`. The
+13 records covered a script-edited style, SVG, text and a comment.
+The fixture refused every position in turn. The lifetime check
+preserved node identities through young and full collections and
+then observed the replacement text after XHR. It ran 37 collections,
+six young. With the new walker the 60 sample and 356 protected rows
+matched the previous run byte for byte, including five outstanding
+margin cases. The shell bytes also matched. The four C++ facade
+objects shed 2,285 text bytes. The full browser grew 75,936 bytes.
 
 ### Keyboard and text input
 
@@ -892,7 +911,7 @@ fail before dispatch. Space scrolls while held and the browser
 observes one scrollend after release. At `bea13f23` the first
 key request returned CDP error -32601.
 
-The [facade check](https://github.com/laputa-systems/vanadium/tree/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe#keyboard-and-text-input)
+The [facade check](https://github.com/laputa-systems/vanadium/tree/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe#keyboard-and-text-input)
 also moves focus inside handlers. For a combined stroke, changing
 focus during keydown edits the second field. The same is true of
 changing focus in beforeinput during text insertion. In both cases
@@ -944,12 +963,12 @@ clear. A longer internal timer remained in the trial.
 A numeric loopback address does not exercise suffix lookup. The static
 pool test also visits `localhost` with one and ten tabs. Both spellings
 must complete an XHR and a callback fetch on tab ten. The host supplies
-each response. The [named fixture](https://github.com/laputa-systems/vanadium/blob/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe/requests.md#concurrent-transfers)
+each response. The [named fixture](https://github.com/laputa-systems/vanadium/blob/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe/requests.md#concurrent-transfers)
 keeps preload decisions. The isolated HTTP-only origin has no dynamic
 HSTS history. Without the fixture provider a missing RequestServer
 upgraded every localhost XHR to HTTPS and the origin check rejected
 it. Other hosts and ports cannot use this channel. Real profiles need
-browser-owned policy. The [HSTS control](https://github.com/laputa-systems/vanadium/blob/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe/lifetime.cpp)
+browser-owned policy. The [HSTS control](https://github.com/laputa-systems/vanadium/blob/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe/lifetime.cpp)
 keeps the provider's answer before activation, for other hosts and
 after teardown. A positive preload answer still takes precedence on
 the active fixture host.
@@ -1060,12 +1079,12 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,597,816 byte static PIE,
-SHA-256 `6554b35e00c9712e770ddd0bb988b88d2715f6c2d90e0fcb0f0006ec4fd554f0`.
+On 2026-12-27 the build above produced a 165,673,752 byte static PIE,
+SHA-256 `b878967b82c8cf1aef0270528bd124d8e985855ac219bca605d8874a8c56d858`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
-* All fourteen facade checks and the missing-table control passed. The
+* All fifteen facade checks and the missing-table control passed. The
   browser passed all eighteen journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
@@ -1075,9 +1094,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 101,524 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,231,680 bytes charged and the whole trial at
-  161,935,360. Neither limit recorded an event during either crawl.
+  page used 99,356 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,735,488 bytes charged and the whole trial at
+  164,675,584. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1087,7 +1106,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,040 KiB under
+  page or network worker. Network virtual size was 134,100 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1113,11 +1132,11 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 722 contributed 6,686,686 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 57,288 bytes. Some of the largest inputs follow.
+contributed 55,003 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,508,580 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,584,966 |
 | Skia | 615 | 4,358,805 |
 | LibWeb C++ | 365 | 3,712,384 |
 | OpenSSL crypto | 858 | 3,461,957 |
