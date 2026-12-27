@@ -28,7 +28,7 @@ pub type Live<'a> = Parser<RefCell<Direct<'a>>>;
 
 pub fn new<'a>(cx: &'a Context, source: &str) -> Result<Live<'a>> {
     let host = Direct {
-        tree: Tree::new(cx).map_err(|_| Rejection::Allocation)?,
+        tree: Tree::new(cx)?,
         pending: None,
         error: None,
         attributes: ATTRIBUTE_BUDGET,
@@ -63,7 +63,7 @@ pub fn resume(parser: &mut Live<'_>, nested: bool) -> Result<Option<String>> {
 }
 
 impl From<web_dom::Error> for Rejection {
-    fn from(_: web_dom::Error) -> Self { Self::Checkpoint }
+    fn from(error: web_dom::Error) -> Self { Self::Dom(error) }
 }
 
 fn handle(n: &Node) -> TreeNode { node((n.key().get() - 1) as usize) }
@@ -77,8 +77,8 @@ impl Direct<'_> {
         if let Some(reason) = self.error { return Err(reason); }
         if self.pending.is_some() { return Err(Rejection::Detached); }
         if finish {
-            while self.tree.current() != 0 { self.tree.close().map_err(|_| Rejection::CloseElement)?; }
-            self.tree.close().map_err(|_| Rejection::CloseDocument)?;
+            while self.tree.current() != 0 { self.tree.close()?; }
+            self.tree.close()?;
         } else {
             self.tree.checkpoint()?;
         }
@@ -87,12 +87,12 @@ impl Direct<'_> {
 
     fn position(&self, n: TreeNode) -> Result<usize> {
         let key = NonZeroU32::try_from(n.address().addr()).map_err(|_| Rejection::Detached)?;
-        self.tree.parser_position(key).map_err(|_| Rejection::Detached)
+        Ok(self.tree.parser_position(key)?)
     }
 
     fn stage(&mut self, data: Data) -> Result<TreeNode> {
         if self.pending.is_some() { return Err(Rejection::Detached); }
-        let key = self.tree.next_key().map_err(|_| Rejection::Allocation)?;
+        let key = self.tree.next_key()?;
         self.pending = Some(data);
         Ok(node((key.get() - 1) as usize))
     }
@@ -149,8 +149,7 @@ impl Direct<'_> {
         };
         if let Some(previous) = previous && let Data::Text(old) = &*previous.data() {
             let units: Vec<_> = old.encode_utf16().chain(value.encode_utf16()).collect();
-            self.characters = previous.replace_character_data(&units, self.characters)
-                .map_err(|_| Rejection::CharacterData)?;
+            self.characters = previous.replace_character_data(&units, self.characters)?;
             return Ok(());
         }
         self.insert(parent, loc.offset, Data::Text(value))
@@ -182,8 +181,8 @@ impl Direct<'_> {
                 .map_err(|_| Rejection::Insertion)?;
             return Ok(());
         }
-        while self.tree.current() != parent { self.tree.close().map_err(|_| Rejection::Close)?; }
-        self.tree.append(data).map_err(|_| Rejection::Append)
+        while self.tree.current() != parent { self.tree.close()?; }
+        Ok(self.tree.append(data)?)
     }
 }
 
@@ -233,8 +232,7 @@ static HOST: TreeHost = TreeHost {
         let data = owner.data();
         let Data::Element(e) = &*data else { return Err(Rejection::Attribute); };
         if e.attr(&name).is_none() {
-            host.attributes = owner.update_attribute(&name, Some(&text(value)?), host.attributes)
-                .map_err(|_| Rejection::Attribute)?;
+            host.attributes = owner.update_attribute(&name, Some(&text(value)?), host.attributes)?;
         }
         Ok(())
     }),
@@ -311,13 +309,29 @@ mod tests {
             ("<template><svg></svg></template>", Rejection::Template),
             ("<body><math></math><script>later()</script>", Rejection::Namespace),
             ("<head></head> <style></style>", Rejection::Reopen),
+            ("<head></head> <style></style>ddd", Rejection::Reopen),
+            ("<head></head><!-- --><style></style><!-- --><script></script>", Rejection::Reopen),
             ("<b><p>x</b>y", Rejection::Reparent),
         ] {
             assert_eq!(parse(&cx, source).err(), Some(reason), "{source}");
         }
+    }
+
+    #[test]
+    fn direct_callbacks_preserve_dom_limits_and_unsupported_features() {
+        let cx = Context::new(16 << 20, false).unwrap();
         let mut source = "<br>".repeat(web_dom::MAX_NODES - 4);
         assert_eq!(parse(&cx, &source).unwrap().count(), web_dom::MAX_NODES);
         source.push_str("<br>");
-        assert_eq!(parse(&cx, &source).err(), Some(Rejection::Allocation));
+        let limit = parse(&cx, &source).unwrap_err();
+        assert_eq!(limit, Rejection::Dom(web_dom::Error::Limit));
+        assert_eq!(limit.label(), "dom-limit");
+
+        // The second body token adds a missing attribute to a live node.
+        let name = "a".repeat(web_dom::MAX_ATTRIBUTE_NAME + 1);
+        assert_eq!(parse(&cx, &format!("<body><body {name}>")).unwrap_err(), limit);
+        let unsupported = parse(&cx, "<body><body onload='run()'><svg>").unwrap_err();
+        assert_eq!(unsupported, Rejection::Dom(web_dom::Error::Unsupported("event handler")));
+        assert_eq!(unsupported.label(), "dom-unsupported");
     }
 }

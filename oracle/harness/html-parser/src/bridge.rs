@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, Rejection>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
+    Dom(web_dom::Error),
     Allocation, Cycle, PublishedMove, PublishedEdit, Fragment, Doctype, ProcessingInstruction,
     Template, Namespace, AttributeNamespace, Reopen, Close, Append, Removal, Checkpoint,
     CloseElement, CloseDocument, ScriptBudget, Detached, Reparent, Attribute, CharacterData, Insertion,
@@ -15,6 +16,8 @@ pub enum Rejection {
 impl Rejection {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Dom(web_dom::Error::Limit) => "dom-limit",
+            Self::Dom(web_dom::Error::Unsupported(_)) => "dom-unsupported",
             Self::Allocation => "oom",
             Self::Cycle => "cycle",
             Self::PublishedMove => "published-move",

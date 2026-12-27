@@ -66,6 +66,10 @@ The program validates all filenames before emitting rows. Use
   rejects unsupported node types, changes to published nodes, moves
   and removals. Each loss list identifies native matches missed by
   that adapter. The direct column reports the first rejected operation.
+  Direct DOM errors keep Vanadium's typed cause. The report uses
+  `dom-limit` for an exhausted budget or invalid index and
+  `dom-unsupported` for an unsupported feature. Neither implies a
+  failure while publishing a script checkpoint.
 * For each of the 58 local documents, compare Vanadium serialization
   with Hydrogen's inert parse and separately with the navigated DOM.
   Static adapters do not run scripts from these documents. Navigation
@@ -111,10 +115,14 @@ The direct path has 89 mismatches and 456 rejections. Of the 81 matches
 lost versus projected Ladybird, 53 require reparenting, 15 require removal,
 10 encounter foreign elements absent from the final projected tree and
 three append to closed elements. Two of these three match native Vanadium,
-`tests3.dat:3` and `webkit01.dat:36`. Both add content to a closed head
-after an intervening sibling. A parser operation for appending to closed
-parents would address these cases. The post-parse DOM move API requires
-a completed document. Adoption-agency recovery during parsing still
+`tests3.dat:3` and `webkit01.dat:36`. Both add a style element to a
+closed head after a comment or whitespace has been appended to its parent.
+At `38344ee`, `Tree::append` targets the current open element.
+`Tree::insert_before_table` requires an open table, including for
+`InsertionPoint::AppendTo`. Neither input has a table. The host reports
+`reopen` because it needs a parser operation to append to a closed parent
+while preserving its later siblings and the open path. `Index::move_before`
+requires a completed document. Adoption-agency recovery during parsing still
 needs a live move operation. Other rejections cover 210 more namespace
 cases, 124 templates and 41 unrepresentable doctypes.
 
