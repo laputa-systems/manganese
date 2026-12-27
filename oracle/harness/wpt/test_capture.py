@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import zlib
 
 import local
-from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, standard_cases, verify_browser
+from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, standard_cases, verify_browser, visit
 from references import Pair, Relation, encode_pairs, inventory, pair
 from resources_linux import require_host, resource
 
@@ -161,7 +161,7 @@ class CaptureTest(unittest.TestCase):
                     documents(tree, paths)
 
     def test_navigation_errors_report_the_document_and_stop(self):
-        client = Mock()
+        client = Mock(events=[])
         client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {}, {'errorText': 'failed'}, {}]
         client.wait_event.return_value = {'sessionId': 'p'}
         process = Mock()
@@ -184,6 +184,36 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(client.wait_event.call_count, 3)
         client.send.assert_any_call('Emulation.setDeviceMetricsOverride',
                                     {'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False}, session='p')
+
+    def test_cleanup_diagnostic_survives_navigation_failure(self):
+        client = Mock(events=[])
+        client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {},
+                                   {'errorText': 'unsupported page feature'}, RuntimeError('failed to close')]
+        with patch('capture.start', return_value=(Mock(), client)), self.assertRaises(RuntimeError) as failure:
+            replay(Path(), Path('first'), 'http://localhost', ['a.html'], local.read)
+        self.assertIn('first profile, a.html: could not navigate', str(failure.exception))
+        self.assertIn('\nclosing page also failed: failed to close', str(failure.exception))
+        client.close.assert_called_once()
+
+    def test_crash_during_a_visit_rejects_timeout_and_apparent_success(self):
+        for observed in [TimeoutError(), 'ok']:
+            with self.subTest(observed=observed):
+                client = Mock(events=[])
+                client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {}, {'loaderId': 'l'}, {}]
+                client.wait_event.side_effect = [{'loaderId': 'l', 'name': 'load'}, {'sessionId': 'p'}]
+
+                def read(client, url):
+                    with visit(client, url):
+                        client.events.append({'method': 'Inspector.targetCrashed'})
+                        if isinstance(observed, Exception):
+                            raise observed
+                        return observed
+
+                with patch('capture.start', return_value=(Mock(), client)), self.assertRaisesRegex(
+                        RuntimeError, 'first profile, page.html: renderer crashed'):
+                    replay(Path(), Path('first'), 'http://localhost', ['page.html'], read)
+                client.send.assert_called_with('Target.closeTarget', {'targetId': 'a'})
+                client.close.assert_called_once()
 
     def test_renderer_crash_cannot_be_a_harness_result(self):
         client = Mock()

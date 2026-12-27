@@ -285,7 +285,6 @@ def visit(client: Cdp, url: str) -> Iterator[str]:
             if isinstance(failure, NavigationError):
                 failure.cleanup_failed = True
             failure.add_note(f'closing page also failed: {error}')
-        client.events.clear()
 
 
 def document(client: Cdp, url: str) -> Cases:
@@ -334,18 +333,24 @@ def frame(client: Cdp, url: str) -> str:
 
 def replay[Result](browser: Path, profile: Path, origin: str, paths: list[str],
            read: Callable[[Cdp, str], Result]) -> dict[str, Result]:
+    def crashed() -> bool:
+        return any(event.get('method') == 'Inspector.targetCrashed' for event in client.events)
+
     process, client = start(browser, profile, False)
     try:
         output: dict[str, Result] = {}
         for path in paths:
             try:
                 output[path] = read(client, origin + '/' + path)
-            except TimeoutError as error:
-                crashed = any(event.get('method') == 'Inspector.targetCrashed' for event in client.events)
-                reason = 'renderer crashed' if crashed else 'timed out'
-                raise RuntimeError(f'{profile.name} profile, {path}: {reason}') from error
             except (OSError, ValueError, RuntimeError) as error:
-                raise RuntimeError(f'{profile.name} profile, {path}: {error}') from error
+                reason = 'timed out' if isinstance(error, TimeoutError) else str(error)
+                if crashed():
+                    reason = f'renderer crashed: {reason}'
+                detail = '\n'.join([reason, *getattr(error, '__notes__', ())])
+                raise RuntimeError(f'{profile.name} profile, {path}: {detail}') from error
+            if crashed():
+                raise RuntimeError(f'{profile.name} profile, {path}: renderer crashed')
+            client.events.clear()
         client.send('Browser.close')
         if process.wait(timeout=10) != 0:
             raise RuntimeError('Hydrogen did not shut down cleanly')
