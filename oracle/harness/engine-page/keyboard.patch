@@ -1,0 +1,38 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -197,6 +197,14 @@
+         Ok(())
+     }
+
++    pub fn keyboard(&mut self, input: web_protocol::KeyboardInput) -> io::Result<()> {
++        let (reply, _) = self.process.call(ToPage::Keyboard { id: self.process.next, input }, None)?;
++        match reply {
++            FromPage::KeyboardProcessed { .. } => Ok(()),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
+     pub fn mouse(&mut self, width: u32, height: u32, input: web_protocol::MouseInput) -> io::Result<()> {
+         let (reply, _) = self.process.call(ToPage::Mouse { id: self.process.next, width, height, input }, None)?;
+         match reply {
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -1,4 +1,6 @@
+ mod dom;
++#[path = "../../../../oracle/harness/engine-page/keyboard.rs"]
++mod keyboard;
+
+ pub(super) use dom::{Dom, NodeIds};
+
+@@ -335,6 +337,11 @@
+                 *poll_requests = true;
+                 return self.evaluate(params);
+             }
++            "Input.dispatchKeyEvent" | "Input.insertText" => {
++                let input = if method == "Input.insertText" { keyboard::insert(params)? } else { keyboard::event(params)? };
++                *poll_requests = true;
++                self.page.keyboard(input)?;
++            }
+             "Input.dispatchMouseEvent" => {
+                 *poll_requests = true;
+                 self.mouse(params)?;

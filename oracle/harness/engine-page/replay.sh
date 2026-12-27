@@ -118,6 +118,10 @@ if [ "$variant" != requests ]; then
     sha256sum "$source" "$navigation" "$services" "$patches/record.patch" "$patches/services.patch" "$patches/queue.patch" "$patches/decommit.patch"
 fi
 if [ "$variant" = static ]; then
+    keys=Libraries/LibWeb/Rust/src/html/key_input.rs
+    mkdir -p "$root/${keys%/*}"
+    cat "$keys" "$probe/keyboard.rs" >"$root/$keys"
+    sha256sum "$probe/keyboard.rs"
     js=Libraries/LibJS/Rust/src
     for file in runtime/string_prototype.rs runtime/bound_function.rs runtime/data_view_prototype.rs \
         interpreter/slow_paths/mod.rs interpreter/vm.rs; do

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from enum import StrEnum
 import hashlib
 import json
+import math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -44,6 +45,7 @@ class Case(StrEnum):
     ORIGIN = 'origin'
     TURNS = 'turns'
     GEOMETRY = 'geometry'
+    KEYBOARD = 'keyboard'
     SILENT = 'silent'
     SOCKET = 'socket'
     MEDIA = 'media'
@@ -220,6 +222,87 @@ def check_late_response(client: capture.Cdp, page: str, url: str, release: threa
         raise ValueError('previous state survived replacement')
     if client.send('Network.getCookies', {'urls': [url + 'next']}, session=page).get('cookies') != []:
         raise ValueError('canceled response set a cookie')
+
+
+def send_key(client: capture.Cdp, page: str, kind: str, key: str, code: str, number: int, typed: str = '') -> None:
+    params = dict(type=kind, key=key, code=code, windowsVirtualKeyCode=number)
+    if typed:
+        params.update(text=typed, unmodifiedText=typed)
+    client.send('Input.dispatchKeyEvent', params, session=page)
+
+
+def keyboard(client: capture.Cdp) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / 'edit.html').write_text("""<!doctype html><meta charset=utf-8>
+            <input id=field><script>
+            window.keys=[];
+            window.edits=[];
+            for (const name of ['keydown','keypress','keyup']) {
+                field.addEventListener(name, e=>keys.push([e.type,e.key,e.isTrusted]));
+            }
+            for (const name of ['beforeinput','input']) {
+                field.addEventListener(name, e=>{
+                    edits.push([e.type,e.inputType,e.data,e.isTrusted]);
+                    if(e.data==='skip') e.preventDefault();
+                });
+            }
+            field.focus();
+            </script>""", encoding='utf-8')
+        with capture.serve(root) as origin, capture.visit(client, origin + '/edit.html') as page:
+            for kind in ['rawKeyDown', 'char', 'keyUp']:
+                char = kind == 'char'
+                send_key(client, page, kind, 'a', 'KeyA', 97 if char else 65, 'a' if char else '')
+            events = json.loads(text(client, page, 'JSON.stringify(keys)'))
+            if events != [[name, 'a', True] for name in ['keydown', 'keypress', 'keyup']]:
+                raise ValueError(f'unexpected trusted key events {events!r}')
+            for value in ['é🌱', 'skip']:
+                client.send('Input.insertText', {'text': value}, session=page)
+            events = json.loads(text(client, page, 'JSON.stringify(edits)'))
+            expected = [[kind, 'insertText', value, True]
+                        for value in ['a', 'é🌱'] for kind in ['beforeinput', 'input']]
+            if events != expected + [['beforeinput', 'insertText', 'skip', True]]:
+                raise ValueError(f'unexpected input events {events!r}')
+            for method, params, code in [
+                ('Input.dispatchKeyEvent', dict(type='rawKeyDown', key='a', code='KeyB'), -32602),
+                ('Input.dispatchKeyEvent', dict(type='char', key='a', text='b'), -32602),
+                ('Input.dispatchKeyEvent', dict(type='keyUp', key='a', modifiers=2), -32000),
+                ('Input.insertText', {'text': '🌱' * 1025}, -32602),
+            ]:
+                try:
+                    client.send(method, params, session=page)
+                except CdpError as error:
+                    if error.error.get('code') != code:
+                        raise
+                else:
+                    raise ValueError(f'{method} accepted invalid input')
+            if text(client, page, "keys.length+'|'+edits.length+'|'+field.value") != '3|5|aé🌱':
+                raise ValueError('canceled input changed the value or invalid input reached the document')
+            print('trusted keys, Unicode insertion, cancellation and invalid input checked', flush=True)
+            content = text(client, page, """(() => {
+                field.blur();
+                document.body.style.height = '3200px';
+                window.released = 0;
+                document.addEventListener('scrollend', () => released++);
+                return String(document.documentElement.scrollHeight > innerHeight);
+            })()""")
+            if content != 'true':
+                raise ValueError('expected scrollable keyboard fixture')
+            send_key(client, page, 'keyDown', ' ', 'Space', 32, ' ')
+            deadline = time.monotonic() + 3
+            while text(client, page, 'String(scrollY > 0)') != 'true':
+                if time.monotonic() >= deadline:
+                    raise ValueError('space did not scroll')
+                time.sleep(0.02)
+            if text(client, page, 'String(released)') != '0':
+                raise ValueError('space scroll finished before release')
+            send_key(client, page, 'keyUp', ' ', 'Space', 32)
+            deadline = time.monotonic() + 3
+            while text(client, page, 'String(released)') != '1':
+                if time.monotonic() >= deadline:
+                    raise ValueError('space release did not finish the scroll')
+                time.sleep(0.02)
+            print('space scrolled and keyup finished the gesture', flush=True)
 
 
 def timed_services(client: capture.Cdp) -> None:
@@ -478,6 +561,12 @@ def click(client: capture.Cdp, page: str, x: float, y: float) -> None:
         client.send('Input.dispatchMouseEvent', params, session=page)
 
 
+class TodoState(StrEnum):
+    EMPTY = 'empty'
+    PENDING = 'pending'
+    COMPLETE = 'complete'
+
+
 def todo_applications(browser: Path, source: Path) -> None:
     with tempfile.TemporaryDirectory() as directory:
         tree = Path(directory)
@@ -485,20 +574,23 @@ def todo_applications(browser: Path, source: Path) -> None:
         with connected(browser) as client, capture.serve(tree) as root:
             for name in todos.APPLICATIONS:
                 with capture.visit(client, f'{root}/{name}.html') as page:
-                    def wait_for(expected: str) -> None:
+                    def wait_for(expected: TodoState) -> None:
                         deadline = time.monotonic() + 4
                         while True:
-                            state = text(client, page, """(() => {
-                                if (window.errors.length) return JSON.stringify(window.errors);
-                                if (!document.querySelector('.new-todo')) return 'no input';
+                            state = json.loads(text(client, page, """(() => {
                                 const rows = document.querySelectorAll('.todo-list li');
-                                if (rows.length === 0) return 'empty';
-                                if (rows.length !== 1 || !rows[0].textContent.includes('Buy tea'))
-                                    return document.body.innerText.slice(0,200);
-                                if (!rows[0].classList.contains('completed')) return 'pending';
-                                return window.trustedToggle ? 'complete' : 'untrusted';
-                            })()""")
-                            if state == expected:
+                                const ready = !!document.querySelector('.new-todo');
+                                let status = null;
+                                if (ready && rows.length === 0) status = 'empty';
+                                if (ready && rows.length === 1 && rows[0].textContent.includes('Buy tea')) {
+                                    if (!rows[0].classList.contains('completed')) status = 'pending';
+                                    else if (window.trustedToggle) status = 'complete';
+                                }
+                                return JSON.stringify({status, errors: window.errors, count: rows.length});
+                            })()"""))
+                            if state['errors']:
+                                raise ValueError(f'{name} script errors {state["errors"]!r}')
+                            if state['status'] == expected:
                                 break
                             if time.monotonic() >= deadline:
                                 raise ValueError(f'{name} expected {expected}, saw {state!r}')
@@ -509,30 +601,30 @@ def todo_applications(browser: Path, source: Path) -> None:
                             const rect = document.querySelector({json.dumps(selector)}).getBoundingClientRect();
                             return JSON.stringify([rect.x+rect.width/2,rect.y+rect.height/2]);
                         }})()""")
-                        x, y = json.loads(center)
-                        click(client, page, x, y)
+                        point = json.loads(center)
+                        if (not isinstance(point, list) or len(point) != 2
+                                or not all(type(p) in (int, float) and math.isfinite(p) for p in point)):
+                            raise ValueError(f'{name} invalid center for {selector}: {point!r}')
+                        click(client, page, *point)
 
-                    wait_for('empty')
+                    wait_for(TodoState.EMPTY)
                     before = screenshot(client, page)
-                    text(client, page, """(() => {
-                        const input = document.querySelector('.new-todo');
-                        input.focus();
-                        input.value = 'Buy tea';
-                        input.dispatchEvent(new Event('input', {bubbles:true}));
-                        for (const type of ['keydown','keyup'])
-                            input.dispatchEvent(new KeyboardEvent(type,{key:'Enter',bubbles:true}));
-                        if (input.value) input.dispatchEvent(new Event('change',{bubbles:true}));
-                        return 'submitted';
-                    })()""")
-                    wait_for('pending')
+                    press('.new-todo')
+                    client.send('Input.insertText', {'text': 'Buy tea'}, session=page)
+                    send_key(client, page, 'keyDown', 'Enter', 'Enter', 13, '\r')
+                    send_key(client, page, 'keyUp', 'Enter', 'Enter', 13)
+                    click(client, page, 10, 10)
+                    if text(client, page, 'String(window.trustedEdit && window.trustedEnter)') != 'true':
+                        raise ValueError(f'{name} missed trusted input or Enter')
+                    wait_for(TodoState.PENDING)
                     pending = screenshot(client, page)
                     press('.todo-list input.toggle')
-                    wait_for('complete')
+                    wait_for(TodoState.COMPLETE)
                     complete = screenshot(client, page)
                     if len({before, pending, complete}) != 3:
                         raise ValueError(f'{name} had identical frames for distinct states')
                     press('button.clear-completed')
-                    wait_for('empty')
+                    wait_for(TodoState.EMPTY)
                     if text(client, page, 'String(window.trustedClear)') != 'true':
                         raise ValueError(f'{name} cleared without a trusted click')
                     print(name, 'submitted, toggled and cleared', before, pending, complete, flush=True)
@@ -1001,6 +1093,8 @@ def run(browser: Path, case: Case) -> None:
                     if text(client, page, "document.title+'|'+location.origin") != title + '|null':
                         raise ValueError(f'unexpected origin for {url}')
                     print(url, 'opaque origin serialized as null', flush=True)
+        elif case is Case.KEYBOARD:
+            keyboard(client)
         elif case is Case.SERVICES:
             timed_services(client)
         elif case is Case.STARTUP:

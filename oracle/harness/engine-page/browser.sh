@@ -7,10 +7,12 @@ wpt_stage=$1
 out=$2
 harness=$PWD/oracle/harness/engine-page
 mkdir -p "$TMPDIR/target" "$out/host"
-mkdir -p "$wpt_stage/crates/manganese/src" "$wpt_stage/scripts"
-for file in crates/manganese/src/main.rs crates/manganese/src/browser.rs crates/manganese/src/devtools.rs scripts/native; do cp "$file" "$wpt_stage/$file"; done
+inspector=crates/manganese/src/devtools/inspector.rs
+mkdir -p "$wpt_stage/crates/manganese/src/devtools" "$wpt_stage/scripts"
+for file in "$inspector" crates/manganese/src/main.rs crates/manganese/src/browser.rs crates/manganese/src/devtools.rs scripts/native; do cp "$file" "$wpt_stage/$file"; done
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/embedded.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scheduling.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/keyboard.patch"
 child=crates/manganese/src/child.rs
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
@@ -39,6 +41,7 @@ bwrap --die-with-parent --unshare-user --dev-bind / / \
     --ro-bind "$wpt_stage/crates/manganese/src/main.rs" "$PWD/crates/manganese/src/main.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/browser.rs" "$PWD/crates/manganese/src/browser.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/devtools.rs" "$PWD/crates/manganese/src/devtools.rs" \
+    --ro-bind "$wpt_stage/$inspector" "$PWD/$inspector" \
     --ro-bind "$wpt_stage/url.rs" "$PWD/crates/url/src/lib.rs" \
     --ro-bind "$wpt_stage/workspace.toml" "$PWD/Cargo.toml" \
     --ro-bind "$wpt_stage/Cargo.lock" "$PWD/Cargo.lock" \

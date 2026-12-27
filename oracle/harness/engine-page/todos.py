@@ -33,6 +33,15 @@ body { font: 18px sans-serif; margin: 30px; }
 window.errors=[];
 window.addEventListener('error',event=>errors.push(event.message));
 window.addEventListener('unhandledrejection',event=>errors.push(String(event.reason)));
+window.trustedEdit=false;
+window.trustedEnter=false;
+document.addEventListener('input',event=>{
+    if (event.target.matches('input.new-todo') && event.target.value==='Buy tea')
+        window.trustedEdit=event.isTrusted;
+},true);
+document.addEventListener('keydown',event=>{
+    if (event.target.matches('input.new-todo') && event.key==='Enter') window.trustedEnter=event.isTrusted;
+},true);
 window.trustedToggle=false;
 window.trustedClear=false;
 document.addEventListener('click',event=>{

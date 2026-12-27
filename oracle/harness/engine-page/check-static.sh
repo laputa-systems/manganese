@@ -19,7 +19,7 @@ clang -Wall -Wextra -Werror -fPIE -std=c11 -c "$source/standalone-random.c" -o "
 for test in navigation smoke requests scroll pixels; do
     set --
     if [ "$test" = smoke ]; then set -- -DLB_REQUESTS; fi
-    if [ "$test" = requests ]; then set -- -DLB_MANUAL_TICK; fi
+    case "$test" in navigation|requests) set -- -DLB_MANUAL_TICK ;; esac
     clang -Wall -Wextra -Werror -fPIE -std=c11 "$@" -c "$source/$test.c" -o "$dir/test/$test.o"
     clang -fuse-ld=lld -L"$rustlib" -static-pie -Wl,--gc-sections,--threads="$CPU_SLOT_COUNT" \
         "$dir/test/$test.o" "$dir/test/standalone-random.o" "-Wl,@$dir/standalone.rsp" -lgcc_eh -o "$dir/test/$test"
@@ -32,6 +32,7 @@ for test in navigation smoke requests scroll pixels; do
     check "$test"
     if [ "$test" = navigation ]; then
         check navigation --opaque
+        check navigation --keyboard
         check navigation --frame
         check navigation --missing-image
         check navigation --scripts

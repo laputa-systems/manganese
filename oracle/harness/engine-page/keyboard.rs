@@ -1,0 +1,62 @@
+//! CDP keyboard commands supported by the confined page fixture.
+
+use devtools_endpoint::dispatchable::{FieldKind, FieldValue};
+use web_protocol::{KeyboardInput, MAX_INSERT_TEXT};
+
+use super::{Error, Result, fields, optional, required};
+
+pub(super) fn insert(params: Option<&[u8]>) -> Result<KeyboardInput> {
+    let [Some(FieldValue::Utf16(units))] = fields(params, [required("text", FieldKind::Utf16)])? else {
+        return Err(Error::Invalid("Missing text".into()));
+    };
+    let text = String::from_utf16(&units).map_err(|_| Error::Invalid("Invalid text".into()))?;
+    if text.len() > MAX_INSERT_TEXT {
+        return Err(Error::Invalid("Text exceeds insertion limit".into()));
+    }
+    Ok(KeyboardInput::Text(text))
+}
+
+pub(super) fn event(params: Option<&[u8]>) -> Result<KeyboardInput> {
+    use FieldKind::{Array, Bool, Int, String as Text};
+    let [kind, key, code, text, unmodified, windows, native, modifiers, repeat, keypad, system, location, commands] =
+        fields(params, [
+            required("type", Text), required("key", Text), optional("code", Text),
+            optional("text", Text), optional("unmodifiedText", Text),
+            optional("windowsVirtualKeyCode", Int), optional("nativeVirtualKeyCode", Int),
+            optional("modifiers", Int), optional("autoRepeat", Bool), optional("isKeypad", Bool),
+            optional("isSystemKey", Bool), optional("location", Int), optional("commands", Array),
+        ])?;
+    if [modifiers, location].into_iter().flatten().any(|v| v != FieldValue::Int(0))
+        || [repeat, keypad, system].into_iter().flatten().any(|v| v != FieldValue::Bool(false))
+        || commands.is_some()
+    {
+        return Err(Error::Unavailable("Unsupported key options".into()));
+    }
+    let (Some(FieldValue::String(kind)), Some(FieldValue::String(name))) = (kind, key) else {
+        return Err(Error::Invalid("Missing keyboard event fields".into()));
+    };
+    let (key, expected) = match name.as_bytes() {
+        b"Enter" => ('\r', "Enter".into()),
+        b" " => (' ', "Space".into()),
+        [digit @ b'0'..=b'9'] => (char::from(*digit), format!("Digit{name}")),
+        [letter @ b'a'..=b'z'] => (char::from(*letter), format!("Key{}", name.to_ascii_uppercase())),
+        _ => return Err(Error::Unavailable("Unsupported key".into())),
+    };
+    let (input, types_text) = match kind.as_str() {
+        "rawKeyDown" => (KeyboardInput::RawDown(key), false),
+        "keyDown" => (KeyboardInput::Down(key), true),
+        "char" => (KeyboardInput::Character(key), true),
+        "keyUp" => (KeyboardInput::Up(key), false),
+        _ => return Err(Error::Invalid("Invalid key event type".into())),
+    };
+    let virtual_key = if kind == "char" { key } else { key.to_ascii_uppercase() } as i32;
+    let typed = if types_text { key.to_string() } else { String::new() };
+    if code.is_some_and(|v| v != FieldValue::String(expected))
+        || [windows, native].into_iter().flatten().any(|v| v != FieldValue::Int(virtual_key) && v != FieldValue::Int(0))
+        || text.unwrap_or_else(|| FieldValue::String(String::new())) != FieldValue::String(typed.clone())
+        || unmodified.is_some_and(|v| v != FieldValue::String(typed))
+    {
+        return Err(Error::Invalid("Inconsistent keyboard event fields".into()));
+    }
+    Ok(input)
+}

@@ -40,6 +40,8 @@ unsafe extern "C" {
     #[cfg(not(feature = "local-page"))]
     unsafe fn lb_eval(page: *mut c_void, source: *const u8, length: usize,
         output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_keyboard(page: *mut c_void, phase: u8, key: u8, units: *const u16, length: usize) -> c_int;
     unsafe fn lb_mouse(page: *mut c_void, x: f64, y: f64, action: u32, click_count: u32) -> c_int;
     #[cfg(feature = "pixels")]
     unsafe fn lb_render(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
@@ -134,6 +136,25 @@ impl Host {
             (request @ (ToPage::Viewport { .. } | ToPage::Scroll { .. } | ToPage::Reveal { .. }
                 | ToPage::Wheel { .. } | ToPage::ContentQuads { .. } | ToPage::Capture { .. }), None) =>
                 self.geometry(request),
+            #[cfg(feature = "embedded")]
+            (ToPage::Keyboard { id, input }, None) => {
+                use web_protocol::KeyboardInput;
+                let (phase, key, units) = match input {
+                    KeyboardInput::Text(text) => (0, 0, Some(text.encode_utf16().collect::<Vec<_>>())),
+                    KeyboardInput::RawDown(c) => (1, c as u8, None),
+                    KeyboardInput::Down(c) => (2, c as u8, None),
+                    KeyboardInput::Character(c) => (3, c as u8, None),
+                    KeyboardInput::Up(c) => (4, c as u8, None),
+                };
+                let (data, len) = units.as_ref().map_or((std::ptr::null(), 0), |text| (text.as_ptr(), text.len()));
+                // SAFETY: decoding checked the key and size. The active page is
+                // exclusive on this thread and units are live through dispatch.
+                match unsafe { lb_keyboard(self.page, phase, key, data, len) } {
+                    0 => Ok((FromPage::KeyboardProcessed { id }, None)),
+                    1 | 2 => Err(Failure::Unsupported),
+                    _ => Err(Failure::Internal),
+                }
+            }
             (ToPage::Mouse { id, width, height, input }, None) => {
                 #[cfg(feature = "local-page")]
                 self.viewport(width, height)?;

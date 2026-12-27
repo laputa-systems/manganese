@@ -33,14 +33,14 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,571,576 byte file with embedded fonts. All seventeen browser journeys,
+  165,597,816 byte file with embedded fonts. All eighteen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 125,255,680 charged
+  pending request passed. The pool peaked at 124,231,680 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
-  from Vanadium `6d8bb47`. With no further client commands the page
+  from Vanadium `d58a1ce`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
@@ -92,9 +92,11 @@ This is the single plan for this repository: all current and future work, and th
   The revised host check also preserves opaque data documents.
   After a renderer exit during React startup, the page initializes its
   active history entry before the first preload. The [TodoMVC trial](../oracle/harness/engine-page/README.md#four-todomvc-applications)
-  passed on vanilla ES6, Svelte, Vue 3 and React 17. Scripted form
-  entry and two trusted clicks produced three distinct frames in
-  each application.
+  passed on vanilla ES6, Svelte, Vue 3 and React 17. [Trusted input](../oracle/harness/engine-page/README.md#keyboard-and-text-input)
+  now drives submission, completion and clearing in all four. A
+  separate check covers Unicode entry, canceled input and Space
+  scrolling. A focus change during keypress still differs from
+  Hydrogen.
   In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
   15 of 18 patches applied cleanly at Ladybird `495196aa`. Font
   serialization, render scheduling and token cleanup changed. Keep

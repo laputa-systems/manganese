@@ -506,7 +506,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `6d8bb479944b9bf321ba175ab45337c809a3bdf5`, and `SHADOWDRIVER_SOURCE` to the
+at `d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -530,7 +530,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -578,7 +578,7 @@ file per reserved CPU.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/6d8bb47/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/d58a1ce/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -781,7 +781,7 @@ instrumented navigation.
 
 The `geometry` journey refuses a 1 by 1 capture with no room for
 scrollbars, then restores 800 by 600 and requires the original PNG.
-The [facade](https://github.com/laputa-systems/vanadium/blob/6d8bb479944b9bf321ba175ab45337c809a3bdf5/tools/libweb-probe/scroll.c)
+The [facade](https://github.com/laputa-systems/vanadium/blob/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe/scroll.c)
 checks the same refusal 400 pixels down a document. A refusal used
 to leave LibWeb at the intermediate size. The facade restores both
 size and scroll position. The host checks the reply against the
@@ -861,18 +861,45 @@ There is no timing or Speedometer score.
 All four applications (vanilla ES6, Svelte, Vue 3 and React 17)
 submitted `Buy tea`, completed the item and cleared it. The test
 checks the live DOM, page errors and three distinct screenshots.
-Submission uses a script to set the value and dispatch input, Enter
-and change events. Both button actions use real coordinates through
-CDP. The page must observe a trusted click on the checkbox and on
-the clear button. The applications use no persistent store. The
-orders and profile journeys check persistence separately.
+The browser clicks the field, inserts text, sends Enter and clicks
+outside to commit the change. It then clicks the checkbox and clear
+button. The page must observe trusted input, Enter and both button
+clicks. Earlier trials set the field and dispatched events in script.
+The applications use no persistent store. The orders and profile
+journeys check persistence separately.
 
 At `97e92db3` the first three passed but the renderer exited during
 React startup. A lookup of `navigation.currentEntry` hit an assertion
-before the navigation entry list had been initialized. The [facade](https://github.com/laputa-systems/vanadium/tree/6d8bb479944b9bf321ba175ab45337c809a3bdf5/tools/libweb-probe)
+before the navigation entry list had been initialized. The [facade](https://github.com/laputa-systems/vanadium/tree/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe)
 now sets the entry URL and origin and initializes navigation history
 before preloads. The page has one current entry at index zero. The
 opaque document still has none.
+
+### Keyboard and text input
+
+Only the private build applies [the dispatch patch](keyboard.patch).
+[The browser](keyboard.rs) accepts up to 4096 UTF-8 bytes through
+`Input.insertText`. For `Input.dispatchKeyEvent` it supports
+unmodified lowercase ASCII letters, digits, Space and Enter. Supply
+matching text on `char` or `keyDown`. Only use one of these paths
+per stroke. Send `keyUp` to finish a stroke. The split path starts
+with `rawKeyDown`. Modifiers, shortcuts, repeat and IME remain open.
+
+The `keyboard` journey requires separate trusted keydown, keypress
+and keyup, one edit per character phase and a trusted Unicode edit.
+Canceling beforeinput prevents a third edit. Inconsistent requests
+fail before dispatch. Space scrolls while held and the browser
+observes one scrollend after release. At `bea13f23` the first
+key request returned CDP error -32601.
+
+The [facade check](https://github.com/laputa-systems/vanadium/tree/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe#keyboard-and-text-input)
+also moves focus inside handlers. For a combined stroke, changing
+focus during keydown edits the second field. The same is true of
+changing focus in beforeinput during text insertion. In both cases
+the pinned Hydrogen browser agreed. One difference remains. With
+two inputs, let a keypress handler focus the second and send raw
+keydown, char and keyup for `d`. Hydrogen returned to the first and
+appended `d`. The trial kept the second focused and inserted nothing.
 
 ### When the client is silent
 
@@ -917,12 +944,12 @@ clear. A longer internal timer remained in the trial.
 A numeric loopback address does not exercise suffix lookup. The static
 pool test also visits `localhost` with one and ten tabs. Both spellings
 must complete an XHR and a callback fetch on tab ten. The host supplies
-each response. The [named fixture](https://github.com/laputa-systems/vanadium/blob/6d8bb479944b9bf321ba175ab45337c809a3bdf5/tools/libweb-probe/requests.md#concurrent-transfers)
+each response. The [named fixture](https://github.com/laputa-systems/vanadium/blob/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe/requests.md#concurrent-transfers)
 keeps preload decisions. The isolated HTTP-only origin has no dynamic
 HSTS history. Without the fixture provider a missing RequestServer
 upgraded every localhost XHR to HTTPS and the origin check rejected
 it. Other hosts and ports cannot use this channel. Real profiles need
-browser-owned policy. The [HSTS control](https://github.com/laputa-systems/vanadium/blob/6d8bb479944b9bf321ba175ab45337c809a3bdf5/tools/libweb-probe/lifetime.cpp)
+browser-owned policy. The [HSTS control](https://github.com/laputa-systems/vanadium/blob/d58a1ce8c003fa4d4ba47de1fcd3cbf76ffd74c2/tools/libweb-probe/lifetime.cpp)
 keeps the provider's answer before activation, for other hosts and
 after teardown. A positive preload answer still takes precedence on
 the active fixture host.
@@ -1033,13 +1060,13 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,571,576 byte static PIE,
-SHA-256 `9c9d87ca9bfec0ed606cb2a78003cd219936f901e9d594dc8620c3b05ae35534`.
+On 2026-12-27 the build above produced a 165,597,816 byte static PIE,
+SHA-256 `6554b35e00c9712e770ddd0bb988b88d2715f6c2d90e0fcb0f0006ec4fd554f0`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
-* All thirteen facade checks and the missing-table control passed. The
-  browser passed all seventeen journey modes, including 19/19 local pages,
+* All fourteen facade checks and the missing-table control passed. The
+  browser passed all eighteen journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1048,9 +1075,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,388 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 125,255,680 bytes charged and the whole trial at
-  164,667,392. Neither limit recorded an event during either crawl.
+  page used 101,524 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,231,680 bytes charged and the whole trial at
+  161,935,360. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1060,7 +1087,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,020 KiB under
+  page or network worker. Network virtual size was 134,040 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1084,15 +1111,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 722 contributed 6,686,624 bytes
+Of 961 C++ inputs reported by Ninja, 722 contributed 6,686,686 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 56,726 bytes. Some of the largest inputs follow.
+contributed 57,288 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,502,935 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,508,580 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 365 | 3,712,322 |
+| LibWeb C++ | 365 | 3,712,384 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
