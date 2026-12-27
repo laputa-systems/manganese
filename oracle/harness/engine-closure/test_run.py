@@ -1,0 +1,62 @@
+from pathlib import Path
+import unittest
+
+import run
+
+
+STATUS = """reason: completed
+completed: 21/21
+pass: 21
+fail: 0
+timeout: 0
+crashed: 0
+skipped: 0
+remaining: 0
+active views:
+  - View 1 (pid 36): about:blank (no active test)
+"""
+BINARY = Path('/source/Build/release/bin/test-web')
+MISSING = 'liblagom-webview.so.0'
+
+
+class Replay(unittest.TestCase):
+    def test_final_status(self):
+        run.check_status(STATUS, 21)
+        run.check_status(STATUS.split('  - View')[0], 21)
+        for status in [
+            STATUS.replace('completed: 21/21', 'completed: 21/22'),
+            STATUS.replace('pass: 21', 'pass: 21\npass: 20'),
+            STATUS.replace('crashed: 0\n', ''),
+            STATUS.replace('remaining: 0', 'remaining: 1'),
+            STATUS.replace('no active test', 'duration: 2s'),
+            STATUS + 'timeout: 1\n',
+        ]:
+            with self.subTest(status=status), self.assertRaises(RuntimeError):
+                run.check_status(status, 21)
+        with self.assertRaises(RuntimeError):
+            run.check_status(STATUS, 22)
+
+    def test_loader_requires_the_withheld_library_and_test_web(self):
+        error = f'Error loading shared library {MISSING}: No such file or directory (needed by {BINARY})\n'
+        run.check_exit(127, error + 'Error relocating test-web: symbol not found\n', BINARY, MISSING)
+        for code, output in [
+            (0, error), (127, ''), (127, 'wrong executable\n' + error),
+            (127, error.replace(MISSING, 'libother.so')),
+            (127, error.replace(str(BINARY), 'ladybird-net')),
+            (127, error.replace('No such file or directory', 'Permission denied')),
+        ]:
+            with self.subTest(code=code, output=output), self.assertRaises(RuntimeError):
+                run.check_exit(code, output, BINARY, MISSING)
+
+    def test_fixture_failure_even_with_zero_exit(self):
+        run.check_exit(0, 'normal output', BINARY, None)
+        for label in ['', 'HTTPS ']:
+            output = f"Failed to read {label}echo server port from buffer: ''"
+            with self.assertRaises(RuntimeError):
+                run.check_exit(0, output, BINARY, None)
+        with self.assertRaises(RuntimeError):
+            run.check_exit(127, '', BINARY, None)
+
+
+if __name__ == '__main__':
+    unittest.main()

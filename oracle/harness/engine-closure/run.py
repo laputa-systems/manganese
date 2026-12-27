@@ -136,6 +136,32 @@ def instrumentation(stage: Path, cleanup: ExitStack) -> list[str]:
     return mounts
 
 
+def check_exit(code: int, output: str, binary: Path, missing: str | None) -> None:
+    if missing is not None:
+        expected = f'Error loading shared library {missing}: No such file or directory (needed by {binary})'
+        if code != 127 or output.splitlines()[:1] != [expected]:
+            raise RuntimeError(f'expected a loader refusal for {missing}, got {code}: {output[:512]}')
+        return
+    if code:
+        raise RuntimeError(f'{binary} exit {code}: {output[-1024:]}')
+    for line in output.splitlines():
+        if re.search(r'Failed to read (?:HTTPS )?echo server port', line):
+            raise RuntimeError(f'{binary} fixture startup: {line[:512]}')
+
+
+def check_status(status: str, count: int) -> None:
+    expected = [
+        'reason: completed', f'completed: {count}/{count}', f'pass: {count}', 'fail: 0',
+        'timeout: 0', 'crashed: 0', 'skipped: 0', 'remaining: 0', 'active views:',
+    ]
+    lines = status.splitlines()
+    if count < 1 or lines[:len(expected)] != expected:
+        raise RuntimeError(f'incomplete or inconsistent test-web results: {status[:512]}')
+    for line in lines[len(expected):]:
+        if not re.fullmatch(r'  - View [0-9]+ \(pid [0-9]+\): .* \(no active test\)', line):
+            raise RuntimeError(f'unexpected final view status: {line[:512]}')
+
+
 def replay(source: Path, work: Path, stage: Path | None, *, trace: bool, missing: str | None = None) -> Trace | None:
     expected = fixtures(source, work)
     env = {'PATH': '/usr/bin', 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPYCACHEPREFIX': '/work/cache',
@@ -165,18 +191,11 @@ def replay(source: Path, work: Path, stage: Path | None, *, trace: bool, missing
             command[position:position] = instrumentation(stage, cleanup)
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=90)
     output = (work / 'output').read_text(errors='replace')
+    check_exit(result.returncode, output, source / BINARY, missing)
     if missing is not None:
-        if result.returncode != 127 or f'Error loading shared library {missing}:' not in output:
-            raise RuntimeError(f'expected a loader refusal for {missing}, got {result.returncode}: {output[:512]}')
         print('negative', missing, 'missing, loader exit 127')
         return None
-    if result.returncode or 'Failed to read echo server port' in output:
-        raise RuntimeError(f'{work} exit {result.returncode}: {output[-1024:]}')
-    status = (work / 'results/harness-status.txt').read_text().splitlines()
-    count = len(expected) + 1
-    if not {'reason: completed', f'completed: {count}/{count}', f'pass: {count}', 'fail: 0',
-            'timeout: 0', 'crashed: 0', 'skipped: 0'}.issubset(status):
-        raise RuntimeError(status)
+    check_status((work / 'results/harness-status.txt').read_text(), len(expected) + 1)
     files = work / 'tests/Text/expected'
     actual = {p.stem + '.html': p.read_text().rstrip('\n') for p in files.glob('*.txt')}
     if actual != expected:
