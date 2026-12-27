@@ -475,7 +475,11 @@ Thread creation remains forbidden.
   PID descriptors for the renderer and network worker. It killed
   only the browser. Both descriptors reported exit within five seconds.
   The launcher checked that the pool was empty, removed the remaining
-  leaf and checked for survivors in the manager group.
+  leaf and checked for survivors in the manager group. A negative
+  control in [test_sample.py](test_sample.py) leaves an independent
+  process alive past the deadline. The launcher must report the
+  timeout and stop that process through its PID descriptor. It
+  sends no signal to workers that exit in time.
 
 These are test budgets. A production policy needs a trusted launcher
 with delegation independent of agent-admit, limits before untrusted

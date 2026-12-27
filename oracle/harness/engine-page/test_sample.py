@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from pool import initial_session, kill_browser
 from sample import Basis, CdpError, Document, Outcome, Pair, Relation, capture, grade, journey, run, select
 
 HERE = Path(__file__).resolve().parent
@@ -36,6 +37,28 @@ def interrupt_probe() -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_initial_session_requires_blank_tab_and_ids(self):
+        tab = {'url': 'about:blank', 'targetId': 'tab'}
+        for targets, session in [([], 'ok'), ([tab, tab], 'ok'), ([{'url': 'about:blank'}], 'ok'),
+                                 ([dict(tab, url='data:,')], 'ok'), ([tab], 1), ([tab], '')]:
+            client = Mock()
+            client.send.side_effect = [{'targetInfos': targets}, {'sessionId': session}]
+            with self.subTest(targets=targets, session=session), self.assertRaises(ValueError):
+                initial_session(client)
+
+    def test_timeout_stops_surviving_worker(self):
+        sleeper = [sys.executable, '-c', 'import signal; signal.pause()']
+        with subprocess.Popen(sleeper) as browser, subprocess.Popen(sleeper) as worker:
+            try:
+                with self.assertRaisesRegex(TimeoutError, f'workers survived the browser: .*{worker.pid}'):
+                    kill_browser(browser, [worker.pid], timeout=0)
+                self.assertEqual(browser.returncode, -signal.SIGKILL)
+                self.assertEqual(worker.wait(timeout=5), -signal.SIGKILL)
+            finally:
+                for process in (browser, worker):
+                    if process.poll() is None:
+                        process.kill()
+
     def test_help_version_and_usage(self):
         for script in ('sample.py', 'pool.py', 'closure.py'):
             def cli(*args):

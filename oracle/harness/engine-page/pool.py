@@ -157,12 +157,23 @@ def pressure(pages: Path) -> None:
                 raise ValueError('a sibling was replaced or extra renderers remain')
 
 
+def initial_session(client: journey.capture.Cdp) -> str:
+    targets = client.send('Target.getTargets').get('targetInfos')
+    if (not isinstance(targets, list) or len(targets) != 1 or not isinstance(targets[0], dict)
+            or targets[0].get('url') != 'about:blank'):
+        raise ValueError('expected only the initial blank tab')
+    target = targets[0].get('targetId')
+    if not isinstance(target, str) or not target:
+        raise ValueError('missing target ID for the initial tab')
+    session = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True}).get('sessionId')
+    if not isinstance(session, str) or not session:
+        raise ValueError('missing session ID for the initial tab')
+    return session
+
+
 def aggregate(pages: Path) -> None:
     with journey.connected(HOST) as client:
-        targets = client.send('Target.getTargets')['targetInfos']
-        if len(targets) != 1 or targets[0]['url'] != 'about:blank':
-            raise ValueError('expected only the initial blank tab')
-        session = client.send('Target.attachToTarget', {'targetId': targets[0]['targetId'], 'flatten': True})['sessionId']
+        session = initial_session(client)
         if journey.text(client, session, "'ready'") != 'ready':
             raise ValueError('initial tab did not respond')
         leaf, = pages.glob('page-*')
@@ -190,13 +201,48 @@ def aggregate(pages: Path) -> None:
     print('aggregate cap', cap, 'events', events, flush=True)
 
 
+def kill_browser(process: subprocess.Popen[bytes], workers: list[int], timeout: float) -> None:
+    def stop_survivor(fd: int) -> None:
+        if fd in pending:
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    with cleanup() as stack:
+        poll = select.poll()
+        pending: dict[int, int] = {}
+        for pid in workers:
+            fd = os.pidfd_open(pid)
+            stack.callback(os.close, fd)
+            pending[fd] = pid
+            stack.callback(stop_survivor, fd)
+            poll.register(fd, select.POLLIN)
+        if poll.poll(0):
+            raise ValueError('a worker died before its parent')
+        process.kill()
+        if process.wait(timeout=5) != -signal.SIGKILL:
+            raise ValueError('expected the browser to die by SIGKILL')
+        deadline = time.monotonic() + timeout
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'workers survived the browser: {list(pending.values())}')
+            for fd, event in poll.poll(remaining * 1000):
+                if not event & select.POLLIN:
+                    raise ValueError(f'unexpected event {event} for worker {pending[fd]}')
+                poll.unregister(fd)
+                del pending[fd]
+
+
 def browser_death(pages: Path) -> None:
     manager = pages.parent / 'manager/cgroup.procs'
     with journey.application('late') as (url, requests, _, _), journey.running(HOST) as (process, client):
-        start, = client.send('Target.getTargets')['targetInfos']
-        tab = client.send('Target.attachToTarget', {'targetId': start['targetId'], 'flatten': True})['sessionId']
+        tab = initial_session(client)
         result = client.send('Page.navigate', {'url': url}, session=tab)
-        if result.get('errorText') or not result.get('loaderId') or journey.text(client, tab, 'state') != 'ready':
+        if result.get('errorText') or not isinstance(result.get('loaderId'), str) or not result['loaderId']:
+            raise journey.capture.NavigationError(result)
+        if journey.text(client, tab, 'state') != 'ready':
             raise ValueError(f'failed to load the pending request fixture: {result}')
         if journey.text(client, tab, """
                 let request = new XMLHttpRequest();
@@ -216,29 +262,7 @@ def browser_death(pages: Path) -> None:
         if not network or any((Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')[1:] != [b'--network', b'']
                               for pid in network):
             raise ValueError(f'expected network workers in the manager: {network}')
-        with cleanup() as stack:
-            poll = select.poll()
-            pending = {}
-            for pid in [page, *network]:
-                fd = os.pidfd_open(pid)
-                stack.callback(os.close, fd)
-                poll.register(fd, select.POLLIN)
-                pending[fd] = pid
-            if poll.poll(0):
-                raise ValueError('a worker died before its parent')
-            process.kill()
-            if process.wait(timeout=5) != -signal.SIGKILL:
-                raise ValueError('expected the browser to die by SIGKILL')
-            deadline = time.monotonic() + 5
-            while pending:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f'workers survived the browser: {list(pending.values())}')
-                for fd, event in poll.poll(remaining * 1000):
-                    if not event & select.POLLIN:
-                        raise ValueError(f'unexpected event {event} for worker {pending[fd]}')
-                    poll.unregister(fd)
-                    del pending[fd]
+        kill_browser(process, [page, *network], timeout=5)
         wait_empty(pages)
         if manager.read_text().split() != [str(os.getpid())]:
             raise ValueError('unexpected surviving manager process')
