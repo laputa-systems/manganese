@@ -1,0 +1,57 @@
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -6,6 +6,9 @@
+ mod interrupt;
+ mod network;
+ mod packet;
++#[path = "../../../oracle/harness/engine-page/charged.rs"]
++mod charged;
++#[path = "../../../oracle/harness/engine-page/worker.rs"]
+ mod page;
+ mod resources;
+ mod storage;
+@@ -45,23 +48,11 @@
+     interrupt::write(&output)
+ }
+
+-fn page_main() -> ExitCode {
+-    // musl reports only the mapped part of the process's initial stack.
+-    // Vanadium needs stable stack bounds. The process-wide filter denies
+-    // pthread_join's futex wake, so the page thread must exit the process.
+-    let agent = std::thread::Builder::new().stack_size(32 << 20).spawn(|| {
+-        let outcome = std::panic::catch_unwind(page::run);
+-        std::process::exit(if matches!(outcome, Ok(Ok(()))) { 0 } else { 1 })
+-    });
+-    match agent {
+-        Ok(thread) => thread.join().unwrap_or(ExitCode::FAILURE),
+-        Err(_) => ExitCode::FAILURE,
+-    }
+-}
+-
+ fn main() -> ExitCode {
+     let args: Vec<_> = std::env::args_os().skip(1).collect();
+-    if let [role] = args.as_slice() && role == "--page" { return page_main(); }
++    if let [role] = args.as_slice() && role == "--page" {
++        return if page::run().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
++    }
+     if let [role] = args.as_slice() && role == "--network" {
+         return if network::run().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+     }
+--- a/scripts/native
++++ b/scripts/native
+@@ -14,5 +14,0 @@
+-export FONT_MATCH_ASSETS="$TMPDIR/font-match/assets"
+-if [ ! -f "$FONT_MATCH_ASSETS/.complete" ]; then
+-    python3 -B oracle/harness/font-match/assets.py
+-    : >"$FONT_MATCH_ASSETS/.complete"
+-fi
+@@ -23,7 +18,8 @@
+     native-test) exec cargo test --locked --offline --target "$triple" -p manganese -p sandbox -p devtools-endpoint ;;
+     *) exit 2 ;;
+ esac
+-cargo build --locked --offline --target "$triple" -p manganese "$@"
++cargo rustc --locked --offline --target "$triple" -p manganese --features embedded "$@" -- \
++    -C "link-arg=-Wl,@$PAGE_LINK" -C "link-arg=-Wl,-Map=$PAGE_MAP"
+ binary="$CARGO_TARGET_DIR/$triple/$mode/manganese"
+ headers=$(llvm-readelf -W -l -d -h "$binary")
+ printf '%s\n' "$headers" | awk '

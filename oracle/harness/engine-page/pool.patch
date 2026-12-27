@@ -11,7 +11,7 @@
 @@ -63,1 +66,9 @@
 +        let (charge, membership) = if role == "--page" {
 +            let (charge, membership) = pool::Charge::reserve()?;
-+            command.env("LIBGC_PRIMITIVE_STORAGE_CAGE_GIB", "16");
++            command.env("LIBGC_PRIMITIVE_STORAGE_CAGE_GIB", "16").env("MANGANESE_PAGE_TABLES", "1");
 +            (Some(charge), Some(membership))
 +        } else {
 +            (None, None)

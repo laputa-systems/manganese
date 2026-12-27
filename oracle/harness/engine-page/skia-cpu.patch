@@ -1,0 +1,14 @@
+Copyright (c) 2024-2026, Aliaksandr Kalenik <kalenik.aliaksandr@gmail.com>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Services/Compositor/SkiaBackendContext.cpp
++++ b/Services/Compositor/SkiaBackendContext.cpp
+@@ -51,5 +51,7 @@
+ namespace Gfx {
+
++#if defined(USE_VULKAN) || defined(USE_DIRECTX) || defined(AK_OS_MACOS)
+ static constexpr size_t skia_resource_cache_limit = 96 * MiB;
++#endif
+ static constexpr auto skia_deferred_cleanup_interval = AK::Duration::from_seconds(1);
+ static constexpr auto skia_aggressive_cleanup_interval = AK::Duration::from_seconds(2);

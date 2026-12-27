@@ -30,8 +30,18 @@ This is the single plan for this repository: all current and future work, and th
   [static interpreters](../oracle/harness/engine-js/README.md#static-interpreter)
   with identical results. The smaller one excludes the JS JIT.
   Its 50,386,360 bytes include 27,687,488 bytes of ICU data.
-  Both retain code from 87 Ladybird C++ objects. Next, link the
-  confined page, embed the fonts and repeat the browser checks.
+  Both retain code from 87 Ladybird C++ objects.
+  The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
+  now runs the host, network and confined page roles from one
+  168,287,104 byte file with embedded fonts. It passed seven browser
+  journeys, the ten-tab crawler, both pressure controls and teardown
+  during a pending request. The pool peaked at 125,661,184 charged
+  bytes during the crawl. Both profiles matched the earlier sample
+  totals. The link still needs 737 Ladybird C++ objects, four facade
+  objects and native libraries beyond the shipping allowance.
+  Keep it experimental. Next, qualify synchronous rendering and timer
+  delivery, replace the first unused services and measure the change.
+  Review the selected heap and host interface independently before H5.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor needs its own collector review. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -1131,6 +1141,33 @@ cold and edit measurements with the same jobs and cache state at P4.
    dependencies and changes to the [requirements](native-requirements.md)
    remain prohibited without a new owner decision.
 
+The [static page link](../oracle/harness/engine-page/README.md#remaining-native-code)
+gives a first estimate of the work to ship. Count live inputs, then
+measure how many disappear at each boundary. Object counts are the
+scope to inspect. A shared type or allocator can cross many objects.
+Before and after each change run the facade tests, local journeys,
+pressure checks, crawler and web sample. Preserve passing IDs and
+compare decoded frames. Recheck the shell whenever the runtime changes.
+
+| Order | Ladybird C++ objects in the link | First proof required |
+|---|---:|---|
+| Host services | 94 | Remove camera and WebRTC clients first. Trace request server, IPC, HTTP, requests and Fetch users. Keep web Fetch semantics and browser mediation. Require cancellation, cookies and restart to survive with the donor transport gone. |
+| Rendering and text | 76 | Use the existing software path without a compositor service. Check the recorded operations against the Rust painter before replacing Skia. Compare the existing shaping and raster stack on the same fonts before removing FreeType and HarfBuzz. Include Unicode and codecs. |
+| Media | 25 | Separate audio and media dispatch from the pinned decoder exceptions. Test the kept streams through the browser. |
+| Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
+| LibWeb and LibWebCommon | 444 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
+
+The last row accounts for 4,210,897 bytes of text. It dominates the
+uncertainty. Time and review the first complete document conversion
+before scaling ports. If the conversion has to replace the donor's
+DOM, heap and layout together, revisit C against the control and
+the reduced fork with that evidence. Separately inspect native
+archives, including OpenSSL, ICU and the C++ runtime. Removing a
+service does not establish that its transitive dependencies left
+the link. Require a final inventory with license notices, no JIT
+code and only the allowed native exceptions. The shipping gate,
+compiler checks and independent reviews stay open.
+
 ### Sequence
 
 Everything up to O1 runs headless on Threadripper and does not wait for the owner. Finish a step, report it in Status, and go on.
@@ -1142,7 +1179,7 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | S1 | [Version 4 draft](native-requirements.md), sign-in evidence, client trace on Hydrogen and revised requirement map | Done 2026-12-26. Owner review at O1 |
 | H3 | The engine's core runs scripts and test262's helper files, within the build limits | Core gate met 2026-12-26. See Status for helper limits |
 | E1 | [Choose the engine](#engine-selection) from compiled comparisons and the cost to ship | C selected 2026-12-27 |
-| C1 | [Static interpreter and page](#bringing-the-engine-into-the-browser) with a measured plan to meet the shipping contract | E1 |
+| C1 | [Static interpreter and page](#bringing-the-engine-into-the-browser) with a measured plan to meet the shipping contract | First link and inventory 2026-12-27. Replacement trials and review open |
 | H4 | A pilot of four worker lanes on 12 builtin units for the independent runtime | Parked. Requires returning to the control and its independent heap review |
 | H5, H6 | All admitted test262 cases and mjsunit, then Intl and Wasm | C1 and independent review of the candidate collector and host interface, or H4 if returning to the control |
 | W1 | Pinned WPT comparison, feature contracts and the full canary. The page shell returns DOM, layout and pixels. Keep the area ownership table and the regression list with the engine | S1's draft. First protected pairs 2026-12-26. Script control and area coverage open |

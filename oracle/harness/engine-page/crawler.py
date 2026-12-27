@@ -17,7 +17,7 @@ TEST = 'crawler_captures_independent_pages_and_releases_them'
 ARGS = ('--nocapture', '--test-threads=1', '--exact', TEST)
 
 
-def executable(description: str, instructions: str, *sources: Path) -> Path:
+def options(description: str, instructions: str, *sources: Path) -> capture.Parser:
     parser = capture.Parser(allow_abbrev=False, description=description,
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""{instructions}
 Run on Threadripper inside agent-admit and cpu-slot, which supplies CPU_SLOT_COUNT.
@@ -33,6 +33,10 @@ Cleanup can delay exit. A second Ctrl-C forces exit. Rerun from the beginning.
     parser.add_argument('-v', '--version', action='version',
                         version=f'%(prog)s 1 (source sha256 {revision})' + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
     parser.add_argument('crawler', type=Path, help='absolute test path from run.sh --build-only')
+    return parser
+
+
+def parse(parser: capture.Parser) -> argparse.Namespace:
     if not sys.argv[1:]:
         parser.print_help()
         parser.exit()
@@ -43,7 +47,8 @@ Cleanup can delay exit. A second Ctrl-C forces exit. Rerun from the beginning.
     if not os.getenv('CPU_SLOT_COUNT') or os.getenv('TMPDIR') != str(SCRATCH):
         parser.error(f'run under cpu-slot with TMPDIR={SCRATCH}')
     prepare_loopback()
-    return crawler
+    args.crawler = crawler
+    return args
 
 
 def verify(run: subprocess.CompletedProcess[str]) -> None:

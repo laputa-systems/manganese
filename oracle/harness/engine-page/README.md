@@ -490,6 +490,175 @@ and retain the origin boundary, sandbox and existing time, descriptor
 and attachment limits. Test hostile navigation, subframes, background
 buffers and repeated exhaustion before changing production defaults.
 
+## Static browser
+
+The experimental build uses one x86-64 musl PIE for the host, network
+and page roles. The comparison still contains C++ and third-party
+native archives. Keep it out of release builds and use local fixtures
+only. Nothing changes the product manifest, Vanadium control pin,
+syscall filters or permissions.
+
+### Reproduce on Threadripper
+
+Start with the clean [system allocator build](#separate-charge-limit-experiment)
+at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
+inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
+at `d970dc0`, and `SHADOWDRIVER_SOURCE` to the
+Shadowdriver checkout used above. Use absolute paths. Install the
+[pinned WPT inputs](#paired-web-sample) before running the sample.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+export PROBE="$VANADIUM/tools/libweb-probe"
+export LADYBIRD_ROOT SHADOWDRIVER_SOURCE
+p=oracle/harness/engine-page
+agent-admit --memory-max 8G --wait 30m -- cpu-slot run --cpus 5 -- sh "$p/replay.sh" --static
+page="$TMPDIR/engine-static/page"
+browser="$page/manganese"
+LC_ALL=C sort -k3,3nr "$page/link.tsv" | head -25
+
+driver=oracle/harness/native-shadowdriver/linux/run.sh
+test_bin=$(agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 3 -- \
+    env CARGO_BUILD_TARGET=x86_64-unknown-linux-musl \
+    RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie -C link-arg=-fuse-ld=mold -L native=/usr/local/lib/manganese/static-unwind" \
+    sh "$driver" --build-only)
+run_page_trial() {
+    cpu-slot run --cpus 2 --timeout 350s -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
+        unshare -Urn python3 -B "$@"
+}
+run_page_trial "$p/pool.py" --static "$test_bin"
+for case_name in unicode ascii cancel profile properties origin pages; do
+    run_page_trial "$p/journey.py" --pool --browser "$browser" --case "$case_name"
+done
+run_page_trial "$p/sample.py" --pool --browser "$browser" --engine "$VANADIUM"
+```
+
+Both wrappers apply to every trial. The launcher needs a private leaf
+so the CPU reservation goes outside the memory admission for the runs.
+Without delegation the browser must refuse the first page. The crawler
+also needs a static build. An ordinary dynamic test executable failed
+before launching the browser in the empty root.
+
+### What the link changes
+
+[Replay](replay.sh) builds the ports selected by [ports.jaq](ports.jaq)
+in scratch. The pinned vcpkg manifest supplies ten direct packages.
+Build Skia with FreeType, HarfBuzz and ICU. Omit Vulkan and Fontconfig.
+Keep the donor's CMake-generated bindings, style sheets and other
+generated inputs. [The archive build](archives.sh) recompiles the software
+compositor, the affected page and heap files and the font bridge in
+a private overlay. Its 14 Rust archives come from one feature graph
+on Manganese's pinned nightly. Compiling them separately gave duplicate
+definitions. Mixing the donor's original toolchain with the browser's
+also duplicated the Rust exception personality. Keep duplicate-symbol
+errors fatal. The newer compiler warns about upstream deprecated atomic
+methods. Remove the warning exception when the pin uses the new names.
+
+[The host link](browser.sh) overlays the normal Cargo inputs and
+[scripts/native](../../../scripts/native). It replaces the page role
+with [worker.rs](worker.rs), removes the direct control JavaScript and font
+dependencies, and keeps the locked package sources. It uses kache and
+mold. The page still has to pass the browser's typed reply, descriptor,
+attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
+have static storage and never cross a process boundary as typeface
+objects. Viewport recording runs synchronously. LibWeb can still start a
+render thread and a stylesheet indexer before confinement.
+
+LibGC originally reserved 1200 MiB of sparse tables in **every**
+process before entering `main`. The network worker then faulted while
+growing its stack under the unchanged 384 MiB address limit. In
+[page-tables.patch](page-tables.patch) the page process alone selects
+the tables before startup. The facade refuses to start without them.
+The [facade tests](check-static.sh) require that refusal, then exercise
+navigation, smoke, requests, scroll, solid pixels and text in separate
+empty roots. The browser-death test also checks virtual size against
+the network worker's hard limit during a live request.
+
+The [link report](measure.sh) counts distinct objects with positive
+input text sections in mold's map and sums those section bytes. Count
+a Rust static library's contents once, including bundled dependencies.
+Archive membership does not identify the language or prove a capability
+is available. The report excludes data, symbols and debug information.
+The map must retain the facade, LibGC and LibJS. Control JS, the
+JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
+
+### Static results
+
+On 2026-12-27 the build above produced a 168,287,104 byte static PIE,
+SHA-256 `1b5ecf8033343c0ba9288f6f39f640bde09cab324918b404735fb5ea67153e5e`.
+This identifies one local build. The experiment uses the host CPU
+and reuses pinned build outputs. Reproducible release bytes remain open.
+
+* All six facade checks and the missing-table control passed. The
+  browser passed the seven journey modes, including 19/19 local pages,
+  trusted input, a Greek XHR reply, cancellation, late-cookie rejection
+  and local storage across restart. The Greek page changed from PNG
+  `4fbff8eb` to `ce7683ec`, matching the shared build.
+* [The crawler](pool.py) ran the pinned Shadowdriver test with two
+  executables in the isolated root. Only the test and browser binaries
+  supplied application code and resources. The ten tabs and the initial
+  page used 103,560 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 125,661,184 bytes charged and the whole trial at
+  163,516,416. Neither limit recorded an event during the crawl.
+  File-backed RSS sums shared pages more than once. Group charges
+  include kernel memory and can omit cache pages charged elsewhere.
+* Deliberate page and aggregate pressure then produced one group kill
+  each. The page test preserved the other tabs. Both tests loaded a
+  replacement. Killing the browser during a pending XHR left no live
+  page or network worker. Network virtual size was 135,884 KiB under
+  the original 393,216 KiB ceiling. The renderer alone had roughly
+  97 GiB of virtual mappings, 64 MiB extra address headroom and a
+  separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
+* Both profiles in the [web sample](#paired-web-sample) reproduced
+  113/134 required assertions and 7/12 CSS relations. Six scripted
+  pages and one CSS case disconnected. Intersection and resize observers
+  timed out. Range adoption and shadow DOM changed from timeout to
+  disconnection compared with the shared build. Keep both as unresolved.
+  The sample cannot promote any protected pass or qualify a web area.
+
+### Remaining native code
+
+Of 961 C++ inputs reported by Ninja, 737 contributed 7,082,633 bytes
+of text across 23 Ladybird components. Four additional facade objects
+contributed 48,550 bytes. Some of the largest inputs follow.
+
+| Input | Objects | Text bytes |
+|---|---:|---:|
+| LibWeb bindings archive including bundled Rust | 195 | 43,485,867 |
+| Skia | 615 | 4,358,805 |
+| LibWeb C++ | 366 | 3,835,412 |
+| OpenSSL crypto | 858 | 3,461,957 |
+| ICU internationalization and common | 321 | 1,845,003 |
+| HarfBuzz and subset | 48 | 910,013 |
+| FreeType | 29 | 551,034 |
+| LibFetch C++ | 52 | 548,252 |
+| GNU C++ library | 88 | 402,401 |
+| AK C++ | 39 | 401,838 |
+| LibWebCommon C++ | 78 | 375,485 |
+| LibUnicode C++ | 29 | 350,916 |
+| Compositor C++ | 15 | 302,140 |
+| LibCore C++ | 31 | 240,741 |
+| LibGC C++ | 15 | 134,355 |
+
+The map also contains 27,687,488 bytes of ICU data outside the text
+totals. The Wasm JIT contributed 395,533 text bytes inside the Rust
+archives. Both JITs are disabled at startup. Remove the remaining code
+generator before qualifying an interpreter build. No executable-memory
+permission was added.
+
+The two font files carry their own notices. Preserve them on import.
+
+| File | Copyright and license | SHA-256 |
+|---|---|---|
+| SerenitySans-Regular.ttf | SerenityOS developers, 2021, BSD-2-Clause | `cb6d40cf3c6f143ac40fd8e9fae1806256429b49efd748e71db38ee4d4beeead` |
+| NotoEmoji.ttf | Google, 2013, OFL-1.1 | `2a9f7623ab96cd6e82f90257ccd1bd4fe66ea982a0acf70d0d7aa1166e2c0885` |
+
+Keep [Ladybird's notice](../engine-js/LICENSE.ladybird), individual file
+headers and the installed vcpkg `share/*/copyright` files with the
+corresponding sources for review. This trial has no distribution bundle
+or clearance. The [integration plan](../../../docs/roadmap.md#bringing-the-engine-into-the-browser)
+orders removals and replacements by the actual consumers.
+
 ## Paired web sample
 
 After the combined release build, install both verified WPT targets

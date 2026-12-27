@@ -1,0 +1,67 @@
+#!/bin/sh
+# Run by replay.sh in the patched checkout.
+set -eu
+stage=$1
+out=$2
+patches=$3
+python=$4
+deps="$PWD/Build/release-deps/x64-linux-dynamic"
+build="$PWD/Build/release"
+ports="$stage/vcpkg/ports/x64-linux"
+
+export CC_x86_64_unknown_linux_musl=/usr/bin/clang CXX_x86_64_unknown_linux_musl=/usr/bin/clang++
+export AR_x86_64_unknown_linux_musl=/usr/bin/llvm-ar
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-Dwarnings --force-warn=deprecated -Csymbol-mangling-version=v0 -Ctarget-cpu=native -Cforce-frame-pointers=yes"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/usr/bin/clang
+export LADYBIRD_LINKS_AK=1 LADYBIRD_PYTHON="$python/python3.13" LADYBIRD_STATIC_FLY_STRINGS="$build/AK/Utf16StaticFlyStrings.rs"
+export LLVM_LIBC_INCLUDE_DIR="$deps/include/llvm-libc"
+export LIBWEB_RUST_BINDINGS="$build/Libraries/LibWeb/Bindings/RustBindings.rs" LIBWEB_PREPARSED_UA_STYLESHEETS="$build/Libraries/LibWeb/CSS/PreparsedUserAgentStyleSheets.rs"
+cargo build --release --lib --locked --offline --target=x86_64-unknown-linux-musl \
+    --target-dir "$out/static-cargo" --no-default-features \
+    -p compositor_core -p libcompositing_rust -p libfetch_rust -p libgc_rust -p libgfx_rust -p libhttp_rust \
+    -p libipc_rust -p libregex_rust -p libtextcodec_rust -p libunicode_rust -p liburl_rust -p libwebcommon_rust \
+    -p libxml_rust -p libweb_bindings_rust \
+    --features=allocator,libhttp_rust/cpp,libfetch_rust/cpp,libipc_rust/cpp_transport,libunicode_rust/idna
+
+jaq -er --arg root "$PWD" --arg ports "$ports" -f "$patches/objects.jaq" \
+    "$build/compile_commands.json" >"$stage/units"
+test "$(wc -l <"$stage/units")" -eq 33 || { echo 'unexpected CPU or LibWeb objects' >&2; exit 1; }
+while IFS="$(printf '\t')" read -r object source flags; do
+    mkdir -p "$stage/objects/${object%/*}"
+    printf '%s\n' "$flags" >"$stage/flags"
+    /usr/bin/clang++ @"$stage/flags" -ffunction-sections -fdata-sections -c "$source" -o "$stage/objects/$object"
+done <"$stage/units"
+
+triple=x86_64-unknown-linux-musl
+"$PWD/Build/ninja/usr/lib/ninja-build/bin/ninja" -C "$build" -t inputs LibWeb compositorservice \
+    "cargo/build/$triple/release/libcompositor_core.a" >"$stage/inputs"
+rg '[.]cpp[.]o$' "$stage/inputs" >"$stage/cpp"
+rg "^cargo/[^/]+/$triple/release/[^/]+[.]a$" "$stage/inputs" >"$stage/archives"
+test "$(wc -l <"$stage/cpp")" -eq 961 && test "$(wc -l <"$stage/archives")" -eq 14 || {
+    echo 'unexpected static page link inputs' >&2
+    exit 1
+}
+input() {
+    test -f "$1" || { echo "missing $1" >&2; exit 1; }
+    printf '%s\n' "$1"
+}
+builtins=$(clang -print-libgcc-file-name)
+{
+    input "$stage/libweb-static/libweb-probe.a"
+    printf '%s\n' --start-lib
+    while IFS= read -r object; do
+        case "$object" in
+            */SkiaVulkanMemoryAllocator.cpp.o|*/VulkanContext.cpp.o|*/VulkanImage.cpp.o|*/ImportedYCbCrVulkanImage.cpp.o|*/GlobalFontConfig.cpp.o) continue ;;
+        esac
+        if [ -f "$stage/objects/$object" ]; then
+            input "$stage/objects/$object"
+        else
+            input "$build/$object"
+        fi
+    done <"$stage/cpp"
+    printf '%s\n' --end-lib
+    while IFS= read -r archive; do
+        input "$out/static-cargo/$triple/release/${archive##*/}"
+    done <"$stage/archives"
+    for file in "$ports/lib"/*.a /usr/lib/libstdc++.a "$builtins"; do input "$file"; done
+} >"$stage/page.rsp"

@@ -1,0 +1,9 @@
+def port: if type == "object" then .name else . end;
+["brotli","harfbuzz","icu","libjpeg-turbo","libpsl","openssl","simdutf","skia","zlib","zmij"] as $want |
+del(.features) |
+.dependencies |= map(select(port as $name | ($want | index($name)) != null)) |
+.dependencies |= map(if type == "object" and .name == "skia" and .platform == "linux | bsd"
+    then .features -= ["vulkan","fontconfig"] else . end) |
+select((.dependencies | map(port) | unique | sort) == $want) |
+select([.dependencies[] | objects | select(.name == "skia" and .platform == "linux | bsd") | .features | sort]
+    == [["freetype","harfbuzz","icu"]])

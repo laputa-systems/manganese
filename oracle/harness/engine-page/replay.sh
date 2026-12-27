@@ -11,12 +11,15 @@ fail() {
 case "$#:${1:-}" in
     0:) variant=pixels ;;
     1:--requests) variant=requests ;;
+    1:--static) variant=static ;;
     1:-h|1:--help)
         echo 'With no arguments build local recording, replay, page services and single-thread collection.'
         echo 'Use --requests to build only the cookie site change.'
         echo 'Set LADYBIRD_ROOT to the system allocator pin, PROBE to tools/libweb-probe'
-        echo 'and TMPDIR to an absolute checkout scratch directory. Output is under libweb-variant.'
-        echo 'Ctrl-C stops the build group. Rebuild before using interrupted output.'
+        echo 'and TMPDIR to an absolute checkout scratch directory. Shared outputs go in libweb-variant.'
+        echo "Use --static with TMPDIR=$PWD/.work/tmp to link and test engine-static/page/manganese."
+        echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
+        echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;
     *) fail 'Try --help.' ;;
 esac
@@ -28,10 +31,19 @@ test "$host" = threadripper || fail 'requires Threadripper'
 case $TMPDIR in /*/.work/tmp|*/.work/tmp/*) ;; *) fail 'expected checkout scratch directory' ;; esac
 scratch=$(cd -P "$TMPDIR" && pwd)
 test "$scratch" = "$TMPDIR" || fail 'use a physical TMPDIR'
-patches="$PWD/oracle/harness/engine-page"
-if [ "$variant" = pixels ]; then
+project=$PWD
+patches="$project/oracle/harness/engine-page"
+if [ "$variant" = static ]; then
+    . oracle/harness/engine-js/static.sh
+    test "$TMPDIR" = "$project/.work/tmp" || fail 'use this checkout for a static build'
+    host_path=$PATH
+    host_cargo=${CARGO_HOME:-$HOME/.cargo}
+    channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
+fi
+if [ "$variant" != requests ]; then
     : "${PROBE:?set PROBE to the Vanadium facade directory}"
-    source=$(realpath "$PROBE/local.rs")
+    probe=$(realpath "$PROBE")
+    source=$(realpath "$probe/local.rs")
     navigation=$(realpath "$PROBE/navigation.rs")
     services=$(realpath "$PROBE/services.rs")
 fi
@@ -39,8 +51,7 @@ pin=$(cat oracle/harness/wpt/ladybird.rev)
 cd -P "$LADYBIRD_ROOT"
 case $PWD in /*/.work/tmp/*) ;; *) fail 'expected a scratch checkout' ;; esac
 case $TMPDIR/ in "$PWD"/*) fail 'place the scratch directory outside Ladybird' ;; esac
-exec 9<.
-flock -n 9 || fail 'checkout is busy'
+lock_donor .
 revision=$(git rev-parse HEAD)
 changes=$(git status --porcelain)
 build=$(cat Build/release/COMMIT)
@@ -48,6 +59,20 @@ if [ "$revision" != "$pin" ] || [ "$build" != "$pin" ] || [ -n "$changes" ]; the
     fail "expected clean Ladybird $pin"
 fi
 rg -qx 'ENABLE_LADYBIRD_ALLOCATOR:BOOL=OFF' Build/release/CMakeCache.txt || fail 'expected system allocator'
+if [ "$variant" = static ]; then
+    case "$TMPDIR$PWD$probe" in *[!a-zA-Z0-9_./+-]*) fail 'use simple scratch and probe paths' ;; esac
+    out="$TMPDIR/engine-static/page"
+else
+    out="$TMPDIR/libweb-variant"
+fi
+lock_output "$out"
+wpt_stage=$(mktemp -d "$TMPDIR/replay.XXXXXXXX")
+if [ "$variant" = static ]; then
+    run_job env TMPDIR="$wpt_stage" sh "$probe/build.sh" "$PWD" --static-page
+    static_ports "$PWD" "$patches/ports.jaq" "$wpt_stage/vcpkg"
+else
+    channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
+fi
 export LADYBIRD_SOURCE_DIR="$PWD" CC=clang CXX=clang++
 export CMAKE_BUILD_PARALLEL_LEVEL="$CPU_SLOT_COUNT" CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
 export VCPKG_ROOT="$PWD/Build/vcpkg" VCPKG_DOWNLOADS="$PWD/Build/downloads"
@@ -57,7 +82,6 @@ unset CARGO_TARGET_DIR
 deps="$PWD/Build/release-deps/x64-linux-dynamic"
 export LD_LIBRARY_PATH="$deps/lib:/usr/lib/qt6/lib"
 export PKG_CONFIG_PATH="$deps/lib/pkgconfig:$deps/share/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig"
-channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 export RUSTUP_TOOLCHAIN="$channel-x86_64-unknown-linux-musl"
 bin="$HOME/.rustup/toolchains/$RUSTUP_TOOLCHAIN/bin"
 python="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin"
@@ -65,17 +89,12 @@ export PATH="$bin:$python:$PWD/Build/ninja/usr/lib/ninja-build/bin:$PATH"
 set -- /usr/include/c++/*/x86_64-alpine-linux-musl
 if [ "$#" != 1 ] || [ ! -d "$1" ]; then fail 'expected one Alpine C++ target include directory'; fi
 
-out="$TMPDIR/libweb-variant"
-mkdir -p "$out"
-exec 7<"$out"
-flock -n 7 || fail 'output is busy'
-wpt_stage=$(mktemp -d "$TMPDIR/replay.XXXXXXXX")
 root="$wpt_stage/copy"
 wpt_overlay_work="$wpt_stage/work"
 site=Libraries/LibWeb/Fetch/Fetching/ClientContextSnapshots.cpp
 mkdir -p "$root/${site%/*}" "$wpt_overlay_work"
 patch -s --batch --forward -F0 -o "$root/$site" "$site" <"$patches/cookie-site.patch"
-if [ "$variant" = pixels ]; then
+if [ "$variant" != requests ]; then
     pool=Libraries/LibGC/Rust/src/block_pool.rs
     mkdir -p "$root/${pool%/*}"
     patch -s --batch --forward -F0 -o "$root/$pool" "$pool" <"$patches/decommit.patch"
@@ -98,11 +117,39 @@ if [ "$variant" = pixels ]; then
     cat "$services" >>"$root/$bindings/html/storage.rs"
     sha256sum "$source" "$navigation" "$services" "$patches/record.patch" "$patches/services.patch" "$patches/queue.patch" "$patches/decommit.patch"
 fi
+if [ "$variant" = static ]; then
+    js=Libraries/LibJS/Rust/src
+    for file in runtime/string_prototype.rs runtime/bound_function.rs interpreter/slow_paths/mod.rs; do
+        mkdir -p "$root/$js/${file%/*}"
+        cp "$js/$file" "$root/$js/$file"
+    done
+    patch -s --batch --forward -F0 -d "$root/$js" -p1 <"$patches/../engine-closure/no-js-jit.patch"
+    for file in Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
+        Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
+        Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp; do
+        mkdir -p "$root/${file%/*}"
+        cp "$file" "$root/$file"
+    done
+    for change in embedded-fonts page-tables skia-cpu; do
+        patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
+    done
+    set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python"
+else
+    set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" cmake --build Build/release --target LibWeb --parallel "$CPU_SLOT_COUNT"
+fi
 run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
     --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay "$root" "$wpt_overlay_work" "$PWD" \
     --overlay-src /usr --overlay-src "$PWD/Build/tools/root/usr" --overlay-src "$PWD/Build/qt/root/usr" \
     --overlay-src "$PWD/Build/media/root/usr" --ro-overlay /usr --chdir "$PWD" -- \
-    env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" cmake --build Build/release --target LibWeb --parallel "$CPU_SLOT_COUNT"
+    "$@"
+if [ "$variant" = static ]; then
+    cd "$project"
+    unset LD_LIBRARY_PATH PKG_CONFIG_PATH CC CXX XDG_CACHE_HOME
+    export PATH="$host_path" CARGO_HOME="$host_cargo"
+    run_job sh "$patches/check-static.sh" "$probe" "$wpt_stage"
+    run_job sh "$patches/browser.sh" "$wpt_stage" "$out"
+    exit
+fi
 lib="$root/Build/release/lib/liblagom-web.so.0.1.0"
 llvm-readelf -W --dyn-syms "$lib" >"$wpt_stage/symbols"
 if [ "$variant" = pixels ]; then

@@ -1,0 +1,28 @@
+Copyright (c) 2020-2024, Andreas Kling <andreas@ladybird.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibGC/HeapBlock.cpp
++++ b/Libraries/LibGC/HeapBlock.cpp
+@@ -9,6 +9,7 @@
+ #include <LibGC/CellAllocator.h>
+ #include <LibGC/Heap.h>
+ #include <LibGC/HeapBlock.h>
++#include <stdlib.h>
+
+ #ifdef HAS_ADDRESS_SANITIZER
+ #    include <sanitizer/asan_interface.h>
+@@ -18,10 +19,11 @@
+
+ static_assert(min_cell_size == FFI::MIN_CELL_SIZE);
+
+-FFI::BlockDescriptor* const g_block_descriptors = FFI::rust_gc_block_descriptor_table(HEAP_REGION_SIZE);
++static bool const reserve_tables = getenv("MANGANESE_PAGE_TABLES") != nullptr;
++FFI::BlockDescriptor* const g_block_descriptors = reserve_tables ? FFI::rust_gc_block_descriptor_table(HEAP_REGION_SIZE) : nullptr;
+
+ static_assert(CARD_SHIFT == FFI::CARD_SHIFT);
+-extern "C" GC_API u8* const gc_card_table = FFI::rust_gc_card_table();
++extern "C" GC_API u8* const gc_card_table = reserve_tables ? FFI::rust_gc_card_table() : nullptr;
+
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Winvalid-offsetof"

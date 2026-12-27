@@ -1,0 +1,19 @@
+($root + "/Build/release") as $build |
+.[] | select(.directory==$build) |
+.output as $output |
+($output | ltrimstr($build + "/")) as $rel |
+select(($rel | test("^Libraries/LibWeb/CMakeFiles/LibWeb[.]dir/(Bindings/MainThreadVM|CSS/FontLoading|CSS/Parser/RustSyntaxParsing|Fetch/Fetching/ClientContextSnapshots|HTML/Scripting/ScriptCompilation|Platform/ThreadPoolWork)[.]cpp[.]o$")) or
+       $rel=="Libraries/LibGfx/CMakeFiles/LibGfx.dir/Font/Typeface.cpp.o" or
+       $rel=="AK/CMakeFiles/AK.dir/Assertions.cpp.o" or
+       $rel=="Libraries/LibGC/CMakeFiles/LibGC.dir/Heap.cpp.o" or
+       $rel=="Libraries/LibGC/CMakeFiles/LibGC.dir/HeapBlock.cpp.o" or
+       (($rel | startswith("Services/Compositor/CMakeFiles/compositorservice.dir/")) and
+          ($rel | test("/(SkiaVulkanMemoryAllocator|main)[.]cpp[.]o$") | not))) |
+.file as $file | select($file | startswith($root + "/")) |
+.command | select(test("^[a-zA-Z0-9_.,/:+= -]+$")) |
+split(" -o ") | select(length == 2 and .[1] == ($rel + " -c " + $file)) |
+.[0] | split(" ") | select(.[0] == "/usr/bin/clang++") |
+.[1:] - ["-DUSE_VULKAN=1", "-DSK_VULKAN", "-DUSE_FONTCONFIG=1", "-DSK_FONTMGR_FONTCONFIG_AVAILABLE",
+    "-DSK_FONTMGR_FCI_AVAILABLE", "-DAK_HAS_CPPTRACE=1", "-DLIBGC_HAS_CPPTRACE=1"] |
+map(if .==($build+"-deps/x64-linux-dynamic/include/skia") then $ports+"/include/skia" else . end) |
+([$rel, $file, (join(" "))]|@tsv)

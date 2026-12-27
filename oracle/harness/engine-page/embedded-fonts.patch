@@ -1,0 +1,180 @@
+Copyright (c) 2026-present, the Ladybird developers.
+Copyright (c) 2023, Andreas Kling <andreas@ladybird.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibGfx/Rust/src/typeface.rs
++++ b/Libraries/LibGfx/Rust/src/typeface.rs
+@@ -163,6 +163,7 @@
+
+ /// What a typeface keeps alive for as long as it uses the font data or the HarfBuzz face.
+ enum Source {
++    Embedded,
+     FontData(FontDataBacking),
+     #[allow(dead_code, reason = "only CoreText gives fonts without their data")]
+     Platform(Arc<dyn PlatformFont>),
+@@ -173,7 +174,7 @@
+ pub struct TypefaceFacts<'a> {
+     pub id: TypefaceId,
+     /// The `Gfx::Typeface::FontDataBacking` of the font data, or the `CTFontRef` of a typeface without font data. The
+-    /// typeface owns a reference to it.
++    /// typeface owns a reference to it. Null with nonempty data denotes static bytes in the executable.
+     pub source: *const c_void,
+     /// Empty if the platform gives the font without its data.
+     pub font_data: Span<'a, u8>,
+@@ -232,6 +233,11 @@
+ }
+
+ impl Typeface {
++    pub(crate) fn embedded(bytes: &'static [u8]) -> Result<Arc<Self>, &'static str> {
++        let face = face::load(bytes, 0)?;
++        Ok(Self::new(Source::Embedded, Span::new(bytes), 0, face, None, None))
++    }
++
+     /// # Safety
+     /// The pointers of the request must be what their fields say, and the backing must keep the font data alive and
+     /// unchanged.
+@@ -310,6 +316,7 @@
+             facts: TypefaceFacts {
+                 id: TypefaceId(ladybird_gfx_process_next_typeface_id()),
+                 source: match &source {
++                    Source::Embedded => std::ptr::null(),
+                     Source::FontData(backing) => backing.0.as_ptr(),
+                     Source::Platform(font) => font.as_raw(),
+                 },
+@@ -363,7 +370,7 @@
+     /// The font of the platform, for a typeface that comes without font data.
+     pub(crate) fn platform_font(&self) -> Option<&Arc<dyn PlatformFont>> {
+         match &self.source {
+-            Source::FontData(_) => None,
++            Source::Embedded | Source::FontData(_) => None,
+             Source::Platform(font) => Some(font),
+         }
+     }
+@@ -373,7 +380,7 @@
+     pub(crate) fn font_data_backing(&self) -> Option<&FontDataBacking> {
+         match &self.source {
+             Source::FontData(backing) => Some(backing),
+-            Source::Platform(_) => None,
++            Source::Embedded | Source::Platform(_) => None,
+         }
+     }
+
+--- a/Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs
++++ b/Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs
+@@ -44,7 +44,18 @@
+     /// The fonts at a `file://` or `resource://` URI.
+     pub(super) fn from_uri(uri: &[u8]) -> Self {
+         let mut provider = Self::default();
+-        provider.load_all_fonts_from_uri(uri);
++        if uri == b"resource://manganese/fonts" {
++            for data in [
++                include_bytes!("../../../../../Base/res/fonts/SerenitySans-Regular.ttf").as_slice(),
++                include_bytes!("../../../../../Base/res/fonts/NotoEmoji.ttf").as_slice(),
++            ] {
++                let face = Typeface::embedded(data).expect("invalid embedded font");
++                let family = FamilyName(face.facts().family.clone());
++                provider.typefaces_by_family.entry(family).or_default().push(face);
++            }
++        } else {
++            provider.load_all_fonts_from_uri(uri);
++        }
+         provider
+     }
+
+--- a/Libraries/LibGfx/Font/Typeface.cpp
++++ b/Libraries/LibGfx/Font/Typeface.cpp
+@@ -166,6 +166,8 @@
+         return {};
+     }
+
++    if (!typeface.font_data().is_empty())
++        return Error::from_string_literal("Embedded fonts stay in the page process");
+     ReadonlyBytes postscript_name;
+     Gfx::FFI::SystemUiFontKind system_ui_font_kind {};
+     if (Gfx::FFI::typeface_rust_platform_font_identity(&typeface, &postscript_name, &system_ui_font_kind)) {
+--- a/Services/Compositor/FontSkia.cpp
++++ b/Services/Compositor/FontSkia.cpp
+@@ -110,12 +110,14 @@
+ // The font data of a typeface, for Skia. Null for a typeface without font data.
+ static sk_sp<SkData> skia_font_data(Gfx::Typeface const& typeface)
+ {
++    auto bytes = typeface.font_data();
++    if (bytes.is_empty())
++        return nullptr;
+     auto backing = typeface.font_data_backing();
+     if (!backing)
+-        return nullptr;
++        return SkData::MakeWithoutCopy(bytes.data(), bytes.size());
+
+     // Skia can keep a typeface in text blobs and glyph caches after the typeface is gone, so the data keeps its backing.
+-    auto bytes = typeface.font_data();
+     return SkData::MakeWithProc(
+         bytes.data(), bytes.size(), [](void const*, void* context) { static_cast<Gfx::Typeface::FontDataBacking*>(context)->unref(); }, backing.leak_ref());
+ }
+--- a/Libraries/LibGfx/Rust/src/lib.rs
++++ b/Libraries/LibGfx/Rust/src/lib.rs
+@@ -47,6 +47,7 @@
+     feature = "direct-write",
+     feature = "core-text",
+     target_os = "android",
++    target_os = "linux",
+     test
+ ))]
+ mod system_fonts;
+@@ -62,6 +63,7 @@
+     feature = "direct-write",
+     feature = "core-text",
+     target_os = "android",
++    target_os = "linux",
+     test
+ ))]
+ use system_fonts::ipc_types;
+--- a/Libraries/LibGfx/Rust/src/system_fonts/matcher.rs
++++ b/Libraries/LibGfx/Rust/src/system_fonts/matcher.rs
+@@ -6,9 +6,12 @@
+
+ //! Matches installed fonts by the rules of the platform. Each face that a match gives is one that a typeface loads from.
+
++#[cfg(any(feature = "fontconfig", test, not(target_os = "linux")))]
+ use super::catalog::FontFileFormat;
+ use super::font_data::FontData;
+-use super::font_files::{SystemFontFile, canonical_path, load_face};
++#[cfg(any(feature = "fontconfig", test, not(target_os = "linux")))]
++use super::font_files::canonical_path;
++use super::font_files::{SystemFontFile, load_face};
+ use crate::typeface::Typeface;
+ use std::collections::HashMap;
+ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+@@ -80,6 +83,7 @@
+ #[derive(Default)]
+ struct MatchCaches {
+     /// By the path and the face index that a match gave.
++    #[cfg(any(feature = "fontconfig", test, not(target_os = "linux")))]
+     loadable_files: HashMap<(Vec<u8>, u32), Option<SystemFontFile>>,
+     typefaces: HashMap<SystemFontMatch, Arc<Typeface>>,
+ }
+@@ -89,6 +93,7 @@
+     MATCH_CACHES.lock().expect("nothing panics with the caches")
+ }
+
++#[cfg(any(feature = "fontconfig", test, not(target_os = "linux")))]
+ fn format_of(bytes: &[u8]) -> FontFileFormat {
+     // https://www.w3.org/TR/WOFF/#WOFFHeader
+     if bytes.starts_with(b"wOFF") {
+@@ -97,6 +102,7 @@
+     FontFileFormat::OpenType
+ }
+
++#[cfg(any(feature = "fontconfig", test, not(target_os = "linux")))]
+ fn find_loadable_file(path: &[u8], ttc_index: u32) -> Option<SystemFontFile> {
+     let path = canonical_path(path).ok()?;
+     let data = FontData::of_installed_file(&path)?;
+@@ -120,6 +126,7 @@
+ }
+
+ /// The face of an installed font file at its canonical path, if a typeface loads from it.
++#[cfg(any(feature = "fontconfig", test, not(target_os = "linux")))]
+ pub(super) fn loadable_file(path: &[u8], ttc_index: u32) -> Option<SystemFontFile> {
+     let face = (path.to_vec(), ttc_index);
+     if let Some(file) = match_caches().loadable_files.get(&face) {

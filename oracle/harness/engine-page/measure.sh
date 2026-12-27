@@ -1,0 +1,42 @@
+#!/bin/sh
+# mold reports decimal input sizes and a section suffix after each object.
+set -eu
+LC_ALL=C awk '
+    NR == 1 { header = ($1 == "VMA" && $2 == "Size" && $5 == "In") }
+    $1 ~ /^0x[0-9a-f]+$/ && $2 ~ /^[0-9]+$/ && $4 ~ /:\(\.text([.)]|$)/ && $2 > 0 {
+        file=$4
+        sub(/:\(.*/, "", file)
+        kind=file
+        sub(/.*\//, "", kind)
+        if (file ~ /[.]cpp[.]o$/) {
+            if (file ~ /\/(Libraries|Services)\//) {
+                kind=file
+                sub(/.*\/(Libraries|Services)\//, "", kind)
+                sub(/\/.*/, "", kind)
+            } else if (file ~ /\/AK\//) kind="AK"
+            else kind="other"
+            kind="cpp/" kind
+        } else if (file ~ /[.]rlib\(/) {
+            sub(/(-[0-9a-f]+)?[.]rlib.*/, ".rlib", kind)
+        } else if (file ~ /[.]a\(/) {
+            sub(/\(.*/, "", kind)
+        } else {
+            kind="direct objects"
+        }
+        if (file ~ /\(libjs_rust-[0-9a-f]+[.]/) js=1
+        if (file ~ /\(libgc_rust-[0-9a-f]+[.]/) gc=1
+        if (file ~ /libjs_jit|libjs_engine-|libjs_heap-|libweb_font-|libfont_match-|libfontconfig[.]a|libvulkan[.]a/) bad=1
+        if (file ~ /\(libwasm_jit-[0-9a-f]+[.]/) wasm+=$2
+        if (!seen[kind,file]++) count[kind]++
+        bytes[kind]+=$2
+    }
+    END {
+        if (!header || !js || !gc || bad || !count["liblibweb_bindings_rust.a"] || !count["libweb-probe.a"] || !count["cpp/LibGC"]) {
+            print "unexpected static interpreter, facade or map format" > "/dev/stderr"
+            exit 1
+        }
+        print "input\tobjects\ttext_bytes"
+        for (kind in count) print kind "\t" count[kind] "\t" bytes[kind]
+        print "Wasm JIT text bytes within the archives: " wasm+0 > "/dev/stderr"
+    }
+' "$1"

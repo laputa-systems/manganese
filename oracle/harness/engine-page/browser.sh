@@ -1,0 +1,42 @@
+#!/bin/sh
+# Link through the normal release path with a private manifest, lockfile and target directory.
+set -eu
+. oracle/harness/engine-js/static.sh
+wpt_stage=$1
+out=$2
+harness=$PWD/oracle/harness/engine-page
+mkdir -p "$TMPDIR/target" "$out/host"
+mkdir -p "$wpt_stage/crates/manganese/src" "$wpt_stage/scripts"
+for file in crates/manganese/src/main.rs scripts/native; do cp "$file" "$wpt_stage/$file"; done
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/embedded.patch"
+child=crates/manganese/src/child.rs
+patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$child" <"$harness/pool.patch"
+manifest=crates/manganese/Cargo.toml
+jaq --from toml . Cargo.toml "$manifest" >"$wpt_stage/inputs.json"
+jaq -s -e --arg root "$PWD" -f "$harness/manifest.jaq" "$wpt_stage/inputs.json" >"$wpt_stage/engine.json"
+cat "$wpt_stage/engine.json" >>"$wpt_stage/inputs.json"
+jaq -se --to toml '
+    select(length == 3 and .[2].features."local-page" == ["pixels", "requests"]) |
+    (.[1] | del(.dependencies."js-engine", .dependencies."font-match", .dependencies."web-font")) +
+        {features: (.[2].features + {embedded:["local-page"]})}' \
+    "$wpt_stage/inputs.json" >"$wpt_stage/Cargo.toml"
+jaq -e --from toml --to toml '
+    .package |= map(select(.name != "web-font") |
+        if .name=="manganese" then .dependencies -= ["js-engine", "font-match", "web-font"] else . end)
+' Cargo.lock >"$wpt_stage/Cargo.lock"
+export ENGINE_POOL="$harness/pool.rs" PAGE_MAP="$wpt_stage/browser.map" PAGE_LINK="$wpt_stage/page.rsp"
+bwrap --die-with-parent --unshare-user --dev-bind / / \
+    --ro-bind "$wpt_stage/crates/manganese/src/main.rs" "$PWD/crates/manganese/src/main.rs" \
+    --ro-bind "$wpt_stage/Cargo.lock" "$PWD/Cargo.lock" \
+    --ro-bind "$wpt_stage/Cargo.toml" "$PWD/$manifest" --ro-bind "$wpt_stage/scripts/native" "$PWD/scripts/native" \
+    --ro-bind "$wpt_stage/child.rs" "$PWD/$child" --bind "$out/host" "$TMPDIR/target" \
+    --chdir "$PWD" -- sh scripts/native native-release >&2
+binary="$out/host/x86_64-unknown-linux-musl/release/manganese"
+require_static_pie "$binary" "$wpt_stage"
+sh "$harness/measure.sh" "$PAGE_MAP" >"$wpt_stage/link.tsv"
+cp "$binary" "$wpt_stage/manganese"
+mv "$PAGE_MAP" "$out/browser.map"
+mv "$wpt_stage/link.tsv" "$out/link.tsv"
+mv "$wpt_stage/manganese" "$out/manganese"
+wc -c "$out/manganese"
+sha256sum "$out/manganese"

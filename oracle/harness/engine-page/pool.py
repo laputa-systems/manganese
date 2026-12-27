@@ -1,6 +1,4 @@
 """Check the experimental renderer pool with the real crawler and an isolated allocation failure."""
-from contextlib import ExitStack, contextmanager
-from collections.abc import Iterator
 import os
 from pathlib import Path
 from queue import Empty
@@ -13,104 +11,36 @@ import tempfile
 import time
 
 import journey
+import renderer_pool
+from renderer_pool import MIB, cleanup, counters, delegated, value, wait_empty
 from cdp import CdpError
 import crawler
 from crawler import SCRATCH, WPT
 
-HOST = SCRATCH / 'engine-page/pooled/x86_64-unknown-linux-musl/release/manganese'
-MIB = 1 << 20
+POOLED = SCRATCH / 'engine-page/pooled/x86_64-unknown-linux-musl/release/manganese'
+EMBEDDED = SCRATCH / 'engine-static/page/manganese'
 
 
-def value(path: Path) -> int:
-    return int(path.read_text().strip())
-
-
-def counters(path: Path) -> dict[str, int]:
-    return {key: int(count) for key, count in (line.split() for line in path.read_text().splitlines())}
-
-
-@contextmanager
-def cleanup() -> Iterator[ExitStack]:
-    stack = ExitStack()
-    try:
-        yield stack
-    except BaseException:
-        try:
-            stack.close()
-        except Exception as error:
-            print(f'pool.py: cleanup also failed: {error}', file=sys.stderr)
-        raise
-    else:
-        stack.close()
-
-
-def wait_empty(group: Path) -> None:
-    with (group / 'cgroup.events').open() as events:
-        poll = select.poll()
-        poll.register(events, select.POLLPRI)
-        deadline = time.monotonic() + 2
-        while 'populated 1' in events.read().splitlines():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not poll.poll(remaining * 1000):
-                raise TimeoutError(f'{group} is still populated')
-            events.seek(0)
-
-
-def drain(pages: Path) -> None:
-    print('renderer events', counters(pages / 'memory.events'), flush=True)
-    wait_empty(pages)
-    for leaf in pages.glob('page-*'):
-        print('unreaped', leaf.name, counters(leaf / 'memory.events'), flush=True)
-        leaf.rmdir()
-
-
-@contextmanager
-def delegated() -> Iterator[Path]:
-    entry = Path('/proc/self/cgroup').read_text().strip()
-    if not re.fullmatch(r'0::/experimental/agent/[-_A-Za-z0-9]+', entry):
-        raise ValueError('expected a private agent-admit leaf')
-    root = Path('/sys/fs/cgroup') / entry[4:]
-    if (root / 'cgroup.procs').read_text().split() != [str(os.getpid())]:
-        raise ValueError('use cpu-slot outside agent-admit so only this test owns the leaf')
-    if value(root / 'memory.max') != 384 * MIB or value(root / 'memory.swap.max') != 0:
-        raise ValueError('expected a 384 MiB leaf with no swap')
-    control = root / 'cgroup.subtree_control'
-    if control.read_text().strip():
-        raise ValueError('expected no delegated controllers yet')
-    with cleanup() as stack:
-        manager = root / 'manager'
-        manager.mkdir()
-        stack.callback(manager.rmdir)
-        stack.callback(wait_empty, manager)
-        (manager / 'cgroup.procs').write_text('0')
-        stack.callback((root / 'cgroup.procs').write_text, '0')
-        control.write_text('+memory')
-        stack.callback(control.write_text, '-memory')
-        pages = root / 'renderers'
-        pages.mkdir()
-        stack.callback(pages.rmdir)
-        (pages / 'memory.max').write_text(str(256 * MIB))
-        (pages / 'memory.swap.max').write_text('0')
-        (pages / 'cgroup.subtree_control').write_text('+memory')
-        stack.callback(drain, pages)
-        yield pages
+def address_space(proc: Path) -> tuple[int, int]:
+    limits = (proc / 'limits').read_text()
+    cap = re.search(r'^Max address space\s+(\d+)\s+(\d+)\s+bytes\s*$', limits, re.MULTILINE)
+    size = re.search(r'^VmSize:\s+(\d+) kB$', (proc / 'status').read_text(), re.MULTILINE)
+    if not cap or cap[1] != cap[2] or not size or not 0 < int(size[1]) * 1024 <= int(cap[1]):
+        raise ValueError(f'invalid worker address space in {proc}')
+    return int(size[1]) * 1024, int(cap[1])
 
 
 def inspect(leaf: Path) -> int:
     if value(leaf / 'memory.max') != 64 * MIB or value(leaf / 'memory.swap.max') != 0:
         raise ValueError(f'wrong renderer budget in {leaf}')
     pid = value(leaf / 'cgroup.procs')
-    proc = Path('/proc') / str(pid)
-    limits = (proc / 'limits').read_text()
-    cap = re.search(r'^Max address space\s+(\d+)\s+(\d+)', limits, re.MULTILINE)
-    if not cap or cap[1] != cap[2] or not 96 << 30 <= int(cap[1]) <= 98 << 30:
+    size, limit = address_space(Path('/proc') / str(pid))
+    if not 96 << 30 <= limit <= 98 << 30:
         raise ValueError('unexpected renderer address limit')
-    status = (proc / 'status').read_text()
-    size = re.search(r'^VmSize:\s+(\d+) kB', status, re.MULTILINE)
-    if not size or not 0 <= int(cap[1]) - int(size[1]) * 1024 <= 65 * MIB:
+    if not 0 <= limit - size <= 65 * MIB:
         raise ValueError('unexpected virtual headroom after startup')
-    print('renderer', leaf.name, 'pid', pid, 'virtual KiB', size[1],
-          'limit KiB', int(cap[1]) // 1024, 'charged bytes', value(leaf / 'memory.current'), flush=True)
+    print('renderer', leaf.name, 'pid', pid, 'virtual KiB', size // 1024,
+          'limit KiB', limit // 1024, 'charged bytes', value(leaf / 'memory.current'), flush=True)
     return pid
 
 
@@ -124,8 +54,8 @@ def exhaust(client: journey.capture.Cdp, tab: str, size: int) -> None:
         raise ValueError('oversized allocation unexpectedly returned')
 
 
-def pressure(pages: Path) -> None:
-    with journey.connected(HOST) as client, journey.capture.visit(client, 'data:text/html,<title>Sibling</title>') as sibling:
+def pressure(pages: Path, host: Path) -> None:
+    with journey.connected(host) as client, journey.capture.visit(client, 'data:text/html,<title>Sibling</title>') as sibling:
         before = {path: inspect(path) for path in pages.glob('page-*')}
         if len(before) != 2:
             raise ValueError('expected the initial blank page and one sibling')
@@ -171,8 +101,8 @@ def initial_session(client: journey.capture.Cdp) -> str:
     return session
 
 
-def aggregate(pages: Path) -> None:
-    with journey.connected(HOST) as client:
+def aggregate(pages: Path, host: Path) -> None:
+    with journey.connected(host) as client:
         session = initial_session(client)
         if journey.text(client, session, "'ready'") != 'ready':
             raise ValueError('initial tab did not respond')
@@ -235,9 +165,9 @@ def kill_browser(process: subprocess.Popen[bytes], workers: list[int], timeout: 
                 del pending[fd]
 
 
-def browser_death(pages: Path) -> None:
+def browser_death(pages: Path, host: Path) -> None:
     manager = pages.parent / 'manager/cgroup.procs'
-    with journey.application('late') as (url, requests, _, _), journey.running(HOST) as (process, client):
+    with journey.application('late') as (url, requests, _, _), journey.running(host) as (process, client):
         tab = initial_session(client)
         result = client.send('Page.navigate', {'url': url}, session=tab)
         if result.get('errorText') or not isinstance(result.get('loaderId'), str) or not result['loaderId']:
@@ -262,6 +192,11 @@ def browser_death(pages: Path) -> None:
         if not network or any((Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')[1:] != [b'--network', b'']
                               for pid in network):
             raise ValueError(f'expected network workers in the manager: {network}')
+        for pid in network:
+            size, limit = address_space(Path('/proc') / str(pid))
+            if limit != 384 * MIB or size >= limit:
+                raise ValueError('unexpected network worker address budget')
+            print('network worker', pid, 'virtual KiB', size // 1024, 'limit KiB', limit // 1024, flush=True)
         kill_browser(process, [page, *network], timeout=5)
         wait_empty(pages)
         if manager.read_text().split() != [str(os.getpid())]:
@@ -270,13 +205,30 @@ def browser_death(pages: Path) -> None:
         print('browser killed with XHR pending, page and network workers exited, budget reclaimed', flush=True)
 
 
+def standalone(pages: Path, executable: Path) -> list[str]:
+    command = ['bwrap', '--die-with-parent', '--unshare-pid', '--unshare-ipc', '--clearenv',
+               '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+               '--chdir', '/', '--setenv', 'MANGANESE', '/manganese',
+               '--setenv', 'MANGANESE_TEST_PROFILE', '/tmp/profile',
+               '--ro-bind', str(EMBEDDED), '/manganese', '--ro-bind', str(executable), '/crawler']
+    for limit in ('memory.max', 'memory.swap.max'):
+        path = str(pages.parent / limit)
+        command.extend(['--ro-bind', path, path])
+    command.extend(['--bind', str(pages), str(pages), '--remount-ro', '/', '--', '/crawler', *crawler.ARGS])
+    return command
+
+
 def main() -> None:
-    executable = crawler.executable(__doc__, 'Use cpu-slot outside a 384 MiB agent-admit leaf. Requires host.sh --pool.',
-                                    Path(__file__), Path(journey.__file__), WPT / 'local.py',
-                                    journey.capture.ROOT / 'oracle/launch/cdp.py')
+    parser = crawler.options(__doc__, 'Use cpu-slot outside a 384 MiB agent-admit leaf. Build with host.sh --pool '
+                             'or use --static after replay.sh --static.', Path(__file__), Path(journey.__file__), Path(renderer_pool.__file__),
+                             WPT / 'local.py', journey.capture.ROOT / 'oracle/launch/cdp.py')
+    parser.add_argument('--static', action='store_true',
+                        help='run the single executable, with no runtime files for the crawler')
+    args = crawler.parse(parser)
+    host = EMBEDDED if args.static else POOLED
     with delegated() as pages, tempfile.TemporaryDirectory(dir=SCRATCH) as profile:
-        env = dict(os.environ, MANGANESE=str(HOST), MANGANESE_TEST_PROFILE=profile)
-        command = [executable, *crawler.ARGS]
+        env = dict(os.environ, MANGANESE=str(host), MANGANESE_TEST_PROFILE=profile)
+        command = standalone(pages, args.crawler) if args.static else [args.crawler, *crawler.ARGS]
         with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True) as process:
             try:
@@ -298,10 +250,10 @@ def main() -> None:
             raise ValueError(f'crawler left renderer groups: {leftovers}')
         if events['max']:
             raise ValueError(f"crawler reached a limit, pool events {local['max']}, leaf events {events['max'] - local['max']}")
-        pressure(pages)
+        pressure(pages, host)
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)
-        aggregate(pages)
-        browser_death(pages)
+        aggregate(pages, host)
+        browser_death(pages, host)
         if counters(pages.parent / 'memory.events.local')['max']:
             raise ValueError('the trial hit the outer group limit')
 

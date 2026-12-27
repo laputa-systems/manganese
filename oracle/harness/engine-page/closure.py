@@ -62,8 +62,9 @@ def check(files: set[Path], executable: Path) -> None:
 
 
 def main() -> None:
-    executable = crawler.executable(__doc__, 'Use the release host and worker and set LADYBIRD_ROOT to their checkout.',
-                                    Path(__file__))
+    parser = crawler.options(__doc__, 'Use the release host and worker and set LADYBIRD_ROOT to their checkout.',
+                             Path(__file__))
+    executable = crawler.parse(parser).crawler
     if not os.getenv('LADYBIRD_ROOT'):
         raise ValueError('set LADYBIRD_ROOT')
     build = Path(os.environ['LADYBIRD_ROOT']).resolve(strict=True) / 'Build/release'

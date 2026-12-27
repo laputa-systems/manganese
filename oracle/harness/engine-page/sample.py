@@ -1,6 +1,7 @@
 """Compare the first required test in each pinned web area through browser CDP."""
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 import hashlib
@@ -12,6 +13,7 @@ import sys
 import time
 
 import journey
+import renderer_pool
 from journey import capture
 from cdp import CdpError
 from references import Basis, Pair, Relation, verdicts
@@ -167,11 +169,12 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
 {capture.FOOTER}""")
     here = Path(__file__).resolve()
     wpt = Path(capture.__file__).parent
-    modules = [here, here.with_suffix('.jaq'), Path(journey.__file__), wpt / 'capture.py', wpt / 'local.py',
+    modules = [here, here.with_suffix('.jaq'), Path(journey.__file__), Path(renderer_pool.__file__), wpt / 'capture.py', wpt / 'local.py',
                wpt / 'references.py', wpt / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py']
     revision = hashlib.sha256(b''.join(path.read_bytes() for path in modules)).hexdigest()[:12]
     parser.add_argument('-v', '--version', action='version',
                         version=f'%(prog)s 1 (source sha256 {revision})' + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
+    parser.add_argument('--pool', action='store_true', help='delegate the private 384 MiB agent-admit leaf for page workers')
     parser.add_argument('--engine', action='append', type=Path, required=True, help='Vanadium checkout (required once)')
     parser.add_argument('--browser', action='append', type=Path, required=True, help='browser executable to test (required once)')
     if not sys.argv[1:]:
@@ -214,7 +217,7 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
                 print(area, item.path, result.outcome, score, result.details, result.fingerprint, sep='\t', flush=True)
         return rows
 
-    with capture.serve(tree) as origin:
+    with (renderer_pool.delegated() if args.pool else nullcontext()), capture.serve(tree) as origin:
         first = trial(origin)
         second = trial(origin)
     if mixed := [area for area in plans if first[area] != second[area]]:

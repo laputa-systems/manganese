@@ -3,7 +3,7 @@
 import argparse
 import base64
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from enum import StrEnum
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +21,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
 import capture
 import local
+import renderer_pool
 from resources_linux import prepare_loopback
 
 
@@ -304,12 +305,13 @@ Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a she
 A second Ctrl-C forces exit. Restart from the beginning.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
+    modules = (Path(__file__), Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
                local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'
     parser.add_argument('-v', '--version', action='version',
                         version=version + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
+    parser.add_argument('--pool', action='store_true', help='delegate the private 384 MiB agent-admit leaf for page workers')
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
     parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
@@ -324,7 +326,12 @@ A second Ctrl-C forces exit. Restart from the beginning.
         parser.error('set TMPDIR to checkout scratch')
     browser = args.browser[0].resolve(strict=True)
     prepare_loopback()
-    if args.case is Case.PAGES:
+    with renderer_pool.delegated() if args.pool else nullcontext():
+        run(browser, args.case)
+
+
+def run(browser: Path, case: Case) -> None:
+    if case is Case.PAGES:
         with tempfile.TemporaryDirectory() as directory:
             expected, required = local.fixtures(Path(directory))
             names = sorted(expected)
@@ -333,18 +340,18 @@ A second Ctrl-C forces exit. Restart from the beginning.
             local.report(expected, required, {'manganese': rows})
         return
     with connected(browser) as client:
-        if args.case is Case.ORIGIN:
+        if case is Case.ORIGIN:
             for url, title in [('data:text/html,<title>Opaque</title>', 'Opaque'), ('about:blank', '')]:
                 with capture.visit(client, url) as page:
                     if text(client, page, "document.title+'|'+location.origin") != title + '|null':
                         raise ValueError(f'unexpected origin for {url}')
                     print(url, 'opaque origin serialized as null', flush=True)
-        elif args.case is Case.PROPERTIES:
+        elif case is Case.PROPERTIES:
             properties(client)
-        elif args.case is Case.PROFILE:
+        elif case is Case.PROFILE:
             profile(client)
         else:
-            check(client, 'available p' if args.case is Case.ASCII else ANSWER, args.case is Case.CANCEL)
+            check(client, 'available p' if case is Case.ASCII else ANSWER, case is Case.CANCEL)
 
 
 if __name__ == '__main__':

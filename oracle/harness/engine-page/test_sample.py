@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from pool import initial_session, kill_browser
+from pool import address_space, initial_session, kill_browser
 from sample import Basis, CdpError, Document, Outcome, Pair, Relation, capture, grade, journey, run, select
 
 HERE = Path(__file__).resolve().parent
@@ -37,8 +37,22 @@ def interrupt_probe() -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_worker_mapping_must_fit_the_hard_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            (proc / 'status').write_text('VmSize:\t4096 kB\n')
+            (proc / 'limits').write_text('Max address space   8388608   8388608   bytes\n')
+            self.assertEqual(address_space(proc), (4194304, 8388608))
+            for sizes in ['1024 1024', '8388608 unlimited', '8388608 16777216', '0 0']:
+                (proc / 'limits').write_text(f'Max address space   {sizes}  bytes\n')
+                with self.subTest(sizes=sizes), self.assertRaises(ValueError):
+                    address_space(proc)
+
     def test_initial_session_requires_blank_tab_and_ids(self):
         tab = {'url': 'about:blank', 'targetId': 'tab'}
+        client = Mock()
+        client.send.side_effect = [{'targetInfos': [tab]}, {'sessionId': 'session'}]
+        self.assertEqual(initial_session(client), 'session')
         for targets, session in [([], 'ok'), ([tab, tab], 'ok'), ([{'url': 'about:blank'}], 'ok'),
                                  ([dict(tab, url='data:,')], 'ok'), ([tab], 1), ([tab], '')]:
             client = Mock()

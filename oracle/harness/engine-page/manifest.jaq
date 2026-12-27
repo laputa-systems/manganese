@@ -1,5 +1,7 @@
 .[0].workspace.dependencies as $v | .[1].dependencies as $d |
-{package:{name:"engine-page",version:"0.0.0",edition:"2024",publish:false},workspace:{},features:{embedded:["local-page"],live:[],charged:["live"],pixels:["charged"],requests:["charged"],"local-page":["pixels","requests"]},
+{package:{name:"engine-page",version:"0.0.0",edition:"2024",publish:false},workspace:{},
+ lints:{rust:{unexpected_cfgs:{level:"warn","check-cfg":["cfg(feature, values(\"embedded\"))"]}}},
+ features:{live:[],charged:["live"],pixels:["charged"],requests:["charged"],"local-page":["pixels","requests"]},
  bin:[{name:"engine-page",path:($root + "/oracle/harness/engine-page/main.rs")}],
  dependencies:{libc:$d.libc, rustix:$d.rustix, sandbox:{path:($root + "/crates/sandbox")},
    smol:($d.smol | .path = ($root + "/vendor/smolith/crates/smol")),
