@@ -212,6 +212,57 @@ def initial_session(client: journey.capture.Cdp) -> str:
     return session
 
 
+def admission(pages: Path, host: Path, linkage: Linkage) -> None:
+    limit = pages / 'memory.max'
+    with journey.connected(host) as client, ExitStack() as tabs:
+        session = initial_session(client)
+        sibling = tabs.enter_context(journey.capture.visit(client, 'data:text/html,<title>Sibling</title>'))
+        journey.text(client, session, "window.marker='original'")
+        workers = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
+        if len(workers) != 2:
+            raise ValueError('expected two live renderer groups')
+        before = counters(pages / 'memory.events')
+        original = value(limit)
+        cap = value(pages / 'memory.current') + 32 * MIB
+        destination = {'url': 'data:text/html,<title>Replacement</title>'}
+        with cleanup() as stack:
+            stack.callback(limit.write_text, str(original))
+            limit.write_text(str(cap))
+            if linkage is Linkage.STATIC:
+                targets = client.send('Target.getTargets')
+                try:
+                    client.send('Target.createTarget', destination)
+                except CdpError as error:
+                    if error.error != {'code': -32000, 'message': 'Navigation consumer unavailable'}:
+                        raise
+                else:
+                    raise ValueError('acknowledged a tab before confirming its renderer budget')
+                if client.send('Target.getTargets') != targets:
+                    raise ValueError('refused tab changed the target list')
+            reply = client.send('Page.navigate', destination, session=session)
+            if reply.get('loaderId') or reply.get('errorText') != 'net::ERR_INSUFFICIENT_RESOURCES':
+                raise ValueError(f'expected refusal with less than one renderer budget free: {reply!r}')
+            if journey.text(client, session, 'window.marker') != 'original':
+                raise ValueError('refusal replaced the active document')
+            if journey.text(client, sibling, 'document.title') != 'Sibling':
+                raise ValueError('refusal disturbed the sibling')
+            if workers != {leaf: inspect(leaf) for leaf in pages.glob('page-*')}:
+                raise ValueError('refusal changed the live renderer groups')
+        reply = client.send('Page.navigate', destination, session=session)
+        if reply.get('errorText') or not reply.get('loaderId'):
+            raise journey.capture.NavigationError(reply)
+        if journey.text(client, session, 'document.title') != 'Replacement':
+            raise ValueError('navigation failed after the budget was restored')
+        with journey.capture.visit(client, 'data:text/html,<title>Retry</title>') as retry:
+            if journey.text(client, retry, 'document.title') != 'Retry':
+                raise ValueError('new tab failed after the budget was restored')
+        if counters(pages / 'memory.events')['max'] != before['max']:
+            raise ValueError('admission trial reached a hard limit')
+    if list(pages.glob('page-*')):
+        raise ValueError('renderer group survived the admission trial')
+    print('refused a replacement before pressure, both tabs intact, retry succeeded', flush=True)
+
+
 def aggregate(pages: Path, host: Path) -> None:
     with journey.connected(host) as client:
         session = initial_session(client)
@@ -367,6 +418,7 @@ def main() -> None:
         if static:
             switch_origin(pages, host)
             sample_hosts(pages, host)
+        admission(pages, host, args.linkage)
         pressure(pages, host)
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)
         aggregate(pages, host)

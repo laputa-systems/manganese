@@ -484,10 +484,29 @@ Thread creation remains forbidden.
   timeout and stop that process through its PID descriptor. It
   sends no signal to workers that exit in time.
 
+### Refusing a new renderer
+
+The [browser](pool.rs) reads the current renderer charge and the
+no-swap pool limit before it creates a new leaf. It requires 64 MiB
+of free capacity, one full leaf budget. The [static endpoint](target-budget.patch)
+also checks before acknowledging a new local target. The launch check
+still runs after queueing. These reads reserve no memory. Concurrent
+growth can still exhaust the pool. The kernel caps remain in force.
+
+With two active documents the test lowered the pool limit to the
+current charge plus 32 MiB. The old browser acknowledged a new tab
+and separately began a replacement. In the static trial the new
+target now fails with CDP error `-32000`. Navigation to a replacement
+returns `net::ERR_INSUFFICIENT_RESOURCES`. The target list, renderer
+PIDs, page marker and sibling title survived. Both operations
+succeeded once the test restored the budget. The pool recorded no
+limit event during this test. [The pressure checks](pool.py) still
+exercise actual exhaustion separately.
+
 These are test budgets. A production policy needs a trusted launcher
 with delegation independent of agent-admit, limits before untrusted
-input, the same cleanup after browser death and an explicit policy for refusing
-new tabs before the aggregate is exhausted. Charge physical memory
+input, the same cleanup after browser death and a way to account for queued launches
+when choosing the admission threshold. Charge physical memory
 across renderer and worker processes, bound address growth separately,
 and retain the origin boundary, sandbox and existing time, descriptor
 and attachment limits. Test hostile navigation, subframes, background
@@ -1099,8 +1118,8 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,176,720 byte static PIE,
-SHA-256 `7e1760307ddb75b3cf6fc359d83545896509daa180a384ee93fb171d435630a3`.
+On 2026-12-27 the build above produced a 165,172,024 byte static PIE,
+SHA-256 `30bb02bece22a28eec097762e054b8682b54a4e369c1d395ea16f407066f4a56`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -1114,9 +1133,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,280 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,153,856 bytes charged and the whole trial at
-  158,978,048. Neither limit recorded an event during either crawl.
+  page used 99,300 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,830,848 bytes charged and the whole trial at
+  158,199,808. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1126,7 +1145,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,800 KiB under
+  page or network worker. Network virtual size was 133,816 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

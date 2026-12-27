@@ -1,0 +1,56 @@
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -178,7 +178,7 @@
+     }
+ }
+
+-enum PageHost { Network, Native }
++enum PageHost { Network, Native(fn() -> bool) }
+
+ pub(crate) struct NavigationSender {
+     host: PageHost,
+@@ -187,13 +187,20 @@
+ }
+
+ impl NavigationSender {
+-    pub(crate) fn native(&self) -> bool { matches!(self.host, PageHost::Native) }
++    pub(crate) fn native(&self) -> bool { matches!(self.host, PageHost::Native(_)) }
+
+     pub(crate) fn needs_navigation(&self, url: &str) -> bool {
+         self.native() || url.starts_with("http://") || url.starts_with("https://")
+     }
+
+     pub(crate) fn try_send(&self, mut command: PageCommand) -> bool {
++        if let PageHost::Native(can_open) = self.host
++            && let PageCommand::Navigate(navigation) = &command
++            && matches!(navigation.reply.as_ref(), Some(NavigationReply::Local { .. }))
++            && !can_open()
++        {
++            return false;
++        }
+         if self.queued.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+             (count < NAVIGATION_CAPACITY).then_some(count + 1)
+         }).is_err() { return false; }
+@@ -999,9 +1006,9 @@
+     /// # Errors
+     /// Rejects non-loopback addresses and propagates listener and thread creation errors.
+     pub fn start_browser_with_local_pages(
+-        address: SocketAddr, config: Config, registry: Registry,
++        address: SocketAddr, config: Config, registry: Registry, can_open: fn() -> bool,
+     ) -> io::Result<(Self, NavigationReceiver)> {
+-        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, PageHost::Native)
++        Self::navigation_endpoint(address, config, registry, BrowserClose::Available, PageHost::Native(can_open))
+     }
+
+     fn navigation_endpoint(address: SocketAddr, config: Config, registry: Registry, lifecycle: BrowserClose,
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -321,7 +321,7 @@
+     };
+     let initial = Target::new(&RandomIds.target_id(), TargetKind::Page, BLANK, BLANK);
+     let registry = Registry::new(Box::new(RandomIds), None, vec![initial]);
+-    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry)?;
++    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::can_open_page)?;
+     let browser = Browser {
+         network: crate::network::Session::new(), storage: storage.clone(),
+         requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,

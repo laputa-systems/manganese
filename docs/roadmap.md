@@ -33,10 +33,14 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,176,720 byte file with embedded fonts. All eighteen browser journeys,
+  165,172,024 byte file with embedded fonts. All eighteen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,153,856 charged
-  bytes during the crawl. With synchronous rendering and active
+  pending request passed. The pool peaked at 122,830,848 charged
+  bytes during the crawl. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
+  refused both a new tab and a replacement with 32 MiB free in
+  the pool. Both live tabs survived. Both operations worked again
+  after restoring the limit. Concurrent growth remains subject to
+  the hard caps. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
