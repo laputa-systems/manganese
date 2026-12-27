@@ -22,8 +22,12 @@ test "$interfaces" -eq 788 || { echo 'unexpected LibWeb IDL input count' >&2; ex
 "$LADYBIRD_PYTHON" -B Meta/Generators/generate_libweb_bindings.py -o "$stage/bindings" \
     --common-output-path "$stage/common" "@$stage/idl"
 for header in Forward.h IntrinsicDefinitions.h; do cmp "$bindings/$header" "$stage/bindings/$header"; done
-export LIBWEB_RUST_BINDINGS="$stage/bindings/RustBindings.rs" LIBWEB_PREPARSED_UA_STYLESHEETS="$build/Libraries/LibWeb/CSS/PreparsedUserAgentStyleSheets.rs"
-cargo build --release --lib --locked --offline --message-format=json-render-diagnostics --target=x86_64-unknown-linux-musl \
+if ! cmp -s "$stage/bindings/RustBindings.rs" "$out/RustBindings.rs"; then
+    mv "$stage/bindings/RustBindings.rs" "$out/RustBindings.rs"
+fi
+export LIBWEB_RUST_BINDINGS="$out/RustBindings.rs" LIBWEB_PREPARSED_UA_STYLESHEETS="$build/Libraries/LibWeb/CSS/PreparsedUserAgentStyleSheets.rs"
+CARGO_BUILD_FINGERPRINT=content cargo build -Zchecksum-freshness --release --lib --locked --offline \
+    --message-format=json-render-diagnostics --target=x86_64-unknown-linux-musl \
     --target-dir "$out/static-cargo" --no-default-features \
     -p compositor_core -p libcompositing_rust -p libfetch_rust -p libgc_rust -p libgc_api_test -p libgfx_rust -p libhttp_rust \
     -p libipc_rust -p libregex_rust -p libtextcodec_rust -p libunicode_rust -p liburl_rust -p libwebcommon_rust \
@@ -36,9 +40,11 @@ units=$(wc -l <"$stage/units")
 test "$units" -eq 64 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
 while IFS="$(printf '\t')" read -r object source flags; do
     mkdir -p "$stage/objects/${object%/*}"
-    printf '%s\n' "$flags" >"$stage/flags"
-    /usr/bin/clang++ @"$stage/flags" -ffunction-sections -fdata-sections -c "$source" -o "$stage/objects/$object"
-done <"$stage/units"
+    target="$stage/objects/$object"
+    printf '%s\n' "$flags" -ffunction-sections -fdata-sections -c "$source" -o "$target" >"$target.rsp"
+    printf '@%s\000' "$target.rsp"
+done <"$stage/units" >"$stage/commands"
+xargs -0 -n 1 -P "$CPU_SLOT_COUNT" /usr/bin/clang++ <"$stage/commands"
 
 triple=x86_64-unknown-linux-musl
 "$PWD/Build/ninja/usr/lib/ninja-build/bin/ninja" -C "$build" -t inputs LibWeb compositorservice \

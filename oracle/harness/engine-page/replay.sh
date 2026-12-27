@@ -146,6 +146,16 @@ if [ "$variant" = static ]; then
     for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
+    if [ -d "$out/inputs" ]; then
+        for dir in "$root/AK" "$root/Meta" "$root/Services" "$root"/Libraries/*; do
+            previous="$out/inputs/${dir#"$root"/}"
+            if [ -d "$previous" ] && diff -qr --no-dereference "$previous" "$dir" >/dev/null; then
+                cp -Rp "$previous" "${dir%/*}"
+            fi
+        done
+        mv "$out/inputs" "$wpt_stage/previous"
+    fi
+    cp -Rp "$root" "$out/inputs"
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python"
 else
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" cmake --build Build/release --target LibWeb --parallel "$CPU_SLOT_COUNT"
