@@ -603,7 +603,11 @@ at least 1/60 second. The `turns` test checks cancellation, a promise,
 a timer, an animation callback, a microtask, a DOM change and a new PNG.
 The `runtime` case creates a detached document, samples Math.random
 and validates a small Wasm module and its truncated form. Its exported
-function returns 42 in each of 1,000 calls. This is an interpreter check.
+function returns 42 in each of 1,000 calls. The [Wasm overlay](../engine-wasm/README.md#interpreter-without-the-wasm-compiler)
+selects LibWasm's interpreter and excludes the code generator from
+the Cargo build. Even with compilation requested in the environment,
+91 upstream checks passed in debug and release. The browser still
+rejects requests for executable mappings.
 
 ### Camera and WebRTC clients
 
@@ -800,13 +804,14 @@ input text sections in mold's map and sums those section bytes. Count
 a Rust static library's contents once, including bundled dependencies.
 Archive membership does not identify the language or prove a capability
 is available. The report excludes data, symbols and debug information.
-The map must retain the facade, LibGC and LibJS. Control JS, the
-JS JIT, Fontconfig and Vulkan in the text inputs fail the build.
+The map must retain the facade, LibGC, LibJS and LibWasm Engine.
+Control JS, either JIT, Fontconfig and Vulkan in the text inputs
+fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 167,185,408 byte static PIE,
-SHA-256 `57d0384f7c8808ceac9bbbb2383abd1952d936b600df20441ca5753475dd260f`.
+On 2026-12-27 the build above produced a 166,559,680 byte static PIE,
+SHA-256 `2cf4b502eccf462e50c60545540f497250751a9327632bb11ce61dbaf56c8836`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -819,15 +824,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 103,484 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 127,102,976 bytes charged and the whole trial at
-  162,840,576. Neither limit recorded an event during either crawl.
+  page used 103,324 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 127,098,880 bytes charged and the whole trial at
+  161,677,312. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,276 KiB under
+  page or network worker. Network virtual size was 134,740 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -857,7 +862,7 @@ contributed 54,631 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 195 | 42,945,662 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,507,584 |
 | Skia | 615 | 4,358,805 |
 | LibWeb C++ | 365 | 3,753,308 |
 | OpenSSL crypto | 858 | 3,461,957 |
@@ -874,10 +879,11 @@ contributed 54,631 bytes. Some of the largest inputs follow.
 | LibGC C++ | 15 | 134,355 |
 
 The map also contains 27,687,488 bytes of ICU data outside the text
-totals. The Wasm JIT contributed 395,533 text bytes inside the Rust
-archives. Both JITs are disabled at startup. Remove the remaining code
-generator before qualifying an interpreter build. No executable-memory
-permission was added.
+totals. At `d51e0380` the disabled Wasm JIT still contributed 395,533
+text bytes within the Rust archives. Removing the compiler reduced
+the file by 625,728 bytes in the measured builds. The host and
+renderer limits stayed in effect. No executable-memory permission
+was added.
 
 The two font files carry their own notices. Preserve them on import.
 
@@ -998,7 +1004,8 @@ and compare the lines starting with `test262/` for exact diagnostics.
 Both before and after the weak-token change, the shell linked with
 the page inputs passed the same 92,983 of 93,004 cases. It preserved
 all 28,349 control passes. The 21 failures had byte-identical
-diagnostics. This result covers the shell, including its own module
+diagnostics. The shell repeated that result after removing the
+Wasm compiler. This covers the shell, including its own module
 loader. Browser execution and web conformance have separate checks.
 
 ## Paired web sample

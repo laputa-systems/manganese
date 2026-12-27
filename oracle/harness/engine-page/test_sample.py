@@ -45,7 +45,7 @@ class SampleTests(unittest.TestCase):
              0x130         48    16         /build/Libraries/LibGC/Heap.cpp.o:(.text.Heap)
              0x160         10    16         /lib/liblibweb_bindings_rust.a(libjs_rust-123.0.rcgu.o):(.text.js)
              0x170         15    16         /lib/liblibgc_rust.a(libgc_rust-456.1.rcgu.o):(.text.gc)
-             0x180         18    16         /lib/liblibweb_bindings_rust.a(libwasm_jit-abc.0.rcgu.o):(.text.wasm)
+             0x180         18    16         /lib/liblibweb_bindings_rust.a(libwasm_engine-abc.0.rcgu.o):(.text.wasm)
              0x1a0          7     1         /lib/libsample.rlib(sample.0.rcgu.o):(.text)
              0x1b0          0     1         /lib/empty.cpp.o:(.text)
              0x1c0         27     1         /lib/data.cpp.o:(.rodata)
@@ -55,16 +55,16 @@ class SampleTests(unittest.TestCase):
 
         result = measure(rows)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, 'Wasm JIT text bytes within the archives: 18\n')
+        self.assertEqual(result.stderr, '')
         self.assertCountEqual(result.stdout.splitlines(), [
             'input\tobjects\ttext_bytes', 'libweb-probe.a\t2\t28', 'cpp/LibGC\t1\t48',
             'liblibweb_bindings_rust.a\t2\t28', 'liblibgc_rust.a\t1\t15', 'libsample.rlib\t1\t7',
         ])
         for old, new in [('VMA', 'Addr'), ('14     4', '0xe    4'), ('Heap.cpp.o:', 'Heap.o:'),
-                         ('libgc_rust-456', 'libother-456'), ('libjs_rust-123', 'libother-123')]:
+                         ('libwasm_engine-abc', 'libother-abc'), ('libgc_rust-456', 'libother-456'), ('libjs_rust-123', 'libother-123')]:
             with self.subTest(old=old):
                 self.assertNotEqual(measure(rows.replace(old, new)).returncode, 0)
-        for forbidden in ['libjs_jit-a.0.o', 'libvulkan.a(loader.o)', 'libfontconfig.a(font.o)',
+        for forbidden in ['libwasm_jit-b.0.o', 'libjs_jit-a.0.o', 'libvulkan.a(loader.o)', 'libfontconfig.a(font.o)',
                           'libjs_engine-a.rlib(control.o)', 'libfont_match.rlib(control.o)',
                           'Libraries/LibCamera/Devices.cpp.o', 'Services/WebRTCClient/ReceivedAudioReaderEndpoint.cpp.o',
                           'Libraries/LibWeb/MediaCapture/CameraVideoSource.cpp.o',

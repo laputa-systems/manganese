@@ -1,0 +1,229 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWasm/Engine/Cargo.toml
++++ b/Libraries/LibWasm/Engine/Cargo.toml
+@@ -14,7 +14,7 @@
+ ladybird_allocator = { path = "../../RustAllocator", optional = true }
+ libc = "0.2"
+ libgc_api = { path = "../../LibGC/RustAPI", optional = true }
+-libwasm_jit = { path = "../JIT" }
++libwasm_jit = { path = "../JIT", optional = true }
+ libwasm_module = { path = "../Module" }
+ rustc-demangle = "0.1"
+
+--- a/Libraries/LibWasm/Engine/src/runtime/jit.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/jit.rs
+@@ -33,8 +33,11 @@
+ //! default).
+
+ use super::ranges::RangeSet;
+-use super::{FunctionAddress, FunctionInstance, FunctionKind, InstanceAddress, Store, Trap};
++#[cfg(feature = "libwasm_jit")]
++use super::FunctionKind;
++use super::{FunctionAddress, FunctionInstance, InstanceAddress, Store, Trap};
+ use crate::abi::ExecutionContext;
++#[cfg(feature = "libwasm_jit")]
+ use crate::types::ValType;
+ use std::sync::OnceLock;
+
+@@ -62,7 +65,7 @@
+     pub threads: u32,
+ }
+
+-#[cfg(wasm_interpreter)]
++#[cfg(all(wasm_interpreter, feature = "libwasm_jit"))]
+ impl Options {
+     fn compile_options(self) -> libwasm_jit::Options {
+         libwasm_jit::Options {
+@@ -131,9 +134,13 @@
+     })
+ }
+
++#[cfg(feature = "libwasm_jit")]
+ export_runtime_functions! {
+-    wasm_runtime_call_compiled => call_compiled,
+     wasm_runtime_call_from_native => call_from_native,
++}
++
++export_runtime_functions! {
++    wasm_runtime_call_compiled => call_compiled,
+     wasm_runtime_tier_up => tier_up,
+     wasm_runtime_allocate_exception => allocate_exception,
+     wasm_runtime_throw_from_native => throw_from_native,
+@@ -444,11 +451,12 @@
+ }
+
+ /// Appends a line for code at `address` to the process's perf map.
+-#[cfg(wasm_interpreter)]
++#[cfg(all(wasm_interpreter, feature = "libwasm_jit"))]
+ fn write_perf_map_entry(address: u64, size: usize, name: &str) {
+     let _ = ak::perf_map::write_perf_map_entry(address as usize, size, name);
+ }
+
++#[cfg(feature = "libwasm_jit")]
+ fn ir_type(ty: ValType) -> libwasm_jit::ir::Type {
+     libwasm_jit::builder::ir_type(ty).expect("the JIT has a type for every value")
+ }
+@@ -456,6 +464,7 @@
+ /// Where compiled code passes the parameters and results of a function, worked out once per function (in
+ /// `FunctionInstance::native_shapes`), so that calls between the tiers allocate nothing, and own nothing that a trap,
+ /// which leaves through the compiled code and skips their frames, would leak.
++#[cfg(feature = "libwasm_jit")]
+ pub struct NativeShapes {
+     /// Of calls of the function.
+     pub call: CallShape,
+@@ -464,6 +473,7 @@
+ }
+
+ /// Where compiled code passes values of a signature (see `libwasm_jit::convention`).
++#[cfg(feature = "libwasm_jit")]
+ pub struct CallShape {
+     params: Box<[ValueShape]>,
+     results: Box<[ValueShape]>,
+@@ -483,6 +493,7 @@
+ /// results), the slots it takes, and for a register, its position among the registers of its class. For the runtime
+ /// adapter (see `call_from_native()`), also whether the value is in the adapter's save area, the slot it is at there
+ /// or in the memory it is in otherwise, and the bits of a slot that are the value's (see `slot_bits()`).
++#[cfg(feature = "libwasm_jit")]
+ #[derive(Clone, Copy)]
+ struct ValueShape {
+     ty: libwasm_jit::ir::Type,
+@@ -495,6 +506,7 @@
+     slot_mask: u64,
+ }
+
++#[cfg(feature = "libwasm_jit")]
+ impl CallShape {
+     fn new(params: &[libwasm_jit::ir::Type], results: &[libwasm_jit::ir::Type]) -> Self {
+         use libwasm_jit::convention;
+@@ -547,6 +559,7 @@
+ }
+
+ /// The shapes of `function`'s calls, made the first time they are needed.
++#[cfg(feature = "libwasm_jit")]
+ fn shapes(function: &FunctionInstance) -> &NativeShapes {
+     function.native_shapes.get_or_init(|| {
+         let params: Vec<_> = function.ty.params.iter().map(|ty| ir_type(*ty)).collect();
+@@ -560,6 +573,7 @@
+
+ /// The bits of a slot of a value of type `ty` that compiled code holds in a 64-bit register: i32 and f32 values
+ /// zero-extended.
++#[cfg(feature = "libwasm_jit")]
+ fn slot_bits(ty: libwasm_jit::ir::Type, word: u64) -> u64 {
+     if matches!(ty, libwasm_jit::ir::Type::I32 | libwasm_jit::ir::Type::F32) {
+         word & 0xffff_ffff
+@@ -610,6 +624,7 @@
+ /// Calls a function that runs in the runtime from compiled code, through the runtime adapter: `arguments[0]` is its
+ /// header, `arguments[1]` the adapter's save area, and `arguments[2]` the adapter's frame, above which the home
+ /// slots of the arguments are. Returns 0 with the results in place, or a trap code, with the trap in the store.
++#[cfg(feature = "libwasm_jit")]
+ unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
+     unsafe {
+         let [header, save_area, frame, ..] = (*context).arguments;
+@@ -703,7 +718,7 @@
+     }
+ }
+
+-#[cfg(wasm_interpreter)]
++#[cfg(all(wasm_interpreter, feature = "libwasm_jit"))]
+ mod native {
+     use super::{CODE_RANGES, CallShape, shapes, slot_bits};
+     use crate::abi::{ExecutionContext, FUNCTION_KIND_COMPILED, FunctionHeader, OPCODE_TRAP_FROM_NATIVE};
+@@ -1971,7 +1986,7 @@
+
+ // NB: The interface of the native module, for targets without a code generator, where the JIT is off and most of it
+ //     goes unused.
+-#[cfg(not(wasm_interpreter))]
++#[cfg(not(all(wasm_interpreter, feature = "libwasm_jit")))]
+ #[allow(dead_code)]
+ mod native {
+     use crate::abi::ExecutionContext;
+@@ -2085,5 +2100,5 @@
+ pub use native::StoreJit;
+ #[cfg(all(test, wasm_suspendable_calls))]
+ pub(crate) use native::{Compile, CompileState, compile_function};
+-#[cfg(wasm_suspendable_calls)]
++#[cfg(all(wasm_suspendable_calls, feature = "libwasm_jit"))]
+ pub(crate) use native::{LargeImages, swap_large_images};
+--- a/Libraries/LibWasm/Engine/src/runtime/mod.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/mod.rs
+@@ -307,6 +307,7 @@
+     pub vector_storage: Box<[u32]>,
+     pub kind: FunctionKind,
+     /// Where compiled code passes its values, once a call between the tiers needed it.
++    #[cfg(feature = "libwasm_jit")]
+     pub native_shapes: std::cell::OnceCell<Box<jit::NativeShapes>>,
+ }
+
+@@ -686,6 +687,7 @@
+                 ty,
+                 vector_storage: Box::new([]),
+                 kind: FunctionKind::Host(callback),
++                #[cfg(feature = "libwasm_jit")]
+                 native_shapes: std::cell::OnceCell::new(),
+             },
+         );
+@@ -993,6 +995,7 @@
+                         index: module.imported_function_count + offset as u32,
+                         instance: instance_address,
+                     },
++                    #[cfg(feature = "libwasm_jit")]
+                     native_shapes: std::cell::OnceCell::new(),
+                 },
+             );
+--- a/Libraries/LibWasm/Engine/src/runtime/suspension.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/suspension.rs
+@@ -15,8 +15,10 @@
+
+ #[cfg(feature = "libgc")]
+ use super::heap::Visitor;
++#[cfg(any(feature = "libwasm_jit", test))]
++use super::jit;
+ use super::{
+-    CANNOT_SUSPEND, FunctionAddress, FunctionKind, MarkedValues, STACK_RESERVE, Store, Trap, Value, interpreter, jit,
++    CANNOT_SUSPEND, FunctionAddress, FunctionKind, MarkedValues, STACK_RESERVE, Store, Trap, Value, interpreter,
+ };
+ use crate::abi::EntryRecord;
+ use crate::rust_panic::abort_on_panic;
+@@ -206,6 +208,7 @@
+     thread_stack_limit: u64,
+     /// The large call images of the call's stack, while the store's code is not on it, and those of the thread's
+     /// stack while it is.
++    #[cfg(feature = "libwasm_jit")]
+     large_images: jit::LargeImages,
+     /// What `Store::resume()` has the host function that suspended the call return.
+     resumed_with: Option<Result<MarkedValues, Trap>>,
+@@ -426,6 +429,7 @@
+             innermost_entry: (0, std::ptr::null_mut()),
+             thread_innermost_entry: (0, std::ptr::null_mut()),
+             thread_stack_limit: 0,
++            #[cfg(feature = "libwasm_jit")]
+             large_images: jit::LargeImages::default(),
+             resumed_with: None,
+             outcome: None,
+@@ -602,6 +606,7 @@
+             (*call).thread_stack_limit = self.context.stack_limit.load(Ordering::Relaxed);
+             self.set_stack_limit(Call::stack_limit(call));
+
++            #[cfg(feature = "libwasm_jit")]
+             jit::swap_large_images(&mut (*call).large_images);
+         }
+         self.suspension.current = call;
+@@ -623,6 +628,7 @@
+
+             self.set_stack_limit((*call).thread_stack_limit);
+
++            #[cfg(feature = "libwasm_jit")]
+             jit::swap_large_images(&mut (*call).large_images);
+         }
+         self.suspension.current = std::ptr::null_mut();
+@@ -1745,6 +1751,7 @@
+         }
+     }
+
++    #[cfg(feature = "libwasm_jit")]
+     #[test]
+     fn a_call_from_compiled_code_that_is_suspended_keeps_its_large_values_in_images_of_its_stack() {
+         if !jit::enabled() {

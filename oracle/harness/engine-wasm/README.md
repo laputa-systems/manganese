@@ -89,3 +89,31 @@ The optional generated WebAssembly spec suite was absent. This run
 does not cover that suite, JS parser or executor tests, linking, traps,
 Web API policy, production resource budgets or cancellation. Keep the
 upstream notices and license if porting this crate.
+
+## Interpreter without the Wasm compiler
+
+The static [page experiment](../engine-page/README.md#static-browser)
+uses [the same pin](../wpt/ladybird.rev). The [patch](interpreter.patch)
+makes `libwasm_jit` optional in Engine and selects its existing
+interpreter fallback on x86-64. It omits the compiled-entry hooks,
+native stack image storage and the compiler-specific suspension test.
+The donor module parser, validator, interpreter and Flap stay in use.
+
+On Threadripper set `LADYBIRD_ROOT` to the system allocator build as
+for the static page. From the Manganese checkout run
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 3 -- \
+    sh oracle/harness/engine-wasm/interpreter.sh
+```
+
+The test extracts just the needed sources into scratch, uses the
+donor cache offline and requires every package version, source and
+checksum to occur in the pinned lock. It rejects a dependency tree
+containing the Wasm compiler or its assembler. With `LIBWASM_JIT=forced`
+both debug and release passed 61 library, 18 execution, one fixture,
+nine side table and two validation tests on 2026-12-27. The fixture
+test counts once. These are upstream Engine tests in isolation.
+The static page separately checks Cargo artifacts, retained text
+and execution in the confined browser.
