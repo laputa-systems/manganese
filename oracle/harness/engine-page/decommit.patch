@@ -1,0 +1,11 @@
+--- a/Libraries/LibGC/Rust/src/block_pool.rs
++++ b/Libraries/LibGC/Rust/src/block_pool.rs
+@@ -453,3 +453,7 @@
+         if needs_registering {
+-            DecommitWorker::the().register_pending(self.clone());
++            if crate::pool::thread_count() == 1 {
++                self.reclaim(Reclamation::Background);
++            } else {
++                DecommitWorker::the().register_pending(self.clone());
++            }
+         }

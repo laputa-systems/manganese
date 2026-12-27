@@ -4,6 +4,7 @@ import argparse
 import base64
 from collections.abc import Iterator
 from contextlib import contextmanager
+from enum import StrEnum
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -21,6 +22,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
 import capture
 import local
 from resources_linux import prepare_loopback
+
+
+class Case(StrEnum):
+    UNICODE = 'unicode'
+    ASCII = 'ascii'
+    CANCEL = 'cancel'
+    PAGES = 'pages'
+    PROFILE = 'profile'
+    PROPERTIES = 'properties'
+    ORIGIN = 'origin'
 
 
 MENU = b"""<!doctype html><meta charset=utf-8><title>Order</title>
@@ -198,6 +209,23 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
         print('completed', observed, after, flush=True)
 
 
+def properties(client: capture.Cdp) -> None:
+    with application(ANSWER) as (menu, _, _, _), capture.visit(client, menu.removesuffix('menu') + 'basket') as page:
+        source = r"""document.cookie='hidden=\ud800; Path=/';
+            localStorage.setItem('tea','π');localStorage.setItem('\ud800','\udfff');
+            const names = Object.keys(localStorage);
+            [localStorage.missing === undefined, localStorage.tea === 'π',
+             localStorage['\ud800'] === '\udfff', names.length === 2 && names[0] === localStorage.key(0)
+                && names[1] === localStorage.key(1) && names.sort().join() === 'tea,\ud800'].join()"""
+        observed = text(client, page, source)
+        if observed != 'true,true,true,true':
+            raise ValueError(f'expected missing, named, surrogate and enumeration, got {observed!r}')
+        cookies = client.send('Network.getCookies', {'urls': [menu]}, session=page)['cookies']
+        if [(item['name'], item['value'], item['httpOnly']) for item in cookies] != [('hidden', 'yes', True)]:
+            raise ValueError('malformed script cookie overwrote the HttpOnly cookie')
+        print('named reads, enumeration and cookie conversion passed', flush=True)
+
+
 def profile(client: capture.Cdp) -> None:
     def expect(page: str, source: str, expected: str) -> None:
         actual = text(client, page, source)
@@ -236,6 +264,31 @@ def profile(client: capture.Cdp) -> None:
             print('cross-tab storage, reload, port isolation and HttpOnly protection passed', flush=True)
 
 
+@contextmanager
+def connected(browser: Path) -> Iterator[capture.Cdp]:
+    with tempfile.TemporaryFile() as log, subprocess.Popen(
+        [browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', 'about:blank'],
+        stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
+    ) as process:
+        try:
+            client = capture.Cdp(local.endpoint(process, log.fileno()))
+            try:
+                yield client
+                client.send('Browser.close')
+                if process.wait(timeout=10):
+                    raise RuntimeError('browser failed during shutdown')
+                print('closed')
+            finally:
+                client.close()
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            if process.returncode:
+                log.seek(0)
+                sys.stderr.buffer.write(log.read(4096))
+
+
 def main() -> None:
     parser = capture.Parser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
                             epilog=f"""In the admitted Threadripper group with TMPDIR set to checkout scratch:
@@ -253,8 +306,8 @@ A second Ctrl-C forces exit. Restart from the beginning.
                         version=version + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
     parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
                         help='Manganese executable (required once)')
-    parser.add_argument('--case', choices=('unicode', 'ascii', 'cancel', 'pages', 'profile', 'origin'), default='unicode',
-                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, shared storage or opaque origin')
+    parser.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
+                        help='XHR with Greek pi (default) or Latin p, cancellation, local pages, shared storage, named properties or opaque origin')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -265,7 +318,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
         parser.error('set TMPDIR to checkout scratch')
     browser = args.browser[0].resolve(strict=True)
     prepare_loopback()
-    if args.case == 'pages':
+    if args.case is Case.PAGES:
         with tempfile.TemporaryDirectory() as directory:
             expected, required = local.fixtures(Path(directory))
             names = sorted(expected)
@@ -273,35 +326,19 @@ A second Ctrl-C forces exit. Restart from the beginning.
                 rows = local.repeated('Manganese', local.native(browser, origin, names), local.native(browser, origin, names))
             local.report(expected, required, {'manganese': rows})
         return
-    with tempfile.TemporaryFile() as log, subprocess.Popen(
-        [browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', 'about:blank'],
-        stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
-    ) as process:
-        try:
-            client = capture.Cdp(local.endpoint(process, log.fileno()))
-            try:
-                if args.case == 'origin':
-                    with capture.visit(client, 'data:text/html,<title>Opaque</title>') as page:
-                        if text(client, page, "document.title+'|'+location.origin") != 'Opaque|null':
-                            raise ValueError('unexpected origin for a data document')
-                        print('opaque origin serialized as null', flush=True)
-                elif args.case == 'profile':
-                    profile(client)
-                else:
-                    check(client, 'available p' if args.case == 'ascii' else ANSWER, args.case == 'cancel')
-                client.send('Browser.close')
-                if process.wait(timeout=10):
-                    raise RuntimeError('browser failed during shutdown')
-                print('closed')
-            finally:
-                client.close()
-        finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-            if process.returncode:
-                log.seek(0)
-                sys.stderr.buffer.write(log.read(4096))
+    with connected(browser) as client:
+        if args.case is Case.ORIGIN:
+            for url, title in [('data:text/html,<title>Opaque</title>', 'Opaque'), ('about:blank', '')]:
+                with capture.visit(client, url) as page:
+                    if text(client, page, "document.title+'|'+location.origin") != title + '|null':
+                        raise ValueError(f'unexpected origin for {url}')
+                    print(url, 'opaque origin serialized as null', flush=True)
+        elif args.case is Case.PROPERTIES:
+            properties(client)
+        elif args.case is Case.PROFILE:
+            profile(client)
+        else:
+            check(client, 'available p' if args.case is Case.ASCII else ANSWER, args.case is Case.CANCEL)
 
 
 if __name__ == '__main__':

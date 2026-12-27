@@ -1,0 +1,49 @@
+"""Run exactly the pinned ten-tab test in the experimental release fixtures."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+WPT = Path(__file__).resolve().parents[1] / 'wpt'
+sys.path.insert(0, str(WPT))
+import capture
+from resources_linux import prepare_loopback
+
+SCRATCH = capture.ROOT / '.work/tmp'
+TEST = 'crawler_captures_independent_pages_and_releases_them'
+ARGS = ('--nocapture', '--test-threads=1', '--exact', TEST)
+
+
+def executable(description: str, instructions: str, *sources: Path) -> Path:
+    parser = capture.Parser(allow_abbrev=False, description=description,
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""{instructions}
+Use a loopback-only namespace on Threadripper. Set TMPDIR to the checkout scratch directory.
+Ctrl-C stops the trial by SIGINT. A second Ctrl-C forces exit. Rerun from the beginning.
+
+{capture.FOOTER}""")
+    modules = [Path(__file__), *sources, WPT / 'capture.py', WPT / 'resources_linux.py', WPT / 'ladybird.rev']
+    revision = hashlib.sha256(b''.join(path.read_bytes() for path in modules)).hexdigest()[:12]
+    parser.add_argument('-v', '--version', action='version',
+                        version=f'%(prog)s 1 (source sha256 {revision})' + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
+    parser.add_argument('crawler', type=Path, help='absolute test path from run.sh --build-only')
+    if not sys.argv[1:]:
+        parser.print_help()
+        parser.exit()
+    args = parser.parse_args()
+    crawler = args.crawler.resolve(strict=True)
+    if not args.crawler.is_absolute() or not crawler.is_relative_to(SCRATCH / 'shadowdriver-target'):
+        parser.error('use the crawler path from this checkout')
+    if not os.getenv('CPU_SLOT_COUNT') or os.getenv('TMPDIR') != str(SCRATCH):
+        parser.error(f'run under cpu-slot with TMPDIR={SCRATCH}')
+    prepare_loopback()
+    return crawler
+
+
+def verify(run: subprocess.CompletedProcess[str]) -> None:
+    print(run.stdout, flush=True)
+    run.check_returncode()
+    if 'test result: ok. 1 passed; 0 failed; 0 ignored;' not in run.stdout or TEST not in run.stdout:
+        raise ValueError('expected exactly one passing crawler test')

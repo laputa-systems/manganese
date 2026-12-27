@@ -121,7 +121,7 @@ impl Host {
                 let mut node = 0;
                 // SAFETY: the active page, borrowed selector and exclusive output live for the whole call.
                 let status = unsafe { lb_query(self.page, scope, selector.as_ptr(), selector.len(), &mut node) };
-                if status != 0 { return Err(Failure::Unsupported); }
+                check(status, 0, 0)?;
                 Ok((FromPage::Selected { id, node: std::num::NonZeroU32::new(node) }, None))
             }
             #[cfg(feature = "local-page")]
@@ -152,14 +152,15 @@ impl Host {
                 let metrics = self.viewport(width, height)?;
                 #[cfg(not(feature = "local-page"))]
                 if (width, height) != (800, 600) { return Err(Failure::Unsupported); }
-                let mut rgba = vec![0; width as usize * height as usize * 4];
+                let frame = FromPage::Frame { id, width, height };
+                let mut rgba = buffer(&frame)?;
                 let mut written = 0;
                 // SAFETY: the open document and both writable outputs are exclusive.
                 let status = unsafe { lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written) };
                 compose(status, written, &mut rgba)?;
                 #[cfg(feature = "local-page")]
                 viewport::gutters(&mut rgba, width, height, metrics);
-                Ok((FromPage::Frame { id, width, height }, Some(rgba)))
+                Ok((frame, Some(rgba)))
             }
             #[cfg(feature = "requests")]
             (request @ (ToPage::Counters { .. } | ToPage::HeapUsage { .. } | ToPage::ObserveChanges { .. }
@@ -210,6 +211,12 @@ fn encode_text(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     let text = std::str::from_utf8(bytes).map_err(|_| Failure::Internal)?;
     let units: Vec<_> = text.encode_utf16().collect();
     Utf16::String.encode(&units).map_err(|_| Failure::Limit)
+}
+
+#[cfg(feature = "pixels")]
+fn buffer(frame: &FromPage) -> Result<Vec<u8>, Failure> {
+    let size = frame.attachment_len().map_err(|_| Failure::Limit)?.ok_or(Failure::Internal)?;
+    Ok(vec![0; size])
 }
 
 #[cfg(feature = "pixels")]

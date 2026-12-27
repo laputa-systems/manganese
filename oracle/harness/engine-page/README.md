@@ -172,7 +172,7 @@ strace -qq -f -s 0 -e signal=none \
 ## Local recording, playback and HTTP replies
 
 Use the system allocator build above. Use Vanadium
-[`b8f0bc2`](https://github.com/laputa-systems/vanadium/tree/b8f0bc2/tools/libweb-probe)
+[`c3bca06`](https://github.com/laputa-systems/vanadium/tree/c3bca0641005f9e9c9c0cbc7f8738bc660056287/tools/libweb-probe)
 for these commands. Keep all paths free of spaces. GNU patch and bubblewrap
 with writable overlays are required. The build uses a temporary copy of
 the touched files. It leaves the upstream source and build untouched.
@@ -288,7 +288,17 @@ browser must also protect an HttpOnly cookie from reads and writes.
 The port change keeps cookies for the host and selects separate local
 storage. A fresh data document must throw SecurityError on localStorage
 access. This check does not cover storage events or sessionStorage.
-Use `--case origin` separately for the data document's `location.origin`.
+Use `--case properties` for named reads, missing keys and enumeration
+in the same order as `key(i)`. The keys include a lone surrogate.
+The test also attempts to overwrite the HttpOnly cookie with a lone
+surrogate. The adapter converts unpaired code units to U+FFFD at the
+[UTF-8 boundary](https://encoding.spec.whatwg.org/#utf-8-encode) for
+[document.cookie](https://html.spec.whatwg.org/multipage/dom.html#dom-document-cookie).
+Local storage keeps the original UTF-16. The script control rejects
+this cookie case. Denial of a named read or enumeration propagates
+to JavaScript in the standalone navigation test.
+
+Use `--case origin` for `location.origin` on both data and about:blank.
 That getter tried to create an opaque origin just to serialize it.
 It now returns the literal `null` for data and about URLs after the
 existing access check. The release control lacks this getter.
@@ -367,6 +377,104 @@ network and file-backed pages are outside this table. At the first
 ten-tab sample the embedded page processes also reported 877868 KiB
 of file RSS, which can count the same library in multiple processes.
 Neither figure measures the memory charged to the entire browser.
+
+## Release dependency and resource checks
+
+Keep the combined build and the test binary above. From the Manganese
+checkout use the same `LIBWEB_PROBE_DIR`, `LIBWEB_VARIANT`, `LADYBIRD_ROOT`
+and checkout `TMPDIR`. The first release host uses one flat group.
+The second requires a delegated test pool. Give the pool test its
+own empty leaf by putting the slot outside admission.
+
+```sh
+trial=oracle/harness/engine-page
+agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
+    sh "$trial/probe.sh" --build-local-page --release
+agent-admit --memory-max 4G --wait 30m -- cpu-slot run --cpus 4 -- \
+    sh "$trial/host.sh" --release
+agent-admit --memory-max 384M --pids-max 128 --wait 30m -- cpu-slot run --cpus 2 -- \
+    unshare -Urn python3 -B "$trial/closure.py" "$test_bin"
+agent-admit --memory-max 4G --wait 30m -- cpu-slot run --cpus 4 -- \
+    sh "$trial/host.sh" --pool
+cpu-slot run --cpus 2 --timeout 150s -- agent-admit --memory-max 384M --pids-max 128 -- \
+    unshare -Urn python3 -B "$trial/pool.py" "$test_bin"
+```
+
+[closure.py](closure.py) reads the musl loader's dependency list
+with an empty environment. It mounts those files, two fonts and
+the executables at their build paths in an otherwise empty root.
+There is a private writable temporary directory and access to proc,
+device nodes and three read-only cgroup counters. Withholding LibWeb
+caused loader exit 127. Restoring it gave five sealed frames, clean
+worker shutdown and a passing ten-tab crawler.
+
+| Files in this run | Count | Regular file bytes |
+|---|---:|---:|
+| Static host including the control engine | 1 | 31,929,392 |
+| Experimental page executable | 1 | 1,102,552 |
+| Shared libraries including loader and facade | 49 | 257,923,685 |
+| Fonts | 2 | 2,009,516 |
+| Total | 53 | 292,965,145 |
+
+The test binary and kernel interfaces are outside the total.
+The set was sufficient for these fixtures. It still loads C++,
+Skia, ICU, Vulkan and compression and media libraries. The
+browser and its network service own connections even though LibWeb still links its Fetch
+and HTTP implementations. Measuring this build does not establish
+what a statically linked engine or a complete font set would cost.
+
+### Renderer limits
+
+[pool.py](pool.py) exercises three nested limits in the
+[Linux memory controller](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory).
+The outer 384 MiB group covers browser, network, pages and harness.
+The renderer subtree has 256 MiB. Each page has 64 MiB, group OOM
+handling and no swap. The manager stays outside the renderer subtree.
+The browser creates the leaf before fork. The child joins before exec,
+closes inherited authority on exec and checks every budget before
+accepting input. The browser waits for the child before removing its
+group. A missing controller or invalid budget stops the test.
+
+For this build we set the smallest supported primitive cage to 16 GiB.
+LibGC keeps its 32 GiB guard, 32 GiB cell region and 1,200 MiB of
+sparse block metadata. The parser reserves another 16 GiB. Check
+the initial address space after trusted startup and before reading
+page traffic. Both [RLIMIT_AS](https://man7.org/linux/man-pages/man2/getrlimit.2.html)
+limits are at most the starting size plus 64 MiB, with a hard ceiling
+of 98 GiB. Inside the normal page filter each worker must reserve and
+release 4 KiB and get ENOMEM for a 65 MiB inaccessible reservation.
+Allocations inside an existing reservation consume little new address
+space. The charge limits apply independently.
+
+The original 24 MiB fill stalled when LibGC tried to create a
+decommit thread. The facade selects one marker and
+[decommit.patch](decommit.patch) runs the existing pending reclamation
+pass synchronously, outside the block pool state lock. The pass
+clears its registration flag. This can add collection latency.
+Thread creation remains forbidden.
+
+* The crawler peaked at 143,650,816 bytes charged to renderers and
+  169,873,408 in the whole trial. No renderer reached its limit.
+  The counters include charged cache and kernel memory. Shared files
+  can be charged to another group. Recheck cold and warm starts.
+* A separate document filled 2, 8 and 24 MiB arrays. A 60 MiB fill
+  exhausted just its leaf. The page connection closed. One group
+  kill was recorded. Both other PIDs survived, the sibling still
+  answered script and a fresh tab loaded. The raw kill counter rose
+  by two. Use the group event and PID checks to identify lost pages.
+* With one page open we lowered the pool cap to the current charge plus
+  8 MiB, below the leaf limit. A 24 MiB fill then triggered a local
+  pool OOM. We restored the pool and loaded a new page. No test hit
+  the outer limit.
+
+These are test budgets. A production policy needs a trusted launcher
+with delegation independent of agent-admit, limits before untrusted
+input, cleanup after browser death and an explicit policy for refusing
+new tabs before the aggregate is exhausted. Charge physical memory
+across renderer and worker processes, bound address growth separately,
+and retain the origin boundary, sandbox and existing time, descriptor
+and attachment limits. Test hostile navigation, subframes, background
+buffers and repeated exhaustion before changing production defaults.
 
 The [pinned upstream license](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/LICENSE)
 is BSD-2-Clause. Keep Ladybird's notices, the facade's license file and

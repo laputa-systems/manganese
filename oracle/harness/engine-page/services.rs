@@ -12,6 +12,36 @@ use super::packet;
 const BYTES: usize = 64 << 20;
 const STORAGE_OPERATIONS: u32 = 16_384;
 
+#[derive(Clone, Copy)]
+enum Operation {
+    ReadCookie,
+    WriteCookie,
+    Length,
+    Key,
+    Get,
+    Set,
+    Remove,
+    Clear,
+}
+
+impl TryFrom<u32> for Operation {
+    type Error = Error;
+
+    fn try_from(value: u32) -> Result<Self, Error> {
+        match value {
+            0 => Ok(Self::ReadCookie),
+            1 => Ok(Self::WriteCookie),
+            2 => Ok(Self::Length),
+            3 => Ok(Self::Key),
+            4 => Ok(Self::Get),
+            5 => Ok(Self::Set),
+            6 => Ok(Self::Remove),
+            7 => Ok(Self::Clear),
+            _ => Err(Error::Internal),
+        }
+    }
+}
+
 #[repr(C)]
 struct Request {
     operation: u32,
@@ -28,7 +58,7 @@ type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool;
 type Fetch = unsafe extern "C" fn(u32, *const u8, usize, *mut c_void, Sink) -> bool;
 
 unsafe extern "C" {
-    unsafe fn lb_install_services(send: Send) -> bool;
+    unsafe fn lb_install_services(send: Option<Send>) -> bool;
     unsafe fn lb_install_resources(fetch: Fetch) -> bool;
 }
 
@@ -74,7 +104,7 @@ impl Drop for Turn {
 
 pub(super) fn install() -> io::Result<()> {
     // SAFETY: the probe installs this process-lifetime callback on its initial thread before page input.
-    if !unsafe { lb_install_services(send) && lb_install_resources(fetch) } {
+    if !unsafe { lb_install_services(Some(send)) && lb_install_resources(fetch) } {
         return Err(io::Error::other("service installation failed"));
     }
     Ok(())
@@ -111,9 +141,10 @@ unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> 
     CURRENT.with(|slot| {
         let mut slot = slot.try_borrow_mut().map_err(|_| Error::Internal)?;
         let turn = slot.as_mut().ok_or(Error::Internal)?;
+        let operation = Operation::try_from(input.operation)?;
         if input.key.is_null() || input.value.is_null() { return Err(Error::Internal); }
         if input.key_length.saturating_add(input.value_length) > MAX_STORAGE_BYTES / 2 {
-            return Err(if input.operation == 5 { Error::Quota } else { Error::Limit });
+            return Err(if matches!(operation, Operation::Set) { Error::Quota } else { Error::Limit });
         }
         // SAFETY: the matching LibWeb binding lends both bounded spans until this callback returns.
         let key = unsafe { std::slice::from_raw_parts(input.key, input.key_length) };
@@ -123,32 +154,31 @@ unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> 
             // SAFETY: send owns this output slot for one synchronous call. The sink copies all units.
             if unsafe { text(context, units.as_ptr(), units.len()) } { Ok(0) } else { Err(Error::Internal) }
         };
-        match input.operation {
-            0 => turn.cookie(None, emit),
-            1 => {
+        match operation {
+            Operation::ReadCookie => turn.cookie(None, emit),
+            Operation::WriteCookie => {
                 if value.len() > MAX_COOKIE { return Err(Error::Limit); }
-                let line = String::from_utf16(value).map_err(|_| Error::Internal)?;
+                let line = String::from_utf16_lossy(value);
                 if line.len() > MAX_COOKIE { return Err(Error::Limit); }
                 turn.cookie(Some(&line), emit)
             }
-            2 => turn.storage(StorageRequest::Length, None, emit),
-            3 => turn.storage(StorageRequest::Key { index: input.index }, None, emit),
-            4..=6 => {
+            Operation::Length => turn.storage(StorageRequest::Length, None, emit),
+            Operation::Key => turn.storage(StorageRequest::Key { index: input.index }, None, emit),
+            Operation::Get | Operation::Set | Operation::Remove => {
                 let mut bytes = Utf16::Storage.encode(key).map_err(|_| Error::Limit)?;
                 let key_bytes = bytes.len() as u32;
-                let request = match input.operation {
-                    4 => StorageRequest::Get { key_bytes },
-                    5 => {
-                        let encoded = Utf16::Storage.encode(value).map_err(|_| Error::Limit)?;
-                        bytes.extend_from_slice(&encoded);
-                        StorageRequest::Set { key_bytes, value_bytes: encoded.len() as u32 }
-                    }
-                    _ => StorageRequest::Remove { key_bytes },
+                let request = if let Operation::Set = operation {
+                    let encoded = Utf16::Storage.encode(value).map_err(|_| Error::Limit)?;
+                    bytes.extend_from_slice(&encoded);
+                    StorageRequest::Set { key_bytes, value_bytes: encoded.len() as u32 }
+                } else if let Operation::Get = operation {
+                    StorageRequest::Get { key_bytes }
+                } else {
+                    StorageRequest::Remove { key_bytes }
                 };
                 turn.storage(request, Some(&bytes), emit)
             }
-            7 => turn.storage(StorageRequest::Clear, None, emit),
-            _ => Err(Error::Internal),
+            Operation::Clear => turn.storage(StorageRequest::Clear, None, emit),
         }
     }).unwrap_or_else(|error| error as i32)
 }

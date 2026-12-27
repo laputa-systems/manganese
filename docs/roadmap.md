@@ -18,8 +18,10 @@ This is the single plan for this repository: all current and future work, and th
   The unchanged ten-tab Shadowdriver crawler passed twice, including
   below-fold interaction, cancellation and a profile restart. The
   embedded page processes used about 115 MiB of anonymous RSS against
-  63 MiB for the debug control. Compare shipping dependencies, memory
-  isolation and remaining integration work before selecting an engine.
+  63 MiB for the debug control. The [release trial](../oracle/harness/engine-page/README.md#release-dependency-and-resource-checks)
+  passed with 53 files and separate limits for address growth, each
+  renderer and the renderer pool. Compare the remaining work to ship
+  before selecting an engine.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -1029,10 +1031,25 @@ At the first ten-tab sample the page processes including the blank
 page used 115.2 MiB of anonymous RSS against 62.9 MiB for the debug
 control. File-backed pages and other processes are separate.
 
+The [release trial](../oracle/harness/engine-page/README.md#release-dependency-and-resource-checks)
+needed 292965145 bytes across the static host, dynamic page worker,
+49 libraries and two fonts. Withholding LibWeb stopped the worker
+at load time. Restoring it gave five sealed frames and a passing
+crawler with only those files and the test infrastructure available.
+The host still includes the control engine.
+
 Even at the smallest configurable size LibGC reserves a 16 GiB
-primitive cage, a 32 GiB guard and a 32 GiB cell region. Keep those
-guards. Compare a bounded, charged renderer with the current address
-limit before changing any policy.
+primitive cage, a 32 GiB guard and a 32 GiB cell region. The parser
+reserves another 16 GiB. Keep those guards. The [resource trial](../oracle/harness/engine-page/README.md#renderer-limits)
+bounded address growth to 64 MiB after initialization and checked
+both accepted and rejected reservations. It limited charges to 64 MiB
+per renderer, 256 MiB across renderers and 384 MiB overall without
+swap. One ten-tab run peaked at 137 MiB for renderers and 162 MiB
+overall. A large collection needed a thread. Running reclamation
+synchronously preserved the filter. Exhausting one leaf left both
+siblings alive. An independent pool limit forced a kill even below
+the individual limit. New tabs worked after both failures. Production
+budgets, delegation, browser death and independent review remain open.
 
 The [direct HTML host](../oracle/harness/html-parser/README.md) runs
 the donor tree builder against live Vanadium nodes. The isolated
@@ -1041,8 +1058,8 @@ binaries and rejects the expected invalid one at validation. It rewrites
 owned code and prepares interpreter tables. Budget for that interface
 when comparing independent ports with a complete engine.
 
-Continue C with the dependency inventory, memory accounting and the
-cost of replacing the remaining upstream services.
+Continue C with web results by capability and the cost of replacing
+the remaining upstream services and dependencies.
 Record the first missing operation on each path. A screenshot from a
 second browser, an upstream JS shell score or a helper with direct
 network access cannot establish that the page boundary works.

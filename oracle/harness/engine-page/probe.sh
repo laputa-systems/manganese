@@ -2,6 +2,11 @@
 # Run from the Manganese root against the comparison build, without changing it.
 set -eu
 . oracle/harness/wpt/linux/jobs.sh
+profile=debug
+if [ "$#" = 2 ] && [ "$1" = --build-local-page ] && [ "$2" = --release ]; then
+    profile=release
+    set -- "$1"
+fi
 case "$#:${1:-}" in
     1:-h|1:--help)
         echo 'Run with LADYBIRD_ROOT set to the comparison checkout and optionally'
@@ -11,6 +16,7 @@ case "$#:${1:-}" in
         echo '--build-requests enables host-supplied XHR replies. Requires the requests facade.'
         echo 'For these variants set LIBWEB_VARIANT to an optional replay.sh output directory.'
         echo '--build-local-page combines both and requires LIBWEB_VARIANT and the local-page facade.'
+        echo 'Append --release to --build-local-page for the release file inventory.'
         echo 'Ctrl-C terminates the active build or test group. Synchronous checks can delay cleanup.'
         echo 'Discard interrupted output. Remaining group members are killed after five seconds.'
         exit 0 ;;
@@ -70,6 +76,7 @@ target="$TMPDIR/engine-page/target"
 if [ "$variant" != live ]; then target="$TMPDIR/engine-page/charged"; fi
 set -- --offline --target-dir "$target" -j "${CPU_SLOT_COUNT:?run under cpu-slot}" \
     --manifest-path "$out/Cargo.toml" --bin engine-page
+if [ "$profile" = release ]; then set -- --release "$@"; fi
 paths=$lib
 if [ -n "${LIBWEB_PROBE_DIR:-}" ]; then
     case $LIBWEB_PROBE_DIR in /*) ;; *) echo 'LIBWEB_PROBE_DIR must be absolute' >&2; exit 2 ;; esac
@@ -78,6 +85,9 @@ if [ -n "${LIBWEB_PROBE_DIR:-}" ]; then
         pixels|requests) library="libweb-probe-$variant.so" ;;
         local-page)
             : "${LIBWEB_VARIANT:?build with replay.sh first}"
+            cmp -s "$LIBWEB_VARIANT/liblagom-gc.so" "$LIBWEB_VARIANT/liblagom-gc.so.0" || {
+                echo "Missing or mismatched LibGC in $LIBWEB_VARIANT" >&2; exit 1;
+            }
             library="libweb-probe-$variant.so" ;;
     esac
     test -f "$LIBWEB_PROBE_DIR/$library" || { echo "Missing $LIBWEB_PROBE_DIR/$library" >&2; exit 1; }
@@ -100,7 +110,7 @@ fi
 export RUSTC_WRAPPER=kache
 run_job cargo rustc "$@" -L "native=$lib" -C "link-arg=-Wl,-rpath,$paths"
 if [ "$variant" != live ]; then
-    printf '%s\n' "$target/debug/engine-page"
+    printf '%s\n' "$target/$profile/engine-page"
 else
     run_job timeout -k 2 25 "$target/debug/engine-page"
 fi

@@ -1,0 +1,33 @@
+--- a/child.rs
++++ b/child.rs
+@@ -18,1 +18,4 @@
++mod pool { include!(env!("ENGINE_POOL")); }
++
+ pub struct Worker {
++    _charge: Option<pool::Charge>,
+@@ -40,1 +43,1 @@
+-        let worker = Self { socket, child, role: "--network" };
++        let worker = Self { socket, child, role: "--network", _charge: None };
+@@ -63,1 +66,9 @@
++        let (charge, membership) = if role == "--page" {
++            let (charge, membership) = pool::Charge::reserve()?;
++            command.env("LIBGC_PRIMITIVE_STORAGE_CAGE_GIB", "16");
++            (Some(charge), Some(membership))
++        } else {
++            (None, None)
++        };
++        use std::os::fd::AsRawFd;
+         let parent = std::process::id();
+@@ -74,1 +85,9 @@
++                if let Some(file) = &membership {
++                    // The kernel moves the calling process on a write of 0. The descriptor is CLOEXEC.
++                    match libc::write(file.as_raw_fd(), b"0".as_ptr().cast(), 1) {
++                        1 => {}
++                        -1 => return Err(io::Error::last_os_error()),
++                        _ => return Err(io::Error::from_raw_os_error(libc::EIO)),
++                    }
++                }
+                 if libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) == -1 {
+@@ -81,1 +100,1 @@
+-        Ok(Self { socket, child, role })
++        Ok(Self { socket, child, role, _charge: charge })

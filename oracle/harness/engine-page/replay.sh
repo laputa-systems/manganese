@@ -12,7 +12,7 @@ case "$#:${1:-}" in
     0:) variant=pixels ;;
     1:--requests) variant=requests ;;
     1:-h|1:--help)
-        echo 'With no arguments build local recording, replay and deferred opaque cookie sites.'
+        echo 'With no arguments build local recording, replay, page services and single-thread collection.'
         echo 'Use --requests to build only the cookie site change.'
         echo 'Set LADYBIRD_ROOT to the system allocator pin, PROBE to tools/libweb-probe'
         echo 'and TMPDIR to an absolute checkout scratch directory. Output is under libweb-variant.'
@@ -76,6 +76,9 @@ site=Libraries/LibWeb/Fetch/Fetching/ClientContextSnapshots.cpp
 mkdir -p "$root/${site%/*}" "$wpt_overlay_work"
 patch -s --batch --forward -F0 -o "$root/$site" "$site" <"$patches/cookie-site.patch"
 if [ "$variant" = pixels ]; then
+    pool=Libraries/LibGC/Rust/src/block_pool.rs
+    mkdir -p "$root/${pool%/*}"
+    patch -s --batch --forward -F0 -o "$root/$pool" "$pool" <"$patches/decommit.patch"
     queue=Libraries/LibWeb/Platform/ThreadPoolWork.h
     mkdir -p "$root/${queue%/*}"
     patch -s --batch --forward -F0 -o "$root/$queue" "$queue" <"$patches/queue.patch"
@@ -87,13 +90,13 @@ if [ "$variant" = pixels ]; then
     mkdir -p "$root/${scripts%/*}"
     cat "$scripts" "$navigation" >"$root/$scripts"
     bindings=Libraries/LibWeb/Bindings/Rust/src
-    mkdir -p "$root/$bindings/dom"
-    for file in html/storage.rs html/window.rs html/location.rs dom/document.rs; do
+    mkdir -p "$root/$bindings/dom" "$root/$bindings/bindings"
+    for file in html/storage.rs html/window.rs html/location.rs dom/document.rs bindings/platform_object.rs; do
         cp "$bindings/$file" "$root/$bindings/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/services.patch"
     cat "$services" >>"$root/$bindings/html/storage.rs"
-    sha256sum "$source" "$navigation" "$services" "$patches/record.patch" "$patches/services.patch" "$patches/queue.patch"
+    sha256sum "$source" "$navigation" "$services" "$patches/record.patch" "$patches/services.patch" "$patches/queue.patch" "$patches/decommit.patch"
 fi
 run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
     --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay "$root" "$wpt_overlay_work" "$PWD" \
@@ -106,6 +109,11 @@ if [ "$variant" = pixels ]; then
     for symbol in lb_local_raster_frame lb_begin_loading lb_read_script lb_install_services lb_query_selector; do
         rg -q " FUNC +GLOBAL +DEFAULT +[0-9]+ $symbol\$" "$wpt_stage/symbols" || fail "missing $symbol"
     done
+    mv "$root/Build/release/lib/liblagom-gc.so.0.1.0" "$out/liblagom-gc.so.0"
+    ln -sfn liblagom-gc.so.0 "$out/liblagom-gc.so"
+    sha256sum "$out/liblagom-gc.so.0"
+else
+    rm -f "$out/liblagom-gc.so.0" "$out/liblagom-gc.so"
 fi
 mv "$lib" "$out/liblagom-web.so.0"
 ln -sfn liblagom-web.so.0 "$out/liblagom-web.so"

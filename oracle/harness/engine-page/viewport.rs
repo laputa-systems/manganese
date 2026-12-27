@@ -2,7 +2,7 @@
 use std::ffi::{c_int, c_void};
 use web_protocol::{Failure, FromPage, Rect, ToPage, ViewportMetrics, encode_rects};
 
-use super::{Host, Reply, compose};
+use super::{Host, Reply, buffer, check, compose};
 
 #[repr(C)]
 #[derive(Default)]
@@ -50,13 +50,13 @@ impl Host {
     fn bounds(&mut self, node: u32) -> Result<Rect, Failure> {
         let mut rect = Bounds::default();
         // SAFETY: the active document is borrowed on its owning thread. The output is exclusive.
-        if unsafe { lb_bounds(self.page, node, &mut rect) } != 0 { return Err(Failure::Unsupported); }
+        check(unsafe { lb_bounds(self.page, node, &mut rect) }, 0, 0)?;
         Ok(Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height })
     }
 
     fn scroll(&mut self, width: u32, height: u32, x: u32, y: u32) -> Result<ViewportMetrics, Failure> {
         // SAFETY: the active document is borrowed exclusively. The facade clamps both inputs.
-        if unsafe { lb_scroll(self.page, x, y) } != 0 { return Err(Failure::Unsupported); }
+        check(unsafe { lb_scroll(self.page, x, y) }, 0, 0)?;
         self.viewport(width, height)
     }
 
@@ -84,18 +84,23 @@ impl Host {
                 self.viewport(width, height)?;
                 // SAFETY: dispatch owns the open page. The protocol has checked all four inputs.
                 let status = unsafe { lb_wheel(self.page, input.x(), input.y(), input.delta_x(), input.delta_y()) };
-                if status != 0 { return Err(Failure::Unsupported); }
+                match status {
+                    0 => {}
+                    1 | 2 => return Err(Failure::Unsupported),
+                    _ => return Err(Failure::Internal),
+                }
                 return Ok((FromPage::WheelProcessed { id }, None));
             }
             ToPage::Capture { width, height, content_width: w, content_height: h, .. } => {
                 let m = self.viewport(width, height)?;
                 if (m.content_width, m.content_height) != (w, h) { return Err(Failure::Unsupported); }
-                let mut rgba = vec![0; w as usize * h as usize * 4];
+                let frame = FromPage::Frame { id, width: w, height: h };
+                let mut rgba = buffer(&frame)?;
                 let mut written = 0;
                 // SAFETY: dispatch owns the page and both outputs. The buffer covers the checked content dimensions.
                 let status = unsafe { lb_capture(self.page, w, h, rgba.as_mut_ptr(), rgba.len(), &mut written) };
                 compose(status, written, &mut rgba)?;
-                return Ok((FromPage::Frame { id, width: w, height: h }, Some(rgba)));
+                return Ok((frame, Some(rgba)));
             }
             _ => return Err(Failure::Unsupported),
         };

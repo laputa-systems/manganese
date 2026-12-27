@@ -1,20 +1,24 @@
+Copyright (c) 2018-2025, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2020-2023, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2021-2022, Sam Atkins <atkinssj@serenityos.org>
+Copyright (c) 2021-2023, Linus Groh <linusg@serenityos.org>
+Copyright (c) 2021-2025, Luke Wilde <luke@ladybird.org>
+Copyright (c) 2021-2026, Sam Atkins <sam@ladybird.org>
+Copyright (c) 2022, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2022-2023, Linus Groh <linusg@serenityos.org>
+Copyright (c) 2023, Luke Wilde <lukew@serenityos.org>
+Copyright (c) 2024, Matthew Olsson <mattco@serenityos.org>
+Copyright (c) 2024-2026, Shannon Booth <shannon@serenityos.org>
+Copyright (c) 2025, Jelle Raaijmakers <jelle@ladybird.org>
+Copyright (c) 2025, Shannon Booth <shannon@serenityos.org>
+Copyright (c) 2025, Simon Farre <simon.farre.cx@gmail.com>
 Copyright (c) 2026-present, the Ladybird developers.
 SPDX-License-Identifier: BSD-2-Clause
 See ../engine-js/LICENSE.ladybird.
 
 --- a/Libraries/LibWeb/Bindings/Rust/src/html/storage.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/html/storage.rs
-@@ -212,6 +212,9 @@
-
- impl Storage {
-     pub(crate) fn is_supported_property_name(&self, _: &BrandedCallContext<'_>, name: &Utf16String) -> bool {
-+        if let Some(host) = host::local(self.storage_type) {
-+            return host.get(name).is_ok_and(|value| value.is_some());
-+        }
-         self.map.contains_key(name)
-     }
-
-@@ -249,6 +252,9 @@
+@@ -249,6 +249,9 @@
      // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-length
      pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
          // The length getter steps are to return this's map's size.
@@ -24,7 +28,7 @@ See ../engine-js/LICENSE.ladybird.
          Ok(u32::try_from(self.map.size()).expect("the quota keeps a map below 2^32 entries"))
      }
 
-@@ -258,6 +264,9 @@
+@@ -258,6 +261,9 @@
          // 2. Let keys be the result of running get the keys on this's map.
          // NB: We combine these steps so we don't have to do two IPC calls and cause a race condition if the storage bottle
          //     changes size between them.
@@ -34,7 +38,7 @@ See ../engine-js/LICENSE.ladybird.
          let keys = self.map.keys();
 
          // 3. Return keys[index].
-@@ -268,6 +277,9 @@
+@@ -268,6 +274,9 @@
      pub(crate) fn get_item(&self, _: &BrandedCallContext<'_>, key: Utf16String) -> WebIdlResult<Option<Utf16String>> {
          // 1. If this's map[key] does not exist, then return null.
          // 2. Return this's map[key].
@@ -44,7 +48,7 @@ See ../engine-js/LICENSE.ladybird.
          Ok(self.map.get(&key))
      }
 
-@@ -280,6 +292,9 @@
+@@ -280,6 +289,9 @@
      ) -> WebIdlResult<()> {
          // 1. Let oldValue be null.
          // 2. Let reorder be true.
@@ -54,7 +58,7 @@ See ../engine-js/LICENSE.ladybird.
          let mut reorder = true;
 
          // 3. If this's map[key] exists:
-@@ -325,6 +340,9 @@
+@@ -325,6 +337,9 @@
      pub(crate) fn remove_item(this: &Ref<Self>, cx: &BrandedCallContext<'_>, key: Utf16String) -> WebIdlResult<()> {
          // 1. If this's map[key] does not exist, then return.
          // 2. Set oldValue to this's map[key].
@@ -64,7 +68,7 @@ See ../engine-js/LICENSE.ladybird.
          let Some(old_value) = this.map.get(&key) else {
              return Ok(());
          };
-@@ -345,6 +363,9 @@
+@@ -345,6 +360,9 @@
      // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-clear
      pub(crate) fn clear(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
          // 1. If this's map is empty, then return.
@@ -74,16 +78,39 @@ See ../engine-js/LICENSE.ladybird.
          if this.map.size() == 0 {
              return Ok(());
          }
-@@ -406,6 +427,9 @@
-     pub(crate) fn supported_property_names(&self, _: &BrandedCallContext<'_>) -> Vec<Utf16String> {
-         // The supported property names on a Storage object storage are the result of running get the keys on storage's
-         // map.
-+        if let Some(host) = host::local(self.storage_type) {
-+            return host.keys().unwrap_or_default();
-+        }
-         self.map.keys()
-     }
- }
+--- a/Libraries/LibWeb/Bindings/Rust/src/bindings/platform_object.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/bindings/platform_object.rs
+@@ -346,1 +346,9 @@
+-fn is_supported_property_name(info: &LegacyPlatformObjectInfo, wrapper: Gc<Object>, name: &Utf16FlyString) -> bool {
++fn try_supported_property_name(info: &LegacyPlatformObjectInfo, wrapper: Gc<Object>, name: &Utf16FlyString) -> ThrowCompletionOr<bool> {
++    if let Some(host) = crate::html::storage::host::for_wrapper(wrapper) {
++        return host.get(&name.into()).map(|value| value.is_some())
++            .map_err(|error| error.throw_in_current_realm(wrapper_vm(&wrapper)));
++    }
++    Ok(is_supported_property_name(info, wrapper, name))
++}
++
++fn is_supported_property_name(info: &LegacyPlatformObjectInfo, wrapper: Gc<Object>, name: &Utf16FlyString) -> bool {
+@@ -416,1 +424,1 @@
+-        && !is_supported_property_name(info, wrapper, &property_key_to_utf16_fly_string(property_key))
++        && !try_supported_property_name(info, wrapper, &property_key_to_utf16_fly_string(property_key))?
+@@ -798,1 +806,1 @@
+-    let creating = !is_supported_property_name(info, wrapper, property_name);
++    let creating = !try_supported_property_name(info, wrapper, property_name)?;
+@@ -1109,1 +1117,1 @@
+-        let creating = !is_supported_property_name(info, wrapper, &property_name);
++        let creating = !try_supported_property_name(info, wrapper, &property_name)?;
+@@ -1279,1 +1287,9 @@
+-        for named_property in &supported_property_names(info, wrapper) {
++        let names = if let Some(host) = crate::html::storage::host::for_wrapper(wrapper) {
++            match host.keys() {
++                Ok(keys) => keys.iter().map(Utf16FlyString::from_utf16_string).collect(),
++                Err(error) => return completion_into_abi::<()>(Err(error.throw_in_current_realm(vm))),
++            }
++        } else {
++            supported_property_names(info, wrapper)
++        };
++        for named_property in &names {
 --- a/Libraries/LibWeb/Bindings/Rust/src/dom/document.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/dom/document.rs
 @@ -1426,6 +1426,9 @@
