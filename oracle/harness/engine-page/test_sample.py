@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from pool import address_space, expect_request, initial_session, kill_browser
-from sample import Basis, CdpError, Document, Outcome, Pair, Relation, capture, grade, journey, run, select
+from sample import Basis, CdpError, Document, Outcome, Pair, Reference, Relation, Result, capture, grade, journey, run, select, summary
 
 HERE = Path(__file__).resolve().parent
 
@@ -186,6 +186,8 @@ class SampleTests(unittest.TestCase):
             if script == 'journey.py':
                 required = ['--browser', '.']
             cases = [([*required, '--bad'], '--bad')]
+            if script == 'sample.py':
+                cases.append(([*required, '--area', 'dom/a', '--area', 'dom/a'], '--area'))
             if script in ('sample.py', 'journey.py'):
                 cases.append(([*required, '--limits', 'none'], '--limits'))
             if script == 'pool.py':
@@ -229,9 +231,28 @@ class SampleTests(unittest.TestCase):
                          'dom/a/c.html\thydrogen\t0065\n')
             write_target('wpt-ref', 'css/b/a.html\tobserve\tmatch\tcss/b/ref.html\n'
                          'css/b/b.html\thydrogen\tmismatch\tcss/b/ref.html\n')
+            mixed = Document('dom/a/b.html', {'a': Basis.OBSERVE, 'bc': Basis.STANDARD})
+            reference = Reference('css/b/b.html', Relation.MISMATCH, 'css/b/ref.html', Basis.HYDROGEN)
             self.assertEqual(select(engine, 'pin'), {
-                'dom/a': Document('dom/a/b.html', {'a': Basis.OBSERVE, 'bc': Basis.STANDARD}),
-                'css/b': Pair('css/b/b.html', Relation.MISMATCH, 'css/b/ref.html')})
+                ('dom/a', 'dom/a/b.html'): mixed,
+                ('css/b', 'css/b/b.html'): reference})
+            area = select(engine, 'pin', 'dom/a')
+            self.assertEqual(list(area.values()), [
+                Document('dom/a/a.html', {'x': Basis.OBSERVE}), mixed,
+                Document('dom/a/c.html', {'e': Basis.HYDROGEN})])
+            results = dict(zip(area, [Result(Outcome.COMPLETE), Result(Outcome.COMPLETE, 1),
+                                      Result(Outcome.UNSUPPORTED)], strict=True))
+            self.assertEqual(summary('dom/a', area, results),
+                             'dom/a both profiles 3 documents, 1/2 required, observations 2')
+            css = select(engine, 'pin', 'css/b')
+            self.assertEqual(list(css.values()), [
+                Reference('css/b/a.html', Relation.MATCH, 'css/b/ref.html', Basis.OBSERVE), reference])
+            frames = dict(zip(css, [Result(Outcome.MATCH), Result(Outcome.MISS)], strict=True))
+            self.assertEqual(summary('css/b', css, frames),
+                             'css/b both profiles 2 documents, 0/1 required, observations 1')
+            for partial in ['', 'dom', 'dom/a/']:
+                with self.assertRaisesRegex(ValueError, 'unknown web area'):
+                    select(engine, 'pin', partial)
             with self.assertRaisesRegex(ValueError, 'wrong pin'):
                 select(engine, 'other')
             (engine / '.work/wpt.tsv').write_bytes(b'')

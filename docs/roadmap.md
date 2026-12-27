@@ -132,6 +132,14 @@ This is the single plan for this repository: all current and future work, and th
   contracts and five open units. Passing the development set alone
   can no longer close an area.
 
+  The embedded browser now compares [whole areas](../oracle/harness/engine-page/README.md#whole-web-areas)
+  in two fresh profiles. At `f98f2160` it passed 55/55 required cases
+  in DOM collections and 188/188 in DOM lists. The lists observation
+  stays separate. CSS Box scored 0/16, with 13 mismatches and three
+  unsupported captures. An event timing assertion stopped DOM abort
+  on its second document. These numbers do not qualify an area or
+  change the independent control.
+
 - **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
   All seventeen required observations pass. The nineteen pages ran twice
   each in Hydrogen, Manganese and pinned Ladybird. Both controls matched

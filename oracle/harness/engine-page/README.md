@@ -1308,3 +1308,40 @@ is BSD-2-Clause. Keep Ladybird's notices, the facade's license file and
 all applicable dependency licenses with any redistributed artifacts.
 The patches retain upstream notices. See the [license](../engine-js/LICENSE.ladybird).
 This directory contains no upstream binary.
+
+### Whole web areas
+
+For the [static browser](#reproduce-on-threadripper), select one
+exact name from Vanadium's `conformance/web.tsv`. For example
+
+```sh
+run_page_trial "$p/sample.py" --limits delegated --browser "$browser" \
+    --engine "$VANADIUM" --area dom/lists
+```
+
+This runs both profiles over the entire area in target order,
+including observation-only documents. The report counts every
+required case in the denominator even when its page times out,
+cannot load, or reports the wrong names. It scores reference pairs
+against the specified equality or inequality. Observations never
+increase either score. The summary requires identical per-document
+results. A protocol or cleanup error stops the run without a summary.
+Without `--area` the original 30-document sample is unchanged.
+
+On the static browser at `f98f2160` both profiles agreed on these
+whole areas.
+
+| Area | Documents | Required passed | Observations |
+|---|---:|---:|---:|
+| dom/collections | 11 | 55/55 | 0 |
+| dom/lists | 5 | 188/188 | 1 |
+| css/css-box | 16 | 0/16 | 0 |
+
+Thirteen CSS pairs missed their reference relation. Three could
+not be captured. In a separate `dom/abort` run the first page passed,
+then the renderer exited on `reason-constructor.html`. A trace of
+stderr showed a failed random byte request in event timing during
+blank frame creation. The two-document area earned no summary.
+These are browser measurements in addition to the development
+contracts. They leave both Vanadium's protected set and its
+independent engine scores untouched.
