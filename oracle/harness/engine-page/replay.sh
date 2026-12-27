@@ -88,4 +88,4 @@ if [ "$variant" = pixels ]; then
 fi
 mv "$lib" "$out/liblagom-web.so.0"
 ln -sfn liblagom-web.so.0 "$out/liblagom-web.so"
-sha256sum "$source" "$out/liblagom-web.so.0"
+sha256sum "$patches/cookie-site.patch" "$out/liblagom-web.so.0"
