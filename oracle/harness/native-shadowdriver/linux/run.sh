@@ -68,7 +68,10 @@ if [ "$mode" = build ] || [ "$mode" = release ]; then
     git -C "$source" archive --output="$stage/source.tar" "$revision"
     mkdir "$stage/source"
     tar -xf "$stage/source.tar" -C "$stage/source"
+    patch -s --batch --forward -F0 "$stage/source/tests/support/http.rs" <"$probe/listener.patch"
     cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"
+    mkdir "$stage/source/tests/manganese"
+    cp "$probe/../../engine-host/hosts.rs" "$stage/source/tests/manganese/hosts.rs"
     cd "$stage/source"
     export TMPDIR="$stage"
     setsid cargo test --offline --locked --test manganese --no-run --message-format=json-render-diagnostics >"$stage/build.jsonl" &

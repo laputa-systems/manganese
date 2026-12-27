@@ -16,12 +16,14 @@ from resources_linux import prepare_loopback
 SCRATCH = capture.ROOT / '.work/tmp'
 
 
-class Journey(StrEnum):
-    PASSIVE = 'crawler_captures_independent_pages_and_releases_them'
-    INSTRUMENTED = 'crawler_tracks_requests_across_instrumented_pages'
-
+class TestCase(StrEnum):
     def arguments(self) -> tuple[str, ...]:
         return '--nocapture', '--test-threads=1', '--exact', self
+
+
+class Journey(TestCase):
+    PASSIVE = 'crawler_captures_independent_pages_and_releases_them'
+    INSTRUMENTED = 'crawler_tracks_requests_across_instrumented_pages'
 
 
 def options(description: str, instructions: str, *sources: Path) -> capture.Parser:
@@ -29,7 +31,7 @@ def options(description: str, instructions: str, *sources: Path) -> capture.Pars
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""{instructions}
 Run on Threadripper inside agent-admit and cpu-slot, which supplies CPU_SLOT_COUNT.
 Set TMPDIR to the checkout scratch directory. Set test_bin with run.sh --build-only.
-  unshare -Urn python3 -B oracle/harness/engine-page/{Path(sys.argv[0]).name} "$test_bin"
+  unshare -Urn python3 -B oracle/harness/{Path(sys.argv[0]).resolve().parent.name}/{Path(sys.argv[0]).name} "$test_bin"
 
 Ctrl-C interrupts the trial and closes its children before SIGINT exit (130).
 Cleanup can delay exit. A second Ctrl-C forces exit. Rerun from the beginning.
@@ -58,7 +60,7 @@ def parse(parser: capture.Parser) -> argparse.Namespace:
     return args
 
 
-def verify(run: subprocess.CompletedProcess[str], journey: Journey) -> None:
+def verify(run: subprocess.CompletedProcess[str], journey: TestCase) -> None:
     print(run.stdout, flush=True)
     run.check_returncode()
     if 'test result: ok. 1 passed; 0 failed; 0 ignored;' not in run.stdout or f'test {journey} ...' not in run.stdout:

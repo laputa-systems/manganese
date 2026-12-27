@@ -1,0 +1,52 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWebView/WebDriverBiDi.cpp
++++ b/Libraries/LibWebView/WebDriverBiDi.cpp
+@@ -26,6 +26,7 @@
+ #include <LibWebView/WebDriverBiDi.h>
+ #include <LibWebView/WebDriverBiDiNetwork.h>
+ #include <LibWebView/WebDriverBrowserConnection.h>
++#include "HostInspection.h"
+
+ // Failures complete the command rather than propagate, so this macro may only be used in functions that take its
+ // completion as on_complete and return nothing.
+@@ -1108,6 +1109,37 @@
+         return;
+     }
+     auto const& params = params_value.as_object();
++    if (method.is_one_of("manganese.watchNetwork"sv, "manganese.getCookies"sv, "manganese.insertText"sv)) {
++        auto id = TRY_OR_COMPLETE(get_string(params, "context"sv));
++        auto* current = TRY_OR_COMPLETE(get_a_top_level_traversable(id));
++        auto view = current->view();
++        if (!view.has_value())
++            return on_complete(invalid_argument("Missing view"sv));
++        if (method == "manganese.insertText"sv) {
++            auto text = TRY_OR_COMPLETE(get_string(params, "text"sv));
++            if (text.bytes().size() > 4096)
++                return on_complete(invalid_argument("Insertion exceeds UTF-8 byte limit"sv));
++            if (!text.is_empty())
++                view->commit_text_from_input_method(Utf16String::from_utf8(text));
++            return on_complete(JsonValue { JsonObject {} });
++        }
++        if (method == "manganese.getCookies"sv) {
++            auto const& base = current->active_document_url();
++            auto url = URL::Parser::basic_parse(TRY_OR_COMPLETE(get_string(params, "url"sv)), base);
++            if (!url.has_value() || !url->origin().is_same_origin(base.origin()) || base.origin().is_opaque())
++                return on_complete(invalid_argument("Expected a URL in the current origin"sv));
++            return on_complete(HostInspection::cookies(*view, *url));
++        }
++        if (view->has_devtools_client())
++            return on_complete(invalid_argument("The view already has an inspector"sv));
++        HostInspection::watch(*view, [owner = make_weak_ptr(), id](JsonObject packet) {
++            if (owner && owner->is_event_enabled("manganese.network"sv)) {
++                packet.set("context"sv, id);
++                owner->emit_event("manganese.network"sv, move(packet), { id });
++            }
++        });
++        return on_complete(JsonValue { JsonObject {} });
++    }
+
+     if (method.starts_with_bytes("network."sv)) {
+         if (!m_network)

@@ -1,0 +1,8 @@
+--- tests/support/http.rs
++++ tests/support/http.rs
+@@ -99,4 +99,4 @@
+-    fn bind_handler_with_listener<F>(
++    pub(crate) fn bind_handler_with_listener<F>(
+         listener: TcpListener,
+         host: &'static str,
+         workers: usize,

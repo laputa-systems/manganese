@@ -369,7 +369,7 @@ def browser_death(pages: Path, host: Path) -> None:
         print('browser killed with XHR pending, page and network workers exited, budget reclaimed', flush=True)
 
 
-def standalone(pages: Path, executable: Path, case: crawler.Journey) -> list[str]:
+def standalone(pages: Path, executable: Path, case: crawler.TestCase) -> list[str]:
     command = ['bwrap', '--die-with-parent', '--unshare-pid', '--unshare-ipc', '--clearenv',
                '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
                '--chdir', '/', '--setenv', 'MANGANESE', '/manganese',

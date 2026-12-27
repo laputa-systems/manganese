@@ -6,6 +6,17 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-27.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
+- **[Host comparison](../oracle/harness/engine-host/README.md), 2026-12-27.**
+  Keep the Manganese host for the fleet build. A direct Ladybird
+  fork with a CDP adapter now passes both shared ten-tab orders,
+  profile restart and the ten-origin storage check. The staged
+  fork also painted the PNG and child frame that the embedded
+  host missed. It used eight executables, stopped at the original
+  crawler's process check and missed six protected web cases.
+  Both hosts fit the 384 MiB trial group. Only Manganese applied
+  the renderer budgets. Keep checking whole service boundaries
+  and upstream updates before replacing native code.
+
 - **[E1 selected C](#engine-selection) for integration on 2026-12-27.**
   Keep Manganese's host. Bring up LibWeb, LibJS, LibGC and LibWasm
   together as Vanadium's candidate. The static browser remains the
@@ -1098,6 +1109,7 @@ Keep experiments under `oracle/` and in Vanadium's test tools.
 | Control | Manganese `3db923bc` with Vanadium `5db8c4a1`. The static release is 31929432 bytes. Debug and release each passed 165 browser tests. The release passed 17 of 19 local pages and the ten-tab crawler. |
 | A. Upstream | The [pinned test-web build](../oracle/harness/wpt/README.md) runs the local pages on Threadripper's musl host. Its matching js and test262-runner built. The [LibJS comparison](../oracle/harness/engine-js/README.md) leaves 14 DataView cases with different expectations from the current draft and seven text import cases. Keep all 21 in the denominator. |
 | B. Reduced fork | The [packaging experiment](../oracle/harness/engine-closure/README.md) kept all 21 checks with 449872447 regular file bytes, down from 525242079. It removed eight helpers. Direct launch without the zygote closed all 60 traced tasks in two runs. Building without the JS JIT kept all 21 checks and the same test262 result. It reduced the packaged test runtime by 3154144 bytes to 446718303. The Wasm JIT and five services remain. Browser integration is untested on this build. |
+| B with its own host | Run [the real Hub](../oracle/harness/engine-host/README.md) with the same pinned Shadowdriver client. An adapter over WebDriver BiDi and three donor patches passed both shared order modes and all four applications. Eight executables and 353635950 regular file bytes covered the resource probes. |
 | C. Embedded engine | Keep LibWeb, LibJS, LibGC and LibWasm together behind Vanadium's page protocol. Use Manganese for process launch, origin checks, network, storage, CDP and shutdown. The embedded build passed the ten-tab journey, including a profile restart. |
 
 The [C trial](../oracle/harness/engine-page/README.md) at Vanadium
@@ -1195,8 +1207,8 @@ no new protected passes or completed areas.
 | Path | What remains | Decision |
 |---|---|---|
 | Control | Close 64655 unsupported JS cases and the gaps in the web sample. Integrate donor components across different heaps and DOMs. | Keep as fallback. It already meets the static Rust build and host boundaries. The [direct HTML host](../oracle/harness/html-parser/README.md) is a starting point if individual ports become cheaper. |
-| A and B | The upstream and reduced builds have no result on the Manganese crawler. A fork must replace or qualify its five remaining services, resource access, browser and extension interfaces, as well as reduce the engine itself. | Keep A as a reference. Reopen B only if a required feature depends on a browser service that costs more to reproduce across the page protocol than to adapt in the fork. |
-| C | Remove native dependencies, qualify one confined page role, finish the bridge to browser services and review the collector. It already preserves cross-component relationships through the real client journey. | Best estimate of the least work. Recheck against the control after static linkage and the first native replacements. |
+| A and B | The direct host can serve the shared client and handles more web content. It still needs the fleet deployment format, browser and extension interfaces, origin and resource checks and equivalent confinement. CDP can move to the fork. | Keep A as a reference. Use B to measure integrated services, starting with images and child documents. Switch hosts if it proves cheaper to meet these requirements in the fork. |
+| C | Remove native dependencies, qualify one confined page role, finish the bridge to browser services and review the collector. It already preserves cross-component relationships through the real client journey. | Keep the single-file build as the deployment baseline. Recheck against B as whole services are integrated. Keep the independent control until the replacement qualifies. |
 
 Native dependencies are the biggest uncertainty. In the system
 allocator build, the union of Ninja inputs for `LibWeb`,

@@ -9,6 +9,8 @@ use base64::Engine as _;
 use miniserde::json::{self, Value};
 use shadowdriver::{BrowserInstrumentation, CrawlerSession, CrawlerTab, TabOptions};
 
+#[path = "manganese/hosts.rs"]
+mod hosts;
 mod support;
 use support::http::{LocalHttpServer, Request, Response};
 
@@ -338,8 +340,7 @@ fn crawler_tracks_requests_across_instrumented_pages() -> Result<()> {
     crawl(BrowserInstrumentation::InstrumentedCapture)
 }
 
-fn crawl(instrumentation: BrowserInstrumentation) -> Result<()> {
-    let tracked = u32::from(instrumentation == BrowserInstrumentation::InstrumentedCapture);
+fn order_server() -> (LocalHttpServer, mpsc::Receiver<mpsc::SyncSender<Response>>) {
     let (order, ordered) = mpsc::sync_channel(1);
     let server = LocalHttpServer::bind_handler(move |request: &Request| match request.target.as_str() {
         "/menu" if request.method == "GET" => Response::ok("text/html", menu())
@@ -359,6 +360,12 @@ fn crawl(instrumentation: BrowserInstrumentation) -> Result<()> {
         }
         _ => Response::not_found(),
     });
+    (server, ordered)
+}
+
+fn crawl(instrumentation: BrowserInstrumentation) -> Result<()> {
+    let tracked = u32::from(instrumentation == BrowserInstrumentation::InstrumentedCapture);
+    let (server, ordered) = order_server();
     let (mut browser, url) = Browser::launch()?;
     async_io::block_on(async {
         let session = CrawlerSession::connect_external_with_instrumentation(

@@ -49,6 +49,9 @@ class Case(StrEnum):
     GEOMETRY = 'geometry'
     MARGINS = 'margins'
     KEYBOARD = 'keyboard'
+    INSERT = 'insert'
+    IMAGE = 'image'
+    CHILD = 'child'
     SILENT = 'silent'
     SOCKET = 'socket'
     MEDIA = 'media'
@@ -241,7 +244,8 @@ def send_key(client: capture.Cdp, page: str, kind: KeyPhase, key: str, code: str
     client.send('Input.dispatchKeyEvent', params, session=page)
 
 
-def keyboard(client: capture.Cdp) -> None:
+@contextmanager
+def editing(client: capture.Cdp) -> Iterator[str]:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / 'edit.html').write_text("""<!doctype html><meta charset=utf-8>
@@ -260,66 +264,100 @@ def keyboard(client: capture.Cdp) -> None:
             field.focus();
             </script>""", encoding='utf-8')
         with capture.serve(root) as origin, capture.visit(client, origin + '/edit.html') as page:
-            for kind in (KeyPhase.RAW, KeyPhase.CHARACTER, KeyPhase.UP):
-                char = kind is KeyPhase.CHARACTER
-                send_key(client, page, kind, 'a', 'KeyA', 97 if char else 65, 'a' if char else '')
-            events = json.loads(text(client, page, 'JSON.stringify(keys)'))
-            if events != [[name, 'a', True] for name in ['keydown', 'keypress', 'keyup']]:
-                raise ValueError(f'unexpected trusted key events {events!r}')
-            for value in ['é🌱', 'skip']:
-                client.send('Input.insertText', {'text': value}, session=page)
-            events = json.loads(text(client, page, 'JSON.stringify(edits)'))
-            expected = [[kind, 'insertText', value, True]
-                        for value in ['a', 'é🌱'] for kind in ['beforeinput', 'input']]
-            if events != expected + [['beforeinput', 'insertText', 'skip', True]]:
-                raise ValueError(f'unexpected input events {events!r}')
-            for method, params, code in [
-                ('Input.dispatchKeyEvent', dict(type='rawKeyDown', key='a', code='KeyB'), -32602),
-                ('Input.dispatchKeyEvent', dict(type='char', key='a', text='b'), -32602),
-                ('Input.dispatchKeyEvent', dict(type='keyUp', key='a', modifiers=2), -32000),
-                ('Input.insertText', {'text': '🌱' * 1025}, -32602),
-            ]:
-                try:
-                    client.send(method, params, session=page)
-                except CdpError as error:
-                    if error.error.get('code') != code:
-                        raise
-                else:
-                    raise ValueError(f'{method} accepted invalid input')
-            if text(client, page, "keys.length+'|'+edits.length+'|'+field.value") != '3|5|aé🌱':
-                raise ValueError('canceled input changed the value or invalid input reached the document')
-            client.send('Input.insertText', {'text': ''}, session=page)
-            if text(client, page, 'field.value') != 'aé🌱':
-                raise ValueError('empty insertion changed the field')
-            limit = '🌱' * 1024
-            client.send('Input.insertText', {'text': limit}, session=page)
-            if text(client, page, 'field.value') != 'aé🌱' + limit:
-                raise ValueError('insertion at the UTF-8 limit was lost or truncated')
-            print('trusted keys, Unicode insertion, cancellation and invalid input checked', flush=True)
-            content = text(client, page, """(() => {
-                field.blur();
-                document.body.style.height = '3200px';
-                window.released = 0;
-                document.addEventListener('scrollend', () => released++);
-                return String(document.documentElement.scrollHeight > innerHeight);
-            })()""")
-            if content != 'true':
-                raise ValueError('expected scrollable keyboard fixture')
-            send_key(client, page, KeyPhase.DOWN, ' ', 'Space', 32, ' ')
-            deadline = time.monotonic() + 3
-            while text(client, page, 'String(scrollY > 0)') != 'true':
-                if time.monotonic() >= deadline:
-                    raise ValueError('space did not scroll')
-                time.sleep(0.02)
-            if text(client, page, 'String(released)') != '0':
-                raise ValueError('space scroll finished before release')
-            send_key(client, page, KeyPhase.UP, ' ', 'Space', 32)
-            deadline = time.monotonic() + 3
-            while text(client, page, 'String(released)') != '1':
-                if time.monotonic() >= deadline:
-                    raise ValueError('space release did not finish the scroll')
-                time.sleep(0.02)
-            print('space scrolled and keyup finished the gesture', flush=True)
+            yield page
+
+
+def insert_text(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        for value in ['é🌱', 'skip', '']:
+            client.send('Input.insertText', {'text': value}, session=page)
+        actual = json.loads(text(client, page, 'JSON.stringify([keys, edits, field.value])'))
+        expected = [['beforeinput', 'insertText', 'é🌱', True], ['input', 'insertText', 'é🌱', True],
+                    ['beforeinput', 'insertText', 'skip', True]]
+        if actual != [[], expected, 'é🌱']:
+            raise ValueError(f'unexpected text insertion {actual!r}')
+        exact = '🌱' * 1024
+        try:
+            client.send('Input.insertText', {'text': exact + 'x'}, session=page)
+        except CdpError as error:
+            if error.error.get('code') != -32602:
+                raise
+        else:
+            raise ValueError('accepted insertion larger than 4096 UTF-8 bytes')
+        client.send('Input.insertText', {'text': exact}, session=page)
+        if text(client, page, 'keys.length+"|"+edits.length+"|"+field.value') != '0|5|é🌱' + exact:
+            raise ValueError('insertion limit or event count changed')
+        text(client, page, "field.select(); 'selected'")
+        client.send('Input.insertText', {'text': ''}, session=page)
+        actual = json.loads(text(client, page, 'JSON.stringify([keys, edits.slice(5), field.value])'))
+        cleared = [[name, 'insertText', '', True] for name in ['beforeinput', 'input']]
+        if actual != [[], cleared, '']:
+            raise ValueError(f'unexpected selection replacement {actual!r}')
+        print('trusted Unicode insertion, cancellation, selection and UTF-8 limits passed', flush=True)
+
+
+def keyboard(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        for kind in (KeyPhase.RAW, KeyPhase.CHARACTER, KeyPhase.UP):
+            char = kind is KeyPhase.CHARACTER
+            send_key(client, page, kind, 'a', 'KeyA', 97 if char else 65, 'a' if char else '')
+        events = json.loads(text(client, page, 'JSON.stringify(keys)'))
+        if events != [[name, 'a', True] for name in ['keydown', 'keypress', 'keyup']]:
+            raise ValueError(f'unexpected trusted key events {events!r}')
+        for value in ['é🌱', 'skip']:
+            client.send('Input.insertText', {'text': value}, session=page)
+        events = json.loads(text(client, page, 'JSON.stringify(edits)'))
+        expected = [[kind, 'insertText', value, True]
+                    for value in ['a', 'é🌱'] for kind in ['beforeinput', 'input']]
+        if events != expected + [['beforeinput', 'insertText', 'skip', True]]:
+            raise ValueError(f'unexpected input events {events!r}')
+        for method, params, code in [
+            ('Input.dispatchKeyEvent', dict(type='rawKeyDown', key='a', code='KeyB'), -32602),
+            ('Input.dispatchKeyEvent', dict(type='char', key='a', text='b'), -32602),
+            ('Input.dispatchKeyEvent', dict(type='keyUp', key='a', modifiers=2), -32000),
+            ('Input.insertText', {'text': '🌱' * 1025}, -32602),
+        ]:
+            try:
+                client.send(method, params, session=page)
+            except CdpError as error:
+                if error.error.get('code') != code:
+                    raise
+            else:
+                raise ValueError(f'{method} accepted invalid input')
+        if text(client, page, "keys.length+'|'+edits.length+'|'+field.value") != '3|5|aé🌱':
+            raise ValueError('canceled input changed the value or invalid input reached the document')
+        client.send('Input.insertText', {'text': ''}, session=page)
+        if text(client, page, 'field.value') != 'aé🌱':
+            raise ValueError('empty insertion changed the field')
+        limit = '🌱' * 1024
+        client.send('Input.insertText', {'text': limit}, session=page)
+        if text(client, page, 'field.value') != 'aé🌱' + limit:
+            raise ValueError('insertion at the UTF-8 limit was lost or truncated')
+        print('trusted keys, Unicode insertion, cancellation and invalid input checked', flush=True)
+        content = text(client, page, """(() => {
+            field.blur();
+            document.body.style.height = '3200px';
+            window.released = 0;
+            document.addEventListener('scrollend', () => released++);
+            return String(document.documentElement.scrollHeight > innerHeight);
+        })()""")
+        if content != 'true':
+            raise ValueError('expected scrollable keyboard fixture')
+        send_key(client, page, KeyPhase.DOWN, ' ', 'Space', 32, ' ')
+        deadline = time.monotonic() + 3
+        while text(client, page, 'String(scrollY > 0)') != 'true':
+            if time.monotonic() >= deadline:
+                raise ValueError('space did not scroll')
+            time.sleep(0.02)
+        if text(client, page, 'String(released)') != '0':
+            raise ValueError('space scroll finished before release')
+        send_key(client, page, KeyPhase.UP, ' ', 'Space', 32)
+        deadline = time.monotonic() + 3
+        while text(client, page, 'String(released)') != '1':
+            if time.monotonic() >= deadline:
+                raise ValueError('space release did not finish the scroll')
+            time.sleep(0.02)
+        print('space scrolled and keyup finished the gesture', flush=True)
 
 
 def timed_services(client: capture.Cdp) -> None:
@@ -810,6 +848,36 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
         print('completed', observed, after, flush=True)
 
 
+def painted_resource(client: capture.Cdp, case: Case) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        if case is Case.IMAGE:
+            (root / 'red.png').write_bytes(base64.b64decode(
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='))
+            element = '<img id=tile src=red.png>'
+            ready = "tile.complete && tile.naturalWidth===1 && tile.naturalHeight===1"
+        else:
+            (root / 'child.html').write_text(
+                "<!doctype html><body><script>document.body.style.background='red';"
+                "window.color=()=>document.body.style.background</script>", encoding='utf-8')
+            element = '<iframe id=tile src=child.html></iframe>'
+            ready = "frames.length===1 && tile.contentWindow.color()==='red'"
+        (root / 'main.html').write_text(
+            '<!doctype html><style>body{background:white;margin:0}#tile{display:block;border:0;'
+            'width:96px;height:96px}</style>' + element, encoding='utf-8')
+        with capture.serve(root) as origin, capture.visit(client, origin + '/main.html') as page:
+            if text(client, page, f'String({ready})') != 'true':
+                raise ValueError(f'{case} did not finish loading')
+            painted = screenshot(client, page)
+            text(client, page, "tile.remove();'empty'")
+            blank = screenshot(client, page)
+            text(client, page, "document.body.innerHTML='<div id=tile style=background:red></div>'; 'red'")
+            reference = screenshot(client, page)
+            if painted != reference or painted == blank:
+                raise ValueError(f'{case} failed paint comparison {painted=} {blank=} {reference=}')
+            print(f'{case} loaded and matched the red box {painted}', flush=True)
+
+
 def incomplete(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, requests, _, _):
         root = menu.removesuffix('/menu')
@@ -1111,7 +1179,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--todos', type=Path, metavar='DIR', help='exercise the pinned TinySpeedo applications in the live DOM')
     mode.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media, socket refusal or unsupported navigation and capture')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, trusted keys, text insertion, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media, socket refusal or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -1148,6 +1216,10 @@ def run(browser: Path, case: Case) -> None:
                     if text(client, page, "document.title+'|'+location.origin") != title + '|null':
                         raise ValueError(f'unexpected origin for {url}')
                     print(url, 'opaque origin serialized as null', flush=True)
+        elif case in (Case.IMAGE, Case.CHILD):
+            painted_resource(client, case)
+        elif case is Case.INSERT:
+            insert_text(client)
         elif case is Case.KEYBOARD:
             keyboard(client)
         elif case is Case.SERVICES:

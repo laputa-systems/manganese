@@ -1,0 +1,24 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Services/WebDriver/BiDiSession.cpp
++++ b/Services/WebDriver/BiDiSession.cpp
+@@ -37,6 +37,9 @@
+
+ // https://w3c.github.io/webdriver-bidi/#set-of-all-command-names
+ static constexpr auto s_command_names = to_array<StringView>({
++    "manganese.watchNetwork"sv,
++    "manganese.getCookies"sv,
++    "manganese.insertText"sv,
+     "browser.close"sv,
+     "browser.createUserContext"sv,
+     "browser.getClientWindows"sv,
+@@ -123,6 +126,7 @@
+
+ // https://w3c.github.io/webdriver-bidi/#event-name
+ static constexpr auto s_event_names = to_array<StringView>({
++    "manganese.network"sv,
+     "browsingContext.contextCreated"sv,
+     "browsingContext.contextDestroyed"sv,
+     "browsingContext.domContentLoaded"sv,

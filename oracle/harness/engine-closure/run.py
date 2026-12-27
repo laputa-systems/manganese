@@ -84,6 +84,19 @@ class Trace:
     binds: int = 0
     terminations: dict[str, str] = field(default_factory=dict)
 
+    def record_file(self, line: str) -> None:
+        if line.startswith(('open(', 'openat(')):
+            if match := re.search(r' = \d+<(/[^>]+)>$', line):
+                self.opened.add(Path(match[1]))
+        elif line.startswith(('execve(', 'execveat(')) and line.endswith(' = 0'):
+            match = re.match(r'execve\("([^"]+)"|execveat\(\d+<([^>]+)>', line)
+            if not match:
+                raise ValueError(line)
+            self.executed[Path(match[1] or match[2])] += 1
+        elif line.startswith('mmap(') and ('PROT_EXEC' in line or '.so' in line) and ' = 0x' in line:
+            if match := re.search(r'\d+<(/[^>]+)>', line):
+                self.mapped.add(Path(match[1]))
+
 
 def observe(work: Path) -> Trace:
     trace = Trace()
@@ -95,18 +108,8 @@ def observe(work: Path) -> Trace:
         if lines[-1] != '+++ exited with 0 +++':
             trace.terminations[log.name] = lines[-1]
         for line in lines:
-            if line.startswith(('open(', 'openat(')):
-                if match := re.search(r' = \d+<(/[^>]+)>$', line):
-                    trace.opened.add(Path(match[1]))
-            elif line.startswith(('execve(', 'execveat(')) and line.endswith(' = 0'):
-                match = re.match(r'execve\("([^"]+)"|execveat\(\d+<([^>]+)>', line)
-                if not match:
-                    raise ValueError(line)
-                trace.executed[Path(match[1] or match[2])] += 1
-            elif line.startswith('mmap(') and ('PROT_EXEC' in line or '.so' in line) and ' = 0x' in line:
-                if match := re.search(r'\d+<(/[^>]+)>', line):
-                    trace.mapped.add(Path(match[1]))
-            elif line.startswith(('clone(', 'clone3(', 'fork(', 'vfork(')) and 'CLONE_THREAD' not in line:
+            trace.record_file(line)
+            if line.startswith(('clone(', 'clone3(', 'fork(', 'vfork(')) and 'CLONE_THREAD' not in line:
                 if re.search(r' = [1-9]\d*$', line):
                     trace.processes += 1
             elif line.startswith('connect(') and 'AF_INET' in line:
