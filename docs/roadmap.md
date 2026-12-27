@@ -33,9 +33,9 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,877,760 byte file with embedded fonts. All nineteen browser journeys,
+  163,877,848 byte file with embedded fonts. All nineteen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,321,792 charged
+  pending request passed. The pool peaked at 123,899,904 charged
   bytes during the crawl. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused both a new tab and a replacement with 32 MiB free in
   the pool. Both live tabs survived. Both operations worked again
@@ -48,7 +48,11 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from that revision. The product pin stays
+  the protocol and facade from Vanadium `3c996b0d`. Its
+  [style thread setting](../oracle/harness/engine-page/README.md#renderer-thread-count)
+  keeps the renderer on one thread even with three or more CPUs.
+  The Unicode journey passed at one, two, three, four and eight CPUs.
+  The product pin stays
   at `5db8c4a1`. Removing the [camera and WebRTC clients](../oracle/harness/engine-page/README.md#camera-and-webrtc-clients)
   cut 315,112 bytes. Dropping [unused compositor and media paths](../oracle/harness/engine-page/README.md#unused-compositor-and-media-paths)
   saved another 497,032. The link still needs 713 Ladybird C++ objects,

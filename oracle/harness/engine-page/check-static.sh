@@ -13,7 +13,8 @@ check() {
     shift
     prlimit --core=0:0 -- timeout -k 2 30 bwrap --die-with-parent --unshare-user --unshare-pid --unshare-net \
         --clearenv --dev /dev --proc /proc --ro-bind "$dir/test/$name" /test --remount-ro / \
-        --setenv LIBGC_VERIFY_MINOR_GC 1 --setenv MANGANESE_PAGE_TABLES 1 --setenv LIBGC_MARKER_THREADS 3 --setenv LIBGC_PRIMITIVE_STORAGE_CAGE_GIB 16 -- /test "$@"
+        --setenv LIBGC_VERIFY_MINOR_GC 1 --setenv MANGANESE_PAGE_TABLES 1 --setenv LIBGC_MARKER_THREADS 3 --setenv LIBWEB_STYLE_THREADS 4 \
+        --setenv LIBGC_PRIMITIVE_STORAGE_CAGE_GIB 16 -- /test "$@"
 }
 clang -Wall -Wextra -Werror -fPIE -std=c11 -c "$source/standalone-random.c" -o "$dir/test/standalone-random.o"
 for test in navigation smoke requests scroll pixels; do

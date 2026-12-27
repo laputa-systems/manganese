@@ -484,6 +484,40 @@ Thread creation remains forbidden.
   timeout and stop that process through its PID descriptor. It
   sends no signal to workers that exit in time.
 
+### Renderer thread count
+
+The static page uses one thread for garbage collection, style,
+layout and paint. LibWeb's [style pool](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWeb/Rust/src/style_layout_pool.rs)
+counts three quarters of the available CPUs before applying its
+limits. With three CPUs it tries to add a helper to the calling
+thread. That left the previous build unable to enter its single-thread
+sandbox. The browser lost its page connection before publishing the
+DevTools endpoint. This affected both the local Unicode journey and
+Shadowdriver.
+
+The facade sets `LIBWEB_STYLE_THREADS=1` before initializing LibWeb.
+[The standalone tests](check-static.sh) supply four and check that
+initialization overrides it. [The pool check](pool.py) reads both
+`cgroup.procs` and `cgroup.threads` in each sampled renderer leaf.
+No sandbox or CPU affinity change is needed. After building as above,
+repeat the boundary check on Threadripper with
+
+```sh
+for cpus in 1 2 3 4 8; do
+    cpu-slot run --cpus "$cpus" --timeout 150s -- \
+        agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
+        unshare -Urn python3 -B "$p/journey.py" --limits delegated \
+        --browser "$browser" --case unicode || exit 1
+done
+cpu-slot run --cpus 4 --timeout 230s -- \
+    agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
+    unshare -Urn python3 -B "$p/pool.py" --linkage static "$test_bin"
+```
+
+The previous binary passed at one and two CPUs and failed at three
+and four. This build passed all five counts and the four-CPU pool
+check, including both Shadowdriver modes.
+
 ### Refusing a new renderer
 
 The [browser](pool.rs) reads the current renderer charge and the
@@ -525,7 +559,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `2346f74308377f555acd07e8d1dc9a69fd258d66`, and `SHADOWDRIVER_SOURCE` to the
+at `3c996b0dee1233a9ac26e1fe8111b4dbd34678be`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -597,7 +631,7 @@ file per reserved CPU.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/2346f74/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/3c996b0dee1233a9ac26e1fe8111b4dbd34678be/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -1128,8 +1162,8 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 163,877,760 byte static PIE,
-SHA-256 `0141d111b2951b741e1674d73ac1c782102fc31986afb0c5ca1ab7eddfad3331`.
+On 2026-12-27 the build above produced a 163,877,848 byte static PIE,
+SHA-256 `553111219585fdcee95a533b474973f6c0e5c67738d59c37dba25a909adf5f4e`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -1143,9 +1177,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 97,488 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,321,792 bytes charged and the whole trial at
-  162,750,464. Neither limit recorded an event during either crawl.
+  page used 103,092 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 123,899,904 bytes charged and the whole trial at
+  163,385,344. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1155,7 +1189,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,884 KiB under
+  page or network worker. Network virtual size was 132,872 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1181,7 +1215,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,053,901 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 55,003 bytes. Some of the largest inputs follow.
+contributed 55,035 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

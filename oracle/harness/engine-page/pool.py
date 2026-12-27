@@ -41,6 +41,8 @@ def inspect(leaf: Path) -> int:
     if value(leaf / 'memory.max') != 64 * MIB or value(leaf / 'memory.swap.max') != 0:
         raise ValueError(f'wrong renderer budget in {leaf}')
     pid = value(leaf / 'cgroup.procs')
+    if (leaf / 'cgroup.threads').read_text().split() != [str(pid)]:
+        raise ValueError(f'expected only the renderer main thread in {leaf}')
     size, limit = address_space(Path('/proc') / str(pid))
     if not 96 << 30 <= limit <= 98 << 30:
         raise ValueError('unexpected renderer address limit')
