@@ -307,12 +307,21 @@ impl Page {
             .inspect_err(|_| self.process.worker.terminate())
     }
 
-    pub fn client_rects(&mut self, width: u32, height: u32, node: u32) -> io::Result<Vec<web_protocol::Rect>> {
-        let command = ToPage::ClientRects { id: self.process.next, width, height, node };
-        let (_, bytes) = self.process.call(command, None)?;
-        web_protocol::decode_rects(&bytes.ok_or(io::ErrorKind::InvalidData)?)
+    fn rects(&mut self, request: ToPage) -> io::Result<Vec<web_protocol::Rect>> {
+        let (_, bytes) = self.process.call(request, None)?;
+        bytes.ok_or(web_protocol::Error::Truncated)
+            .and_then(|data| web_protocol::decode_rects(&data))
             .inspect_err(|_| self.process.worker.terminate())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    pub fn content_quads(&mut self, width: u32, height: u32, node: u32) -> io::Result<Vec<web_protocol::Rect>> {
+        self.rects(ToPage::ContentQuads { id: self.process.next, width, height, node })
+    }
+
+    pub fn inspector_bounds(&mut self, width: u32, height: u32, node: u32) -> io::Result<Option<web_protocol::Rect>> {
+        let mut rects = self.rects(ToPage::InspectorBounds { id: self.process.next, width, height, node })?;
+        Ok(rects.pop())
     }
 
     pub fn query_selector(&mut self, scope: u32, selector: &[u16]) -> io::Result<Option<u32>> {
@@ -399,6 +408,10 @@ fn inspector_rejects_noncanonical_bigint_attachments() {
         assert!(matches!(decode_primitive(value, data), Err(error) if error.kind() == io::ErrorKind::InvalidData));
     }
     assert!(matches!(decode_primitive(value, Some(b"-2".to_vec())), Ok(Value::BigInt(text)) if text == "-2"));
+    let max = web_protocol::MAX_BIGINT_BYTES;
+    let decode = |size: usize| decode_primitive(Primitive::BigInt { bytes: size as u32 }, Some(vec![b'9'; size]));
+    assert!(matches!(decode(max), Ok(Value::BigInt(text)) if text.len() == max));
+    assert!(matches!(decode(max + 1), Err(error) if error.kind() == io::ErrorKind::InvalidData));
 }
 
 #[test]

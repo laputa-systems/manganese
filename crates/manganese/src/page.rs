@@ -378,6 +378,7 @@ pub fn run() -> io::Result<()> {
             }
             ToPage::Boxes { width, height, .. } | ToPage::HitTest { width, height, .. }
             | ToPage::ClientRects { width, height, .. } | ToPage::Viewport { width, height, .. }
+            | ToPage::ContentQuads { width, height, .. } | ToPage::InspectorBounds { width, height, .. }
             | ToPage::Scroll { width, height, .. } | ToPage::Reveal { width, height, .. } => {
                 let page = page.as_mut().ok_or(io::ErrorKind::InvalidData)?;
                 let result = fonts.frame().map_err(Error::from).and_then(|mut font| {
@@ -391,6 +392,16 @@ pub fn run() -> io::Result<()> {
                             let rects = page.client_rects(view, &mut font, node)?;
                             let data = web_protocol::encode_rects(rects.as_slice()).map_err(|_| Error::Limit)?;
                             return Ok((FromPage::ClientRects { id, bytes: data.len() as u32 }, Some(data)));
+                        }
+                        ToPage::ContentQuads { node, .. } => {
+                            let rects = page.content_quads(view, &mut font, node)?;
+                            let data = web_protocol::encode_rects(rects.as_slice()).map_err(|_| Error::Limit)?;
+                            return Ok((FromPage::ContentQuads { id, bytes: data.len() as u32 }, Some(data)));
+                        }
+                        ToPage::InspectorBounds { node, .. } => {
+                            let bounds = page.inspector_bounds(view, &mut font, node)?;
+                            let data = web_protocol::encode_rects(bounds.as_slice()).map_err(|_| Error::Limit)?;
+                            return Ok((FromPage::InspectorBounds { id, bytes: data.len() as u32 }, Some(data)));
                         }
                         ToPage::Boxes { .. } => {
                             let boxes = page.boxes(view, &mut font)?;

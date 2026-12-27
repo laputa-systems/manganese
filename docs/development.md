@@ -257,11 +257,13 @@ discards the attachment's bindings and subscription.
 
 For supported layout, `DOM.getBoxModel` returns four CSS rectangles
 measured with the same font as the screenshot. A wrapped inline element
-has one bounding box. `DOM.getContentQuads` returns its individual line
-rectangles, one border quad for a visible block or no quads for a hidden
-element. Hydrogen also splits adjacent text nodes and explicit breaks
-within an inline line and skips collapsed spaces. Those differences
-remain open. `DOM.getNodeForLocation` asks the page for the topmost
+has one bounding box. `DOM.getContentQuads` splits inline content at
+line breaks and text node boundaries. Explicit breaks have zero width.
+Collapsed text and hidden elements have no quads. A visible block
+gets its border quad. Text nodes have their own line fragments and
+enclosing box. Glyphs that extend beyond the advance can still make
+Hydrogen's text bounds larger. Document geometry stays fixed at the
+viewport while the contents scroll. `DOM.getNodeForLocation` asks the page for the topmost
 element intersecting a CSS pixel. Gaps between inline fragments pass
 through to the underlying element. The result can include a backend ID
 before `DOM.getDocument` binds any nodes.

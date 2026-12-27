@@ -201,6 +201,104 @@ fn inline_quads_and_pointer_targets_follow_fragments_instead_of_union_gaps() {
 }
 
 #[test]
+fn wrapped_text_uses_viewport_quads_but_the_document_stays_fixed() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    navigate(&mut client, tab, "<div style='height:50px'></div>\
+        <div style='width:50px'><span>hello world</span></div><div style='height:700px'></div>");
+    let doc = client.call(tab, "DOM.getDocument", json!({"depth":-1}));
+    let root = &doc["root"];
+    let body = &root["children"][1]["children"][1];
+    let text = &body["children"][1]["children"][0]["children"][0];
+    assert_eq!(text["nodeValue"], "hello world");
+    client.call(tab, MOUSE, json!({"type":"mouseWheel","x":8,"y":10,"deltaX":0,"deltaY":40,
+        "button":"none","clickCount":0}));
+    let args = json!({"nodeId":text["nodeId"]});
+    let quads = client.call(tab, "DOM.getContentQuads", args.clone());
+    assert_eq!(quads["quads"], json!([
+        [0,10,36.859375,10,36.859375,32,0,32],
+        [0,32,42.84375,32,42.84375,54,0,54]
+    ]));
+    let model = client.call(tab, "DOM.getBoxModel", args.clone());
+    assert_eq!(model["model"]["width"], 43);
+    assert_eq!(model["model"]["height"], 44);
+    for edge in ["content", "padding", "border", "margin"] {
+        assert_eq!(model["model"][edge], json!([0,10,42.84375,10,42.84375,54,0,54]));
+    }
+    let document = json!({"nodeId":root["nodeId"]});
+    let frame = json!([0,0,800,0,800,600,0,600]);
+    assert_eq!(client.call(tab, "DOM.getContentQuads", document.clone())["quads"], json!([frame]));
+    assert_eq!(client.call(tab, "DOM.getBoxModel", document)["model"]["border"], frame);
+    assert_eq!(client.call(tab, "DOM.getContentQuads", json!({"nodeId":root["children"][0]["nodeId"]}))["quads"], json!([]));
+    client.eval(tab, "document.querySelector('span').firstChild.data='hello'");
+    assert_eq!(client.call(tab, "DOM.getContentQuads", args)["quads"], json!([quads["quads"][0]]));
+    assert_eq!(client.eval(tab, "window.scrollY")["value"], 40);
+    client.close();
+}
+
+#[test]
+fn inspector_quads_follow_individual_text_nodes_and_hard_breaks() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    navigate(&mut client, tab, "<div style='height:50px'></div>\
+        <div><span>foo<span>bar</span> baz<br>cat</span></div><div style='height:700px'></div>");
+    client.call(tab, MOUSE, json!({"type":"mouseWheel","x":8,"y":10,"deltaX":0,"deltaY":40,
+        "button":"none","clickCount":0}));
+    let span = select(&mut client, tab, "span");
+    let args = json!({"nodeId":span});
+    let quads = client.call(tab, "DOM.getContentQuads", args.clone());
+    assert_eq!(quads["quads"], json!([
+        [0,10,24.875,10,24.875,32,0,32],
+        [24.875,10,50.3125,10,50.3125,32,24.875,32],
+        [50.3125,10,80.8125,10,80.8125,32,50.3125,32],
+        [80.8125,10,80.8125,10,80.8125,32,80.8125,32],
+        [0,32,22.4375,32,22.4375,54,0,54]
+    ]));
+    let desc = client.call(tab, "DOM.describeNode", json!({"nodeId":span,"depth":2}));
+    let children = &desc["node"]["children"];
+    let nested = &children[1]["children"][0];
+    assert_eq!(nested["nodeValue"], "bar");
+    for (i, node) in [&children[0], nested, &children[2], &children[3], &children[4]].iter().enumerate() {
+        let query = json!({"backendNodeId":node["backendNodeId"]});
+        assert_eq!(client.call(tab, "DOM.getContentQuads", query)["quads"], json!([quads["quads"][i]]));
+    }
+    assert_eq!(client.call(tab, "DOM.getBoxModel", args)["model"]["border"], json!([0,10,80.8125,10,80.8125,54,0,54]));
+    client.close();
+}
+
+#[test]
+fn collapsed_and_hidden_text_do_not_add_content_quads() {
+    let mut client = Client::open();
+    let tab = &client.initial();
+    client.call(tab, "DOM.enable", json!({"includeWhitespace":"all"}));
+    navigate(&mut client, tab, "<div style='height:50px'></div>\
+        <div><span>hello <span>     </span> world</span></div>\
+        <div style='display:none'>hidden</div><div style='height:700px'></div>");
+    client.call(tab, MOUSE, json!({"type":"mouseWheel","x":8,"y":10,"deltaX":0,"deltaY":40,
+        "button":"none","clickCount":0}));
+    let doc = client.call(tab, "DOM.getDocument", json!({"depth":-1}));
+    let body = &doc["root"]["children"][1]["children"][1];
+    let span = &body["children"][1]["children"][0];
+    let middle = &span["children"][1];
+    let collapsed = &middle["children"][0];
+    let hidden = &body["children"][2]["children"][0];
+    assert_eq!(collapsed["nodeValue"], "     ");
+    assert_eq!(hidden["nodeValue"], "hidden");
+    let args = json!({"nodeId":span["nodeId"]});
+    assert_eq!(client.call(tab, "DOM.getContentQuads", args)["quads"], json!([
+        [0,10,41.015625,10,41.015625,32,0,32],
+        [41.015625,10,83.859375,10,83.859375,32,41.015625,32]
+    ]));
+    for node in [middle, collapsed, hidden] {
+        let args = json!({"backendNodeId":node["backendNodeId"]});
+        assert_eq!(client.call(tab, "DOM.getContentQuads", args)["quads"], json!([]));
+    }
+    let missing = client.request(tab, "DOM.getBoxModel", json!({"nodeId":hidden["nodeId"]}));
+    assert_eq!(missing["error"]["code"], -32000);
+    client.close();
+}
+
+#[test]
 fn viewport_changes_commit_only_when_accepted_and_can_be_cleared() {
     let mut client = Client::open();
     let tab = &client.initial();

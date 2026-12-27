@@ -11,12 +11,15 @@ fn quad(rect: Rect) -> String {
     format!("[{x},{y},{right},{y},{right},{bottom},{x},{bottom}]")
 }
 
-fn model(boxes: &BoxModel) -> String {
-    let BoxModel { content, padding, border, margin, .. } = *boxes;
+fn model([content, padding, border, margin]: [Rect; 4], width: f64, height: f64) -> String {
     format!(
-        r#"{{"model":{{"content":{},"padding":{},"border":{},"margin":{},"width":{},"height":{}}}}}"#,
-        quad(content), quad(padding), quad(border), quad(margin), border.width.round(), border.height.round(),
+        r#"{{"model":{{"content":{},"padding":{},"border":{},"margin":{},"width":{width},"height":{height}}}}}"#,
+        quad(content), quad(padding), quad(border), quad(margin),
     )
+}
+
+fn viewport(width: u32, height: u32) -> Rect {
+    Rect { x: 0., y: 0., width: f64::from(width), height: f64::from(height) }
 }
 
 impl Tree<'_> {
@@ -53,10 +56,11 @@ impl Tree<'_> {
             Geometry::Location => self.locate(session, params, page, width, height),
             Geometry::Quads => {
                 let index = self.node(session, params)?;
-                if !matches!(self.nodes[index].kind, NodeKind::Element { .. }) {
-                    return Ok(r#"{"quads":[]}"#.into());
-                }
-                let rects = page.client_rects(width, height, index as u32)?;
+                let rects = match self.nodes[index].kind {
+                    NodeKind::Document => vec![viewport(width, height)],
+                    NodeKind::Text(_) | NodeKind::Element { .. } => page.content_quads(width, height, index as u32)?,
+                    NodeKind::Doctype | NodeKind::Comment(_) => Vec::new(),
+                };
                 let mut out = String::from(r#"{"quads":["#);
                 for (n, rect) in rects.into_iter().enumerate() {
                     if n != 0 { out.push(','); }
@@ -67,10 +71,26 @@ impl Tree<'_> {
             }
             Geometry::Model => {
                 let index = self.node(session, params)?;
-                let models = page.boxes(width, height, &self.nodes)?;
-                let boxes = models.iter().find(|m| m.node as usize == index);
-                let boxes = boxes.ok_or_else(|| Error::Unavailable("Could not compute box model.".into()))?;
-                Ok(model(boxes))
+                let missing = || Error::Unavailable("Could not compute box model.".into());
+                match self.nodes[index].kind {
+                    NodeKind::Document => {
+                        let rect = viewport(width, height);
+                        Ok(model([rect; 4], rect.width, rect.height))
+                    }
+                    NodeKind::Text(_) => {
+                        let rect = page.inspector_bounds(width, height, index as u32)?.ok_or_else(missing)?;
+                        let w = (rect.x + rect.width).ceil() - rect.x.floor();
+                        let h = (rect.y + rect.height).ceil() - rect.y.floor();
+                        Ok(model([rect; 4], w, h))
+                    }
+                    NodeKind::Element { .. } => {
+                        let boxes = page.boxes(width, height, &self.nodes)?;
+                        let BoxModel { content, padding, border, margin, .. } = boxes.into_iter()
+                            .find(|m| m.node as usize == index).ok_or_else(missing)?;
+                        Ok(model([content, padding, border, margin], border.width.round(), border.height.round()))
+                    }
+                    NodeKind::Doctype | NodeKind::Comment(_) => Err(missing()),
+                }
             }
             Geometry::ScrollIntoView => {
                 let index = self.node(session, params)?;
