@@ -52,12 +52,15 @@ class LinuxJobTest(unittest.TestCase):
             wait
         """
         owner = """
+            ulimit -c 0
             . "$1"
             wpt_stage=$2
+            wpt_temp=$2.ready
+            : >"$wpt_temp"
             export owner=$$ stage=$2 interrupt=$3
             run_job sh -ec 'trap "wait" TERM; sh -ec "$1" & wait' group "$4"
         """
-        for sig in signal.SIGINT, signal.SIGTERM:
+        for sig in signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM:
             with self.subTest(sig=sig), tempfile.TemporaryDirectory() as root:
                 stage = Path(root) / 'work'
                 stage.mkdir()
@@ -66,7 +69,16 @@ class LinuxJobTest(unittest.TestCase):
                     capture_output=True, text=True, timeout=12)
                 self.assertEqual(result.returncode, -sig, result.stderr)
                 self.assertEqual(result.stdout, 'stopped\n', result.stderr)
-                self.assertFalse(stage.exists())
+                self.assertIn('Run again to resume', result.stderr)
+                self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_interrupt_before_start_never_launches_the_job(self):
+        result = subprocess.run(
+            ['sh', '-ec', '. "$1"; kill -s TERM "$$"; run_job echo unexpected', 'owner', ROOT / 'linux/jobs.sh'],
+            capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+        self.assertIn('Interrupted.', result.stderr)
+        self.assertEqual(result.stdout, '')
 
     def test_job_preserves_input_and_failure_status(self):
         result = subprocess.run(

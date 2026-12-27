@@ -2,27 +2,34 @@
 set -eu
 
 wpt_stage=
+wpt_temp=
 wpt_job=
 
 wpt_cleanup() {
-    if [ -n "$wpt_stage" ]; then
-        rm -rf "$wpt_stage"
+    wpt_errors=0
+    if [ -n "$wpt_temp" ]; then
+        rm -f "$wpt_temp" || wpt_errors=1
     fi
+    if [ -n "$wpt_stage" ]; then
+        rm -rf "$wpt_stage" || wpt_errors=1
+    fi
+    return "$wpt_errors"
 }
 
 wpt_finish() {
     trap - EXIT
     wpt_result=$1
     if ! wpt_cleanup; then
-        echo "Failed to remove $wpt_stage" >&2
+        echo 'Could not remove all temporary comparison files.' >&2
         if [ "$wpt_result" -eq 0 ]; then wpt_result=1; fi
     fi
     exit "$wpt_result"
 }
 
 wpt_interrupt() {
-    trap - HUP INT TERM EXIT
-    echo 'Interrupted. Discarding temporary files.' >&2
+    trap - EXIT
+    trap ':' HUP INT QUIT TERM
+    echo 'Interrupted. Keeping verified work. Run again to resume.' >&2
     if [ -n "$wpt_job" ]; then
         kill -s TERM "-$wpt_job" 2>/dev/null || kill -s TERM "$wpt_job" 2>/dev/null || :
         for _ in 1 2 3 4 5; do
@@ -32,14 +39,16 @@ wpt_interrupt() {
         kill -s KILL "-$wpt_job" 2>/dev/null || :
         wait "$wpt_job" || :
     fi
-    wpt_cleanup || echo "Failed to remove $wpt_stage" >&2
-    kill -s "$1" "$$"
-    exit 1
+    wpt_cleanup || echo 'Could not remove all temporary comparison files.' >&2
+    # On Alpine ash, resetting the QUIT trap restores SIG_IGN. exec
+    # resets the caught signals to their default dispositions.
+    exec kill "-$1" "$$"
 }
 
 trap 'wpt_finish "$?"' EXIT
 trap 'wpt_interrupt HUP' HUP
 trap 'wpt_interrupt INT' INT
+trap 'wpt_interrupt QUIT' QUIT
 trap 'wpt_interrupt TERM' TERM
 
 run_job() {

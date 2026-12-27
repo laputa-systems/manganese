@@ -52,7 +52,7 @@ if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
     printf '%s\n' .cargo AK Base Libraries Meta Services UI Utilities Tests/LibJS/Runtime Tests/LibJS/Contrib \
         Tests/LibWeb/test-web Tests/LibWeb/Fixtures Tests/LibWeb/Text/input/wpt-import/resources \
         Tests/LibWeb/Text/input/wpt-import/_wpttools Tests/LibWeb/Ref/input/wpt-import/fonts >>.git/ladybird-dirs
-    git sparse-checkout set --cone --stdin <.git/ladybird-dirs
+    run_job timeout -k 5 900 git sparse-checkout set --cone --stdin <.git/ladybird-dirs
     run_job timeout -k 5 900 git checkout --quiet --detach "$pin"
 fi
 revision=$(git rev-parse HEAD)
@@ -141,17 +141,24 @@ export PATH="$python:$PWD/Build/ninja/usr/lib/ninja-build/bin:$PATH"
 
 save_config() {
     target=$1
-    tmp="$wpt_stage/config"
+    wpt_temp=$(mktemp "$target.XXXXXXXX")
     if [ "$#" -eq 2 ]; then
-        run_job cat - "$2" >"$tmp"
+        run_job cat - "$2" >"$wpt_temp"
     else
-        run_job cat >"$tmp"
+        run_job cat >"$wpt_temp"
     fi
     if [ -f "$target" ]; then
-        if cmp -s "$tmp" "$target"; then return; else result=$?; fi
+        if cmp -s "$wpt_temp" "$target"; then
+            rm -f "$wpt_temp"
+            wpt_temp=
+            return
+        else
+            result=$?
+        fi
         test "$result" = 1 || exit "$result"
     fi
-    mv "$tmp" "$target"
+    mv "$wpt_temp" "$target"
+    wpt_temp=
 }
 
 # libedit assumes the ISO feature macros normally provided by glibc.
