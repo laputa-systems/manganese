@@ -43,8 +43,10 @@ impl Attachment {
     }
 }
 
+enum ChildChange { Inserted, Removed }
+
 impl Tree<'_> {
-    fn child_changed(&self, events: &mut Events, session: &mut Attachment, index: usize, inserted: bool) -> Result<()> {
+    fn child_changed(&self, events: &mut Events, session: &mut Attachment, index: usize, change: ChildChange) -> Result<()> {
         let node = &self.nodes[index];
         let parent = node.parent as usize;
         let parent_id = session.bindings.get(&self.nodes[parent]);
@@ -53,7 +55,7 @@ impl Tree<'_> {
             let count = self.shown(parent, session).len();
             return events.send(session, "childNodeCountUpdated", format!(r#""nodeId":{parent_id},"childNodeCount":{count}"#));
         }
-        if !inserted {
+        if matches!(change, ChildChange::Removed) {
             let id = session.bindings.get(node);
             if id == 0 { return Err(invalid()); }
             session.forget(self, index);
@@ -104,7 +106,8 @@ impl Document {
         let mut positions = vec![None; MAX_NODES + 1];
         let mut size = Node::snapshot_overhead(self.nodes.len()).map_err(|_| invalid())?;
         for (index, node) in self.nodes.iter().enumerate() {
-            positions[node.key.get() as usize] = Some(index);
+            let slot = positions.get_mut(node.key.get() as usize).ok_or_else(invalid)?;
+            if slot.replace(index).is_some() { return Err(invalid()); }
             size += payload(node)?;
         }
         let position = |key: NonZeroU32| {
@@ -152,7 +155,8 @@ impl Document {
                     let tree = self.tree(frame, url);
                     for session in sessions.iter_mut() {
                         if !session.whitespace && previous != self.hidden[index] {
-                            tree.child_changed(&mut events, session, index, previous)?;
+                            let change = if previous { ChildChange::Inserted } else { ChildChange::Removed };
+                            tree.child_changed(&mut events, session, index, change)?;
                         } else {
                             let id = session.bindings.get(&self.nodes[index]);
                             if id == 0 { continue; }
@@ -171,7 +175,7 @@ impl Document {
                     self.children[old].remove(from);
                     for session in sessions.iter_mut() {
                         if !session.whitespace && self.hidden[index] { continue; }
-                        self.tree(frame, url).child_changed(&mut events, session, index, false)?;
+                        self.tree(frame, url).child_changed(&mut events, session, index, ChildChange::Removed)?;
                     }
                     let children = &mut self.children[parent];
                     let at = match before {
@@ -182,7 +186,7 @@ impl Document {
                     self.nodes[index].parent = parent as u32;
                     for session in sessions.iter_mut() {
                         if !session.whitespace && self.hidden[index] { continue; }
-                        self.tree(frame, url).child_changed(&mut events, session, index, true)?;
+                        self.tree(frame, url).child_changed(&mut events, session, index, ChildChange::Inserted)?;
                     }
                 }
             }
@@ -208,7 +212,10 @@ impl Tab {
                     return Ok(());
                 }
                 Err(Error::Page(error)) => Some(error),
-                Err(_) => None,
+                Err(Error::Unavailable(_)) => None,
+                Err(error @ (Error::Unknown | Error::Invalid(_) | Error::Copy(_))) => {
+                    Some(io::Error::new(io::ErrorKind::InvalidData, error.message().1.into_owned()))
+                }
             },
             Ok(Changes::Overflow) => None,
             Ok(Changes::Disabled) => Some(io::ErrorKind::InvalidData.into()),

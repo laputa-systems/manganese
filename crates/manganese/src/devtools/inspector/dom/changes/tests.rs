@@ -52,6 +52,20 @@ fn well_formed_changes_still_require_membership_kind_and_ancestry() {
 }
 
 #[test]
+fn malformed_baselines_and_late_invalid_edits_reject_the_whole_batch() {
+    let edits = vec![Change::CharacterData { node: key(4), data: "edited".into() }];
+    for invalid_key in [key(5), key(MAX_NODES as u32 + 1)] {
+        let mut doc = document();
+        doc.nodes[4].key = invalid_key;
+        assert!(matches!(replay(&mut doc, edits.clone()), Err(Error::Page(e)) if e.kind() == io::ErrorKind::InvalidData));
+    }
+    let mut batch = edits;
+    batch.push(moved(4, 5, Some(11)));
+    let result = replay(&mut document(), batch);
+    assert!(matches!(result, Err(Error::Page(e)) if e.kind() == io::ErrorKind::InvalidData));
+}
+
+#[test]
 fn later_moves_use_the_current_parent_and_preserve_backend_identity() {
     let mut doc = document();
     let result = replay(&mut doc, vec![moved(5, 8, Some(11)), moved(4, 8, Some(5))]);

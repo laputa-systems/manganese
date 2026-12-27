@@ -355,11 +355,15 @@ pub fn run() -> io::Result<()> {
             }
             ToPage::DrainChanges { .. } => {
                 let page = page.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-                let data = web_protocol::encode_changes(&page.drain_protocol_changes())
-                    .map_err(|_| io::ErrorKind::InvalidData)?;
-                let bytes = data.len() as u32;
-                packet::reply(&socket, &FromPage::Changes { id, bytes }, Some(&data))?;
-                continue;
+                match web_protocol::encode_changes(&page.drain_protocol_changes()) {
+                    Ok(data) => {
+                        let bytes = data.len() as u32;
+                        packet::reply(&socket, &FromPage::Changes { id, bytes }, Some(&data))?;
+                        continue;
+                    }
+                    Err(web_protocol::Error::AttachmentTooLarge) => Failure::Limit,
+                    Err(_) => Failure::Internal,
+                }
             }
             ToPage::DisableChanges { .. } => {
                 page.as_ref().ok_or(io::ErrorKind::InvalidData)?.disable_changes();

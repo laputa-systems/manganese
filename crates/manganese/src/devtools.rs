@@ -69,7 +69,12 @@ impl Tab {
     fn poll_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
         if self.document.is_closed() { return Ok(()); }
         let result = self.update_requests(events);
-        self.report_changes()?;
+        if let Err(changes) = self.report_changes() {
+            if let Err(request) = result {
+                eprintln!("manganese: failed to update requests before reporting DOM changes: {request}");
+            }
+            return Err(changes);
+        }
         result
     }
 
