@@ -1,0 +1,75 @@
+#!/bin/sh
+# Run from the Manganese root against the comparison build, without changing it.
+set -eu
+. oracle/harness/wpt/linux/jobs.sh
+case ${1:-} in
+    -h|--help)
+        echo 'Run with LADYBIRD_ROOT set to the comparison checkout and optionally'
+        echo 'LIBWEB_PROBE_DIR set to the built facade directory. Linux x86-64 musl only.'
+        echo 'Ctrl-C terminates the active build or test group. Synchronous checks can delay cleanup.'
+        echo 'Discard interrupted output. Remaining group members are killed after five seconds.'
+        exit 0 ;;
+    '') ;;
+    *) echo 'Unexpected argument. Try --help.' >&2; exit 2 ;;
+esac
+bird=${LADYBIRD_ROOT:?set LADYBIRD_ROOT to the absolute path of the built comparison pin}
+case $bird in /*) ;; *) echo 'LADYBIRD_ROOT must be absolute' >&2; exit 2 ;; esac
+pin=$(cat oracle/harness/wpt/ladybird.rev)
+head=$(git -C "$bird" rev-parse HEAD)
+build=$(cat "$bird/Build/release/COMMIT")
+if [ "$pin" != "$head" ] || [ "$pin" != "$build" ]; then
+    echo "expected Ladybird source and build at $pin" >&2
+    exit 1
+fi
+wpt_stage=$(mktemp -d "${TMPDIR:?set checkout TMPDIR}/engine-page.XXXXXXXX")
+out=$wpt_stage
+probe=oracle/harness/engine-page
+cargo_root="$bird/Build/release/cargo/libweb_bindings_rust"
+deps="$cargo_root/x86_64-unknown-linux-musl/release/deps"
+set -- "$deps"/liblibweb_rust-*.rlib "$deps"/liblibweb_bindings_rust-*.rlib
+if [ "$#" != 2 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; then
+    echo 'expected exactly one LibWeb and one bindings rlib' >&2
+    exit 1
+fi
+web=$1
+bindings=$2
+check_bindings() {
+    rustup run 1.98.0 rustc --edition 2024 --crate-type lib --emit metadata -C panic=abort \
+        --out-dir "$out" -L "dependency=$deps" -L "dependency=$cargo_root/release/deps" \
+        --extern "libweb_rust=$web" --extern "libweb_bindings_rust=$bindings" "$probe/bindings.rs" "$@"
+}
+
+check_bindings
+if check_bindings --cfg embedding --error-format=json 2>"$out/errors.json"; then
+    echo 'page imports now compile, revisit embedding' >&2
+    exit 1
+fi
+jaq -r 'select(.code != null) | "\(.code.code) \(.message)"' "$out/errors.json"
+jaq -se '[.[] | select(.code != null) | .code.code] == ["E0603","E0603","E0603"]' \
+    "$out/errors.json" >/dev/null || { cat "$out/errors.json" >&2; exit 1; }
+
+lib="$bird/Build/release/lib"
+export PAGE_PACKET="$out/packet.rs"
+# Only reuse the transport. The budget and exchange logic between these
+# sections belongs to the full browser and its network and storage actors.
+sed -n '/^use std::num::NonZeroU32;/d
+    1,/^pub struct Budget {/ { /^pub struct Budget {/!p; }
+    /^pub fn request(/,/^#\[cfg(test)\]/ { /^#\[cfg(test)\]/!p; }' crates/manganese/src/packet.rs > "$PAGE_PACKET"
+jaq --from toml '.' Cargo.toml crates/manganese/Cargo.toml > "$out/inputs.json"
+jaq -s --to toml --arg root "$PWD" -f "$probe/manifest.jaq" "$out/inputs.json" > "$out/Cargo.toml"
+cp Cargo.lock "$out/Cargo.lock"
+target="$TMPDIR/engine-page/target"
+set -- --offline --target-dir "$target" -j "${CPU_SLOT_COUNT:?run under cpu-slot}" \
+    --manifest-path "$out/Cargo.toml" --bin engine-page
+paths=$lib
+if [ -n "${LIBWEB_PROBE_DIR:-}" ]; then
+    case $LIBWEB_PROBE_DIR in /*) ;; *) echo 'LIBWEB_PROBE_DIR must be absolute' >&2; exit 2 ;; esac
+    test -f "$LIBWEB_PROBE_DIR/libweb-probe.so"
+    set -- "$@" --features live -- -L "native=$LIBWEB_PROBE_DIR"
+    paths="$LIBWEB_PROBE_DIR:$paths"
+else
+    set -- "$@" --
+fi
+export RUSTC_WRAPPER=kache
+run_job cargo rustc "$@" -L "native=$lib" -C "link-arg=-Wl,-rpath,$paths"
+run_job timeout -k 2 25 "$target/debug/engine-page"

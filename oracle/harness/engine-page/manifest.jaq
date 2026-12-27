@@ -1,0 +1,6 @@
+.[0].workspace.dependencies as $v | .[1].dependencies as $d |
+{package:{name:"engine-page",version:"0.0.0",edition:"2024",publish:false},workspace:{},features:{live:[]},
+ bin:[{name:"engine-page",path:($root + "/oracle/harness/engine-page/main.rs")}],
+ dependencies:{libc:$d.libc, rustix:$d.rustix, sandbox:{path:($root + "/crates/sandbox")},
+   smol:($d.smol | .path = ($root + "/vendor/smolith/crates/smol")),
+   "shell-interrupt":$v."shell-interrupt","web-protocol":$v."web-protocol"}}
