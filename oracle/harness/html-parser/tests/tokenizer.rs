@@ -18,6 +18,49 @@ mod token;
 fn space(c: char) -> bool { c.is_ascii_whitespace() }
 fn raw_text(tag: &str) -> bool { matches!(tag, "style" | "script" | "iframe") }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Initial {
+    Data,
+    Plaintext,
+    Rcdata,
+    Rawtext,
+    Script,
+    Cdata,
+}
+
+impl Initial {
+    fn parse(label: &str) -> Self {
+        match label {
+            "Data state" => Self::Data,
+            "PLAINTEXT state" => Self::Plaintext,
+            "RCDATA state" => Self::Rcdata,
+            "RAWTEXT state" => Self::Rawtext,
+            "Script data state" => Self::Script,
+            "CDATA section state" => Self::Cdata,
+            _ => panic!("unknown tokenizer state {label}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Grade {
+    Match,
+    Different,
+    Unsupported,
+    NonScalar,
+}
+
+impl Grade {
+    fn report(self) -> &'static str {
+        match self {
+            Self::Match => "match",
+            Self::Different => "different",
+            Self::Unsupported => "unsupported",
+            Self::NonScalar => "non-scalar",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Tokens(Vec<Value>);
 
@@ -39,9 +82,9 @@ impl Tokens {
     }
 }
 
-fn vanadium(input: &str, initial: &str) -> Option<Tokens> {
+fn vanadium(input: &str, initial: Initial) -> Option<Tokens> {
     use token::Token::*;
-    if initial != "Data state" { return None; }
+    if initial != Initial::Data { return None; }
     let source = input.replace("\r\n", "\n").replace('\r', "\n");
     let mut remaining = source.as_str();
     let mut out = Tokens::default();
@@ -50,6 +93,7 @@ fn vanadium(input: &str, initial: &str) -> Option<Tokens> {
         match token::next(&mut remaining).ok()? {
             Text(text) => out.text(&text),
             Comment(text) => out.0.push(json!(["Comment", text])),
+            // The pinned tokenizer returns this unit variant only for a bare HTML doctype.
             Doctype => out.0.push(json!(["DOCTYPE", "html", null, null, true])),
             End(name) => out.0.push(json!(["EndTag", name])),
             Start(element) => {
@@ -87,16 +131,15 @@ impl TokenSink for Sink {
     }
 }
 
-fn ever(input: &str, initial: &str, last: Option<&str>) -> Tokens {
+fn ever(input: &str, initial: Initial, last: Option<&str>) -> Tokens {
     use html5ever::tokenizer::states::{RawKind, State::*};
     let state = match initial {
-        "Data state" => Data,
-        "PLAINTEXT state" => Plaintext,
-        "RCDATA state" => RawData(RawKind::Rcdata),
-        "RAWTEXT state" => RawData(RawKind::Rawtext),
-        "Script data state" => RawData(RawKind::ScriptData),
-        "CDATA section state" => CdataSection,
-        _ => panic!("unknown tokenizer state {initial}"),
+        Initial::Data => Data,
+        Initial::Plaintext => Plaintext,
+        Initial::Rcdata => RawData(RawKind::Rcdata),
+        Initial::Rawtext => RawData(RawKind::Rawtext),
+        Initial::Script => RawData(RawKind::ScriptData),
+        Initial::Cdata => CdataSection,
     };
     let options = TokenizerOpts {
         discard_bom: false, initial_state: Some(state), last_start_tag_name: last.map(str::to_owned),
@@ -113,15 +156,14 @@ fn ever(input: &str, initial: &str, last: Option<&str>) -> Tokens {
 
 fn utf16(units: Vec<u16>) -> String { String::from_utf16(&units).unwrap() }
 
-fn ladybird(input: &str, initial: &str, last: Option<&str>) -> Tokens {
+fn ladybird(input: &str, initial: Initial, last: Option<&str>) -> Tokens {
     let state = match initial {
-        "Data state" => State::Data,
-        "PLAINTEXT state" => State::PLAINTEXT,
-        "RCDATA state" => State::RCDATA,
-        "RAWTEXT state" => State::RAWTEXT,
-        "Script data state" => State::ScriptData,
-        "CDATA section state" => State::CDATASection,
-        _ => panic!("unknown tokenizer state {initial}"),
+        Initial::Data => State::Data,
+        Initial::Plaintext => State::PLAINTEXT,
+        Initial::Rcdata => State::RCDATA,
+        Initial::Rawtext => State::RAWTEXT,
+        Initial::Script => State::ScriptData,
+        Initial::Cdata => State::CDATASection,
     };
     let source = last.map_or_else(|| input.to_owned(), |tag| format!("<{tag}>{input}"));
     let units: Vec<_> = source.encode_utf16().collect();
@@ -174,22 +216,22 @@ fn unescape_output(value: &mut Value) {
     }
 }
 
-fn compare(test: &Value, initial: &str) -> [&'static str; 3] {
+fn compare(test: &Value, initial: Initial) -> [Grade; 3] {
     let input = test["input"].as_str().unwrap();
     let mut expected = test["output"].clone();
     let decoded;
     let input = if test["doubleEscaped"] == true {
-        let Some(text) = unescape(input) else { return ["non-scalar"; 3] };
+        let Some(text) = unescape(input) else { return [Grade::NonScalar; 3] };
         decoded = text;
         unescape_output(&mut expected);
         &decoded
     } else { input };
     let last = test["lastStartTag"].as_str();
     let grade = |tokens: Tokens| {
-        if tokens.0 == *expected.as_array().unwrap() { "match" } else { "different" }
+        if tokens.0 == *expected.as_array().unwrap() { Grade::Match } else { Grade::Different }
     };
     [
-        vanadium(input, initial).map_or("unsupported", grade),
+        vanadium(input, initial).map_or(Grade::Unsupported, grade),
         grade(ladybird(input, initial, last)),
         grade(ever(input, initial, last)),
     ]
@@ -217,7 +259,8 @@ fn compare_token_streams() {
             for state in states {
                 let state = state.as_str().unwrap();
                 let id = format!("{name}:{}:{state}", index + 1);
-                assert!(rows.insert(id, compare(test, state)).is_none());
+                let grades = compare(test, Initial::parse(state));
+                assert!(rows.insert(id, grades.map(Grade::report)).is_none());
             }
         }
     }
@@ -227,15 +270,21 @@ fn compare_token_streams() {
 
 #[test]
 fn states_markup_and_errors_are_distinguishable() {
+    use Grade::*;
+    let html = json!({"input":"<!DoCtYpE HTML>", "output":[["DOCTYPE","html",null,null,true]]});
+    assert_eq!(compare(&html, Initial::Data), [Match; 3]);
+    let other = json!({"input":"<!DOCTYPE svg>", "output":[["DOCTYPE","svg",null,null,true]]});
+    assert_eq!(compare(&other, Initial::Data), [Unsupported, Match, Match]);
+    assert!(vanadium("<!DOCTYPE html SYSTEM 'about:legacy-compat'>", Initial::Data).is_none());
     let start = json!({"input":"<b A='a' a='b'>ab&amp;c", "output":[["StartTag","b",{"a":"a"}],["Character","ab&c"]]});
-    assert_eq!(compare(&start, "Data state"), ["match"; 3]);
+    assert_eq!(compare(&start, Initial::Data), [Match; 3]);
     let changed = json!({"input":"<b>A", "output":[["StartTag","b",{}],["Character","B"]]});
-    assert_eq!(compare(&changed, "Data state"), ["different"; 3]);
+    assert_eq!(compare(&changed, Initial::Data), [Different; 3]);
     let raw = json!({"input":"&lt;</textarea>x", "lastStartTag":"textarea",
         "output":[["Character","<"],["EndTag","textarea"],["Character","x"]]});
-    assert_eq!(compare(&raw, "RCDATA state"), ["unsupported", "match", "match"]);
+    assert_eq!(compare(&raw, Initial::Rcdata), [Unsupported, Match, Match]);
     let escaped = json!({"input":"\\u0000","doubleEscaped":true,"output":[["Character","\\u0000"]]});
-    assert_eq!(compare(&escaped, "Data state"), ["match"; 3]);
+    assert_eq!(compare(&escaped, Initial::Data), [Match; 3]);
     let surrogate = json!({"input":"\\uD800","doubleEscaped":true,"output":[]});
-    assert_eq!(compare(&surrogate, "Data state"), ["non-scalar"; 3]);
+    assert_eq!(compare(&surrogate, Initial::Data), [NonScalar; 3]);
 }

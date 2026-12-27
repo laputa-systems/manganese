@@ -37,6 +37,8 @@ The program validates all filenames before emitting rows. Use
 * The test reads the private token module and entity table from the
   exact Vanadium Git revision in the manifest. It exercises the Data
   state. The other five states have no standalone entry point there.
+  Its sole doctype variant represents a bare HTML doctype. Other
+  names, public IDs and system IDs produce an unsupported result.
   A Vanadium start tag discards its self-closing bit, so such outputs
   miss when the fixture expects the flag. Ladybird and html5ever
   accept all six states. When a fixture specifies the last start tag,

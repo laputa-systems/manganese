@@ -39,20 +39,24 @@ static ALLOCATOR: Counted = Counted;
 unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         request(layout.size());
+        // SAFETY: Forward the caller's nonzero layout unchanged.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         request(layout.size());
+        // SAFETY: Forward the same layout and keep the zeroing guarantee.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         request(size);
+        // SAFETY: The pointer came from System. Its original layout and the caller's new size are unchanged.
         unsafe { System.realloc(ptr, layout, size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Return the allocation to System with the original pointer and layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
