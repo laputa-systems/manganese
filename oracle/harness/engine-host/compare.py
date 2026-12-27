@@ -33,11 +33,11 @@ def main() -> None:
         'Pass --host direct for launch.py. The default runs the embedded build with delegated '
         'renderer limits. Use cpu-slot outside agent-admit and a 384 MiB leaf for the latter.',
         Path(__file__), HERE / 'hosts.rs', HERE / 'launch.py', PAGE / 'pool.py', PAGE / 'renderer_pool.py')
-    parser.add_argument('--host', type=Host, choices=Host, default=Host.EMBEDDED)
+    parser.add_argument('--host', choices=[host.value for host in Host], default=Host.EMBEDDED.value)
     parser.add_argument('--case', choices=[case.name.lower() for case in HostTest])
     args = crawler.parse(parser)
     cases = (HostTest[args.case.upper()],) if args.case else tuple(HostTest)
-    direct = args.host is Host.DIRECT
+    direct = Host(args.host) is Host.DIRECT
     with (nullcontext() if direct else renderer_pool.delegated()) as pages:
         for case in cases:
             with tempfile.TemporaryDirectory(dir=crawler.SCRATCH) as profile:

@@ -242,7 +242,7 @@ pub(super) async fn command(driver: &mut Driver, context: &str, page: &mut Page,
             })).await?;
             return evaluated(&result);
         }
-        _ => return Err(format!("unsupported page command {method:?}").into()),
+        _ => return Err(format!("unsupported page command {method}").into()),
     }
     Ok(json!({}))
 }

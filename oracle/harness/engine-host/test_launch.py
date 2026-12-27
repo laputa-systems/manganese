@@ -18,10 +18,13 @@ class Descendants(unittest.TestCase):
         wait.assert_called_with(-1, driver.os.WNOHANG)
 
     def test_reap_is_bounded(self) -> None:
-        with patch.object(driver.os, 'waitpid', return_value=(0, 0)), \
+        with patch.object(driver.os, 'waitpid', side_effect=[(0, 0), (11, 0), ChildProcessError()]), \
                 patch.object(driver.time, 'monotonic', side_effect=[0, 4]), \
-                self.assertRaisesRegex(TimeoutError, 'descendants'):
+                patch.object(driver.Path, 'read_text', return_value='11 '), \
+                patch.object(driver.os, 'kill') as kill, \
+                self.assertRaisesRegex(TimeoutError, 'required SIGKILL'):
             driver.reap()
+        kill.assert_called_once_with(11, driver.signal.SIGKILL)
 
 
 class DriverSession(unittest.TestCase):
@@ -33,6 +36,14 @@ class DriverSession(unittest.TestCase):
         }}
         self.enterContext(patch.object(driver.select, 'select', return_value=([self.driver.stdout], [], [])))
         self.request = self.enterContext(patch.object(driver, 'request'))
+
+    def test_session_id_is_a_single_path_segment(self) -> None:
+        self.started['sessionId'] = 'test_1/x'
+        self.started['capabilities']['webSocketUrl'] = 'ws://127.0.0.1:9222/session/test_1%2Fx'
+        self.request.side_effect = [self.started, None]
+        with driver.session(self.driver):
+            pass
+        self.request.assert_called_with(9222, 'DELETE', '/session/test_1%2Fx')
 
     def test_failed_cleanup_preserves_command_error(self) -> None:
         self.request.side_effect = [self.started, HTTPException('driver stopped')]

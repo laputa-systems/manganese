@@ -5,23 +5,40 @@ from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException
 import json
 import os
+from pathlib import Path
 import select
+import signal
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 
 
 def reap() -> None:
     deadline = time.monotonic() + 3
+    forced = False
     while True:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
+            if forced:
+                raise TimeoutError('driver descendants required SIGKILL') from None
             return
-        if pid == 0:
-            if time.monotonic() >= deadline:
-                raise TimeoutError('driver descendants did not exit')
-            time.sleep(0.01)
+        if pid:
+            continue
+        now = time.monotonic()
+        if now >= deadline:
+            if forced:
+                raise TimeoutError('driver descendants did not exit after SIGKILL')
+            forced = True
+            deadline = now + 3
+        if forced:
+            for child in Path('/proc/thread-self/children').read_text().split():
+                try:
+                    os.kill(int(child), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        time.sleep(0.01)
 
 
 def request(port: int, method: str, path: str, body: dict | None = None) -> object:
@@ -54,14 +71,15 @@ def session(proc: subprocess.Popen) -> Iterator[tuple[str, str, str]]:
     if not isinstance(response, dict):
         raise ValueError('driver did not create a session')
     key = response.get('sessionId')
-    if not isinstance(key, str) or not key or not key.isascii() or not key.replace('-', '').isalnum():
+    if not isinstance(key, str) or not key or key in ('.', '..'):
         raise ValueError('invalid driver session ID')
+    path = '/session/' + quote(key, safe='')
     try:
         capabilities = response.get('capabilities')
         if not isinstance(capabilities, dict):
             raise ValueError('missing driver capabilities')
         url = capabilities.get('webSocketUrl')
-        if not isinstance(url, str) or not url.endswith('/session/' + key):
+        if not isinstance(url, str) or not url.endswith(path):
             raise ValueError('missing BiDi session URL')
         agent = capabilities.get('userAgent')
         version = capabilities.get('browserVersion')
@@ -70,9 +88,9 @@ def session(proc: subprocess.Popen) -> Iterator[tuple[str, str, str]]:
         yield url, agent, version
     except BaseException:
         try:
-            request(port, 'DELETE', '/session/' + key)
+            request(port, 'DELETE', path)
         except (HTTPException, OSError, ValueError, RuntimeError) as error:
             print(f'launch.py: also failed to delete the driver session: {error}', file=sys.stderr)
         raise
     else:
-        request(port, 'DELETE', '/session/' + key)
+        request(port, 'DELETE', path)

@@ -62,65 +62,59 @@ impl Driver {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum Method {
-    BrowserClose,
-    BrowserGetVersion,
-    EmulationClearDeviceMetricsOverride,
-    EmulationSetDeviceMetricsOverride,
-    InputDispatchKeyEvent,
-    InputDispatchMouseEvent,
-    InputInsertText,
-    NetworkEnable,
-    NetworkGetCookies,
-    NetworkGetResponseBody,
-    PageAddScriptToEvaluateOnNewDocument,
-    PageCaptureScreenshot,
-    PageEnable,
-    PageGetLayoutMetrics,
-    PageNavigate,
-    PageReload,
-    PageRemoveScriptToEvaluateOnNewDocument,
-    PageSetLifecycleEventsEnabled,
-    RuntimeEnable,
-    RuntimeEvaluate,
-    TargetAttachToTarget,
-    TargetCloseTarget,
-    TargetCreateTarget,
-    TargetGetTargets,
-    Unsupported(String),
+macro_rules! methods {
+    ($($variant:ident => $name:literal,)+) => {
+        #[derive(Debug, Eq, PartialEq)]
+        enum Method {
+            $($variant,)+
+            Unsupported(String),
+        }
+
+        impl From<&str> for Method {
+            fn from(method: &str) -> Self {
+                match method {
+                    $($name => Self::$variant,)+
+                    other => Self::Unsupported(other.to_owned()),
+                }
+            }
+        }
+
+        impl std::fmt::Display for Method {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(match self {
+                    $(Self::$variant => $name,)+
+                    Self::Unsupported(name) => name,
+                })
+            }
+        }
+    };
 }
 
-impl From<&str> for Method {
-    fn from(method: &str) -> Self {
-        match method {
-            "Browser.close" => Self::BrowserClose,
-            "Browser.getVersion" => Self::BrowserGetVersion,
-            "Emulation.clearDeviceMetricsOverride" => Self::EmulationClearDeviceMetricsOverride,
-            "Emulation.setDeviceMetricsOverride" => Self::EmulationSetDeviceMetricsOverride,
-            "Input.dispatchKeyEvent" => Self::InputDispatchKeyEvent,
-            "Input.dispatchMouseEvent" => Self::InputDispatchMouseEvent,
-            "Input.insertText" => Self::InputInsertText,
-            "Network.enable" => Self::NetworkEnable,
-            "Network.getCookies" => Self::NetworkGetCookies,
-            "Network.getResponseBody" => Self::NetworkGetResponseBody,
-            "Page.addScriptToEvaluateOnNewDocument" => Self::PageAddScriptToEvaluateOnNewDocument,
-            "Page.captureScreenshot" => Self::PageCaptureScreenshot,
-            "Page.enable" => Self::PageEnable,
-            "Page.getLayoutMetrics" => Self::PageGetLayoutMetrics,
-            "Page.navigate" => Self::PageNavigate,
-            "Page.reload" => Self::PageReload,
-            "Page.removeScriptToEvaluateOnNewDocument" => Self::PageRemoveScriptToEvaluateOnNewDocument,
-            "Page.setLifecycleEventsEnabled" => Self::PageSetLifecycleEventsEnabled,
-            "Runtime.enable" => Self::RuntimeEnable,
-            "Runtime.evaluate" => Self::RuntimeEvaluate,
-            "Target.attachToTarget" => Self::TargetAttachToTarget,
-            "Target.closeTarget" => Self::TargetCloseTarget,
-            "Target.createTarget" => Self::TargetCreateTarget,
-            "Target.getTargets" => Self::TargetGetTargets,
-            other => Self::Unsupported(other.to_owned()),
-        }
-    }
+methods! {
+    BrowserClose => "Browser.close",
+    BrowserGetVersion => "Browser.getVersion",
+    EmulationClearDeviceMetricsOverride => "Emulation.clearDeviceMetricsOverride",
+    EmulationSetDeviceMetricsOverride => "Emulation.setDeviceMetricsOverride",
+    InputDispatchKeyEvent => "Input.dispatchKeyEvent",
+    InputDispatchMouseEvent => "Input.dispatchMouseEvent",
+    InputInsertText => "Input.insertText",
+    NetworkEnable => "Network.enable",
+    NetworkGetCookies => "Network.getCookies",
+    NetworkGetResponseBody => "Network.getResponseBody",
+    PageAddScriptToEvaluateOnNewDocument => "Page.addScriptToEvaluateOnNewDocument",
+    PageCaptureScreenshot => "Page.captureScreenshot",
+    PageEnable => "Page.enable",
+    PageGetLayoutMetrics => "Page.getLayoutMetrics",
+    PageNavigate => "Page.navigate",
+    PageReload => "Page.reload",
+    PageRemoveScriptToEvaluateOnNewDocument => "Page.removeScriptToEvaluateOnNewDocument",
+    PageSetLifecycleEventsEnabled => "Page.setLifecycleEventsEnabled",
+    RuntimeEnable => "Runtime.enable",
+    RuntimeEvaluate => "Runtime.evaluate",
+    TargetAttachToTarget => "Target.attachToTarget",
+    TargetCloseTarget => "Target.closeTarget",
+    TargetCreateTarget => "Target.createTarget",
+    TargetGetTargets => "Target.getTargets",
 }
 
 struct Command {
@@ -237,7 +231,7 @@ impl Browser {
                 Ok(json!({"success":true}))
             }
             Method::BrowserClose => Ok(json!({})),
-            _ => Err(format!("unsupported browser command {:?}", cmd.method).into()),
+            _ => Err(format!("unsupported browser command {}", cmd.method).into()),
         }
     }
 
@@ -313,10 +307,10 @@ impl Browser {
                 async { Some(self.command(&cmd).await) },
                 async { Timer::after(Duration::from_secs(20)).await; None },
             ).await else {
-                return Err(format!("{:?} timed out", cmd.method).into());
+                return Err(format!("{} timed out", cmd.method).into());
             };
             if let Err(error) = &answer {
-                eprintln!("{:?}: {error}", cmd.method);
+                eprintln!("{}: {error}", cmd.method);
             }
             client.send(&cmd.reply(answer)).await?;
             self.driver.queued = 0;
@@ -379,6 +373,8 @@ mod tests {
         assert_eq!(cmd.method, Method::PageEnable);
         let unknown = Command::parse(br#"{"id":6,"method":"Test.unknown"}"#).unwrap();
         assert_eq!(unknown.method, Method::Unsupported("Test.unknown".into()));
+        assert_eq!(cmd.method.to_string(), "Page.enable");
+        assert_eq!(unknown.method.to_string(), "Test.unknown");
         assert_eq!(cmd.reply(Ok(json!({}))), json!({"id":5,"sessionId":"abc","result":{}}));
     }
 }

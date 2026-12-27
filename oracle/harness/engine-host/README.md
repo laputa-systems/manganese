@@ -105,7 +105,10 @@ applications passed in this root. The embedded executable was
 
 The launcher adopts any driver descendants orphaned at shutdown.
 It waits for them after the bridge exits, including on a client timeout
-or an interrupt. In a fresh PID namespace, interrupting the launcher
+or an interrupt. If any remain after three seconds, the launcher kills
+and reaps its remaining children and reports the timeout. A deliberately
+stuck child exercised this path in a private PID namespace.
+In a fresh PID namespace, interrupting the launcher
 after the DevTools announcement or leaving it without a client until
 the accept timeout left no children of the launching process.
 
