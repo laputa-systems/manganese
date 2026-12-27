@@ -549,7 +549,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard margins; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -666,11 +666,21 @@ only for this inspection. Use the donor root unless otherwise stated.
    and [interpreter](../engine-wasm/interpreter.patch).
 3. Apply `request-client` and `suffix` from this directory.
 
+Repeating with the static browser that trims block margins gave
+24/24 at the pin and 20/24 at `495196aa`. For that run, after
+`no-js-jit` use `text-imports` and `view-extents` from
+[engine-js](../engine-js), then `listener-count` from the
+[Vanadium probe](https://github.com/laputa-systems/vanadium/tree/2346f74308377f555acd07e8d1dc9a69fd258d66/tools/libweb-probe).
+After `suffix` use `caption`, `margin-trim` and `trim-layout`. Count
+only patches to Ladybird here. Check the separate source additions,
+generated files and host changes at build time.
+
 | Rejected patch | What changed | Check at the next update |
 |---|---|---|
 | [Embedded fonts](embedded-fonts.patch) | Typeface serialization moved to [Rust](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibGfx/Rust/src/typeface_source.rs#L75). | Carry the embedded backing through the new path. Check both font captures without installed fonts. |
 | [Rendering](render-on-host.patch) | The [render clock](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibWeb/HTML/LocalNavigable.cpp#L3173) now asks Rust whether tests drive it. | Trace the new path before adapting the synchronous guard. Check single-thread rendering, timers, frames and idle turns. |
 | [Weak tokens](weak-tokens.patch) | [LibJS](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibJS/Rust/src/runtime/finalization_registry.rs#L378) clears dead tokens and invalidates its index. | Try removing the local change first. Repeat the [collector tests](#reproduce-the-collector-checks), including moving tokens, before accepting it. |
+| [Block margins](trim-layout.patch) | The [upstream layout loop](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibWeb/Rust/src/layout/block_formatting_context.rs#L8121) can lay out children ahead in columns. | Preserve its fragmentation checks when suppressing lookahead at a trimmed edge. Repeat collapsed and fragmented block tests. |
 
 The diff listed 2,516 paths, including 646 in LibWeb, 162 in LibJS,
 146 in LibWebCommon, 68 in the compositor service and seven in
@@ -1118,13 +1128,13 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,172,024 byte static PIE,
-SHA-256 `30bb02bece22a28eec097762e054b8682b54a4e369c1d395ea16f407066f4a56`.
+On 2026-12-27 the build above produced a 163,877,760 byte static PIE,
+SHA-256 `0141d111b2951b741e1674d73ac1c782102fc31986afb0c5ca1ab7eddfad3331`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
 * All fifteen facade checks and the missing-table control passed. The
-  browser passed all eighteen journey modes, including 19/19 local pages,
+  browser passed all nineteen journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1133,9 +1143,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,300 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,830,848 bytes charged and the whole trial at
-  158,199,808. Neither limit recorded an event during either crawl.
+  page used 97,488 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,321,792 bytes charged and the whole trial at
+  162,750,464. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1145,12 +1155,12 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,816 KiB under
+  page or network worker. Network virtual size was 132,884 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
 * Both profiles in the [web sample](#paired-web-sample) passed
-  127/134 required assertions and 7/12 CSS relations. The [first static
+  127/134 required assertions and 8/12 CSS relations. The [first static
   build](https://github.com/laputa-systems/manganese/tree/882a87c9/oracle/harness/engine-page#static-results)
   passed 113/134. All ten previously complete documents matched their
   earlier results. Both observers, abort, ranges, selection and shadow DOM
@@ -1164,20 +1174,20 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   [Page.cpp:2218](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWeb/Page/Page.cpp#L2218).
   The CSS image required a resource loader at
   [Fetch.cpp:204](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWeb/CSS/Fetch.cpp#L204).
-  Four CSS relations still failed. The sample cannot
+  Three CSS relations still failed. The sample cannot
   promote a protected pass or qualify a web area.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 717 contributed 6,521,871 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,053,901 bytes
 of text across 20 Ladybird components. Four additional facade objects
 contributed 55,003 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,569,003 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,271,690 |
 | Skia | 615 | 4,358,805 |
-| LibWeb C++ | 364 | 3,670,692 |
+| LibWeb C++ | 362 | 3,204,771 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
@@ -1185,9 +1195,9 @@ contributed 55,003 bytes. Some of the largest inputs follow.
 | LibFetch C++ | 52 | 548,252 |
 | GNU C++ library | 88 | 402,401 |
 | AK C++ | 39 | 400,581 |
-| LibWebCommon C++ | 77 | 374,831 |
+| LibWebCommon C++ | 75 | 374,057 |
 | LibUnicode C++ | 29 | 350,916 |
-| Compositor C++ | 12 | 181,657 |
+| Compositor C++ | 12 | 180,382 |
 | LibCore C++ | 31 | 240,677 |
 | LibGC C++ | 15 | 134,355 |
 
@@ -1424,11 +1434,11 @@ profiles agreed on these whole areas.
 | dom/collections | 11 | 55/55 | 0 |
 | dom/lists | 5 | 188/188 | 1 |
 | dom/traversal | 17 | 1599/1607 | 0 |
-| css/css-box | 16 | 0/16 | 0 |
+| css/css-box | 16 | 13/16 | 0 |
 | css/css-color | 241 | 219/229 | 12 |
 
-Thirteen CSS Box pairs missed their reference relation. Three could
-not be captured. Three unsupported cross-realm TreeWalker pages account
+All thirteen captured CSS Box pairs met their relation. The three
+with replaced elements still report unsupported. Three unsupported cross-realm TreeWalker pages account
 for the eight outstanding traversal cases.
 
 At `f98f2160` the `dom/abort` renderer exited on `reason-constructor.html`.
@@ -1468,7 +1478,33 @@ CSS Color area only `deprecated-sameas-002.html` changed, raising
 the required score from 218 to 219. Both full-area runs included
 the same 12 observations.
 
-The five remaining protected misses are in CSS Box. All five use
-`margin-trim`. The independent page shell still passed all 178
-contracts under strict Forge. Keep this browser comparison red
-until the renderer meets the same contracts.
+The [block margin rules](#trimming-block-margins) closed the five
+remaining gaps. All 178 pairs passed through CDP in two profiles.
+Across the 356 results only the five CSS Box pairs changed in each
+profile. The independent page shell passed the same 178 under
+strict Forge.
+
+### Trimming block margins
+
+The [current CSS Box grammar](https://drafts.csswg.org/css-box-4/#margin-trim)
+and pinned parsing tests allow block edges. The
+[older draft](https://www.w3.org/TR/css-box-4/#margin-trim) also
+listed inline edges. The [property patch](margin-trim.patch)
+rejects the latter, combines both block edges into `block` and
+keeps the property in alphabetical order. [Regenerate the headers](css-headers.sh)
+and built-in sheets in the overlay. Inserting a property changes
+numeric IDs shared by Rust and C++. [Rebuild](archives.sh) all
+226 users of the affected headers and reject missing inputs.
+The changed section layout accounts for a different link inventory.
+No library was removed in this step.
+
+The [layout patch](trim-layout.patch) tracks an open block start
+through children whose margins collapse through them. At the end
+it drops the adjoining margins and preserves the enclosing ones.
+Run the `margins` journey for parsing, computed style, siblings,
+nested edges and changes on a live page. The [same script](margin-cases.js)
+on Hydrogen measured outer gaps of 9 and 12 CSS pixels with trimming,
+33 and 42 without, then 9 and 12 again. Before the change the browser
+returned 33 and 42 throughout. It now matches all three states
+and preserves the seven-pixel sibling gap. This leaves fragmentation,
+other writing modes and the three uncaptured pairs unqualified.

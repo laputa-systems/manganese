@@ -1,0 +1,113 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/CSS/Properties.json
++++ b/Libraries/LibWeb/CSS/Properties.json
+@@ -3781,6 +3781,19 @@
+       "unitless-length"
+     ]
+   },
++  "margin-trim": {
++    "style-group": "BoxValues",
++    "animation-type": "discrete",
++    "inherited": false,
++    "initial": "none",
++    "requires-computation": "never",
++    "valid-identifiers": [
++      "none",
++      "block",
++      "block-start",
++      "block-end"
++    ]
++  },
+   "marker": {
+     "initial": "none",
+     "longhands": [
+--- a/Libraries/LibWeb/CSS/Parser/Rust/src/css/parser/value_parser.rs
++++ b/Libraries/LibWeb/CSS/Parser/Rust/src/css/parser/value_parser.rs
+@@ -235,6 +235,7 @@
+             | property_id::BORDER_TOP_RIGHT_RADIUS
+             | property_id::BOX_SHADOW
+             | property_id::COLOR_SCHEME
++            | property_id::MARGIN_TRIM
+             | property_id::CONTAIN
+             | property_id::CONTAINER_NAME
+             | property_id::CONTAINER_TYPE
+@@ -1487,6 +1488,14 @@
+     }
+
+     let parsed = match property {
++        property_id::MARGIN_TRIM => {
++            let keyword = match keywords.as_slice() {
++                [keyword::BLOCK_START, keyword::BLOCK_END] | [keyword::BLOCK_END, keyword::BLOCK_START] => keyword::BLOCK,
++                [value @ (keyword::BLOCK | keyword::BLOCK_START | keyword::BLOCK_END | keyword::NONE)] => *value,
++                _ => return ParseOutcome::Invalid,
++            };
++            StyleValueData::Keyword { keyword }
++        }
+         property_id::CONTAIN => {
+             if keywords.len() == 1 && matches!(keywords[0], keyword::NONE | keyword::STRICT | keyword::CONTENT) {
+                 StyleValueData::Keyword { keyword: keywords[0] }
+@@ -6645,7 +6654,8 @@
+     }
+     if matches!(
+         property_id,
+-        property_id::CONTAIN
++        property_id::MARGIN_TRIM
++            | property_id::CONTAIN
+             | property_id::CONTAINER_TYPE
+             | property_id::POSITION_VISIBILITY
+             | property_id::TEXT_AUTOSPACE
+--- a/Libraries/LibWeb/Rust/src/css/computed_value_types.rs
++++ b/Libraries/LibWeb/Rust/src/css/computed_value_types.rs
+@@ -222,6 +222,8 @@
+     pub column_count: i32,
+     pub continue_: u8,
+     pub text_box_trim: u8,
++    pub trim_block_start: bool,
++    pub trim_block_end: bool,
+     pub max_lines: i32,
+     pub has_z_index: bool,
+     pub z_index: i32,
+--- a/Libraries/LibWeb/Rust/src/css/computed_values.rs
++++ b/Libraries/LibWeb/Rust/src/css/computed_values.rs
+@@ -5844,6 +5844,8 @@
+             field_sizing: field_sizing::FIXED,
+             baseline_source: baseline_source::AUTO,
+             text_box_trim: text_box_trim::NONE,
++            trim_block_start: false,
++            trim_block_end: false,
+             resize: resize::NONE,
+             text_overflow: text_overflow::CLIP,
+             grid_auto_flow_row: true,
+--- a/Libraries/LibWeb/Rust/src/css/table_group_builder.rs
++++ b/Libraries/LibWeb/Rust/src/css/table_group_builder.rs
+@@ -3273,7 +3273,16 @@
+         _ => unreachable!("a computed container-name is none or custom idents"),
+     }
+
++    let (trim_block_start, trim_block_end) = match values.value(property_id::MARGIN_TRIM).and_then(keyword_of) {
++        Some(keyword::NONE) => (false, false),
++        Some(keyword::BLOCK_START) => (true, false),
++        Some(keyword::BLOCK_END) => (false, true),
++        Some(keyword::BLOCK) => (true, true),
++        _ => unreachable!("margin-trim computes to a block edge, both edges or none"),
++    };
+     let built = BoxValues {
++        trim_block_start,
++        trim_block_end,
+         display,
+         display_before_box_type_transformation: crate::css::display::FfiDisplay::from_raw(
+             display_before_transformation_raw,
+--- a/Libraries/LibWeb/Rust/src/css/computed_value_views.rs
++++ b/Libraries/LibWeb/Rust/src/css/computed_value_views.rs
+@@ -661,6 +661,8 @@
+         field_sizing: u8 => field_sizing,
+         baseline_source: u8 => baseline_source,
+         text_box_trim: u8 => text_box_trim,
++        trim_block_start: bool => trim_block_start,
++        trim_block_end: bool => trim_block_end,
+         text_overflow: u8 => text_overflow,
+         grid_auto_flow_row: bool => grid_auto_flow_row,
+         grid_auto_flow_dense: bool => grid_auto_flow_dense,

@@ -30,6 +30,7 @@ from cdp import CdpError
 from resources_linux import prepare_loopback
 
 
+MARGIN_CASES = Path(__file__).with_name('margin-cases.js')
 VIEW_EXTENTS = Path(__file__).resolve().parents[1] / 'engine-js' / 'view-extents.js'
 
 
@@ -46,6 +47,7 @@ class Case(StrEnum):
     ORIGIN = 'origin'
     TURNS = 'turns'
     GEOMETRY = 'geometry'
+    MARGINS = 'margins'
     KEYBOARD = 'keyboard'
     SILENT = 'silent'
     SOCKET = 'socket'
@@ -591,7 +593,8 @@ class TodoObservation(NamedTuple):
 def todo_observation(reply: str) -> TodoObservation:
     match json.loads(reply):
         case {'status': status, 'count': count, 'errors': list(errors)} if (
-                type(count) is int and count >= 0 and all(isinstance(message, str) for message in errors)):
+                (status is None or isinstance(status, str))
+                and type(count) is int and count >= 0 and all(isinstance(message, str) for message in errors)):
             return TodoObservation(None if status is None else TodoState(status), count, tuple(errors))
         case _:
             raise ValueError(f'invalid TodoMVC observation {reply!r}')
@@ -896,6 +899,28 @@ def media_surface(client: capture.Cdp) -> None:
         print('secure context has playback bindings without capture or WebRTC entry points', flush=True)
 
 
+def margins(client: capture.Cdp) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / 'margin.html').write_text('<!doctype html><body></body>')
+        with capture.serve(root) as origin, capture.visit(client, origin + '/margin.html') as page:
+            result = json.loads(text(client, page, MARGIN_CASES.read_text(encoding='utf-8')))
+            expected = {
+                'samples': [
+                    ['none', 'none', 10, 7, 11],
+                    ['block-start', 'block-start', 0, 7, 11],
+                    ['block-end', 'block-end', 10, 7, 0],
+                    *[['block', 'block', 0, 7, 0]] * 3,
+                    ['none', 'none', 10, 7, 11],
+                ],
+                'invalid': [],
+                'collapsed': [[9, 12], [33, 42], [9, 12]],
+            }
+            if result != expected:
+                raise ValueError(f'unexpected margin-trim parsing or layout {result!r}')
+            print('block trimming preserved sibling gaps and restored collapsed margins', flush=True)
+
+
 def geometry(client: capture.Cdp) -> None:
     with application(ANSWER) as (url, _, _, _), capture.visit(client, url.removesuffix('menu') + 'geometry') as page:
         def resize(width: int, height: int) -> None:
@@ -1073,7 +1098,7 @@ Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a she
 A second Ctrl-C forces exit. Restart from the beginning.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), Path(todos.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS,
+    modules = (Path(__file__), Path(todos.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, MARGIN_CASES,
                Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
                local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
@@ -1086,7 +1111,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--todos', type=Path, metavar='DIR', help='exercise the pinned TinySpeedo applications in the live DOM')
     mode.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media, socket refusal or unsupported navigation and capture')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media, socket refusal or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -1143,6 +1168,8 @@ def run(browser: Path, case: Case) -> None:
             incomplete(client)
         elif case is Case.RUNTIME:
             runtime(client)
+        elif case is Case.MARGINS:
+            margins(client)
         elif case is Case.GEOMETRY:
             geometry(client)
         elif case is Case.PROPERTIES:

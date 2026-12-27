@@ -1,0 +1,201 @@
+Copyright (c) 2020-2022, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2025-2026, Jelle Raaijmakers <jelle@ladybird.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Rust/src/layout/block_formatting_context.rs
++++ b/Libraries/LibWeb/Rust/src/layout/block_formatting_context.rs
+@@ -648,6 +648,7 @@
+     /// Whether the margins since the last reset collapse into the block start of a quirks-mode body or table cell,
+     /// which leaves the quirky ones among them out (see `NodeFacts::ignores_quirky_margins_at_its_edges`).
+     ignores_quirky_margins: bool,
++    trims_block_start: bool,
+ }
+
+ /// A flow always has the margin state of its innermost block container. It only needs a stack for the
+@@ -703,6 +704,7 @@
+             top_margin_group: None,
+             box_last_in_flow_child_margin_bottom_collapsed: false,
+             ignores_quirky_margins: false,
++            trims_block_start: false,
+         }
+     }
+
+@@ -762,7 +764,7 @@
+     /// Adds a margin of a box, which is a quirky one where `is_quirky` says so. A quirky margin that collapses into the
+     /// block start of a quirks-mode body or table cell is left out.
+     pub(crate) fn add_margin_of_box(&mut self, margin: CssPixels, is_quirky: bool) {
+-        if is_quirky && self.ignores_quirky_margins {
++        if self.trims_block_start || (is_quirky && self.ignores_quirky_margins) {
+             return;
+         }
+         self.margins_since_reset = self.margins_since_reset.with_margin_of_box(margin, is_quirky);
+@@ -814,6 +816,7 @@
+         self.margins_since_reset = CollapsedMargins::default();
+         self.continues_enclosing_margins = false;
+         self.ignores_quirky_margins = false;
++        self.trims_block_start = false;
+     }
+
+     /// Takes in what the contents of a child left in their margin state, `contents`, once they are laid out.
+@@ -837,6 +840,7 @@
+         // Contents that ended the margins collapsing into the block start of a quirks-mode body or table cell end
+         // them here too.
+         self.ignores_quirky_margins &= contents.ignores_quirky_margins;
++        self.trims_block_start &= contents.trims_block_start;
+     }
+
+     /// Collapses the margins after a block-level box of the flow: what the contents of the box left in their margin
+@@ -886,6 +890,7 @@
+     ) -> CssPixels {
+         let margins_of_contents =
+             margins_left_by_contents.map_or_else(CollapsedMargins::default, |contents| contents.margins_since_reset);
++        self.trims_block_start = false;
+         self.margins_since_reset = margins_after_clearance
+             .collapsed_with(margins_of_contents)
+             .with_margin(margin_bottom);
+@@ -924,7 +929,8 @@
+         let group = self.top_margin_group.unwrap_or_default();
+         // The only fields omitted by the compact representation are the two
+         // quirky margins. Avoid unpacking all the flags to check them.
+-        if self.margins_since_reset.largest_quirky != CssPixels::default()
++        if self.trims_block_start
++            || self.margins_since_reset.largest_quirky != CssPixels::default()
+             || group.margins.largest_quirky != CssPixels::default()
+         {
+             return None;
+@@ -986,6 +992,7 @@
+             box_last_in_flow_child_margin_bottom_collapsed: flags
+                 .holds(FlowMemoFlags::LAST_CHILD_MARGIN_BOTTOM_COLLAPSED),
+             ignores_quirky_margins: flags.holds(FlowMemoFlags::MARGINS_IGNORE_QUIRKY),
++            trims_block_start: false,
+         }
+     }
+
+@@ -4205,6 +4212,7 @@
+             block_level_box.containing_block_inline_size,
+             block_level_box.input,
+             &mut contents,
++            self.margin_state().trims_block_start,
+             0,
+         );
+         self.position_past_margins_of_box(node, flow_position, contents.margins)
+@@ -4354,6 +4362,7 @@
+         containing_block_inline_size: CssPixels,
+         input: &LayoutInput,
+         contents: &mut MarginsOfContents<'_>,
++        trims_block_start: bool,
+         depth: usize,
+     ) -> bool {
+         // NB: A chain of first children nested deeper than this is left out, so the scan never runs far down the stack.
+@@ -4365,6 +4374,8 @@
+         {
+             return false;
+         }
++        let trims_block_start = trims_block_start || facts.style().trim_block_start();
++        let enclosing_margins = contents.margins;
+         let cells = self.cells_of_box_sized_around_no_contents(node, containing_block_inline_size, input);
+         if cells.border_top() > CssPixels::default() || cells.padding_top() > CssPixels::default() {
+             return false;
+@@ -4421,12 +4432,15 @@
+                 let margins_before_child = contents.margins;
+                 let mut child_sides = used_values::RootInputCells::default();
+                 child_sides.resolve_vertical_box_model(&child_style, content_inline_size);
+-                contents.add_margin_of_box(child_sides.margin_top(), child_facts.has_quirky_block_start_margin());
++                if !trims_block_start {
++                    contents.add_margin_of_box(child_sides.margin_top(), child_facts.has_quirky_block_start_margin());
++                }
+                 let margins_collapse_through_child = self.add_margins_of_contents_collapsing_with_block_start_margin(
+                     child,
+                     content_inline_size,
+                     &input_of_contents,
+                     contents,
++                    trims_block_start,
+                     depth + 1,
+                 );
+                 // NB: Clearance would keep the margins of the child apart from these.
+@@ -4439,9 +4453,14 @@
+                 if !margins_collapse_through_child {
+                     return false;
+                 }
+-                contents.add_margin_of_box(child_sides.margin_bottom(), child_facts.has_quirky_block_end_margin());
++                if !trims_block_start {
++                    contents.add_margin_of_box(child_sides.margin_bottom(), child_facts.has_quirky_block_end_margin());
++                }
+             }
+         }
++        if facts.style().trim_block_end() {
++            contents.margins = enclosing_margins;
++        }
+         margins_can_collapse_through_box_itself(facts, false, || cells.border_box_block_size(false))
+     }
+
+@@ -5324,7 +5343,8 @@
+         // A quirky block-start margin that collapses into the block start of a quirks-mode body or table cell is left
+         // out, by clearance too.
+         let block_start_margin_is_quirky = facts.has_quirky_block_start_margin();
+-        let ignores_block_start_margin = block_start_margin_is_quirky && self.margin_state().ignores_quirky_margins();
++        let ignores_block_start_margin = self.margin_state().trims_block_start
++            || (block_start_margin_is_quirky && self.margin_state().ignores_quirky_margins());
+         if !discards_block_start_margin {
+             self.margin_state_mut()
+                 .add_margin_of_box(self.metrics_of(sized_child).margin_top(), block_start_margin_is_quirky);
+@@ -5847,7 +5867,7 @@
+                     .available_inner_space_or_constraints_from(available_space)
+             };
+             let is_quirky_margin_container = facts.ignores_quirky_margins_at_its_edges();
+-            let margin_state_of_contents = if self.cells_laid_out_here(sized_child).border_top() > CssPixels::default()
++            let mut margin_state_of_contents = if self.cells_laid_out_here(sized_child).border_top() > CssPixels::default()
+                 || self.cells_laid_out_here(sized_child).padding_top() > CssPixels::default()
+             {
+                 // margin-top of block container can't collapse with its children if it has non-zero border or padding.
+@@ -5867,6 +5887,7 @@
+                 }
+                 .ignoring_quirky_margins(ignores_quirky_margins)
+             };
++            margin_state_of_contents.trims_block_start = self.margin_state().trims_block_start;
+             self.enter_margin_state_of_contents(margin_state_of_contents);
+             if is_in_flow_candidate {
+                 self.discard_block_start_margin_of_next_child.set(
+@@ -6459,6 +6480,9 @@
+         block_container: Node,
+         contents_ignore_quirky_margins: bool,
+     ) -> Option<in_flow_block_cache::InFlowBlockKey> {
++        if self.margin_state().trims_block_start {
++            return None;
++        }
+         Some(in_flow_block_cache::InFlowBlockKey {
+             container_stamp: self.children_stamp_of_walk(block_container)?.stamp,
+             incoming_outside_marker_line: self.outside_marker_line.get(),
+@@ -7796,7 +7820,12 @@
+             .as_ref()
+             .and_then(|state| state.resume.as_ref()?.resume_child())
+             .unwrap_or(first_child);
+-        let mut lays_out_children_ahead = fragmentainer.is_none();
++        let style = self.style(block_container.node);
++        if style.trim_block_start() && fragmentation_state.as_ref().is_none_or(|state| state.resume.is_none()) {
++            self.margin_state_mut().trims_block_start = true;
++        }
++        let enclosing_margins = self.margin_state().margins_since_reset;
++        let mut lays_out_children_ahead = fragmentainer.is_none() && !self.margin_state().trims_block_start;
+         let mut ahead = ChildrenLaidOutAhead::default();
+         let mut summary = ChildrenSummary::default();
+         let mut deferred_floats = Vec::new();
+@@ -7957,6 +7986,18 @@
+         self.last_unstamped_container.set(saved_unstamped_container);
+         self.can_start_in_flow_jobs.set(could_start_in_flow_jobs);
+         summary.fragmentainer_stop_token = fragmentation_state.and_then(|state| state.container_stop_token);
++        if style.trim_block_end() && summary.fragmentainer_stop_token.is_none() {
++            let mut state = self.margin_state_mut();
++            state.margins_since_reset = if summary.has_child_whose_margins_do_not_collapse_through {
++                CollapsedMargins::default()
++            } else {
++                enclosing_margins
++            };
++            state.update_open_top_margin_group();
++            if let Some(last) = summary.last_in_flow_child.as_mut() {
++                last.margin_bottom = CssPixels::default();
++            }
++        }
+         summary
+     }

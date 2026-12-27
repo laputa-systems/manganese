@@ -75,11 +75,13 @@ class SampleTests(unittest.TestCase):
                          journey.TodoObservation(None, 0, ()))
         self.assertIs(observation('{"status":"complete","errors":[],"count":1}').status,
                       journey.TodoState.COMPLETE)
-        for field, invalid in [('status', 'unknown'), ('count', False), ('count', -1), ('errors', {}),
-                               ('errors', [False])]:
+        with self.assertRaises(ValueError):
+            observation('{"status":"unknown","errors":[],"count":0}')
+        for field, invalid in [('status', []), ('status', {}), ('status', False),
+                               ('count', False), ('count', -1), ('errors', {}), ('errors', [False])]:
             record = {'status': 'empty', 'errors': [], 'count': 0}
             record[field] = invalid
-            with self.subTest(record=record), self.assertRaises(ValueError):
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, 'invalid TodoMVC observation'):
                 observation(json.dumps(record))
 
     def test_contracts_exit_after_both_profiles(self):

@@ -5,6 +5,7 @@ stage=$1
 out=$2
 patches=$3
 python=$4
+probe=$5
 deps="$PWD/Build/release-deps/x64-linux-dynamic"
 build="$PWD/Build/release"
 ports="$stage/vcpkg/ports/x64-linux"
@@ -25,23 +26,35 @@ for header in Forward.h IntrinsicDefinitions.h; do cmp "$bindings/$header" "$sta
 if ! cmp -s "$stage/bindings/RustBindings.rs" "$out/RustBindings.rs"; then
     mv "$stage/bindings/RustBindings.rs" "$out/RustBindings.rs"
 fi
-export LIBWEB_RUST_BINDINGS="$out/RustBindings.rs" LIBWEB_PREPARSED_UA_STYLESHEETS="$build/Libraries/LibWeb/CSS/PreparsedUserAgentStyleSheets.rs"
+export LIBWEB_RUST_BINDINGS="$out/RustBindings.rs"
+web="$PWD/Libraries/LibWeb"
+env -u LADYBIRD_LINKS_AK CARGO_BUILD_FINGERPRINT=content cargo run -Zchecksum-freshness --release --locked --offline \
+    --target=x86_64-unknown-linux-musl --target-dir "$out/style-cargo" -p ua_stylesheet_compiler -- \
+    "$web/CSS/Default.css" "$web/CSS/QuirksMode.css" "$web/MathML/Default.css" "$web/SVG/Default.css" "$stage/ua.rs"
+if ! cmp -s "$stage/ua.rs" "$out/ua.rs"; then mv "$stage/ua.rs" "$out/ua.rs"; fi
+export LIBWEB_PREPARSED_UA_STYLESHEETS="$out/ua.rs"
+
 CARGO_BUILD_FINGERPRINT=content cargo build -Zchecksum-freshness --release --lib --locked --offline \
     --message-format=json-render-diagnostics --target=x86_64-unknown-linux-musl \
     --target-dir "$out/static-cargo" --no-default-features \
     -p compositor_core -p libcompositing_rust -p libfetch_rust -p libgc_rust -p libgc_api_test -p libgfx_rust -p libhttp_rust \
     -p libipc_rust -p libregex_rust -p libtextcodec_rust -p libunicode_rust -p liburl_rust -p libwebcommon_rust \
-    -p libxml_rust -p libweb_bindings_rust \
+    -p libxml_rust -p libweb_bindings_rust -p libweb_rust_ffi_headers \
     --features=allocator,libhttp_rust/cpp,libfetch_rust/cpp,libipc_rust/cpp_transport,libunicode_rust/idna >"$stage/artifacts"
 
 jaq -ne -f "$patches/interpreter.jaq" "$stage/artifacts" >/dev/null || {
     echo 'expected only the Wasm interpreter' >&2
     exit 1
 }
-jaq -er --arg root "$PWD" --arg ports "$ports" -f "$patches/objects.jaq" \
+sh "$patches/css-headers.sh" "$stage" "$python"
+TMPDIR="$stage" sh "$probe/build.sh" "$PWD" --static-page
+jaq -er --arg root "$PWD" --arg ports "$ports" --rawfile css "$stage/css-objects" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
-test "$units" -eq 75 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+test "$units" -eq 288 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+awk 'FNR == NR { selected[$1] = 1; next }
+    !($1 in selected) { print "missing CSS object", $1; lost++ }
+    END { if (lost) exit 1 }' "$stage/units" "$stage/css-objects" >&2
 while IFS="$(printf '\t')" read -r object source flags; do
     mkdir -p "$stage/objects/${object%/*}"
     target="$stage/objects/$object"

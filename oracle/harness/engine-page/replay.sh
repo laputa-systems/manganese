@@ -68,7 +68,6 @@ fi
 lock_output "$out"
 wpt_stage=$(mktemp -d "$TMPDIR/replay.XXXXXXXX")
 if [ "$variant" = static ]; then
-    run_job env TMPDIR="$wpt_stage" sh "$probe/build.sh" "$PWD" --static-page
     static_ports "$PWD" "$patches/ports.jaq" "$wpt_stage/vcpkg"
 else
     channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
@@ -133,6 +132,7 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-js/view-extents.patch"
     dom=Libraries/LibWeb/Rust/src/dom
     mkdir -p "$root/$dom"
+    sha256sum "$probe/snapshot.rs" "$probe/listener-count.patch"
     cp "$probe/snapshot.rs" "$root/$dom/probe_snapshot.rs"
     cp "$dom/mod.rs" "$dom/event_listeners.rs" "$root/$dom/"
     printf '\nmod probe_snapshot;\n' >>"$root/$dom/mod.rs"
@@ -156,14 +156,18 @@ if [ "$variant" = static ]; then
         Libraries/LibWasm/Engine/src/runtime/jit.rs Libraries/LibWasm/Engine/src/runtime/suspension.rs \
         Libraries/LibURL/PublicSuffixData.cpp Libraries/LibRequests/Request.cpp Libraries/LibWeb/Fetch/Fetching/AgentFetching.cpp \
         Libraries/LibWeb/Loader/ResourceLoader.cpp Libraries/LibWeb/WebRTC/HelperConnection.cpp \
-        Libraries/LibWeb/CSS/Parser/Rust/src/css/color_resolution.rs \
+        Libraries/LibWeb/CSS/Properties.json Libraries/LibWeb/CSS/Parser/Rust/src/css/color_resolution.rs \
+        Libraries/LibWeb/CSS/Parser/Rust/src/css/parser/value_parser.rs \
+        Libraries/LibWeb/Rust/src/css/computed_value_types.rs Libraries/LibWeb/Rust/src/css/computed_values.rs \
+        Libraries/LibWeb/Rust/src/css/computed_value_views.rs Libraries/LibWeb/Rust/src/css/table_group_builder.rs \
+        Libraries/LibWeb/Rust/src/layout/block_formatting_context.rs \
         Libraries/LibWeb/WebSockets/WebSocket.cpp \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client suffix caption; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client suffix caption margin-trim trim-layout; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     if [ -d "$out/inputs" ]; then
@@ -178,7 +182,7 @@ if [ "$variant" = static ]; then
     cp -Rp "$root" "$wpt_stage/next"
     if [ -d "$out/inputs" ]; then mv "$out/inputs" "$wpt_stage/previous"; fi
     mv "$wpt_stage/next" "$out/inputs"
-    set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python"
+    set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python" "$probe"
 else
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" cmake --build Build/release --target LibWeb --parallel "$CPU_SLOT_COUNT"
 fi

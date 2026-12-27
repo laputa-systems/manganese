@@ -1,8 +1,10 @@
 ($root + "/Build/release") as $build |
+($css | split("\n") | map(select(length>0) | {key: ., value: true}) | from_entries) as $affected |
 .[] | select(.directory==$build) |
 .output as $output |
 ($output | ltrimstr($build + "/")) as $rel |
-select(($rel | startswith("Tests/LibGC/CMakeFiles/TestLibGC.dir/")) or
+select($affected[$rel] or
+       ($rel | startswith("Tests/LibGC/CMakeFiles/TestLibGC.dir/")) or
        ($rel | startswith("Tests/LibGC/CMakeFiles/libgc_api_test_init.dir/")) or
        ($rel | startswith("Libraries/LibTest/CMakeFiles/LibTest.dir/")) or
        ($rel | startswith("Libraries/LibTest/CMakeFiles/LibTestMain.dir/")) or
