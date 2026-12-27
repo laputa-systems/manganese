@@ -10,8 +10,10 @@ the browser and Vanadium's protected pass ledger.
 | LibJS, 6 CPUs | 92,983 | 21 | 0 | 0 |
 | LibJS, 4 CPUs | 92,983 | 21 | 0 | 0 |
 | LibJS built without JS JIT, 4 CPUs | 92,983 | 21 | 0 | 0 |
+| Static LibJS, 2 CPUs | 92,983 | 21 | 0 | 0 |
+| Static LibJS without JS JIT, 4 CPUs | 92,983 | 21 | 0 | 0 |
 
-All three donor runs had identical nonpassing IDs, including mode.
+All five donor runs had identical nonpassing IDs, including mode.
 Every control pass survived. All 64,634 new passes came from cases
 the control reported unsupported. Nothing was skipped. These counts
 use the [pinned suite](https://github.com/laputa-systems/vanadium/blob/38344ee7a4f9f9d0e0f560370034852b2a95d6ea/conformance/suite.tsv)
@@ -106,3 +108,99 @@ per line without mode suffixes, to `Build/release/bin/test262-runner`
 with `--disable-core-dump --timeout 10 --harness-location` followed by
 the pinned test262 harness directory. Keep both JITs off, the same
 namespaces and the Threadripper admission and CPU wrappers.
+
+## Static interpreter
+
+Two experimental x86-64 musl PIEs passed the same shell controls and
+the same Test262 cases as the dynamic interpreter. The 21 failure
+lines matched byte for byte, including the phase and mode. The
+comparison used the same grader binary for the control and both
+static shells. No browser, DOM bindings or Wasm execution was graded.
+
+| Build | File bytes before stripping | LibJS runtime text | JS JIT text |
+|---|---:|---:|---:|
+| JIT linked and disabled | 53,821,136 | 5,512,020 | 1,617,317 |
+| JS JIT excluded | 50,386,360 | 4,918,450 | 0 |
+
+The [build](build.sh) takes the exact Rust inputs of `test-web`
+from Ninja. Both links use the system allocator build's native objects
+and collector. The second takes the Rust inputs from the separate
+[no-JIT build](../engine-closure/README.md#source-reduction) at the
+same pin. Only the two translation units that use optional cpptrace
+are recompiled from the recorded Clang commands. Dropping stack
+symbolization removes cpptrace, libdwarf, zlib and Zstandard from
+the native link. The shell still reports JavaScript exceptions.
+LLD selects objects on demand with `--start-lib` and emits
+`link.map` next to each shell. Neither executable needs an ELF loader
+or shared library. Both have non-executable stacks. The same ELF
+check rejected the dynamic page worker.
+
+### What the linker kept
+
+The 87 Ladybird C++ objects contributing machine code accounted for
+962,363 bytes in both builds. Count unique `.cpp.o` inputs to nonempty
+`.text` and `.text.*` sections in the map. Sum the hexadecimal size
+column for those sections, excluding alignment padding. Attribute the
+two rebuilt objects to AK (`Assertions`) and LibGC (`Heap`). The
+LibJS columns above use the same section rule on `liblibjs_rust` and
+`liblibjs_jit` Rust archives. The count of objects alone would hide
+the largest dependency.
+
+| C++ inputs | Objects | Text bytes |
+|---|---:|---:|
+| AK | 35 | 391,092 |
+| LibCore | 17 | 87,689 |
+| LibGC | 10 | 146,259 |
+| LibUnicode | 25 | 337,323 |
+
+The ICU data object alone contributes 27,687,488 read-only bytes,
+over half of the smaller file. Keep the full data for comparison.
+A smaller replacement needs checks of the actual locales, case
+mapping, normalization, time zones and calendars used by the engine.
+The static page still has to account for generated web bindings,
+painting and fonts.
+
+Three direct ports come from the donor's pinned vcpkg baseline and
+overrides. The manifests and installed `share/<port>/copyright`
+files identify ICU 78.3 (Unicode License v3 with additional data
+notices), simdutf 9.5.0 (Apache-2.0 or MIT with additional BSD
+terms) and zmij 1.2 (MIT notice). The maps also include the C++ standard library,
+musl, compiler builtins, unwind support and the Rust runtime and
+crates. Keep those inventories and Ladybird's notices with the
+experiment. No binary redistribution or new product dependency
+is approved. The [shipping rule](../../../docs/roadmap.md#shipping-form)
+requires replacements for C++ and the other native dependencies
+outside its explicit exceptions.
+
+### Reproduce the static comparison
+
+Keep the same `VANADIUM`, `TMPDIR`, JIT settings and grader as above.
+Set `LADYBIRD_ROOT` to the [system allocator checkout](../engine-page/README.md#separate-charge-limit-experiment)
+and `REDUCED` to the separate no-JIT checkout. Preserve the build
+paths of both. Run from Manganese after completing those builds.
+
+```sh
+(
+    set -eu
+    build_shell() {
+        agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
+            sh oracle/harness/engine-js/build.sh "$@"
+    }
+    build_shell --static
+    build_shell --static-no-js-jit "$REDUCED"
+    for name in js no-js-jit; do
+        dir="$TMPDIR/engine-static/$name"
+        TMPDIR="$dir" agent-admit --memory-max 1G --wait 30m -- cpu-slot run --cpus 1 -- \
+            unshare -Urnp --mount-proc --kill-child prlimit --core=0:0 -- \
+            sh oracle/harness/engine-js/check.sh
+    done
+)
+```
+
+In the grader subshell above, set `static="$TMPDIR/engine-static"`
+before changing directories. After grading the control, run
+`grade 2 "$static/js/engine-js" static` and
+`grade 4 "$static/no-js-jit/engine-js" reduced`. Pass the control,
+`static.log` and `reduced.log` to [compare.sh](compare.sh).
+Compare the lines beginning with `test262/` in both static logs
+and the dynamic donor log using `cmp` for the exact diagnostics.

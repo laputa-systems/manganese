@@ -1,0 +1,5 @@
+["icu","simdutf","zmij"] as $want |
+def port: if type=="object" then .name else . end;
+del(.features) |
+.dependencies |= map(select(port as $name | ($want | index($name)) != null)) |
+select((.dependencies | map(port) | sort) == $want)

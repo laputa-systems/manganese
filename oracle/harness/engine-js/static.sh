@@ -1,0 +1,53 @@
+#!/bin/sh
+# Sourced by the pinned interpreter experiment.
+set -eu
+
+static_ports() {
+    root=$1
+    dest=$2
+    baseline=$(jaq -er '."builtin-baseline"' "$root/vcpkg.json")
+    export VCPKG_ROOT="$root/Build/vcpkg"
+    actual=$(git -C "$VCPKG_ROOT" rev-parse HEAD)
+    changes=$(git -C "$VCPKG_ROOT" status --porcelain)
+    test "$baseline" = "$actual" && test -z "$changes" || {
+        echo "expected clean vcpkg $baseline" >&2
+        return 1
+    }
+    python="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin"
+    export PATH="$python:$root/Build/ninja/usr/lib/ninja-build/bin:$PATH"
+    export LADYBIRD_SOURCE_DIR="$root" CC=clang CXX=clang++
+    export VCPKG_DOWNLOADS="$root/Build/downloads" XDG_CACHE_HOME="$root/Build/caches"
+    export VCPKG_DEFAULT_BINARY_CACHE="$XDG_CACHE_HOME/vcpkg-binary-cache"
+    export VCPKG_BINARY_SOURCES="clear;files,$VCPKG_DEFAULT_BINARY_CACHE,readwrite"
+    export CMAKE_BUILD_PARALLEL_LEVEL="$CPU_SLOT_COUNT" CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
+    export VCPKG_KEEP_ENV_VARS="CMAKE_BUILD_PARALLEL_LEVEL;CARGO_BUILD_JOBS;TMPDIR"
+    export VCPKG_MAX_CONCURRENCY="$CPU_SLOT_COUNT" VCPKG_DISABLE_METRICS=1 VCPKG_FORCE_SYSTEM_BINARIES=1
+    export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 MAKEFLAGS="-j$CPU_SLOT_COUNT"
+    mkdir -p "$dest/triplets"
+    jaq -ef oracle/harness/engine-js/static.jaq "$root/vcpkg.json" >"$dest/vcpkg.json"
+    printf '%s\n' "include(\"$root/Meta/CMake/vcpkg/base-triplets/x64-linux.cmake\")" \
+        'set(VCPKG_BUILD_TYPE release)' 'set(VCPKG_LIBRARY_LINKAGE static)' >"$dest/triplets/x64-linux.cmake"
+    run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
+        --bind "$root/Build" "$root/Build" --bind "$TMPDIR" "$TMPDIR" \
+        --overlay-src /usr --overlay-src "$root/Build/tools/root/usr" --ro-overlay /usr --chdir "$dest" -- \
+        timeout -k 30 5000 "$VCPKG_ROOT/vcpkg" install --triplet=x64-linux --host-triplet=x64-linux \
+        --overlay-triplets="$dest/triplets" --overlay-ports="$root/Meta/CMake/vcpkg/overlay-ports" \
+        --x-install-root="$dest/ports" --x-buildtrees-root="$dest/trees" --x-packages-root="$dest/packages" \
+        --no-print-usage --clean-buildtrees-after-build --clean-packages-after-build
+}
+
+require_static_pie() {
+    elf="$2/elf"
+    LC_ALL=C llvm-readelf -W -h -l -d "$1" >"$elf" || return 1
+    awk '
+        /Machine:.*X86-64/ { x86 = 1 }
+        /Type:.*DYN/ { relocatable = 1 }
+        /FLAGS_1.*PIE/ { pie = 1 }
+        /GNU_STACK .* RW / { stack = 1 }
+        /INTERP|NEEDED|TEXTREL|LOAD .* RWE / { forbidden = 1 }
+        END { exit !(x86 && relocatable && pie && stack && !forbidden) }
+    ' "$elf" || {
+        echo "expected static x86-64 PIE with non-executable stack: $1" >&2
+        return 1
+    }
+}

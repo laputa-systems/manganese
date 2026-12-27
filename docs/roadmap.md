@@ -26,8 +26,12 @@ This is the single plan for this repository: all current and future work, and th
   renderer and the renderer pool. In a [sample](../oracle/harness/engine-page/README.md#paired-web-sample)
   spanning 30 web areas the embedded browser passed 113 of 134
   required scripted cases and met seven of twelve CSS relations.
-  Next, [C1](#bringing-the-engine-into-the-browser) starts with
-  the static interpreter and a link map of native dependencies.
+  [C1](#bringing-the-engine-into-the-browser) has two
+  [static interpreters](../oracle/harness/engine-js/README.md#static-interpreter)
+  with identical results. The smaller one excludes the JS JIT.
+  Its 50,386,360 bytes include 27,687,488 bytes of ICU data.
+  Both retain code from 87 Ladybird C++ objects. Next, link the
+  confined page, embed the fonts and repeat the browser checks.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor needs its own collector review. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
@@ -1105,8 +1109,10 @@ cold and edit measurements with the same jobs and cache state at P4.
    embed its resources. Test without a loader, shared libraries, data
    directory or extra helper. Repeat real input, cancellation, storage,
    the ten-tab crawler, sealed frames and the two independent pressure
-   tests. Treat a static link containing C++ as experimental. Replace
-   retained native code outside the video exception before product use.
+   tests. Treat a static link containing C++ as experimental. The
+   [shipping contract](#shipping-form) permits C only in the pinned
+   video decoders under decision 20. Replace the other C and all C++
+   before product use.
    If that amounts to recreating the engine, reopen the decision with
    link evidence and a costed comparison to the control.
 3. Keep a single heap and object model. Pin every import, carry
@@ -1120,8 +1126,10 @@ cold and edit measurements with the same jobs and cache state at P4.
    Verify delegation, aggregate pressure, browser death, origin changes
    and teardown. Preserve the syscall filter and interpreter policy.
    Manganese still owns CDP, MV3, Tinyland and ALSA. Qualify those
-   through their consumers. No new shipping dependencies, permissions
-   or changes to the [requirements](native-requirements.md) are approved.
+   through their consumers. A second shipping runtime, executable
+   memory in a renderer, weaker confinement, further dependencies or
+   changes to the [requirements](native-requirements.md) would need
+   a new owner decision.
 
 ### Sequence
 
