@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use rustix::event::PollFlags;
 use web_protocol::{FromPage, ToPage};
 
+#[cfg(feature = "charged")]
+mod charged;
 #[cfg(feature = "live")]
 mod live;
 
@@ -29,7 +31,7 @@ struct Span {
 
 #[link(name = "lagom-web")]
 unsafe extern "C" {
-    fn rust_html_run_prescan_byte_stream_algorithm(input: Span, name: &mut *const u8, len: &mut usize) -> bool;
+    unsafe fn rust_html_run_prescan_byte_stream_algorithm(input: Span, name: &mut *const u8, len: &mut usize) -> bool;
 }
 
 fn prescan(bytes: &[u8]) -> Option<&'static [u8]> {
@@ -51,7 +53,10 @@ fn page() -> io::Result<()> {
     #[cfg(feature = "live")]
     let host = live::Host::initialize()?;
     let bytes = web_protocol::MAX_DOM.max(4 * web_protocol::MAX_PIXELS);
+    #[cfg(not(feature = "charged"))]
     child::restrict(sandbox::page_filter(), 12, bytes as u64)?;
+    #[cfg(feature = "charged")]
+    charged::restrict(bytes as u64)?;
     if !matches!(std::fs::File::open("/"), Err(e) if e.raw_os_error() == Some(libc::EPERM)) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -118,10 +123,14 @@ impl Browser {
 }
 
 fn run() -> ResultOf<()> {
+    #[cfg(feature = "charged")]
+    let leaf = charged::budget()?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let worker = child::Worker::spawn(child::Role::Page)?;
     let mut browser = Browser { worker, deadline, next_id: NonZeroU64::MIN };
     let result = browser.exercise();
+    #[cfg(feature = "charged")]
+    println!("Trial group peak so far: {} bytes", std::fs::read_to_string(leaf.join("memory.peak"))?.trim());
     if result.is_err() && Instant::now() >= deadline { return result; }
     if let Err(error) = smol::block_on(browser.worker.finish(deadline)) {
         if let Err(request) = result { eprintln!("page request: {request}"); }
@@ -133,8 +142,21 @@ fn run() -> ResultOf<()> {
 }
 
 fn main() -> ExitCode {
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--page") {
-        return if page().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    let mut arguments = std::env::args_os().skip(1);
+    if let Some(arg) = arguments.next() {
+        if arguments.next().is_some() {
+            eprintln!("engine-page: expected at most one argument");
+            return ExitCode::from(2);
+        }
+        if arg == "--page" {
+            return if page().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        }
+        if arg == "--help" || arg == "-h" {
+            println!("Usage: engine-page\nRun the trusted, local LibWeb protocol fixture. Ctrl-C stops the worker.");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("engine-page: unexpected argument. Try --help.");
+        return ExitCode::from(2);
     }
     shell_interrupt::run(|| match run() {
         Ok(()) => ExitCode::SUCCESS,

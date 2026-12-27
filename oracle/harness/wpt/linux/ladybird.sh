@@ -240,7 +240,8 @@ test "$#" = 1 && test -d "$1" || { echo 'expected one Alpine C++ target include 
 target_include=$1
 case "$targets" in
     js) set -- js test262-runner ;;
-    system) set -- LibWeb copy_fonts_resources_to_build ;;
+    system) set -- LibWeb copy_fonts_resources_to_build compositorservice \
+        cargo/build/x86_64-unknown-linux-musl/release/libcompositor_core.a ;;
     web) set -- test-web ;;
 esac
 release env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$target_include" cmake --build Build/release --target "$@" --parallel "$CPU_SLOT_COUNT"

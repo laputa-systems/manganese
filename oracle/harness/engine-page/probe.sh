@@ -2,14 +2,19 @@
 # Run from the Manganese root against the comparison build, without changing it.
 set -eu
 . oracle/harness/wpt/linux/jobs.sh
-case ${1:-} in
-    -h|--help)
+case "$#:${1:-}" in
+    1:-h|1:--help)
         echo 'Run with LADYBIRD_ROOT set to the comparison checkout and optionally'
         echo 'LIBWEB_PROBE_DIR set to the built facade directory. Linux x86-64 musl only.'
+        echo '--build-charged builds a separate fixture for a 384 MiB no-swap leaf.'
+        echo '--build-pixels enables frame requests on that fixture. Requires the pixels facade.'
         echo 'Ctrl-C terminates the active build or test group. Synchronous checks can delay cleanup.'
         echo 'Discard interrupted output. Remaining group members are killed after five seconds.'
         exit 0 ;;
-    '') ;;
+    0:) variant=live ;;
+    1:--build-charged|1:--build-pixels)
+        : "${LIBWEB_PROBE_DIR:?the charged fixture needs the live facade}"
+        variant=${1#--build-} ;;
     *) echo 'Unexpected argument. Try --help.' >&2; exit 2 ;;
 esac
 bird=${LADYBIRD_ROOT:?set LADYBIRD_ROOT to the absolute path of the built comparison pin}
@@ -59,17 +64,24 @@ jaq --from toml '.' Cargo.toml crates/manganese/Cargo.toml > "$out/inputs.json"
 jaq -s --to toml --arg root "$PWD" -f "$probe/manifest.jaq" "$out/inputs.json" > "$out/Cargo.toml"
 cp Cargo.lock "$out/Cargo.lock"
 target="$TMPDIR/engine-page/target"
+if [ "$variant" != live ]; then target="$TMPDIR/engine-page/charged"; fi
 set -- --offline --target-dir "$target" -j "${CPU_SLOT_COUNT:?run under cpu-slot}" \
     --manifest-path "$out/Cargo.toml" --bin engine-page
 paths=$lib
 if [ -n "${LIBWEB_PROBE_DIR:-}" ]; then
     case $LIBWEB_PROBE_DIR in /*) ;; *) echo 'LIBWEB_PROBE_DIR must be absolute' >&2; exit 2 ;; esac
-    test -f "$LIBWEB_PROBE_DIR/libweb-probe.so"
-    set -- "$@" --features live -- -L "native=$LIBWEB_PROBE_DIR"
+    library=libweb-probe.so
+    if [ "$variant" = pixels ]; then library=libweb-probe-pixels.so; fi
+    test -f "$LIBWEB_PROBE_DIR/$library" || { echo "Missing $LIBWEB_PROBE_DIR/$library" >&2; exit 1; }
+    set -- "$@" --features "$variant" -- -L "native=$LIBWEB_PROBE_DIR"
     paths="$LIBWEB_PROBE_DIR:$paths"
 else
     set -- "$@" --
 fi
 export RUSTC_WRAPPER=kache
 run_job cargo rustc "$@" -L "native=$lib" -C "link-arg=-Wl,-rpath,$paths"
-run_job timeout -k 2 25 "$target/debug/engine-page"
+if [ "$variant" != live ]; then
+    printf '%s\n' "$target/debug/engine-page"
+else
+    run_job timeout -k 2 25 "$target/debug/engine-page"
+fi

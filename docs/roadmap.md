@@ -10,11 +10,14 @@ This is the single plan for this repository: all current and future work, and th
   The [LibJS interpreter](../oracle/harness/engine-js/README.md) passed
   92983 of 93004 cases twice through Vanadium's grader. All 28349
   control passes survived. Keep the current browser usable and defer
-  broader JavaScript dispatch. The next decision depends on the
-  [confined page](../oracle/harness/engine-page/README.md) and the
-  remaining work to ship. No replacement engine has been selected.
+  broader JavaScript dispatch. The [embedded page](../oracle/harness/engine-page/README.md)
+  now receives sealed HTML, runs JavaScript, measures layout and
+  responds to trusted mouse input. It needs a different memory policy.
+  Try synchronous software replay next. Compare browser-mediated
+  requests, persistence, navigation, cancellation and a full ten-tab
+  capture before selecting an engine.
 
-- **H3 met the build limits.** Vanadium `38344ee` passed the same 28349 cases as `06771e6` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -27,7 +30,7 @@ This is the single plan for this repository: all current and future work, and th
   requirements and 356 observations. Both targets are installed in
   Vanadium. At `3affd3d` the [development contracts](https://github.com/laputa-systems/vanadium/blob/3affd3d079826ffd4dc787cce6aced72da12b0dc/conformance/web-contracts.tsv)
   protect 178 reference pairs on every landing. All passed. The
-  full canary at `f75a160` kept the same 178 of 177296 as `57dd52e`,
+  full canary at `cdb363f` kept the same 178 of 177296 as `f75a160`,
   including five CSS Box pairs gained since `8c4ab60`. No area
   passed all applicable cases. Across 30 equally weighted areas,
   the mean rose from 2.49% to 3.53%. The paint control passed. The script control
@@ -967,6 +970,23 @@ Keep the existing browser usable throughout. Experiments belong under
 | A. Upstream | The [pinned test-web build](../oracle/harness/wpt/README.md) runs the local pages on Threadripper's musl host. Its matching js and test262-runner built. The [LibJS comparison](../oracle/harness/engine-js/README.md) leaves 14 DataView cases with different expectations from the current draft and seven text import cases. Keep all 21 in the denominator. |
 | B. Reduced fork | The [packaging experiment](../oracle/harness/engine-closure/README.md) kept all 21 checks with 449872447 regular file bytes, down from 525242079. It removed eight helpers. Source reduction, helper shutdown and consumer behavior remain open. |
 | C. Embedded engine | Keep LibWeb, LibJS, LibGC and LibWasm together behind Vanadium's page protocol. Use Manganese for process launch, origin checks, network, storage, CDP and shutdown. Prove what can be embedded before committing to a fork. |
+
+The [C trial](../oracle/harness/engine-page/README.md) at Vanadium
+`406df7b` passed two live exchanges with the existing syscall filter.
+It used the system allocator and a hard 384 MiB no-swap charge limit
+for the entire group. LibGC reserves terabytes of virtual address
+space, so the normal 384 MiB address limit prevents new allocations.
+This applies to any build keeping this collector under that limit.
+The charge experiment leaves the production policy unchanged.
+
+The same paragraph retained its JavaScript identity, measured 47 px
+and reflected a Unicode edit. A click on its right edge missed. A
+second click inside hit the element and changed the text. Both events
+were trusted. The page acknowledged Stop. Rendering through the
+upstream software compositor produced two correct sample frames
+outside confinement. The confined Render request tried to create
+a thread and timed out. The test uses a single opaque origin and
+a test client. It does not exercise the browser's network or storage.
 
 The [direct HTML host](../oracle/harness/html-parser/README.md) runs
 the donor tree builder against live Vanadium nodes. The isolated

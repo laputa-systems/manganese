@@ -3,18 +3,22 @@ use std::ffi::{c_int, c_void};
 use std::io;
 use std::num::NonZeroU64;
 
-use web_protocol::{Failure, FromPage, Primitive, ToPage, Utf16};
+use web_protocol::{Failure, FromPage, MouseAction, MouseInput, Primitive, ToPage, Utf16};
 
 use super::{Browser, Reply, ResultOf, packet};
 
-#[link(name = "web-probe")]
+#[cfg_attr(feature = "pixels", link(name = "web-probe-pixels"))]
+#[cfg_attr(not(feature = "pixels"), link(name = "web-probe"))]
 unsafe extern "C" {
-    fn lb_initialize() -> c_int;
-    fn lb_open(html: *const u8, length: usize) -> *mut c_void;
-    fn lb_serialize(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
-    fn lb_eval(page: *mut c_void, source: *const u8, length: usize,
+    unsafe fn lb_initialize() -> c_int;
+    unsafe fn lb_open(html: *const u8, length: usize) -> *mut c_void;
+    unsafe fn lb_serialize(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
+    unsafe fn lb_eval(page: *mut c_void, source: *const u8, length: usize,
         output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
-    fn lb_close(page: *mut c_void);
+    unsafe fn lb_mouse(page: *mut c_void, x: f64, y: f64, action: u32, click_count: u32) -> c_int;
+    #[cfg(feature = "pixels")]
+    unsafe fn lb_render(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
+    unsafe fn lb_close(page: *mut c_void);
 }
 
 pub(super) struct Host {
@@ -73,6 +77,30 @@ impl Host {
                 let value = Primitive::String { bytes: result.len() as u32 };
                 Ok((FromPage::Evaluated { id, value }, Some(result)))
             }
+            (ToPage::Mouse { id, width: 800, height: 600, input }, None) => {
+                let (action, count) = match input.action() {
+                    MouseAction::Move => (0, 0),
+                    MouseAction::Press { click_count } => (1, click_count),
+                    MouseAction::Release { click_count } => (2, click_count),
+                };
+                // SAFETY: the active document is exclusively borrowed on the owning thread.
+                let status = unsafe { lb_mouse(self.page, input.x(), input.y(), action, count.into()) };
+                match status {
+                    0 => Ok((FromPage::MouseProcessed { id }, None)),
+                    1 | 2 => Err(Failure::Unsupported),
+                    _ => Err(Failure::Internal),
+                }
+            }
+            #[cfg(feature = "pixels")]
+            (ToPage::Render { id, width: 800, height: 600 }, None) => {
+                let mut rgba = vec![0; 800 * 600 * 4];
+                let mut written = 0;
+                // SAFETY: the open document and both writable outputs are exclusive.
+                let status = unsafe { lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written) };
+                check(status, written, rgba.len())?;
+                if written != rgba.len() { return Err(Failure::Internal); }
+                Ok((FromPage::Frame { id, width: 800, height: 600 }, Some(rgba)))
+            }
             (ToPage::Serialize { id }, None) => {
                 let dom = self.serialize()?;
                 Ok((FromPage::Serialized { id, bytes: dom.len() as u32 }, Some(dom)))
@@ -127,6 +155,42 @@ impl Browser {
         Ok(())
     }
 
+    fn check_mouse(&mut self) -> ResultOf<()> {
+        self.evaluate(concat!(
+            "item.style.cssText='margin:0;position:absolute;left:40px;top:30px;width:80px;height:50px';",
+            "let clicks=[]; document.addEventListener('click',e=>{",
+            "clicks.push([e.isTrusted,e.target===item,e.clientX,e.clientY].join(':'));",
+            "if(e.target===item)item.textContent='clicked';}); 'ready'"), "ready")?;
+        for x in [120.0, 50.0] {
+            for action in [MouseAction::Move, MouseAction::Press { click_count: 1 }, MouseAction::Release { click_count: 1 }] {
+                let input = MouseInput::new(x, 40.0, action)?;
+                let request = ToPage::Mouse { id: self.next_id, width: 800, height: 600, input };
+                let result = self.exchange(request, None)?;
+                if !matches!(result, (FromPage::MouseProcessed { .. }, None)) {
+                    return Err(format!("unexpected Mouse reply {:?}", result.0).into());
+                }
+            }
+        }
+        self.evaluate("clicks.join('|')+'|'+item.textContent", "true:false:120:40|true:true:50:40|clicked")
+    }
+
+    #[cfg(feature = "pixels")]
+    fn check_frame(&mut self, color: &str, expected: [u8; 4]) -> ResultOf<()> {
+        self.evaluate(&format!("item.style.backgroundColor='{color}'; 'paint'"), "paint")?;
+        let request = ToPage::Render { id: self.next_id, width: 800, height: 600 };
+        let reply = self.exchange(request, None)?;
+        let (FromPage::Frame { .. }, Some(rgba)) = reply else {
+            return Err(format!("unexpected Render reply {:?}", reply.0).into());
+        };
+        for (x, y, value) in [(48, 72, expected), (121, 72, [255; 4])] {
+            let index = (y * 800 + x) * 4;
+            let pixel = &rgba[index..index + 4];
+            if pixel != value { return Err(format!("at ({x},{y}) expected {value:?}, got {pixel:?}").into()); }
+        }
+        println!("Frame: {} bytes, foreground {expected:?} on white", rgba.len());
+        Ok(())
+    }
+
     pub(super) fn check_document(&mut self, result: Reply) -> ResultOf<()> {
         let (FromPage::Loaded { .. }, Some(dom)) = result else { return Err(format!("unexpected Commit reply {:?}", result.0).into()); };
         if !std::str::from_utf8(&dom)?.contains("<p>first</p>") { return Err("missing initial paragraph".into()); }
@@ -141,6 +205,12 @@ impl Browser {
         let text = std::str::from_utf8(&dom)?;
         if !text.contains(">λ🪶</p>") { return Err("lost DOM mutation".into()); }
         println!("Serialize: {text}");
+        self.check_mouse()?;
+        #[cfg(feature = "pixels")]
+        {
+            self.check_frame("#c8280a", [200, 40, 10, 255])?;
+            self.check_frame("#05acde", [5, 172, 222, 255])?;
+        }
         Ok(())
     }
 }

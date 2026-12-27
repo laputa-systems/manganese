@@ -1,5 +1,5 @@
 .[0].workspace.dependencies as $v | .[1].dependencies as $d |
-{package:{name:"engine-page",version:"0.0.0",edition:"2024",publish:false},workspace:{},features:{live:[]},
+{package:{name:"engine-page",version:"0.0.0",edition:"2024",publish:false},workspace:{},features:{live:[],charged:["live"],pixels:["charged"]},
  bin:[{name:"engine-page",path:($root + "/oracle/harness/engine-page/main.rs")}],
  dependencies:{libc:$d.libc, rustix:$d.rustix, sandbox:{path:($root + "/crates/sandbox")},
    smol:($d.smol | .path = ($root + "/vendor/smolith/crates/smol")),

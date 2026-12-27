@@ -18,8 +18,8 @@ agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- \
 For the live document experiment, also set `LIBWEB_PROBE_DIR` to the
 absolute directory containing Vanadium's experimental `libweb-probe.so`
 built against that same checkout.
-The [facade and build instructions](https://github.com/laputa-systems/vanadium/tree/9346fb1a5bcb19a4127c4a9bcf888fc783dcd6d5/tools/libweb-probe)
-are pinned to Vanadium `9346fb1`. Run the same command. Library paths are
+The [facade and build instructions](https://github.com/laputa-systems/vanadium/tree/406df7b02e3668b721797e191c7c78e04a46731e/tools/libweb-probe)
+are pinned to Vanadium `406df7b`. Run the same command. Library paths are
 trusted operator inputs and follow symlinks. The loader uses the embedded
 search paths because the page launch clears the environment. The script
 creates a private disposable Cargo package under TMPDIR, imports only
@@ -75,43 +75,105 @@ without a page. The next operation needs a rooted document.
   facade owns those lifetimes. The Rust control never fabricates a cell
   pointer or calls a mangled C++ function.
 
-## Confined run at the comparison pin
+## Results with the normal page limit
 
-With the allocator-enabled upstream build and Vanadium web-protocol
-`f75a160e682b15d15a51d3e9b5b251d8bd3b931f`, the direct control exits 0.
-The facade build exits 1 on a **Commit timeout**. The 15-second budget
-starts before the worker launches and includes empty engine initialization,
-confinement, requests and shutdown. The driver has a 25-second outer
-timeout. The existing process group helper terminates the build or run on
-interruption. A blocked synchronous tool can delay cleanup.
+The direct Rust control returned Failed(Unsupported) and acknowledged
+Stop. The live facade did not send Loaded in either ordinary build.
+The worker installed the TSYNC filter before reading a 25-byte packet,
+checking the attachment seals (0x2f) and reading 67 bytes.
 
-To inspect the live binary immediately after the facade run, use the
-same checkout and admission limits. The trace omits random byte contents.
+* With Ladybird's allocator, the first trace showed a rejected 256-byte
+  getrandom followed by failed attempts to signal SIGABRT. This matches
+  the refill in LibAllocator's `src/heap/cache.rs` and the abort in
+  `src/heap/os.rs`. The trace does not identify the call site. The
+  parent timed out and reaped the page.
+* With the system allocator, an anonymous 8 KiB mapping failed with
+  ENOMEM during Commit and the worker exited on SIGILL. An earlier
+  build failed on a 4 KiB allocation. At the earlier stop, the page
+  reported 4380308540 KiB VmSize, 66112 KiB VmRSS and 7292 KiB RssAnon.
+  The ceiling is 384 MiB of virtual address space. It also applies to
+  new allocations after initialization has already exceeded it.
+
+At this pin, `Libraries/LibGC/PrimitiveStorage.h` and
+`PrimitiveStorage.cpp` reserve a 4 TiB range by default. Even the
+smallest supported 16 GiB range has 32 GiB of guards. These reservations
+consume address space. The resident memory observations are much smaller.
+
+## Separate charge limit experiment
+
+Use a separate clean build directory. The system allocator build targets
+LibWeb, fonts and the two upstream compositor archives. Use the same
+Vanadium checkout as above. Keep the generated probe libraries and their
+absolute paths alive for the duration of the tests.
 
 ```sh
-agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 3 -- \
-    strace -qq -f -s 0 -e signal=none \
-    -e trace=seccomp,recvmsg,pread64,fcntl,getrandom,tkill,sendmsg,kill,wait4 \
-    -o "$TMPDIR/engine-page.trace" "$TMPDIR/engine-page/target/debug/engine-page"
+export TMPDIR="$PWD/.work/tmp"
+export LADYBIRD_ROOT="$TMPDIR/ladybird-system-1f8ec02"
+agent-admit --memory-max 9G --wait 30m -- cpu-slot run --cpus 6 -- \
+    sh oracle/harness/wpt/linux/ladybird.sh --system-allocator
+export VANADIUM="$(cd ../vanadium && pwd -P)"
+(
+    cd "$VANADIUM"
+    export TMPDIR="$PWD/.work/tmp/system"
+    mkdir -p "$TMPDIR"
+    agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
+        tools/libweb-probe/build.sh "$LADYBIRD_ROOT"
+)
+export LIBWEB_PROBE_DIR="$VANADIUM/.work/tmp/system/libweb-probe"
+agent-admit --memory-max 1G --wait 30m -- cpu-slot run --cpus 2 -- \
+    sh oracle/harness/engine-page/probe.sh --build-charged
+agent-admit --memory-max 384M --pids-max 32 --wait 30m -- cpu-slot run --cpus 1 -- \
+    timeout -k 2 25 "$TMPDIR/engine-page/charged/debug/engine-page"
 ```
 
-The trace shows the worker installing the TSYNC filter, receiving a
-25-byte packet, verifying seals 0x2f and reading 67 bytes. A debug
-descriptor check (F_GETFD) gets EPERM. A 256-byte getrandom call then
-gets EPERM immediately before two failed SIGABRT attempts. The parent
-kills and reaps the worker at the deadline. LibAllocator's
-`src/heap/cache.rs` refills a 256-byte random buffer and
-`src/heap/os.rs` aborts on this exact denial. This matches the
-trace, though the trace does not identify the calling stack.
-The filter and resource limits remain unchanged.
+The parent and worker both check the agent-admit leaf and require
+`memory.max` at most 384 MiB and `memory.swap.max` zero. A 512 MiB
+trial failed before launch. The worker sets its virtual ceiling to
+the measured startup size plus 384 MiB, subject to inherited limits.
+It keeps the page filter, no-new-privileges, thread synchronization,
+file limits and non-dumpable state. This test changes the resource
+contract. It does not qualify a production memory policy. The group
+peak includes the driver and any tracing and excludes shared pages
+already charged elsewhere. It is unsuitable for comparing tab costs.
 
-No Loaded reply was received. The live evaluation, layout checks and
-successful facade shutdown remain unverified in this sandbox. These
-scripts use only string completions and well-formed Unicode. No origin
-or identity setup, event loop for timers, input, storage, requests,
-CDP, compositor or pixel capture is provided. The driver sends only
-Commit, Evaluate, Serialize and Stop. The comparison does not establish
-the rest of the browser protocol or consumer workload.
+The empty page resolves built-in styles, fonts, document bindings and
+the initial interaction counter before receiving HTML. Initializing
+the random generator alone still led to a denied process ID check and
+a new entropy request on first input. A later reseed, a new interface
+or a different font can still require host services. The dynamic musl
+write path requested pwritev2, which the page filter denied. The shared
+transport now writes to its newly created memfd with pwrite64.
+
+Two runs returned Loaded with 108 bytes, preserved JavaScript identity
+and measured a 47 px paragraph. The next serialization contained
+`λ🪶`. The same page received move, press and release messages for a
+miss at (120,40) and a hit at (50,40). Both clicks were trusted.
+The final evaluation returned `true:false:120:40|true:true:50:40|clicked`.
+Stop was acknowledged and the worker exited successfully. The untraced
+group peak at the last reply was 21270528 bytes in one run.
+
+## Paint and remaining gaps
+
+Build the facade with the extra argument `--pixels`. Repeat the host
+build with `--build-pixels` in place of `--build-charged` and run the
+same charged binary. The most recent build replaces that test binary.
+Two upstream software frames matched the expected RGBA samples outside
+the page filter. Inside the worker, the click checks passed but Render
+attempted a thread clone, received EPERM and timed out. To trace these
+calls, insert the following arguments before the binary in the final
+command. A 15-second internal deadline covers setup through teardown.
+
+```sh
+strace -qq -f -s 0 -e signal=none \
+    -e trace=seccomp,recvmsg,sendmsg,open,openat,getrandom,memfd_create,clone,clone3,socketpair,tkill \
+    -o "$TMPDIR/engine-page.trace"
+```
+
+The facade retains an opaque about:blank origin and a test page client.
+This probe uses string completions and well-formed Unicode. It has no
+origin installation, page identity, timers, persistence, asynchronous
+network callbacks, CDP sessions or Shadowdriver capture. These need
+separate integration checks.
 
 The [pinned upstream license](https://github.com/LadybirdBrowser/ladybird/blob/1f8ec02e2e85d75e49e53f60400306f667f28ce9/LICENSE)
 is BSD-2-Clause. Keep Ladybird's notices, the facade's license file and
