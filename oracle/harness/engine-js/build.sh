@@ -20,7 +20,9 @@ web="$build/cargo/libweb_bindings_rust"
 deps="$web/x86_64-unknown-linux-musl/release/deps"
 inputs=$("$root/Build/ninja/usr/lib/ninja-build/bin/ninja" -C "$build" -t inputs test-web)
 library() {
-    relative=$(printf '%s\n' "$inputs" | rg "^cargo/libweb_bindings_rust/x86_64-unknown-linux-musl/release/deps/lib$1-[0-9a-f]+\\.rlib$")
+    relative=$(printf '%s\n' "$inputs" | awk -v name="$1" '
+        $0 ~ ("^cargo/libweb_bindings_rust/x86_64-unknown-linux-musl/release/deps/lib" name "-[0-9a-f]+[.]rlib$") {print}
+    ')
     test -f "$build/$relative" || { echo "expected one $1 library from test-web" >&2; return 1; }
     printf '%s\n' "$build/$relative"
 }

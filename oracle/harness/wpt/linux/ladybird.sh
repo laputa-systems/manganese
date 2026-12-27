@@ -266,7 +266,10 @@ case "$targets" in
     web|reduced) set -- test-web ;;
 esac
 release env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$target_include" cmake --build Build/release --target "$@" --parallel "$CPU_SLOT_COUNT"
-rg -Fxq "ENABLE_JS_JIT:BOOL=$jit" Build/release/CMakeCache.txt
+rg -Fxq "ENABLE_JS_JIT:BOOL=$jit" Build/release/CMakeCache.txt || {
+    echo "expected ENABLE_JS_JIT=$jit in Build/release/CMakeCache.txt" >&2
+    exit 1
+}
 changes=$(git status --porcelain)
 test -z "$changes" || { echo 'the build changed the Ladybird sources' >&2; exit 1; }
 if [ "$targets" = system ]; then
