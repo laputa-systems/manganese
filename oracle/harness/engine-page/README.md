@@ -172,7 +172,7 @@ strace -qq -f -s 0 -e signal=none \
 ## Local recording, playback and HTTP replies
 
 Use the system allocator build above. Use Vanadium
-[`c3bca06`](https://github.com/laputa-systems/vanadium/tree/c3bca0641005f9e9c9c0cbc7f8738bc660056287/tools/libweb-probe)
+[`d71cce3`](https://github.com/laputa-systems/vanadium/tree/d71cce346c8ed527b9a98be01bd05540ce745509/tools/libweb-probe)
 for these commands. Keep all paths free of spaces. GNU patch and bubblewrap
 with writable overlays are required. The build uses a temporary copy of
 the touched files. It leaves the upstream source and build untouched.

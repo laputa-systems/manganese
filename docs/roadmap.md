@@ -6,11 +6,14 @@ This is the single plan for this repository: all current and future work, and th
 
 - **[Native engine](#campaign-native-engine), 2026-12-27.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
-- **[E1 engine selection](#engine-selection) is in progress, before H4.**
+- **[E1 selected C](#engine-selection) for integration on 2026-12-27.**
+  Keep Manganese's host. Bring up LibWeb, LibJS, LibGC and LibWasm
+  together as Vanadium's candidate. The static browser remains the
+  control. Keep the independent builtin pilot parked.
   The [LibJS interpreter](../oracle/harness/engine-js/README.md) passed
   92983 of 93004 cases twice through Vanadium's grader and again
-  with the JS JIT compiled out. All 28349 control passes survived. Keep the current browser usable and defer
-  broader JavaScript dispatch. The [embedded page](../oracle/harness/engine-page/README.md)
+  with the JS JIT compiled out. All 28349 control passes survived.
+  This was a shell comparison. The [embedded page](../oracle/harness/engine-page/README.md)
   now navigates through the browser, responds to a trusted click,
   makes an asynchronous request and returns new pixels through CDP.
   Two runs matched 19 of 19 local pages. Both browsers canceled a
@@ -23,9 +26,10 @@ This is the single plan for this repository: all current and future work, and th
   renderer and the renderer pool. In a [sample](../oracle/harness/engine-page/README.md#paired-web-sample)
   spanning 30 web areas the embedded browser passed 113 of 134
   required scripted cases and met seven of twelve CSS relations.
-  Compare the remaining work to ship before selecting an engine.
+  Next, [C1](#bringing-the-engine-into-the-browser) starts with
+  the static interpreter and a link map of native dependencies.
 
-- **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before H4. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
+- **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor needs its own collector review. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 
 - **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
   compares two fresh Hydrogen profiles against a pinned report. The
@@ -970,17 +974,17 @@ of code we wrote earns a candidate credit. Start with [Ladybird at the
 comparison pin](../oracle/harness/wpt/ladybird.rev). Prefer adapting a
 working subsystem with its tests to implementing the algorithms again.
 
-Run one bounded comparison before H4. The next integration to try is
-**C**. Use A as its upstream baseline and B to find what can be removed.
-Keep the existing browser usable throughout. Experiments belong under
-`oracle/` until the selected engine meets the page boundary.
+**2026-12-27. Pursue C, the embedded engine.** It ran a complete
+consumer journey with Manganese in charge of the browser. Keep the
+production browser and its pin intact while proving the shipping form.
+Keep experiments under `oracle/` and in Vanadium's test tools.
 
 | Build | What to demonstrate |
 |---|---|
 | Control | Manganese `3db923bc` with Vanadium `5db8c4a1`. The static release is 31929432 bytes. Debug and release each passed 165 browser tests. The release passed 17 of 19 local pages and the ten-tab crawler. |
 | A. Upstream | The [pinned test-web build](../oracle/harness/wpt/README.md) runs the local pages on Threadripper's musl host. Its matching js and test262-runner built. The [LibJS comparison](../oracle/harness/engine-js/README.md) leaves 14 DataView cases with different expectations from the current draft and seven text import cases. Keep all 21 in the denominator. |
 | B. Reduced fork | The [packaging experiment](../oracle/harness/engine-closure/README.md) kept all 21 checks with 449872447 regular file bytes, down from 525242079. It removed eight helpers. Direct launch without the zygote closed all 60 traced tasks in two runs. Building without the JS JIT kept all 21 checks and the same test262 result. It reduced the packaged test runtime by 3154144 bytes to 446718303. The Wasm JIT and five services remain. Browser integration is untested on this build. |
-| C. Embedded engine | Keep LibWeb, LibJS, LibGC and LibWasm together behind Vanadium's page protocol. Use Manganese for process launch, origin checks, network, storage, CDP and shutdown. Prove what can be embedded before committing to a fork. |
+| C. Embedded engine | Keep LibWeb, LibJS, LibGC and LibWasm together behind Vanadium's page protocol. Use Manganese for process launch, origin checks, network, storage, CDP and shutdown. The embedded build passed the ten-tab journey, including a profile restart. |
 
 The [C trial](../oracle/harness/engine-page/README.md) at Vanadium
 `406df7b` passed two live exchanges with the existing syscall filter.
@@ -1069,43 +1073,52 @@ and lost one connection. The control met one relation and reported
 the remaining 29 samples unsupported. This exercises CDP. It grants
 no new protected passes or completed areas.
 
-Compare the cost of replacing the remaining upstream services and dependencies.
-Record the first missing operation on each path. A screenshot from a
-second browser, an upstream JS shell score or a helper with direct
-network access cannot establish that the page boundary works.
+#### Remaining work to ship
 
-Use the same pinned inputs for all builds that can run them. Report
-admitted test262 case IDs and modes, WPT results by capability, local
-page results and consumer journeys separately. Record unsupported,
-unrun, failed, timed out and crashed cases. Compare cold and edit build
-costs, shipped bytes including libraries and resources, and memory and
-process counts on the same tab and frame workloads. Record build mode,
-CPU allocation and host load. Reserve performance acceptance for P4.
+| Path | What remains | Decision |
+|---|---|---|
+| Control | Close 64655 unsupported JS cases and the gaps in the web sample. Integrate donor components across different heaps and DOMs. | Keep as fallback. It already meets the static Rust build and host boundaries. The [direct HTML host](../oracle/harness/html-parser/README.md) is a starting point if individual ports become cheaper. |
+| A and B | The upstream and reduced builds have no result on the Manganese crawler. A fork must replace or qualify its five remaining services, resource access, browser and extension interfaces, as well as reduce the engine itself. | Keep A as a reference. Reopen B only if a required feature depends on a browser service that costs more to reproduce across the page protocol than to adapt in the fork. |
+| C | Remove native dependencies, qualify one confined page role, finish the bridge to browser services and review the collector. It already preserves cross-component relationships through the real client journey. | Best estimate of the least work. Recheck against the control after static linkage and the first native replacements. |
 
-Choose by **remaining work to ship**. For each gap, name the component
-to retain, remove or replace, the evidence for that estimate, and the
-test that would close it. Include ongoing upstream merges, redistribution
-terms, Tinyland, ALSA, extension support, isolation and [shipping
-form](#shipping-form). Distinguish a measured blocker from an untried
-configuration.
+Native dependencies are the biggest uncertainty. In the system
+allocator build, the union of Ninja inputs for `LibWeb`,
+`compositorservice` and `cargo/build/x86_64-unknown-linux-musl/release/libcompositor_core.a`
+includes 961 C++ objects. Of these, 405 are in LibWeb and 147 in
+LibWebCommon. This includes build inputs that may never reach the
+executable. Inspect the link map before assigning ports. A warm Rust
+worker rebuild took 2.75 seconds on two CPUs. Rebuilding the modified
+donor bindings and collector took about eight minutes on four CPUs.
+These shared-host observations do not compare clean builds. Repeat
+cold and edit measurements with the same jobs and cache state at P4.
 
-- Prefer C if the integrated engine survives the host boundary and
-  needs less work to ship than either alternative.
-- Prefer B if the integration depends on Ladybird's browser services
-  and keeping them costs less than rebuilding those relationships.
-- Keep the control and transplant qualified components if both paths
-  lose their advantage under the product constraints. For HTML, compare
-  a tree builder writing directly to live nodes. The copying adapter
-  does not establish that cost.
+#### Bringing the engine into the browser
 
-Record the decision and the rejected alternatives here and in
-[Vanadium's roadmap](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#engine-selection).
-Pin every import, retain applicable notices and tests, and document local
-changes. Recheck with independent implementations when sharing code with
-Ladybird. The experiment does not authorize a second shipping runtime,
-a weaker sandbox, executable mappings, extra native dependencies in the
-product or a change to the [requirements](native-requirements.md). Bring
-any necessary change to the owner before adopting it.
+1. **C1, static interpreter.** Use the [same grader](../oracle/harness/engine-js/README.md)
+   with a static x86-64 musl PIE. Inventory retained code and data,
+   missing symbols and redistribution terms. Check every admitted ID,
+   mode and phase against the shell control. Track the 21 failures.
+2. **C1, static page.** Link the same runtime into a page role and
+   embed its resources. Test without a loader, shared libraries, data
+   directory or extra helper. Repeat real input, cancellation, storage,
+   the ten-tab crawler, sealed frames and the two independent pressure
+   tests. Treat a static link containing C++ as experimental. Replace
+   retained native code outside the video exception before product use.
+   If that amounts to recreating the engine, reopen the decision with
+   link evidence and a costed comparison to the control.
+3. Keep a single heap and object model. Pin every import, carry
+   notices and tests, review local changes and rehearse an upstream
+   update. Review the selected collector, FFI and host interfaces
+   independently before dispatching implementation units. Keep the
+   [Vanadium plan](https://github.com/laputa-systems/vanadium/blob/d71cce346c8ed527b9a98be01bd05540ce745509/docs/roadmap.md#engine-selection)
+   synchronized. No protected pass transfers from a shell to a page.
+   Use independent browsers and standards to check shared donor code.
+4. For P1, budget address growth separately from resident charges.
+   Verify delegation, aggregate pressure, browser death, origin changes
+   and teardown. Preserve the syscall filter and interpreter policy.
+   Manganese still owns CDP, MV3, Tinyland and ALSA. Qualify those
+   through their consumers. No new shipping dependencies, permissions
+   or changes to the [requirements](native-requirements.md) are approved.
 
 ### Sequence
 
@@ -1117,21 +1130,22 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | H2 | Architecture contract for the whole engine, reviewed by a second strong agent | Accepted 2026-12-26 |
 | S1 | [Version 4 draft](native-requirements.md), sign-in evidence, client trace on Hydrogen and revised requirement map | Done 2026-12-26. Owner review at O1 |
 | H3 | The engine's core runs scripts and test262's helper files, within the build limits | Core gate met 2026-12-26. See Status for helper limits |
-| E1 | [Choose the engine](#engine-selection) from compiled comparisons and the cost to ship | H3 and a working page. In progress |
-| H4 | A pilot of four worker lanes on 12 builtin units for the current runtime | E1 and independent heap review. Revisit the unit plan if the runtime changes |
-| H5, H6 | All admitted test262 cases and mjsunit; then Intl and Wasm | H4 |
+| E1 | [Choose the engine](#engine-selection) from compiled comparisons and the cost to ship | C selected 2026-12-27 |
+| C1 | [Static interpreter and page](#bringing-the-engine-into-the-browser) with a measured plan to meet the shipping contract | E1 |
+| H4 | A pilot of four worker lanes on 12 builtin units for the independent runtime | Parked. Requires returning to the control and its independent heap review |
+| H5, H6 | All admitted test262 cases and mjsunit, then Intl and Wasm | C1 and independent review of the candidate collector and host interface, or H4 if returning to the control |
 | W1 | Pinned WPT comparison, feature contracts and the full canary. The page shell returns DOM, layout and pixels. Keep the area ownership table and the regression list with the engine | S1's draft. First protected pairs 2026-12-26. Script control and area coverage open |
 | D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1. First page done 2026-12-26 |
 | P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page. Static page process runs 2026-12-26 |
 | P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 |
 | P3 | Desktop: window, browser interface, input, sound and video, downloads, profile. Tested under Tinyland's headless mode | P1 |
 | P4 | Speed and memory on signed-out and recorded journeys, against Hydrogen and Ladybird. A recommendation on whether a compiler is needed, with the measurements | P2, P3 |
-| R1 | Every completion suite passes on one frozen build in its [shipping form](#shipping-form), except what needs O1. An independent security review of the sandbox, the protocol and `js-heap` | P4 |
+| R1 | Every completion suite passes on one frozen build in its [shipping form](#shipping-form), except what needs O1. An independent security review of the sandbox, the protocol and the shipping collector | P4 |
 | B1 | [Passkeys](#passkeys): Bluetooth, the phone protocol and USB keys, tested without devices as far as possible | R1 |
 | **O1** | **With the owner:** sign-in journeys, a phone and a USB key, the desktop by eye and ear, requirements version 4, and the compiler question | B1 |
 | R2 | Laputa ships it: its browser proof, kernel options and packages change, and Hydrogen stays installable. The owner approves the release | O1 |
 
-W1, the page protocol and P1 consumer checks continue during E1. Keep the accepted H2 boundaries in the control. If E1 selects a different runtime, update the implementation plan and review the new heap and interfaces before dispatching workers.
+W1, the page protocol and P1 consumer checks continue during C1. Keep the accepted H2 boundaries and regression ledgers in the control.
 
 H3 to H6 are described in the engine's roadmap, the build loop and the pilot's pass mark too. The later steps are a first division, made on 2026-12-26. Split them into units when their turn comes.
 
