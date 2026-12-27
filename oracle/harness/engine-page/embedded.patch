@@ -45,11 +45,13 @@
 -    python3 -B oracle/harness/font-match/assets.py
 -    : >"$FONT_MATCH_ASSETS/.complete"
 -fi
-@@ -23,7 +18,8 @@
+@@ -23,7 +18,10 @@
      native-test) exec cargo test --locked --offline --target "$triple" -p manganese -p sandbox -p devtools-endpoint ;;
      *) exit 2 ;;
  esac
 -cargo build --locked --offline --target "$triple" -p manganese "$@"
++unshare -Urn cargo test --locked --offline --release --target "$triple" -p manganese --features embedded \
++    --bin manganese -- page::
 +cargo rustc --locked --offline --target "$triple" -p manganese --features embedded "$@" -- \
 +    -C "link-arg=-Wl,@$PAGE_LINK" -C "link-arg=-Wl,-Map=$PAGE_MAP"
  binary="$CARGO_TARGET_DIR/$triple/$mode/manganese"

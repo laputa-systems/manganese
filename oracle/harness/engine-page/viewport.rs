@@ -26,12 +26,28 @@ struct Bounds {
 
 type EmitRect = unsafe extern "C" fn(*mut c_void, f64, f64, f64, f64) -> bool;
 
+/// # Safety
+/// The context must point to a live, aligned Vec<Rect> exclusively
+/// borrowed for the duration of this synchronous callback.
 unsafe extern "C" fn push_rect(context: *mut c_void, x: f64, y: f64, width: f64, height: f64) -> bool {
     // SAFETY: lb_fragments receives the vector exclusively and calls back synchronously.
     let rects = unsafe { &mut *context.cast::<Vec<Rect>>() };
     if rects.len() == web_protocol::MAX_RECTS || rects.try_reserve(1).is_err() { return false; }
     rects.push(Rect { x, y, width, height });
     true
+}
+
+fn quads(id: std::num::NonZeroU64, status: c_int, rects: &[Rect]) -> Result<Reply, Failure> {
+    check(status, 0, 0)?;
+    let data = encode_rects(rects).map_err(|_| Failure::Limit)?;
+    let bytes = data.len() as u32;
+    Ok((FromPage::ContentQuads { id, bytes }, Some(data)))
+}
+
+fn viewport_reply(request: &ToPage, metrics: ViewportMetrics) -> Result<Reply, Failure> {
+    let reply = FromPage::Viewport { id: request.id(), metrics };
+    reply.validate_reply(request).map_err(|_| Failure::Internal)?;
+    Ok((reply, None))
 }
 
 unsafe extern "C" {
@@ -91,10 +107,8 @@ impl Host {
                 let mut rects = Vec::<Rect>::new();
                 let context = std::ptr::from_mut(&mut rects).cast();
                 // SAFETY: the document and vector are exclusively borrowed until the final fragment.
-                check(unsafe { lb_fragments(self.page, node, context, push_rect) }, 0, 0)?;
-                let data = encode_rects(&rects).map_err(|_| Failure::Limit)?;
-                let bytes = data.len() as u32;
-                return Ok((FromPage::ContentQuads { id, bytes }, Some(data)));
+                let status = unsafe { lb_fragments(self.page, node, context, push_rect) };
+                return quads(id, status, &rects);
             }
             ToPage::Wheel { width, height, input, .. } => {
                 self.viewport(width, height)?;
@@ -120,9 +134,7 @@ impl Host {
             }
             _ => return Err(Failure::Unsupported),
         };
-        let reply = FromPage::Viewport { id, metrics };
-        reply.validate_reply(&request).map_err(|_| Failure::Unsupported)?;
-        Ok((reply, None))
+        viewport_reply(&request, metrics)
     }
 
     pub(super) fn viewport(&mut self, width: u32, height: u32) -> Result<ViewportMetrics, Failure> {
@@ -161,5 +173,39 @@ pub(super) fn gutters(frame: &mut [u8], width: u32, height: u32, m: ViewportMetr
                 frame[index..index + 4].copy_from_slice(&[shade, shade, shade, 255]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn last_fragment_and_refusal() {
+        let mut rects = vec![Rect { x: 1., y: 2., width: 3., height: 4. }; web_protocol::MAX_RECTS - 1];
+        let mut emit = || {
+            let ctx = std::ptr::from_mut(&mut rects).cast();
+            // SAFETY: the local vector is exclusively borrowed and outlives the callback.
+            unsafe { push_rect(ctx, 5., 6., 7., 8.) }
+        };
+        assert!(emit());
+        assert!(!emit());
+        assert_eq!(rects.len(), web_protocol::MAX_RECTS);
+        let id = NonZeroU64::MIN;
+        assert!(matches!(quads(id, 3, &rects), Err(Failure::Limit)));
+        let (_, Some(data)) = quads(id, 0, &rects).unwrap() else { panic!("missing quads"); };
+        assert_eq!(web_protocol::decode_rects(&data).unwrap(), rects);
+    }
+
+    #[test]
+    fn viewport_must_match_the_requested_scroll() {
+        let request = ToPage::Scroll { id: NonZeroU64::MIN, width: 800, height: 600, x: 0, y: 500 };
+        let mut metrics = ViewportMetrics {
+            client_width: 785, client_height: 600, content_width: 785, content_height: 900, x: 0, y: 300,
+        };
+        assert!(viewport_reply(&request, metrics).is_ok());
+        metrics.y = 299;
+        assert!(matches!(viewport_reply(&request, metrics), Err(Failure::Internal)));
     }
 }

@@ -99,8 +99,9 @@ def application(answer: str) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]]
                 content, body = 'text/html', b"<!doctype html><script>trace += 'I'</script>"
             elif self.path == '/geometry':
                 content = 'text/html'
-                body = b"""<!doctype html><style>body{margin:0;width:60px;height:1800px;font:20px/30px sans-serif}</style>
-                    <span id=words>one two three four</span>"""
+                body = b"""<!doctype html><style>body{margin:0;width:60px;height:1800px;font:20px/30px sans-serif}
+                    #anchor{position:absolute;left:11px;top:300px;width:35px;height:27px}</style>
+                    <span id=words>one two three four</span><div id=anchor></div>"""
             elif self.path == '/frame':
                 content, body = 'text/html', b"<!doctype html><iframe srcdoc='example'></iframe>"
             elif self.path == '/background':
@@ -387,7 +388,10 @@ def silent_abort(client: capture.Cdp) -> None:
                 setTimeout(() => {
                     const next = new XMLHttpRequest();
                     next.open('GET', '/stock?item=coffee');
-                    next.onload = () => resumed = next.status + ':' + next.responseText;
+                    next.onload = () => {
+                        resumed = next.status + ':' + next.responseText;
+                        fetch('/callback');
+                    };
                     next.send();
                 }, 60);
             };
@@ -409,6 +413,8 @@ def silent_abort(client: capture.Cdp) -> None:
         if (not retry.get('requestId') or retry['requestId'] == sent['requestId']
                 or done.get('requestId') != retry['requestId']):
             raise ValueError(f'invalid transfer after abort {retry!r} {done!r}')
+        if requests.get(timeout=5)[0] != '/callback':
+            raise ValueError('expected the replacement XHR callback')
         observed = text(client, page, "item.textContent + '|' + resumed")
         if observed != 'aborted|200:reserved':
             raise ValueError(f'late response survived or next request failed {observed!r}')
@@ -473,6 +479,14 @@ def orders(browser: Path) -> None:
             if requests.get(timeout=5)[0] != '/order' or text(client, page, probe) != 'No saved order':
                 raise ValueError('expected a fresh order')
             before = screenshot(client, page)
+            text(client, page, """
+                new MutationObserver((changes, observer) => {
+                    if (summary.className !== 'ready') return;
+                    observer.disconnect();
+                    fetch('/callback');
+                }).observe(summary, {attributes:true, attributeFilter:['class']});
+                'watching'
+            """)
             client.send('Network.enable', session=page)
             click_order(client, page)
             received = {requests.get(timeout=5)[0] for _ in paths}
@@ -496,6 +510,8 @@ def orders(browser: Path) -> None:
             completed = {client.wait_event('Network.loadingFinished', session=page, timeout=5)['requestId'] for _ in paths}
             if completed != {pickup['requestId']} | {v for k, v in sent.items() if k != root + '/api/promotions'}:
                 raise ValueError(f'wrong completed transfers {completed!r}')
+            if requests.get(timeout=5)[0] != '/callback':
+                raise ValueError('expected the order observer after rendering the receipt')
             observed = text(client, page, probe)
             after = screenshot(client, page)
             if observed != expected or before == after:
@@ -695,10 +711,21 @@ def geometry(client: capture.Cdp) -> None:
                 raise ValueError(f'wrong fragments {actual!r} {content!r} {expected!r}')
             return actual
 
+        anchor = client.send('DOM.querySelector', {'nodeId': root, 'selector': '#anchor'}, session=page)['nodeId']
+
+        def check_anchor(top: int) -> None:
+            actual = client.send('DOM.getContentQuads', {'nodeId': anchor}, session=page)['quads']
+            if actual != [[11, top, 46, top, 46, top + 27, 11, top + 27]]:
+                raise ValueError(f'wrong absolute coordinates {actual!r}')
+
+        check_anchor(300)
         first = quads()
-        if len(first) != 4 or any(a[1] >= b[1] for a, b in zip(first, first[1:])):
+        if len(first) != 4 or any(a[1] + 30 != b[1] for a, b in zip(first, first[1:])):
+            raise ValueError(f'wrong line spacing {first!r}')
+        if any(line[0] != 0 or not 0 < line[2] <= 60 or line[5] - line[1] != 20 for line in first):
             raise ValueError(f'expected multiple lines {first!r}')
         text(client, page, "scrollTo(0, 40); 'scrolled'")
+        check_anchor(260)
         moved = quads()
         if moved != [[v - 40 if i % 2 else v for i, v in enumerate(line)] for line in first]:
             raise ValueError('fragment offsets changed after scroll')

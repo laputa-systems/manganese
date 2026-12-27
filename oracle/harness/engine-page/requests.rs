@@ -52,15 +52,9 @@ impl Host {
             if id <= last { return Err(io::ErrorKind::InvalidData.into()); }
             if !matches!(request, ToPage::Preload { .. }) { return Ok((request, data)); }
             let bytes = data.ok_or(io::ErrorKind::InvalidData)?;
-            if self.preloads.len() == web_protocol::MAX_PRELOADS || bytes.len() > remaining {
-                return reject(socket, id, Failure::Limit);
+            if let Err(reason) = preload(&mut self.preloads, &mut remaining, &bytes) {
+                return reject(socket, id, reason);
             }
-            let source = match script(&bytes) {
-                Ok(source) => source,
-                Err(reason) => return reject(socket, id, reason),
-            };
-            remaining -= bytes.len();
-            self.preloads.push(source);
             packet::reply(socket, &FromPage::Prepared { id }, None)?;
             last = id;
         }
@@ -154,12 +148,51 @@ impl Host {
     }
 }
 
+fn preload(batch: &mut Vec<String>, remaining: &mut usize, bytes: &[u8]) -> Result<(), Failure> {
+    if batch.len() >= web_protocol::MAX_PRELOADS || bytes.len() > *remaining {
+        return Err(Failure::Limit);
+    }
+    batch.push(script(bytes)?);
+    *remaining -= bytes.len();
+    Ok(())
+}
+
 fn script(bytes: &[u8]) -> Result<String, Failure> {
-    let units = Utf16::Script.decode(bytes).map_err(|_| Failure::Internal)?;
+    let units = Utf16::Script.decode(bytes).map_err(|error| match error {
+        web_protocol::Error::AttachmentTooLarge => Failure::Limit,
+        _ => Failure::Internal,
+    })?;
     String::from_utf16(&units).map_err(|_| Failure::Unsupported)
 }
 
 fn reject(socket: &io::Stdin, id: NonZeroU64, reason: Failure) -> io::Result<(ToPage, Option<Vec<u8>>)> {
     packet::reply(socket, &FromPage::Failed { id, reason }, None)?;
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use web_protocol::{MAX_PRELOADS, MAX_SCRIPT};
+
+    #[test]
+    fn scripts_are_bounded_in_wire_bytes() {
+        let mut batch = Vec::new();
+        let mut remaining = MAX_SCRIPT;
+        assert_eq!(preload(&mut batch, &mut remaining, &0xd800u16.to_le_bytes()), Err(Failure::Unsupported));
+        assert!(batch.is_empty());
+        assert_eq!(remaining, MAX_SCRIPT);
+        let mut input = 0x4e00u16.to_le_bytes().repeat(MAX_SCRIPT / 2);
+        assert_eq!(script(&input).unwrap().len(), MAX_SCRIPT / 2 * 3);
+        preload(&mut batch, &mut remaining, &input).unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(preload(&mut batch, &mut remaining, &[0, 0]), Err(Failure::Limit));
+        for _ in 1..MAX_PRELOADS {
+            preload(&mut batch, &mut remaining, &[]).unwrap();
+        }
+        assert_eq!(preload(&mut batch, &mut remaining, &[]), Err(Failure::Limit));
+        assert_eq!(batch.len(), MAX_PRELOADS);
+        input.extend([0, 0]);
+        assert_eq!(script(&input), Err(Failure::Limit));
+    }
 }

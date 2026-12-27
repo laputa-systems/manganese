@@ -49,6 +49,7 @@ order.addEventListener('click', async event => {
         ]);
         if (stock?.available !== true) throw Error('Sold out');
         if (typeof product?.id !== 'string' || typeof product.name !== 'string' ||
+            prices === null || typeof prices !== 'object' || Array.isArray(prices) ||
             !Object.hasOwn(prices, rate) || typeof prices[rate] !== 'string') throw Error('Invalid offer');
         const slot = await read('/api/pickup?item=' + encodeURIComponent(product.id));
         if (typeof slot?.time !== 'string') throw Error('Invalid pickup');

@@ -506,7 +506,7 @@ syscall filters or permissions.
 Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
-at `9d17fa3bacfaff56d7d60d71344562dc8a3daf0e`, and `SHADOWDRIVER_SOURCE` to the
+at `b6180908ba9aed0ac3944b6b5e475705a3861d14`, and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Use absolute paths. Install the
 [pinned WPT inputs](#paired-web-sample) before running the sample.
 
@@ -568,7 +568,8 @@ subdirectory at a time so a loader edit leaves binding inputs intact.
 Stage the complete snapshot before moving the old one aside. A
 missing snapshot after interruption costs a rebuild. Keep the generated Rust
 bindings at a stable path and replace them on any content change.
-The unchanged donor build reused all 244 Rust artifacts. Content
+An unchanged build reused all 244 Rust artifacts before the Wasm JIT
+removal and all 243 afterward. Content
 fingerprinting alone rebuilt 12, including LibWeb and its bindings.
 Each C++ input uses its own response file. Compile at most one
 file per reserved CPU.
@@ -576,7 +577,7 @@ file per reserved CPU.
 [The host link](browser.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
-dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/9d17fa3/crates/web-protocol)
+dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/b618090/crates/web-protocol)
 as the experimental facade for every package in the private link.
 The other dependencies stay locked. It uses kache and mold. The page still has to pass the browser's typed reply, descriptor,
 attachment length and seal checks. The two [embedded fonts](embedded-fonts.patch)
@@ -695,6 +696,12 @@ At commit, LibWeb runs each classic script on the empty document before
 the parser sees the first token. The browser owns the list of scripts
 to send on the next navigation. Late execution uses the live document.
 
+The static replay runs four host unit tests before linking. The
+script test fills the byte budget with characters that expand to
+1.5 MiB of UTF-8. It rejects another code unit, accepts empty scripts
+up to the count limit and checks that a failed decode spends no
+budget. The limit on direct inspector evaluation is separate.
+
 The `startup` journey checks delayed installation, immediate execution,
 microtask order, storage access before parsing, a throw followed by
 another script, removal and a one-reload script. The previous worker
@@ -723,7 +730,7 @@ instrumented navigation.
 
 The `geometry` journey refuses a 1 by 1 capture with no room for
 scrollbars, then restores 800 by 600 and requires the original PNG.
-The [facade](https://github.com/laputa-systems/vanadium/blob/9d17fa3bacfaff56d7d60d71344562dc8a3daf0e/tools/libweb-probe/scroll.c)
+The [facade](https://github.com/laputa-systems/vanadium/blob/b6180908ba9aed0ac3944b6b5e475705a3861d14/tools/libweb-probe/scroll.c)
 checks the same refusal 400 pixels down a document. A refusal used
 to leave LibWeb at the intermediate size. The facade restores both
 size and scroll position. The host checks the reply against the
@@ -734,7 +741,12 @@ the same backend IDs, the driver compares `DOM.getContentQuads`
 for the element and text node with the live element and DOM range
 rectangles. Both gave four quads, moved 40 pixels with the viewport
 and returned none after the element was hidden. The host bounds
-the list and discards partial output on refusal. Axis-aligned
+the list and discards partial output on refusal. To check the shared
+geometry independently, require the absolute box at (11, 300) to be
+35 by 27 pixels, check the same box after scrolling, and require
+20-pixel text lines with 30-pixel spacing. The unit tests fill the
+65,536-fragment limit, reject another rectangle and reject a
+successful scroll reply with an inconsistent offset. Axis-aligned
 rectangles cannot describe arbitrary transforms.
 
 The independent source review closed for these one-page host calls,
@@ -771,6 +783,12 @@ a cookie, without waiting for a cancellation event. Checking aborts
 before the last take announced the new transfer first. The fixed browser
 announced cancellation first and rejected the late cookie in three
 consecutive runs. The earlier run showed reversed events only.
+
+Transfer completion can precede the page callback. The silent
+replacement XHR signals completion from its load handler. The order
+test installs a mutation observer that signals when the receipt is
+ready. Wait for those requests on the local server before reading
+page state, without sending polling commands to the renderer.
 
 ### When the client is silent
 
@@ -833,8 +851,8 @@ fail the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,946,536 byte static PIE,
-SHA-256 `2896ee14c44b6e140abe8e42553933979ac1f934a747113014c33d880f808e69`.
+On 2026-12-27 the build above produced a 165,950,448 byte static PIE,
+SHA-256 `4ce8d09756911f0c99e865a788fa42445e51da6c2ac76526f8cb5b7eaedac64a`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -847,15 +865,15 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 103,108 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 128,741,376 bytes charged and the whole trial at
-  163,291,136. Neither limit recorded an event during either crawl.
+  page used 103,080 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 128,884,736 bytes charged and the whole trial at
+  163,311,616. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,368 KiB under
+  page or network worker. Network virtual size was 134,360 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
