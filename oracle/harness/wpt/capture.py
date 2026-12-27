@@ -331,26 +331,34 @@ def frame(client: Cdp, url: str) -> str:
         return digest
 
 
-def replay[Result](browser: Path, profile: Path, origin: str, paths: list[str],
-           read: Callable[[Cdp, str], Result]) -> dict[str, Result]:
+def read_pages[Result](client: Cdp, profile: str, origin: str, paths: list[str],
+                       read: Callable[[Cdp, str], Result]) -> dict[str, Result]:
     def crashed() -> bool:
         return any(event.get('method') == 'Inspector.targetCrashed' for event in client.events)
 
+    output: dict[str, Result] = {}
+    for path in paths:
+        try:
+            output[path] = read(client, origin + '/' + path)
+        except (OSError, ValueError, RuntimeError) as error:
+            reason = 'timed out' if isinstance(error, TimeoutError) else str(error)
+            if crashed():
+                reason = f'renderer crashed: {reason}'
+            detail = '\n'.join([reason, *getattr(error, '__notes__', ())])
+            raise RuntimeError(f'{profile} profile, {path}: {detail}') from error
+        else:
+            if crashed():
+                raise RuntimeError(f'{profile} profile, {path}: renderer crashed')
+        finally:
+            client.events.clear()
+    return output
+
+
+def replay[Result](browser: Path, profile: Path, origin: str, paths: list[str],
+                   read: Callable[[Cdp, str], Result]) -> dict[str, Result]:
     process, client = start(browser, profile, False)
     try:
-        output: dict[str, Result] = {}
-        for path in paths:
-            try:
-                output[path] = read(client, origin + '/' + path)
-            except (OSError, ValueError, RuntimeError) as error:
-                reason = 'timed out' if isinstance(error, TimeoutError) else str(error)
-                if crashed():
-                    reason = f'renderer crashed: {reason}'
-                detail = '\n'.join([reason, *getattr(error, '__notes__', ())])
-                raise RuntimeError(f'{profile.name} profile, {path}: {detail}') from error
-            if crashed():
-                raise RuntimeError(f'{profile.name} profile, {path}: renderer crashed')
-            client.events.clear()
+        output = read_pages(client, profile.name, origin, paths, read)
         client.send('Browser.close')
         if process.wait(timeout=10) != 0:
             raise RuntimeError('Hydrogen did not shut down cleanly')

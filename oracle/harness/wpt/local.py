@@ -98,7 +98,7 @@ def native(browser: Path, origin: str, names: list[str]) -> dict[str, str | None
         try:
             client = capture.Cdp(endpoint(process, log.fileno()))
             try:
-                rows = {name: read(client, origin + '/' + name) for name in names}
+                rows = capture.read_pages(client, 'Manganese', origin, names, read)
                 client.send('Browser.close')
                 if process.wait(timeout=10) != 0:
                     raise RuntimeError('Manganese did not shut down cleanly')

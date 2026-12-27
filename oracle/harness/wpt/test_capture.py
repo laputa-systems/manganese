@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import zlib
 
 import local
-from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, standard_cases, verify_browser, visit
+from capture import REPORT, Status, document, documents, encode, frame, recorded, replay, results, run_interruptible, serve, standard_cases, verify_browser, visit, read_pages
 from references import Pair, Relation, encode_pairs, inventory, pair
 from resources_linux import require_host, resource
 
@@ -214,6 +214,29 @@ class CaptureTest(unittest.TestCase):
                     replay(Path(), Path('first'), 'http://localhost', ['page.html'], read)
                 client.send.assert_called_with('Target.closeTarget', {'targetId': 'a'})
                 client.close.assert_called_once()
+
+    def test_each_native_read_consumes_only_its_own_events(self):
+        client = Mock(events=[])
+
+        def read(client, url):
+            self.assertEqual(client.events, [])
+            client.events.append({'method': 'Page.lifecycleEvent'})
+            return url
+
+        rows = read_pages(client, 'Manganese', 'http://localhost', ['one', 'two'], read)
+        self.assertEqual(rows, {'one': 'http://localhost/one', 'two': 'http://localhost/two'})
+        self.assertEqual(client.events, [])
+
+    def test_crash_and_cleanup_failure_are_reported_together(self):
+        client = Mock(events=[{'method': 'Inspector.targetCrashed'}])
+        client.send.side_effect = [{'targetId': 'a'}, {'sessionId': 'p'}, {}, {}, {}, {'loaderId': 'l'},
+                                   RuntimeError('close failed')]
+        client.wait_event.side_effect = TimeoutError()
+        with self.assertRaises(RuntimeError) as failure:
+            read_pages(client, 'Manganese', 'http://localhost', ['a.html', 'b.html'], local.read)
+        self.assertEqual(str(failure.exception),
+                         'Manganese profile, a.html: renderer crashed: timed out\nclosing page also failed: close failed')
+        self.assertEqual(client.events, [])
 
     def test_renderer_crash_cannot_be_a_harness_result(self):
         client = Mock()
