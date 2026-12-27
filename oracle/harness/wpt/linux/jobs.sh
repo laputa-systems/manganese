@@ -56,6 +56,17 @@ trap 'wpt_interrupt INT' INT
 trap 'wpt_interrupt QUIT' QUIT
 trap 'wpt_interrupt TERM' TERM
 
+lock_donor() {
+    exec 9<"$1"
+    flock -n 9 || { echo 'Ladybird checkout is busy' >&2; return 1; }
+}
+
+lock_output() {
+    mkdir -p "$1"
+    exec 7<"$1"
+    flock -n 7 || { echo 'comparison output is busy' >&2; return 1; }
+}
+
 run_job() {
     setsid "$@" <&8 8<&- &
     wpt_job=$!

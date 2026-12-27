@@ -1127,9 +1127,9 @@ cold and edit measurements with the same jobs and cache state at P4.
    and teardown. Preserve the syscall filter and interpreter policy.
    Manganese still owns CDP, MV3, Tinyland and ALSA. Qualify those
    through their consumers. A second shipping runtime, executable
-   memory in a renderer, weaker confinement, further dependencies or
-   changes to the [requirements](native-requirements.md) would need
-   a new owner decision.
+   memory in a renderer, weaker confinement, new permissions, new
+   dependencies and changes to the [requirements](native-requirements.md)
+   remain prohibited without a new owner decision.
 
 ### Sequence
 

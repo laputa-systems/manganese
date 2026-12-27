@@ -12,7 +12,7 @@ case "$#:${1-}" in
         echo 'Use --static-no-js-jit DIR for LibJS from a separate ladybird.sh --no-js-jit build.'
         echo 'That shell and map go under TMPDIR/engine-static/no-js-jit.'
         echo 'With no arguments, use the test-web build to write the dynamic shell to TMPDIR/engine-js.'
-        echo 'Ctrl-C stops the current job and exits by SIGINT (130). Allow cleanup, then rerun.'
+        echo 'Ctrl-C stops the current job and exits by SIGINT (130). Verified work remains. Rerun to resume.'
         exit 0 ;;
     *) echo 'usage: build.sh [--static | --static-no-js-jit DIR]. Try --help.' >&2; exit 2 ;;
 esac
@@ -85,25 +85,22 @@ if [ "$mode" = static ]; then
     case "$TMPDIR$root" in
         *[!a-zA-Z0-9_./+-]*) echo 'use simple scratch paths' >&2; exit 2 ;;
     esac
-    exec 9<"$root"
-    flock -n 9 || { echo 'Ladybird checkout is busy' >&2; exit 1; }
+    lock_donor "$root"
     rg -qx 'ENABLE_LADYBIRD_ALLOCATOR:BOOL=OFF' "$build/CMakeCache.txt" || {
         echo 'build the comparison with ladybird.sh --system-allocator first' >&2
         exit 1
     }
     dest="$TMPDIR/engine-static/js"
-    mkdir -p "$dest"
-    exec 7<"$dest"
-    flock -n 7 || { echo 'static output is busy' >&2; exit 1; }
+    lock_output "$dest"
     wpt_stage=$(mktemp -d "$dest/build.XXXXXXXX")
-    static_ports "$root" "$dest"
+    static_ports "$root" "$here/static.jaq" "$wpt_stage/vcpkg"
     "$root/Build/ninja/usr/lib/ninja-build/bin/ninja" -C "$build" -t inputs LibGC LibUnicode >"$wpt_stage/inputs"
     rg '\.cpp\.o$' "$wpt_stage/inputs" >"$wpt_stage/objects"
     LC_ALL=C sort -u "$wpt_stage/objects" >"$wpt_stage/sorted"
     without_trace AK/Assertions.cpp AK/CMakeFiles/AK.dir/Assertions.cpp.o -DAK_HAS_CPPTRACE=1
     without_trace Libraries/LibGC/Heap.cpp Libraries/LibGC/CMakeFiles/LibGC.dir/Heap.cpp.o -DLIBGC_HAS_CPPTRACE=1
     builtins=$(clang -print-libgcc-file-name)
-    libs="$dest/ports/x64-linux/lib"
+    libs="$wpt_stage/vcpkg/ports/x64-linux/lib"
     if [ "$#" = 2 ]; then
         dest="$TMPDIR/engine-static/no-js-jit"
         mkdir -p "$dest"
@@ -141,10 +138,9 @@ run_job kache "$HOME/.rustup/toolchains/$RUSTUP_TOOLCHAIN/bin/rustc" --crate-nam
     "$@" -o "$shell" "$here/main.rs"
 if [ "$mode" = static ]; then
     require_static_pie "$shell" "$wpt_stage"
-    if [ "$runtime" != "$root" ] && rg -q 'liblibjs_jit-[0-9a-f]+[.]rlib' "$wpt_stage/link.map"; then
-        echo 'unexpected JavaScript JIT in the static interpreter' >&2
-        exit 1
-    fi
+    jit=1
+    if [ "$runtime" != "$root" ]; then jit=0; fi
+    check_js_map "$wpt_stage/link.map" "$jit"
     mv "$wpt_stage/link.map" "$dest/link.map"
     mv "$shell" "$dest/engine-js"
     shell="$dest/engine-js"
