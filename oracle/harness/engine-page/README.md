@@ -993,8 +993,8 @@ libpsl, libidn2 or libunistring fails the build.
 
 ### Static results
 
-On 2026-12-27 the build above produced a 165,469,904 byte static PIE,
-SHA-256 `a7955e80d932a573f6afd7ac560a47f97a851ae3414c3e9c4401b6330d8eeece`.
+On 2026-12-27 the build above produced a 165,574,384 byte static PIE,
+SHA-256 `8221bd2a750adb8df89ebda6ff0bf526e947aa9f522e473f2c9796ea2c5be632`.
 This identifies one local build. The experiment uses the host CPU
 and reuses pinned build outputs. Reproducible release bytes remain open.
 
@@ -1007,9 +1007,9 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 101,220 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 132,894,720 bytes charged and the whole trial at
-  172,453,888. Neither limit recorded an event during either crawl.
+  page used 101,232 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 127,082,496 bytes charged and the whole trial at
+  166,604,800. Neither limit recorded an event during either crawl.
   File-backed RSS sums shared pages more than once. Group charges
   include kernel memory and can omit cache pages charged elsewhere.
 * [Both origin changes](#origin-changes-with-a-pending-transfer)
@@ -1019,7 +1019,7 @@ and reuses pinned build outputs. Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,008 KiB under
+  page or network worker. Network virtual size was 134,016 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1049,7 +1049,7 @@ contributed 55,777 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,512,471 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,502,935 |
 | Skia | 615 | 4,358,805 |
 | LibWeb C++ | 365 | 3,712,749 |
 | OpenSSL crypto | 858 | 3,461,957 |

@@ -33,9 +33,9 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  165,469,904 byte file with embedded fonts. All seventeen browser journeys,
+  165,574,384 byte file with embedded fonts. All seventeen browser journeys,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 132,894,720 charged
+  pending request passed. The pool peaked at 127,082,496 charged
   bytes during the crawl. With synchronous rendering and active
   page timers both profiles passed 127 of 134 scripted assertions
   and seven of twelve CSS relations. The browser schedules another
@@ -99,8 +99,11 @@ This is the single plan for this repository: all current and future work, and th
   to published ECMAScript 2026 and the pinned V8 fixed the final 14.
   The static shell linked with the page inputs passed all 93,004
   admitted test262 cases twice. A confined page passed the shared
-  view tests. This leaves mjsunit, Crabc, Intl, Wasm and the browser
-  gates open. The independent engine's pass ledger stays unchanged.
+  view tests. [Vanadium's second suite](https://github.com/laputa-systems/vanadium/blob/83a89985fe279f336268a05726fa5137fc0b1049/docs/shell.md#v8-scripts)
+  gave the same shell 587 passes, 38 failures and three timeouts
+  on 628 V8 mjsunit scripts, with 9,073 deferred. Crabc, Intl, Wasm
+  and browser qualification remain open. The independent engine's
+  pass ledger stays unchanged.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
 

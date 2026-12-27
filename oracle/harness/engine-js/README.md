@@ -209,7 +209,9 @@ and the dynamic donor log using `cmp` for the exact diagnostics.
 ## Text modules
 
 The [static page build at 07588e6f](https://github.com/laputa-systems/manganese/tree/07588e6f/oracle/harness/engine-page)
-applies [this patch](text-imports.patch) to the shared VM.
+introduced text modules. The [current VM patch](text-imports.patch)
+decodes the requested type once at the loader boundary. The same
+enum drives extension lookup, cache identity and module creation.
 The shell's file loader constructs a synthetic text module from
 the source. Its cache distinguishes the requested type as well as
 the resolved filename. An entry script may import its own source as
@@ -219,13 +221,16 @@ access to the shell's file loader.
 
 [Controls](check.sh) load one path as JavaScript and text, another
 as JSON and text, and a throwing script only as text. They also check
-invalid JSON and an unknown module type. The unmodified loader failed
+invalid JSON, unknown types and an explicit empty type after a
+successful import. Only an absent type selects JavaScript. The
+original loader failed
 the mixed import. The new loader passed these controls and all seven
 previously failing text imports. Two runs passed 92,990 of 93,004.
 The remaining 14 failures matched the previous DataView IDs and
 modes. Every control pass survived.
 
-Use the static browser instructions to build and check the shell.
+To reproduce the intermediate 14-failure result use the build at
+`07588e6f`. Follow the static browser instructions to check its shell.
 In the [grader subshell](#reproduce-on-threadripper) use the
 [page environment](../engine-page/README.md#collector-and-page-lifetime)
 and run `grade 2 "$DONOR" text` then `grade 4 "$DONOR" repeat-text`.
@@ -258,7 +263,7 @@ It checks a valid zero-length view at a nonzero offset, shrink,
 regrowth, transfer, buffer identity and typed array behavior. The
 previous shell and page both failed this check.
 
-Two shell runs passed all 93,004 admitted cases with the pinned
+At `97e92db3` two shell runs passed all 93,004 admitted cases with the pinned
 grader, without changing any case, helper, mode or expectation.
 This result excludes mjsunit, the rest of test262 and web tests.
 It does not update Vanadium's protected control ledger.

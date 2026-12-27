@@ -1,4 +1,5 @@
 BEGIN {
+  if (role !~ /^(control|baseline|donor|repeat)$/ || profile !~ /^(original|text|complete)$/) exit 1
   if (role == "control") {
     expected = "93004 cases: 28349 pass, 64655 unsupported"
     count = 64655

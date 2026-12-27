@@ -13,16 +13,53 @@ See LICENSE.ladybird.
  use crate::source_code::SourceCode;
  use crate::source_range::SourceRange;
  use crate::utf16::Utf16View;
-@@ -3134,7 +3134,7 @@
+@@ -421,12 +421,19 @@
+     vec![Utf16String::from_utf8("type")]
+ }
+
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace)]
++enum ModuleType {
++    JavaScript,
++    Json,
++    Text,
++}
++
+ /// A module the VM loaded.
+ #[derive(Clone, Trace)]
+ struct StoredModule {
+     referrer: ImportedModuleReferrer,
+     filename: String,
+-    module_type: String,
++    module_type: ModuleType,
+     module: Gc<Module>,
+     has_once_started_linking: bool,
+ }
+@@ -3059,11 +3066,10 @@
+     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+ }
+
+-fn resolve_module_filename(filename: &str, module_type: &str) -> String {
+-    let extensions: &[&str] = if module_type == "json" {
+-        &["json"]
+-    } else {
+-        &["js", "mjs"]
++fn resolve_module_filename(filename: &str, module_type: ModuleType) -> String {
++    let extensions: &[&str] = match module_type {
++        ModuleType::Json => &["json"],
++        ModuleType::JavaScript | ModuleType::Text => &["js", "mjs"],
+     };
+     if !file_exists(filename) {
+         for extension in extensions {
+@@ -3134,7 +3140,7 @@
          import_meta
      }
 
 -    fn get_stored_module(&self, filename: &str) -> Option<Gc<Module>> {
-+    fn get_stored_module(&self, filename: &str, module_type: &str) -> Option<Gc<Module>> {
++    fn get_stored_module(&self, filename: &str, module_type: ModuleType) -> Option<Gc<Module>> {
          // Note the spec says:
          // If this operation is called multiple times with the same (referrer, specifier) pair and it performs
          // FinishLoadingImportedModule(referrer, specifier, payload, result) where result is a normal completion,
-@@ -3149,18 +3149,18 @@
+@@ -3149,18 +3155,18 @@
              .stored_modules
              .borrow()
              .iter()
@@ -32,7 +69,7 @@ See LICENSE.ladybird.
      }
 
 -    fn store_module(&self, referrer: ImportedModuleReferrer, filename: String, module: Gc<Module>) {
-+    fn store_module(&self, referrer: ImportedModuleReferrer, filename: String, module_type: String, module: Gc<Module>) {
++    fn store_module(&self, referrer: ImportedModuleReferrer, filename: String, module_type: ModuleType, module: Gc<Module>) {
          self.loaded_modules()
              .stored_modules
              .borrow_mut(self)
@@ -44,32 +81,35 @@ See LICENSE.ladybird.
                  module,
                  has_once_started_linking: true,
              });
-@@ -3170,11 +3170,12 @@
+@@ -3169,12 +3175,13 @@
+     pub fn link_and_eval_module(&self, module: Gc<CyclicModule>) -> ThrowCompletionOr<Gc<Promise>> {
          let filename = module.filename().to_string();
          if !filename.is_empty() {
-             let absolute_filename = resolve_module_filename(&lexical_path::absolute_path(".", &filename), "");
+-            let absolute_filename = resolve_module_filename(&lexical_path::absolute_path(".", &filename), "");
 -            if self.get_stored_module(&absolute_filename).is_none() {
-+            if self.get_stored_module(&absolute_filename, "").is_none() {
++            let absolute_filename = resolve_module_filename(&lexical_path::absolute_path(".", &filename), ModuleType::JavaScript);
++            if self.get_stored_module(&absolute_filename, ModuleType::JavaScript).is_none() {
                  // Register the entry module before loading dependencies so self-imports resolve to this Module Record.
                  self.store_module(
                      ImportedModuleReferrer::CyclicModule(module),
                      absolute_filename,
-+                    String::new(),
++                    ModuleType::JavaScript,
                      module.upcast(),
                  );
              }
-@@ -3251,8 +3252,16 @@
+@@ -3251,8 +3258,17 @@
              .attributes()
              .iter()
              .find(|attribute| Utf16View::of_string(&attribute.key).to_utf8() == "type")
 -            .map(|attribute| Utf16View::of_string(&attribute.value).to_utf8())
 -            .unwrap_or_default();
 +            .map(|attribute| Utf16View::of_string(&attribute.value).to_utf8());
-+        let module_type = match module_type {
-+            None => String::new(),
-+            Some(value) if matches!(value.as_str(), "json" | "text") => value,
-+            Some(_) => {
-+                let error = vm.throw_completion_with_message(ErrorKind::TypeError, "Unsupported module type".to_string());
++        let module_type = match module_type.as_deref() {
++            None => ModuleType::JavaScript,
++            Some("json") => ModuleType::Json,
++            Some("text") => ModuleType::Text,
++            Some(other) => {
++                let error = vm.throw_completion_with_message(ErrorKind::TypeError, format!("Unsupported module type {other:?}"));
 +                finish_loading_imported_module(vm, referrer, module_request, payload, error);
 +                return;
 +            }
@@ -77,25 +117,40 @@ See LICENSE.ladybird.
 
          let base_filename = match referrer {
              ImportedModuleReferrer::Realm(_) => {
-@@ -3271,7 +3280,7 @@
+@@ -3269,9 +3285,9 @@
+         };
+
          let filename = lexical_path::absolute_path(&lexical_path::dirname(&base_filename), &module_specifier);
-         let filename = resolve_module_filename(&filename, &module_type);
+-        let filename = resolve_module_filename(&filename, &module_type);
++        let filename = resolve_module_filename(&filename, module_type);
 
 -        if let Some(loaded_module) = vm.get_stored_module(&filename) {
-+        if let Some(loaded_module) = vm.get_stored_module(&filename, &module_type) {
++        if let Some(loaded_module) = vm.get_stored_module(&filename, module_type) {
              finish_loading_imported_module(vm, referrer, module_request, payload, Ok(loaded_module));
              return;
          }
-@@ -3309,6 +3318,8 @@
+@@ -3307,19 +3323,20 @@
+         // If moduleRequest.[[Attributes]] has an entry entry such that entry.[[Key]] is "type" and entry.[[Value]] is "json",
+         // when the host environment performs FinishLoadingImportedModule(referrer, moduleRequest, payload, result), result
          // must either be the Completion Record returned by an invocation of ParseJSONModule or a throw completion.
-         let module: ThrowCompletionOr<Gc<Module>> = if module_type == "json" {
-             parse_json_module(vm, realm, Utf16View::Utf16(&source), filename).map(Gc::upcast)
-+        } else if module_type == "text" {
-+            Ok(create_text_module(vm, realm, Utf16View::Utf16(&source), filename).upcast())
-         } else {
-             // Note: We treat all files as module, so if a script does not have exports it just runs it.
-             let source_code = SourceCode::create(Utf16String::from_utf8(&filename), Utf16String::from_utf16(&source));
-@@ -3319,7 +3330,7 @@
+-        let module: ThrowCompletionOr<Gc<Module>> = if module_type == "json" {
+-            parse_json_module(vm, realm, Utf16View::Utf16(&source), filename).map(Gc::upcast)
+-        } else {
+-            // Note: We treat all files as module, so if a script does not have exports it just runs it.
+-            let source_code = SourceCode::create(Utf16String::from_utf8(&filename), Utf16String::from_utf16(&source));
+-            match SourceTextModule::parse(vm, source_code, realm, &filename) {
+-                Err(errors) => vm.throw_completion_with_message(ErrorKind::SyntaxError, errors[0].to_string()),
+-                Ok(module) => Ok(module.upcast()),
++        let module: ThrowCompletionOr<Gc<Module>> = match module_type {
++            ModuleType::Json => parse_json_module(vm, realm, Utf16View::Utf16(&source), filename).map(Gc::upcast),
++            ModuleType::Text => Ok(create_text_module(vm, realm, Utf16View::Utf16(&source), filename).upcast()),
++            ModuleType::JavaScript => {
++                let source_code = SourceCode::create(Utf16String::from_utf8(&filename), Utf16String::from_utf16(&source));
++                match SourceTextModule::parse(vm, source_code, realm, &filename) {
++                    Err(errors) => vm.throw_completion_with_message(ErrorKind::SyntaxError, errors[0].to_string()),
++                    Ok(module) => Ok(module.upcast()),
++                }
+             }
          };
 
          if let Ok(module) = module {

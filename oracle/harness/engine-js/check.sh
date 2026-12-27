@@ -93,6 +93,20 @@ EOF
     expect 1 '' 'vsh: uncaught resolution SyntaxError:' --module="$work/invalid.js"
     printf '%s' "import './raw.js' with {type:'unknown'};" >unknown.js
     expect 1 '' 'vsh: uncaught resolution TypeError:' --module="$work/unknown.js"
+    cat >rejected.js <<'EOF'
+await import('./dual.js');
+for (const type of ['', 'unknown']) {
+    try {
+        await import('./dual.js', { with: { type } });
+        throw new Error('accepted an unsupported module type');
+    } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        print(error.message);
+    }
+}
+EOF
+    expect 0 'Unsupported module type ""
+Unsupported module type "unknown"' '' --module="$work/rejected.js"
 elif [ "$#" -eq 0 ]; then
     expect 0 '0 0' '' --script=bounds.js
 else
