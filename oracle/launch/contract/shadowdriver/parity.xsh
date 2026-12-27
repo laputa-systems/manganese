@@ -2,6 +2,14 @@ type Report = {ok: Bool, archive: Str, clients: Map[Any]}
 type Observation = {status: Str, evidence: Map[Any]}
 type Sessions = {cycles: Int, before: List[Any], after: List[Any], outputs: List[Any]}
 
+proc accepted(name: Str, item: Observation) {
+  match item.status {
+    "ok" => { fail f"missing {name} evidence" if item.evidence.is_empty() }
+    "oracle-differs" => { fail f"{name} differed from the oracle" }
+    else => { fail f"invalid {name} status" }
+  }
+}
+
 proc verify_cycles(value: Map[Any]) {
   let cycles = value.get("cycles")?
   let before = value.get("sockets_before")?.require(List[Any])?
@@ -49,14 +57,14 @@ proc facts(dir: Path) -> Result[Map[Any]] {
   let clients = report.clients
   let sdk = json.get(clients, ["shadowdriver-sdk"])?.require(Map[Observation])?
   let crawler = json.get(clients, ["shadowdriver-crawler", "sessions"])?.require(Observation)?
+  accepted("crawler", crawler)
   let sessions = crawler.evidence.require(Sessions)?
-  fail "expected ten crawler cycles without live sockets" unless crawler.status == "ok" and sessions.cycles == 10 and
+  fail "expected ten crawler cycles without live sockets" unless sessions.cycles == 10 and
     sessions.outputs.len() == 10 and sessions.before.is_empty() and sessions.after.is_empty()
   let names = ["discovery", "forms", "accessibility", "screenshot", "dialogs", "popups", "frames", "page-js", "sessions", "files", "profiles"]
   fail "wrong SDK workload inventory" unless sdk.len() == names.len()
   for name in names {
-    let item = sdk.get(name)?
-    fail f"SDK {name} failed" unless item.status == "ok" and !item.evidence.is_empty()
+    accepted(name, sdk.get(name)?)
   }
   let directory = dir / "clients/shadowdriver-sdk"
   verify_cycles(sdk.get("sessions")?.evidence)

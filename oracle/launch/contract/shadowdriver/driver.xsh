@@ -10,9 +10,16 @@ proc send(client: ProcessHandle, text: Str) {
   }
 }
 
-proc expect(client: ProcessHandle, state: Str) {
+enum State { Attached, Detached, Closed }
+
+proc expect(client: ProcessHandle, state: State) {
+  let expected = match state {
+    Attached => b"attached"
+    Detached => b"detached"
+    Closed => b"closed"
+  }
   let line = client.read_stdout_line(64, timeout: 15s)?
-  fail f"SDK did not report {state}" unless line == bytes.from_text(state)
+  fail "unexpected SDK connection state" unless line == expected
 }
 
 ## Start one SDK process for all connections in this workload.
@@ -27,7 +34,7 @@ export proc start() -> Result[ProcessHandle, Error] {
 ## Open a new external browser session and tab without stealth.
 export proc attach(client: ProcessHandle) {
   send(client, "attach")
-  expect(client, "attached")
+  expect(client, Attached)
 }
 
 ## Send one SDK call and receive its unmodified JSON payload.
@@ -42,13 +49,13 @@ export proc request(client: ProcessHandle, method: Str, params: Any) -> Result[A
 ## Wait until both the tab and the session have closed.
 export proc detach(client: ProcessHandle) {
   send(client, json.encode({method: "detach", params: null})?)
-  expect(client, "detached")
+  expect(client, Detached)
 }
 
 ## Shut down the transport and verify its exit status.
 export proc close(client: ProcessHandle) {
   client.close_stdin()
-  expect(client, "closed")
+  expect(client, Closed)
   let status = wait client?
   fail "SDK cleanup failed" unless status.ok
 }

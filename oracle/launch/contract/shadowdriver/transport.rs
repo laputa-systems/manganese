@@ -1,9 +1,10 @@
 use std::io::{self, BufRead};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use miniserde::{Deserialize, Serialize, json};
-use shadowdriver::crawler::{CrawlerSession, CrawlerTab, TabOptions};
+use shadowdriver::crawler::{CrawlerSession, CrawlerTab, EventHandler, TabOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -25,62 +26,113 @@ struct Event {
     params: json::Value,
 }
 
+enum Call {
+    Detach,
+    Events,
+    Navigate(String),
+    Evaluate(String),
+    Cookies,
+    Activate,
+    Click(Point),
+    Session(String, json::Value),
+    Tab(String, json::Value),
+}
+
+fn parse(line: &str) -> Result<Call> {
+    let Request { method, params } = json::from_str(line)?;
+    Ok(match (method.as_str(), params) {
+        ("detach", json::Value::Null) => Call::Detach,
+        ("events", json::Value::Null) => Call::Events,
+        ("navigate", json::Value::String(url)) => Call::Navigate(url),
+        ("evaluate", json::Value::String(expression)) => Call::Evaluate(expression),
+        ("cookies", json::Value::Null) => Call::Cookies,
+        ("activate", json::Value::Null) => Call::Activate,
+        ("click", point) => Call::Click(json::from_str(&json::to_string(&point))?),
+        ("Browser.getVersion" | "Browser.setDownloadBehavior" | "Target.getTargets"
+            | "Target.setDiscoverTargets" | "Target.closeTarget", params) => Call::Session(method, params),
+        ("Accessibility.getFullAXTree" | "Page.captureScreenshot" | "Page.bringToFront"
+            | "Page.enable" | "Page.handleJavaScriptDialog" | "DOM.getNodeForLocation"
+            | "DOM.describeNode" | "DOM.getDocument" | "DOM.querySelector"
+            | "DOM.setFileInputFiles" | "Input.dispatchMouseEvent", params) => Call::Tab(method, params),
+        _ => return Err("invalid SDK request".into()),
+    })
+}
+
+const MAX_EVENTS: usize = 64;
+
+struct Events {
+    sender: mpsc::SyncSender<Event>,
+    reader: mpsc::Receiver<Event>,
+    overflow: Arc<AtomicBool>,
+}
+
+impl Events {
+    fn new() -> Self {
+        let (sender, reader) = mpsc::sync_channel(MAX_EVENTS);
+        Self { sender, reader, overflow: Arc::new(AtomicBool::new(false)) }
+    }
+
+    fn handler(&self, name: &'static str) -> EventHandler {
+        let sender = self.sender.clone();
+        let overflow = self.overflow.clone();
+        Box::new(move |params| {
+            if sender.try_send(Event { method: name.into(), params }).is_err() {
+                overflow.store(true, Ordering::Relaxed);
+            }
+        })
+    }
+
+    fn take(&self) -> Result<Vec<Event>> {
+        let events = self.reader.try_iter().take(MAX_EVENTS).collect();
+        if self.overflow.load(Ordering::Relaxed) {
+            return Err("SDK event queue overflow".into());
+        }
+        Ok(events)
+    }
+}
+
 async fn exchange(
     session: &CrawlerSession,
     tab: &CrawlerTab,
     lines: &mut impl Iterator<Item = io::Result<String>>,
 ) -> Result<()> {
-    let (sender, events) = mpsc::channel();
-    let collect = |name: &'static str| {
-        let sender = sender.clone();
-        Box::new(move |params| {
-            let _ = sender.send(Event { method: name.into(), params });
-        })
-    };
+    let events = Events::new();
     let dialog = "Page.javascriptDialogOpening";
     let begin = "Browser.downloadWillBegin";
     let progress = "Browser.downloadProgress";
     let _handlers = [
-        tab.add_handler(dialog, collect(dialog)),
-        session.add_handler(begin, collect(begin)),
-        session.add_handler(progress, collect(progress)),
+        tab.add_handler(dialog, events.handler(dialog)),
+        session.add_handler(begin, events.handler(begin)),
+        session.add_handler(progress, events.handler(progress)),
     ];
     println!("attached");
     for line in lines {
-        let Request { method, params } = json::from_str(&line?)?;
-        let reply = match (method.as_str(), params) {
-            ("detach", json::Value::Null) => return Ok(()),
-            ("events", json::Value::Null) => {
-                println!("{}", json::to_string(&events.try_iter().collect::<Vec<_>>()));
+        let reply = match parse(&line?)? {
+            Call::Detach => {
+                events.take()?;
+                return Ok(());
+            }
+            Call::Events => {
+                println!("{}", json::to_string(&events.take()?));
                 continue;
             }
-            ("navigate", json::Value::String(url)) => {
+            Call::Navigate(url) => {
                 tab.navigate(&url, "load", Duration::from_secs(15)).await?;
                 tab.document_ready(Duration::from_secs(15)).await?;
                 json::Value::Null
             }
-            ("evaluate", json::Value::String(expression)) => tab.evaluate(&expression).await?,
-            ("cookies", json::Value::Null) => tab.get_cookies().await?,
-            ("activate", json::Value::Null) => {
+            Call::Evaluate(expression) => tab.evaluate(&expression).await?,
+            Call::Cookies => tab.get_cookies().await?,
+            Call::Activate => {
                 tab.activate().await?;
                 json::Value::Null
             }
-            ("click", point) => {
-                let Point { x, y } = json::from_str(&json::to_string(&point))?;
+            Call::Click(Point { x, y }) => {
                 tab.human_click(x, y).await?;
                 json::Value::Null
             }
-            ("Browser.getVersion" | "Browser.setDownloadBehavior" | "Target.getTargets"
-                | "Target.setDiscoverTargets" | "Target.closeTarget", params) => {
-                session.command(&method, params).await?
-            }
-            ("Accessibility.getFullAXTree" | "Page.captureScreenshot" | "Page.bringToFront"
-                | "Page.enable" | "Page.handleJavaScriptDialog" | "DOM.getNodeForLocation"
-                | "DOM.describeNode" | "DOM.getDocument" | "DOM.querySelector"
-                | "DOM.setFileInputFiles" | "Input.dispatchMouseEvent", params) => {
-                tab.command(&method, params).await?
-            }
-            _ => return Err("invalid SDK request".into()),
+            Call::Session(method, params) => session.command(&method, params).await?,
+            Call::Tab(method, params) => tab.command(&method, params).await?,
         };
         println!("{}", json::to_string(&reply));
     }
@@ -102,6 +154,9 @@ async fn run() -> Result<()> {
             let tab = session.new_tab(TabOptions { apply_stealth: false, ..TabOptions::default() }).await?;
             let result = exchange(&session, &tab, &mut lines).await;
             let closed = tab.close().await;
+            if let (Err(_), Err(error)) = (&result, &closed) {
+                eprintln!("SDK tab close also failed: {error}");
+            }
             result?;
             closed?;
             Ok::<_, Box<dyn std::error::Error>>(())
@@ -116,4 +171,32 @@ async fn run() -> Result<()> {
 
 fn main() -> Result<()> {
     async_io::block_on(run())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_overflow_invalidates_the_session() {
+        let inbox = Events::new();
+        let notify = inbox.handler("Page.javascriptDialogOpening");
+        for _ in 0..MAX_EVENTS {
+            notify(json::Value::Null);
+        }
+        assert_eq!(inbox.take().unwrap().len(), MAX_EVENTS);
+        for _ in 0..=MAX_EVENTS {
+            notify(json::Value::Null);
+        }
+        assert!(inbox.take().is_err());
+        assert!(inbox.take().is_err());
+    }
+
+    #[test]
+    fn only_contract_calls_reach_the_sdk() {
+        assert!(matches!(parse(r#"{"method":"Browser.getVersion","params":{}}"#), Ok(Call::Session(..))));
+        assert!(matches!(parse(r#"{"method":"Page.enable","params":{}}"#), Ok(Call::Tab(..))));
+        assert!(parse(r#"{"method":"detach","params":{}}"#).is_err());
+        assert!(parse(r#"{"method":"Page.unknown","params":null}"#).is_err());
+    }
 }

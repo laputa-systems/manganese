@@ -7,7 +7,10 @@ local contract endpoints are accepted. The SDK receives its endpoint
 on stdin and Grab reads the job's `BCTL_CDP_URL`.
 
 [The transport](transport.rs) uses Shadowdriver's external browser
-session, tab, input, event and cookie APIs. It follows [bctl's form
+session, tab, input, event and cookie APIs. A full queue of 64 events
+invalidates the session on overflow. The callbacks never wait for XSH
+to drain it. Each image build tests that rule and the allowed SDK
+operations before installing the client. The transport follows [bctl's form
 transport](https://github.com/joshuarli/bctl/blob/8216b0d77/crates/proof/examples/form.rs).
 One process stays alive across the initial workload and ten complete
 attach/detach cycles. The socket observations include the direct
@@ -58,6 +61,9 @@ build, populate the registry caches once, then export
 `CARGO_NET_OFFLINE=true`. A new checkout has an empty
 `.work/tmp/shadowdriver-appliance` target directory. The image build log
 under `clients/images` includes the lock check and binary digests.
+On interruption the image builder stops its active process group,
+discards the temporary export and exits with the original signal.
+Rerun from the beginning. Cargo can reuse its verified objects.
 The [frozen manifest](../../../../docs/FROZEN.sha256) protects the
 workloads, transport and image recipe. The historical workload tree
 retains its own original manifest.
@@ -105,6 +111,8 @@ of the two clients' log and database formats. Target identifiers,
 cookie expiration times, download GUIDs and PNG byte streams can
 vary. The checks use stable observations including the screenshot
 dimensions, signature and actual file length against its own receipt.
+For additional pixel comparisons, keep both original PNGs. Repeated
+runs on Hydrogen can vary at the edges of the form controls.
 
 Run the CDP probe from each checkout with the same archive and
 a distinct **scratch** output directory. It uses two runs by default.

@@ -5,7 +5,7 @@ from pathlib import Path
 import launch
 
 
-PINS = {
+PINS: dict[str, tuple[str, tuple[str, str] | None]] = {
     'browser-use': ('manganese-client-browser-use:070be981', None),
     'agent-browser': ('manganese-client-agent-browser:0.43.0', None),
     'extensions': ('manganese-client-extensions:5205b197', ('extensions', '5205b197073a61f9733a382f3ed1971d4b67e95a')),
@@ -13,9 +13,11 @@ PINS = {
 }
 
 
-def build(name, directory):
+def build(name: str, directory: Path) -> str:
     image, source = PINS[name]
     if name == 'shadowdriver':
+        if source is None:
+            raise ValueError('missing Shadowdriver source pin')
         repository, revision = source
         builder = Path(__file__).parent / 'shadowdriver/image.sh'
         command = ['sh', str(builder), str(Path.home() / 'repos' / repository), revision, image]
@@ -29,7 +31,7 @@ def build(name, directory):
     return image
 
 
-def docker_build(name, context, image, source):
+def docker_build(name: str, context: Path, image: str, source: tuple[str, str] | None) -> list[str]:
     context.mkdir(parents=True)
     if source:
         repository, revision = source
@@ -40,7 +42,7 @@ def docker_build(name, context, image, source):
     return ['docker', 'build', '--progress=plain', '-t', image, '-f', str(dockerfile), str(context)]
 
 
-def build_all(directory):
+def build_all(directory: Path) -> dict[str, str]:
     directory.mkdir()
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(PINS)) as executor:
         builds = {name:executor.submit(build, name, directory) for name in PINS}
