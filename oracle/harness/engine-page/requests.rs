@@ -17,6 +17,9 @@ unsafe extern "C" {
     unsafe fn lb_address(data: *const u8, length: usize) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_navigate_fragment(page: *mut c_void, address: *const u8, length: usize) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_take_navigation(page: *mut c_void, mode: &mut u32, path: *mut u8,
+        capacity: usize, written: &mut usize) -> c_int;
     unsafe fn lb_title(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     unsafe fn lb_take_request(page: *mut c_void, kind: &mut u32, serial: &mut u64, path: *mut u8,
         capacity: usize, written: &mut usize) -> c_int;
@@ -97,6 +100,22 @@ impl Host {
         self.page = unsafe { lb_open_with_scripts(html.as_ptr(), html.len(), spans.as_ptr(), spans.len()) };
     }
 
+    #[cfg(feature = "embedded")]
+    fn navigation(&mut self, id: NonZeroU64, path: &mut [u8]) -> Result<Option<FromPage>, Failure> {
+        let (mut mode, mut written) = (0, 0);
+        // SAFETY: the page is live on this thread and borrows the three disjoint outputs only for this call.
+        let status = unsafe { lb_take_navigation(self.page, &mut mode, path.as_mut_ptr(), path.len(), &mut written) };
+        super::check(status, written, path.len())?;
+        let mode = match mode {
+            0 if written == 0 => return Ok(None),
+            1 => web_protocol::NavigationMode::Push,
+            2 => web_protocol::NavigationMode::Replace,
+            _ => return Err(Failure::Internal),
+        };
+        let reference = std::str::from_utf8(&path[..written]).map_err(|_| Failure::Internal)?;
+        Ok(Some(FromPage::Navigate { id, mode, reference: reference.into() }))
+    }
+
     pub(super) fn request(&mut self, request: ToPage, data: Option<Vec<u8>>) -> Result<Reply, Failure> {
         let id = request.id();
         let response = match (request, data) {
@@ -141,6 +160,8 @@ impl Host {
             }
             (ToPage::TakeRequest { .. }, None) => {
                 let mut path = [0; web_protocol::MAX_PATH];
+                #[cfg(feature = "embedded")]
+                if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
                 let (mut kind, mut serial, mut written) = (u32::MAX, 0, 0);
                 // SAFETY: the document is live on this thread and all four writable outputs are disjoint.
                 let status = unsafe {
@@ -160,6 +181,7 @@ impl Host {
                     }
                     #[cfg(feature = "embedded")]
                     None if written == 0 => {
+                        if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
                         let mut delay = 0;
                         // SAFETY: the live page and delay slot are exclusive for this call.
                         if unsafe { lb_next_wake(self.page, &mut delay) } != 0 { return Err(Failure::Internal); }

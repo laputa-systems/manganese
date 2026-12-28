@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets \
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -1069,14 +1069,15 @@ compatibility tests, with different failures in the first test.
 | `crawler_tabs` | 1/1 | 1/1 |
 | `chromium_persistence` | 2/4 | 2/4 |
 | `shd56_detach` | 0/1 | 1/1 |
-| `capture_contract` | 8/15 | 13/15 |
+| `capture_contract` | 9/15 | 13/15 |
 
 The crawler used to stop on `about:blank#second`. It now passes
 with the [fragment command](#same-document-history). The detach workload
-uses cross-origin frames and page-initiated navigation. Pool
-relaunch and reveal finalization failed on both browsers. Other
-static failures cover document replacement, worker targets,
-WebSockets and network policy. The pinned SDK's
+uses cross-origin frames and page-initiated navigation. The
+document-start isolation test now passes with [a new page](#page-initiated-document-navigation).
+Pool relaunch and reveal finalization failed on both browsers.
+Other static failures cover worker targets, WebSockets and network
+policy. The pinned SDK's
 `pre_capture_serializes_resources_and_shadow_dom` now passes.
 After the image preloads arrived, the previous failure at
 `tests/capture_contract.rs:419` was a missing `/dynamic.css` in
@@ -1381,11 +1382,40 @@ first fragment change as an operation on the initial blank document.
 Run `--case history` for a fragment link followed by `replaceState`
 and `pushState`. Observe one hash change and history length deltas
 of one, one and two. Hydrogen also counts its initial blank entry.
-Traversal and new documents still need browser decisions. The
+Traversal across documents remains open. The
 initial entry of a same-origin blank iframe can be replaced without
 advancing the parent's history. Rejecting that update cost two
 sample documents. With it, both profiles returned to 127/134 and
 passed 6,908/6,908 in Shadow DOM's declarative getHTML test.
+
+### Page-initiated document navigation
+
+Run `--case navigation` on the static browser. A timer calls
+`location.replace` and then the next page calls `location.assign`.
+Check each document request, loader change, frame ID, title, history
+entry and fresh document-start state. Reject a redirect off origin
+before the second server sees a request. During a held load the old
+page must still run a timer and finish a fetch. Stopping the load
+keeps that document and its history.
+
+The [host](page-navigation.patch) resolves a path and optional query
+against the committed HTTP document. It checks origin on each hop
+before cookies and dispatch. Push and replace both require the
+original target and history entry. A new document gets a new command
+channel. The browser services the old page while fetching and drains
+a snapshot of its queued commands before commit. Never replay them
+in the new global. This trial covers same-origin top-level GETs with
+the default referrer policy. Child navigation, prompts, fragments on
+a different document and cross-origin targets remain separate work.
+
+Hydrogen, direct Ladybird and the static browser reached the second
+document of the SDK lifecycle fixture. For a timing control, hold the
+response to `/next` for 750 ms. After the server receives that GET,
+evaluate `JSON.stringify([document.URL, window.standing])` with
+`window.standing` set in the original document. Both Ladybird hosts
+returned the original URL and value before release. Hydrogen waited
+and returned the new URL and null. Wait for `Page.frameNavigated`
+to inspect the replacement reliably across hosts.
 
 ### Reading the live document
 
@@ -1597,16 +1627,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 163,663,872 byte static PIE,
-SHA-256 `30084bb18a645833ec0df2e0570fd6f3dcd5443a65a3734d191de3efb0b77af0`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/6371a079947267ff8a0180ffb54232c0905b248f/tools/libweb-probe)
+On 2026-12-28 the browser linked a 163,695,096 byte static PIE,
+SHA-256 `77a34750dadb19c99c06f0b41185e6aceb8a19a556fe71866ca80f09ff6befd4`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/fd899ad3569f65ffab4965daeb6d4471381b814e/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 40 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 41 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1616,10 +1646,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 97,836 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,215,296 bytes charged and the whole trial at
-  159,690,752. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,339,328 renderer bytes.
+  page used 95,900 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,171,392 bytes charged and the whole trial at
+  164,061,184. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,474,496 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1635,7 +1665,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,688 KiB under
+  page or network worker. Network virtual size was 132,708 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1661,15 +1691,15 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,117,443 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,116,649 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 122,238 bytes. Some of the largest inputs follow.
+contributed 126,398 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
 | LibWeb bindings archive including bundled Rust | 178 | 42,237,449 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 363 | 3,278,674 |
+| LibWeb C++ | 363 | 3,277,880 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |

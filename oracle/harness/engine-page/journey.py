@@ -72,6 +72,7 @@ class Case(StrEnum):
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
+    NAVIGATION = 'navigation'
     ASSETS = 'assets'
     QUEUE = 'queue'
     FRAGMENTS = 'fragments'
@@ -126,6 +127,7 @@ def striped_png(*, indexed: bool, oversized: bool = False) -> bytes:
 @contextmanager
 def application(
     answer: str, *, image_origin: str | None = None, assets: dict[str, tuple[str, bytes]] | None = None,
+    redirects: dict[str, str] | None = None,
 ) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
     release = threading.Event()
@@ -143,6 +145,12 @@ def application(
 
         def do_GET(self) -> None:
             requests.put((self.path, self.headers.get('User-Agent', '')))
+            if redirects is not None and self.path in redirects:
+                self.send_response(302)
+                self.send_header('Location', redirects[self.path])
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             if assets is not None and self.path in assets:
                 content, body = assets[self.path]
             elif self.path == '/menu':
@@ -202,6 +210,14 @@ def application(
                 body = b"""<!doctype html><title>Basket</title><script>
                 let saved = localStorage.getItem('tea') + '|' + document.cookie;
                 </script>"""
+            elif self.path == '/follow?item=tea':
+                if (self.headers.get('Referer') != f'http://{self.headers["Host"]}/menu'
+                        or self.headers.get('Sec-Fetch-Site') != 'same-origin'
+                        or self.headers.get('Sec-Fetch-Mode') != 'navigate'
+                        or self.headers.get('Sec-Fetch-Dest') != 'document' or 'Sec-Fetch-User' in self.headers):
+                    self.send_error(400)
+                    return
+                content, body = 'text/html', b'<!doctype html><title>Second</title><p>Second document</p>'
             elif self.path == '/replacement':
                 content, body = 'text/html', b'<!doctype html><title>Replacement</title><p>New order</p>'
             elif self.path == '/order':
@@ -229,7 +245,7 @@ def application(
             else:
                 self.send_error(404)
                 return
-            self.send_response(404 if self.path == '/missing.png' else 200)
+            self.send_response(404 if self.path in ('/missing.png', '/missing.css') else 200)
             self.send_header('Content-Type', content if content == 'application/wasm' else f'{content}; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(body)))
@@ -351,6 +367,87 @@ def editing(client: capture.Cdp) -> Iterator[str]:
             yield page
 
 
+def document_navigation(client: capture.Cdp) -> None:
+    assets = {
+        '/current': ('text/plain', b'still active'),
+        '/third': ('text/html', b'<!doctype html><title>Third</title><p>Third document</p>'),
+    }
+    with application('') as (other, outside, _, _), \
+            application('', assets=assets, redirects={'/redirect': other}) as (url, requests, release, _), \
+            capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('missing first document')
+        root = url.removesuffix('/menu')
+
+        def history() -> list[dict[str, object]]:
+            state = client.send('Page.getNavigationHistory', session=page)
+            entries = state['entries']
+            if state['currentIndex'] != len(entries) - 1:
+                raise ValueError(f'unexpected history cursor: {state!r}')
+            return entries
+
+        frame = client.send('Page.getFrameTree', session=page)['frameTree']['frame']
+        entries = history()
+        client.send('Network.enable', session=page)
+        client.send('Runtime.enable', session=page)
+        client.send('Page.addScriptToEvaluateOnNewDocument', {
+            'source': "window.start = [location.pathname, typeof window.marker, document.body === null].join('|')",
+        }, session=page)
+
+        for method, path, title in [('replace', '/follow?item=tea', 'Second'), ('assign', '/third', 'Third')]:
+            client.events.clear()
+            source = frame['url']
+            text(client, page, f"window.marker=1; setTimeout(() => location.{method}('{path}'), 30); 'armed'")
+            if requests.get(timeout=5)[0] != path:
+                raise ValueError(f'wrong navigation request for {path}')
+            event = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+            if (event['type'] != 'Document' or event['request']['url'] != root + path
+                    or event['initiator']['type'] != 'script' or event['request']['headers'].get('Referer') != source):
+                raise ValueError(f'wrong document request: {event!r}')
+            next_frame = client.wait_event('Page.frameNavigated', session=page, timeout=5)['frame']
+            if (next_frame['id'] != frame['id'] or next_frame['loaderId'] == frame['loaderId']
+                    or next_frame['loaderId'] != event['loaderId'] or next_frame['url'] != root + path):
+                raise ValueError(f'wrong frame after {method}: {next_frame!r}')
+            client.wait_event('Runtime.executionContextsCleared', session=page, timeout=5)
+            client.wait_event('Runtime.executionContextCreated', session=page, timeout=5)
+            client.wait_event('Page.loadEventFired', session=page, timeout=5)
+            observed = text(client, page, "[document.title, window.start, document.body.innerText.trim()].join('|')")
+            if observed != f"{title}|{path.split('?')[0]}|undefined|true|{title} document":
+                raise ValueError(f'wrong page or startup state: {observed!r}')
+            latest = history()
+            kept = entries[:-1] if method == 'replace' else entries
+            if (latest[:-1] != kept or latest[-1]['url'] != root + path or latest[-1]['title'] != title
+                    or latest[-1]['transitionType'] != 'link' or latest[-1]['id'] in {e['id'] for e in entries}):
+                raise ValueError(f'wrong browser history after {method}: {latest!r}')
+            entries, frame = latest, next_frame
+
+        client.events.clear()
+        text(client, page, "location.replace('/redirect'); 'redirecting'")
+        if requests.get(timeout=5)[0] != '/redirect':
+            raise ValueError('missing redirect')
+        client.wait_event('Network.loadingFailed', session=page, timeout=5)
+        if not outside.empty() or history() != entries or text(client, page, 'document.title') != 'Third':
+            raise ValueError('a redirect left the committed origin or replaced the page')
+        try:
+            text(client, page, "location.assign('/next'); 'loading'")
+            if requests.get(timeout=5)[0] != '/next':
+                raise ValueError('missing pending navigation')
+            if text(client, page, 'document.title') != 'Third':
+                raise ValueError('lost the current page before commit')
+            probe = client.send('Runtime.evaluate', {
+                'expression': """new Promise(resolve => setTimeout(resolve, 20))
+                    .then(() => fetch('/current')).then(r => r.text())""",
+                'returnByValue': True, 'awaitPromise': True,
+            }, session=page, timeout=5)
+            if (probe.get('result', {}).get('value') != 'still active'
+                    or requests.get(timeout=2)[0] != '/current'):
+                raise ValueError(f'current document stalled before commit: {probe!r}')
+            client.send('Page.stopLoading', session=page, timeout=5)
+        finally:
+            release.set()
+        if history() != entries or text(client, page, 'document.title') != 'Third' or not requests.empty():
+            raise ValueError('canceled navigation changed history or lost the document')
+
 def fragment_navigation(client: capture.Cdp) -> None:
     with application('served') as (url, requests, release, _), capture.visit(client, url) as page:
         def frame() -> dict[str, object]:
@@ -452,6 +549,12 @@ def fragment_navigation(client: capture.Cdp) -> None:
         if (not refused.get('errorText') or history() != actual or text(client, page, 'document.URL') != previous
                 or text(client, page, 'String(history.length)') != str(start + len(visited))):
             raise ValueError(f'unsupported directive lost the live document: {refused!r}')
+        resumed = client.send('Page.navigate', {'url': url + '#resume'}, session=page)
+        if (resumed.get('errorText') or 'loaderId' in resumed or frame()['loaderId'] != original['loaderId']
+                or text(client, page, 'String(resolvers.length)') != '1'
+                or text(client, page, 'document.URL') != url + '#resume'
+                or history()[:-1] != actual or history()[-1]['url'] != url + '#resume'):
+            raise ValueError(f'failed to resume after a refused directive: {resumed!r}')
         print('fragment pushes and cancellation kept the loader, state, pending request and Promise')
 
 
@@ -750,8 +853,12 @@ def live_assets(client: capture.Cdp) -> None:
         '/late.js': ('application/javascript', script),
         '/wrong.css': ('text/plain', b'#asset { color: red }'),
         '/wrong.js': ('text/plain', b'window.executions++'),
+        '/missing.css': ('text/css', b'#asset { color: red }'),
+        '/bad.js': ('text/javascript', b'window.executions++; //\xff'),
     }
-    with application('', assets=assets) as (url, requests, _, _), capture.visit(client, url.removesuffix('/menu') + '/assets') as page:
+    redirects = {'/redirect.css': '/late.css?v=2'}
+    with application('', assets=assets, redirects=redirects) as (url, requests, _, _), \
+            capture.visit(client, url.removesuffix('/menu') + '/assets') as page:
         root = url.removesuffix('/menu')
         client.send('Network.enable', session=page)
         response = client.send('Runtime.evaluate', {'expression': """
@@ -786,13 +893,15 @@ def live_assets(client: capture.Cdp) -> None:
             if event['type'] != kind or report != {'body': body.decode(), 'base64Encoded': False}:
                 raise ValueError(f'wrong resource type or body: {event!r} {report!r}')
         refused = client.send('Runtime.evaluate', {'expression': """
-            Promise.all([addAsset('link', '/wrong.css'), addAsset('script', '/wrong.js')]).then(JSON.stringify)
+            Promise.all([addAsset('link', '/wrong.css'), addAsset('script', '/wrong.js'), addAsset('link', '/missing.css'),
+                         addAsset('script', '/bad.js'), addAsset('link', '/redirect.css')]).then(JSON.stringify)
         """, 'returnByValue': True, 'awaitPromise': True}, session=page, timeout=8)
-        if (refused.get('result', {}).get('value') != '["error","error"]'
+        if (json.loads(refused['result']['value']) != ['error'] * 5
                 or text(client, page, state) != '1|ready|rgb(13, 42, 71)'):
-            raise ValueError(f'wrong type changed the document: {refused!r}')
-        arrived = [requests.get(timeout=5)[0] for _ in range(len(assets))]
-        if sorted(arrived) != sorted(assets) or not requests.empty():
+            raise ValueError(f'invalid resource changed the document: {refused!r}')
+        expected = sorted([*assets, *redirects])
+        arrived = [requests.get(timeout=5)[0] for _ in expected]
+        if sorted(arrived) != expected or not requests.empty():
             raise ValueError(f'wrong asset requests: {arrived!r}')
 
 def queued_fetches(client: capture.Cdp) -> None:
@@ -2390,6 +2499,8 @@ def run(browser: Path, case: Case) -> None:
             media_elements(client)
         elif case is Case.INCOMPLETE:
             incomplete(client)
+        elif case is Case.NAVIGATION:
+            document_navigation(client)
         elif case is Case.ASSETS:
             live_assets(client)
         elif case is Case.QUEUE:

@@ -1,0 +1,408 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -12,2 +12,6 @@
+
++/// How a navigation initiated by the page changes browser history.
++#[derive(Clone, Copy, Debug)]
++pub enum PageHistory { Push, Replace }
++
+ #[derive(Clone, Copy, Debug)]
+@@ -15,2 +19,3 @@
+     New,
++    Page { source: i32, history: PageHistory },
+     Initial(i32),
+@@ -67,7 +72,17 @@
+         match kind {
+-            NavigationKind::New => {
++            NavigationKind::New | NavigationKind::Page { .. } => {
+                 let Some(next_id) = self.next_id.checked_add(1) else { return false; };
++                let mut entry = NavigationEntry { id: self.next_id, url: url.into(), requested: requested.into(),
++                    title: String::new(), transition: "typed", source_index: None };
++                if let NavigationKind::Page { source, history } = kind {
++                    if self.entries[self.current].id != source { return false; }
++                    entry.transition = "link";
++                    if matches!(history, PageHistory::Replace) {
++                        self.entries[self.current] = entry;
++                        self.next_id = next_id;
++                        return true;
++                    }
++                }
+                 self.entries.truncate(self.current + 1);
+-                self.entries.push(NavigationEntry { id: self.next_id, url: url.into(),
+-                    requested: requested.into(), title: String::new(), transition: "typed", source_index: None });
++                self.entries.push(entry);
+                 self.next_id = next_id;
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -218,3 +218,3 @@
+     PageControl { id: i32, sink: Weak<SessionSink> },
+-    Initial,
++    NoClient,
+     Local { commands: Arc<Sender<RendererCommand>>, input: Receiver<RendererCommand> },
+@@ -310,2 +310,18 @@
+ impl NavigationCommand {
++    /// A page-initiated navigation must use the current entry's authority.
++    /// A changed entry invalidates the command even on the same target.
++    ///
++    /// # Errors
++    /// Returns an error before network dispatch if the source is no longer current.
++    pub fn page_initiated(&self) -> io::Result<bool> {
++        let crate::registry::NavigationKind::Page { source, .. } = self.kind else { return Ok(false); };
++        let registry = self.registry.upgrade().ok_or(io::ErrorKind::ConnectionAborted)?;
++        let targets = registry.lock().expect("the target registry is not poisoned");
++        let target = targets.get(&self.target_id).ok_or(io::ErrorKind::ConnectionAborted)?;
++        if !target.closed().same_channel(&self.target_closed) || target.history.entries[target.history.current].id != source {
++            return Err(io::ErrorKind::ConnectionAborted.into());
++        }
++        Ok(true)
++    }
++
+     /// Only a fresh navigation on the live target can push a fragment.
+@@ -448,3 +464,3 @@
+
+-    /// Sends a command result to its requesting socket, or completes initial navigation.
++    /// Sends a command result or finishes a navigation without a requesting socket.
+     /// Returns false if the socket or target is gone, or the socket queue is full.
+@@ -454,3 +470,3 @@
+             NavigationReply::PageControl { id, sink } => sink.upgrade().is_some_and(|sink| sink.push(&crate::cdp::discovery_reply(id))),
+-            NavigationReply::Initial | NavigationReply::Local { .. } => !self.target_closed.is_closed(),
++            NavigationReply::NoClient | NavigationReply::Local { .. } => !self.target_closed.is_closed(),
+         }
+@@ -691,2 +707,22 @@
+     }
++
++    /// Create a browser-owned navigation from a validated URL on the live page.
++    /// Capture its stop signal and source entry before yielding to other commands.
++    pub fn page_navigation(&self, frame: &str, document: &CommittedDocument, url: String,
++        history: crate::registry::PageHistory) -> Option<NavigationCommand> {
++        let handler = self.0.upgrade()?;
++        let (source, target_closed, stop) = {
++            let registry = handler.registry();
++            let page = registry.get(frame)?;
++            let closed = page.closed();
++            if document.is_closed() || !closed.same_channel(&document.target.0) || page.url != document.url { return None; }
++            (page.history.entries[page.history.current].id, closed, page.lifecycle.stop.clone())
++        };
++        Some(NavigationCommand {
++            target_id: frame.to_owned(), url, kind: crate::registry::NavigationKind::Page { source, history },
++            target_closed, stop, registry: Arc::downgrade(&handler.registry), admission: None,
++            cache_policy: handler.cache_policy(frame), extra_headers: handler.extra_headers(frame),
++            reload_script: None, referrer: None, reply: Some(NavigationReply::NoClient),
++        })
++    }
+
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -124,2 +124,7 @@
+
++pub enum PageRequest {
++    Transfer { serial: NonZeroU64, kind: web_protocol::RequestKind, reference: String },
++    Navigate { mode: web_protocol::NavigationMode, reference: String },
++}
++
+ pub struct Page {
+@@ -250,3 +255,3 @@
+
+-    pub fn take_request(&mut self) -> io::Result<Option<(NonZeroU64, web_protocol::RequestKind, String)>> {
++    pub fn take_request(&mut self) -> io::Result<Option<PageRequest>> {
+         self.wake = None;
+@@ -260,3 +265,4 @@
+             }
+-            FromPage::Request { serial, kind, reference, .. } => Ok(Some((serial, kind, reference))),
++            FromPage::Request { serial, kind, reference, .. } => Ok(Some(PageRequest::Transfer { serial, kind, reference })),
++            FromPage::Navigate { mode, reference, .. } => Ok(Some(PageRequest::Navigate { mode, reference })),
+             _ => Err(io::ErrorKind::InvalidData.into()),
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -23,3 +23,3 @@
+
+-use crate::browser::{Evaluation, Page};
++use crate::browser::{Evaluation, Page, PageRequest};
+ use crate::cli::BLANK;
+@@ -36,2 +36,3 @@
+     pending: Vec<Pending>,
++    navigation: Option<NavigationCommand>,
+     evaluations: Vec<inspector::Awaited>,
+@@ -117,3 +118,25 @@
+     fn update_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
+-        while let Some((serial, kind, reference)) = self.page.take_request()? {
++        if self.navigation.is_some() { return Ok(()); }
++        while let Some(request) = self.page.take_request()? {
++            let (serial, kind, reference) = match request {
++                PageRequest::Transfer { serial, kind, reference } => (serial, kind, reference),
++                PageRequest::Navigate { mode, reference } => {
++                    let base = self.page.base().ok_or(io::ErrorKind::PermissionDenied)?;
++                    let url = base.join(&reference).map_err(|_| io::ErrorKind::InvalidInput)?;
++                    if base.scheme() != "http" || url.origin() != base.origin() || url.fragment().is_some()
++                        || !url.username().is_empty() || url.password().is_some()
++                        || url[url_parser::Position::BeforePath..] != reference
++                    {
++                        return Err(io::ErrorKind::PermissionDenied.into());
++                    }
++                    let history = match mode {
++                        web_protocol::NavigationMode::Push => devtools_endpoint::registry::PageHistory::Push,
++                        web_protocol::NavigationMode::Replace => devtools_endpoint::registry::PageHistory::Replace,
++                    };
++                    let command = events.page_navigation(&self.frame, &self.document, url.to_string(), history)
++                        .ok_or(io::ErrorKind::ConnectionAborted)?;
++                    self.navigation = Some(command);
++                    break;
++                }
++            };
+             if self.pending.len() == MAX_ACTIVE_SUBRESOURCES || self.pending.iter().any(|item| item.serial == serial) {
+@@ -144,7 +167,59 @@
+
++enum Action {
++    Response { slot: usize, result: io::Result<crate::network::Load> },
++    Inspect(RendererCommand),
++    Wake,
++}
++
++impl Tab {
++    fn poll_action(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Option<Action>> {
++        if let Some(document) = self.page.network_document() { document.expire_idle_connection(); }
++        if self.document.is_closed() { return Poll::Ready(None); }
++        for (slot, pending) in self.pending.iter_mut().enumerate() {
++            if let Poll::Ready(result) = pending.transfer.as_mut().poll(cx) {
++                return Poll::Ready(Some(Action::Response { slot, result }));
++            }
++        }
++        if self.page.wake.is_some_and(|deadline| deadline <= Instant::now()) || self.has_detached_evaluation() {
++            return Poll::Ready(Some(Action::Wake));
++        }
++        self.commands.as_mut().poll_next(cx).map(|command| command.map(Action::Inspect))
++    }
++
++    fn act(&mut self, action: Action, events: &EventPublisher) -> io::Result<()> {
++        match action {
++            Action::Response { slot, result } => self.complete(slot, result, events),
++            Action::Inspect(command) => self.inspect(command, events),
++            Action::Wake => {
++                self.page.wake = None;
++                let result = self.sync_identity(events, None).and_then(|()| self.poll_requests(events));
++                if result.is_err() { self.abandon_evaluations(); }
++                result
++            }
++        }
++    }
++
++    async fn until_replaced(&mut self, events: &EventPublisher) -> io::Result<(crate::network::Load, crate::network::Document)> {
++        loop {
++            interrupt::checkpoint()?;
++            let deadline = self.page.wake;
++            let activity = poll_fn(|cx| self.poll_action(cx));
++            let action = if let Some(deadline) = deadline {
++                smol::future::or(activity, async {
++                    smol::Timer::at(deadline).await;
++                    Some(Action::Wake)
++                }).await
++            } else {
++                activity.await
++            }.ok_or(io::ErrorKind::ConnectionAborted)?;
++            self.act(action, events)?;
++            if self.navigation.is_some() { return Err(io::ErrorKind::Interrupted.into()); }
++            smol::future::yield_now().await;
++        }
++    }
++}
++
+ enum Event {
+-    Response { tab: usize, slot: usize, result: io::Result<crate::network::Load> },
+     Page(Option<PageCommand>),
+-    Inspect(usize, Option<RendererCommand>),
+-    Wake(usize),
++    Renderer(usize, Option<Action>),
+     Checkpoint,
+@@ -157,14 +232,7 @@
+         for (index, tab) in tabs.iter_mut().enumerate() {
+-            if let Some(document) = tab.page.network_document() { document.expire_idle_connection(); }
+-            if tab.document.is_closed() { return Poll::Ready(Event::Inspect(index, None)); }
+-            for (slot, pending) in tab.pending.iter_mut().enumerate() {
+-                if let Poll::Ready(result) = pending.transfer.as_mut().poll(cx) {
+-                    return Poll::Ready(Event::Response { tab: index, slot, result });
+-                }
++            if let Some(command) = tab.navigation.take() {
++                return Poll::Ready(Event::Page(Some(PageCommand::Navigate(command))));
+             }
+-            if tab.page.wake.is_some_and(|deadline| deadline <= Instant::now()) || tab.has_detached_evaluation() {
+-                return Poll::Ready(Event::Wake(index));
+-            }
+-            if let Poll::Ready(command) = tab.commands.as_mut().poll_next(cx) {
+-                return Poll::Ready(Event::Inspect(index, command));
++            if let Poll::Ready(action) = tab.poll_action(cx) {
++                return Poll::Ready(Event::Renderer(index, action));
+             }
+@@ -235,2 +303,8 @@
+         };
++        let source = if command.page_initiated().map_err(|_| NavigationFailure::Stopped)? {
++            let index = existing.ok_or(NavigationFailure::Stopped)?;
++            Some(self.tabs[index].page.base().cloned().ok_or(NavigationFailure::Stopped)?)
++        } else {
++            None
++        };
+         let mut observation = None;
+@@ -245,7 +319,13 @@
+         let (url, path, html, chain) = if network {
+-            let mut nav = crate::network::Navigation::start(&self.events, frame, &loader);
+-            let (load, document) = crate::network::document(
+-                &self.network, requested, command.cache_policy(), identity.headers, &mut nav, || target.closed(),
+-            ).await
+-                .map_err(|e| e.to_string())?;
++            let mut nav = crate::network::Navigation::start(&self.events, frame, &loader, source.as_ref());
++            let (load, document) = {
++                let fetch = crate::network::document(
++                    &self.network, requested, command.cache_policy(), identity.headers, &mut nav, || target.closed(),
++                );
++                if let (Some(_), Some(index)) = (&source, existing) {
++                    smol::future::or(fetch, self.tabs[index].until_replaced(&self.events)).await
++                } else {
++                    fetch.await
++                }
++            }.map_err(|e| e.to_string())?;
+             observation = Some(nav);
+@@ -267,2 +347,11 @@
+         let title = page.title().map_err(|error| error.to_string())?;
++        if let (Some(_), Some(index)) = (&source, existing) {
++            let old = &mut self.tabs[index];
++            for _ in 0..old.commands.len() {
++                if old.document.is_closed() { return Err(NavigationFailure::Stopped); }
++                let Ok(request) = old.commands.try_recv() else { break; };
++                old.inspect(request, &self.events).map_err(|error| error.to_string())?;
++                if old.navigation.is_some() { return Err(NavigationFailure::Stopped); }
++            }
++        }
+         let context = self.next_context;
+@@ -277,3 +366,3 @@
+             agent: command.user_agent_override(),
+-            frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), evaluations: Vec::new(),
++            frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), navigation: None, evaluations: Vec::new(),
+             commands: Box::pin(recv), context, exception_id: 0, unique: UniqueContextId::random(), runtime: Vec::new(),
+@@ -344,24 +433,7 @@
+                 }
+-                Event::Response { tab: index, slot, result } => {
+-                    if let Err(error) = self.tabs[index].complete(slot, result, &self.events) {
+-                        eprintln!("manganese: failed to deliver a response: {error}");
+-                    }
+-                    self.tabs.rotate_left(index + 1);
+-                }
+-                Event::Wake(index) => {
+-                    let tab = &mut self.tabs[index];
+-                    tab.page.wake = None;
+-                    if let Err(error) = tab.sync_identity(&self.events, None).and_then(|()| tab.poll_requests(&self.events))
+-                        && !(error.kind() == io::ErrorKind::ConnectionAborted
+-                            && (self.requests.is_shutdown() || tab.document.is_closed())) {
+-                        tab.abandon_evaluations();
+-                        eprintln!("manganese: failed to advance the page: {error}");
+-                    }
+-                    self.tabs.rotate_left(index + 1);
+-                }
+-                Event::Inspect(index, Some(command)) => {
+-                    if let Err(error) = self.tabs[index].inspect(command, &self.events)
++                Event::Renderer(index, Some(action)) => {
++                    if let Err(error) = self.tabs[index].act(action, &self.events)
+                         && !(error.kind() == io::ErrorKind::ConnectionAborted
+                             && (self.requests.is_shutdown() || self.tabs[index].document.is_closed())) {
+-                        eprintln!("manganese: failed to read page requests: {error}");
++                        eprintln!("manganese: failed to advance the page: {error}");
+                     }
+@@ -369,3 +441,3 @@
+                 }
+-                Event::Inspect(index, None) => { self.tabs.swap_remove(index); }
++                Event::Renderer(index, None) => { self.tabs.swap_remove(index); }
+                 Event::Checkpoint => {}
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -135,3 +135,3 @@
+     let kind = navigation.kind();
+-    let source = (kind != Kind::Document).then_some(&document.url);
++    let source = navigation.source(document);
+     let session = &document.session;
+@@ -144,2 +144,3 @@
+     let parsed = policy(url, source)?;
++    let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
+     checkpoint(deadline, closed)?;
+@@ -150,3 +151,2 @@
+     let cookie = session.header(url)?;
+-    let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
+     let mut request = Request {
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -24,6 +24,6 @@
+ #[derive(Clone, Copy, Eq, PartialEq)]
+-enum Initiator { Navigation, Parser, Script }
++enum Initiator<'a> { Navigation, Location(&'a Url), Parser, Script }
+
+ pub struct Navigation<'a> {
+-    initiator: Initiator,
++    initiator: Initiator<'a>,
+     kind: Kind,
+@@ -114,4 +114,12 @@
+ impl<'a> Navigation<'a> {
+-    pub fn start(events: &'a EventPublisher, frame: &'a str, loader: &'a str) -> Self {
+-        Self::new(events, frame, loader, Kind::Document, Initiator::Navigation)
++    pub fn start(events: &'a EventPublisher, frame: &'a str, loader: &'a str, source: Option<&'a Url>) -> Self {
++        Self::new(events, frame, loader, Kind::Document, source.map_or(Initiator::Navigation, Initiator::Location))
++    }
++
++    pub(super) fn source<'s>(&'s self, document: &'s super::Document) -> Option<&'s Url> {
++        match self.initiator {
++            Initiator::Navigation => None,
++            Initiator::Location(url) => Some(url),
++            Initiator::Parser | Initiator::Script => Some(&document.url),
++        }
+     }
+@@ -133,3 +141,3 @@
+
+-    fn new(events: &'a EventPublisher, frame: &'a str, loader: &'a str, kind: Kind, initiator: Initiator) -> Self {
++    fn new(events: &'a EventPublisher, frame: &'a str, loader: &'a str, kind: Kind, initiator: Initiator<'a>) -> Self {
+         let request = if kind == Kind::Document { loader.to_owned() } else { RandomIds.target_id() };
+@@ -173,3 +181,3 @@
+             Initiator::Navigation => (r#"{"type":"other"}"#.to_owned(), "VeryHigh"),
+-            Initiator::Script => (r#"{"type":"script"}"#.to_owned(), "High"),
++            Initiator::Location(_) | Initiator::Script => (r#"{"type":"script"}"#.to_owned(), "High"),
+             Initiator::Parser => (
+@@ -179,5 +187,8 @@
+         };
+-        let mut fields = transport::headers(self.kind, parsed, &base.agent);
++        let source = self.source(base);
++        let mut fields = transport::headers(self.kind, parsed, &base.agent, source.is_some());
+         fields.extend(cache_load.headers().iter().map(|&(name, value)| (name.to_vec(), value.to_vec())));
+-        if self.kind != Kind::Document { fields.push((b"Referer".to_vec(), document.as_bytes().to_vec())); }
++        if let Some(source) = source {
++            fields.push((b"Referer".to_vec(), source[..Position::AfterQuery].as_bytes().to_vec()));
++        }
+         let fields: Vec<_> = fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+@@ -187,3 +198,3 @@
+             self.capture = Some(match self.initiator {
+-                Initiator::Navigation => self.events.observe_document(self.frame, self.loader),
++                Initiator::Navigation | Initiator::Location(_) => self.events.observe_document(self.frame, self.loader),
+                 Initiator::Script => self.events.observe_resource(self.frame, self.loader, &self.request)?,
+--- a/crates/manganese/src/network/transport.rs
++++ b/crates/manganese/src/network/transport.rs
+@@ -35,3 +35,3 @@
+
+-pub(super) fn headers(kind: Kind, url: &RequestUrl, agent: &super::AgentHeaders) -> Vec<(Vec<u8>, Vec<u8>)> {
++pub(super) fn headers(kind: Kind, url: &RequestUrl, agent: &super::AgentHeaders, same_origin: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
+     let mut headers = Vec::new();
+@@ -56,3 +56,3 @@
+         let (site, mode, destination) = match kind {
+-            Kind::Document => ("none", "navigate", "document"),
++            Kind::Document => (if same_origin { "same-origin" } else { "none" }, "navigate", "document"),
+             Kind::Xhr => ("same-origin", "cors", "empty"),
+@@ -65,3 +65,3 @@
+         add("Sec-Fetch-Mode", mode);
+-        if kind == Kind::Document { add("Sec-Fetch-User", "?1"); }
++        if kind == Kind::Document && !same_origin { add("Sec-Fetch-User", "?1"); }
+         add("Sec-Fetch-Dest", destination);
+@@ -73,3 +73,3 @@
+ pub(super) fn prepare(request: Request, url: RequestUrl) -> RequestInfo {
+-    let mut headers = headers(request.kind, &url, &request.agent);
++    let mut headers = headers(request.kind, &url, &request.agent, !request.referer.is_empty());
+     for (name, value) in request.validators.fields() {
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -650,3 +650,3 @@
+                 NavigationReply::Local { commands, input }
+-            } else { NavigationReply::Initial };
++            } else { NavigationReply::NoClient };
+             let command = NavigationCommand { target_id: target.id.clone(), kind: crate::registry::NavigationKind::Initial(target.history.entries[target.history.current].id),
