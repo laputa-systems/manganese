@@ -1150,11 +1150,14 @@ mod tests {
     fn auto_attach_requires_the_routed_attachment() {
         let command = br#"{"id":7,"sessionId":"A","method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}"#;
         let page = Session::Page("example".to_owned());
-        let request = auto_attach_request(command, &page, Some("A")).unwrap().unwrap();
+        let request = auto_attach_request(command, &page, Some("A"))
+            .expect("matching attachment must route the command")
+            .expect("valid auto-attach parameters");
         assert_eq!(request.id, 7);
-        assert!(request.enabled && request.flattened);
-        assert!(auto_attach_request(command, &page, Some("B")).is_none());
-        assert!(auto_attach_request(command, &page, None).is_none());
+        assert!(request.enabled, "lost autoAttach flag");
+        assert!(request.flattened, "lost flatten flag");
+        assert!(auto_attach_request(command, &page, Some("B")).is_none(), "accepted another session");
+        assert!(auto_attach_request(command, &page, None).is_none(), "accepted an unscoped route");
     }
 
     #[test]
