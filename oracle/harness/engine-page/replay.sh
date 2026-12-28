@@ -193,6 +193,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/HTML/Navigator.idl Libraries/LibWeb/HTML/HTMLCanvasElement.idl \
         Libraries/LibWeb/Bindings/Rust/src/html/navigator.rs Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs \
         Libraries/LibWeb/Bindings/Rust/src/internals/internals.rs Libraries/LibWeb/Bindings/Rust/src/webidl/promise.rs \
+        Libraries/LibWeb/Painting/PaintFacts.cpp \
         Libraries/LibWeb/Bindings/Rust/src/media_capture/media_devices.rs Libraries/LibWeb/MediaCapture/MediaDevices.cpp \
         Libraries/LibWasm/Engine/Cargo.toml Libraries/LibWasm/Engine/src/runtime/mod.rs \
         Libraries/LibWasm/Engine/src/runtime/jit.rs Libraries/LibWasm/Engine/src/runtime/suspension.rs \
@@ -210,7 +211,7 @@ if [ "$variant" = static ]; then
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client suffix caption margin-trim trim-layout; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client frame suffix caption margin-trim trim-layout; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     if [ -d "$out/inputs" ]; then

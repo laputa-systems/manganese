@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **[Native engine](#campaign-native-engine), 2026-12-27.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
+- **[Native engine](#campaign-native-engine), 2026-12-28.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
 
 - **[Appliance 3.1](../oracle/launch/contract/shadowdriver/README.md), 2026-12-27.**
   The owner approved switching clause 7.5 after matching manifest 3.
@@ -20,7 +20,7 @@ This is the single plan for this repository: all current and future work, and th
   fork with a CDP adapter now passes both shared ten-tab orders,
   profile restart and the ten-origin storage check. The staged
   fork also painted a PNG and a child frame. The embedded
-  host has since matched the PNG. Child frames remain open.
+  host has since matched both in the same-origin case.
   The fork used eight executables, stopped at the original crawler's
   process check and missed six protected web cases.
   Both hosts fit the 384 MiB trial group. Only Manganese applied
@@ -57,25 +57,25 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,506,912 byte file with embedded fonts. All 26 browser journeys,
+  163,738,064 byte file with embedded fonts. All 34 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,368,000 charged
-  bytes and at 124,903,424 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,236,928 charged
+  bytes and at 119,701,504 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
   the pool. Both live tabs survived. Both operations worked again
   after restoring the limit. Concurrent growth remains subject to
   the hard caps. With synchronous rendering and active
-  page timers both profiles passed 127 of 134 scripted assertions
+  page timers both profiles passed 132 of 134 scripted assertions
   and nine of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
   from Vanadium `2346f74`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `1ddfcb00`. The
+  the protocol and facade from Vanadium `e33deb34`. The
   [Loupe reader](../oracle/harness/engine-page/README.md#loupe-reader)
   fetched its generated Wasm module. All eight extractor names and
   the article, Markdown and metadata matched Hydrogen and the
@@ -92,7 +92,7 @@ This is the single plan for this repository: all current and future work, and th
   The product pin stays
   at `5db8c4a1`. Removing the [camera and WebRTC clients](../oracle/harness/engine-page/README.md#camera-and-webrtc-clients)
   cut 315,112 bytes. Dropping [unused compositor and media paths](../oracle/harness/engine-page/README.md#unused-compositor-and-media-paths)
-  saved another 497,032. The link still needs 712 Ladybird C++ objects,
+  saved another 497,032. The link still needs 713 Ladybird C++ objects,
   four facade objects and native libraries beyond the shipping allowance.
   Keep it experimental. The [collector review](../oracle/harness/engine-page/README.md#collector-and-page-lifetime)
   found a weak token retained by LibJS. The fix passed the page
@@ -104,9 +104,12 @@ This is the single plan for this repository: all current and future work, and th
   `7bf882a6` with Vanadium `1562265`. [PNG files](../oracle/harness/engine-page/README.md#same-origin-png-files)
   now load through the browser. A scaled image and an indexed CSS
   background matched reference boxes. The fixed background case in
-  the web sample passed in both profiles. The [two documents with
-  child frames](../oracle/harness/engine-page/README.md#child-navigation-and-css-images)
-  remain unsupported.
+  the web sample passed in both profiles. The [local frame checks](../oracle/harness/engine-page/README.md#local-frame-behavior)
+  cover initial same-origin HTTP and inline documents, clipped
+  pixels, trusted input, network events and response bodies.
+  The custom elements document added five passes. The form
+  direction test still needs a query on the child URL. Keep
+  cross-origin frames and DevTools frame enumeration open.
   [Software canvas](../oracle/harness/engine-page/README.md#software-canvas-and-jpeg-export)
   matched the CSS reference and all 18 Hydrogen JPEG files. The
   static link replaced the native JPEG writer and codec with the
@@ -1331,9 +1334,9 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Rendering and text | 72 | Use the existing software path without a compositor service. Check the recorded operations against the Rust painter before replacing Skia. Compare the existing shaping and raster stack on the same fonts before removing FreeType and HarfBuzz. Include Unicode and codecs. |
 | Media | 25 | Separate audio and media dispatch from the pinned decoder exceptions. Test the kept streams through the browser. |
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
-| LibWeb and LibWebCommon | 437 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
+| LibWeb and LibWebCommon | 438 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 3,574,006 bytes of text. It dominates the
+The last row accounts for 3,652,331 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

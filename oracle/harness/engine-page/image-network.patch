@@ -1,70 +1,144 @@
 --- a/crates/manganese/src/network.rs
 +++ b/crates/manganese/src/network.rs
-@@ -29 +29 @@
+@@ -28,3 +28,3 @@
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -enum Kind { Document, Script, Style, Xhr }
-+enum Kind { Document, Script, Style, Image, Xhr }
-@@ -40,3 +40,4 @@
-             Self::Document => MAX_HTML,
--            Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
-+            Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
++enum Kind { Document, ChildDocument, Script, Style, Image, Xhr }
+
+@@ -39,4 +39,5 @@
+         match self {
+-            Self::Document => MAX_HTML,
++            Self::Document | Self::ChildDocument => MAX_HTML,
+             Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
 +            Self::Image => 4 << 20,
          }
-@@ -209,3 +210,3 @@
+@@ -206,2 +207,6 @@
+     check_policy(head)?;
++    if kind == Kind::ChildDocument && (head.response_code() != 200
++        || head.has_header(b"X-Frame-Options") || head.has_header(b"Refresh")) {
++        return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported frame response"));
++    }
+     if http1::redirect::is_redirect_status(head.response_code()) { return Ok(()); }
+@@ -209,3 +214,3 @@
      if matches!(head.response_code(), 204 | 205 | 206 | 300..=399)
 -        || (matches!(kind, Kind::Style | Kind::Script) && !(200..300).contains(&head.response_code())) {
 +        || (matches!(kind, Kind::Style | Kind::Script | Kind::Image) && !(200..300).contains(&head.response_code())) {
          return Err(io::Error::other("net::ERR_INVALID_RESPONSE"));
-@@ -220,3 +221,4 @@
-         Kind::Document => mime.eq_ignore_ascii_case(b"text/html"),
--        Kind::Style => mime.eq_ignore_ascii_case(b"text/css"),
-+        Kind::Style => mime.eq_ignore_ascii_case(b"text/css"),
+@@ -219,4 +224,5 @@
+         Kind::Xhr => true,
+-        Kind::Document => mime.eq_ignore_ascii_case(b"text/html"),
++        Kind::Document | Kind::ChildDocument => mime.eq_ignore_ascii_case(b"text/html"),
+         Kind::Style => mime.eq_ignore_ascii_case(b"text/css"),
 +        Kind::Image => mime.eq_ignore_ascii_case(b"image/png"),
          Kind::Script => mime.eq_ignore_ascii_case(b"text/javascript") || mime.eq_ignore_ascii_case(b"application/javascript"),
-@@ -259,3 +261,5 @@
+@@ -259,3 +265,5 @@
          if !http1::redirect::is_redirect_status(response.head.response_code()) {
 -            str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
 +            if navigation.kind() != Kind::Image {
 +                str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
 +            }
              source.accept(&fetch.document.session, &url, &response, navigation)?;
-@@ -314,3 +318,4 @@
-         web_protocol::Destination::ClassicScript => Kind::Script,
--        web_protocol::Destination::Style => Kind::Style,
-+        web_protocol::Destination::Style => Kind::Style,
+@@ -315,2 +323,4 @@
+         web_protocol::Destination::Style => Kind::Style,
 +        web_protocol::Destination::Image => Kind::Image,
++        web_protocol::Destination::ChildDocument => Kind::ChildDocument,
      };
 --- a/crates/manganese/src/network/navigation.rs
 +++ b/crates/manganese/src/network/navigation.rs
-@@ -125,3 +125,4 @@
-             Kind::Script => "Script",
--            Kind::Style => "Stylesheet",
-+            Kind::Style => "Stylesheet",
+@@ -29,2 +29,3 @@
+     loader: &'a str,
++    child_frame: Option<String>,
+     capture: Option<DocumentCapture>,
+@@ -115,3 +116,11 @@
+         let request = if kind == Kind::Document { loader.to_owned() } else { RandomIds.target_id() };
+-        Self { events, frame, loader, kind, request, capture: None, redirect: None }
++        let child_frame = (kind == Kind::ChildDocument).then(|| RandomIds.target_id());
++        Self { events, frame, loader, child_frame, kind, request, capture: None, redirect: None }
++    }
++
++    fn network_ids(&self) -> (&str, &str) {
++        match &self.child_frame {
++            Some(id) => (id, &self.request),
++            None => (self.frame, self.loader),
++        }
+     }
+@@ -122,3 +131,3 @@
+         match self.kind {
+-            Kind::Document => "Document",
++            Kind::Document | Kind::ChildDocument => "Document",
+             Kind::Xhr => "XHR",
+@@ -126,2 +135,3 @@
+             Kind::Style => "Stylesheet",
 +            Kind::Image => "Image",
          }
-@@ -145,3 +146,3 @@
+@@ -145,3 +155,3 @@
              Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), "High"),
 -            Kind::Script | Kind::Style => (
-+            Kind::Script | Kind::Style | Kind::Image => (
++            Kind::Script | Kind::Style | Kind::Image | Kind::ChildDocument => (
                  format!(r#"{{"type":"parser","url":{}}}"#, string(document)),
-@@ -160,3 +161,3 @@
+@@ -160,8 +170,10 @@
                  Kind::Xhr => self.events.observe_resource(self.frame, self.loader, &self.request)?,
 -                Kind::Style | Kind::Script => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
-+                Kind::Style | Kind::Script | Kind::Image => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
++                Kind::Style | Kind::Script | Kind::Image | Kind::ChildDocument => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
              });
+         }
++        let (frame, loader) = self.network_ids();
++        let document_url = if self.child_frame.is_some() { url } else { document };
+         self.publish("requestWillBeSent", &format!(
+             r#""loaderId":"{}","frameId":"{}","type":"{}","documentURL":{},"wallTime":{wall},"request":{{"url":{}{fragment},"method":"GET","headers":{},"initialPriority":"{priority}","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{initiator},"redirectHasExtraInfo":false{redirect}"#,
+-            self.loader, self.frame, self.resource_type(), string(document), string(url), headers(&fields)
++            loader, frame, self.resource_type(), string(document_url), string(url), headers(&fields)
+         ));
+@@ -191,5 +203,6 @@
+         }
++        let (frame, loader) = self.network_ids();
+         self.publish("responseReceived", &format!(
+             r#""loaderId":"{}","frameId":"{}","type":"{}","hasExtraInfo":false,"response":{info}"#,
+-            self.loader, self.frame, self.resource_type()
++            loader, frame, self.resource_type()
+         ));
 --- a/crates/manganese/src/network/wire.rs
 +++ b/crates/manganese/src/network/wire.rs
-@@ -80,3 +80,3 @@
+@@ -80,3 +80,5 @@
      for value in request.agent.overrides() { put(&mut data, value)?; }
 -    let code = match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4 };
-+    let code = match request.kind { Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4, Kind::Image => 6 };
++    let code = match request.kind {
++        Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4, Kind::Image => 6, Kind::ChildDocument => 7,
++    };
      send(socket, turn, REQUEST_TAG | code, &data)
-@@ -115,3 +115,4 @@
-         3 => Kind::Style,
--        4 => Kind::Xhr,
-+        4 => Kind::Xhr,
+@@ -116,2 +118,4 @@
+         4 => Kind::Xhr,
 +        6 => Kind::Image,
++        7 => Kind::ChildDocument,
          _ => return Err(invalid()),
-@@ -486,2 +487,22 @@
+@@ -483,2 +487,46 @@
+         }
++    }
++
++    #[test]
++    fn child_response_requires_an_unrestricted_html_document() {
++        use super::super::delivery;
++        for (status, header, accepted) in [
++            ("200 OK", "Content-Type: text/html", true),
++            ("200 OK", "Content-Type: text/plain", false),
++            ("200 OK", "Content-Type: text/html; charset=iso-8859-1", false),
++            ("200 OK", "Content-Type: text/html\r\nX-Frame-Options: DENY", false),
++            ("200 OK", "Content-Type: text/html\r\nContent-Security-Policy: frame-ancestors 'none'", false),
++            ("200 OK", "Content-Type: text/html\r\nRefresh: 0; url=/other", false),
++            ("302 Found", "Content-Type: text/html\r\nLocation: /redirect", false),
++            ("404 Not Found", "Content-Type: text/html", false),
++        ] {
++            let response = format!("HTTP/1.1 {status}\r\n{header}\r\n\r\n");
++            let head = HttpResponseHeaders::try_to_create(response.as_bytes()).unwrap();
++            let value = delivery(&head, Kind::ChildDocument);
++            if accepted {
++                value.unwrap();
++            } else {
++                assert_eq!(value.unwrap_err().kind(), io::ErrorKind::Unsupported, "{response}");
++            }
++        }
++    }
++
 +    #[test]
 +    fn image_reply_bounds_encoded_and_delivered_bytes_independently() {
 +        let (a, b) = sockets();
@@ -83,38 +157,36 @@
 +            let result = response(&b, Turn::FIRST, Kind::Image, false);
 +            assert_eq!(result.is_ok(), accepted, "encoded {encoded}, delivered {delivered}");
 +        }
-+    }
-+
-     #[test]
-     fn response_lengths_must_match_the_delivered_representation() {
+     }
 --- a/crates/manganese/src/network/h2.rs
 +++ b/crates/manganese/src/network/h2.rs
-@@ -20,3 +20,3 @@
-         Kind::Document | Kind::Style => ("u=0, i", RequestPriority::Highest),
+@@ -19,4 +19,4 @@
+     let (urgency, priority) = match kind {
+-        Kind::Document | Kind::Style => ("u=0, i", RequestPriority::Highest),
 -        Kind::Script | Kind::Xhr => ("u=1, i", RequestPriority::Medium),
++        Kind::Document | Kind::ChildDocument | Kind::Style => ("u=0, i", RequestPriority::Highest),
 +        Kind::Script | Kind::Image | Kind::Xhr => ("u=1, i", RequestPriority::Medium),
      };
 --- a/crates/manganese/src/network/transport.rs
 +++ b/crates/manganese/src/network/transport.rs
-@@ -51,3 +51,4 @@
+@@ -49,5 +49,6 @@
+     add("Accept", match kind {
+-        Kind::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
++        Kind::Document | Kind::ChildDocument => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
          Kind::Script | Kind::Xhr => "*/*",
--        Kind::Style => "text/css,*/*;q=0.1",
-+        Kind::Style => "text/css,*/*;q=0.1",
+         Kind::Style => "text/css,*/*;q=0.1",
 +        Kind::Image => "image/png",
      });
-@@ -57,3 +58,4 @@
-             Kind::Xhr => ("same-origin", "cors", "empty"),
--            Kind::Style => ("same-origin", "no-cors", "style"),
-+            Kind::Style => ("same-origin", "no-cors", "style"),
+@@ -58,2 +59,4 @@
+             Kind::Style => ("same-origin", "no-cors", "style"),
 +            Kind::Image => ("same-origin", "no-cors", "image"),
++            Kind::ChildDocument => ("same-origin", "navigate", "iframe"),
              Kind::Script => ("same-origin", "no-cors", "script"),
 --- a/crates/manganese/src/resources.rs
 +++ b/crates/manganese/src/resources.rs
-@@ -31,3 +31,4 @@
-     let allowed = match destination {
--        Destination::Style => mime.matches("text", "css"),
-+        Destination::Style => mime.matches("text", "css"),
-+        Destination::Image => false,
+@@ -32,2 +32,3 @@
+         Destination::Style => mime.matches("text", "css"),
++        Destination::Image | Destination::ChildDocument => false,
          Destination::ClassicScript => mime.matches("text", "javascript") || mime.matches("application", "javascript"),
 --- a/crates/manganese/src/packet.rs
 +++ b/crates/manganese/src/packet.rs

@@ -152,6 +152,8 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
         1 => Destination::ClassicScript,
         #[cfg(feature = "embedded")]
         2 => Destination::Image,
+        #[cfg(feature = "embedded")]
+        3 => Destination::ChildDocument,
         _ => return false,
     };
     CURRENT.with(|slot| {

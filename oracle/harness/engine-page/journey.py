@@ -57,6 +57,13 @@ class Case(StrEnum):
     CANVAS = 'canvas'
     JPEG = 'jpeg'
     CHILD = 'child'
+    CHILD_PIXELS = 'child-pixels'
+    CHILD_INPUT = 'child-input'
+    CHILD_BUDGET = 'child-budget'
+    CHILD_NETWORK = 'child-network'
+    CHILD_LOAD = 'child-load'
+    CHILD_INLINE = 'child-inline'
+    CHILD_REFUSAL = 'child-refusal'
     SILENT = 'silent'
     SOCKET = 'socket'
     MEDIA = 'media'
@@ -144,7 +151,22 @@ def application(
                     #anchor{position:absolute;left:11px;top:300px;width:35px;height:27px}</style>
                     <span id=words>one two three four</span><div id=anchor></div>"""
             elif self.path == '/frame':
-                content, body = 'text/html', b"<!doctype html><iframe srcdoc='example'></iframe>"
+                content, body = 'text/html', b"<!doctype html><iframe sandbox srcdoc='example'></iframe>"
+            elif self.path == '/child-cross' and image_origin is not None:
+                content = 'text/html'
+                body = f'<!doctype html><iframe src="{image_origin}/replacement"></iframe>'.encode()
+            elif self.path == '/child-sandbox':
+                content, body = 'text/html', b'<!doctype html><iframe sandbox src="/replacement"></iframe>'
+            elif self.path == '/child-query':
+                content, body = 'text/html', b'<!doctype html><iframe src="/replacement?a"></iframe>'
+            elif self.path == '/child-restricted':
+                content, body = 'text/html', b'<!doctype html><iframe src="/restricted"></iframe>'
+            elif self.path == '/restricted':
+                content, body = 'text/html', b'<!doctype html><title>Restricted</title>'
+            elif self.path == '/child-nested':
+                content, body = 'text/html', b'<!doctype html><iframe src="/nested"></iframe>'
+            elif self.path == '/nested':
+                content, body = 'text/html', b'<!doctype html><iframe src="/replacement"></iframe>'
             elif self.path == '/cross' and image_origin is not None:
                 content = 'text/html'
                 body = f'<!doctype html><img id=tile src="{image_origin}/stripes.png">'.encode()
@@ -201,6 +223,8 @@ def application(
             self.send_header('Content-Length', str(len(body)))
             if self.path in ('/next', '/api/promotions'):
                 self.send_header('Set-Cookie', 'late=one; Path=/; HttpOnly; SameSite=Strict')
+            elif self.path == '/restricted':
+                self.send_header('X-Frame-Options', 'DENY')
             elif self.path == '/basket':
                 self.send_header('Set-Cookie', 'hidden=yes; Path=/; HttpOnly; SameSite=Strict')
             try:
@@ -1033,6 +1057,295 @@ def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
         print('completed', observed, after, flush=True)
 
 
+def child_input(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        state = text(client, page, """
+            const frame = document.createElement('iframe');
+            frame.style.cssText='position:absolute;left:47px;top:76px;border:3px solid;width:180px;height:76px';
+            document.body.appendChild(frame);
+            const child = frame.contentDocument;
+            child.body.style.margin='0';
+            child.body.innerHTML='<input id=inner style="width:140px;height:36px">';
+            const input = child.getElementById('inner');
+            window.events=[];
+            document.onclick = () => events.push('parent');
+            input.onclick = e => events.push([e.isTrusted,e.clientX,e.clientY].join(','));
+            input.oninput = e => events.push(e.isTrusted);
+            window.controls = {frame,child,input};
+            String(child.activeElement===child.body && document.activeElement===field)
+        """)
+        if state != 'true':
+            raise ValueError(f'unexpected initial focus: {state!r}')
+        click(client, page, 69, 93)
+        client.send('Input.insertText', {'text': 'π'}, session=page)
+        send_key(client, page, KeyPhase.DOWN, ' ', 'Space', 32, ' ')
+        send_key(client, page, KeyPhase.UP, ' ', 'Space', 32)
+        actual = text(client, page, """[document.activeElement===controls.frame,
+            controls.child.activeElement===controls.input, controls.input.value, field.value, ...events].join('|')""")
+        if actual != 'true|true|π ||true,19,14|true|true':
+            raise ValueError(f'child focus, coordinates or input: {actual!r}')
+        text(client, page, "controls.frame.remove();'removed'")
+        click(client, page, 69, 93)
+        if text(client, page, "events.join('|')") != 'true,19,14|true|true|parent':
+            raise ValueError('parent did not regain the child hit region after removal')
+        print('child received a trusted click and text, parent regained hit region after removal', flush=True)
+
+
+def child_network(client: capture.Cdp) -> None:
+    bodies = {
+        '/tree': b'<!doctype html><body><iframe src="/first"></iframe><iframe src="/second"></iframe>',
+        '/first': b'<!doctype html><body>first child',
+        '/second': b'<!doctype html><body>second child',
+    }
+    assets = {path: ('text/html', body) for path, body in bodies.items()}
+    with application('', assets=assets) as (url, _, _, _), capture.visit(client, url) as page:
+        client.send('Network.enable', session=page)
+        base = url.removesuffix('/menu')
+        reply = client.send('Page.navigate', {'url': base + '/tree'}, session=page)
+        if reply.get('errorText') or not reply.get('loaderId'):
+            raise capture.NavigationError(reply)
+        deadline = time.monotonic() + 15
+        while True:
+            event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
+            if event.get('loaderId') == reply['loaderId'] and event.get('name') == 'load':
+                break
+        labels = text(client, page, "Array.from(frames, frame => frame.document.body.textContent).join('|')")
+        if labels != 'first child|second child':
+            raise ValueError(f'unexpected frame contents {labels!r}')
+        requests = {}
+        responses = {}
+        finished = []
+        for event in client.events:
+            if event.get('sessionId') != page:
+                continue
+            params = event.get('params', {})
+            if event['method'] == 'Network.loadingFinished':
+                finished.append(params['requestId'])
+            if params.get('type') != 'Document':
+                continue
+            if event['method'] == 'Network.requestWillBeSent':
+                url = params['request']['url']
+                if url in requests or params['documentURL'] != url:
+                    raise ValueError(f'invalid frame document request {params!r}')
+                requests[url] = params
+            if event['method'] == 'Network.responseReceived':
+                url = params['response']['url']
+                if url in responses or params['response']['status'] != 200:
+                    raise ValueError(f'invalid frame response {params!r}')
+                responses[url] = params
+        urls = {base + path for path in bodies}
+        if requests.keys() != urls or responses.keys() != urls:
+            raise ValueError(f'expected three documents, got {requests.keys()=} {responses.keys()=}')
+        frames = set()
+        loaders = set()
+        for path, body in bodies.items():
+            request, response = requests[base + path], responses[base + path]
+            frame, loader = request['frameId'], request['loaderId']
+            if (not frame or not loader or frame in frames or loader in loaders or request['requestId'] != loader
+                    or response['frameId'] != frame or response['loaderId'] != loader
+                    or response['requestId'] != loader or finished.count(loader) != 1):
+                raise ValueError(f'frame network identity {path}: {request!r} {response!r}')
+            if path == '/tree' and (reply['frameId'], reply['loaderId']) != (frame, loader):
+                raise ValueError(f'main navigation does not own its request: {reply!r}')
+            frames.add(frame)
+            loaders.add(loader)
+            result = client.send('Network.getResponseBody', {'requestId': loader}, session=page)
+            if result != {'body': body.decode(), 'base64Encoded': False}:
+                raise ValueError(f'wrong frame response body for {path}: {result!r}')
+        print('parent and both child documents retained distinct frames, loaders and bodies')
+
+
+def child_budget(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        text(client, page, """
+            window.position = 'position:absolute;left:0;top:0;border:0;';
+            document.body.innerHTML =
+                '<div style="' + position + 'width:256px;height:512px;background:red"></div>';
+            'reference'
+        """)
+        reference = screenshot(client, page)
+        count = text(client, page, """
+            window.tile = (width, height) => {
+                const frame = document.createElement('iframe');
+                frame.style.cssText = position + 'width:' + width + 'px;height:' + height + 'px';
+                document.body.append(frame);
+                frame.contentDocument.body.style.cssText = 'margin:0;background:red';
+                return frame;
+            };
+            document.body.replaceChildren();
+            window.tiles = Array.from({length:16}, () => tile(256, 512));
+            String(frames.length)
+        """)
+        if count != '16' or screenshot(client, page) != reference:
+            raise ValueError(f'child surface at exact pixel and frame limits: {count=}')
+        text(client, page, "tiles[0].style.width = '257px'; 'excess pixels'")
+        require_incomplete(client, page)
+        text(client, page, "tiles[0].style.width = '256px'; 'restored'")
+        if screenshot(client, page) != reference:
+            raise ValueError('child surfaces failed to recover after pixel overflow')
+        text(client, page, """
+            for (const frame of tiles) {
+                frame.style.width = frame.style.height = '1px';
+            }
+            window.extra = tile(1, 1);
+            'excess frames'
+        """)
+        require_incomplete(client, page)
+        text(client, page, "extra.remove(); 'restored'")
+        tiny = screenshot(client, page)
+        if tiny == reference:
+            raise ValueError('capture retained stale child surfaces after resize')
+        text(client, page, "tiles[0].style.width = '8192px'; 'maximum width'")
+        if screenshot(client, page) == tiny:
+            raise ValueError('maximum child width did not paint')
+        text(client, page, "tiles[0].style.width = '8193px'; 'excess width'")
+        require_incomplete(client, page)
+        text(client, page, "tiles[0].style.width = '1px'; 'restored'")
+        if screenshot(client, page) != tiny:
+            raise ValueError('child surfaces failed to recover after width overflow')
+
+
+def child_pixels(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        state = text(client, page, """
+            document.body.style.margin = '0';
+            document.body.innerHTML =
+                '<div id=clip style="margin:13px;width:74px;height:52px;overflow:hidden">' +
+                '<iframe id=tile style="display:block;width:96px;height:64px;border:none;transform:translateX(12px)"></iframe></div>';
+            window.embedded = tile;
+            window.doc = embedded.contentDocument;
+            doc.body.style.margin = '0';
+            doc.body.style.background = 'red';
+            [frames.length, embedded.contentWindow === frames[0], doc.URL,
+              embedded.contentWindow.parent === window].join('|')
+        """)
+        if state != '1|true|about:blank|true':
+            raise ValueError(f'blank child identity: {state}')
+        red = screenshot(client, page)
+        text(client, page, "doc.body.style.background = 'blue'; 'blue'")
+        blue = screenshot(client, page)
+        text(client, page, "embedded.style.width='28px'; 'narrow'")
+        narrow = screenshot(client, page)
+        removed = text(client, page, """
+            window.style = embedded.style.cssText;
+            embedded.remove();
+            [frames.length, embedded.contentWindow === null, doc.body.style.background].join('|')
+        """)
+        if removed != '0|true|blue':
+            raise ValueError(f'child teardown: {removed}')
+        blank = screenshot(client, page)
+        if len({red, blue, narrow, blank}) != 4:
+            raise ValueError(f'child frame mismatch: {red=} {blue=} {narrow=} {blank=}')
+        text(client, page, """
+            const substitute = document.createElement('div');
+            substitute.style.cssText = window.style;
+            substitute.style.background = 'blue';
+            clip.appendChild(substitute);
+            window.box = substitute;
+            'box'
+        """)
+        if screenshot(client, page) != narrow:
+            raise ValueError('resized child did not match a clipped CSS box')
+        text(client, page, "box.style.width='96px'; 'wide'")
+        if screenshot(client, page) != blue:
+            raise ValueError('changed child did not match a clipped CSS box')
+        text(client, page, "box.style.background='red'; 'red'")
+        if screenshot(client, page) != red:
+            raise ValueError('initial child did not match a clipped CSS box')
+        print('clipped about:blank frame matched reference boxes on change, resize and removal', flush=True)
+
+
+def child_inline(client: capture.Cdp) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / 'leaf').mkdir()
+        (root / 'leaf' / 'child.js').write_text(
+            "window.childValue='local'; parent.trace.push('script');", encoding='utf-8')
+        (root / 'leaf' / 'main.html').write_text("""<!doctype html><meta charset=utf-8>
+            <script>window.trace=[]</script><body>
+            <iframe id=plain hidden srcdoc='example'></iframe>
+            <iframe id=code hidden srcdoc='<!doctype html><meta charset=utf-8><title>π</title>
+                <body><script src=child.js></script>' onload="trace.push('load')"></iframe>""", encoding='utf-8')
+        with capture.serve(root) as origin, capture.visit(client, origin + '/leaf/main.html') as page:
+            result = text(client, page, """[frames.length,plain.contentDocument.body.textContent,
+                code.contentDocument.title,code.contentDocument.URL,code.contentDocument.baseURI===location.href,
+                code.contentWindow.origin===origin,code.contentWindow.childValue,typeof childValue,...trace].join('|')""")
+            if result != '2|example|π|about:srcdoc|true|true|local|undefined|script|load':
+                raise ValueError(f'unexpected inline child document, script order or origin: {result!r}')
+            print('inline child inherited the parent origin and base with its own document and globals', flush=True)
+
+
+def refused_children(client: capture.Cdp) -> None:
+    with (
+        application(ANSWER) as (other, peer, _, _),
+        application(ANSWER, image_origin=other.removesuffix('/menu')) as (menu, requests, _, _),
+    ):
+        root = menu.removesuffix('/menu')
+        for path, fetches in [
+            ('/child-cross', []), ('/child-sandbox', []), ('/child-query', []),
+            ('/child-restricted', ['/restricted']), ('/child-nested', ['/nested']),
+        ]:
+            try:
+                with capture.visit(client, root + path):
+                    raise ValueError(f'unexpected child navigation success for {path}')
+            except capture.NavigationError as error:
+                if error.cleanup_failed or error.kind != capture.NavigationFailure.UNSUPPORTED:
+                    raise
+            for expected in [path, *fetches]:
+                if requests.get(timeout=2)[0] != expected:
+                    raise ValueError(f'unexpected child request, expected {expected}')
+        with capture.visit(client, root + '/replacement') as page:
+            screenshot(client, page)
+        if requests.get(timeout=2)[0] != '/replacement' or not requests.empty() or not peer.empty():
+            raise ValueError('a refused child generated an extra request')
+        print('cross-origin, sandboxed, queried, restricted and nested child loads refused', flush=True)
+
+
+def child_load(client: capture.Cdp) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / 'nested').mkdir()
+        (root / 'nested' / 'child.html').write_text("""<!doctype html>
+            <body onload="parent.trace.push(name + '-body')">
+            <script src="mark.js"></script>
+            <script>parent.trace.push(name + '-script');</script>""", encoding='utf-8')
+        (root / 'nested' / 'mark.js').write_text(
+            "window.marker = name + ':' + location.pathname;", encoding='utf-8')
+        (root / 'step.js').write_text("window.steps=(window.steps||0)+1;", encoding='utf-8')
+        (root / 'main.html').write_text('<!doctype html><body>' + '<script src="step.js"></script>' * 8 + """
+            <script>
+            window.trace = [];
+            function attach(name) {
+                const node = document.createElement('iframe');
+                node.name = name;
+                node.hidden = true;
+                document.body.appendChild(node);
+                return node;
+            }
+            const left = attach('first'), right = attach('second');
+            left.onload = () => {
+                trace.push('first-load');
+                right.onload = () => {
+                    trace.push('second-load');
+                    left.contentDocument.body.textContent = 'one';
+                    right.contentDocument.body.textContent = 'two';
+                };
+                right.src = 'nested/child.html';
+            };
+            left.src = 'nested/child.html';
+            </script>""", encoding='utf-8')
+        with capture.serve(root) as origin, capture.visit(client, origin + '/main.html') as page:
+            result = text(client, page, """[window.steps, frames.length, window.marker === undefined,
+                frames[0] !== frames[1], ...trace,
+                frames[0].marker, frames[1].marker,
+                frames[0].document.body.textContent, frames[1].document.body.textContent].join('|')""")
+            expected = ('8|2|true|true|first-script|first-body|first-load|second-script|second-body|second-load|'
+                        'first:/nested/child.html|second:/nested/child.html|one|two')
+            if result != expected:
+                raise ValueError(f'unexpected child order, globals or documents: {result!r}')
+            print('two hidden child documents loaded local scripts and retained separate globals and bodies', flush=True)
+
+
 def painted_resource(client: capture.Cdp, case: Case) -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -1200,7 +1513,7 @@ def network_png(client: capture.Cdp) -> None:
 def require_incomplete(client: capture.Cdp, page: str) -> None:
     try:
         screenshot(client, page)
-        raise ValueError('captured a partial frame without its image')
+        raise ValueError('accepted a capture with missing content')
     except CdpError as error:
         if not error.unsupported_capture or error.cleanup_failed:
             raise
@@ -1543,6 +1856,20 @@ def run(browser: Path, case: Case) -> None:
                     if text(client, page, "document.title+'|'+location.origin") != title + '|null':
                         raise ValueError(f'unexpected origin for {url}')
                     print(url, 'opaque origin serialized as null', flush=True)
+        elif case is Case.CHILD_NETWORK:
+            child_network(client)
+        elif case is Case.CHILD_BUDGET:
+            child_budget(client)
+        elif case is Case.CHILD_INPUT:
+            child_input(client)
+        elif case is Case.CHILD_PIXELS:
+            child_pixels(client)
+        elif case is Case.CHILD_LOAD:
+            child_load(client)
+        elif case is Case.CHILD_INLINE:
+            child_inline(client)
+        elif case is Case.CHILD_REFUSAL:
+            refused_children(client)
         elif case in (Case.IMAGE, Case.CHILD):
             painted_resource(client, case)
         elif case is Case.CANVAS:

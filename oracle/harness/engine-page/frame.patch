@@ -1,0 +1,13 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Painting/PaintFacts.cpp
++++ b/Libraries/LibWeb/Painting/PaintFacts.cpp
+@@ -97,4 +97,6 @@
+             if (!hosted_document || !hosted_document->is_render_blocked())
+                 context_id = local_navigable.compositor_context().id();
++        } else if (local_navigable.id().namespace_id == HTML::CrossProcessId::in_process_namespace_id) {
++            return local_navigable.id().local_id;
+         }
+     }

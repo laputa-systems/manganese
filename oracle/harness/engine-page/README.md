@@ -590,7 +590,8 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg; do
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg \
+    child child-pixels child-input child-budget child-network child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
@@ -738,7 +739,8 @@ Repeating with the static browser that trims block margins gave
 After `suffix` use `caption`, `margin-trim` and `trim-layout`.
 Adding [the local image binding](image.patch) after `services`
 gave 25/25 and 21/25. Adding `canvas` and `jpeg` after `image`
-gave 27/27 and 23/27. The newer revision checks image opacity
+gave 27/27 and 23/27. Inserting [frame](frame.patch) after
+`request-client` gave 28/28 and 24/28. The newer revision checks image opacity
 immediately after deciding whether to retain the source. Patch
 only that decision, so the check stays intact. Count
 only patches to Ladybird here. Check the separate source additions,
@@ -928,7 +930,7 @@ pixels after a missing network image. DOM reads on the parent still
 work after a failed image. Removing the element cannot clear either
 condition. A new page starts with neither flag.
 
-Use `--case incomplete` for a child document with `srcdoc` and a
+Use `--case incomplete` for a sandboxed `srcdoc` child and a
 background image on a separate page. A separate page declares an unsupported
 encoding. The encoding and frame cases must report unsupported, the
 image case must load and refuse a screenshot, and a fresh page
@@ -937,7 +939,56 @@ requests in the server log. The [facade test](https://github.com/laputa-systems/
 requires zero published bytes for both full and viewport captures.
 It repeats serialization and both captures after removing the iframe
 or stylesheet and rejects a title read after close. This tests error handling.
-Subframes remain open.
+
+### Local frame behavior
+
+Use the static page and the delegated limits described above. Run
+`journey.py` once for each of these `--case` values.
+
+| Case | Required result |
+|---|---|
+| `child` | The child's script paints the same pixels as a red CSS box. Removing it changes the screenshot. |
+| `child-pixels` | A blank child's clipped and translated boxes follow edits and resizing. Removal restores the background. |
+| `child-budget` | At the exact pixel and surface limits the frame matches a CSS box. Pixel, count and width overflows each refuse capture. Reducing the size or count restores it. |
+| `child-input` | A trusted click through the frame border focuses the child. It receives text and the parent regains the hit area after removal. |
+| `child-network` | Match the parent and two child documents to three pairs of Network events. Check each response body by request ID. |
+| `child-load` | Two child documents load after eight parser scripts. Relative URLs, bodies, globals and script effects identify the right document. |
+| `child-inline` | An inline document inherits its creator's origin and base URL and keeps a distinct global. |
+| `child-refusal` | Check both the navigation failures and every server request for cross-origin, sandboxed, queried, restricted and nested loads. |
+
+The browser assigns a separate frame ID to each initial child request.
+The loader ID matches the request ID. The page's DevTools session
+continues to own events and response access for all three documents.
+The test matches Hydrogen, including the request's document URL.
+This check covers the Network events. `Page.getFrameTree` still
+reports only the top document.
+
+The initial local HTML replacement runs through LibWeb's history
+executor. The browser admits a direct same-origin HTTP resource only
+during commit. It requires a matching serial, HTTP 200, UTF-8 HTML
+up to 1 MiB and no redirect, frame restrictions or Refresh. The
+[network tests](image-network.patch) exercise the response policy
+separately from the renderer. Inline `srcdoc` needs no network.
+A completed synchronous fetch during commit restarts the 32-turn
+drain. The browser still charges every resource to the commit limit.
+With a fixed 32 turns the multiple-script fixture could leave the
+frame blank. The direct host finished loading both documents.
+
+[Software replay](frame.patch) resolves in-process child IDs without
+a compositor service. One capture permits 16 child surfaces and
+2,097,152 child pixels in total, up to 8,192 pixels per side.
+Input follows the focused document
+after a same-origin check. Hydrogen and the direct host passed the
+clipping, focus and inline fixtures. The old embedded page produced
+the same screenshot before and after editing a blank frame.
+After wide content shrinks, the viewport releases any unused
+scrollbar gutter. A separate check with a plain block reproduced
+the earlier stale 15-pixel strip. Hydrogen and the direct host
+both recovered their original blank frame.
+
+Out-of-process children, new navigation in an existing child,
+independent child history and frame-specific DevTools sessions
+remain open.
 
 ### Same-origin PNG files
 
@@ -1340,16 +1391,17 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-27 the browser linked a 163,506,912 byte static PIE,
-SHA-256 `75a8c281bcb57e45361b49d4f9f0d4e41883b4c5067d3107249113ce0b25ec49`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/1ddfcb00175485df19b4611aa34835a4ba9dfbc4/tools/libweb-probe)
-and host were rebuilt against the unchanged donor inputs from
-`8e374bf2`. The static controls above used the same link inputs.
+On 2026-12-28 the browser linked a 163,738,064 byte static PIE,
+SHA-256 `b94707f3ea9747d04aa2f0b79d2f11a9126da36b674093becc57d4aa6e3f43b8`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/e33deb34c1b94a39b779140286f90f9dc3301675/tools/libweb-probe)
+and host were relinked against the donor archives from the static
+replay at Vanadium `49491f9`. The updated facade releases unused
+viewport gutters. The static controls use these same link inputs.
 Reproducible release bytes remain open.
 
 * The facade passed the sixteen previous checks and the new wide-tree
   check. Both deep-tree and missing-table refusals passed. The
-  browser passed all 26 journey modes, including 19/19 local pages,
+  browser passed all 34 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1358,10 +1410,10 @@ Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 101,456 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,368,000 bytes charged and the whole trial at
-  157,720,576. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 124,903,424 renderer bytes.
+  page used 101,344 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,236,928 bytes charged and the whole trial at
+  158,232,576. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 119,701,504 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1377,19 +1429,21 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,516 KiB under
+  page or network worker. Network virtual size was 132,676 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
 * Both profiles in the [web sample](#paired-web-sample) passed
-  127/134 required assertions and 9/12 CSS relations. The [first static
+  132/134 required assertions and 9/12 CSS relations. The [first static
   build](https://github.com/laputa-systems/manganese/tree/882a87c9/oracle/harness/engine-page#static-results)
   passed 113/134. All ten previously complete documents matched their
   earlier results. Both observers, abort, ranges, selection and shadow DOM
-  now complete. Custom elements and form directionality still report
-  [unsupported](#child-navigation-and-css-images). With
+  now complete. The [child document](#local-frame-behavior) in the custom
+  elements test added five passes. The form directionality test requests
+  a child with a query and remains unsupported. With
   [indexed PNG](#same-origin-png-files) the fixed background image
-  matched its reference. A process trace on an
+  matched its reference. For custom elements, form directionality
+  and the CSS image, a process trace on an
   [earlier build](https://github.com/laputa-systems/manganese/tree/adde8d11/oracle/harness/engine-page#static-results)
   identified all three as renderer assertions.
   The first two called the default navigation handler at
@@ -1401,27 +1455,27 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 712 contributed 6,047,168 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,117,443 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 62,045 bytes. Some of the largest inputs follow.
+contributed 118,423 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,234,736 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,243,025 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 362 | 3,199,949 |
+| LibWeb C++ | 363 | 3,278,674 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
 | FreeType | 29 | 551,034 |
-| LibFetch C++ | 52 | 548,252 |
+| LibFetch C++ | 52 | 541,594 |
 | GNU C++ library | 88 | 402,401 |
-| AK C++ | 39 | 400,581 |
-| LibWebCommon C++ | 75 | 374,057 |
+| AK C++ | 39 | 400,376 |
+| LibWebCommon C++ | 75 | 373,657 |
 | LibUnicode C++ | 29 | 350,916 |
 | Compositor C++ | 12 | 181,008 |
 | LibCore C++ | 31 | 240,677 |
-| LibGC C++ | 15 | 134,355 |
+| LibGC C++ | 15 | 133,284 |
 
 The map also contains 27,687,488 bytes of ICU data outside the text
 totals. At `d51e0380` the disabled Wasm JIT still contributed 395,533
