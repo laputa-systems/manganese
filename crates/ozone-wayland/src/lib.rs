@@ -360,6 +360,10 @@ impl Window {
 
     /// Flush outgoing requests and drain a batch without waiting for input.
     /// The owner must poll again to receive new events and key repeats.
+    ///
+    /// # Errors
+    /// Returns an error if flushing requests, reading the display,
+    /// dispatching pending events or validating the event batch fails.
     pub fn poll_events(&mut self) -> Result<impl Iterator<Item = Event> + '_, Box<dyn Error>> {
         self.queue.flush()?;
         if let Some(guard) = self.queue.prepare_read() {
