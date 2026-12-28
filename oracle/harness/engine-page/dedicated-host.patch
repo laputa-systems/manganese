@@ -18,10 +18,10 @@
 +        return page::embedded(page::run);
 +    }
 +    if let [role] = args.as_slice() && role == "--dedicated" {
-+        return page::embedded(|| page::dedicated::run(false));
++        return page::embedded(|| page::dedicated::run(child::Role::Dedicated));
 +    }
 +    if let [role] = args.as_slice() && role == "--service" {
-+        return page::embedded(|| page::dedicated::run(true));
++        return page::embedded(|| page::dedicated::run(child::Role::Service));
      }
 --- a/crates/manganese/src/network.rs
 +++ b/crates/manganese/src/network.rs

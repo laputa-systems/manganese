@@ -953,8 +953,15 @@ the client. `ready` must still resolve to that same registration.
 
 The [pool check](pool.py) closes the client during a held service worker
 request. It checks the process and charge disappear before the server
-replies and that no late cookie reaches the browser. This trial has
-one worker slot per document. It admits a classic script without a query
+replies and that no late cookie reaches the browser. A second client
+sends 16 messages in one turn and checks all 16 in order through a
+transferred port. On overflow the relay keeps the first excess record
+to reject the batch and discards any further transfers. The pool check
+sends 4,096 messages and verifies worker exit, release of its charge
+and continued use of the same page processes.
+
+This trial has one worker slot per document. It admits a classic
+script without a query
 at its default directory scope on the local HTTP fixture. Closing or
 replacing the document ends the registration. Persistent or shared
 registrations, updates, fetch events and background wakeups remain open.
@@ -1871,8 +1878,8 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,207,568 byte static PIE,
-SHA-256 `5ef57aee79e2b961e7559b8b78b55a748a5166bdfabd6e7e72ff06f947b1468f`.
+On 2026-12-28 the browser linked a 164,213,224 byte static PIE,
+SHA-256 `e160fa2538626362c38c491c240779d610932a0e953aa0ab3d8f6375f010435e`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/0899bf4aa1afb5d21b7b04d46b275e57e08da87b/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
@@ -1890,10 +1897,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 97,796 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,297,216 bytes charged and the whole trial at
-  167,571,456. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,478,592 renderer bytes.
+  page used 99,776 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,134,528 bytes charged and the whole trial at
+  166,232,064. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 124,055,552 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1908,8 +1915,11 @@ Reproducible release bytes remain open.
   on exit and neither budget was exhausted.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
-  replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,136 KiB under
+  replacement. The aggregate check uses a fresh renderer pool inside
+  the same trial group. File pages left by a retired renderer can
+  otherwise make the starting charge exceed the single-page limit.
+  Killing the browser during a pending XHR left no live
+  page or network worker. Network virtual size was 133,116 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1941,7 +1951,7 @@ contributed 153,878 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,270,800 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,258,888 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,290,083 |
 | OpenSSL crypto | 858 | 3,461,957 |

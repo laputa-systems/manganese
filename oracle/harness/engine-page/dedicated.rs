@@ -151,6 +151,10 @@ unsafe extern "C" fn launch(
     unsafe { open(port, path, WorkerKind::Dedicated(name.to_owned()), environment) }
 }
 
+/// # Safety
+/// Each non-null span must be readable for its length during this call.
+/// On success the donor must root the relay port on this document thread
+/// until the owner finishes or releases the worker.
 unsafe fn open(port: *mut c_void, path: Span, kind: WorkerKind, environment: Span) -> bool {
     OWNER.with_borrow_mut(|owner| {
         let Some(port) = NonNull::new(port) else { return false; };
@@ -225,10 +229,14 @@ pub(super) fn deliver(serial: NonZeroU64, event: WorkerEvent) -> Result<(), Fail
 
 fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
 
-pub(crate) fn run(service: bool) -> io::Result<()> {
+pub(crate) fn run(role: child::Role) -> io::Result<()> {
     let channel = child::channel()?;
     rustix::thread::disable_transparent_huge_pages(true)?;
-    let initialize = if service { lb_initialize_service } else { lb_initialize_dedicated };
+    let initialize: unsafe extern "C" fn() -> c_int = match role {
+        child::Role::Dedicated => lb_initialize_dedicated,
+        child::Role::Service => lb_initialize_service,
+        _ => return Err(invalid()),
+    };
     // SAFETY: called once in the new single-threaded role before reading any page input.
     if unsafe { initialize() } != 0 { return Err(invalid()); }
     // SAFETY: reserve the parser's work zone in this initialized VM before confinement.
@@ -247,6 +255,7 @@ pub(crate) fn run(service: bool) -> io::Result<()> {
     let url = span(address.as_bytes());
     let settings = span(&environment);
     let source = span(&body);
+    let service = matches!(role, child::Role::Service);
     let raw = match kind {
         // SAFETY: the spans live throughout bootstrap. The service scope roots the relay until exit.
         WorkerKind::Service if service => unsafe { lb_run_service(url, settings, source) },

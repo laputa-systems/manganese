@@ -109,10 +109,15 @@ pub(crate) mod browser_relay {
         let relay = unsafe { lb_service_channel(id) };
         // SAFETY: the page roots the returned interface in this VM until deregistration.
         if let Some(port) = unsafe { relay.as_ref() } {
-            port.object::<MessagePort>().port_message_queue.borrow_mut(vm).push_back(record);
-        } else {
-            TransferRecord::discard(record);
+            let port = port.object::<MessagePort>();
+            let mut queue = port.port_message_queue.borrow_mut(vm);
+            // Retain the first excess record so take() rejects the whole burst.
+            if queue.len() <= MAX_BATCH {
+                queue.push_back(record);
+                return;
+            }
         }
+        TransferRecord::discard(record);
     }
 
     // A carried end would ask LibIPC to create a socket while encoding.

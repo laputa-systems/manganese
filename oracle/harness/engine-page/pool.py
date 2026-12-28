@@ -308,6 +308,49 @@ def service_lifetime(pages: Path, host: Path) -> None:
     print('service worker charged separately and reaped with its pending request', flush=True)
 
 
+def service_burst(pages: Path, host: Path) -> None:
+    script = b"""
+        const log = [];
+        onmessage = event => {
+            log.push(event.data);
+            if (event.ports.length) event.ports[0].postMessage(log.join(','));
+        };
+    """
+    with journey.connected(host) as client, journey.application('', assets={
+        '/batch.js': ('application/javascript', script),
+    }) as (menu, requests, _, _), journey.capture.visit(client, menu) as page:
+        stable = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
+        reply = client.evaluate(page, """
+            (async () => {
+                await navigator.serviceWorker.register('/batch.js');
+                const {active} = await navigator.serviceWorker.ready;
+                window.recipient = active;
+                const channel = new MessageChannel();
+                const answer = new Promise(resolve => channel.port1.onmessage = e => resolve(e.data));
+                for (let i = 0; i < 15; ++i) active.postMessage(i);
+                active.postMessage(15, [channel.port2]);
+                return answer;
+            })()
+        """, timeout=6)
+        if reply != ','.join(map(str, range(16))):
+            raise ValueError(f'wrong service message sequence: {reply}')
+        journey.expect_paths(requests, '/menu', '/batch.js')
+        pid = worker_pid(pages, stable, b'--service')
+        journey.text(client, page, "for (let i = 0; i < 4096; ++i) recipient.postMessage(i); 'sent'")
+        deadline = time.monotonic() + 2
+        while (Path('/proc') / str(pid)).exists() or set(pages.glob('page-*')) != stable.keys():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('overflow left service worker or renderer group')
+            time.sleep(.01)
+        if stable != {leaf: inspect(leaf) for leaf in pages.glob('page-*')}:
+            raise ValueError('overflow replaced a page process')
+        if journey.text(client, page, 'location.pathname') != '/menu' or not requests.empty():
+            raise ValueError('service message overflow disturbed its owner')
+    if list(pages.glob('page-*')) or counters(pages / 'memory.events')['max']:
+        raise ValueError('service message burst left renderer groups or reached a limit')
+    print('service message batch delivered in order and overflow reaped', flush=True)
+
+
 def initial_session(client: journey.capture.Cdp) -> str:
     targets = client.send('Target.getTargets').get('targetInfos')
     if (not isinstance(targets, list) or len(targets) != 1 or not isinstance(targets[0], dict)
@@ -551,11 +594,17 @@ def main() -> None:
             sample_hosts(pages, host)
             dedicated_lifetime(pages, host)
             service_lifetime(pages, host)
+            service_burst(pages, host)
         admission(pages, host, args.linkage)
         pressure(pages, host)
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)
-        aggregate(pages, host)
         browser_death(pages, host)
+        if counters(pages.parent / 'memory.events.local')['max']:
+            raise ValueError('the trial hit the outer group limit')
+    # Retired renderers can leave file pages charged to their old pool.
+    # Measure the tighter aggregate cap in a new pool within the same leaf.
+    with delegated() as pages:
+        aggregate(pages, host)
         if counters(pages.parent / 'memory.events.local')['max']:
             raise ValueError('the trial hit the outer group limit')
 

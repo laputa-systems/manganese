@@ -48,6 +48,7 @@ impl Client {
     }
 }
 
+#[derive(Debug)]
 pub enum Worker {
     Dedicated(String),
     Service,
