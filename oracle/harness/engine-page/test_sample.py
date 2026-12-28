@@ -31,7 +31,9 @@ def interrupt_probe(ignore_term: bool) -> None:
         client.send.side_effect = lambda *args: os.kill(os.getpid(), signal.SIGINT)
         setup = 'signal.signal(signal.SIGTERM, signal.SIG_IGN);' if ignore_term else ''
         source = f'import signal; signal.alarm(8); {setup} print("ready", flush=True); signal.pause()'
-        with subprocess.Popen([sys.executable, '-c', source], start_new_session=True, stdout=subprocess.PIPE) as child:
+        with subprocess.Popen([sys.executable, '-c', source], process_group=0, stdout=subprocess.PIPE) as child, \
+                subprocess.Popen([sys.executable, '-c', 'import signal; signal.alarm(8); signal.pause()'],
+                                 process_group=child.pid) as sibling:
             if child.stdout.readline() != b'ready\n':
                 raise RuntimeError('interrupt control did not start')
             with patch('journey.subprocess.Popen', return_value=child), patch('capture.Cdp', return_value=client), \
@@ -40,6 +42,7 @@ def interrupt_probe(ignore_term: bool) -> None:
                     with journey.connected(Path()) as browser:
                         run(browser, '', Document('sample.html', {'case': Basis.HYDROGEN}))
                 finally:
+                    print(f'peer={sibling.wait(timeout=2)}', file=sys.stderr)
                     print(f'closed={client.close.call_count} sends={client.send.call_count} child={child.returncode}',
                           file=sys.stderr)
                     if child.poll() is None:
@@ -440,7 +443,7 @@ class SampleTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, '-B', '-c', probe], cwd=HERE,
                                         capture_output=True, text=True, timeout=12)
                 self.assertEqual(result.returncode, -signal.SIGINT, result.stderr)
-                self.assertIn(f'closed=1 sends=1 child={-expected}\nInterrupted.', result.stderr)
+                self.assertIn(f'peer={-signal.SIGKILL}\nclosed=1 sends=1 child={-expected}\nInterrupted.', result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
 
     def test_protocol_errors_and_profile_differences_prevent_grading(self):

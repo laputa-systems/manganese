@@ -2271,15 +2271,16 @@ def socket_exchange(client: capture.Cdp) -> None:
     peer = socket_fixture.Peer()
 
     def finished(page: str, expected: list[object]) -> None:
-        deadline = time.monotonic() + 6
-        while time.monotonic() < deadline:
-            events = json.loads(text(client, page, 'JSON.stringify(window.tape)'))
-            if 'closed' in events:
-                if events != expected:
-                    raise ValueError(f'wrong socket events: {events!r}')
-                return
-            time.sleep(0.025)
-        raise ValueError('socket close timed out')
+        script = """new Promise(resolve => {
+            const done = () => resolve(JSON.stringify(window.tape));
+            if (channel.readyState === WebSocket.CLOSED) done();
+            else channel.addEventListener('close', done, {once: true});
+        })"""
+        result = client.send('Runtime.evaluate', {'expression': script, 'returnByValue': True, 'awaitPromise': True},
+                             session=page, timeout=6)
+        value = result.get('result', {}).get('value')
+        if 'exceptionDetails' in result or not isinstance(value, str) or json.loads(value) != expected:
+            raise ValueError(f'wrong socket events: {result!r}')
 
     with application(ANSWER, sockets=peer) as (menu, requests, _, _), application(ANSWER) as (other, second, _, _):
         url = menu.removesuffix('/menu') + '/basket'
@@ -2610,8 +2611,12 @@ def running(browser: Path, profile: Path | None = None) -> Iterator[tuple[subpro
                 try:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+                    pass
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
             if process.returncode:
                 log.seek(0)
                 sys.stderr.buffer.write(log.read(4096))
