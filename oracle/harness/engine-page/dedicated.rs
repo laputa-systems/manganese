@@ -29,10 +29,10 @@ unsafe extern "C" {
     unsafe fn lb_channel_drop(channel: NonNull<c_void>);
     unsafe fn lb_port_take(port: *mut c_void, channel: NonNull<c_void>, out: Output) -> usize;
     unsafe fn lb_port_deliver(port: *mut c_void, channel: NonNull<c_void>, data: Span) -> bool;
-    unsafe fn lb_install_service(launch: Option<unsafe extern "C" fn(*mut c_void, Span, Span) -> bool>);
+    unsafe fn lb_install_service(launch: Option<unsafe extern "C" fn(*mut c_void, Span, Span, bool) -> bool>);
     unsafe fn lb_update_service(state: c_int) -> c_int;
     unsafe fn lb_initialize_service() -> c_int;
-    unsafe fn lb_run_service(address: Span, environment: Span, source: Span) -> *mut c_void;
+    unsafe fn lb_run_service(address: Span, environment: Span, source: Span, module: bool) -> *mut c_void;
     unsafe fn lb_take_service_state() -> c_int;
     unsafe fn lb_service_message(channel: NonNull<c_void>, data: Span, receive: Receive) -> bool;
     unsafe fn lb_receive_service(
@@ -125,9 +125,10 @@ pub(super) fn release() {
     unsafe { lb_install_service(None); }
 }
 
-unsafe extern "C" fn register(port: *mut c_void, path: Span, environment: Span) -> bool {
+unsafe extern "C" fn register(port: *mut c_void, path: Span, environment: Span, module: bool) -> bool {
+    let kind = if module { WorkerKind::ServiceModule } else { WorkerKind::Service };
     // SAFETY: the client lends both input spans until this function returns.
-    unsafe { open(port, path, WorkerKind::Service, environment) }
+    unsafe { open(port, path, kind, environment) }
 }
 
 unsafe extern "C" fn launch(
@@ -164,7 +165,7 @@ unsafe fn open(port: *mut c_void, path: Span, kind: WorkerKind, environment: Spa
         let Some(port) = NonNull::new(port) else { return false; };
         let extra = match &kind {
             WorkerKind::Dedicated(name) | WorkerKind::DedicatedModule(name) => 4 + name.len(),
-            WorkerKind::Service => 2,
+            WorkerKind::Service | WorkerKind::ServiceModule => 2,
         };
         if owner.port.is_some() || path.data.is_null() || environment.data.is_null()
             || path.size == 0 || environment.size == 0
@@ -181,7 +182,7 @@ unsafe fn open(port: *mut c_void, path: Span, kind: WorkerKind, environment: Spa
         if reference.contains(['#', '\\']) || reference.chars().any(char::is_control) { return false; }
         owner.last = serial;
         owner.port = Some(Port::new(port));
-        owner.service = kind == WorkerKind::Service;
+        owner.service = kind.is_service();
         owner.start = Some(WorkerAction::Start { reference: reference.into(), kind, environment: environment.to_vec() });
         true
     })
@@ -262,11 +263,11 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
     let url = span(address.as_bytes());
     let settings = span(&environment);
     let source = span(&body);
-    let module = matches!(kind, WorkerKind::DedicatedModule(_));
+    let module = kind.is_module();
     let service = matches!(role, child::Role::Service);
     let raw = match kind {
         // SAFETY: the spans live throughout bootstrap. The service scope roots the relay until exit.
-        WorkerKind::Service if service => unsafe { lb_run_service(url, settings, source) },
+        WorkerKind::Service | WorkerKind::ServiceModule if service => unsafe { lb_run_service(url, settings, source, module) },
         WorkerKind::Dedicated(name) | WorkerKind::DedicatedModule(name) if !service => {
             let name = span(name.as_bytes());
             // SAFETY: the spans and name live throughout bootstrap. The worker roots its relay until exit.

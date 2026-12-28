@@ -1028,7 +1028,7 @@ runner checks both executable hashes against the frozen manifest.
     ln -s "$PWD/.work/tmp" "$short/t"
     trap 'unlink "$short/t"; rmdir "$short"' EXIT
     export TMPDIR="$short/t"
-    for trial in service-retry service-request worker-fetch; do
+    for trial in service-retry service-request service-module worker-fetch; do
         agent-admit --memory-max 1450M --wait 30m -- cpu-slot run --cpus 1 -- \
             unshare -Urn python3 -B oracle/harness/engine-page/journey.py \
             --hydrogen "$HYDROGEN" --case "$trial"
@@ -1067,9 +1067,17 @@ to reject the batch and discards any further transfers. The pool check
 sends 4,096 messages and verifies worker exit, release of its charge
 and continued use of the same page processes.
 
-This trial has one worker slot per document. It admits a classic
-script without a query
-at its default directory scope on the local HTTP fixture. Closing or
+Run `--case service-module` through both reference browsers and
+the embedded host. The script must reject an incorrect MIME type,
+a syntax error, a dependency with top-level await and a module
+that throws during evaluation. The page keeps its original `ready`
+promise. A new module graph imports a shared dependency once,
+installs, activates, claims the page and replies with 47 over
+a transferred port. Hydrogen and direct Ladybird agreed.
+
+This trial has one worker slot per document. It admits a classic or
+module script without a query at its default directory scope on the
+local HTTP fixture. Closing or
 replacing the document ends the registration. Persistent or shared
 registrations, updates, fetch events and background wakeups remain open.
 
@@ -1465,7 +1473,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `b66b043a` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `bc8a9c0d` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2200,16 +2208,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,271,048 byte static PIE,
-SHA-256 `cc85004b8d44e70ed2b4d239fcc45df02a7ecd2d27c2f5094137705af57de467`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/b66b043a14eb044ffa42bd424cd64a46e2fa2514/tools/libweb-probe)
+On 2026-12-28 the browser linked a 166,275,424 byte static PIE,
+SHA-256 `c44a97f076f72164974f478013b369a508cea28e8aceedb65a835a405cb7e387`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/bc8a9c0d8f92c13766a714874c1f78adfb6e126b/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 61 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 62 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2219,10 +2227,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 102,088 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,978,304 bytes charged and the whole trial at
-  161,873,920. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,675,200 renderer bytes.
+  page used 102,092 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,834,944 bytes charged and the whole trial at
+  161,824,768. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,662,912 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2241,7 +2249,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,616 KiB under
+  page or network worker. Network virtual size was 134,624 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2269,7 +2277,7 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,510 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 189,234 bytes. Some of the largest inputs follow.
+contributed 191,730 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

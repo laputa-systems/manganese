@@ -41,7 +41,7 @@ async fn launch(
     let mut document = document.ok_or(io::ErrorKind::PermissionDenied)?;
     let url = document.url.join(&reference).map_err(|_| invalid())?;
     let resource = policy(&url, Some(&document.url))?;
-    if kind == WorkerKind::Service {
+    if kind.is_service() {
         let scope = &url.path()[..=url.path().rfind('/').ok_or_else(invalid)?];
         let path = url.path().to_ascii_lowercase();
         if !resource.is_localhost() || !document.url.path().starts_with(scope) || url.query().is_some()
@@ -57,12 +57,13 @@ async fn launch(
     let identity = PageIdentity::resolve(selected.as_deref()).map_err(io::Error::other)?.navigator;
     let response = subresource(events.clone(), frame.clone(), loader, Some(document.clone()), RequestKind::Script, reference).await?;
     if response.url != url || !(200..300).contains(&response.status) { return Err(invalid()); }
+    let module = kind.is_module();
     let (role, target, registration) = match &kind {
         WorkerKind::Dedicated(name) | WorkerKind::DedicatedModule(name) => (
             Role::Dedicated, Target::Dedicated(name.clone()),
-            Phase::Dedicated { module: matches!(kind, WorkerKind::DedicatedModule(_)) },
+            Phase::Dedicated { module },
         ),
-        WorkerKind::Service => (Role::Service, Target::Service, Phase::Registering),
+        WorkerKind::Service | WorkerKind::ServiceModule => (Role::Service, Target::Service, Phase::Registering { module }),
     };
     let event = WorkerEvent::Run {
         address: url.as_str().to_owned(), kind, environment, bytes: response.body.len().try_into().map_err(|_| invalid())?,
@@ -81,7 +82,7 @@ async fn launch(
     let request = ToPage::Worker { id: NonZeroU64::new(2).unwrap(), serial, event };
     let turn = Turn::send(process.get_ref(), request, Some(&response.body))?;
     Ok(Running {
-        activation: (registration == Phase::Registering).then(|| Timer::after(Duration::from_secs(15))),
+        activation: matches!(registration, Phase::Registering { .. }).then(|| Timer::after(Duration::from_secs(15))),
         process, target, registration, events, frame, script: document, budget: packet::Budget::new(), pending: Vec::new(), timer: None,
         evaluation: None, exception_id: 0, serial, next: NonZeroU64::new(3).unwrap(), turn,
     })
@@ -135,7 +136,7 @@ struct Pending {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Dedicated { module: bool },
-    Registering,
+    Registering { module: bool },
     Installing,
     Active,
 }
@@ -200,7 +201,8 @@ impl Running {
         self.budget.take(serial)?;
         if self.pending.len() >= MAX_ACTIVE_SUBRESOURCES { return Err(invalid()); }
         match (kind, self.registration) {
-            (RequestKind::Fetch, _) | (RequestKind::Script, Phase::Dedicated { module: true }) => {}
+            (RequestKind::Fetch, _) => {}
+            (RequestKind::Script, Phase::Dedicated { module: true } | Phase::Registering { module: true }) => {}
             _ => return Err(invalid()),
         }
         let interception = if matches!(self.registration, Phase::Dedicated { .. }) { &self.frame } else { self.target.id() };
@@ -276,7 +278,7 @@ impl Running {
                 FromPage::Worker { serial, action, .. } if serial == self.serial => match action {
                     WorkerAction::Registration(state) => {
                         self.registration = match (self.registration, state) {
-                            (Phase::Registering, ServiceState::Installing) => Phase::Installing,
+                            (Phase::Registering { .. }, ServiceState::Installing) => Phase::Installing,
                             (Phase::Installing, ServiceState::Active { .. }) => {
                                 self.activation = None;
                                 Phase::Active

@@ -88,6 +88,7 @@ class Case(StrEnum):
     WORKER_BURST = 'worker-burst'
     SERVICE_REQUEST = 'service-request'
     SERVICE_RETRY = 'service-retry'
+    SERVICE_MODULE = 'service-module'
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
@@ -3180,6 +3181,65 @@ def service_retry(client: capture.Cdp) -> None:
     print('service worker registration rejection, state changes and retry', flush=True)
 
 
+def service_module(client: capture.Cdp) -> None:
+    assets = {
+        '/desk/start': ('text/html', b'<!doctype html><link rel=icon href=data:,><title>Desk</title>'),
+        '/desk/wrong.js': ('application/javascript', b"import './plain.js'"),
+        '/desk/plain.js': ('text/plain', b'export const value=3'),
+        '/desk/broken.js': ('application/javascript', b"import './invalid.js'"),
+        '/desk/invalid.js': ('application/javascript', b'export const'),
+        '/desk/async.js': ('application/javascript', b"import './deferred.js'"),
+        '/desk/deferred.js': ('application/javascript', b"await Promise.resolve()"),
+        '/desk/throws.js': ('application/javascript', b"throw new Error('no install')"),
+        '/desk/totals.js': ('application/javascript', b"""
+            globalThis.loaded = (globalThis.loaded ?? 0) + 1;
+            export const total = entries => entries.reduce((sum, value) => sum + value, 0);
+            export const dependency = new URL(import.meta.url).pathname;
+        """),
+        '/desk/worker.js': ('application/javascript', b"""
+            import { total, dependency } from './totals.js';
+            import './totals.js';
+            let installed = false;
+            self.oninstall = event => event.waitUntil(Promise.resolve().then(() => { installed = true; }));
+            self.onactivate = event => event.waitUntil(clients.claim());
+            self.onmessage = event => event.ports[0].postMessage([
+                total(event.data), installed, self.loaded, this === undefined, typeof document,
+                new URL(import.meta.url).pathname, dependency, new URL(registration.scope).pathname
+            ]);
+        """),
+    }
+    with application('', assets=assets) as (menu, requests, _, _), capture.visit(client, menu.removesuffix('menu') + 'desk/start') as page:
+        result = client.evaluate(page, """(async () => {
+            const sw = navigator.serviceWorker;
+            const ready = sw.ready;
+            const trace = [];
+            for (const name of ['wrong', 'broken', 'async', 'throws']) {
+                try { await sw.register(name+'.js', {type:'module'}); return 'accepted ' + name; }
+                catch (e) { trace.push(e.name); }
+            }
+            const installed = await sw.register('worker.js', {type:'module'});
+            const live = await ready;
+            if (!sw.controller) await new Promise(resolve => sw.oncontrollerchange = resolve);
+            const channel = new MessageChannel();
+            const reply = new Promise(resolve => channel.port1.onmessage = e => {
+                channel.port1.close(); resolve(e.data);
+            });
+            live.active.postMessage([11, 15, 21], [channel.port2]);
+            trace.push(installed === live, sw.controller === live.active, await reply);
+            return JSON.stringify(trace);
+        })().catch(e => String(e))""", timeout=12)
+        expected = ['TypeError', 'TypeError', 'TypeError', 'TypeError', True, True,
+                    [47, True, 1, True, 'undefined', '/desk/worker.js', '/desk/totals.js', '/desk/']]
+        if not isinstance(result, str) or result != json.dumps(expected, separators=(',', ':')):
+            raise ValueError(f'wrong module registration or response: {result!r}')
+        expect_paths(requests, '/desk/start', '/desk/wrong.js', '/desk/plain.js', '/desk/broken.js',
+                     '/desk/invalid.js', '/desk/async.js', '/desk/deferred.js',
+                     '/desk/throws.js', '/desk/worker.js', '/desk/totals.js')
+        if not requests.empty():
+            raise ValueError('duplicate service module request')
+    print('service module graph, MIME, syntax, async and evaluation errors, registration retry, claim and port reply', flush=True)
+
+
 def worker_channel(client: capture.Cdp) -> None:
     assets = {
         '/channel': ('text/html', b'<!doctype html><link rel=icon href="data:,"><title>Port</title>'),
@@ -3820,6 +3880,7 @@ CONTROL_CASES = {
     Case.WORKER_MODULE: module_worker,
     Case.SERVICE_REQUEST: service_request,
     Case.SERVICE_RETRY: service_retry,
+    Case.SERVICE_MODULE: service_module,
 }
 
 

@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  166,271,048 byte file with embedded fonts. All 61 browser journeys,
+  166,275,424 byte file with embedded fonts. All 62 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,978,304 charged
-  bytes and at 122,675,200 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,834,944 charged
+  bytes and at 122,662,912 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `b66b043a`. The
+  the protocol and facade from Vanadium `bc8a9c0d`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -367,8 +367,10 @@ This is the single plan for this repository: all current and future work, and th
   result. The SDK's frame and worker target test passes. Both
   controls and the embedded host also pass the
   [service worker retry](../oracle/harness/engine-page/README.md#worker-requests-and-service-registrations)
-  check. A classic service worker can now install, activate, claim
-  its client and reply over a transferred port. Both worker roles
+  check. Classic and module service workers can install, activate,
+  claim the client and reply over a transferred port. The module
+  check retries four rejected graphs and verifies one shared import.
+  Both worker roles
   use browser-mediated requests. The SDK now blocks the explicit
   HTTP prefix and allows the rest of the origin. The browser also
   passed cancellation, default scope and tab closure checks. A burst
