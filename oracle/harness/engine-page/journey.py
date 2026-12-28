@@ -367,6 +367,61 @@ def editing(client: capture.Cdp) -> Iterator[str]:
             yield page
 
 
+def enqueue(client: capture.Cdp, page: str, method: str, params: dict[str, object]) -> int:
+    client.next_id += 1
+    client.socket.send_text(json.dumps({
+        'method': method, 'params': params, 'sessionId': page, 'id': client.next_id,
+    }))
+    return client.next_id
+
+
+def pending_navigation(client: capture.Cdp) -> None:
+    def reply(identifier: int) -> dict[str, object]:
+        deadline = time.monotonic() + 5
+        while True:
+            item = client.next_message(deadline)
+            if 'id' in item:
+                if item['id'] != identifier or item.get('sessionId') != page or 'error' in item:
+                    raise ValueError(f'unexpected command result: {item!r}')
+                return item['result']
+
+    with application('held') as (url, requests, release, _), capture.visit(client, url) as page:
+        try:
+            text(client, page, "location.assign('/next'); 'waiting'")
+            if [requests.get(timeout=5)[0] for _ in range(2)] != ['/menu', '/next']:
+                raise ValueError('missing provisional navigation')
+            push = enqueue(client, page, 'Page.navigate', {'url': url + '#newer'})
+            text(client, page, "location.assign('/obsolete'); 'offered'")
+            change = reply(push)
+            if (not change.get('frameId') or 'loaderId' in change or 'errorText' in change
+                    or text(client, page, 'location.href') != url + '#newer' or not requests.empty()):
+                raise ValueError(f'wrong navigation after the source entry changed: {change!r}')
+        finally:
+            release.set()
+
+    assets = {'/parsed': ('text/html', b'<!doctype html><title>New</title><img src="/next">')}
+    with application('image', assets=assets) as (url, requests, release, _), capture.visit(client, url) as page:
+        client.events.clear()
+        try:
+            text(client, page, "window.before=42; location.assign('/parsed'); 'waiting'")
+            if [requests.get(timeout=5)[0] for _ in range(3)] != ['/menu', '/parsed', '/next']:
+                raise ValueError('missing parser request')
+            queued = enqueue(client, page, 'Runtime.evaluate', {
+                'expression': "window.touched = true; String(window.before)", 'returnByValue': True,
+            })
+            client.send('Browser.getVersion', timeout=3)
+            if any(msg.get('id') == queued for msg in client.events):
+                raise ValueError('evaluation was not queued behind the parser')
+        finally:
+            release.set()
+        observed = reply(queued)
+        event = client.wait_event('Page.frameNavigated', session=page, timeout=5)
+        state = text(client, page, "[document.title, typeof window.touched, typeof window.before].join('|')")
+        if (observed.get('result', {}).get('value') != '42' or state != 'New|undefined|undefined'
+                or event['frame']['url'] != url.removesuffix('/menu') + '/parsed'):
+            raise ValueError(f'queued evaluation crossed documents: {observed!r} {state!r} {event!r}')
+
+
 def document_navigation(client: capture.Cdp) -> None:
     assets = {
         '/current': ('text/plain', b'still active'),
@@ -566,19 +621,12 @@ def stop_before_fragment(client: capture.Cdp) -> None:
         state = 'JSON.stringify([document.URL, history.length, window.pushes])'
         previous = text(client, page, "window.pushes=0; navigation.onnavigate = () => ++pushes; " + state)
 
-        def enqueue(method: str, params: dict[str, str]) -> int:
-            client.next_id += 1
-            client.socket.send_text(json.dumps({
-                'method': method, 'params': params, 'sessionId': page, 'id': client.next_id,
-            }))
-            return client.next_id
-
         try:
-            blocked = enqueue('Page.navigate', {'url': url.removesuffix('/menu') + '/next'})
+            blocked = enqueue(client, page, 'Page.navigate', {'url': url.removesuffix('/menu') + '/next'})
             if requests.get(timeout=5)[0] != '/next':
                 raise ValueError('missing held navigation')
-            fragment = enqueue('Page.navigate', {'url': url + '#stopped'})
-            stop = enqueue('Page.stopLoading', {})
+            fragment = enqueue(client, page, 'Page.navigate', {'url': url + '#stopped'})
+            stop = enqueue(client, page, 'Page.stopLoading', {})
             replies = {}
             deadline = time.monotonic() + 8
             while len(replies) < 3:
@@ -896,7 +944,7 @@ def live_assets(client: capture.Cdp) -> None:
             Promise.all([addAsset('link', '/wrong.css'), addAsset('script', '/wrong.js'), addAsset('link', '/missing.css'),
                          addAsset('script', '/bad.js'), addAsset('link', '/redirect.css')]).then(JSON.stringify)
         """, 'returnByValue': True, 'awaitPromise': True}, session=page, timeout=8)
-        if (json.loads(refused['result']['value']) != ['error'] * 5
+        if (refused.get('result', {}).get('value') != json.dumps(['error'] * 5, separators=(',', ':'))
                 or text(client, page, state) != '1|ready|rgb(13, 42, 71)'):
             raise ValueError(f'invalid resource changed the document: {refused!r}')
         expected = sorted([*assets, *redirects])
@@ -991,13 +1039,9 @@ def promises(client: capture.Cdp) -> None:
 
 
 def await_resolver(client: capture.Cdp, session: str) -> int:
-    client.next_id += 1
-    client.socket.send_text(json.dumps({
-        'method': 'Runtime.evaluate', 'id': client.next_id, 'sessionId': session,
-        'params': {'expression': 'new Promise(done => resolvers.push(done))',
-                   'returnByValue': True, 'awaitPromise': True},
-    }))
-    return client.next_id
+    return enqueue(client, session, 'Runtime.evaluate', {
+        'expression': 'new Promise(done => resolvers.push(done))', 'returnByValue': True, 'awaitPromise': True,
+    })
 
 
 def pending_evaluations(client: capture.Cdp) -> None:
@@ -2501,6 +2545,7 @@ def run(browser: Path, case: Case) -> None:
             incomplete(client)
         elif case is Case.NAVIGATION:
             document_navigation(client)
+            pending_navigation(client)
         elif case is Case.ASSETS:
             live_assets(client)
         elif case is Case.QUEUE:

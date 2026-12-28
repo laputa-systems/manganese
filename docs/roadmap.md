@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,695,096 byte file with embedded fonts. All 41 browser journeys,
+  163,695,712 byte file with embedded fonts. All 41 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,171,392 charged
-  bytes and at 122,474,496 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 124,039,168 charged
+  bytes and at 123,752,448 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `fd899ad3`. The
+  the protocol and facade from Vanadium `5bc486c9`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -287,7 +287,10 @@ This is the single plan for this repository: all current and future work, and th
   the SDK now captures the image preloads, late stylesheet, shadow
   content and serialized state. A [page-initiated GET](../oracle/harness/engine-page/README.md#page-initiated-document-navigation)
   now replaces the document under browser control. The SDK's
-  document-start isolation test passed. Carrying full history across
+  document-start isolation test passed. A newer fragment push
+  invalidates a queued GET. An evaluation queued behind the
+  replacement parser stays in its original document.
+  Carrying full history across
   documents, worker targets and network policy remain open.
   The test launch adapter is private. Keep the full native backend open.
 

@@ -1398,6 +1398,14 @@ before the second server sees a request. During a held load the old
 page must still run a timer and finish a fetch. Stopping the load
 keeps that document and its history.
 
+Exercise two races in the same journey. Queue a fragment push on
+the client while an earlier document load waits. Supersede that
+load from script. The push runs first, so the script's old source
+entry can no longer start a GET. Then hold an image inside the
+replacement parser. Queue an evaluation and use a browser command
+as a barrier before releasing the image. Only the old document
+may see that evaluation or return its result.
+
 The [host](page-navigation.patch) resolves a path and optional query
 against the committed HTTP document. It checks origin on each hop
 before cookies and dispatch. Push and replace both require the
@@ -1627,9 +1635,9 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 163,695,096 byte static PIE,
-SHA-256 `77a34750dadb19c99c06f0b41185e6aceb8a19a556fe71866ca80f09ff6befd4`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/fd899ad3569f65ffab4965daeb6d4471381b814e/tools/libweb-probe)
+On 2026-12-28 the browser linked a 163,695,712 byte static PIE,
+SHA-256 `db05c16157d0a7752d12dbb5bd405d058673cf493424a1b12cd3eec90421de3b`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/5bc486c96ec753ce4256662235f1ffcc2c050768/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
@@ -1646,10 +1654,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 95,900 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,171,392 bytes charged and the whole trial at
-  164,061,184. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,474,496 renderer bytes.
+  page used 97,816 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,039,168 bytes charged and the whole trial at
+  160,526,336. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 123,752,448 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1665,7 +1673,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,708 KiB under
+  page or network worker. Network virtual size was 132,712 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

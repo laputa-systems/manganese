@@ -11,16 +11,46 @@
      New,
 +    Page { source: i32, history: PageHistory },
      Initial(i32),
-@@ -67,7 +72,17 @@
+@@ -20,2 +25,14 @@
+
++#[derive(Clone, Copy, Debug)]
++pub(crate) enum Transition { AutoToplevel, Typed, Reload, Link }
++
++impl Transition {
++    pub(crate) fn protocol_name(self) -> &'static str {
++        match self {
++            Self::AutoToplevel => "auto_toplevel", Self::Typed => "typed",
++            Self::Reload => "reload", Self::Link => "link",
++        }
++    }
++}
++
+ #[derive(Clone, Debug)]
+@@ -26,3 +43,3 @@
+     pub(crate) title: String,
+-    pub(crate) transition: &'static str,
++    pub(crate) transition: Transition,
+     source_index: Option<i32>,
+@@ -40,3 +57,3 @@
+         Self { entries: vec![NavigationEntry { id: 1, url: url.into(), requested: url.into(),
+-            title: String::new(), transition: "auto_toplevel", source_index: None }],
++            title: String::new(), transition: Transition::AutoToplevel, source_index: None }],
+             current: 0, next_id: 2 }
+@@ -48,3 +65,3 @@
+             id, requested: entry.url.clone(), url: entry.url, title: entry.title,
+-            transition: "reload", source_index: entry.source_index,
++            transition: Transition::Reload, source_index: entry.source_index,
+         }).collect();
+@@ -67,7 +84,17 @@
          match kind {
 -            NavigationKind::New => {
 +            NavigationKind::New | NavigationKind::Page { .. } => {
                  let Some(next_id) = self.next_id.checked_add(1) else { return false; };
 +                let mut entry = NavigationEntry { id: self.next_id, url: url.into(), requested: requested.into(),
-+                    title: String::new(), transition: "typed", source_index: None };
++                    title: String::new(), transition: Transition::Typed, source_index: None };
 +                if let NavigationKind::Page { source, history } = kind {
 +                    if self.entries[self.current].id != source { return false; }
-+                    entry.transition = "link";
++                    entry.transition = Transition::Link;
 +                    if matches!(history, PageHistory::Replace) {
 +                        self.entries[self.current] = entry;
 +                        self.next_id = next_id;
@@ -32,6 +62,11 @@
 -                    requested: requested.into(), title: String::new(), transition: "typed", source_index: None });
 +                self.entries.push(entry);
                  self.next_id = next_id;
+@@ -81,3 +108,3 @@
+                 self.entries[index].url = url.into();
+-                if matches!(kind, NavigationKind::Reload(_)) { self.entries[index].transition = "reload"; }
++                if matches!(kind, NavigationKind::Reload(_)) { self.entries[index].transition = Transition::Reload; }
+             }
 --- a/crates/devtools-endpoint/src/endpoint.rs
 +++ b/crates/devtools-endpoint/src/endpoint.rs
 @@ -218,3 +218,3 @@
@@ -406,3 +441,10 @@
 -            } else { NavigationReply::Initial };
 +            } else { NavigationReply::NoClient };
              let command = NavigationCommand { target_id: target.id.clone(), kind: crate::registry::NavigationKind::Initial(target.history.entries[target.history.current].id),
+--- a/crates/devtools-endpoint/src/cdp.rs
++++ b/crates/devtools-endpoint/src/cdp.rs
+@@ -662,3 +662,3 @@
+         result.push_str(r#","transitionType":"#);
+-        protocol_string(entry.transition, &mut result);
++        protocol_string(entry.transition.protocol_name(), &mut result);
+         result.push('}');
