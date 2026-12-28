@@ -1,4 +1,4 @@
-//! Classic script completions and awaited Promise results in the page's main world.
+//! Classic script results, including isolated worlds, and main-world Promise completions.
 use std::ffi::{c_int, c_void};
 use std::num::NonZeroU64;
 use web_protocol::{Failure, FromPage, InspectorValue as Value, MAX_STRING, MAX_VALUE_BYTES,
@@ -47,6 +47,11 @@ unsafe extern "C" {
         request: &Invocation, context: *mut c_void, emit: Emit) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_release_object(page: *mut c_void, id: u64) -> bool;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_create_world(page: *mut c_void, slot: u8) -> bool;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_inspect_world(page: *mut c_void, slot: u8, source: *const u8, length: usize,
+        context: *mut c_void, emit: Emit) -> c_int;
     unsafe fn lb_inspect(page: *mut c_void, source: *const u8, length: usize,
         context: *mut c_void, emit: Emit) -> c_int;
     #[cfg(feature = "embedded")]
@@ -71,7 +76,7 @@ pub(super) enum Inspection<'a> {
         data: &'a [u16],
         operation: Operation,
     },
-    Immediate { source: &'a str, by_value: bool },
+    Immediate { source: &'a str, by_value: bool, slot: Option<web_protocol::WorldSlot> },
     #[cfg(feature = "embedded")]
     Await(&'a str),
     #[cfg(feature = "embedded")]
@@ -84,7 +89,7 @@ enum Output {
     Scalar(Value),
     #[cfg(feature = "embedded")]
     Reference(ObjectKind),
-    Object { fields: Vec<(Vec<u16>, Value)>, remaining: usize },
+    Collection { value: Value, remaining: usize },
 }
 
 unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize, field: &Field) -> bool {
@@ -94,8 +99,13 @@ unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize,
     if root != matches!(output, Output::Empty) || size > MAX_VALUE_BYTES / 2 || field.length > MAX_STRING / 2 {
         return false;
     }
-    if let Output::Object { fields, remaining } = output {
-        if fields.len() >= MAX_VALUE_NODES - 1 { return false; }
+    if let Output::Collection { value, remaining } = output {
+        let count = match value {
+            Value::Object(fields) => fields.len(),
+            Value::Array(items) if size == 0 => items.len(),
+            _ => return false,
+        };
+        if count >= MAX_VALUE_NODES - 1 { return false; }
         let Some(bytes) = remaining.checked_sub(2 * (size + field.length)) else { return false; };
         *remaining = bytes;
     }
@@ -120,15 +130,17 @@ unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize,
             // SAFETY: the script reader lends this bounded span until the callback returns.
             Value::String(unsafe { std::slice::from_raw_parts(field.text, field.length) }.to_vec())
         }
-        6 if root => {
-            *output = Output::Object { fields: Vec::new(), remaining: MAX_VALUE_BYTES };
+        6 | 12 if root => {
+            let value = if field.kind == 6 { Value::Object(Vec::new()) } else { Value::Array(Vec::new()) };
+            *output = Output::Collection { value, remaining: MAX_VALUE_BYTES };
             return true;
         }
         _ => return false,
     };
     match output {
         Output::Empty => *output = Output::Scalar(value),
-        Output::Object { fields, .. } => {
+        Output::Collection { value: Value::Array(items), .. } => items.push(value),
+        Output::Collection { value: Value::Object(fields), .. } => {
             // SAFETY: object fields have non-null keys, even for the empty string.
             let name = unsafe { std::slice::from_raw_parts(key, size) };
             fields.push((name.to_vec(), value));
@@ -139,6 +151,13 @@ unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize,
 }
 
 impl Host {
+    #[cfg(feature = "embedded")]
+    pub(super) fn create_world(&mut self, id: NonZeroU64, slot: web_protocol::WorldSlot) -> Result<Reply, Failure> {
+        // SAFETY: the worker owns the live document. LibWeb checks the slot is unused.
+        if !unsafe { lb_create_world(self.page, slot.get()) } { return Err(Failure::Unsupported); }
+        Ok((FromPage::WorldCreated { id, slot }, None))
+    }
+
     #[cfg(feature = "embedded")]
     pub(super) fn release_object(&mut self, id: NonZeroU64, object: NonZeroU64) -> Result<Reply, Failure> {
         // SAFETY: the worker owns the live page and passes an opaque request number.
@@ -194,10 +213,18 @@ impl Host {
                 // SAFETY: the worker owns its VM and lends source and sink for the synchronous call.
                 unsafe { lb_inspect_dedicated(source.as_ptr(), source.len(), context, receive) }
             }
-            Inspection::Immediate { source, by_value: copy } => {
+            Inspection::Immediate { source, by_value: copy, slot } => {
                 by_value = copy;
                 // SAFETY: the document is live and the sink does not call back into the VM.
-                unsafe { lb_inspect(page, source.as_ptr(), source.len(), context, receive) }
+                unsafe {
+                    match slot {
+                        None => lb_inspect(page, source.as_ptr(), source.len(), context, receive),
+                        #[cfg(feature = "embedded")]
+                        Some(slot) => lb_inspect_world(page, slot.get(), source.as_ptr(), source.len(), context, receive),
+                        #[cfg(not(feature = "embedded"))]
+                        Some(_) => return Err(Failure::Unsupported),
+                    }
+                }
             }
             #[cfg(feature = "embedded")]
             Inspection::Await(source) => {
@@ -273,9 +300,9 @@ impl Host {
                 let value = Primitive::String { bytes: bytes.len() as u32 };
                 return reply(value, Some(bytes));
             }
-            Output::Object { fields, .. } => {
+            Output::Collection { value, .. } => {
                 if !by_value || status == 5 { return unsupported(); }
-                let Ok(data) = encode_value(&Value::Object(fields)) else { return unsupported(); };
+                let Ok(data) = encode_value(&value) else { return unsupported(); };
                 return Ok((FromPage::ByValue { id, bytes: data.len() as u32 }, Some(data)));
             }
             _ => return Err(Failure::Internal),

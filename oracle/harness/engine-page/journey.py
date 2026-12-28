@@ -66,6 +66,7 @@ class Case(StrEnum):
     CHILD_BUDGET = 'child-budget'
     CHILD_NETWORK = 'child-network'
     HANDLE_BUDGET = 'handle-budget'
+    ISOLATED_WORLD = 'isolated-world'
     OBJECT_HANDLES = 'object-handles'
     EXTENSION_LABELS = 'extension-labels'
     EXTENSION_BUDGET = 'extension-budget'
@@ -1201,6 +1202,74 @@ def handle_budget(client: capture.Cdp) -> None:
             raise ValueError('unrelated session detached')
         if keep(page) in ids:
             raise ValueError('reused detached session identifier')
+
+
+def isolated_world(client: capture.Cdp) -> None:
+    html = b'<!doctype html><link rel=icon href=data:,><body><button id=order>Tea</button>'
+    assets = {'/menu': ('text/html', html), '/menu?next': ('text/html', html)}
+    with application('', assets=assets) as (url, _, _, _), capture.visit(client, url) as page:
+        frame = client.send('Page.getFrameTree', session=page)['frameTree']['frame']['id']
+        client.events.clear()
+        client.send('Runtime.enable', session=page)
+        event = 'Runtime.executionContextCreated'
+        root = client.wait_event(event, session=page, timeout=6)['context']
+
+        def create(name: str) -> int:
+            return client.send('Page.createIsolatedWorld', {
+                'frameId': frame, 'worldName': name, 'grantUniveralAccess': False,
+            }, session=page)['executionContextId']
+
+        def world(name: str) -> dict[str, object]:
+            identifier = create(name)
+            context = client.wait_event(event, session=page, timeout=6)['context']
+            if (identifier == root['id'] or context['id'] != identifier or not context['uniqueId']
+                    or context['name'] != name or context['auxData'].get('frameId') != frame
+                    or context['auxData'].get('isDefault') is not False or context['auxData'].get('type') != 'isolated'):
+                raise ValueError(f'unexpected inspector world: {context!r}')
+            if create(name) != identifier:
+                raise ValueError(f'{name} changed its context within one document')
+            return context
+
+        def evaluate(source: str, **selector: object) -> object:
+            reply = client.send('Runtime.evaluate', {'expression': source, 'returnByValue': True, **selector}, session=page)
+            if 'exceptionDetails' in reply:
+                raise ValueError(f'isolated evaluation threw: {reply!r}')
+            return reply['result']['value']
+
+        first = world('orders λ')
+        second = world('receipts')
+        if len({ctx['uniqueId'] for ctx in (root, first, second)}) != 3 or first['id'] == second['id']:
+            raise ValueError('aliased inspector contexts')
+        if evaluate("globalThis.label='page';document.body.local=0;label") != 'page':
+            raise ValueError('main-world setup failed')
+        update = """globalThis.label='orders'; document.body.local=7;
+            document.getElementById('order').textContent='Jasmine';
+            [label, document.body.local]"""
+        if evaluate(update, contextId=first['id']) != ['orders', 7]:
+            raise ValueError('isolated write failed')
+        client.send('HeapProfiler.collectGarbage', session=page)
+        read = "[globalThis.label??'', document.body.local??-1, document.body.innerText.trim()]"
+        for context, value in ((root, ['page', 0]), (first, ['orders', 7]), (second, ['', -1])):
+            result = evaluate(read, uniqueContextId=context['uniqueId'])
+            if result != [*value, 'Jasmine']:
+                raise ValueError(f'incorrect world or wrapper in {context!r}: {result!r}')
+        client.send('Page.enable', session=page)
+        client.events.clear()
+        client.send('Page.navigate', {'url': url + '?next'}, session=page)
+        client.wait_event('Page.loadEventFired', session=page, timeout=6)
+        for selector in ({'contextId': first['id']}, {'uniqueContextId': second['uniqueId']}):
+            try:
+                evaluate("globalThis.retired=true", **selector)
+            except CdpError:
+                continue
+            raise ValueError(f'stale inspector context survived navigation: {selector}')
+        client.events.clear()
+        current = world('orders λ')
+        if (current['id'] == first['id'] or current['uniqueId'] == first['uniqueId']
+                or evaluate(read, contextId=current['id']) != ['', -1, 'Tea']
+                or evaluate("typeof retired") != 'undefined'):
+            raise ValueError('old globals or wrappers survived document replacement')
+        print('named isolated worlds, unique contexts, shared DOM and navigation retirement', flush=True)
 
 
 def object_handles(client: capture.Cdp) -> None:
@@ -3739,6 +3808,7 @@ def connected(browser: Path, profile: Path | None = None, *, extensions: tuple[P
 
 
 CONTROL_CASES = {
+    Case.ISOLATED_WORLD: isolated_world,
     Case.EXTENSION_LABELS: lambda client: extension_labels(client),
     Case.OBJECT_HANDLES: object_handles,
     Case.CHILD_TREE: child_tree,

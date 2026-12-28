@@ -200,18 +200,25 @@ impl Host {
     fn dispatch(&mut self, request: ToPage, data: Option<Vec<u8>>) -> Result<Reply, Failure> {
         if self.page.is_null() { return Err(Failure::Internal); }
         #[cfg(feature = "local-page")]
-        let by_value = matches!(&request, ToPage::EvaluateByValue { .. });
+        let by_value = matches!(&request, ToPage::EvaluateByValue { .. } | ToPage::EvaluateWorldByValue { .. });
         match (request, data) {
             (ToPage::Evaluate { id, .. } | ToPage::EvaluateByValue { id, .. }, Some(bytes)) => {
                 let source = Self::script_source(&bytes)?;
                 #[cfg(feature = "local-page")]
-                { self.inspect(id, inspection::Inspection::Immediate { source: &source, by_value }) }
+                { self.inspect(id, inspection::Inspection::Immediate { source: &source, by_value, slot: None }) }
                 #[cfg(not(feature = "local-page"))]
                 {
                     let result = self.string_result(&source)?;
                     let value = web_protocol::Primitive::String { bytes: result.len() as u32 };
                     Ok((FromPage::Evaluated { id, value }, Some(result)))
                 }
+            }
+            #[cfg(feature = "embedded")]
+            (ToPage::CreateWorld { id, slot }, None) => self.create_world(id, slot),
+            #[cfg(feature = "embedded")]
+            (ToPage::EvaluateWorld { id, slot, .. } | ToPage::EvaluateWorldByValue { id, slot, .. }, Some(bytes)) => {
+                let source = Self::script_source(&bytes)?;
+                self.inspect(id, inspection::Inspection::Immediate { source: &source, by_value, slot: Some(slot) })
             }
             #[cfg(feature = "embedded")]
             (op @ (ToPage::Retain { .. } | ToPage::CallFunction { .. }), Some(bytes)) => self.inspect_object(&op, &bytes),

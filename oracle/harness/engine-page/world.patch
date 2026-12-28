@@ -1,0 +1,131 @@
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -43,4 +43,5 @@
+     local_frames: Vec<inspector::LocalIdentity>,
+     objects: Vec<inspector::RemoteObject>,
++    worlds: inspector::Worlds,
+     socket: crate::network::socket::PageSocket,
+     dedicated: crate::network::dedicated::Dedicated,
+@@ -414,5 +415,6 @@
+         }
+         let context = self.next_context;
+-        self.next_context = context.checked_add(1)
++        // Reserve one ID per possible isolated world. Retired document IDs never alias a later commit.
++        self.next_context = context.checked_add(1 + i32::from(web_protocol::MAX_WORLDS))
+             .ok_or_else(|| NavigationFailure::Failed("Execution context limit reached".into()))?;
+         let (document, recv) = command.commit_rendered(&url, chain, &loader, title).ok_or(NavigationFailure::Stopped)?;
+@@ -425,4 +427,5 @@
+             frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), navigation: None,
+             child: frame_host::Child::default(), local_frames: Vec::new(), objects: Vec::new(),
++            worlds: inspector::Worlds::new(&scripts),
+             socket: crate::network::socket::PageSocket::default(),
+             dedicated: crate::network::dedicated::Dedicated::default(), evaluations: Vec::new(),
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -9,4 +9,5 @@
+ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/await.rs"));
+ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/handles.rs"));
++include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/worlds.rs"));
+
+ pub(super) use dom::{Dom, NodeIds};
+@@ -150,7 +151,9 @@
+             self.context, quote(&origin), self.unique, self.frame,
+         ).as_bytes());
++        for world in &self.worlds.contexts { world.notify(self, client); }
+     }
+
+-    fn expression(params: Option<&[u8]>, context: i32, unique_id: UniqueContextId) -> Result<(Vec<u16>, EvaluationOptions)> {
++    fn expression<'a>(params: Option<&[u8]>, context: i32, unique_id: UniqueContextId, worlds: &'a [IsolatedWorld])
++        -> Result<(Vec<u16>, EvaluationOptions, Option<&'a IsolatedWorld>)> {
+         use FieldKind::{Bool, Double, Int, Object, String as Text, Utf16};
+         let [source, id, unique, command_line, gesture, side_effect, timeout, repl, options, by_value, await_promise, group] = fields(params, [
+@@ -164,12 +167,15 @@
+             return Err(Error::Invalid("contextId and uniqueContextId are mutually exclusive".into()));
+         }
+-        if let Some(FieldValue::String(text)) = unique {
++        let world = if let Some(FieldValue::String(text)) = unique {
+             let selected = UniqueContextId::parse(&text)
+                 .ok_or_else(|| Error::Invalid("invalid uniqueContextId".into()))?;
+-            if selected != unique_id { return Err(Error::Invalid("uniqueContextId not found".into())); }
+-        }
+-        if matches!(id, Some(FieldValue::Int(id)) if id != context) {
+-            return Err(Error::Unavailable("Cannot find context with specified id".into()));
+-        }
++            if selected == unique_id { None } else {
++                Some(worlds.iter().find(|w| w.unique == selected)
++                    .ok_or_else(|| Error::Invalid("uniqueContextId not found".into()))?)
++            }
++        } else if let Some(FieldValue::Int(id)) = id && id != context {
++            Some(worlds.iter().find(|w| w.id(context) == id)
++                .ok_or_else(|| Error::Unavailable("Cannot find context with specified id".into()))?)
++        } else { None };
+         if [command_line, gesture, side_effect, repl].contains(&Some(FieldValue::Bool(true)))
+             || timeout.is_some() || options.is_some() {
+@@ -181,11 +187,17 @@
+         let by_value = matches!(by_value, Some(FieldValue::Bool(true)));
+         let awaited = matches!(await_promise, Some(FieldValue::Bool(true)));
+-        Ok((source, EvaluationOptions { by_value, awaited, group: object_group(group)? }))
++        Ok((source, EvaluationOptions { by_value, awaited, group: object_group(group)? }, world))
+     }
+
+     fn evaluate(&mut self, params: Option<&[u8]>, client: RendererClient) -> Result<Dispatch> {
+-        let (source, options) = Self::expression(params, self.context, self.unique)?;
++        let (source, options, world) = Self::expression(params, self.context, self.unique, &self.worlds.contexts)?;
++        if let Some(world) = world {
++            if options.awaited { return Err(Error::Unavailable("Cannot await in an isolated world".into())); }
++            let value = self.page.evaluate(&source, options.by_value, false, Some(world.slot))?;
++            return Self::format_evaluation(value, options.by_value, false, world.id(self.context), &mut self.exception_id)
++                .map(Dispatch::Ready);
++        }
+         self.check_capacity(&options)?;
+-        let value = self.page.evaluate(&source, options.by_value, options.awaited)?;
++        let value = self.page.evaluate(&source, options.by_value, options.awaited, None)?;
+         self.inspected(value, options, client)
+     }
+@@ -398,4 +410,5 @@
+             }
+             "HeapProfiler.collectGarbage" | "Memory.forciblyPurgeJavaScriptMemory" => self.page.collect_garbage()?,
++            "Page.createIsolatedWorld" => return self.create_isolated_world(params).map(Dispatch::Ready),
+             "Page.getFrameTree" => return Ok(Dispatch::Ready(self.frame_tree()?)),
+             "Page.getLayoutMetrics" => return self.layout_metrics().map(Dispatch::Ready),
+@@ -441,5 +454,5 @@
+             let cbor = to_cbor(message).map_err(|_| Error::Invalid("Invalid message".into()))?;
+             let request = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid command".into()))?;
+-            let (source, EvaluationOptions { by_value, awaited, .. }) = Tab::expression(request.params(), 1, unique)?;
++            let (source, EvaluationOptions { by_value, awaited, .. }, _) = Tab::expression(request.params(), 1, unique, &[])?;
+             if awaited { return Err(Error::Unavailable("Worker promise evaluation unavailable".into())); }
+             let bytes = web_protocol::Utf16::Script.encode(&source).map_err(|_| Error::Invalid("Invalid source".into()))?;
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -580,14 +580,24 @@
+     }
+
+-    pub fn evaluate(&mut self, source: &[u16], by_value: bool, await_promise: bool) -> io::Result<Evaluation> {
++    pub(super) fn create_world(&mut self, slot: web_protocol::WorldSlot) -> io::Result<()> {
++        let request = ToPage::CreateWorld { id: self.process.next, slot };
++        match self.process.call(request, None)?.0 {
++            FromPage::WorldCreated { slot: created, .. } if created == slot => Ok(()),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
++    pub fn evaluate(&mut self, source: &[u16], by_value: bool, await_promise: bool,
++                    slot: Option<web_protocol::WorldSlot>) -> io::Result<Evaluation> {
+         let data = Utf16::Script.encode(source).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+         let id = self.process.next;
+         let bytes = data.len() as u32;
+-        let request = if await_promise {
+-            ToPage::AwaitValue { id, bytes }
+-        } else if by_value {
+-            ToPage::EvaluateByValue { id, bytes }
+-        } else {
+-            ToPage::Retain { id, bytes }
++        let request = match (slot, await_promise, by_value) {
++            (Some(_), true, _) => return Err(io::ErrorKind::Unsupported.into()),
++            (Some(slot), false, true) => ToPage::EvaluateWorldByValue { id, slot, bytes },
++            (Some(slot), false, false) => ToPage::EvaluateWorld { id, slot, bytes },
++            (None, true, _) => ToPage::AwaitValue { id, bytes },
++            (None, false, true) => ToPage::EvaluateByValue { id, bytes },
++            (None, false, false) => ToPage::Retain { id, bytes },
+         };
+         self.read_evaluation(request, Some(&data))
