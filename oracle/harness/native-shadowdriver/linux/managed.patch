@@ -1,0 +1,20 @@
+--- src/chromium.rs
++++ src/chromium.rs
+@@ -4688,6 +4688,17 @@
+     identity_mode: crate::BrowserIdentityMode,
+     no_sandbox: bool,
+ ) -> Vec<String> {
++    if std::env::var_os("MANGANESE_TEST_LAUNCH").is_some() {
++        assert!(headless && extensions.is_empty() && !no_sandbox,
++            "expected a confined headless browser without extensions");
++        return vec![
++            "--headless".to_owned(),
++            format!("--remote-debugging-port={port}"),
++            "--remote-debugging-address=127.0.0.1".to_owned(),
++            format!("--user-data-dir={}", profile_dir.display()),
++            "about:blank".to_owned(),
++        ];
++    }
+     chromium_args_for_platform(
+         profile_dir,
+         port,

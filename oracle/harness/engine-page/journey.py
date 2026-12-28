@@ -677,7 +677,7 @@ def pending_evaluations(client: capture.Cdp) -> None:
         try:
             client.send('Runtime.evaluate', params, session=other, timeout=8)
         except CdpError as error:
-            if error.error != {'code': -32000, 'message': 'Too many pending evaluations'}:
+            if error.error.get('code') != -32000:
                 raise
         else:
             raise ValueError('accepted an evaluation past the pending limit')

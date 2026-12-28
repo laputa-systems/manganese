@@ -1002,6 +1002,81 @@ samples, layout dimensions and reported targets. It terminates
 the pool and closes the browser. Keep this check separate from
 the ten-tab crawler and the broader managed launch suite.
 
+### Managed SDK tests
+
+Use the [static browser](#static-browser), the same pinned Git
+checkout and the same static Rust flags. Build all five upstream
+Rust test targets without Python packages, wheels or the extension.
+The runner prints an absolute suite directory under this checkout.
+Keep it with its source and fixtures for the duration of the run.
+Each suite builds in a fresh target directory because the tests
+embed their source path. Run `chromium_tabs` from two successive
+builds to check that the second has its own writable test cache.
+Each group exits unsuccessfully on a test failure, a missing test,
+leftover page groups or a memory limit event.
+
+```sh
+driver=oracle/harness/native-shadowdriver/linux/run.sh
+suite=$(agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 2 -- \
+    env CARGO_BUILD_TARGET=x86_64-unknown-linux-musl \
+    RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie -C link-arg=-fuse-ld=mold -L native=/usr/local/lib/manganese/static-unwind" \
+    sh "$driver" --build-suite)
+run_managed_group() {
+    cpu-slot run --cpus 2 --timeout 2100s -- agent-admit --memory-max 384M --pids-max 384 --wait 30m -- \
+        unshare -Urn python3 -B oracle/harness/engine-page/managed.py --target "$1" "$suite"
+}
+run_managed_group chromium_tabs
+```
+
+Run each other group by name in its own leaf. The upstream HTTP
+fixtures can exceed 128 tasks, including listener threads. The
+[runner](managed.py) mounts the static executable read-only as
+`chrome` under the suite path in a private root. The SDK checks
+the staged path and the process name. The only [patch](../native-shadowdriver/linux/managed.patch)
+selects the supported headless arguments for this runner, including
+on reconnect. It requires the sandbox and refuses extensions.
+The tests, CDP transport, profile checks and assertions are unchanged.
+This exercises isolated loopback fixtures. It does not qualify
+Chromium's full launch policy or a production native backend.
+
+For the Hydrogen r2 control, leave `MANGANESE_TEST_LAUNCH` unset.
+Set the staged browser and library paths from the
+[client trace](../../../docs/native-requirements.md), including
+`SHADOWDRIVER_CHROMIUM_BINARY` and the package's font configuration.
+Run the same binaries unmodified. With `group` set to one of the
+names below, keep the host user ID and the Chromium sandbox.
+
+```sh
+(
+    cd "$suite/source" || exit
+    agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
+        timeout -k 5 300 unshare -cnp --keep-caps --mount-proc --kill-child \
+        sh -ec 'ip link set lo up; exec "$1" --ignored --nocapture --test-threads=1' sh "$suite/$group"
+)
+```
+
+On the static browser at `1190691c` the two tab checks and the
+persistent close and reconnect test passed. The latter checks the
+same port, process and metadata across reconnect, then verifies
+shutdown. Both browsers missed the identity mismatch and macOS
+compatibility tests, with different failures in the first test.
+
+| SDK group at `401a3c99` | Static | Hydrogen r2 |
+|---|---:|---:|
+| `chromium_tabs` | 2/2 | 2/2 |
+| `crawler_tabs` | 0/1 | 1/1 |
+| `chromium_persistence` | 2/4 | 2/4 |
+| `shd56_detach` | 0/1 | 1/1 |
+| `capture_contract` | 7/15 | 13/15 |
+
+The crawler stopped on `about:blank#second`. The detach workload
+uses cross-origin frames and page-initiated navigation. Pool
+relaunch and reveal finalization failed on both browsers. Other
+static failures cover document replacement, worker targets,
+resource and shadow DOM capture, WebSockets and network policy.
+Keep the failing groups in the qualification. A focused render pool
+pass does not close these obligations.
+
 ### Local frame behavior
 
 Use the static page and the delegated limits described above. Run

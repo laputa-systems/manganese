@@ -275,10 +275,13 @@ This is the single plan for this repository: all current and future work, and th
   emulation and all four concurrent captures through the real SDK,
   including two stable visual samples per tab. An evaluation can
   wait across a timer, a request or collection without blocking
-  another client command. Detach frees the waiting slots. Run the
-  pinned SDK's managed launch tests next. The broader suite still
-  needs same-document navigation from an empty tab, page-initiated
-  navigation, workers and network policy observations.
+  another client command. Detach frees the waiting slots.
+  The [managed SDK tests](../oracle/harness/engine-page/README.md#managed-sdk-tests)
+  at `401a3c99` passed 11 of 23 on the static browser and 19 on
+  Hydrogen r2. Both tab tests and persistent process reconnect passed.
+  Use the same suite to check same-document navigation from an empty
+  tab, page-initiated navigation, workers and network policy observations.
+  The test launch adapter is private. Keep the full native backend open.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple

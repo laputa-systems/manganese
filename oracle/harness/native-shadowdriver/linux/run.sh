@@ -4,6 +4,7 @@ set -eu
 case "$#:${1:-}" in
     0:) mode=release ;;
     1:--build-only) mode=build ;;
+    1:--build-suite) mode=suite ;;
     2:--engine-page) mode=trial; test_bin=$2 ;;
     2:--control-page) mode=control; test_bin=$2 ;;
     1:-h|1:--help)
@@ -12,7 +13,9 @@ case "$#:${1:-}" in
         echo 'Use --build-only to print the compiled test path, then --engine-page PATH'
         echo 'in a 384 MiB no-swap group to test the local engine-page browser.'
         echo 'Use --control-page PATH in a matching group to compare make native.'
-        echo 'Set SHADOWDRIVER_SOURCE to the Shadowdriver checkout for either build.'
+        echo 'Use --build-suite for the pinned Rust integration tests. Pass the'
+        echo 'printed directory to engine-page/managed.py. Both build modes use'
+        echo 'the Git checkout at SHADOWDRIVER_SOURCE. They require no browser.'
         echo 'Ctrl-C stops the group, cleans up and exits with SIGINT (130).'
         echo 'A second Ctrl-C can stop cleanup. Rerun from the beginning.'
         exit 0 ;;
@@ -44,7 +47,12 @@ case $mode in
         fi ;;
 esac
 revision=401a3c99ed3f828f687366df5b3cbdb05b6f4ae2
-stage=$(mktemp -d "$TMPDIR/shadowdriver.XXXXXXXX")
+if [ "$mode" = suite ]; then
+    mkdir -p "$CARGO_TARGET_DIR"
+    stage=$(mktemp -d "$CARGO_TARGET_DIR/suite.XXXXXXXX")
+else
+    stage=$(mktemp -d "$TMPDIR/shadowdriver.XXXXXXXX")
+fi
 builder=
 cleanup() {
     rm -rf "$stage"
@@ -63,22 +71,43 @@ trap cleanup EXIT
 trap 'interrupt HUP' HUP
 trap 'interrupt INT' INT
 trap 'interrupt TERM' TERM
-if [ "$mode" = build ] || [ "$mode" = release ]; then
+if [ "$mode" = build ] || [ "$mode" = release ] || [ "$mode" = suite ]; then
     source=${SHADOWDRIVER_SOURCE:?set SHADOWDRIVER_SOURCE to the Shadowdriver Git checkout}
     CARGO_NET_OFFLINE=true sh "$probe/rust-source.sh" "$source" "$revision" "$stage/source" \
         abb8b74bc54513a12a8a0d70ca30dbdeb121c43cc11d62cff1d3e6626eee73b0 tests
-    patch -s --batch --forward -F0 "$stage/source/tests/support/http.rs" <"$probe/listener.patch"
-    cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"
-    mkdir "$stage/source/tests/manganese"
-    cp "$probe/render.rs" "$stage/source/tests/manganese/render.rs"
-    cp "$probe/../../engine-host/hosts.rs" "$stage/source/tests/manganese/hosts.rs"
+    if [ "$mode" = suite ]; then
+        # The tests embed CARGO_MANIFEST_DIR in their fixture and cache paths.
+        export CARGO_TARGET_DIR="$stage/target"
+        patch -s --batch --forward -F0 "$stage/source/src/chromium.rs" <"$probe/managed.patch"
+        set -- --test chromium_tabs --test crawler_tabs --test chromium_persistence --test shd56_detach --test capture_contract
+    else
+        patch -s --batch --forward -F0 "$stage/source/tests/support/http.rs" <"$probe/listener.patch"
+        cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"
+        mkdir "$stage/source/tests/manganese"
+        cp "$probe/render.rs" "$stage/source/tests/manganese/render.rs"
+        cp "$probe/../../engine-host/hosts.rs" "$stage/source/tests/manganese/hosts.rs"
+        set -- --test manganese
+    fi
     cd "$stage/source"
     export TMPDIR="$stage"
-    setsid cargo test --offline --locked --test manganese --no-run --message-format=json-render-diagnostics >"$stage/build.jsonl" &
+    setsid cargo test --offline --locked "$@" --no-run --message-format=json-render-diagnostics >"$stage/build.jsonl" &
     builder=$!
     wait "$builder"
     builder=
-    test_bin=$(jaq -esr '[.[] | select(.reason == "compiler-artifact" and .target.name == "manganese") | .executable | strings] | select(length == 1) | .[0]' "$stage/build.jsonl")
+    while [ "$#" -gt 0 ]; do
+        test_bin=$(jaq -esr --arg name "$2" "[.[] | select(.reason == \"compiler-artifact\" and .target.name == \$name and
+            .target.kind == [\"test\"]) | .executable | strings] | select(length == 1) | .[0]" "$stage/build.jsonl")
+        if [ "$mode" = suite ]; then
+            cp "$test_bin" "$stage/$2"
+        fi
+        shift 2
+    done
+    if [ "$mode" = suite ]; then
+        rm -r "$stage/target"
+        printf '%s\n' "$stage"
+        trap - EXIT
+        exit 0
+    fi
 fi
 "$test_bin" --list --format terse >"$stage/tests"
 rg -Fx 'crawler_captures_independent_pages_and_releases_them: test' "$stage/tests" >&2

@@ -1,4 +1,4 @@
-"""Run exactly the pinned ten-tab test in the experimental release fixtures."""
+"""Check pinned Rust SDK tests in the experimental browser fixtures."""
 
 import argparse
 from enum import StrEnum
@@ -27,12 +27,14 @@ class Journey(TestCase):
     RENDER = 'render::concurrent_render_pool'
 
 
-def options(description: str, instructions: str, *sources: Path) -> capture.Parser:
+def options(description: str, instructions: str, *sources: Path, suite: bool = False) -> capture.Parser:
+    build = '--build-suite' if suite else '--build-only'
+    example = '--target chromium_tabs "$suite"' if suite else '"$test_bin"'
     parser = capture.Parser(allow_abbrev=False, description=description,
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""{instructions}
 Run on Threadripper inside agent-admit and cpu-slot, which supplies CPU_SLOT_COUNT.
-Set TMPDIR to the checkout scratch directory. Set test_bin with run.sh --build-only.
-  unshare -Urn python3 -B oracle/harness/{Path(sys.argv[0]).resolve().parent.name}/{Path(sys.argv[0]).name} "$test_bin"
+Set TMPDIR to the checkout scratch directory. Use the path printed by run.sh {build}.
+  unshare -Urn python3 -B oracle/harness/{Path(sys.argv[0]).resolve().parent.name}/{Path(sys.argv[0]).name} {example}
 
 Ctrl-C interrupts the trial and closes its children before SIGINT exit (130).
 Cleanup can delay exit. A second Ctrl-C forces exit. Rerun from the beginning.
@@ -42,7 +44,8 @@ Cleanup can delay exit. A second Ctrl-C forces exit. Rerun from the beginning.
     revision = hashlib.sha256(b''.join(path.read_bytes() for path in modules)).hexdigest()[:12]
     parser.add_argument('-v', '--version', action='version',
                         version=f'%(prog)s 1 (source sha256 {revision})' + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
-    parser.add_argument('crawler', type=Path, help='absolute test path from run.sh --build-only')
+    subject = 'suite directory from run.sh --build-suite' if suite else 'test path from run.sh --build-only'
+    parser.add_argument('crawler', type=Path, metavar='SUITE' if suite else 'crawler', help=f'absolute {subject}')
     return parser
 
 
@@ -53,7 +56,7 @@ def parse(parser: capture.Parser) -> argparse.Namespace:
     args = parser.parse_args()
     crawler = args.crawler.resolve(strict=True)
     if not args.crawler.is_absolute() or not crawler.is_relative_to(SCRATCH / 'shadowdriver-target'):
-        parser.error('use the crawler path from this checkout')
+        parser.error('use the test path from this checkout')
     if not os.getenv('CPU_SLOT_COUNT') or os.getenv('TMPDIR') != str(SCRATCH):
         parser.error(f'run under cpu-slot with TMPDIR={SCRATCH}')
     prepare_loopback()

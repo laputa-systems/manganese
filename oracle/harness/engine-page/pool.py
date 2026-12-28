@@ -383,17 +383,35 @@ def browser_death(pages: Path, host: Path) -> None:
         print('browser killed with XHR pending, page and network workers exited, budget reclaimed', flush=True)
 
 
-def standalone(pages: Path, executable: Path, case: crawler.TestCase) -> list[str]:
+def sandbox(pages: Path) -> list[str]:
     command = ['bwrap', '--die-with-parent', '--unshare-pid', '--unshare-ipc', '--clearenv',
-               '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
-               '--chdir', '/', '--setenv', 'MANGANESE', '/manganese',
-               '--setenv', 'MANGANESE_TEST_PROFILE', '/tmp/profile',
-               '--ro-bind', str(EMBEDDED), '/manganese', '--ro-bind', str(executable), '/crawler']
+               '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--chdir', '/']
     for limit in ('memory.max', 'memory.swap.max'):
         path = str(pages.parent / limit)
         command.extend(['--ro-bind', path, path])
-    command.extend(['--bind', str(pages), str(pages), '--remount-ro', '/', '--', '/crawler', *case.arguments()])
+    command.extend(['--bind', str(pages), str(pages)])
     return command
+
+
+def standalone(pages: Path, executable: Path, case: crawler.TestCase) -> list[str]:
+    return [*sandbox(pages), '--setenv', 'MANGANESE', '/manganese',
+            '--setenv', 'MANGANESE_TEST_PROFILE', '/tmp/profile',
+            '--ro-bind', str(EMBEDDED), '/manganese', '--ro-bind', str(executable), '/crawler',
+            '--remount-ro', '/', '--', '/crawler', *case.arguments()]
+
+
+def run_client(command: list[str], timeout: int, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, output)
 
 
 def main() -> None:
@@ -410,17 +428,7 @@ def main() -> None:
         cases = tuple(crawler.Journey) if static else (crawler.Journey.PASSIVE,)
         for case in cases:
             command = standalone(pages, args.crawler, case) if static else [args.crawler, *case.arguments()]
-            with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True) as process:
-                try:
-                    output, _ = process.communicate(timeout=90)
-                except BaseException:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    raise
-                crawler.verify(subprocess.CompletedProcess(command, process.returncode, output), case)
+            crawler.verify(run_client(command, 90, env=env), case)
             leftovers = list(pages.glob('page-*'))
             if leftovers:
                 raise ValueError(f'crawler left renderer groups: {leftovers}')
