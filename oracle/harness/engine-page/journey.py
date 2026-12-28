@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
+import shutil
 import signal
 import socket
 import struct
@@ -68,6 +69,7 @@ class Case(StrEnum):
     HANDLE_BUDGET = 'handle-budget'
     ISOLATED_WORLD = 'isolated-world'
     OBJECT_HANDLES = 'object-handles'
+    EXTENSION_KEY = 'extension-key'
     EXTENSION_INSTALL = 'extension-install'
     EXTENSION_LABELS = 'extension-labels'
     EXTENSION_RUNTIME = 'extension-runtime'
@@ -3871,6 +3873,7 @@ def connected(browser: Path, profile: Path | None = None, *, extensions: tuple[P
 
 CONTROL_CASES = {
     Case.ISOLATED_WORLD: isolated_world,
+    Case.EXTENSION_KEY: lambda client: extension_key(client),
     Case.EXTENSION_INSTALL: lambda client: extension_install(client),
     Case.EXTENSION_LABELS: lambda client: extension_labels(client),
     Case.EXTENSION_RUNTIME: lambda client: extension_runtime(client),
@@ -4109,9 +4112,23 @@ def desktop(browser: Path, tools: Path, source: Path) -> None:
                 raise RuntimeError('Tinyland or browser failed during shutdown')
 
 
-def extension_path_id(path: Path) -> str:
-    digest = hashlib.sha256(os.fsencode(path.resolve())).hexdigest()[:32]
+# Public extension ID input from extensions 7e3cbdc, extension-suite/src/manifest.ts.
+SUITE_KEY = (
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArFL/QTrfC+AcyT+0t24vxifVsJmjTlq3INmy0yjig9NRyqaL"
+    "Y97MfZGUBKWvfiYGLsTZOCrFO1WTVbodZwcBXu4pcL8p+KMQtzMEsXlmCz8P04mjh7PWrLZjxDqqMnqGqgrtfLRSFeMd"
+    "KS2TuFugbl5uFQKGH3pdYJLVG6PIXURzMGeigLOfWa/3IYadWhKmb2r36VDkngfykYO//cTxHztk+o5sxty3eqWTLKeb"
+    "hleVNfDGOM5G28OxNAaZ1m/vtnQnnMwkfZQCZopXu/gCtZ+YQMyByjePafOXB09qmXS11T4GtXDp0e9vf6vgYZKHFJHZ"
+    "a4bfUVQvJjlNiDgAFwIDAQAB"
+)
+
+
+def extension_id(source: bytes) -> str:
+    digest = hashlib.sha256(source).hexdigest()[:32]
     return digest.translate(str.maketrans('0123456789abcdef', 'abcdefghijklmnop'))
+
+
+def extension_path_id(path: Path) -> str:
+    return extension_id(os.fsencode(path.resolve()))
 
 
 def check_extensions(client: capture.Cdp, expected: dict[Path, str]) -> None:
@@ -4122,6 +4139,29 @@ def check_extensions(client: capture.Cdp, expected: dict[Path, str]) -> None:
     observed = client.send('Extensions.getExtensions').get('extensions')
     if not isinstance(observed, list) or len(observed) != len(entries) or any(item not in observed for item in entries):
         raise ValueError(f'wrong unpacked extension inventory: {observed!r}')
+
+
+def extension_key(browser: Path | capture.Cdp) -> None:
+    script = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start', 'js': ['start.js']}
+    manifest = {'manifest_version': 3, 'name': 'Orders', 'version': '1', 'content_scripts': [script], 'key': SUITE_KEY}
+    html = b"""<!doctype html><link rel=icon href=data:,><title>Order</title>
+        <script>document.dispatchEvent(new Event('receipt'))</script>"""
+    source = """document.addEventListener('receipt', () => {
+        document.title = chrome.runtime.id + '|' + chrome.runtime.getURL('receipt');
+    });"""
+    identifier = extension_id(base64.b64decode(SUITE_KEY, validate=True))
+    with tempfile.TemporaryDirectory() as temp, application('', assets={'/menu': ('text/html', html)}) as (url, requests, _, _):
+        root = Path(temp).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        (root / 'start.js').write_text(source, encoding='utf-8')
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            entries = client.send('Extensions.getExtensions')['extensions']
+            if len(entries) != 1 or entries[0]['id'] != identifier or identifier == extension_path_id(root):
+                raise ValueError(f'incorrect keyed inventory: {entries!r}')
+            if text(client, page, 'document.title') != f'{identifier}|chrome-extension://{identifier}/receipt':
+                raise ValueError('runtime and browser failed to agree on extension identity')
+            expect_paths(requests, '/menu')
+            print('unpacked extension with the suite public key', identifier, flush=True)
 
 
 def extension_install(browser: Path | capture.Cdp) -> None:
@@ -4140,6 +4180,24 @@ def extension_install(browser: Path | capture.Cdp) -> None:
         path = root / 'labels.js'
         path.write_text(source, encoding='utf-8')
         identifier = extension_path_id(root)
+        if isinstance(browser, Path):
+            with connected(browser, Path(os.path.relpath(profile))) as client:
+                check_extensions(client, {})
+                reply = client.send('Extensions.loadUnpacked', {'path': str(root)})
+                if reply.get('id') != identifier:
+                    raise ValueError('relative profile changed the canonical package ID')
+                check_extensions(client, {root: 'Order labels'})
+            opaque = profile / os.fsdecode(b'private-\xff')
+            opaque.mkdir(mode=0o700)
+            shutil.copytree(root, opaque / 'extension')
+            with connected(browser, opaque) as client:
+                check_extensions(client, {})
+                try:
+                    client.send('Extensions.loadUnpacked', {'path': str(profile / 'private-\ufffd' / 'extension')})
+                except CdpError:
+                    pass
+                else:
+                    raise ValueError('a lossy profile path activated a staged package')
         session = connected(browser, profile) if isinstance(browser, Path) else nullcontext(browser)
         with session as client, capture.visit(client, url) as page:
             check_extensions(client, {})
@@ -4193,6 +4251,12 @@ def extension_budget(browser: Path) -> None:
         reject('duplicate manifest key', '{"name":"Other",' + valid[1:])
         reject('permission', json.dumps({**manifest, 'permissions': ['tabs']}))
         reject('manifest size', valid.ljust(65537))
+        for key in ('', '***', 'AB==', 42, None):
+            reject('invalid public key', json.dumps({**manifest, 'key': key}))
+        keyed = json.dumps({**manifest, 'key': SUITE_KEY})
+        (second / 'manifest.json').write_text(keyed, encoding='utf-8')
+        (second / 'start.js').write_text('void 0', encoding='utf-8')
+        reject('duplicate key-derived ID', keyed, f'{first},{second}')
         for name, fields in [('missing file', {'js': ['missing.js']}), ('script count', {'js': ['start.js'] * 129}),
                              ('script timing', {'run_at': 'document_idle'}), ('world', {'world': 'PAGE'}),
                              ('host wildcard', {'matches': ['http://*/*']})]:
@@ -4349,6 +4413,9 @@ def extension_labels(browser: Path | capture.Cdp) -> None:
 
 
 def run(browser: Path, case: Case) -> None:
+    if case is Case.EXTENSION_KEY:
+        extension_key(browser)
+        return
     if case is Case.EXTENSION_INSTALL:
         extension_install(browser)
         return

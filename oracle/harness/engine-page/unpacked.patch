@@ -37,17 +37,17 @@
 +        ], |values| {
 +            use crate::json::{Json, pretty};
 +            let path = string_field(values, 0).ok_or_else(|| (-32602, "Missing path".to_owned()))?;
-+            let info = registry.extensions.iter_mut().find(|info| info.path == path)
++            let info = registry.extensions.iter_mut().find(|info| info.path.to_str() == Some(path))
 +                .ok_or_else(|| (-32000, "Extension directory unavailable".to_owned()))?;
 +            info.enabled = true;
 +            Ok(pretty(&Json::dict([("id", Json::str(&info.id))])))
 +        }),
          "Extensions.getExtensions" if current_target.is_none() => with_params(call_id, params, &[], |_| {
              use crate::json::{Json, pretty};
--            let items = registry.extensions.iter().map(|info| Json::dict([
-+            let items = registry.extensions.iter().filter(|info| info.enabled).map(|info| Json::dict([
+-            let items = registry.extensions.iter().map(|info| Ok(Json::dict([
++            let items = registry.extensions.iter().filter(|info| info.enabled).map(|info| Ok(Json::dict([
                  ("id", Json::str(&info.id)), ("name", Json::str(&info.name)),
-                 ("path", Json::str(&info.path)), ("version", Json::str(&info.version)),
+                 ("path", Json::str(info.path.to_str().ok_or_else(|| (-32000, "Unrepresentable extension path".to_owned()))?)), ("version", Json::str(&info.version)),
 --- a/crates/devtools-endpoint/method-inventory.tsv
 +++ b/crates/devtools-endpoint/method-inventory.tsv
 @@ -38,5 +38,5 @@

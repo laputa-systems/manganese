@@ -210,7 +210,7 @@
 +pub struct ExtensionInfo {
 +    pub id: String,
 +    pub name: String,
-+    pub path: String,
++    pub path: std::path::PathBuf,
 +    pub version: String,
 +}
 +
@@ -238,11 +238,11 @@
          "Runtime.runIfWaitingForDebugger" => Reply { call_id: Some(call_id), body: Ok("{}".to_owned()) },
 +        "Extensions.getExtensions" if current_target.is_none() => with_params(call_id, params, &[], |_| {
 +            use crate::json::{Json, pretty};
-+            let items = registry.extensions.iter().map(|info| Json::dict([
++            let items = registry.extensions.iter().map(|info| Ok(Json::dict([
 +                ("id", Json::str(&info.id)), ("name", Json::str(&info.name)),
-+                ("path", Json::str(&info.path)), ("version", Json::str(&info.version)),
++                ("path", Json::str(info.path.to_str().ok_or_else(|| (-32000, "Unrepresentable extension path".to_owned()))?)), ("version", Json::str(&info.version)),
 +                ("enabled", Json::Bool(true)),
-+            ])).collect();
++            ]))).collect::<Result<Vec<_>, (i32, String)>>()?;
 +            Ok(pretty(&Json::dict([("extensions", Json::List(items))])))
 +        }),
          "Browser.getVersion" => {

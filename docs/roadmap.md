@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  166,310,392 byte file with embedded fonts. All 64 browser journeys,
+  166,310,864 byte file with embedded fonts. All 65 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,834,944 charged
-  bytes and at 122,974,208 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,433,536 charged
+  bytes and at 122,929,152 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -99,8 +99,9 @@ This is the single plan for this repository: all current and future work, and th
   Hydrogen and direct Ladybird agreed on isolated properties, a
   trusted click and redirect exclusion. The combined browser also
   checks two extensions, main-world injection and the CDP inventory.
-  CDP activates an unpacked package staged at launch. Isolated
-  scripts share its ID, URL builder and manifest copies. Keep the
+  CDP activates an unpacked package staged at launch. The suite's
+  public key gives the expected ID. Isolated scripts share the ID,
+  URL builder and manifest copies. Keep the
   installed suite and permission-bearing APIs open.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also

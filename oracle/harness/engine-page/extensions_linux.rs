@@ -1,6 +1,7 @@
 //! Browser-side unpacked MV3 scripts. The renderer receives source and a
 //! document-local world slot. It never sees a directory or a file descriptor.
 
+use base64::Engine as _;
 use devtools_endpoint::{cbor::{Token, Tokenizer}, json_parser::to_cbor, registry::ExtensionInfo};
 use graviola::hashing::{Hash, Sha256};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
@@ -14,10 +15,10 @@ pub(crate) struct Loaded {
     pub scripts: Vec<Injection>,
 }
 
-// Chromium uses the first 128 bits of SHA-256 over the absolute path
-// for unpacked directories without a manifest key, with digits a through p.
-fn extension_id(path: &str) -> String {
-    let hash = Sha256::hash(path.as_bytes());
+// Chromium encodes the first 128 bits of SHA-256 using digits a through p.
+// A manifest key supplies the public identity bytes, never an installation grant.
+fn extension_id(identity: &[u8]) -> String {
+    let hash = Sha256::hash(identity);
     hash.as_ref()[..16].iter().flat_map(|b| [char::from(b'a' + (b >> 4)), char::from(b'a' + (b & 15))]).collect()
 }
 
@@ -162,30 +163,32 @@ fn version(value: &str) -> bool {
 
 pub(crate) fn load(paths: Option<&str>, profile: Option<&std::path::Path>) -> io::Result<Loaded> {
     if let Some(paths) = paths {
-        return read_extensions(paths.split(','), true);
+        return read_extensions(paths.split(',').map(std::path::Path::new), true);
     }
     // The appliance places its CDP install under the profile before launch.
     // Never interpret a CDP path as a request for browser filesystem access.
     if let Some(profile) = profile {
         let path = profile.join("extension");
         if path.try_exists()? {
-            return read_extensions(std::iter::once(path.to_str().ok_or_else(invalid)?), false);
+            return read_extensions(std::iter::once(path.as_path()), false);
         }
     }
     Ok(Loaded { inventory: Vec::new(), scripts: Vec::new() })
 }
 
-fn read_extensions<'a>(paths: impl Iterator<Item = &'a str>, enabled: bool) -> io::Result<Loaded> {
-    let mut inventory = Vec::new();
+fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled: bool) -> io::Result<Loaded> {
+    let mut inventory = Vec::<ExtensionInfo>::new();
     let mut scripts = Vec::new();
     let mut remaining = MAX_SCRIPT;
     let mut count = MAX_PRELOADS;
     let mut roots = std::collections::HashSet::new();
     for (index, path) in paths.enumerate() {
         let slot = WorldSlot::new(u8::try_from(index + 1).map_err(|_| invalid())?).map_err(|_| invalid())?;
-        if std::fs::canonicalize(path)?.as_os_str() != path { return Err(invalid()); }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let dir = File::from(openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)?);
+        let canonical = std::fs::canonicalize(path)?;
+        if enabled && canonical.as_os_str() != path.as_os_str() { return Err(invalid()); }
+        let identity = canonical.as_os_str().as_encoded_bytes();
         use std::os::unix::fs::MetadataExt;
         let metadata = dir.metadata()?;
         if !roots.insert((metadata.dev(), metadata.ino())) { return Err(invalid()); }
@@ -194,12 +197,19 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a str>, enabled: bool) -> i
         let mut tokens = Tokenizer::new(&data);
         begin(&mut tokens, Token::MapStart)?;
         let (mut mv3, mut name, mut number) = (false, None, None);
+        let mut key = None;
         let mut groups = Vec::new();
         while tokens.token() != Token::Stop {
             match string(&mut tokens)?.as_str() {
                 "manifest_version" if !mv3 && tokens.token() == Token::Int32(3) => {
                     tokens.next();
                     mv3 = true;
+                }
+                "key" if key.is_none() => {
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(string(&mut tokens)?)
+                        .map_err(|_| invalid())?;
+                    if bytes.is_empty() { return Err(invalid()); }
+                    key = Some(bytes);
                 }
                 "name" if name.is_none() => name = Some(string(&mut tokens)?),
                 "version" if number.is_none() => number = Some(string(&mut tokens)?),
@@ -215,7 +225,8 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a str>, enabled: bool) -> i
             }
         }
         if !mv3 || groups.is_empty() { return Err(invalid()); }
-        let id = extension_id(path);
+        let id = extension_id(key.as_deref().unwrap_or(identity));
+        if inventory.iter().any(|item| item.id == id) { return Err(invalid()); }
         let runtime = if groups.iter().any(|group| group.world.is_some()) {
             count = count.checked_sub(1).ok_or_else(invalid)?;
             let source = runtime_script(&id, &text);
@@ -226,7 +237,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a str>, enabled: bool) -> i
         };
         scripts.push(Injection { id: id.clone(), groups, runtime });
         inventory.push(ExtensionInfo {
-            id, enabled, path: path.to_owned(), name: name.ok_or_else(invalid)?,
+            id, enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
     }
