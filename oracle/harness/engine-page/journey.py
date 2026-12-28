@@ -72,6 +72,7 @@ class Case(StrEnum):
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
+    QUEUE = 'queue'
     FRAGMENTS = 'fragments'
     WIDE = 'wide'
     RUNTIME = 'runtime'
@@ -685,6 +686,46 @@ def timed_services(client: capture.Cdp) -> None:
                 raise ValueError('sibling did not see the committed values')
         print('silent timer and animation frame wrote cookies and storage visible to a sibling', flush=True)
 
+
+def queued_fetches(client: capture.Cdp) -> None:
+    paths = [f'/query-{i}' for i in range(8)]
+    held = ['/api/promotions', '/api/items/tea', '/api/prices?currency=USD', '/api/availability/tea']
+    assets = {path: ('text/plain', path.encode()) for path in paths}
+    with application('', assets=assets) as (url, requests, release, _), capture.visit(client, url) as page:
+        def evaluate(script: str, expected: list[str]) -> None:
+            response = client.send('Runtime.evaluate', {
+                'expression': script + '.then(JSON.stringify)', 'returnByValue': True, 'awaitPromise': True,
+            }, session=page, timeout=8)
+            if 'exceptionDetails' in response or json.loads(response['result']['value']) != expected:
+                raise ValueError(f'unexpected fetch results {response!r}')
+
+        def received(expected: list[str]) -> None:
+            delivered = [requests.get(timeout=5)[0] for _ in expected]
+            if sorted(delivered) != sorted(expected) or not requests.empty():
+                raise ValueError(f'unexpected transfers {delivered!r}')
+
+        received(['/menu'])
+        evaluate("""
+            window.read = (path, options) => fetch(path, options).then(r => r.text()).catch(e => e.name);
+            Promise.all(Array.from({length:8}, (_, i) => read('/query-' + i, {mode:'no-cors'})))
+        """, paths)
+        received(paths)
+        text(client, page, f"window.held = {json.dumps(held)}.map(path => read(path)); 'busy'")
+        try:
+            received(held)
+            evaluate("""
+                window.abort = new AbortController();
+                window.waiting = [read('/query-0'), read('/query-1', {signal:abort.signal}), read('/query-2'), read('/query-3')];
+                Promise.all([read('/query-4')])
+            """, ['TypeError'])
+            evaluate("abort.abort(); Promise.all([waiting[1]])", ['AbortError'])
+            text(client, page, "waiting.push(read('/query-5')); 'queued'")
+        finally:
+            release.set()
+        evaluate("Promise.all(waiting)", ['/query-0', 'AbortError', '/query-2', '/query-3', '/query-5'])
+        evaluate("Promise.all(held)", ['discount', '{"id":"tea","name":"Jasmine tea"}',
+                                       '{"regular":"$3","discount":"$2"}', '{"available":true}'])
+        received(['/query-0', '/query-2', '/query-3', '/query-5'])
 
 def promises(client: capture.Cdp) -> None:
     assets = {'/tea': ('text/plain', b'oolong')}
@@ -2239,6 +2280,8 @@ def run(browser: Path, case: Case) -> None:
             media_elements(client)
         elif case is Case.INCOMPLETE:
             incomplete(client)
+        elif case is Case.QUEUE:
+            queued_fetches(client)
         elif case is Case.FRAGMENTS:
             fragment_navigation(client)
         elif case is Case.HISTORY:

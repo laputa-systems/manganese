@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises fragments \
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -1076,7 +1076,9 @@ with the [fragment command](#same-document-history). The detach workload
 uses cross-origin frames and page-initiated navigation. Pool
 relaunch and reveal finalization failed on both browsers. Other
 static failures cover document replacement, worker targets,
-resource and shadow DOM capture, WebSockets and network policy.
+resource capture, WebSockets and network policy. All the expected
+image preloads now reach the server. The next missing response is
+`/dynamic.css`, added after load by a timer.
 Keep the failing groups in the qualification. A focused render pool
 pass does not close these obligations.
 
@@ -1265,10 +1267,20 @@ even with all four transfers pending. Without that last take the order
 timed out waiting for cancellation. A take can itself fire a timer.
 Drain the page's requests into unpolled futures, then check for
 cancellations before polling any of them. A taken serial still occupies
-one of the page's four slots until host completion, even after abort.
-A fifth active transfer therefore fails in the page before the host
-can take it. Checking an already taken serial and discarding an aborted reply must leave queued page tasks
-alone. In `--case silent` an abort handler starts a replacement. As soon
+one of four active slots until host completion, even after abort.
+The page accepts up to eight pending fetches and offers the oldest
+waiting serial when an active slot opens. An abort before handoff
+immediately frees a waiting slot. Checking a taken serial and
+discarding an aborted reply must leave queued page tasks alone.
+
+In `--case queue`, the first eight fetches return their bodies in
+input order through `Promise.all`. Hydrogen and the direct host also
+returned all eight. With the former page limit the last four failed.
+Then the server holds four transfers open. Of four queued requests
+one is aborted and replaced, and an attempt at a ninth outstanding
+request rejects. Check the JS results and exact set of server GETs.
+
+In `--case silent` an abort handler starts a replacement. As soon
 as it sees the replacement, the server sends the canceled response with
 a cookie, without waiting for a cancellation event. Checking aborts
 before the last take announced the new transfer first. The fixed browser
@@ -1557,16 +1569,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 163,665,128 byte static PIE,
-SHA-256 `6877ff9076704732afc14d21d843973f39793ef53c703ffb0e04663a1dad25ba`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/acf644afd32633ae1215448aa50d59b598ee268f/tools/libweb-probe)
+On 2026-12-28 the browser linked a 163,666,176 byte static PIE,
+SHA-256 `a5bbb80b70c71fe096ca3b5075bb92bb33cf129b6796bb4ec8b007faa7b8f62d`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/e4a0d2b02aac8034b3cef9ba44b6601a2854f24f/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 38 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 39 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1576,10 +1588,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,668 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,076,032 bytes charged and the whole trial at
-  159,911,936. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 127,168,512 renderer bytes.
+  page used 97,704 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,601,472 bytes charged and the whole trial at
+  158,240,768. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,241,024 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1595,7 +1607,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,680 KiB under
+  page or network worker. Network virtual size was 132,684 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1623,7 +1635,7 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,117,443 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 121,095 bytes. Some of the largest inputs follow.
+contributed 122,099 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
