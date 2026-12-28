@@ -167,6 +167,11 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
         let Ok((reply, Some(body))) = exchange(&request, None) else { return false; };
         if reply.validate_fetch_reply(&request).is_err() { return false; }
         let ToPage::Fetched { path, .. } = reply else { return false; };
+        #[cfg(feature = "embedded")]
+        let reference = match destination {
+            Destination::ChildDocument => reference.split_once('?').map_or(reference, |(path, _)| path),
+            _ => reference,
+        };
         if path != reference { return false; }
         // SAFETY: the loader supplies a non-null synchronous copy function and its exclusive slot.
         unsafe { emit(context, body.as_ptr(), body.len()) }

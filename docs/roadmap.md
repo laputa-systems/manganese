@@ -57,25 +57,25 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,738,064 byte file with embedded fonts. All 34 browser journeys,
+  163,738,000 byte file with embedded fonts. All 35 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,236,928 charged
-  bytes and at 119,701,504 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,060,800 charged
+  bytes and at 123,711,488 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
   the pool. Both live tabs survived. Both operations worked again
   after restoring the limit. Concurrent growth remains subject to
   the hard caps. With synchronous rendering and active
-  page timers both profiles passed 132 of 134 scripted assertions
+  page timers both profiles passed all 134 scripted assertions
   and nine of twelve CSS relations. The browser schedules another
   page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
   from Vanadium `2346f74`. With no further client commands the page
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `e33deb34`. The
+  the protocol and facade from Vanadium `f60b400e`. The
   [Loupe reader](../oracle/harness/engine-page/README.md#loupe-reader)
   fetched its generated Wasm module. All eight extractor names and
   the article, Markdown and metadata matched Hydrogen and the
@@ -107,9 +107,10 @@ This is the single plan for this repository: all current and future work, and th
   the web sample passed in both profiles. The [local frame checks](../oracle/harness/engine-page/README.md#local-frame-behavior)
   cover initial same-origin HTTP and inline documents, clipped
   pixels, trusted input, network events and response bodies.
-  The custom elements document added five passes. The form
-  direction test still needs a query on the child URL. Keep
-  cross-origin frames and DevTools frame enumeration open.
+  The custom elements document added five passes. A form targeting
+  a named child now preserves its query, adding the last two passes
+  in the sample. Keep cross-origin frames and DevTools frame
+  enumeration open.
   [Software canvas](../oracle/harness/engine-page/README.md#software-canvas-and-jpeg-export)
   matched the CSS reference and all 18 Hydrogen JPEG files. The
   static link replaced the native JPEG writer and codec with the

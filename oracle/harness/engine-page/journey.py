@@ -61,6 +61,7 @@ class Case(StrEnum):
     CHILD_INPUT = 'child-input'
     CHILD_BUDGET = 'child-budget'
     CHILD_NETWORK = 'child-network'
+    CHILD_FORM = 'child-form'
     CHILD_LOAD = 'child-load'
     CHILD_INLINE = 'child-inline'
     CHILD_REFUSAL = 'child-refusal'
@@ -159,6 +160,8 @@ def application(
                 content, body = 'text/html', b'<!doctype html><iframe sandbox src="/replacement"></iframe>'
             elif self.path == '/child-query':
                 content, body = 'text/html', b'<!doctype html><iframe src="/replacement?a"></iframe>'
+            elif self.path == '/child-fragment':
+                content, body = 'text/html', b'<!doctype html><iframe src="/replacement?a#b"></iframe>'
             elif self.path == '/child-restricted':
                 content, body = 'text/html', b'<!doctype html><iframe src="/restricted"></iframe>'
             elif self.path == '/restricted':
@@ -1091,6 +1094,38 @@ def child_input(client: capture.Cdp) -> None:
         print('child received a trusted click and text, parent regained hit region after removal', flush=True)
 
 
+def child_form(client: capture.Cdp) -> None:
+    destination = '/search?q=tea+%26+coffee&q.dir=ltr&tag=a%2Fb&tag=%CE%B2'
+    assets = {
+        '/form': ('text/html', """<!doctype html><meta charset=utf-8>
+            <form action="/search?old=value" method=get target=results>
+                <input name=q value="tea &amp; coffee" dirname="q.dir">
+                <input name=tag value="a/b"><input name=tag value="β">
+                <button type=submit>search</button>
+            </form>
+            <iframe name=results></iframe>
+            <script>document.querySelector('button').click()</script>""".encode()),
+        destination: ('text/html', b'<!doctype html><title>results</title><body>found'),
+    }
+    with application('', assets=assets) as (url, requests, _, _):
+        base = url.removesuffix('/menu')
+        with capture.visit(client, base + '/form') as page:
+            result = text(client, page, """[location.pathname, frames.length, frames[0].location.href,
+                frames[0].document.body.textContent,
+                ...new URLSearchParams(frames[0].location.search).getAll('tag')].join('|')""")
+            expected = f'/form|1|{base}{destination}|found|a/b|β'
+            if result != expected:
+                raise ValueError(f'wrong submitted document {result!r}, expected {expected!r}')
+        paths = []
+        while not requests.empty():
+            path, _ = requests.get_nowait()
+            if path != '/favicon.ico':
+                paths.append(path)
+        if paths != ['/form', destination]:
+            raise ValueError(f'unexpected requests for form submission {paths!r}')
+        print('form submitted to the child with direction, repeated fields and UTF-8 encoding')
+
+
 def child_network(client: capture.Cdp) -> None:
     bodies = {
         '/tree': b'<!doctype html><body><iframe src="/first"></iframe><iframe src="/second"></iframe>',
@@ -1282,7 +1317,8 @@ def refused_children(client: capture.Cdp) -> None:
     ):
         root = menu.removesuffix('/menu')
         for path, fetches in [
-            ('/child-cross', []), ('/child-sandbox', []), ('/child-query', []),
+            ('/child-cross', []), ('/child-sandbox', []), ('/child-query', ['/replacement?a']),
+            ('/child-fragment', []),
             ('/child-restricted', ['/restricted']), ('/child-nested', ['/nested']),
         ]:
             try:
@@ -1298,7 +1334,7 @@ def refused_children(client: capture.Cdp) -> None:
             screenshot(client, page)
         if requests.get(timeout=2)[0] != '/replacement' or not requests.empty() or not peer.empty():
             raise ValueError('a refused child generated an extra request')
-        print('cross-origin, sandboxed, queried, restricted and nested child loads refused', flush=True)
+        print('cross-origin, sandboxed, missing, fragmented, restricted and nested child loads refused', flush=True)
 
 
 def child_load(client: capture.Cdp) -> None:
@@ -1856,6 +1892,8 @@ def run(browser: Path, case: Case) -> None:
                     if text(client, page, "document.title+'|'+location.origin") != title + '|null':
                         raise ValueError(f'unexpected origin for {url}')
                     print(url, 'opaque origin serialized as null', flush=True)
+        elif case is Case.CHILD_FORM:
+            child_form(client)
         elif case is Case.CHILD_NETWORK:
             child_network(client)
         elif case is Case.CHILD_BUDGET:
