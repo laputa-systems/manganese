@@ -1,0 +1,115 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -289,2 +289,12 @@
+
++    pub fn navigate_fragment(&mut self, url: &str) -> io::Result<()> {
++        let bytes = u32::try_from(url.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
++        let request = ToPage::NavigateFragment { id: self.process.next, bytes };
++        request.address_text(url.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
++        match self.process.call(request, Some(url.as_bytes()))? {
++            (FromPage::FragmentNavigated { .. }, None) => Ok(()),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
+     pub fn heap_usage(&mut self) -> io::Result<HeapUsage> {
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -57,2 +57,33 @@
+ impl Tab {
++    fn navigate_fragment(&mut self, command: &NavigationCommand, events: &EventPublisher, url: &str) -> Result<(), NavigationFailure> {
++        self.sync_identity(events, None).map_err(|error| error.to_string())?;
++        let session = Session::Page(self.frame.clone());
++        let frame = &self.frame;
++        let address = inspector::quote(url);
++        events.publish_page(&session, &format!(
++            r#"{{"method":"Page.frameStartedNavigating","params":{{"frameId":"{frame}","url":{address},"loaderId":"{}","navigationType":"sameDocument"}}}}"#,
++            RandomIds.target_id(),
++        ));
++        events.publish_page(&session, &format!(
++            r#"{{"method":"Page.frameStartedLoading","params":{{"frameId":"{frame}"}}}}"#,
++        ));
++        let result = self.page.navigate_fragment(url).map_err(|error| match error.kind() {
++            io::ErrorKind::Interrupted => NavigationFailure::Stopped,
++            _ => NavigationFailure::Failed(error.to_string()),
++        }).and_then(|()| {
++            if !command.commit_fragment(&mut self.document, url) { return Err(NavigationFailure::Stopped); }
++            events.publish_page(&session, &format!(
++                r#"{{"method":"Page.navigatedWithinDocument","params":{{"frameId":"{frame}","url":{address},"navigationType":"fragment"}}}}"#,
++            ));
++            Ok(())
++        });
++        events.publish_page(&session, &format!(
++            r#"{{"method":"Page.frameStoppedLoading","params":{{"frameId":"{frame}"}}}}"#,
++        ));
++        if let Err(error) = self.poll_requests(events) {
++            eprintln!("manganese: failed to read requests after fragment navigation: {error}");
++        }
++        result
++    }
++
+     fn sync_identity(&mut self, events: &EventPublisher, proposal: Option<&RendererCommand>) -> io::Result<()> {
+@@ -177,3 +208,3 @@
+ impl Browser {
+-    async fn commit(&mut self, command: &NavigationCommand) -> Result<String, NavigationFailure> {
++    async fn commit(&mut self, command: &NavigationCommand) -> Result<Option<String>, NavigationFailure> {
+         let frame = command.target_id();
+@@ -183,2 +214,10 @@
+         if command.target_lifetime().is_closed() || stop.requested() { return Err(NavigationFailure::Stopped); }
++        if let Some(index) = existing
++            && command.url().contains('#')
++            && let Ok(url) = url_parser::Url::parse(command.url())
++            && command.can_push_fragment(&self.tabs[index].document, url.as_str())
++        {
++            self.tabs[index].navigate_fragment(command, &self.events, url.as_str())?;
++            return Ok(None);
++        }
+         let scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
+@@ -262,3 +301,3 @@
+         self.tabs.push(tab);
+-        Ok(loader)
++        Ok(Some(loader))
+     }
+@@ -276,3 +315,3 @@
+         let reply = NavigationResult {
+-            frame_id, loader_id: result.as_ref().ok().cloned(),
++            frame_id, loader_id: result.as_ref().ok().cloned().flatten(),
+             error_text: result.as_ref().err().map(|error| error.message().to_owned()), is_download: false,
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -37,3 +37,3 @@
+
+-fn quote(text: &str) -> String {
++pub(super) fn quote(text: &str) -> String {
+     let mut out = String::new();
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -310,2 +310,28 @@
+ impl NavigationCommand {
++    /// Only a fresh navigation on the live target can push a fragment.
++    pub fn can_push_fragment(&self, document: &CommittedDocument, url: &str) -> bool {
++        matches!(self.kind, crate::registry::NavigationKind::New)
++            && !document.is_closed() && self.target_lifetime().same_target(&document.target)
++            && url.split_once('#').is_some_and(|(base, _)| {
++                !base.is_empty() && document.url.split('#').next() == Some(base)
++            })
++    }
++
++    /// Publish a page-confirmed URL without replacing its loader or renderer.
++    pub fn commit_fragment(&self, document: &mut CommittedDocument, url: &str) -> bool {
++        let Some(registry) = self.registry.upgrade() else { return false; };
++        let mut registry = registry.lock().expect("the target registry is not poisoned");
++        if !self.can_push_fragment(document, url) { return false; }
++        let Some(previous) = registry.get(&self.target_id) else { return false; };
++        if previous.url != document.url { return false; }
++        let title = previous.history.entries[previous.history.current].title.clone();
++        let chain = previous.verified_chain.clone();
++        let Some((target, changed)) = registry.commit_navigation(
++            &self.target_id, &self.target_closed, self.kind, url, &self.url, chain,
++        ) else { return false; };
++        document.url = url.to_owned();
++        if target.set_title(title) || changed { registry.publish_changed(&self.target_id); }
++        true
++    }
++
+     /// Releases the bounded queue slot when the consumer starts this navigation.

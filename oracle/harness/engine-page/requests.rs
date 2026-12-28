@@ -15,6 +15,8 @@ unsafe extern "C" {
     #[cfg(feature = "embedded")]
     unsafe fn lb_emulate(width: u32, height: u32, locale: Span, time_zone: Span) -> c_int;
     unsafe fn lb_address(data: *const u8, length: usize) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_navigate_fragment(page: *mut c_void, address: *const u8, length: usize) -> c_int;
     unsafe fn lb_title(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     unsafe fn lb_take_request(page: *mut c_void, serial: &mut u64, path: *mut u8,
         capacity: usize, written: &mut usize) -> c_int;
@@ -102,6 +104,17 @@ impl Host {
             (ToPage::Emulate { width, height, locale, time_zone, .. }, None) => {
                 emulate(width, height, &locale, &time_zone)?;
                 FromPage::Emulated { id }
+            }
+            #[cfg(feature = "embedded")]
+            (command @ ToPage::NavigateFragment { .. }, Some(data)) => {
+                let address = command.address_text(&data).map_err(|_| Failure::Internal)?;
+                // SAFETY: the open page owns the current thread and borrows this URL only for this call.
+                match unsafe { lb_navigate_fragment(self.page, address.as_ptr(), address.len()) } {
+                    0 => FromPage::FragmentNavigated { id },
+                    1 => return Err(Failure::Unsupported),
+                    2 => return Err(Failure::Interrupted),
+                    _ => return Err(Failure::Internal),
+                }
             }
             (ToPage::SetIdentity { identity, .. }, None) => {
                 set_identity(&identity)?;

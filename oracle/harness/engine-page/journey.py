@@ -72,6 +72,7 @@ class Case(StrEnum):
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
+    FRAGMENTS = 'fragments'
     WIDE = 'wide'
     RUNTIME = 'runtime'
 
@@ -346,6 +347,99 @@ def editing(client: capture.Cdp) -> Iterator[str]:
             </script>""", encoding='utf-8')
         with capture.serve(root) as origin, capture.visit(client, origin + '/edit.html') as page:
             yield page
+
+
+def fragment_navigation(client: capture.Cdp) -> None:
+    with application('served') as (url, requests, release, _), capture.visit(client, url) as page:
+        def frame() -> dict[str, object]:
+            return client.send('Page.getFrameTree', session=page)['frameTree']['frame']
+
+        def history() -> list[dict[str, object]]:
+            state = client.send('Page.getNavigationHistory', session=page)
+            return state['entries'][:state['currentIndex'] + 1]
+
+        original = frame()
+        entries = history()
+        client.send('Runtime.enable', session=page)
+        start = int(text(client, page, """window.changes = [];
+            window.resolvers = [];
+            onhashchange = e => {
+                changes.push([e.oldURL, e.newURL]);
+                localStorage.hash = e.newURL;
+            };
+            var request = new XMLHttpRequest();
+            request.onload = () => window.stock = request.responseText;
+            request.open('GET', '/next');
+            request.send();
+            String(history.length)"""))
+        if requests.get(timeout=5)[0] != '/menu' or requests.get(timeout=5)[0] != '/next':
+            raise ValueError('the original request never started')
+        pending = await_resolver(client, page)
+        if text(client, page, 'String(resolvers.length)') != '1':
+            raise ValueError('the promise was not pending before the fragment')
+        visited = []
+        changes = []
+        previous = url
+        for raw, fragment in [('#tea', '#tea'), ('#tea', '#tea'), ('#a b', '#a%20b'), ('#', '#')]:
+            client.events.clear()
+            expected = url + fragment
+            reply = client.send('Page.navigate', {'url': url + raw}, session=page)
+            if reply.get('frameId') != original['id'] or 'loaderId' in reply or 'errorText' in reply:
+                raise capture.NavigationError(reply)
+            current = frame()
+            if (current['id'] != original['id'] or current['loaderId'] != original['loaderId']
+                    or current['url'] != url or current.get('urlFragment') != fragment):
+                raise ValueError(f'fragment replaced the loader or used the wrong URL: {current!r}')
+            visited.append(expected)
+            if previous != expected:
+                changes.append([previous, expected])
+            previous = expected
+            state = json.loads(text(client, page, """JSON.stringify([
+                document.URL, history.length, changes, localStorage.hash, resolvers.length
+            ])"""))
+            if state != [expected, start + len(visited), changes, expected, 1]:
+                raise ValueError(f'wrong fragment state: {state!r}')
+            actual = history()
+            if ([entry['id'] for entry in actual[:len(entries)]] != [entry['id'] for entry in entries]
+                    or [entry['url'] for entry in actual[len(entries):]] != visited):
+                raise ValueError(f'wrong browser history: {actual!r}')
+            relevant = [e for e in client.events if e.get('sessionId') == page
+                        and e['method'].startswith(('Page.', 'Runtime.executionContext'))]
+            if [e['method'] for e in relevant] != [
+                'Page.frameStartedNavigating', 'Page.frameStartedLoading',
+                'Page.navigatedWithinDocument', 'Page.frameStoppedLoading',
+            ]:
+                raise ValueError(f'wrong fragment event sequence: {relevant!r}')
+            if (any(e['params'].get('frameId') != original['id'] for e in relevant)
+                    or relevant[0]['params'].get('navigationType') != 'sameDocument'
+                    or relevant[0]['params'].get('url') != expected
+                    or not relevant[0]['params'].get('loaderId')
+                    or relevant[2]['params'].get('navigationType') != 'fragment'
+                    or relevant[2]['params'].get('url') != expected):
+                raise ValueError(f'wrong fragment event details: {relevant!r}')
+        release.set()
+        deadline = time.monotonic() + 8
+        while text(client, page, 'String(window.stock)') != 'served':
+            if time.monotonic() >= deadline:
+                raise TimeoutError('navigation lost the original request')
+            time.sleep(.02)
+        if not requests.empty():
+            raise ValueError('navigation contacted the server again')
+        text(client, page, "resolvers[0]('still live'); 'done'")
+        deadline = time.monotonic() + 5
+        while True:
+            answer = client.next_message(deadline)
+            if 'id' in answer:
+                break
+        if (answer.get('id') != pending or answer.get('sessionId') != page
+                or answer.get('result', {}).get('result', {}).get('value') != 'still live'):
+            raise ValueError(f'wrong pending reply after a fragment: {answer!r}')
+        text(client, page, "navigation.addEventListener('navigate', e => e.preventDefault(), {once:true}); 'ready'")
+        reply = client.send('Page.navigate', {'url': url + '#cancel'}, session=page)
+        if (reply.get('errorText') != 'net::ERR_ABORTED' or history() != actual
+                or text(client, page, 'document.URL') != previous):
+            raise ValueError(f'canceled fragment changed the document: {reply!r}')
+        print('fragment pushes and cancellation kept the loader, state, pending request and Promise')
 
 
 def session_history(client: capture.Cdp) -> None:
@@ -2145,6 +2239,8 @@ def run(browser: Path, case: Case) -> None:
             media_elements(client)
         elif case is Case.INCOMPLETE:
             incomplete(client)
+        elif case is Case.FRAGMENTS:
+            fragment_navigation(client)
         elif case is Case.HISTORY:
             session_history(client)
         elif case is Case.WIDE:

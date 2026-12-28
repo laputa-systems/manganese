@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,653,000 byte file with embedded fonts. All 37 browser journeys,
+  163,665,128 byte file with embedded fonts. All 38 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,268,544 charged
-  bytes and at 124,432,384 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 124,076,032 charged
+  bytes and at 127,168,512 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `99afb7d4`. The
+  the protocol and facade from Vanadium `acf644af`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -277,10 +277,12 @@ This is the single plan for this repository: all current and future work, and th
   wait across a timer, a request or collection without blocking
   another client command. Detach frees the waiting slots.
   The [managed SDK tests](../oracle/harness/engine-page/README.md#managed-sdk-tests)
-  at `401a3c99` passed 11 of 23 on the static browser and 19 on
+  at `401a3c99` passed 12 of 23 on the static browser and 19 on
   Hydrogen r2. Both tab tests and persistent process reconnect passed.
-  Use the same suite to check same-document navigation from an empty
-  tab, page-initiated navigation, workers and network policy observations.
+  The crawler now keeps independent blank tabs across
+  [fragment navigation](../oracle/harness/engine-page/README.md#same-document-history).
+  Carrying history across documents, page-initiated navigation,
+  worker targets and network policy observations remain open.
   The test launch adapter is private. Keep the full native backend open.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium

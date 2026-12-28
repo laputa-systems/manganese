@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises \
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises fragments \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -1055,7 +1055,9 @@ names below, keep the host user ID and the Chromium sandbox.
 )
 ```
 
-On the static browser at `1190691c` the two tab checks and the
+The runner checks the exit status and the pinned Rust toolchain's
+JSON test report. A successful process with zero matching tests
+is a failure. On the static browser the two tab checks and the
 persistent close and reconnect test passed. The latter checks the
 same port, process and metadata across reconnect, then verifies
 shutdown. Both browsers missed the identity mismatch and macOS
@@ -1064,12 +1066,13 @@ compatibility tests, with different failures in the first test.
 | SDK group at `401a3c99` | Static | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
-| `crawler_tabs` | 0/1 | 1/1 |
+| `crawler_tabs` | 1/1 | 1/1 |
 | `chromium_persistence` | 2/4 | 2/4 |
 | `shd56_detach` | 0/1 | 1/1 |
 | `capture_contract` | 7/15 | 13/15 |
 
-The crawler stopped on `about:blank#second`. The detach workload
+The crawler used to stop on `about:blank#second`. It now passes
+with the [fragment command](#same-document-history). The detach workload
 uses cross-origin frames and page-initiated navigation. Pool
 relaunch and reveal finalization failed on both browsers. Other
 static failures cover document replacement, worker targets,
@@ -1314,6 +1317,24 @@ opaque document still has none.
 
 ### Same-document history
 
+Use `--case fragments` to drive `Page.navigate` on the current
+document. The [browser](fragment.patch) and page both check the
+base URL before a push. The target gains a history entry and keeps
+its renderer, loader, certificate chain and script context. The page
+can call storage services during the navigation. Check the four CDP
+events, the absence of a new loader in the command reply, a repeated
+hash, an encoded space and an empty fragment. A canceled push must
+leave both histories intact. A pending XHR and an awaited expression
+started before the first push must still finish.
+
+Hydrogen and the static browser both kept the blank tab's global
+and advanced its history on each push, with no second hash change
+for a repeated URL. The direct host kept the global but reported
+a loader and no history growth. Removing the fragment with a fresh
+`about:blank` navigation replaced the document in both Hydrogen and
+the static browser. In that case the new static page reported one
+entry while Hydrogen carried the prior count into the new page.
+
 Before scripts run, the [static page](https://github.com/laputa-systems/vanadium/tree/1ddfcb00175485df19b4611aa34835a4ba9dfbc4/tools/libweb-probe#same-document-history)
 gives the document its current session entry. LibWeb had treated the
 first fragment change as an operation on the initial blank document.
@@ -1536,16 +1557,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 163,653,000 byte static PIE,
-SHA-256 `2bd7880c763194460c8127829a3be79b0c3bd8f7fcaee8cc6a542d29719b2577`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/99afb7d485b4e69c8aa26b026b7ca9de857e48e7/tools/libweb-probe)
+On 2026-12-28 the browser linked a 163,665,128 byte static PIE,
+SHA-256 `6877ff9076704732afc14d21d843973f39793ef53c703ffb0e04663a1dad25ba`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/acf644afd32633ae1215448aa50d59b598ee268f/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 37 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 38 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1555,10 +1576,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 101,456 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,268,544 bytes charged and the whole trial at
-  160,362,496. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 124,432,384 renderer bytes.
+  page used 99,668 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,076,032 bytes charged and the whole trial at
+  159,911,936. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 127,168,512 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1574,7 +1595,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,684 KiB under
+  page or network worker. Network virtual size was 132,680 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1602,7 +1623,7 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,117,443 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 120,167 bytes. Some of the largest inputs follow.
+contributed 121,095 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
