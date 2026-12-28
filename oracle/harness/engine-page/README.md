@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket socket-exchange dedicated worker-target worker-channel worker-fetch worker-burst service-request service-retry keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
+for case_name in unicode ascii cancel profile properties origin origin-navigation origin-retry pages turns silent runtime media incomplete orders startup services geometry socket socket-exchange dedicated worker-target worker-channel worker-fetch worker-burst service-request service-retry keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -1247,7 +1247,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `0899bf4a` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `d9de4cf8` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -1659,9 +1659,33 @@ before cookies and dispatch. Push and replace both require the
 original target and history entry. A new document gets a new command
 channel. The browser services the old page while fetching and drains
 a snapshot of its queued commands before commit. Never replay them
-in the new global. This trial covers same-origin top-level GETs with
-the default referrer policy. Child navigation, prompts, fragments on
-a different document and cross-origin targets remain separate work.
+in the new global. This trial covers top-level GETs under the default
+referrer policy.
+
+Run `--case origin-navigation` for script navigation between two
+loopback origins. Start on a path with a private query. Seed local
+storage in both origins and Lax and Strict cookies at the destination.
+Check the server's headers, the request reported by DevTools and the
+values visible to the destination's first script. The two hosts use
+separate storage. Changing only the port still changes origin, but
+keeps the site and both cookies. Crossing from `127.0.0.1` to
+`localhost` sends only the Lax cookie. The referrer in both cases
+is the source origin with a trailing slash.
+
+The [browser](location.patch) resolves a same-origin path against the
+committed URL. For a new origin it requires a canonical HTTP URL with
+a literal loopback host or `localhost` and checks the port before any
+request. A script can propose a destination. Only the browser supplies
+the source and filters the referrer, for both the GET and the next
+document. Each redirect must stay at the selected destination origin.
+The trial still excludes prompts, URL credentials and fragments on a
+different document.
+
+In `--case origin-retry`, cache a stale response with an ETag.
+Return an unrelated validator on the 304. Check the browser retries
+without the validator and loads the replacement body. The cross-site
+GET, validation request and retry must all omit the Strict cookie
+even though the new document sees both cookies.
 
 Hydrogen, direct Ladybird and the static browser reached the second
 document of the SDK lifecycle fixture. For a timing control, hold the
@@ -1882,16 +1906,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,213,224 byte static PIE,
-SHA-256 `e160fa2538626362c38c491c240779d610932a0e953aa0ab3d8f6375f010435e`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/0899bf4aa1afb5d21b7b04d46b275e57e08da87b/tools/libweb-probe)
+On 2026-12-28 the browser linked a 164,184,176 byte static PIE,
+SHA-256 `21e0890e97c45aeed64f6ae59ea70bd765f82897dbd33850649f4e334fb8c446`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/d9de4cf859e86ec8810a27540a5e618cfb99edfd/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 50 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 52 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1901,10 +1925,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,776 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,134,528 bytes charged and the whole trial at
-  166,232,064. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 124,055,552 renderer bytes.
+  page used 96,096 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,444,672 bytes charged and the whole trial at
+  168,116,224. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 123,969,536 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1923,7 +1947,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,116 KiB under
+  page or network worker. Network virtual size was 133,112 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1949,15 +1973,15 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,127,907 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,127,773 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 153,878 bytes. Some of the largest inputs follow.
+contributed 154,492 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,258,888 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,254,861 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 363 | 3,290,083 |
+| LibWeb C++ | 363 | 3,290,016 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
@@ -1965,7 +1989,7 @@ contributed 153,878 bytes. Some of the largest inputs follow.
 | LibFetch C++ | 52 | 541,078 |
 | GNU C++ library | 88 | 402,401 |
 | AK C++ | 39 | 400,376 |
-| LibWebCommon C++ | 75 | 373,522 |
+| LibWebCommon C++ | 75 | 373,455 |
 | LibUnicode C++ | 29 | 350,916 |
 | Compositor C++ | 12 | 180,857 |
 | LibCore C++ | 31 | 240,677 |

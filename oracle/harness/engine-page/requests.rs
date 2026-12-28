@@ -16,6 +16,8 @@ unsafe extern "C" {
     unsafe fn lb_emulate(width: u32, height: u32, locale: Span, time_zone: Span) -> c_int;
     unsafe fn lb_address(data: *const u8, length: usize) -> c_int;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_address_with_referrer(data: *const u8, length: usize, referrer: Span) -> c_int;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_navigate_fragment(page: *mut c_void, address: *const u8, length: usize) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_take_navigation(page: *mut c_void, mode: &mut u32, path: *mut u8,
@@ -64,8 +66,17 @@ impl Host {
         let address = request.address_text(&data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if request.id() <= id { return Err(io::ErrorKind::InvalidData.into()); }
         let id = request.id();
-        // SAFETY: the host owns the initialized document. The URL is borrowed only for this call.
-        if unsafe { lb_address(address.as_ptr(), address.len()) } != 0 { return reject(socket, id, Failure::Unsupported); }
+        let status = match &request {
+            // SAFETY: the host owns the initialized document. The URL is borrowed only for this call.
+            ToPage::SetAddress { .. } => unsafe { lb_address(address.as_ptr(), address.len()) },
+            #[cfg(feature = "embedded")]
+            // SAFETY: the same initial document copies both validated spans before either owner is dropped.
+            ToPage::SetAddressWithReferrer { referrer, .. } => unsafe {
+                lb_address_with_referrer(address.as_ptr(), address.len(), span(referrer))
+            },
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        if status != 0 { return reject(socket, id, Failure::Unsupported); }
         packet::reply(socket, &FromPage::AddressSet { id }, None)?;
         let address_id = id;
         let mut last = address_id;
@@ -106,14 +117,16 @@ impl Host {
         // SAFETY: the page is live on this thread and borrows the three disjoint outputs only for this call.
         let status = unsafe { lb_take_navigation(self.page, &mut mode, path.as_mut_ptr(), path.len(), &mut written) };
         super::check(status, written, path.len())?;
-        let mode = match mode {
+        use web_protocol::NavigationMode::{Push, Replace};
+        let value = std::str::from_utf8(&path[..written]).map_err(|_| Failure::Internal)?.to_owned();
+        Ok(Some(match mode {
             0 if written == 0 => return Ok(None),
-            1 => web_protocol::NavigationMode::Push,
-            2 => web_protocol::NavigationMode::Replace,
+            1 => FromPage::Navigate { id, mode: Push, reference: value },
+            2 => FromPage::Navigate { id, mode: Replace, reference: value },
+            3 => FromPage::NavigateUrl { id, mode: Push, address: value },
+            4 => FromPage::NavigateUrl { id, mode: Replace, address: value },
             _ => return Err(Failure::Internal),
-        };
-        let reference = std::str::from_utf8(&path[..written]).map_err(|_| Failure::Internal)?;
-        Ok(Some(FromPage::Navigate { id, mode, reference: reference.into() }))
+        }))
     }
 
     pub(super) fn request(&mut self, request: ToPage, data: Option<Vec<u8>>) -> Result<Reply, Failure> {

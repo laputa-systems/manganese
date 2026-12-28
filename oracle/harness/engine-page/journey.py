@@ -82,6 +82,8 @@ class Case(StrEnum):
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
     NAVIGATION = 'navigation'
+    ORIGIN_NAVIGATION = 'origin-navigation'
+    ORIGIN_RETRY = 'origin-retry'
     ASSETS = 'assets'
     INTERCEPTION = 'interception'
     QUEUE = 'queue'
@@ -145,10 +147,12 @@ def expect_paths(requests: SimpleQueue[tuple[str, str]], *paths: str) -> None:
 def application(
     answer: str, *, image_origin: str | None = None, assets: dict[str, tuple[str, bytes]] | None = None,
     redirects: dict[str, str] | None = None, sockets: socket_fixture.Peer | None = None,
+    observed: SimpleQueue[tuple[str, dict[str, str]]] | None = None,
 ) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
     release = threading.Event()
     delivered = threading.Event()
+    revalidated = threading.Event()
     receipts = {
         '/api/promotions': b'discount',
         '/api/items/tea': b'{"id":"tea","name":"Jasmine tea"}',
@@ -161,6 +165,8 @@ def application(
         timeout = 10
 
         def do_GET(self) -> None:
+            if observed is not None:
+                observed.put((self.path, {k.lower(): v for k, v in self.headers.items()}))
             requests.put((self.path, self.headers.get('User-Agent', '')))
             if sockets is not None and self.path in ('/room?table=1', '/denied', '/pending', '/limit', '/overflow'):
                 sockets.serve(self)
@@ -170,6 +176,28 @@ def application(
                 self.send_header('Location', redirects[self.path])
                 self.send_header('Content-Length', '0')
                 self.end_headers()
+                return
+            if self.path == '/refresh-order':
+                # The pinned HTTP cache uses ETags only on HTTP/1.1 and newer responses.
+                self.protocol_version = 'HTTP/1.1'
+                if self.headers.get('If-None-Match'):
+                    revalidated.set()
+                    self.send_response(304)
+                    self.send_header('Connection', 'close')
+                    self.send_header('ETag', '"other"')
+                    self.send_header('Set-Cookie', 'discarded=yes; SameSite=Lax; Path=/')
+                    self.end_headers()
+                else:
+                    title = 'Replacement' if revalidated.is_set() else 'First'
+                    body = f'<!doctype html><title>{title}</title>'.encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.send_header('Connection', 'close')
+                    self.send_header('ETag', '"order"')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                 return
             if assets is not None and self.path in assets:
                 content, body = assets[self.path]
@@ -490,6 +518,8 @@ def document_navigation(client: capture.Cdp) -> None:
             observed = text(client, page, "[document.title, window.start, document.body.innerText.trim()].join('|')")
             if observed != f"{title}|{path.split('?')[0]}|undefined|true|{title} document":
                 raise ValueError(f'wrong page or startup state: {observed!r}')
+            if text(client, page, 'document.referrer') != source:
+                raise ValueError('lost same-origin document referrer')
             latest = history()
             kept = entries[:-1] if method == 'replace' else entries
             if (latest[:-1] != kept or latest[-1]['url'] != root + path or latest[-1]['title'] != title
@@ -523,6 +553,98 @@ def document_navigation(client: capture.Cdp) -> None:
             release.set()
         if history() != entries or text(client, page, 'document.title') != 'Third' or not requests.empty():
             raise ValueError('canceled navigation changed history or lost the document')
+
+def origin_navigation(client: capture.Cdp) -> None:
+    def document(title: str) -> tuple[str, bytes]:
+        body = f"""<!doctype html><link rel=icon href="data:,"><title>{title}</title>
+            <script>window.atStart = [document.referrer, localStorage.getItem('basket'), typeof oldWorld]</script>"""
+        return 'text/html', body.encode()
+
+    headers: SimpleQueue[tuple[str, dict[str, str]]] = SimpleQueue()
+    assets = {'/seed': document('Seed'), '/arrive?q=tea': document('Destination')}
+    with application('', assets=assets, observed=headers) as (target, _, _, _):
+        for host, site, names in [('localhost', 'cross-site', ['allow=lax']),
+                                  ('127.0.0.1', 'same-site', ['allow=lax', 'omit=strict'])]:
+            destination = target.removesuffix('menu').replace('127.0.0.1', host)
+            with capture.visit(client, destination + 'seed') as seed:
+                setup = text(client, seed, """
+                    localStorage.setItem('basket', 'destination');
+                    document.cookie = 'allow=lax; SameSite=Lax; Path=/';
+                    document.cookie = 'omit=strict; SameSite=Strict; Path=/';
+                    document.cookie.split('; ').sort().join('|')
+                """)
+                if setup != 'allow=lax|omit=strict' or headers.get(timeout=5)[0] != '/seed':
+                    raise ValueError(f'could not seed {destination}: {setup!r}')
+
+            with application('', assets={'/private?secret': document('Private')}) as (local, _, _, _):
+                origin = local.removesuffix('menu')
+                arrival = destination + 'arrive?q=tea'
+                with capture.visit(client, origin + 'private?secret') as page:
+                    client.send('Network.enable', session=page)
+                    client.events.clear()
+                    text(client, page, f"""
+                        localStorage.setItem('basket', 'source');
+                        window.oldWorld = true;
+                        setTimeout(() => location.assign('{arrival}'), 30);
+                        'armed'
+                    """)
+                    path, fields = headers.get(timeout=5)
+                    if (path != '/arrive?q=tea' or fields.get('referer') != origin
+                            or fields.get('sec-fetch-site') != site or fields.get('sec-fetch-mode') != 'navigate'
+                            or fields.get('sec-fetch-dest') != 'document' or 'sec-fetch-user' in fields
+                            or 'origin' in fields or sorted(fields.get('cookie', '').split('; ')) != names):
+                        raise ValueError(f'wrong {site} navigation request: {path}, {fields!r}')
+                    event = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+                    request = event['request']
+                    if 'headers' not in request:
+                        raise ValueError(f'missing {site} request headers: {event!r}')
+                    reported = {k.lower(): v for k, v in request['headers'].items()}
+                    metadata = reported
+                    if 'sec-fetch-site' not in reported:
+                        extra = client.wait_event('Network.requestWillBeSentExtraInfo', session=page, timeout=5)
+                        if extra['requestId'] != event['requestId']:
+                            raise ValueError(f'wrong navigation metadata: {extra!r}')
+                        metadata = {k.lower(): v for k, v in extra['headers'].items()}
+                    if (request['url'] != arrival or reported.get('referer') != origin
+                            or metadata.get('sec-fetch-site') != site or event['initiator']['type'] != 'script'):
+                        raise ValueError(f'wrong {site} request event: {event!r}')
+                    client.wait_event('Page.loadEventFired', session=page, timeout=5)
+                    state = text(client, page, """JSON.stringify([document.title, location.href,
+                        window.atStart, document.cookie.split('; ').sort(), document.referrer])""")
+                    expected = ['Destination', arrival, [origin, 'destination', 'undefined'],
+                                ['allow=lax', 'omit=strict'], origin]
+                    if json.loads(state) != expected:
+                        raise ValueError(f'wrong {site} arrival: {state}')
+    print('cross-site and same-site navigation isolated storage, cookies and referrers', flush=True)
+
+
+def origin_cache_retry(client: capture.Cdp) -> None:
+    headers: SimpleQueue[tuple[str, dict[str, str]]] = SimpleQueue()
+    with application('', observed=headers) as (shop, _, _, _), application('') as (source, _, _, _):
+        target = shop.removesuffix('menu').replace('127.0.0.1', 'localhost')
+        with capture.visit(client, target + 'menu') as seed:
+            stored = text(client, seed, """
+                document.cookie='blocked=yes; SameSite=Strict; Path=/';
+                document.cookie='lax=yes; SameSite=Lax; Path=/';
+                document.cookie.split('; ').sort().join('|')
+            """)
+            if stored != 'blocked=yes|lax=yes' or headers.get(timeout=5)[0] != '/menu':
+                raise ValueError('failed to seed validation cookies')
+        for title, expected in [('First', [None]), ('Replacement', ['"order"', None])]:
+            with capture.visit(client, source) as page:
+                client.events.clear()
+                text(client, page, f"location.assign('{target}refresh-order'); 'armed'")
+                for etag in expected:
+                    path, fields = headers.get(timeout=5)
+                    if (path != '/refresh-order' or fields.get('if-none-match') != etag or fields.get('cookie') != 'lax=yes'
+                            or fields.get('referer') != source.removesuffix('menu') or fields.get('sec-fetch-site') != 'cross-site'):
+                        raise ValueError(f'wrong cross-site validation request: {path}, {fields!r}')
+                client.wait_event('Page.loadEventFired', session=page, timeout=5)
+                state = text(client, page, "[document.title,...document.cookie.split('; ').sort()].join('|')")
+                if state != title + '|blocked=yes|lax=yes' or not headers.empty():
+                    raise ValueError(f'wrong document after cross-site validation: {state}')
+    print('cache retry kept the initiating cookie policy and ignored the unrelated 304', flush=True)
+
 
 def fragment_navigation(client: capture.Cdp) -> None:
     with application('served') as (url, requests, release, _), capture.visit(client, url) as page:
@@ -3145,6 +3267,7 @@ def connected(browser: Path, profile: Path | None = None) -> Iterator[capture.Cd
 
 
 CONTROL_CASES = {
+    Case.ORIGIN_NAVIGATION: origin_navigation,
     Case.WORKER_FETCH: worker_fetch,
     Case.SERVICE_REQUEST: service_request,
     Case.SERVICE_RETRY: service_retry,
@@ -3294,6 +3417,8 @@ def run(browser: Path, case: Case) -> None:
         elif case is Case.NAVIGATION:
             document_navigation(client)
             pending_navigation(client)
+        elif case is Case.ORIGIN_RETRY:
+            origin_cache_retry(client)
         elif case is Case.INTERCEPTION:
             intercepted_images(client)
         elif case is Case.ASSETS:

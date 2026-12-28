@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  164,213,224 byte file with embedded fonts. All 50 browser journeys,
+  164,184,176 byte file with embedded fonts. All 52 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,134,528 charged
-  bytes and at 124,055,552 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 124,444,672 charged
+  bytes and at 123,969,536 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `0899bf4a`. The
+  the protocol and facade from Vanadium `d9de4cf8`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -320,6 +320,10 @@ This is the single plan for this repository: all current and future work, and th
   document-start isolation test passed. A newer fragment push
   invalidates a queued GET. An evaluation queued behind the
   replacement parser stays in its original document.
+  A script can also leave its origin on loopback. Compare
+  `--case origin-navigation` with Hydrogen r2. The browser filters the
+  referrer before the first script and distinguishes a port change
+  from a change of site when sending cookies.
   The SDK now [records unapproved image requests](../oracle/harness/engine-page/README.md#pausing-image-requests).
   The browser refuses off-origin parser images even if the client
   continues or supplies a response. The SDK now observes readiness
@@ -1411,7 +1415,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 438 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 3,663,605 bytes of text. It dominates the
+The last row accounts for 3,663,471 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

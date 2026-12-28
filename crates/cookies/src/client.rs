@@ -127,19 +127,24 @@ impl CookieJar {
 
     /// Select HTTP cookies for a browser navigation or same-origin request and record access.
     pub fn first_party_header(&mut self, url: &Url) -> String {
-        self.select_first_party(url, SourceType::Http)
+        self.select_first_party(url, SourceType::Http, ContextType::SameSiteStrict)
+    }
+
+    /// A cross-site top-level GET uses the destination partition but cannot send Strict cookies.
+    pub fn cross_site_navigation_header(&mut self, url: &Url) -> String {
+        self.select_first_party(url, SourceType::Http, ContextType::SameSiteLax)
     }
 
     /// Read a top-level document's unpartitioned and first-party partitioned cookies, excluding HttpOnly.
     pub fn first_party_document_cookie(&mut self, url: &Url) -> String {
-        self.select_first_party(url, SourceType::Script)
+        self.select_first_party(url, SourceType::Script, ContextType::SameSiteStrict)
     }
 
-    fn select_first_party(&mut self, url: &Url, source: SourceType) -> String {
+    fn select_first_party(&mut self, url: &Url, source: SourceType, context: ContextType) -> String {
         self.refresh_time();
         let key = first_party_partition(url.as_str());
         let options = CookieOptions {
-            exclude_httponly: source == SourceType::Script, update_access_time: true, ..first_party()
+            exclude_httponly: source == SourceType::Script, update_access_time: true, context, ..first_party()
         };
         let (included, _) = self.jar.get(url, &options, PartitionCollection::One(Some(key)));
         self.jar.line(&included)
@@ -365,6 +370,25 @@ mod limit_tests {
         let (selected, _) = jar.cookie_list(&url, &first_party(), PartitionCollection::All);
         assert_eq!(jar.jar.line(&selected), "c=plain; c=a; c=z");
         assert_eq!(jar.first_party_header(&url), "c=plain");
+    }
+
+    #[test]
+    fn cross_site_top_level_get_excludes_strict_but_keeps_lax_and_destination_partition() {
+        let mut jar = CookieJar::in_memory();
+        let target = Url::parse("https://destination.test/path").unwrap();
+        for line in [
+            "strict=stay; SameSite=Strict", "lax=send; HttpOnly; SameSite=Lax", "unspecified=send",
+            "partitioned=send; Partitioned; Secure; SameSite=None",
+        ] {
+            assert!(jar.set_from_navigation(target.as_str(), line).unwrap().status.is_include());
+        }
+        assert!(jar.set_from_navigation("https://source.test/", "elsewhere=no").unwrap().status.is_include());
+        let line = jar.cross_site_navigation_header(&target);
+        let mut pairs: Vec<_> = line.split("; ").collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, ["lax=send", "partitioned=send", "unspecified=send"]);
+        assert!(jar.first_party_header(&target).split("; ").any(|pair| pair == "strict=stay"));
+        assert!(!jar.first_party_document_cookie(&target).contains("lax=send"));
     }
 
     #[test]

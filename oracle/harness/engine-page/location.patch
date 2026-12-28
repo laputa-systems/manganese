@@ -1,0 +1,329 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -22,4 +22,5 @@
+     pub loading: Option<crate::network::Loading>,
+     pub base: Option<crate::network::Document>,
++    pub referrer: Option<String>,
+ }
+
+@@ -127,5 +128,5 @@
+     Socket { serial: NonZeroU64, action: web_protocol::SocketAction },
+     Transfer { serial: NonZeroU64, kind: web_protocol::RequestKind, reference: String },
+-    Navigate { mode: web_protocol::NavigationMode, reference: String },
++    Navigate { mode: web_protocol::NavigationMode, url: url_parser::Url },
+ }
+
+@@ -199,5 +200,8 @@
+         process.set_identity(navigator)?;
+         let bytes = u32::try_from(address.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+-        let message = ToPage::SetAddress { id: process.next, bytes };
++        let message = match process.target.as_mut().and_then(|target| target.referrer.take()) {
++            Some(referrer) => ToPage::SetAddressWithReferrer { id: process.next, bytes, referrer },
++            None => ToPage::SetAddress { id: process.next, bytes },
++        };
+         message.address_text(address.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+         let (FromPage::AddressSet { .. }, _) = process.call(message, Some(address.as_bytes()))? else {
+@@ -269,5 +273,20 @@
+             FromPage::Worker { serial, action, .. } => Ok(Some(PageRequest::Worker { serial, action })),
+             FromPage::Socket { serial, action, .. } => Ok(Some(PageRequest::Socket { serial, action })),
+-            FromPage::Navigate { mode, reference, .. } => Ok(Some(PageRequest::Navigate { mode, reference })),
++            FromPage::Navigate { mode, reference, .. } => {
++                let base = self.base().ok_or(io::ErrorKind::PermissionDenied)?;
++                let url = base.join(&reference).map_err(|_| io::ErrorKind::InvalidInput)?;
++                if base.scheme() != "http" || url.origin() != base.origin() || url.fragment().is_some()
++                    || !url.username().is_empty() || url.password().is_some()
++                    || url[url_parser::Position::BeforePath..] != reference
++                {
++                    return Err(io::ErrorKind::PermissionDenied.into());
++                }
++                Ok(Some(PageRequest::Navigate { mode, url }))
++            }
++            FromPage::NavigateUrl { mode, address, .. } => {
++                let base = self.base().ok_or(io::ErrorKind::PermissionDenied)?;
++                let url = crate::network::cross_origin_destination(base, &address)?;
++                Ok(Some(PageRequest::Navigate { mode, url }))
++            }
+             _ => Err(io::ErrorKind::InvalidData.into()),
+         }
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -141,13 +141,5 @@
+                     continue;
+                 }
+-                PageRequest::Navigate { mode, reference } => {
+-                    let base = self.page.base().ok_or(io::ErrorKind::PermissionDenied)?;
+-                    let url = base.join(&reference).map_err(|_| io::ErrorKind::InvalidInput)?;
+-                    if base.scheme() != "http" || url.origin() != base.origin() || url.fragment().is_some()
+-                        || !url.username().is_empty() || url.password().is_some()
+-                        || url[url_parser::Position::BeforePath..] != reference
+-                    {
+-                        return Err(io::ErrorKind::PermissionDenied.into());
+-                    }
++                PageRequest::Navigate { mode, url } => {
+                     let history = match mode {
+                         web_protocol::NavigationMode::Push => devtools_endpoint::registry::PageHistory::Push,
+@@ -337,5 +329,5 @@
+         };
+         let mut target = crate::browser::Target {
+-            tab: command.target_lifetime(), browser: self.requests.clone(), base: None, loading: Some(loading),
++            tab: command.target_lifetime(), browser: self.requests.clone(), base: None, loading: Some(loading), referrer: None,
+             storage: self.storage.clone(), events: self.events.clone(),
+         };
+@@ -367,4 +359,5 @@
+                 }
+             }.map_err(|e| e.to_string())?;
++            target.referrer = source.as_ref().map(|_| nav.referer(&document, &load.url));
+             observation = Some(nav);
+             let url = load.url.as_str().to_owned();
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -59,4 +59,17 @@
+ }
+
++pub(crate) fn cross_origin_destination(base: &Url, address: &str) -> io::Result<Url> {
++    let url = Url::parse(address).map_err(|_| io::ErrorKind::InvalidInput)?;
++    let loopback = |u: &Url| matches!(u.host_str(), Some("localhost" | "127.0.0.1"));
++    if base.scheme() != "http" || url.scheme() != "http" || !loopback(base) || !loopback(&url)
++        || base.origin() == url.origin() || url.as_str() != address || url.fragment().is_some()
++        || !url.username().is_empty() || url.password().is_some()
++    {
++        return Err(io::ErrorKind::PermissionDenied.into());
++    }
++    policy(&url, None)?;
++    Ok(url)
++}
++
+ fn policy(url: &Url, source: Option<&Url>) -> io::Result<RequestUrl> {
+     if url.as_str().len() > MAX_PATH || !url.username().is_empty() || url.password().is_some()
+@@ -146,5 +159,7 @@
+         CachePolicy::Bypass => CacheLoad::BypassCache,
+     };
+-    let parsed = match policy(url, source) {
++    // A Location navigation has already authorized its destination. Pin
++    // subsequent hops to that origin, just as for same-origin resources.
++    let parsed = match policy(url, source.map(|_| &document.url)) {
+         Ok(parsed) => parsed,
+         Err(error) if kind == Kind::Image && error.kind() == io::ErrorKind::PermissionDenied
+@@ -157,5 +172,5 @@
+         Err(error) => return Err(error),
+     };
+-    let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
++    let referer = navigation.referer(document, url);
+     checkpoint(deadline, closed)?;
+     if let Some(response) = navigation.intercept(url, Some(&parsed), cache_load, document).await? {
+@@ -163,5 +178,7 @@
+     }
+     checkpoint(deadline, closed)?;
+-    let cookie = session.header(url)?;
++    let site = transport::FetchSite::for_request(kind, &parsed, &referer)?;
++    let credentials = || session.request_header(url, site);
++    let cookie = credentials()?;
+     let mut request = Request {
+         kind, url: url.as_str().to_owned(), referer, cookie, cache_load, validators: cache::Validators::default(),
+@@ -181,5 +198,5 @@
+                 request.validators = cache::Validators::default();
+                 checkpoint(deadline, closed)?;
+-                let cookies = session.header(url)?;
++                let cookies = credentials()?;
+                 let same_credentials = request.cookie == cookies;
+                 request.cookie = cookies;
+@@ -383,4 +400,27 @@
+ }
+
++#[test]
++fn script_destination_requires_canonical_cross_origin_http_on_loopback() {
++    let page = Url::parse("http://127.0.0.1:8500/private?q=secret").unwrap();
++    for address in ["http://localhost:8500/page?next=/", "http://127.0.0.1:8501/page"] {
++        let next = cross_origin_destination(&page, address).unwrap();
++        assert_eq!(next.as_str(), address);
++        assert!(policy(&next, Some(&page)).is_err());
++        assert!(policy(&page, Some(&next)).is_err());
++        assert!(policy(&next.join("/moved").unwrap(), Some(&next)).is_ok());
++    }
++    for refused in [
++        "http://127.0.0.1:8500/", "http://localhost:25/", "http://localhost:80/",
++        "https://localhost/", "http://localhost/#other", "http://a.localhost/",
++        "http://name@localhost/", "http://name:pw@localhost/", "http://localhost.invalid/",
++        "http://127.0.0.2/", "http://[::1]/", "http://192.0.2.1/", "http://127.1/", "http://localhost/a/../b", "//localhost/",
++    ] {
++        assert!(cross_origin_destination(&page, refused).is_err(), "{refused}");
++    }
++    for origin in ["https://localhost/", "http://example.invalid/", "http://127.0.0.1.example/"] {
++        assert!(cross_origin_destination(&Url::parse(origin).unwrap(), "http://localhost:8500/").is_err());
++    }
++}
++
+ #[test]
+ fn destinations_are_checked_before_resolution() {
+--- a/crates/manganese/src/network/transport.rs
++++ b/crates/manganese/src/network/transport.rs
+@@ -34,5 +34,30 @@
+ }
+
+-pub(super) fn headers(kind: Kind, url: &RequestUrl, agent: &super::AgentHeaders, same_origin: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
++#[derive(Clone, Copy, Eq, PartialEq)]
++pub(super) enum FetchSite { Direct, SameOrigin, SameSite, CrossSite }
++
++impl FetchSite {
++    pub(super) fn for_request(kind: Kind, url: &RequestUrl, referer: &str) -> io::Result<Self> {
++        if kind != Kind::Document { return Ok(Self::SameOrigin); }
++        if referer.is_empty() { return Ok(Self::Direct); }
++        let from = RequestUrl::parse(referer).map_err(|_| io::ErrorKind::InvalidInput)?;
++        // Different origins are confined to literal loopback addresses and localhost.
++        if from.scheme() != url.scheme() || from.destination().host() != url.destination().host() {
++            return Ok(Self::CrossSite);
++        }
++        Ok(if from.destination().port() == url.destination().port() { Self::SameOrigin } else { Self::SameSite })
++    }
++
++    fn header(self) -> &'static str {
++        match self {
++            Self::Direct => "none",
++            Self::SameOrigin => "same-origin",
++            Self::SameSite => "same-site",
++            Self::CrossSite => "cross-site",
++        }
++    }
++}
++
++pub(super) fn headers(kind: Kind, url: &RequestUrl, agent: &super::AgentHeaders, site: FetchSite) -> Vec<(Vec<u8>, Vec<u8>)> {
+     let mut headers = Vec::new();
+     let mut add = |name: &str, value: &str| {
+@@ -54,15 +79,15 @@
+     });
+     if trustworthy {
+-        let (site, mode, destination) = match kind {
+-            Kind::Document => (if same_origin { "same-origin" } else { "none" }, "navigate", "document"),
+-            Kind::Xhr => ("same-origin", "cors", "empty"),
+-            Kind::Style => ("same-origin", "no-cors", "style"),
+-            Kind::Image => ("same-origin", "no-cors", "image"),
+-            Kind::ChildDocument => ("same-origin", "navigate", "iframe"),
+-            Kind::Script => ("same-origin", "no-cors", "script"),
++        let (mode, destination) = match kind {
++            Kind::Document => ("navigate", "document"),
++            Kind::Xhr => ("cors", "empty"),
++            Kind::Style => ("no-cors", "style"),
++            Kind::Image => ("no-cors", "image"),
++            Kind::ChildDocument => ("navigate", "iframe"),
++            Kind::Script => ("no-cors", "script"),
+         };
+-        add("Sec-Fetch-Site", site);
++        add("Sec-Fetch-Site", site.header());
+         add("Sec-Fetch-Mode", mode);
+-        if kind == Kind::Document && !same_origin { add("Sec-Fetch-User", "?1"); }
++        if site == FetchSite::Direct { add("Sec-Fetch-User", "?1"); }
+         add("Sec-Fetch-Dest", destination);
+     }
+@@ -71,10 +96,11 @@
+ }
+
+-pub(super) fn prepare(request: Request, url: RequestUrl) -> RequestInfo {
+-    let mut headers = headers(request.kind, &url, &request.agent, !request.referer.is_empty());
++pub(super) fn prepare(request: Request, url: RequestUrl) -> io::Result<RequestInfo> {
++    let site = FetchSite::for_request(request.kind, &url, &request.referer)?;
++    let mut headers = headers(request.kind, &url, &request.agent, site);
+     for (name, value) in request.validators.fields() {
+         if !value.is_empty() { headers.push((name.to_vec(), value.to_vec())); }
+     }
+-    RequestInfo {
++    Ok(RequestInfo {
+         url,
+         method: b"GET".to_vec(),
+@@ -86,5 +112,5 @@
+         accept_language: request.agent.language().as_bytes().to_vec(),
+         cookie_line: request.cookie.into_bytes(),
+-    }
++    })
+ }
+
+@@ -149,5 +175,5 @@
+             return Err(io::ErrorKind::InvalidInput.into());
+         }
+-        Ok(prepare(request, url))
++        prepare(request, url)
+     }
+
+@@ -234,5 +260,5 @@
+     let url = RequestUrl::parse(&request.url).map_err(|_| io::ErrorKind::InvalidInput)?;
+     let kind = request.kind;
+-    let info = prepare(request, url);
++    let info = prepare(request, url)?;
+     let prepared = || PreparedRequest::new(&info).map_err(|_| io::ErrorKind::InvalidInput);
+     if !info.url.is_cryptographic() {
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -117,4 +117,12 @@
+     }
+
++    pub(crate) fn referer(&self, document: &super::Document, url: &Url) -> String {
++        match self.source(document) {
++            None => String::new(),
++            Some(base) if base.origin() == url.origin() => base[..Position::AfterQuery].to_owned(),
++            Some(base) => format!("{}/", &base[..Position::BeforePath]),
++        }
++    }
++
+     pub(super) fn source<'s>(&'s self, document: &'s super::Document) -> Option<&'s Url> {
+         match self.initiator {
+@@ -175,4 +183,5 @@
+     pub(super) async fn intercept(&mut self, url: &Url, parsed: Option<&RequestUrl>, cache_load: http1::request::CacheLoad, base: &super::Document)
+         -> io::Result<Option<Response>> {
++        let referer = self.referer(base, url);
+         let fragment = url.fragment().map_or_else(String::new, |value| format!(r#","urlFragment":{}"#, string(&format!("#{value}"))));
+         let url = &url[..Position::AfterQuery];
+@@ -187,9 +196,9 @@
+         };
+         let fields = if let Some(parsed) = parsed {
+-            let source = self.source(base);
+-            let mut fields = transport::headers(self.kind, parsed, &base.agent, source.is_some());
++            let site = transport::FetchSite::for_request(self.kind, parsed, &referer)?;
++            let mut fields = transport::headers(self.kind, parsed, &base.agent, site);
+             fields.extend(cache_load.headers().iter().map(|&(name, value)| (name.to_vec(), value.to_vec())));
+-            if let Some(source) = source {
+-                fields.push((b"Referer".to_vec(), source[..Position::AfterQuery].as_bytes().to_vec()));
++            if !referer.is_empty() {
++                fields.push((b"Referer".to_vec(), referer.into_bytes()));
+             }
+             fields
+--- a/crates/manganese/src/network/session.rs
++++ b/crates/manganese/src/network/session.rs
+@@ -106,5 +106,13 @@
+
+     pub(super) fn header(&self, url: &Url) -> io::Result<String> {
+-        let line = self.jar.borrow_mut().first_party_header(url);
++        self.request_header(url, super::transport::FetchSite::SameOrigin)
++    }
++
++    pub(super) fn request_header(&self, url: &Url, site: super::transport::FetchSite) -> io::Result<String> {
++        let mut jar = self.jar.borrow_mut();
++        let line = match site {
++            super::transport::FetchSite::CrossSite => jar.cross_site_navigation_header(url),
++            _ => jar.first_party_header(url),
++        };
+         if line.len() > super::wire::COOKIE { return Err(io::ErrorKind::FileTooLarge.into()); }
+         Ok(line)
+--- a/crates/manganese/src/network/cache.rs
++++ b/crates/manganese/src/network/cache.rs
+@@ -130,5 +130,5 @@
+             url: http_cache::key::spec_for_request(&request.url).ok_or(io::ErrorKind::InvalidInput)?,
+         };
+-        let prepared = PreparedRequest::new(&transport::prepare(request.clone(), url.clone()))
++        let prepared = PreparedRequest::new(&transport::prepare(request.clone(), url.clone())?)
+             .map_err(|_| io::ErrorKind::InvalidInput)?;
+         let mut previous = Weak::new();
+--- a/crates/manganese/src/network/h2.rs
++++ b/crates/manganese/src/network/h2.rs
+@@ -105,5 +105,5 @@
+                 cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+                 agent: crate::network::AgentHeaders::new(agent, "fr,en;q=0.9").unwrap(),
+-            }, RequestUrl::parse(url).unwrap());
++            }, RequestUrl::parse(url).unwrap()).unwrap();
+             let (outgoing, _) = request(&info, Kind::Document).unwrap();
+             let fields = outgoing.headers();
+@@ -126,5 +126,5 @@
+             kind: Kind::Xhr, agent: Default::default(), url: url.into(), referer: "https://example.test:8443/document".into(),
+             cookie: "a=one; b=two".into(), cache_load: http1::request::CacheLoad::BypassCache, validators: Default::default(),
+-        }, RequestUrl::parse(url).unwrap());
++        }, RequestUrl::parse(url).unwrap()).unwrap();
+         let (request, priority) = request(&info, Kind::Xhr).unwrap();
+         assert_eq!(priority, RequestPriority::Medium);
