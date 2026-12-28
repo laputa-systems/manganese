@@ -67,16 +67,16 @@ pub(super) fn take(id: NonZeroU64) -> Option<FromPage> {
 }
 
 pub(super) fn deliver(event: FrameEvent) -> Result<(), Failure> {
-    // SAFETY: only the page thread calls these entry points. No queue borrow
-    // spans reentry. A validated record lives through the synchronous copy.
-    let accepted = unsafe {
-        match event {
-            FrameEvent::Loaded => lb_frame_loaded(),
-            FrameEvent::BeforeUnload => lb_frame_beforeunload(),
-            FrameEvent::Post(record) => {
-                let bytes = record.bytes();
-                lb_deliver_frame(Span { data: bytes.as_ptr(), size: bytes.len() })
-            }
+    let accepted = match event {
+        // SAFETY: the owner runs on the page thread without a live queue borrow.
+        FrameEvent::Loaded => unsafe { lb_frame_loaded() },
+        // SAFETY: the child runs on the page thread without a live queue borrow.
+        FrameEvent::BeforeUnload => unsafe { lb_frame_beforeunload() },
+        FrameEvent::Post(record) => {
+            let bytes = record.bytes();
+            let span = Span { data: bytes.as_ptr(), size: bytes.len() };
+            // SAFETY: the page thread lends the validated bytes for the synchronous copy.
+            unsafe { lb_deliver_frame(span) }
         }
     };
     if !accepted { return Err(Failure::Unsupported); }
