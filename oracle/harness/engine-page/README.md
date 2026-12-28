@@ -1133,7 +1133,7 @@ fixtures can exceed 128 tasks, including listener threads. The
 the staged path and the process name. The only [patch](../native-shadowdriver/linux/managed.patch)
 selects the supported headless arguments for this runner, including
 on reconnect. It requires the sandbox and refuses extensions.
-For `BrowserNative` it adds [`--no-user-agent-override`](../../../docs/development.md#native-browser).
+For `BrowserNative` it adds [`--user-agent-policy=native-only`](../../../docs/development.md#native-browser).
 The SDK compares the process arguments across reconnects. On the
 default Linux launcher both identity modes had identical arguments,
 so the SDK could reuse the wrong browser.

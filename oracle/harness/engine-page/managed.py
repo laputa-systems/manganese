@@ -54,7 +54,7 @@ def managed(suite: Path, target: Target, pages: Path, browser: Path) -> None:
         '--ignored', '--test-threads=1', '-Z', 'unstable-options', '--format', 'json',
     ]
     result = pool.run_client(command, 330)
-    print(result.stdout, flush=True)
+    print(result.stdout, end='', flush=True)
     if result.returncode:
         print(f'{target} failed with status {result.returncode}', file=sys.stderr, flush=True)
     renderer_pool.wait_empty(pages)
@@ -80,7 +80,7 @@ def main() -> None:
     browser = (args.browser[0] if args.browser else pool.EMBEDDED).resolve()
     if not browser.is_file() or not os.access(browser, os.X_OK):
         parser.error(f'expected an executable browser at {browser}')
-    print(f'Running {args.target} against {browser}', flush=True)
+    print(f'Running {args.target} against {browser}', file=sys.stderr, flush=True)
     old = os.umask(0o077)
     try:
         with renderer_pool.delegated() as pages:

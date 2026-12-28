@@ -14,6 +14,7 @@ import unittest
 import zlib
 from unittest.mock import Mock, patch
 
+import closure
 import loupe
 import managed
 import pixels
@@ -82,6 +83,18 @@ def contracts_probe(reference: str) -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_musl_loader_listing_for_sdk_process_lookup(self) -> None:
+        listing = (
+            '\t/lib/ld-musl-x86_64.so.1 (0x7f3f57f89000)\n'
+            '\tlibproc2.so.1 => /usr/lib/libproc2.so.1 (0x7f3f57f20000)\n'
+            '\tlibc.musl-x86_64.so.1 => /lib/ld-musl-x86_64.so.1 (0x7f3f57f89000)\n'
+        )
+        self.assertEqual(closure.loader_files(listing), {closure.LOADER, Path('/usr/lib/libproc2.so.1')})
+        for invalid in ['', 'libproc2.so.1 => /usr/lib/libproc2.so.1 (0x1)', listing + 'libbroken => not found',
+                        listing + 'libbroken => relative.so (0x5)', listing + '/usr/lib/libbad.so (unknown)']:
+            with self.subTest(listing=invalid), self.assertRaises(ValueError):
+                closure.loader_files(invalid)
+
     def test_managed_suite_requires_the_exact_test_count(self) -> None:
         report = {'type': 'suite', 'event': 'ok', 'passed': 1, 'failed': 0, 'ignored': 0, 'measured': 0, 'filtered_out': 3}
         target = managed.Target.CRAWLER

@@ -63,10 +63,10 @@ def wait_empty(group: Path) -> None:
 
 
 def drain(pages: Path) -> None:
-    print('renderer events', counters(pages / 'memory.events'), flush=True)
+    print('renderer events', counters(pages / 'memory.events'), file=sys.stderr, flush=True)
     wait_empty(pages)
     for leaf in pages.glob('page-*'):
-        print('unreaped', leaf.name, counters(leaf / 'memory.events'), flush=True)
+        print('unreaped', leaf.name, counters(leaf / 'memory.events'), file=sys.stderr, flush=True)
         leaf.rmdir()
 
 

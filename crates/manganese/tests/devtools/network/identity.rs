@@ -7,7 +7,7 @@ const AGENT: &str = "Network.setUserAgentOverride";
 
 #[test]
 fn native_user_agent_policy_covers_both_override_methods_and_new_tabs() {
-    let mut client = Client::open_with(&["--no-user-agent-override".as_ref()]);
+    let mut client = Client::open_with(&["--user-agent-policy=native-only".as_ref()]);
     let initial = client.initial();
     let created = client.call("", "Target.createTarget", json!({"url":"about:blank"}));
     let other = client.attach(&created["targetId"]);

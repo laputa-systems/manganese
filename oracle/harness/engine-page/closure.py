@@ -15,13 +15,19 @@ WORKER = SCRATCH / 'engine-page/charged/release/engine-page'
 
 
 def libraries_for(executable: Path) -> set[Path]:
-    lines = subprocess.check_output([LOADER, '--list', executable], env={}, text=True, timeout=10).splitlines()
+    listing = subprocess.check_output([LOADER, '--list', executable], env={}, text=True, timeout=10)
+    return loader_files(listing)
+
+
+def loader_files(listing: str) -> set[Path]:
     result = set()
-    for line in lines:
+    for line in listing.splitlines():
         match = re.fullmatch(r'\s*(?:\S+ => )?(/\S+) \(0x[0-9a-f]+\)', line)
         if not match:
             raise ValueError(f'unrecognized loader entry {line!r}')
         result.add(Path(os.path.normpath(match[1])))
+    if LOADER not in result:
+        raise ValueError('expected the musl loader')
     return result
 
 

@@ -43,7 +43,10 @@ const ADDRESS: Argument = Argument {
     names: &["--remote-debugging-address"], value: Some("127.0.0.1"),
     description: "Use the loopback address (required if specified).",
 };
-const NATIVE_AGENT: Argument = literal(&["--no-user-agent-override"], "Refuse DevTools user-agent overrides for this browser.");
+const AGENT_POLICY: Argument = Argument {
+    names: &["--user-agent-policy"], value: Some("configurable|native-only"),
+    description: "Allow DevTools user-agent overrides (configurable, the default) or refuse them (native-only).",
+};
 const PROFILE: Argument = Argument {
     names: &["--user-data-dir"], value: Some("DIR"),
     description: "Persist localStorage only (default: memory only). Create DIR in an existing parent or use your own private 0700 directory. One browser at a time.",
@@ -73,13 +76,13 @@ impl Form {
             Command::DumpDom | Command::Screenshot => format!("{headless} {name} {}", INPUT.name()),
             Command::DevTools { port, .. } if example => format!("{headless} {name}={port}"),
             Command::DevTools { .. } => format!("{headless} {} [{}] [{}] [{}] [{}]",
-                self.action.syntax(), ADDRESS.syntax(), PROFILE.syntax(), NATIVE_AGENT.syntax(), START.syntax()),
+                self.action.syntax(), ADDRESS.syntax(), PROFILE.syntax(), AGENT_POLICY.syntax(), START.syntax()),
         }
     }
 }
 
 fn arguments() -> impl Iterator<Item = Argument> {
-    std::iter::once(HEADLESS).chain(FORMS.iter().map(|form| form.action)).chain([ADDRESS, PROFILE, NATIVE_AGENT, START, INPUT])
+    std::iter::once(HEADLESS).chain(FORMS.iter().map(|form| form.action)).chain([ADDRESS, PROFILE, AGENT_POLICY, START, INPUT])
 }
 
 pub fn help() -> String {
@@ -128,14 +131,14 @@ fn split_option(arg: &OsStr) -> Option<(&str, Option<&OsStr>)> {
 }
 
 fn is_debugger(name: &str) -> bool {
-    [PORT, ADDRESS, PROFILE, NATIVE_AGENT].iter().any(|flag| flag.matches(name.as_ref()))
+    [PORT, ADDRESS, PROFILE, AGENT_POLICY].iter().any(|flag| flag.matches(name.as_ref()))
 }
 
 fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String> {
     let mut port = None;
     let mut address = None;
     let mut profile = None;
-    let mut user_agent = UserAgentPolicy::Configurable;
+    let mut user_agent = None;
     while let Some(arg) = args.next() {
         if START.matches(arg) || arg == "--" {
             if arg == "--" && args.as_slice().first().is_some_and(|s| START.matches(s)) {
@@ -162,9 +165,13 @@ fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String>
                 if ADDRESS.value != text.to_str() { return Err(format!("expected {}, got {text:?}", ADDRESS.syntax())); }
                 address = Some(text);
             }
-            key if NATIVE_AGENT.matches(key.as_ref()) && user_agent == UserAgentPolicy::Configurable => {
-                if raw.is_some() { return Err(format!("unexpected value for {key}")); }
-                user_agent = UserAgentPolicy::NativeOnly;
+            key if AGENT_POLICY.matches(key.as_ref()) && user_agent.is_none() => {
+                let text = value()?;
+                user_agent = Some(match text.to_str() {
+                    Some("configurable") => UserAgentPolicy::Configurable,
+                    Some("native-only") => UserAgentPolicy::NativeOnly,
+                    _ => return Err(format!("expected {}, got {text:?}", AGENT_POLICY.syntax())),
+                });
             }
             key if PROFILE.matches(key.as_ref()) && profile.is_none() => {
                 let directory = value()?;
@@ -177,7 +184,8 @@ fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String>
             _ => return Err(format!("unexpected argument {arg:?}")),
         }
     }
-    port.map(|port| Command::DevTools { port, profile, user_agent }).ok_or_else(|| format!("missing {}", PORT.name()))
+    let port = port.ok_or_else(|| format!("missing {}", PORT.name()))?;
+    Ok(Command::DevTools { port, profile, user_agent: user_agent.unwrap_or(UserAgentPolicy::Configurable) })
 }
 
 pub fn parse(args: &[OsString]) -> Result<Command, String> {
@@ -220,11 +228,14 @@ mod tests {
             assert_eq!(check(&format!("--headless {option} --remote-debugging-port 9")),
                 Ok(Command::DevTools { port: 9, profile: Some("profile".into()), user_agent: UserAgentPolicy::Configurable }));
         }
-        assert_eq!(check("--headless --no-user-agent-override --remote-debugging-port=9"),
+        assert_eq!(check("--headless --user-agent-policy configurable --remote-debugging-port=9"),
+            Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::Configurable }));
+        assert_eq!(check("--headless --user-agent-policy=native-only --remote-debugging-port=9"),
             Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::NativeOnly }));
         for flags in [
-            "--no-user-agent-override", "--remote-debugging-port 9 --no-user-agent-override=0",
-            "--no-user-agent-override --remote-debugging-port 9 --no-user-agent-override",
+            "--user-agent-policy=native-only", "--remote-debugging-port 9 --user-agent-policy=0",
+            "--remote-debugging-port 9 --user-agent-policy",
+            "--user-agent-policy=configurable --remote-debugging-port 9 --user-agent-policy=native-only",
             "--remote-debugging-port", "--remote-debugging-port=", "--remote-debugging-port=-1",
             "--remote-debugging-port=65536", "--remote-debugging-port=+2",
             "--remote-debugging-address=0.0.0.0 --remote-debugging-port=3",

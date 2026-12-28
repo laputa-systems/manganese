@@ -14,7 +14,7 @@
 +            format!("--user-data-dir={}", profile_dir.display()),
 +        ];
 +        if identity_mode == crate::BrowserIdentityMode::BrowserNative {
-+            args.push("--no-user-agent-override".to_owned());
++            args.push("--user-agent-policy=native-only".to_owned());
 +        }
 +        args.push("about:blank".to_owned());
 +        return args;

@@ -168,7 +168,8 @@ from the first document-start script. Its platform is `Linux x86_64`
 and its preferred languages are `en-US` and `en`.
 
 To keep the browser's own identity across sessions, start DevTools
-with `--no-user-agent-override`. The browser rejects user-agent
+with `--user-agent-policy=native-only` instead of the default
+`--user-agent-policy=configurable`. The browser rejects user-agent
 overrides with CDP error `-32000` for the life of that process,
 including on newly attached targets. A new connection cannot remove
 the policy. Device metrics remain configurable.
