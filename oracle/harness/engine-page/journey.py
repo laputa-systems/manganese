@@ -3,7 +3,7 @@
 import argparse
 import base64
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from enum import StrEnum
 import hashlib
 import json
@@ -68,6 +68,7 @@ class Case(StrEnum):
     HANDLE_BUDGET = 'handle-budget'
     ISOLATED_WORLD = 'isolated-world'
     OBJECT_HANDLES = 'object-handles'
+    EXTENSION_INSTALL = 'extension-install'
     EXTENSION_LABELS = 'extension-labels'
     EXTENSION_RUNTIME = 'extension-runtime'
     EXTENSION_BUDGET = 'extension-budget'
@@ -3870,6 +3871,7 @@ def connected(browser: Path, profile: Path | None = None, *, extensions: tuple[P
 
 CONTROL_CASES = {
     Case.ISOLATED_WORLD: isolated_world,
+    Case.EXTENSION_INSTALL: lambda client: extension_install(client),
     Case.EXTENSION_LABELS: lambda client: extension_labels(client),
     Case.EXTENSION_RUNTIME: lambda client: extension_runtime(client),
     Case.OBJECT_HANDLES: object_handles,
@@ -4122,6 +4124,50 @@ def check_extensions(client: capture.Cdp, expected: dict[Path, str]) -> None:
         raise ValueError(f'wrong unpacked extension inventory: {observed!r}')
 
 
+def extension_install(browser: Path | capture.Cdp) -> None:
+    script = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start', 'js': ['labels.js']}
+    manifest = {'manifest_version': 3, 'name': 'Order labels', 'version': '1', 'content_scripts': [script]}
+    source = """document.addEventListener('labels', () => {
+        document.title += '|' + chrome.runtime.id;
+    });"""
+    html = b"""<!doctype html><link rel=icon href=data:,><title>Order</title>
+        <script>document.dispatchEvent(new Event('labels'))</script>"""
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', html)}) as (url, requests, _, _):
+        profile = Path(directory).resolve()
+        root = profile / 'extension'
+        root.mkdir()
+        (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        path = root / 'labels.js'
+        path.write_text(source, encoding='utf-8')
+        identifier = extension_path_id(root)
+        session = connected(browser, profile) if isinstance(browser, Path) else nullcontext(browser)
+        with session as client, capture.visit(client, url) as page:
+            check_extensions(client, {})
+            if text(client, page, 'document.title') != 'Order':
+                raise ValueError('profile content script ran before activation')
+            if isinstance(browser, Path):
+                for invalid in (profile, profile / 'other', profile / 'other' / '..' / 'extension'):
+                    try:
+                        client.send('Extensions.loadUnpacked', {'path': str(invalid)})
+                    except CdpError:
+                        continue
+                    raise ValueError('accepted a directory outside the launch inventory')
+                check_extensions(client, {})
+                path.write_text("document.title = 'replaced'", encoding='utf-8')
+            for _ in range(2):
+                reply = client.send('Extensions.loadUnpacked', {'path': str(root)})
+                if reply.get('id') != identifier:
+                    raise ValueError(f'wrong activated extension ID: {reply!r}')
+                check_extensions(client, {root: 'Order labels'})
+            if text(client, page, "document.dispatchEvent(new Event('labels')); document.title") != 'Order':
+                raise ValueError('activation injected into the current document')
+            with capture.visit(client, url) as fresh:
+                if text(client, fresh, 'document.title') != f'Order|{identifier}':
+                    raise ValueError('new document missed its content script or received it twice')
+            expect_paths(requests, '/menu', '/menu')
+            print('CDP extension activation, stable inventory and one injection on the next document', flush=True)
+
+
 def extension_budget(browser: Path) -> None:
     match = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start'}
     script = {**match, 'js': ['start.js']}
@@ -4303,6 +4349,9 @@ def extension_labels(browser: Path | capture.Cdp) -> None:
 
 
 def run(browser: Path, case: Case) -> None:
+    if case is Case.EXTENSION_INSTALL:
+        extension_install(browser)
+        return
     if case is Case.EXTENSION_RUNTIME:
         extension_runtime(browser)
         return

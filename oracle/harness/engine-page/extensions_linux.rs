@@ -22,6 +22,7 @@ fn extension_id(path: &str) -> String {
 }
 
 pub(crate) struct Injection {
+    pub(crate) id: String,
     groups: Vec<ContentScript>,
     runtime: Option<String>,
 }
@@ -159,13 +160,28 @@ fn version(value: &str) -> bool {
     nonzero
 }
 
-pub(crate) fn load(paths: Option<&str>) -> io::Result<Loaded> {
+pub(crate) fn load(paths: Option<&str>, profile: Option<&std::path::Path>) -> io::Result<Loaded> {
+    if let Some(paths) = paths {
+        return read_extensions(paths.split(','), true);
+    }
+    // The appliance places its CDP install under the profile before launch.
+    // Never interpret a CDP path as a request for browser filesystem access.
+    if let Some(profile) = profile {
+        let path = profile.join("extension");
+        if path.try_exists()? {
+            return read_extensions(std::iter::once(path.to_str().ok_or_else(invalid)?), false);
+        }
+    }
+    Ok(Loaded { inventory: Vec::new(), scripts: Vec::new() })
+}
+
+fn read_extensions<'a>(paths: impl Iterator<Item = &'a str>, enabled: bool) -> io::Result<Loaded> {
     let mut inventory = Vec::new();
     let mut scripts = Vec::new();
     let mut remaining = MAX_SCRIPT;
     let mut count = MAX_PRELOADS;
     let mut roots = std::collections::HashSet::new();
-    for (index, path) in paths.into_iter().flat_map(|s| s.split(',')).enumerate() {
+    for (index, path) in paths.enumerate() {
         let slot = WorldSlot::new(u8::try_from(index + 1).map_err(|_| invalid())?).map_err(|_| invalid())?;
         if std::fs::canonicalize(path)?.as_os_str() != path { return Err(invalid()); }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -208,9 +224,9 @@ pub(crate) fn load(paths: Option<&str>) -> io::Result<Loaded> {
         } else {
             None
         };
-        scripts.push(Injection { groups, runtime });
+        scripts.push(Injection { id: id.clone(), groups, runtime });
         inventory.push(ExtensionInfo {
-            id, path: path.to_owned(), name: name.ok_or_else(invalid)?,
+            id, enabled, path: path.to_owned(), name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
     }
@@ -230,6 +246,7 @@ mod tests {
             world,
         };
         let injection = Injection {
+            id: "orders".into(),
             groups: vec![group(None, "ordinary"), group(world, "1"), group(world, "2")],
             runtime: Some("init".into()),
         };

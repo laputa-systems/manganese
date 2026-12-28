@@ -1,0 +1,84 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -217,4 +217,5 @@
+ /// One unpacked extension accepted by the browser at launch.
+ pub struct ExtensionInfo {
++    pub enabled: bool,
+     pub id: String,
+     pub name: String,
+@@ -264,5 +265,5 @@
+     }
+
+-    /// Publish the browser's immutable unpacked extension list.
++    /// Publish the browser's fixed set of unpacked extensions. CDP may enable a staged entry.
+     pub fn with_extensions(mut self, extensions: Vec<ExtensionInfo>) -> Self {
+         self.extensions = extensions;
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -312,4 +312,11 @@
+
+ impl NavigationCommand {
++    /// Snapshot the browser's active extension IDs for this document.
++    pub fn enabled_extensions(&self) -> io::Result<Vec<String>> {
++        let registry = self.registry.upgrade().ok_or(io::ErrorKind::ConnectionAborted)?;
++        let targets = registry.lock().expect("the target registry is not poisoned");
++        Ok(targets.extensions.iter().filter(|info| info.enabled).map(|info| info.id.clone()).collect())
++    }
++
+     /// A page-initiated navigation must use the current entry's authority.
+     /// A changed entry invalidates the command even on the same target.
+--- a/crates/devtools-endpoint/src/cdp.rs
++++ b/crates/devtools-endpoint/src/cdp.rs
+@@ -877,7 +877,17 @@
+         }
+         "Runtime.runIfWaitingForDebugger" => Reply { call_id: Some(call_id), body: Ok("{}".to_owned()) },
++        "Extensions.loadUnpacked" if current_target.is_none() => with_params(call_id, params, &[
++            Field { name: "path", kind: FieldKind::String, optional: false },
++        ], |values| {
++            use crate::json::{Json, pretty};
++            let path = string_field(values, 0).ok_or_else(|| (-32602, "Missing path".to_owned()))?;
++            let info = registry.extensions.iter_mut().find(|info| info.path == path)
++                .ok_or_else(|| (-32000, "Extension directory unavailable".to_owned()))?;
++            info.enabled = true;
++            Ok(pretty(&Json::dict([("id", Json::str(&info.id))])))
++        }),
+         "Extensions.getExtensions" if current_target.is_none() => with_params(call_id, params, &[], |_| {
+             use crate::json::{Json, pretty};
+-            let items = registry.extensions.iter().map(|info| Json::dict([
++            let items = registry.extensions.iter().filter(|info| info.enabled).map(|info| Json::dict([
+                 ("id", Json::str(&info.id)), ("name", Json::str(&info.name)),
+                 ("path", Json::str(&info.path)), ("version", Json::str(&info.version)),
+--- a/crates/devtools-endpoint/method-inventory.tsv
++++ b/crates/devtools-endpoint/method-inventory.tsv
+@@ -38,5 +38,5 @@
+ Emulation.setUserAgentOverride	native	docs/native-cdp.tsv
+ Extensions.getExtensions	native	trace
+-Extensions.loadUnpacked	pending	trace	Unpacked extension loading has no handler
++Extensions.loadUnpacked	native	trace
+ Extensions.triggerAction	pending	trace	Extension action dispatch has no handler
+ Fetch.continueRequest	native	harness:http-auth/witness.py
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -31,5 +31,5 @@
+     let output = match command {
+         Command::DevTools { display, port, profile, user_agent, extensions } => {
+-            let loaded = extensions::load(extensions.as_deref())?;
++            let loaded = extensions::load(extensions.as_deref(), profile.as_deref())?;
+             return devtools::serve(display, port, profile.as_deref(), user_agent, loaded);
+         }
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -386,6 +386,11 @@
+             target.referrer = source.as_ref().map(|_| nav.referer(&document, &load.url));
+             observation = Some(nav);
+-            for injection in &self.extensions {
+-                injection.append(&load.url, &mut scripts);
++            if !self.extensions.is_empty() {
++                let active = command.enabled_extensions().map_err(|_| NavigationFailure::Stopped)?;
++                for injection in &self.extensions {
++                    if active.contains(&injection.id) {
++                        injection.append(&load.url, &mut scripts);
++                    }
++                }
+             }
+             let url = load.url.as_str().to_owned();

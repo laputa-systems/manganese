@@ -1342,6 +1342,20 @@ script groups must see the same runtime, even after a script edits
 its manifest copy. The page cannot read the isolated ID. Direct
 Ladybird uses `moz-extension:` URLs and its own ID format.
 
+### Staged activation over CDP
+
+The appliance stages an unpacked directory named `extension` under
+an explicit `--user-data-dir`. When no package list is supplied at
+launch, the browser reads this directory at startup if it exists.
+It remains disabled until the browser session calls
+`Extensions.loadUnpacked` with that exact canonical path. A command
+can also identify an already enabled package from the launch list.
+The command cannot open another path, replace the snapshot or
+inject a second copy. Subsequent matching documents see the change.
+Use `--case extension-install` for the Hydrogen comparison, the
+inventory before and after activation and repeated loads. Manganese
+also checks refusal of arbitrary and aliased paths.
+
 ### Live objects in the main world
 
 [`Runtime.evaluate` and `Runtime.callFunctionOn`](handles.rs) can
@@ -2222,8 +2236,8 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,291,344 byte static PIE,
-SHA-256 `803789db4cc8faeb67ce86b3b98e93043a0e47d6614bcc217c9d6749c948252f`.
+On 2026-12-28 the browser linked a 166,310,392 byte static PIE,
+SHA-256 `f73a5c57b0adc9360ae47abf7141ca41a8376420034ad4ee2fbddbe34cb78cbe`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/bc8a9c0d8f92c13766a714874c1f78adfb6e126b/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
@@ -2231,7 +2245,7 @@ Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 63 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 64 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2241,10 +2255,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 102,064 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,658,816 bytes charged and the whole trial at
-  161,574,912. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,646,528 renderer bytes.
+  page used 102,092 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,834,944 bytes charged and the whole trial at
+  160,935,936. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,974,208 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2263,7 +2277,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,632 KiB under
+  page or network worker. Network virtual size was 134,644 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
