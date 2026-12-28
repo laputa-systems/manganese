@@ -20,6 +20,8 @@ unsafe extern "C" {
     unsafe fn lb_inspect(page: *mut c_void, source: *const u8, length: usize,
         context: *mut c_void, emit: Emit) -> c_int;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_inspect_dedicated(source: *const u8, length: usize, context: *mut c_void, emit: Emit) -> c_int;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_await(page: *mut c_void, id: u64, source: *const u8, length: usize,
         context: *mut c_void, emit: Emit) -> c_int;
     #[cfg(feature = "embedded")]
@@ -29,6 +31,8 @@ unsafe extern "C" {
 }
 
 pub(super) enum Inspection<'a> {
+    #[cfg(feature = "embedded")]
+    Dedicated(&'a str),
     Immediate { source: &'a str, by_value: bool },
     #[cfg(feature = "embedded")]
     Await(&'a str),
@@ -90,7 +94,17 @@ impl Host {
         Ok((FromPage::EvaluationCanceled { id }, None))
     }
 
+    #[cfg(feature = "embedded")]
+    pub(crate) fn inspect_worker(id: NonZeroU64, bytes: &[u8]) -> Result<Reply, Failure> {
+        let source = Self::script_source(bytes)?;
+        Self::read_value(std::ptr::null_mut(), id, Inspection::Dedicated(&source))
+    }
+
     pub(super) fn inspect(&mut self, id: NonZeroU64, operation: Inspection<'_>) -> Result<Reply, Failure> {
+        Self::read_value(self.page, id, operation)
+    }
+
+    fn read_value(page: *mut c_void, id: NonZeroU64, operation: Inspection<'_>) -> Result<Reply, Failure> {
         let mut output = Output::Empty;
         let context = std::ptr::from_mut(&mut output).cast();
         let by_value = !matches!(operation, Inspection::Immediate { by_value: false, .. });
@@ -99,13 +113,15 @@ impl Host {
         // A pending evaluation retains a JS root, never the source or sink.
         let status = unsafe {
             match operation {
+                #[cfg(feature = "embedded")]
+                Inspection::Dedicated(source) => lb_inspect_dedicated(source.as_ptr(), source.len(), context, receive),
                 Inspection::Immediate { source, .. } =>
-                    lb_inspect(self.page, source.as_ptr(), source.len(), context, receive),
+                    lb_inspect(page, source.as_ptr(), source.len(), context, receive),
                 #[cfg(feature = "embedded")]
                 Inspection::Await(source) =>
-                    lb_await(self.page, id.get(), source.as_ptr(), source.len(), context, receive),
+                    lb_await(page, id.get(), source.as_ptr(), source.len(), context, receive),
                 #[cfg(feature = "embedded")]
-                Inspection::Poll(evaluation) => lb_poll_awaited(self.page, evaluation.get(), context, receive),
+                Inspection::Poll(evaluation) => lb_poll_awaited(page, evaluation.get(), context, receive),
             }
         };
         let unsupported = || {

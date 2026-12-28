@@ -10,6 +10,9 @@ use crate::{child, packet};
 #[path = "live.rs"]
 mod live;
 #[cfg(feature = "embedded")]
+#[path = "dedicated.rs"]
+pub(crate) mod dedicated;
+#[cfg(feature = "embedded")]
 #[path = "page_entropy.rs"]
 mod page_entropy;
 #[cfg(all(test, feature = "embedded"))]
@@ -72,12 +75,12 @@ impl ResourceExit {
 }
 
 #[cfg(feature = "embedded")]
-pub(crate) fn embedded() -> std::process::ExitCode {
+pub(crate) fn embedded(entry: fn() -> io::Result<()>) -> std::process::ExitCode {
     if let Err(error) = page_entropy::seed() {
         eprintln!("could not seed the page generator: {error}");
         return std::process::ExitCode::from(ResourceExit::SeedFailure as u8);
     }
-    match run() {
+    match entry() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => std::process::ExitCode::FAILURE,
     }
@@ -102,12 +105,7 @@ extern "C" fn manganese_page_out_of_stack() -> ! {
     ResourceExit::RenderStack.terminate()
 }
 
-pub(crate) fn run() -> io::Result<()> {
-    let socket = child::channel()?;
-    #[cfg(feature = "embedded")]
-    rustix::thread::disable_transparent_huge_pages(true)?;
-    #[cfg(feature = "live")]
-    let host = live::Host::initialize()?;
+fn restrict() -> io::Result<()> {
     let bytes = web_protocol::MAX_DOM.max(4 * web_protocol::MAX_PIXELS);
     #[cfg(not(feature = "charged"))]
     child::restrict(sandbox::page_filter(), 12, bytes as u64)?;
@@ -116,6 +114,16 @@ pub(crate) fn run() -> io::Result<()> {
     if !matches!(std::fs::File::open("/"), Err(e) if e.raw_os_error() == Some(libc::EPERM)) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    Ok(())
+}
+
+pub(crate) fn run() -> io::Result<()> {
+    let socket = child::channel()?;
+    #[cfg(feature = "embedded")]
+    rustix::thread::disable_transparent_huge_pages(true)?;
+    #[cfg(feature = "live")]
+    let host = live::Host::initialize()?;
+    restrict()?;
     #[cfg(feature = "requests")]
     let mut host = host;
     #[cfg(feature = "requests")]

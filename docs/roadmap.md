@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  164,006,392 byte file with embedded fonts. All 43 browser journeys,
+  164,094,000 byte file with embedded fonts. All 46 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,313,600 charged
-  bytes and at 121,929,728 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,560,512 charged
+  bytes and at 124,018,688 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `4ca09c41`. The
+  the protocol and facade from Vanadium `06ef4a59`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -174,7 +174,7 @@ This is the single plan for this repository: all current and future work, and th
   still cross C++. Both traversals passed the same refusal and
   collection checks.
   In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
-  all 27 patches applied cleanly at the pin and 23 at Ladybird
+  all 31 patches applied cleanly at the pin and 27 at Ladybird
   `495196aa`, up from 15 of the first 18. Font serialization,
   render scheduling, token cleanup and column layout changed. Keep
   the current pin. The [shell loader](../oracle/harness/engine-js/README.md#text-modules)
@@ -281,8 +281,9 @@ This is the single plan for this repository: all current and future work, and th
 - **P1 Shadowdriver render pool.** The pinned Rust SDK at `401a3c99`
   also asks each page session to auto-attach to related targets.
   Match Hydrogen for direct and flattened sessions. Neither a sibling
-  page nor browser UI belongs to this subscription. No worker targets
-  are available yet. The browser session still requires flattened
+  page nor browser UI belongs to this subscription. The static
+  experiment can now [pause a dedicated worker](../oracle/harness/engine-page/README.md#dedicated-workers)
+  at startup and inspect its own execution context. The browser session still requires flattened
   delivery and refuses debugger suspension. Run the endpoint tests
   with `make native-test`. The static experiment passed live
   emulation and all four concurrent captures through the real SDK,
@@ -290,7 +291,7 @@ This is the single plan for this repository: all current and future work, and th
   wait across a timer, a request or collection without blocking
   another client command. Detach frees the waiting slots.
   The [managed SDK tests](../oracle/harness/engine-page/README.md#managed-sdk-tests)
-  at `401a3c99` passed 16 of 23 on the static browser and 19 on
+  at `401a3c99` passed 17 of 23 on the static browser and 19 on
   Hydrogen r2. Both tab tests and persistent process reconnect passed.
   The crawler now keeps independent blank tabs across
   [fragment navigation](../oracle/harness/engine-page/README.md#same-document-history).
@@ -307,12 +308,15 @@ This is the single plan for this repository: all current and future work, and th
   The browser refuses off-origin parser images even if the client
   continues or supplies a response. The SDK now observes readiness
   across fetch, XHR, timers, custom elements and a socket request.
-  Hydrogen and the direct host both ran a dedicated worker with
-  queued messages, a timer, self-close and restart. Both also got
-  a service worker reply through a transferred port. The embedded
-  page missed both. Start with a dedicated worker under the page
-  memory and syscall limits. Full history across documents, worker
-  targets and the explicit HTTP prefix test remain open.
+  Hydrogen, the direct host and the embedded browser all ran
+  a dedicated worker with queued messages, a timer, self-close and
+  restart. The embedded worker runs in its own process under the
+  page memory and syscall limits. The SDK's frame and worker target
+  test passes. Both controls got a service worker reply through a
+  transferred port. The embedded browser supports one such port
+  on a dedicated worker. Next check worker fetches and service
+  worker registration for the explicit HTTP prefix test.
+  Full history across documents remains open.
   The test launch adapter is private. Keep the full native backend open.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
@@ -1385,7 +1389,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 438 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 3,653,823 bytes of text. It dominates the
+The last row accounts for 3,657,215 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

@@ -201,6 +201,64 @@ def switch_origin(pages: Path, host: Path) -> None:
     print('two origin switches, renderers reaped before late replies, sibling and storage intact', flush=True)
 
 
+def dedicated_lifetime(pages: Path, host: Path) -> None:
+    assets = {'/alive.js': ('application/javascript', b"onmessage = e => postMessage(e.data + 1);")}
+    with journey.connected(host) as client, journey.application('late', assets=assets) as app:
+        menu, requests, release, delivered = app
+        initial, = pages.glob('page-*')
+        blank = inspect(initial)
+        with journey.capture.visit(client, menu) as page:
+            stable = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
+            if len(stable) != 2 or stable.get(initial) != blank:
+                raise ValueError('expected the original blank tab and one loaded page')
+            journey.text(client, page, "window.agent = new Worker('/next'); 'pending'")
+            journey.expect_paths(requests, '/menu', '/next')
+
+            def replace() -> int:
+                started = client.evaluate(page, """
+                    agent.terminate();
+                    window.agent = new Worker('/alive.js');
+                    new Promise(resolve => {
+                        agent.onmessage = e => resolve(e.data);
+                        agent.onerror = () => resolve('failed');
+                        agent.postMessage(42);
+                    })
+                """, timeout=6)
+                if started != 43:
+                    raise ValueError(f'could not replace dedicated worker: {started}')
+                expect_request(requests, '/alive.js')
+                live = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
+                if not stable.items() <= live.items():
+                    raise ValueError('worker startup replaced a page process')
+                worker, = live.keys() - stable.keys()
+                pid = live[worker]
+                args = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
+                if args[1:] != [b'--dedicated', b'']:
+                    raise ValueError('expected the dedicated worker role in its own renderer group')
+                return pid
+
+            first = replace()
+            release.set()
+            if not delivered.wait(timeout=5):
+                raise TimeoutError('no late script response')
+            if client.send('Network.getCookies', {'urls': [menu]}, session=page).get('cookies') != []:
+                raise ValueError('canceled worker script set a cookie')
+            second = replace()
+            if (Path('/proc') / str(first)).exists():
+                raise ValueError('terminated worker process survived replacement')
+        # Target.detachedFromTarget precedes the browser's asynchronous tab teardown.
+        deadline = time.monotonic() + 2
+        while (Path('/proc') / str(second)).exists() or set(pages.glob('page-*')) != {initial}:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('page closure left a worker or renderer group')
+            time.sleep(.01)
+        if inspect(initial) != blank:
+            raise ValueError('page closure disturbed the initial tab')
+    if list(pages.glob('page-*')) or counters(pages / 'memory.events')['max']:
+        raise ValueError('dedicated worker trial left renderer groups or reached a limit')
+    print('dedicated worker charged separately, blocked startup canceled, replacement and tab closure reaped', flush=True)
+
+
 def initial_session(client: journey.capture.Cdp) -> str:
     targets = client.send('Target.getTargets').get('targetInfos')
     if (not isinstance(targets, list) or len(targets) != 1 or not isinstance(targets[0], dict)
@@ -442,6 +500,7 @@ def main() -> None:
         if static:
             switch_origin(pages, host)
             sample_hosts(pages, host)
+            dedicated_lifetime(pages, host)
         admission(pages, host, args.linkage)
         pressure(pages, host)
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)

@@ -21,6 +21,8 @@ mod viewport;
 #[cfg(feature = "requests")]
 #[path = "requests.rs"]
 mod requests;
+#[cfg(feature = "embedded")]
+pub(super) use requests::set_identity;
 
 #[cfg(feature = "embedded")]
 #[path = "socket-page.rs"]
@@ -63,7 +65,10 @@ pub(super) struct Host {
 impl Drop for Host {
     fn drop(&mut self) {
         #[cfg(feature = "embedded")]
-        socket::release();
+        {
+            super::dedicated::release();
+            socket::release();
+        }
         // SAFETY: the initial thread owns the sole handle until drop. The
         // facade accepts null if opening the document failed or was skipped.
         unsafe { lb_close(self.page) }
@@ -77,7 +82,10 @@ impl Host {
         #[cfg(feature = "local-page")]
         services::install()?;
         #[cfg(feature = "embedded")]
-        socket::install();
+        {
+            socket::install();
+            super::dedicated::install();
+        }
         Ok(Self {
             page: std::ptr::null_mut(),
             #[cfg(feature = "requests")]

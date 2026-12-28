@@ -1,0 +1,427 @@
+//! Flattened page-to-worker sessions. A worker is discoverable, but never a window or a navigation target.
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
+
+use smol::channel::{self, Receiver, Sender};
+use smol::stream::Stream;
+
+use crate::cdp::{self, SessionControl};
+use crate::dispatchable::Dispatchable;
+use crate::endpoint::{RendererCommand, RendererRequest};
+use crate::json_parser::to_cbor;
+use crate::registry::UniqueContextId;
+
+use super::{Handler, Session, SessionSink};
+
+fn quoted(text: &str) -> String {
+    let mut output = String::new();
+    crate::json::protocol_string(text, &mut output);
+    output
+}
+
+struct Client {
+    parent_id: Option<String>,
+    sink: Arc<SessionSink>,
+    hold: Option<Sender<()>>,
+    runtime: bool,
+}
+
+impl Client {
+    fn active(&self) -> bool { self.sink.is_active() }
+
+    fn belongs_to(&self, connection: &SessionSink, id: &str) -> bool {
+        self.active() && self.sink.session_id() == Some(id) && Arc::ptr_eq(&self.sink.queue, &connection.queue)
+    }
+
+    fn parent(&self, message: &str) {
+        if self.sink.parent_closed.as_ref().is_some_and(|parent| !parent.is_closed()) {
+            self.sink.queue.push_event(message.as_bytes(), self.parent_id.as_deref(), None);
+        }
+    }
+
+    fn detach(self, target: &str) {
+        if !self.sink.detach() { return; }
+        let session = quoted(self.sink.session_id().expect("worker attachment has an id"));
+        self.parent(&format!(r#"{{"method":"Target.detachedFromTarget","params":{{"sessionId":{session},"targetId":{}}}}}"#, quoted(target)));
+    }
+}
+
+pub(crate) struct Target {
+    pub(crate) id: String,
+    frame: String,
+    url: String,
+    name: String,
+    unique: UniqueContextId,
+    clients: Vec<Client>,
+    commands: Sender<RendererCommand>,
+    ready: bool,
+}
+
+impl Target {
+    pub(crate) fn info(&self, context: &str) -> String {
+        let parent = quoted(&self.frame);
+        format!(r#"{{"targetId":{},"type":"worker","title":{},"url":{},"attached":{},"parentId":{parent},"canAccessOpener":false,"parentFrameId":{parent},"browserContextId":{}}}"#,
+            quoted(&self.id), quoted(&self.name), quoted(&self.url), self.clients.iter().any(Client::active), quoted(context))
+    }
+
+    pub(crate) fn event(&self, method: &str, context: &str) -> String {
+        format!(r#"{{"method":"{method}","params":{{"targetInfo":{}}}}}"#, self.info(context))
+    }
+
+    fn context(&self) -> String {
+        format!(r#"{{"method":"Runtime.executionContextCreated","params":{{"context":{{"id":1,"origin":{},"name":{},"uniqueId":"{}"}}}}}}"#,
+            quoted(&self.url), quoted(&self.name), self.unique)
+    }
+
+    fn attach(&mut self, host: &Handler, root: &SessionSink, context: &str, id: String, pause: bool) -> Option<Hold> {
+        self.clients.retain(Client::active);
+        let (hold, resume) = if pause {
+            let (sender, receiver) = channel::bounded(1);
+            (Some(sender), Some((receiver, root.closed())))
+        } else {
+            (None, None)
+        };
+        let sink = host.child_session(root, id.clone(), None);
+        self.clients.push(Client {
+            parent_id: root.session_id().map(str::to_owned), sink, hold, runtime: false,
+        });
+        let event = format!(r#"{{"method":"Target.attachedToTarget","params":{{"sessionId":{},"targetInfo":{},"waitingForDebugger":{pause}}}}}"#,
+            quoted(&id), self.info(context));
+        root.push(event.as_bytes());
+        resume
+    }
+
+    fn detach(&mut self, root: &SessionSink, id: Option<&str>) -> bool {
+        let Some(index) = self.clients.iter().position(|client| match id {
+            Some(id) => client.belongs_to(root, id),
+            None => client.parent_id.as_deref() == root.session_id() && Arc::ptr_eq(&client.sink.queue, &root.queue),
+        }) else { return false; };
+        self.clients.swap_remove(index).detach(&self.id);
+        true
+    }
+}
+
+type Hold = (Receiver<()>, Receiver<()>);
+
+/// Observing the worker through this handle cannot keep its owner alive.
+pub struct Registration {
+    host: Weak<Handler>,
+    id: String,
+    unique: UniqueContextId,
+    holds: Vec<Hold>,
+    commands: Pin<Box<Receiver<RendererCommand>>>,
+}
+
+impl Registration {
+    /// Stable identifier for this process's sole execution context.
+    pub fn unique(&self) -> UniqueContextId { self.unique }
+
+    /// Resume when each initially paused attachment has continued or disconnected.
+    pub async fn resume(&mut self) {
+        for (resume, closed) in self.holds.drain(..) {
+            let _ = smol::future::or(resume.recv(), closed.recv()).await;
+        }
+    }
+
+    /// Publish the realm only after the process has acknowledged startup.
+    pub fn ready(&self) {
+        let Some(host) = self.host.upgrade() else { return; };
+        let mut registry = host.registry();
+        let Some(target) = registry.workers.iter_mut().find(|t| t.id == self.id) else { return; };
+        target.ready = true;
+        let context = target.context();
+        for client in &target.clients {
+            if client.active() && client.runtime { client.sink.push(context.as_bytes()); }
+        }
+    }
+
+    /// Wait for an inspector command scoped to this worker.
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<RendererCommand>> {
+        self.commands.as_mut().poll_next(cx)
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let Some(host) = self.host.upgrade() else { return; };
+        let mut registry = host.registry();
+        if let Some(index) = registry.workers.iter().position(|target| target.id == self.id) {
+            let target = registry.workers.swap_remove(index);
+            for client in target.clients { client.detach(&target.id); }
+            registry.publish_destroyed(&target.id);
+        }
+    }
+}
+
+impl Handler {
+    pub(crate) fn register_worker(self: &Arc<Self>, frame: String, url: String, name: String) -> io::Result<Registration> {
+        let subscriptions = self.auto.lock().expect("auto attachment registry is not poisoned");
+        let parents: Vec<_> = subscriptions.iter().filter_map(|subscription| {
+            if !subscription.flattened || !subscription.filter.allows("worker")
+                || !matches!(&subscription.scope, Session::Page(owner) if owner == &frame)
+            {
+                return None;
+            }
+            Some((subscription.root.upgrade()?, subscription.wait))
+        }).collect();
+        let mut registry = self.registry();
+        if registry.get(&frame).is_none() || registry.workers.iter().any(|target| target.frame == frame) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let id = registry.session_id();
+        let (commands, receiver) = channel::bounded(16);
+        let mut target = Target { id: id.clone(), frame, url, name, unique: UniqueContextId::random(),
+            clients: Vec::new(), commands, ready: false };
+        registry.publish_worker_created(&target);
+        let mut holds = Vec::new();
+        for (parent, wait) in &parents {
+            if !parent.is_active() { continue; }
+            let session = registry.session_id();
+            if let Some(hold) = target.attach(self, parent, registry.context_id(), session, *wait) { holds.push(hold); }
+        }
+        let unique = target.unique;
+        if !target.clients.is_empty() { registry.publish_worker_changed(&target); }
+        registry.workers.push(target);
+        Ok(Registration { host: Arc::downgrade(self), id, unique, holds, commands: Box::pin(receiver) })
+    }
+
+    pub(super) fn update_worker_attachments(&self, scope: &Session, root: &SessionSink, request: &cdp::AutoAttachRequest) {
+        let Session::Page(frame) = scope else { return; };
+        let mut registry = self.registry();
+        let Some(index) = registry.workers.iter().position(|target| &target.frame == frame) else { return; };
+        if !request.enabled || !request.flattened || !request.filter.allows("worker") {
+            if !registry.workers[index].detach(root, None) { return; }
+        } else {
+            if registry.workers[index].clients.iter().any(|client| client.active()
+                && client.parent_id.as_deref() == root.session_id() && Arc::ptr_eq(&client.sink.queue, &root.queue))
+            {
+                return;
+            }
+            let session = registry.session_id();
+            let context = registry.context_id().to_owned();
+            registry.workers[index].attach(self, root, &context, session, false);
+        }
+        registry.publish_worker_changed(&registry.workers[index]);
+    }
+
+    pub(crate) fn detach_worker(&self, root: &SessionSink, id: &str) -> bool {
+        let mut registry = self.registry();
+        let Some(index) = registry.workers.iter_mut().position(|target| target.detach(root, Some(id))) else { return false; };
+        registry.publish_worker_changed(&registry.workers[index]);
+        true
+    }
+
+    pub(crate) fn worker_command(&self, root: &SessionSink, session: &str, message: &[u8]) -> Option<Vec<u8>> {
+        let mut registry = self.registry();
+        let (target, index) = registry.workers.iter_mut().find_map(|target| {
+            let index = target.clients.iter().position(|client| client.belongs_to(root, session))?;
+            Some((target, index))
+        })?;
+        let cbor = to_cbor(message).ok()?;
+        let command = Dispatchable::parse(&cbor).ok()?;
+        let id = command.call_id()?;
+        let client = &mut target.clients[index];
+        let method = std::str::from_utf8(command.method()).ok()?;
+        let invalid = || cdp::attachment_error(id, "Invalid worker parameters");
+        match method {
+            "Runtime.enable" => {
+                if !client.runtime {
+                    client.runtime = true;
+                    if target.ready {
+                        let event = target.context();
+                        target.clients[index].sink.push(event.as_bytes());
+                    }
+                }
+            }
+            "Runtime.disable" => client.runtime = false,
+            "Runtime.runIfWaitingForDebugger" => { client.hold.take(); }
+            "Target.setAutoAttach" => {
+                let scope = Session::Page(target.id.clone());
+                if let Err(error) = cdp::auto_attach_request(message, &scope, Some(session))? { return Some(error); }
+            }
+            "Network.enable" | "Network.disable" => {
+                let mut network = client.sink.network.lock().expect("session network state is not poisoned");
+                match cdp::session_control(message, true)? {
+                    Ok((_, SessionControl::EnableNetwork { resource, total })) => {
+                        if let Some(network) = network.as_mut() { network.configure(resource, total); }
+                        else { *network = Some(crate::document_body::NetworkSession::new(resource, total)); }
+                    }
+                    Ok((_, SessionControl::DisableNetwork)) => { network.take(); }
+                    Ok(_) => return Some(invalid()),
+                    Err(error) => return Some(error),
+                }
+            }
+            "Network.setUserAgentOverride" => match cdp::renderer_override(message, true)? {
+                Ok((_, change @ cdp::RendererOverride::UserAgent(_))) => client.sink.apply_override(change),
+                Ok(_) => return Some(invalid()),
+                Err(error) => return Some(error),
+            },
+            "Runtime.evaluate" => {
+                let request = RendererRequest::Protocol { method: method.into(), message: message.to_vec() };
+                let command = RendererCommand { id, request, sink: Arc::downgrade(&client.sink), pending_override: None };
+                if target.commands.try_send(command).is_err() {
+                    return Some(cdp::attachment_error(id, "Worker inspector queue unavailable"));
+                }
+                return Some(Vec::new());
+            }
+            _ => return Some(cdp::worker_unavailable(id, method)),
+        }
+        Some(cdp::discovery_reply(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::DiscoveryFilter;
+    use std::task::Waker;
+
+    fn host() -> Arc<Handler> { Arc::new(super::super::tests::handler()) }
+
+    fn subscribe(host: &Handler, parent: &Arc<SessionSink>, enabled: bool, wait: bool) {
+        let request = cdp::AutoAttachRequest {
+            id: 3, wait, enabled, flattened: true,
+            filter: DiscoveryFilter(vec![(Some("worker".into()), false), (None, true)]),
+        };
+        host.set_auto_attach(&Session::Page("T1".into()), parent, request);
+    }
+
+    fn register(host: &Arc<Handler>) -> Registration {
+        host.register_worker("T1".into(), "http://127.0.0.1/task.js".into(), "leaf".into()).unwrap()
+    }
+
+    fn pending(root: &SessionSink) -> String {
+        let events = root.take_pending();
+        assert_eq!(events.len(), 1);
+        String::from_utf8(events.into_iter().next().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn debugger_release_and_replies_belong_to_the_page_connection() {
+        let host = host();
+        let (root, _wake) = host.open_session(Session::Browser);
+        let (other, _other_wake) = host.open_session(Session::Browser);
+        let (page, attached, _) = host.attach(&root, "T1").unwrap();
+        subscribe(&host, &attached, true, true);
+        let mut worker = register(&host);
+        let event = pending(&root);
+        assert!(event.ends_with(&format!(r#","sessionId":"{page}"}}"#)));
+        assert!(event.contains(r#""type":"worker","title":"leaf""#));
+        assert!(event.contains(r#""waitingForDebugger":true"#));
+        let session = host.registry().workers[0].clients[0].sink.session_id().unwrap().to_owned();
+        let call = |root: &SessionSink, method: &str| {
+            let message = format!(r#"{{"sessionId":"{session}","id":12,"method":"{method}"}}"#);
+            host.worker_command(root, &session, message.as_bytes())
+        };
+        assert!(!host.detach_worker(&other, &session));
+        assert!(call(&other, "Runtime.runIfWaitingForDebugger").is_none());
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut resume = std::pin::pin!(worker.resume());
+            assert!(resume.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(call(&root, "Runtime.enable"), Some(cdp::discovery_reply(12)));
+            assert!(root.take_pending().is_empty());
+            assert_eq!(call(&root, "Runtime.runIfWaitingForDebugger"), Some(cdp::discovery_reply(12)));
+            assert!(resume.poll(&mut cx).is_ready());
+        }
+        worker.ready();
+        let created = pending(&root);
+        assert!(created.contains("Runtime.executionContextCreated"));
+        assert!(created.ends_with(&format!(r#","sessionId":"{session}"}}"#)));
+        assert!(String::from_utf8(call(&root, "Page.navigate").unwrap()).unwrap().contains("-32601"));
+        assert_eq!(call(&root, "Runtime.evaluate"), Some(Vec::new()));
+        let Poll::Ready(Some(command)) = worker.poll(&mut cx) else { panic!("worker command was lost"); };
+        command.respond(&cdp::discovery_reply(12));
+        assert!(pending(&root).ends_with(&format!(r#","sessionId":"{session}"}}"#)));
+        drop(worker);
+        let detached = pending(&root);
+        assert!(detached.ends_with(&format!(r#","sessionId":"{page}"}}"#)));
+        assert!(detached.contains("Target.detachedFromTarget"));
+        assert!(call(&root, "Runtime.enable").is_none());
+        assert!(host.registry().workers.is_empty());
+        assert!(other.take_pending().is_empty());
+    }
+
+    #[test]
+    fn detaching_the_parent_invalidates_already_queued_worker_commands() {
+        let host = host();
+        let (root, _wake) = host.open_session(Session::Browser);
+        let (_, page, _) = host.attach(&root, "T1").unwrap();
+        subscribe(&host, &page, true, false);
+        let mut worker = register(&host);
+        assert!(pending(&root).contains("Target.attachedToTarget"));
+        let session = host.registry().workers[0].clients[0].sink.session_id().unwrap().to_owned();
+        let message = format!(r#"{{"id":3,"method":"Runtime.evaluate","sessionId":"{session}"}}"#);
+        assert_eq!(host.worker_command(&root, &session, message.as_bytes()), Some(Vec::new()));
+        page.detach();
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some(command)) = worker.poll(&mut cx) else { panic!("worker command was lost"); };
+        assert!(!command.client().is_active());
+        command.respond(&cdp::discovery_reply(3));
+        drop(worker);
+        assert!(root.take_pending().is_empty());
+    }
+
+    #[test]
+    fn paused_worker_resumes_only_after_the_last_client_leaves() {
+        let host = host();
+        let page = Session::Page("T1".into());
+        let (first, _a) = host.open_session(page.clone());
+        let (second, _b) = host.open_session(page);
+        subscribe(&host, &first, true, true);
+        subscribe(&host, &second, true, true);
+        let mut worker = register(&host);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut resume = std::pin::pin!(worker.resume());
+        assert!(resume.as_mut().poll(&mut cx).is_pending());
+        subscribe(&host, &first, false, false);
+        assert!(resume.as_mut().poll(&mut cx).is_pending());
+        drop(second);
+        assert!(resume.poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn discovery_follows_the_worker_across_attachment_and_destruction() {
+        let host = host();
+        let (browser, _b) = host.open_session(Session::Browser);
+        let (page, _p) = host.open_session(Session::Page("T1".into()));
+        let (excluded, _e) = host.open_session(Session::Browser);
+        let only_workers = DiscoveryFilter(vec![(Some("worker".into()), false), (None, true)]);
+        let without_workers = DiscoveryFilter(vec![(Some("worker".into()), true), (None, false)]);
+        host.registry().set_discovery(&excluded, Some(without_workers));
+        excluded.take_pending();
+        let worker = register(&host);
+        host.registry().set_discovery(&browser, Some(only_workers.clone()));
+        let created = pending(&browser);
+        assert!(created.contains("Target.targetCreated") && created.contains(r#""attached":false"#));
+        host.registry().set_discovery(&browser, Some(only_workers));
+        assert!(browser.take_pending().is_empty());
+        subscribe(&host, &page, true, false);
+        let changed = pending(&browser);
+        assert!(changed.contains("Target.targetInfoChanged") && changed.contains(r#""attached":true"#));
+        subscribe(&host, &page, false, false);
+        assert!(pending(&browser).contains(r#""attached":false"#));
+        drop(worker);
+        assert!(pending(&browser).contains("Target.targetDestroyed"));
+        assert!(excluded.take_pending().is_empty());
+    }
+
+    #[test]
+    fn late_subscription_reports_the_existing_worker_once_without_pausing_it() {
+        let host = host();
+        let (page, _wake) = host.open_session(Session::Page("T1".into()));
+        let worker = register(&host);
+        worker.ready();
+        assert!(page.take_pending().is_empty());
+        subscribe(&host, &page, true, true);
+        assert!(pending(&page).contains(r#""waitingForDebugger":false"#));
+        subscribe(&host, &page, true, true);
+        assert!(page.take_pending().is_empty());
+        subscribe(&host, &page, false, false);
+        assert!(pending(&page).contains("Target.detachedFromTarget"));
+        drop(worker);
+        assert!(page.take_pending().is_empty());
+    }
+}

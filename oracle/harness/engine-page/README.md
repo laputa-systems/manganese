@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket socket-exchange keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket socket-exchange dedicated worker-target worker-channel keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -742,7 +742,15 @@ gave 25/25 and 21/25. Adding `canvas` and `jpeg` after `image`
 gave 27/27 and 23/27. Inserting [frame](frame.patch) after
 `request-client` gave 28/28 and 24/28. The newer revision checks image opacity
 immediately after deciding whether to retain the source. Patch
-only that decision, so the check stays intact. Count
+only that decision, so the check stays intact.
+
+With [navigator](navigator.patch) after `services`, then
+[socket-page](socket-page.patch) and [worker-agent](worker-agent.patch)
+between `request-client` and `frame`, the result was 31/31 and 27/31.
+The four conflicts below remained. The two Rust source files
+`html/message_port.rs` and `html/port_channel.rs` under
+`LibWeb/Bindings/Rust/src` had identical blobs at both revisions.
+Count
 only patches to Ladybird here. Check the separate source additions,
 generated files and host changes at build time.
 
@@ -840,6 +848,61 @@ that socket. Only the final HTTP callback reaches the listener.
 This checks refusal and continued page service. Removing six native
 inputs originally reduced the static file by 613,144 bytes. The
 linked shell was byte-identical.
+
+### Dedicated workers
+
+The direct host and Hydrogen both ran the SDK's frame-routing page,
+started a worker, exchanged structured messages and closed it. Both
+also sent a message to a service worker over a transferred port. The
+direct host exposed only pages to CDP in this comparison. Hydrogen
+exposed separate worker targets as well.
+
+For the static build, [the worker parent](worker-agent.patch) keeps
+a LibWeb port in the document. The [page role](dedicated.rs) drains
+it on the same thread. The [browser](dedicated-host.rs) resolves the
+script path against the committed document and applies the script
+request policy before starting another process from the same binary.
+The new role has the same syscall filter and separate memory charge
+as a page. It receives the script through a sealed file only after
+confinement. LibWeb creates a worker realm, runs the classic script,
+clones messages and services timers. A close can interrupt the worker
+VM without interrupting a document.
+
+One top-level document can own one live agent. Each direction carries
+bounded clone records, up to 4,096 bytes each. At most 16 messages
+wait in the browser for a busy worker. A seventeenth waiting message
+stops the worker and reports an error to its owner. This limit applies
+to the browser queue. The worker can still emit a larger batch in
+one turn. The browser binds each reply
+to a command and the worker to a document serial. It never parses
+the donor's serialized environment or clone payload. The process is
+reaped when the owner terminates it, leaves the document, or closes
+the tab. Each outstanding worker command has a ten-second deadline.
+This experiment covers classic HTTP scripts from the page's own
+origin. It leaves module workers, nested workers, worker network
+requests and persistent service registrations open.
+
+The [port relay](worker-port.rs) supports one transferred endpoint
+over the lifetime of the worker. It retains the original entanglement
+in one process and creates a local pair at the destination. Messages
+already in the channel travel after the transfer record. This keeps
+LibWeb's serialization and delivery rules without opening a socket in
+either process. Nested transfers and multiple ports fail. The relay
+tag counts toward the same message size limit.
+
+The [worker target](worker-target.rs) belongs to the parent page.
+When a matching debugger session requests a pause on startup, the
+browser holds the script until the client resumes it. Evaluation uses
+the worker's global scope. The `worker-target` journey checks startup,
+discovery, evaluation and rejection of a stale session. Compare with
+Hydrogen. Use `worker-channel` for a queued message and a live reply
+in each direction. Both controls ran both transfers.
+
+The `dedicated` journey checks messages before startup, microtasks,
+timers, close, failed loads, message limits and replacement. The static
+pool test cancels a pending script, checks its late cookie and verifies
+the worker's thread count, memory limits and exit separately from the
+parent document.
 
 ### WebSockets on loopback
 
@@ -1104,7 +1167,7 @@ compatibility tests, with different failures in the first test.
 | `crawler_tabs` | 1/1 | 1/1 |
 | `chromium_persistence` | 2/4 | 2/4 |
 | `shd56_detach` | 0/1 | 1/1 |
-| `capture_contract` | 11/15 | 13/15 |
+| `capture_contract` | 12/15 | 13/15 |
 
 The crawler used to stop on `about:blank#second`. It now passes
 with the [fragment command](#same-document-history). The detach workload
@@ -1117,7 +1180,8 @@ The [image policy check](#pausing-image-requests) now passes for
 unapproved HTTP egress. The explicit prefix check still fails.
 The [socket relay](#websockets-on-loopback) brings
 `readiness_waits_for_fetch_xhr_timers_and_custom_elements` to a pass.
-The frame and worker target check still fails.
+The [dedicated worker](#dedicated-workers) now passes
+`frame_and_worker_targets_are_reported` with a live child frame.
 The pinned SDK's
 `pre_capture_serializes_resources_and_shadow_dom` now passes.
 After the image preloads arrived, the previous failure at
@@ -1704,16 +1768,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,006,392 byte static PIE,
-SHA-256 `db3c1c75a710a19e00894e854be5c1e8bade7aaadf1274f19bc25a67dd6d8df7`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/4ca09c41fa1b526846be9437ef59c60a4ecbcaf6/tools/libweb-probe)
+On 2026-12-28 the browser linked a 164,094,000 byte static PIE,
+SHA-256 `57d1d30622398dd838c97fb7b4e309cb5a647caffd9040a7789228fc6d009872`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/06ef4a59555e2a8cfbd536eb8366e6638db4c08a/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 43 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 46 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1723,10 +1787,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 97,928 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,313,600 bytes charged and the whole trial at
-  167,354,368. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 121,929,728 renderer bytes.
+  page used 99,788 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,560,512 bytes charged and the whole trial at
+  165,810,176. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 124,018,688 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1742,7 +1806,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,924 KiB under
+  page or network worker. Network virtual size was 132,944 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1768,15 +1832,15 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,118,935 bytes
-of text across 20 Ladybird components. Four additional facade objects
-contributed 126,624 bytes. Some of the largest inputs follow.
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,122,016 bytes
+of text across 20 Ladybird components. Five additional facade objects
+contributed 132,067 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,241,536 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,246,275 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 363 | 3,280,166 |
+| LibWeb C++ | 363 | 3,283,558 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |

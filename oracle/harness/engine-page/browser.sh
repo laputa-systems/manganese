@@ -36,6 +36,11 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/blocked-image.patc
 child=crates/manganese/src/child.rs
 cp "$child" "$wpt_stage/$child"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/socket-host.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/dedicated-host.patch"
+connection=crates/devtools-endpoint/src/connection.rs
+cp "$connection" "$wpt_stage/$connection"
+set -- "$@" --ro-bind "$wpt_stage/$connection" "$PWD/$connection"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/worker-target.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \

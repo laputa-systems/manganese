@@ -71,6 +71,9 @@ class Case(StrEnum):
     SILENT = 'silent'
     SOCKET = 'socket'
     SOCKET_EXCHANGE = 'socket-exchange'
+    DEDICATED = 'dedicated'
+    WORKER_TARGET = 'worker-target'
+    WORKER_CHANNEL = 'worker-channel'
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
@@ -2267,6 +2270,253 @@ def incomplete(client: capture.Cdp) -> None:
         print('unsupported navigation and incomplete capture, live DOM and fresh page', flush=True)
 
 
+def worker_channel(client: capture.Cdp) -> None:
+    assets = {
+        '/channel': ('text/html', b'<!doctype html><link rel=icon href="data:,"><title>Port</title>'),
+        '/return.js': ('application/javascript', b"""
+            const channel = new MessageChannel();
+            channel.port1.onmessage = e => {
+                channel.port1.postMessage({reply: e.data, context: name});
+                channel.port1.close();
+            };
+            channel.port1.postMessage([1, 'chai']);
+            postMessage('take this', [channel.port2]);"""),
+        '/channel.js': ('application/javascript', b"""
+            self.onmessage = event => {
+                const [port] = event.ports;
+                const reply = ['connected', event.data, event.ports.length, port instanceof MessagePort];
+                port.onmessage = message => {
+                    port.postMessage([message.data, self.name]);
+                    if (message.data === 'done') { port.close(); self.postMessage('complete'); }
+                };
+                port.postMessage(reply);
+            };"""),
+    }
+    with application('', assets=assets) as (menu, requests, _, _), capture.visit(client, menu.removesuffix('menu') + 'channel') as page:
+        text(client, page, """
+            window.agent = new Worker('/channel.js', {name:'bridge'});
+            window.log = [];
+            window.state = 'pending';
+            const channel = new MessageChannel();
+            window.received = new Promise(resolve => {
+                let complete = false;
+                function settle() {
+                    if (complete && log.length === 3) {
+                        channel.port1.close();
+                        state = JSON.stringify(log);
+                        resolve(state);
+                    }
+                }
+                agent.onmessage = e => {complete = e.data === 'complete'; settle();};
+                agent.onerror = () => {state = 'failed'; resolve(state);};
+                channel.port1.onmessage = e => {
+                    log.push(e.data);
+                    if (log.length === 2) channel.port1.postMessage('done');
+                    settle();
+                };
+                channel.port1.postMessage([4, 2]);
+                agent.postMessage({key:'tea'}, [channel.port2]);
+            }); 'pending'""")
+        expected = [['connected', {'key': 'tea'}, 1, True], [[4, 2], 'bridge'], ['done', 'bridge']]
+        result = client.evaluate(page, 'window.received', timeout=6)
+        if not isinstance(result, str) or json.loads(result) != expected:
+            raise ValueError(f'wrong transferred port records: {result}')
+        text(client, page, "agent.terminate(); 'stopped'")
+        expect_paths(requests, '/channel', '/channel.js')
+        if not requests.empty():
+            raise ValueError('unexpected request during worker channel exchange')
+        text(client, page, """
+            window.agent = new Worker('/return.js', {name:'counter'});
+            window.received = new Promise(resolve => {
+                agent.onerror = () => resolve('failed');
+                agent.onmessage = e => {
+                    const [port] = e.ports;
+                    const messages = [e.data, e.ports.length, port instanceof MessagePort];
+                    port.onmessage = item => {
+                        messages.push(item.data);
+                        if (messages.length === 4) port.postMessage(91);
+                        if (messages.length === 5) { port.close(); resolve(JSON.stringify(messages)); }
+                    };
+                };
+            }); 'pending'""")
+        expected_return = ['take this', 1, True, [1, 'chai'], {'reply': 91, 'context': 'counter'}]
+        result = client.evaluate(page, 'window.received', timeout=6)
+        if not isinstance(result, str) or json.loads(result) != expected_return:
+            raise ValueError(f'wrong returned worker port response: {result}')
+        text(client, page, "agent.terminate(); 'stopped'")
+        expect_paths(requests, '/return.js')
+        if not requests.empty():
+            raise ValueError('unexpected request during return port exchange')
+    print('worker channel preserved queued records, replies and port close in both directions', flush=True)
+
+
+def worker_target(client: capture.Cdp) -> None:
+    script = b"""self.counter = 10;
+        postMessage([self.name, navigator.userAgent, typeof document]);
+        onmessage = e => postMessage(counter + e.data);"""
+    assets = {
+        '/menu': ('text/html', b'<!doctype html><link rel=icon href="data:,"><title>Worker</title>'),
+        '/worker.js': ('application/javascript', script),
+    }
+    with application('', assets=assets) as (menu, requests, _, _), capture.visit(client, menu) as page:
+        frame = client.send('Page.getFrameTree', session=page)['frameTree']['frame']['id']
+        user_agent = text(client, page, 'navigator.userAgent')
+        url = menu.removesuffix('menu') + 'worker.js'
+        client.send('Target.setDiscoverTargets', {'discover': True, 'filter': [{'type': 'worker'}, {'exclude': True}]})
+        client.send('Target.setAutoAttach', {
+            'autoAttach': True, 'flatten': True, 'waitForDebuggerOnStart': True,
+            'filter': [{'type': 'worker'}, {'exclude': True}],
+        }, session=page)
+        text(client, page, """window.tape = [];
+            window.agent = new Worker('/worker.js', {name: 'leaf'});
+            window.ready = new Promise(resolve => {
+                agent.onmessage = e => {
+                    tape.push(e.data);
+                    if (tape.length === 2) resolve(JSON.stringify(tape));
+                };
+                agent.onerror = () => resolve('failed');
+            });
+            agent.postMessage(3); 'pending'""")
+        event = client.wait_event('Target.attachedToTarget', session=page, timeout=6)
+        child, info = event['sessionId'], event['targetInfo']
+        created = client.wait_event('Target.targetCreated', timeout=6)['targetInfo']
+        if created['type'] != 'worker' or created['targetId'] != info['targetId']:
+            raise ValueError(f'wrong worker discovery event: {created}')
+        expected = {'type': 'worker', 'title': 'leaf', 'url': url, 'attached': True,
+                    'parentId': frame, 'parentFrameId': frame, 'canAccessOpener': False}
+        if (not child or child == page or not info['targetId'] or info['targetId'] == frame
+                or not expected.items() <= info.items() or event['waitingForDebugger'] is not True
+                or info not in client.send('Target.getTargets')['targetInfos']):
+            raise ValueError(f'wrong worker attachment or discovery: {event}')
+        if text(client, page, 'JSON.stringify(tape)') != '[]':
+            raise ValueError('worker ran before debugger release')
+        client.send('Runtime.enable', session=child)
+        client.send('Network.enable', session=child)
+        client.send('Network.setUserAgentOverride', {
+            'userAgent': 'pinned-worker-client', 'platform': 'Linux', 'acceptLanguage': 'en-US',
+        }, session=child)
+        client.send('Target.setAutoAttach', {
+            'autoAttach': True, 'flatten': True, 'waitForDebuggerOnStart': False,
+        }, session=child)
+        client.send('Runtime.runIfWaitingForDebugger', session=child)
+        context = client.wait_event('Runtime.executionContextCreated', session=child, timeout=6)['context']
+        if not context['uniqueId'] or not context['id'] or context['origin'] != url or context['name'] != 'leaf':
+            raise ValueError(f'wrong worker context: {context}')
+        messages = client.evaluate(page, 'window.ready', timeout=6)
+        if not isinstance(messages, str) or json.loads(messages) != [['leaf', user_agent, 'undefined'], 13]:
+            raise ValueError(f'wrong messages from resumed worker: {messages}')
+        observed = text(client, child, 'JSON.stringify([self.name, location.pathname, ++counter, typeof document])')
+        if json.loads(observed) != ['leaf', '/worker.js', 11, 'undefined'] or text(client, page, 'typeof counter') != 'undefined':
+            raise ValueError(f'wrong worker evaluation context: {observed}')
+        text(client, page, "agent.terminate(); 'done'")
+        detached = client.wait_event('Target.detachedFromTarget', session=page, timeout=6)
+        destroyed = client.wait_event('Target.targetDestroyed', timeout=6)
+        if (destroyed.get('targetId') != info['targetId'] or detached.get('sessionId') != child or detached.get('targetId') != info['targetId']
+                or any(t['targetId'] == info['targetId'] for t in client.send('Target.getTargets')['targetInfos'])):
+            raise ValueError(f'worker still attached: {detached}')
+        try:
+            client.send('Runtime.enable', session=child)
+        except CdpError as error:
+            if error.error.get('code') != -32001:
+                raise
+        else:
+            raise ValueError('terminated worker session accepted a command')
+        client.send('Target.setDiscoverTargets', {'discover': False})
+        expect_paths(requests, '/menu', '/worker.js')
+    print('worker target paused, resumed, evaluated in isolation and detached', flush=True)
+
+
+def dedicated_worker(client: capture.Cdp) -> None:
+    def wait_for(page: str, expected: list[object]) -> None:
+        expression = f"""new Promise(resolve => {{
+            const source = window.agent;
+            const done = () => {{
+                if (tape.length < {len(expected)} && !tape.includes('failed')) return;
+                source.removeEventListener('message', done);
+                source.removeEventListener('error', done);
+                resolve(JSON.stringify(tape));
+            }};
+            source.addEventListener('message', done);
+            source.addEventListener('error', done);
+            done();
+        }})"""
+        result = client.send('Runtime.evaluate', {'expression': expression, 'returnByValue': True, 'awaitPromise': True},
+                             session=page, timeout=6)
+        value = result.get('result', {}).get('value')
+        if 'exceptionDetails' in result or not isinstance(value, str) or json.loads(value) != expected:
+            raise ValueError(f'wrong dedicated worker messages: {result!r}')
+
+    assets = {
+        '/dedicated': ('text/html', b"""<!doctype html><title>Agent</title>
+            <script>window.tape = [];
+            function openWorker(url) {
+                const agent = new Worker(url, {name: 'tea'});
+                agent.onmessage = e => tape.push(e.data);
+                agent.onerror = e => { e.preventDefault(); tape.push('failed'); };
+                return agent;
+            }
+            window.agent = openWorker('/echo.js?name=tea');
+            agent.postMessage({values: ['Jasmine', 3]});
+            agent.postMessage(7);</script>"""),
+        '/html.js': ('text/html', b"postMessage('wrong MIME type')"),
+        '/invalid.js': ('application/javascript', b"if ("),
+        '/echo.js?name=tea': ('application/javascript', b"""
+            self.postMessage([name, location.pathname, location.search, typeof document,
+                self instanceof DedicatedWorkerGlobalScope]);
+            self.onmessage = e => {
+                const value = e.data;
+                if (value === 'timer') {
+                    setTimeout(() => postMessage('ticked'), 30);
+                } else if (value === 'close') {
+                    postMessage('closing');
+                    close();
+                } else {
+                    Promise.resolve().then(() => postMessage(value));
+                }
+            };"""),
+    }
+    header = ['tea', '/echo.js', '?name=tea', 'undefined', True]
+    received = [header, {'values': ['Jasmine', 3]}, 7]
+    with application('', assets=assets) as (menu, requests, _, _), application('') as (other, refused, _, _):
+        with capture.visit(client, menu.removesuffix('/menu') + '/dedicated') as page:
+            wait_for(page, received)
+            text(client, page, "agent.postMessage('timer');'waiting'")
+            wait_for(page, [*received, 'ticked'])
+            text(client, page, "agent.postMessage('close');'closing'")
+            wait_for(page, [*received, 'ticked', 'closing'])
+
+            expect_paths(requests, '/dedicated', '/echo.js?name=tea')
+            text(client, page, "agent.terminate(); window.tape=[]; window.agent=openWorker('/echo.js?name=tea'); 'again'")
+            wait_for(page, [header])
+            text(client, page, "agent.terminate();agent.postMessage('gone');'done'")
+            text(client, page, "window.agent=openWorker('/missing-worker.js');'next'")
+            wait_for(page, [header, 'failed'])
+            expect_paths(requests, '/echo.js?name=tea', '/missing-worker.js')
+            for rejected in ('/html.js', '/invalid.js'):
+                text(client, page, f"window.tape=[]; window.agent=openWorker({json.dumps(rejected)});'pending'")
+                wait_for(page, ['failed'])
+                expect_paths(requests, rejected)
+            for expression in ("agent.postMessage('x'.repeat(4097))",
+                               "agent.postMessage(2, [new MessageChannel().port1, new MessageChannel().port1])",
+                               "for(let i=0;i<17;i++) agent.postMessage(i)"):
+                text(client, page, "window.tape=[]; window.agent=openWorker('/echo.js?name=tea');"
+                     + expression + ";'overflow'")
+                wait_for(page, ['failed'])
+            text(client, page, """
+                window.tape = [];
+                window.agent = openWorker('/echo.js?name=tea');
+                agent.terminate();
+                agent = openWorker('/echo.js?name=tea');
+                agent.postMessage('after restart'); 'done'""")
+            wait_for(page, [header, 'after restart'])
+            expect_paths(requests, '/echo.js?name=tea')
+            target = other.removesuffix('/menu') + '/echo.js?name=tea'
+            text(client, page, f"agent.terminate(); window.tape=[]; window.agent=openWorker({json.dumps(target)});'next'")
+            wait_for(page, ['failed'])
+        if not requests.empty() or not refused.empty():
+            raise ValueError('unexpected worker fetch')
+
+
 def socket_exchange(client: capture.Cdp) -> None:
     peer = socket_fixture.Peer()
 
@@ -2743,6 +2993,12 @@ def run(browser: Path, case: Case) -> None:
             socket_failure(client)
         elif case is Case.SOCKET_EXCHANGE:
             socket_exchange(client)
+        elif case is Case.DEDICATED:
+            dedicated_worker(client)
+        elif case is Case.WORKER_TARGET:
+            worker_target(client)
+        elif case is Case.WORKER_CHANNEL:
+            worker_channel(client)
         elif case is Case.MEDIA:
             media_surface(client)
             media_elements(client)

@@ -1,0 +1,282 @@
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -131,2 +131,3 @@
+     closed_receiver: Receiver<()>,
++    parent_closed: Option<Receiver<()>>,
+     session_id: Option<String>,
+@@ -146,3 +147,7 @@
+
++#[path = "../../../oracle/harness/engine-page/worker-target.rs"]
++pub mod worker;
++
+ struct AutoSubscription {
++    wait: bool,
+     scope: Session,
+@@ -192,3 +197,3 @@
+     pub(crate) fn push(&self, event: &[u8]) -> bool {
+-        self.queue.push_event(event, self.session_id.as_deref(), Some(&self.active))
++        self.queue.push_event(event, self.session_id.as_deref(), Some(self))
+     }
+@@ -217,3 +222,3 @@
+     pub(crate) fn is_active(&self) -> bool {
+-        self.active.load(Ordering::SeqCst)
++        self.active.load(Ordering::SeqCst) && self.parent_closed.as_ref().is_none_or(|parent| !parent.is_closed())
+     }
+@@ -244,6 +249,6 @@
+
+-    fn push_event(&self, event: &[u8], session: Option<&str>, active: Option<&AtomicBool>) -> bool {
++    fn push_event(&self, event: &[u8], session: Option<&str>, source: Option<&SessionSink>) -> bool {
+         let size = session.map_or(event.len(), |id| crate::cdp::scoped_len(event, id));
+         let mut pending = self.pending.lock().expect("no code panics while holding a session queue");
+-        if active.is_some_and(|active| !active.load(Ordering::SeqCst)) { return false; }
++        if source.is_some_and(|sink| !sink.is_active()) { return false; }
+         let accepted = !pending.overflowed && pending.events.len() < MAX_PENDING_EVENTS
+@@ -327,2 +332,3 @@
+             session_id: None,
++            parent_closed: None,
+             attachment_count: None,
+@@ -354,13 +360,22 @@
+         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
++        let sink = self.child_session(root, id.clone(), Some((target, count)));
++        sessions.push((Session::Page(target.to_owned()), Arc::downgrade(&sink)));
++        if changed { registry.publish_changed(target); }
++        Some((id, sink, info))
++    }
++
++    fn child_session(&self, root: &SessionSink, id: String, page: Option<(&str, Arc<std::sync::atomic::AtomicUsize>)>) -> Arc<SessionSink> {
++        let (attachment_target, attachment_count) = match page {
++            Some((target, count)) => (Some((target.to_owned(), Arc::downgrade(&self.registry))), Some(count)),
++            None => (None, None),
++        };
+         let (closed, closed_receiver) = smol::channel::bounded(1);
+-        let sink = Arc::new(SessionSink {
++        Arc::new(SessionSink {
+             network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), extra_headers: Mutex::default(), user_agent: Mutex::default(), device_metrics: Mutex::default(), scripts: Mutex::default(), active: AtomicBool::new(true),
+-            session_id: Some(id.clone()), attachment_count: Some(count),
++            parent_closed: attachment_count.is_none().then(|| root.closed()),
++            session_id: Some(id), attachment_count,
+             closed, closed_receiver,
+-            attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
++            attachment_target, queue: Arc::clone(&root.queue),
+             attachments: Mutex::new(HashMap::new()),
+-        });
+-        sessions.push((Session::Page(target.to_owned()), Arc::downgrade(&sink)));
+-        if changed { registry.publish_changed(target); }
+-        Some((id, sink, info))
++        })
+     }
+@@ -387,2 +402,3 @@
+         subscriptions.retain(|subscription| subscription.root.strong_count() > 0 && !subscription.root.ptr_eq(&Arc::downgrade(root)));
++        self.update_worker_attachments(scope, root, &request);
+         let removed = if request.enabled { Vec::new() } else {
+@@ -403,3 +419,4 @@
+             let subscription = AutoSubscription {
+-                scope: scope.clone(), root: Arc::downgrade(root), filter: request.filter, flattened: request.flattened,
++                scope: scope.clone(), root: Arc::downgrade(root), filter: request.filter,
++                wait: request.wait, flattened: request.flattened,
+             };
+@@ -1135,3 +1152,3 @@
+
+-    fn handler() -> Handler {
++    pub(super) fn handler() -> Handler {
+         let config = Config {
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -120,3 +120,7 @@
+     pub(crate) fn matches(&self, target: &Target) -> bool {
+-        self.0.iter().find(|(kind, _)| kind.as_deref().is_none_or(|kind| kind == target.kind.as_str()))
++        self.allows(target.kind.as_str())
++    }
++
++    pub(crate) fn allows(&self, name: &str) -> bool {
++        self.0.iter().find(|(kind, _)| kind.as_deref().is_none_or(|kind| kind == name))
+             .is_some_and(|(_, exclude)| !exclude)
+@@ -131,2 +135,11 @@
+
++impl DiscoverySubscription {
++    fn worker_created(&mut self, worker: &crate::handler::worker::Target, context: &str) {
++        if self.filter.allows("worker") && self.known.insert(worker.id.clone())
++            && let Some(sink) = self.sink.upgrade() {
++            sink.push(worker.event("Target.targetCreated", context).as_bytes());
++        }
++    }
++}
++
+ /// Where the endpoint gets the random identifiers a browser generates: its UUID, its default
+@@ -207,2 +220,3 @@
+     targets: Vec<Target>,
++    pub(crate) workers: Vec<crate::handler::worker::Target>,
+     clock: u64,
+@@ -239,3 +253,3 @@
+         let window_creation_ordinal = window_bounds.len();
+-        Self { browser_id, context_id, targets, clock, ids, discovery: Vec::new(), active_window, next_window_id, window_bounds, window_creation_ordinal }
++        Self { browser_id, context_id, targets, workers: Vec::new(), clock, ids, discovery: Vec::new(), active_window, next_window_id, window_bounds, window_creation_ordinal }
+     }
+@@ -255,2 +269,3 @@
+         entry.filter = filter;
++        for worker in &self.workers { entry.worker_created(worker, &self.context_id); }
+         let mut targets: Vec<_> = self.targets.iter().collect();
+@@ -261,2 +276,15 @@
+             }
++        }
++    }
++
++    pub(crate) fn publish_worker_created(&mut self, target: &crate::handler::worker::Target) {
++        self.discovery.retain(|entry| entry.sink.strong_count() > 0);
++        for entry in &mut self.discovery { entry.worker_created(target, &self.context_id); }
++    }
++
++    pub(crate) fn publish_worker_changed(&self, target: &crate::handler::worker::Target) {
++        for entry in &self.discovery {
++            if entry.known.contains(&target.id) && entry.filter.allows("worker") && let Some(sink) = entry.sink.upgrade() {
++                sink.push(target.event("Target.targetInfoChanged", &self.context_id).as_bytes());
++            }
+         }
+--- a/crates/devtools-endpoint/src/cdp.rs
++++ b/crates/devtools-endpoint/src/cdp.rs
+@@ -827,2 +827,6 @@
+
++pub(crate) fn worker_unavailable(id: i32, method: &str) -> Vec<u8> {
++    method_not_found(id, method).serialize()
++}
++
+ fn method_not_found(call_id: i32, method: &str) -> Reply {
+@@ -879,3 +883,4 @@
+         "Target.getTargets" => with_params(call_id, params, &[], |_| {
+-            let infos: Vec<String> = registry.targets().iter().map(|target| target_info(target, registry.context_id())).collect();
++            let mut infos: Vec<String> = registry.targets().iter().map(|target| target_info(target, registry.context_id())).collect();
++            infos.extend(registry.workers.iter().map(|worker| worker.info(registry.context_id())));
+             Ok(format!("{{\"targetInfos\":[{}]}}", infos.join(",")))
+@@ -1013,2 +1018,3 @@
+ pub(crate) struct AutoAttachRequest {
++    pub wait: bool,
+     pub id: i32,
+@@ -1067,3 +1073,3 @@
+     }
+-    Some(Ok(AutoAttachRequest { id, enabled: values[0] == Some(FieldValue::Bool(true)),
++    Some(Ok(AutoAttachRequest { id, wait: values[1] == Some(FieldValue::Bool(true)), enabled: values[0] == Some(FieldValue::Bool(true)),
+         flattened: values[2] == Some(FieldValue::Bool(true)), filter: DiscoveryFilter(filter) }))
+--- a/crates/devtools-endpoint/src/connection.rs
++++ b/crates/devtools-endpoint/src/connection.rs
+@@ -347,3 +347,5 @@
+                                 };
+-                                if conflict {
++                                if !target_requested && handler.detach_worker(root, &session_id) {
++                                    reply = crate::cdp::attachment_reply(id, None);
++                                } else if conflict {
+                                     reply = crate::cdp::attachment_conflict(id);
+@@ -376,2 +378,4 @@
+                             if !answer.reply.is_empty() { reply = crate::cdp::scoped(&answer.reply, &session_id); }
++                        } else if let Some(answer) = handler.worker_command(root, &session_id, &message) {
++                            if !answer.is_empty() { reply = crate::cdp::scoped(&answer, &session_id); }
+                         } else {
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -562,2 +562,9 @@
+
++impl EventPublisher {
++    /// Register a dedicated worker after its host has admitted the script and process.
++    pub fn dedicated_worker(&self, frame: String, url: String, name: String) -> io::Result<crate::handler::worker::Registration> {
++        self.0.upgrade().ok_or(io::ErrorKind::NotConnected)?.register_worker(frame, url, name)
++    }
++}
++
+ /// One inspector command bound to its originating DevTools session.
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -511,2 +511,6 @@
+         let (reply, data) = self.process.call(request, script)?;
++        Self::decode_evaluation(evaluation, reply, data).inspect_err(|_| self.process.worker.terminate())
++    }
++
++    pub(crate) fn decode_evaluation(evaluation: NonZeroU64, reply: FromPage, data: Option<Vec<u8>>) -> io::Result<Evaluation> {
+         if let FromPage::ByValue { .. } = reply {
+@@ -514,5 +518,5 @@
+                 .and_then(|bytes| web_protocol::decode_value(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+-                .map(Evaluation::ByValue).inspect_err(|_| self.process.worker.terminate());
++                .map(Evaluation::ByValue);
+         }
+-        let decode = |value| decode_primitive(value, data).inspect_err(|_| self.process.worker.terminate());
++        let decode = |value| decode_primitive(value, data);
+         match reply {
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -140,3 +140,3 @@
+
+-    fn evaluate(&mut self, params: Option<&[u8]>) -> Result<Dispatch> {
++    fn expression(params: Option<&[u8]>, context: i32, unique_id: UniqueContextId) -> Result<(Vec<u16>, bool, bool)> {
+         use FieldKind::{Bool, Double, Int, Object, String as Text, Utf16};
+@@ -155,5 +155,5 @@
+                 .ok_or_else(|| Error::Invalid("invalid uniqueContextId".into()))?;
+-            if selected != self.unique { return Err(Error::Invalid("uniqueContextId not found".into())); }
++            if selected != unique_id { return Err(Error::Invalid("uniqueContextId not found".into())); }
+         }
+-        if matches!(id, Some(FieldValue::Int(id)) if id != self.context) {
++        if matches!(id, Some(FieldValue::Int(id)) if id != context) {
+             return Err(Error::Unavailable("Cannot find context with specified id".into()));
+@@ -169,2 +169,7 @@
+         let awaited = matches!(await_promise, Some(FieldValue::Bool(true)));
++        Ok((source, by_value, awaited))
++    }
++
++    fn evaluate(&mut self, params: Option<&[u8]>) -> Result<Dispatch> {
++        let (source, by_value, awaited) = Self::expression(params, self.context, self.unique)?;
+         if awaited && self.evaluations.len() >= 16 {
+@@ -179,2 +184,6 @@
+     fn evaluation_result(&mut self, value: Evaluation, by_value: bool, awaited: bool) -> Result<String> {
++        Self::format_evaluation(value, by_value, awaited, self.context, &mut self.exception_id)
++    }
++
++    fn format_evaluation(value: Evaluation, by_value: bool, awaited: bool, context: i32, exception_id: &mut u32) -> Result<String> {
+         match value {
+@@ -194,3 +203,3 @@
+             Evaluation::Thrown(value) => {
+-                self.exception_id = self.exception_id.checked_add(1)
++                *exception_id = exception_id.checked_add(1)
+                     .ok_or_else(|| Error::Unavailable("Exception ID limit reached".into()))?;
+@@ -207,3 +216,3 @@
+                     r#"{{"result":{object},"exceptionDetails":{{"exceptionId":{},"text":"{text}","lineNumber":0,"columnNumber":0,"executionContextId":{}{exception}}}}}"#,
+-                    self.exception_id, self.context,
++                    *exception_id, context,
+                 ))
+@@ -403,2 +412,33 @@
+     }
++}
++
++pub(crate) struct WorkerEvaluation {
++    command: RendererCommand,
++    by_value: bool,
++}
++
++impl WorkerEvaluation {
++    pub(crate) fn start(command: RendererCommand, unique: UniqueContextId) -> Option<(Self, Vec<u8>)> {
++        let prepare = || {
++            let RendererRequest::Protocol { method, message } = &command.request else { return Err(Error::Unknown); };
++            if method != "Runtime.evaluate" { return Err(Error::Unknown); }
++            let cbor = to_cbor(message).map_err(|_| Error::Invalid("Invalid message".into()))?;
++            let request = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid command".into()))?;
++            let (source, by_value, awaited) = Tab::expression(request.params(), 1, unique)?;
++            if awaited { return Err(Error::Unavailable("Worker promise evaluation unavailable".into())); }
++            let bytes = web_protocol::Utf16::Script.encode(&source).map_err(|_| Error::Invalid("Invalid source".into()))?;
++            Ok((by_value, bytes))
++        };
++        match prepare() {
++            Ok((by_value, bytes)) => Some((Self { command, by_value }, bytes)),
++            Err(error) => {
++                Tab::finish_command(command, Err(error));
++                None
++            }
++        }
++    }
++
++    pub(crate) fn finish(self, value: Evaluation, exception_id: &mut u32) {
++        Tab::finish_command(self.command, Tab::format_evaluation(value, self.by_value, false, 1, exception_id));
++    }
+ }
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -1,3 +1,4 @@
+ mod inspector;
++pub(crate) use inspector::WorkerEvaluation;
+
+ use std::cell::RefCell;

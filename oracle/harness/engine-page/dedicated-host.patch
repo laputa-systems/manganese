@@ -1,0 +1,96 @@
+--- a/crates/manganese/src/child.rs
++++ b/crates/manganese/src/child.rs
+@@ -14,2 +14,3 @@
+     Page,
++    Dedicated,
+     Network(TcpStream),
+@@ -55,2 +56,3 @@
+             Role::Page => ("--page", Stdio::null()),
++            Role::Dedicated => ("--dedicated", Stdio::null()),
+             Role::Network(stream) => ("--network", Stdio::from(OwnedFd::from(stream))),
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -53,3 +53,6 @@
+     if let [role] = args.as_slice() && role == "--page" {
+-        return page::embedded();
++        return page::embedded(page::run);
++    }
++    if let [role] = args.as_slice() && role == "--dedicated" {
++        return page::embedded(page::dedicated::run);
+     }
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -8,2 +8,4 @@
+ pub(crate) mod socket;
++#[path = "../../../oracle/harness/engine-page/dedicated-host.rs"]
++pub(crate) mod dedicated;
+ mod transport;
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -125,2 +125,3 @@
+ pub enum PageRequest {
++    Worker { serial: NonZeroU64, action: web_protocol::WorkerAction },
+     Socket { serial: NonZeroU64, action: web_protocol::SocketAction },
+@@ -267,2 +268,3 @@
+             FromPage::Request { serial, kind, reference, .. } => Ok(Some(PageRequest::Transfer { serial, kind, reference })),
++            FromPage::Worker { serial, action, .. } => Ok(Some(PageRequest::Worker { serial, action })),
+             FromPage::Socket { serial, action, .. } => Ok(Some(PageRequest::Socket { serial, action })),
+@@ -274,3 +276,10 @@
+     pub fn socket_event(&mut self, serial: NonZeroU64, event: web_protocol::SocketEvent) -> io::Result<()> {
+-        let message = ToPage::Socket { id: self.process.next, serial, event };
++        self.deliver(ToPage::Socket { id: self.process.next, serial, event })
++    }
++
++    pub fn worker_event(&mut self, serial: NonZeroU64, event: web_protocol::WorkerEvent) -> io::Result<()> {
++        self.deliver(ToPage::Worker { id: self.process.next, serial, event })
++    }
++
++    fn deliver(&mut self, message: ToPage) -> io::Result<()> {
+         match self.process.call(message, None)?.0 {
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -37,2 +37,3 @@
+     socket: crate::network::socket::PageSocket,
++    dedicated: crate::network::dedicated::Dedicated,
+     navigation: Option<NavigationCommand>,
+@@ -121,2 +122,3 @@
+         let mut socket_actions = 0;
++        let mut worker_actions = 0;
+         while let Some(request) = self.page.take_request()? {
+@@ -124,2 +126,12 @@
+                 PageRequest::Transfer { serial, kind, reference } => (serial, kind, reference),
++                PageRequest::Worker { serial, action } => {
++                    worker_actions += 1;
++                    if worker_actions > crate::network::dedicated::MAX_QUEUED + 3 { return Err(io::ErrorKind::InvalidData.into()); }
++                    if let Some(event) = self.dedicated.submit(
++                        events, &self.frame, &self.loader, self.page.network_document(), serial, action,
++                    )? {
++                        self.page.worker_event(serial, event)?;
++                    }
++                    continue;
++                }
+                 PageRequest::Socket { serial, action } => {
+@@ -176,2 +188,3 @@
+ enum Action {
++    Worker(std::num::NonZeroU64, web_protocol::WorkerEvent),
+     Socket(std::num::NonZeroU64, web_protocol::SocketEvent),
+@@ -197,2 +210,5 @@
+         }
++        if let Poll::Ready((serial, event)) = self.dedicated.poll(cx) {
++            return Poll::Ready(Some(Action::Worker(serial, event)));
++        }
+         self.socket.poll(cx).map(|(serial, event)| Some(Action::Socket(serial, event)))
+@@ -202,2 +218,7 @@
+         match action {
++            Action::Worker(serial, event) => {
++                self.sync_identity(events, None)?;
++                self.page.worker_event(serial, event)?;
++                self.poll_requests(events)
++            }
+             Action::Socket(serial, event) => {
+@@ -384,3 +405,4 @@
+             frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), navigation: None,
+-            socket: crate::network::socket::PageSocket::default(), evaluations: Vec::new(),
++            socket: crate::network::socket::PageSocket::default(),
++            dedicated: crate::network::dedicated::Dedicated::default(), evaluations: Vec::new(),
+             commands: Box::pin(recv), context, exception_id: 0, unique: UniqueContextId::random(), runtime: Vec::new(),

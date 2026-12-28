@@ -1,0 +1,92 @@
+Copyright (c) 2023, Andrew Kaster <akaster@serenityos.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/HTML/WorkerAgentParent.cpp
++++ b/Libraries/LibWeb/HTML/WorkerAgentParent.cpp
+@@ -7,2 +7,5 @@
+ #include <AK/Atomic.h>
++#include <AK/NeverDestroyed.h>
++#include <LibGC/Root.h>
++#include <LibIPC/Encoder.h>
+ #include <AK/Diagnostics.h>
+@@ -82,2 +85,54 @@
+
++using LaunchDedicated = bool (*)(void*, u8 const*, size_t, u8 const*, size_t, u8 const*, size_t);
++static LaunchDedicated launch_dedicated;
++static WorkerAgentOwnerToken dedicated_token;
++static NeverDestroyed<GC::Root<WorkerAgentParent>> dedicated_root;
++static auto& dedicated = dedicated_root.get();
++
++extern "C" void lb_install_dedicated(LaunchDedicated);
++extern "C" bool lb_finish_dedicated(bool);
++
++extern "C" void lb_install_dedicated(LaunchDedicated launch)
++{
++    launch_dedicated = launch;
++    dedicated_token = 0;
++    dedicated = {};
++}
++
++extern "C" bool lb_finish_dedicated(bool failed)
++{
++    if (!dedicated)
++        return false;
++    if (failed)
++        WorkerAgentParent::did_fail_loading_worker_script(dedicated_token);
++    else
++        WorkerAgentParent::did_close_worker(dedicated_token);
++    dedicated_token = 0;
++    dedicated = {};
++    return true;
++}
++
++static bool launch_in_browser(MessagePort& relay, EnvironmentSettingsObject& owner, URL::URL const& url, WorkerOptions const& options)
++{
++    if (dedicated || options.type != Bindings::WorkerType::Classic
++        || !is<Window>(owner.global_object_impl()) || url.scheme() != "http"sv
++        || url.includes_credentials() || !url.origin().is_same_origin(owner.origin()))
++        return false;
++    auto path = url.serialize_path();
++    auto query = url.query();
++    if (path.contains("//"sv) || path.length() > 4096 || (query.has_value() && query->length() > 4096))
++        return false;
++    auto reference = query.has_value() ? String::formatted("{}?{}", path, *query) : String::from_utf8(path);
++    if (reference.is_error())
++        return false;
++    IPC::MessageBuffer settings;
++    IPC::Encoder encoder(settings);
++    if (encoder.encode(owner.serialize()).is_error() || !settings.attachments().is_empty())
++        return false;
++    auto bytes = reference.value().bytes();
++    auto name = options.name.to_utf8();
++    return launch_dedicated(&relay, bytes.data(), bytes.size(), name.bytes().data(), name.bytes().size(),
++        settings.data().data(), settings.data().size());
++}
++
+ void WorkerAgentParent::start()
+@@ -88,2 +143,14 @@
+     m_message_port->entangle_with(*m_outside_port);
++    if (launch_dedicated && m_agent_type == AgentType::DedicatedWorker) {
++        if (!launch_in_browser(*m_message_port, *m_outside_settings, m_url, m_worker_options)) {
++            dispatch_error_event();
++            forget_agent();
++            return;
++        }
++        dedicated = GC::make_root(*this);
++        dedicated_token = m_owner_token;
++        worker_agent_parents().set(m_owner_token, *this);
++        m_outside_port->enable();
++        return;
++    }
+
+@@ -190,2 +257,9 @@
+ {
++    if (dedicated && dedicated.ptr() == this) {
++        launch_dedicated(nullptr, nullptr, 0, nullptr, 0, nullptr, 0);
++        forget_agent();
++        dedicated_token = 0;
++        dedicated = {};
++        return;
++    }
+     if (auto dedicated_worker_thread_link = m_dedicated_worker_thread_link) {

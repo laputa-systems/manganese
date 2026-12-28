@@ -42,7 +42,7 @@ fn emulate(width: u32, height: u32, locale: &str, time_zone: &str) -> Result<(),
     Ok(())
 }
 
-fn set_identity(identity: &Identity) -> Result<(), Failure> {
+pub(crate) fn set_identity(identity: &Identity) -> Result<(), Failure> {
     let languages: Vec<_> = identity.languages().iter().map(|s| span(s)).collect();
     // SAFETY: The page thread owns the loader before opening and between commands.
     // All spans borrow the validated identity until the loader copies the values.
@@ -163,9 +163,16 @@ impl Host {
                 super::socket::deliver(serial, event)?;
                 FromPage::Completed { id }
             }
+            #[cfg(feature = "embedded")]
+            (ToPage::Worker { serial, event, .. }, None) => {
+                super::super::dedicated::deliver(serial, event)?;
+                FromPage::Completed { id }
+            }
             (ToPage::TakeRequest { .. }, None) => {
                 #[cfg(feature = "embedded")]
                 if let Some(message) = super::socket::take(id) { return Ok((message, None)); }
+                #[cfg(feature = "embedded")]
+                if let Some(message) = super::super::dedicated::take(id)? { return Ok((message, None)); }
                 let mut path = [0; web_protocol::MAX_PATH];
                 #[cfg(feature = "embedded")]
                 if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
@@ -189,6 +196,7 @@ impl Host {
                     #[cfg(feature = "embedded")]
                     None if written == 0 => {
                         if let Some(message) = super::socket::take(id) { return Ok((message, None)); }
+                        if let Some(message) = super::super::dedicated::take(id)? { return Ok((message, None)); }
                         if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
                         let mut delay = 0;
                         // SAFETY: the live page and delay slot are exclusive for this call.

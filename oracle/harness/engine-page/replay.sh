@@ -207,16 +207,18 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Rust/src/css/computed_value_types.rs Libraries/LibWeb/Rust/src/css/computed_values.rs \
         Libraries/LibWeb/Rust/src/css/computed_value_views.rs Libraries/LibWeb/Rust/src/css/table_group_builder.rs \
         Libraries/LibWeb/Rust/src/layout/block_formatting_context.rs \
-        Libraries/LibWeb/WebSockets/WebSocket.cpp \
+        Libraries/LibWeb/WebSockets/WebSocket.cpp Libraries/LibWeb/HTML/WorkerAgentParent.cpp \
         Libraries/LibMediaClient/Rust/src/ffi.rs \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page frame suffix caption margin-trim trim-layout; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent frame suffix caption margin-trim trim-layout; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
+    cat "$images/message_port.rs" "$patches/worker-port.rs" >"$root/$images/message_port.rs"
+    sha256sum "$patches/worker-port.rs"
     if [ -d "$out/inputs" ]; then
         for dir in "$root/AK" "$root/Meta" "$root/Services" "$root"/Libraries/* "$root"/Libraries/LibWeb/*; do
             if [ "$dir" = "$root/Libraries/LibWeb" ]; then continue; fi
