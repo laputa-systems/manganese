@@ -811,7 +811,7 @@ def loupe_reader(client: capture.Cdp, source: Path) -> None:
                 if time.monotonic() >= deadline:
                     raise ValueError('Loupe did not finish loading the Wasm module')
                 time.sleep(0.05)
-            if result.startswith('failed:') or json.loads(result) != loupe.EXPECTED:
+            if json.loads(result) != loupe.EXPECTED:
                 raise ValueError(f'Loupe extraction mismatch: {result[:1024]}')
             fetched = []
             while not requests.empty():

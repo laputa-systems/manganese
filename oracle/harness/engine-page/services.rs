@@ -120,14 +120,24 @@ impl Drop for Turn {
 }
 
 pub(super) fn install() -> io::Result<()> {
-    // SAFETY: the probe installs this process-lifetime callback on its initial thread before page input.
-    if !unsafe { lb_install_services(Some(send)) && lb_install_resources(fetch) } {
+    // SAFETY: The probe installs this process-lifetime callback on its initial thread before page input.
+    if !unsafe { lb_install_services(Some(send)) } {
         return Err(io::Error::other("service installation failed"));
     }
+    // SAFETY: The loader borrows fetch for the process lifetime and has not received input yet.
+    if !unsafe { lb_install_resources(fetch) } {
+        return Err(io::Error::other("resource installation failed"));
+    }
     #[cfg(feature = "embedded")]
-    // SAFETY: The callbacks outlive LibWeb. No pixel or stream pointer escapes a callback.
-    if !unsafe { lb_install_image_decoder(png::decode) && lb_install_canvas(png::blank, jpeg::encode) } {
-        return Err(io::Error::other("image codec installation failed"));
+    {
+        // SAFETY: The decoder outlives LibWeb and consumes each input synchronously.
+        if !unsafe { lb_install_image_decoder(png::decode) } {
+            return Err(io::Error::other("image decoder installation failed"));
+        }
+        // SAFETY: Both callbacks outlive LibWeb. No pixel or stream pointer escapes a callback.
+        if !unsafe { lb_install_canvas(png::blank, jpeg::encode) } {
+            return Err(io::Error::other("canvas installation failed"));
+        }
     }
     Ok(())
 }

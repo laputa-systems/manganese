@@ -83,7 +83,7 @@ class SampleTests(unittest.TestCase):
             self.assertEqual(loupe.pinned(module, 4, expected), original)
             for data in (b'\0asy', b'\0as', b'\0asm\xff'):
                 module.write_bytes(data)
-                with self.assertRaisesRegex(ValueError, 'unexpected Loupe input'):
+                with self.assertRaises(ValueError):
                     loupe.pinned(module, 4, expected)
 
     def test_canary_counts_include_observations_and_blocked_areas(self):

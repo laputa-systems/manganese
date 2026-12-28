@@ -11,8 +11,9 @@ const SRGB_ICC: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../
 /// # Safety
 ///
 /// For accepted dimensions, a non-null `pixels` must lend four readable bytes per
-/// pixel for this call. `emit` must accept `context`, borrow the stream only
-/// until it returns, and leave the input bitmap intact.
+/// pixel for this call. `emit` must be a valid callback with exclusive
+/// access to its live stream through `context` for the duration of the
+/// write. It must not retain the output slice or mutate the input bitmap.
 pub(super) unsafe extern "C" fn encode(
     pixels: *const u8, width: u32, height: u32, quality: u8, context: *mut c_void, emit: Sink,
 ) -> bool {

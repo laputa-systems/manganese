@@ -22,7 +22,7 @@ init().then(() => {{
     const names = list_extractors().split('\\n');
     const page = JSON.parse(parse_page({json.dumps(DOCUMENT)}, 'https://notes.example/report', ''));
     window.outcome = JSON.stringify({{names, page}});
-}}).catch(error => window.outcome = 'failed: ' + error);
+}}).catch(error => window.outcome = JSON.stringify({{error: String(error)}}));
 </script>"""
 
 EXPECTED = {

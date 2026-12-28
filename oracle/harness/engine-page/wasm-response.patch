@@ -39,7 +39,7 @@
                  body: response.body,
 --- a/crates/manganese/src/network/wire.rs
 +++ b/crates/manganese/src/network/wire.rs
-@@ -486,4 +486,24 @@
+@@ -486,4 +486,26 @@
 
      #[test]
 +    fn only_exact_wasm_responses_enable_binary_request_delivery() {
@@ -49,6 +49,8 @@
 +            ("Content-Type: application/wasm; charset=utf-8", ResponseFormat::Text),
 +            ("Content-Type: application/wasm-extra", ResponseFormat::Text),
 +            ("Content-Type: application/wasm\r\nContent-Type: text/plain", ResponseFormat::Text),
++            ("Content-Type: text/plain\r\nContent-Type: application/wasm", ResponseFormat::Text),
++            ("Content-Type: application/wasm\r\nContent-Type: application/wasm", ResponseFormat::Text),
 +            ("Content-Type: text/plain", ResponseFormat::Text),
 +            ("Content-Length: 1", ResponseFormat::Text),
 +        ] {
