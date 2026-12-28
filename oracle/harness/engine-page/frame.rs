@@ -18,7 +18,7 @@ unsafe extern "C" {
 
 thread_local! {
     static PENDING: RefCell<VecDeque<FrameAction>> = const { RefCell::new(VecDeque::new()) };
-    static OWNS_CHILD: Cell<bool> = const { Cell::new(false) };
+    static CHILD_VIEWPORT: Cell<Option<FrameViewport>> = const { Cell::new(None) };
 }
 
 pub(super) fn install() {
@@ -52,15 +52,17 @@ unsafe extern "C" fn enqueue(kind: c_uint, span: Span, width: u32, height: u32) 
     })
 }
 
+pub(super) fn child_viewport() -> Option<FrameViewport> { CHILD_VIEWPORT.get() }
+
 pub(super) fn take(id: NonZeroU64) -> Option<FromPage> {
     // SAFETY: read the live parent container on its page thread outside script execution.
-    let action = if OWNS_CHILD.get() && !unsafe { lb_has_remote_frame() } {
-        OWNS_CHILD.set(false);
+    let action = if child_viewport().is_some() && !unsafe { lb_has_remote_frame() } {
+        CHILD_VIEWPORT.set(None);
         PENDING.with_borrow_mut(VecDeque::clear);
         FrameAction::Remove
     } else {
         let next = PENDING.with_borrow_mut(VecDeque::pop_front)?;
-        if matches!(next, FrameAction::Open { .. }) { OWNS_CHILD.set(true); }
+        if let FrameAction::Open { viewport, .. } = next { CHILD_VIEWPORT.set(Some(viewport)); }
         next
     };
     Some(FromPage::RemoteFrame { id, action })

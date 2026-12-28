@@ -43,6 +43,7 @@ set -- "$@" --ro-bind "$wpt_stage/$connection" "$PWD/$connection"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/worker-target.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/location.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/remote-frame.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/frame-layer.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \

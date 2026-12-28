@@ -69,6 +69,7 @@ class Case(StrEnum):
     CHILD_INLINE = 'child-inline'
     CHILD_REFUSAL = 'child-refusal'
     REMOTE_FRAME = 'remote-frame'
+    REMOTE_PAINT = 'remote-paint'
     SILENT = 'silent'
     SOCKET = 'socket'
     SOCKET_EXCHANGE = 'socket-exchange'
@@ -2056,6 +2057,63 @@ def child_inline(client: capture.Cdp) -> None:
             print('inline child inherited the parent origin and base with its own document and globals', flush=True)
 
 
+def remote_paint(client: capture.Cdp) -> None:
+    tile = """<style>
+        body { margin:0 }
+        .tile { position:relative;width:120px;height:64px;background:#2040c0 }
+        .stripe { position:absolute;inset:0 41px 0 0;background:#c03010 }
+    </style><div class="tile"><div class="stripe"></div></div>"""
+    child = f"""<!doctype html>{tile}
+        <script>parent.postMessage([innerWidth,innerHeight],'*')</script>"""
+    with application('', assets={'/tile': ('text/html', child.encode())}) as (remote, child_requests, _, _):
+        origin = remote.removesuffix('/menu').replace('127.0.0.1', 'localhost')
+        body = """<!doctype html><link rel="icon" href="data:,"><style>
+            body { margin:0;background:white }
+            #clip { position:absolute;left:35px;top:17px;width:113px;height:58px;overflow:hidden }
+            #cover { position:absolute;left:55px;top:32px;width:35px;height:24px;background:#10b020 }
+            iframe { display:block;width:120px;height:64px;border:0 }
+        </style>"""
+        receive = f"""<script>
+            window.size = new Promise(resolve => onmessage = e => {{
+                if (e.origin === '{origin}' && e.source === frames[0]) resolve(e.data.join('x'));
+            }});
+        </script>"""
+        pages = {
+            '/reference': tile,
+            '/empty': '',
+            '/remote': receive + f'<iframe src="{origin}/tile"></iframe>',
+        }
+        assets = {
+            name: ('text/html', (body + '<div id="clip">' + inner + '</div><div id="cover"></div>').encode())
+            for name, inner in pages.items()
+        }
+        with application('', assets=assets) as (app, requests, _, _):
+            base = app.removesuffix('/menu')
+            with capture.visit(client, base + '/empty') as page:
+                empty = screenshot(client, page)
+            with capture.visit(client, base + '/reference') as page:
+                reference = screenshot(client, page)
+            if empty == reference:
+                raise ValueError('the reference did not paint the tile')
+            with capture.visit(client, base + '/remote') as page:
+                size = client.evaluate(page, 'size', timeout=5)
+                if size != '120x64':
+                    raise ValueError(f'incorrect child viewport: {size!r}')
+                deadline = time.monotonic() + 3
+                while (actual := screenshot(client, page)) != reference:
+                    if time.monotonic() > deadline:
+                        raise ValueError(f'wrong clipped tile: {actual=} {reference=} {empty=}')
+                if text(client, page, "document.querySelector('iframe').remove();'removed'") != 'removed':
+                    raise ValueError('could not remove the child')
+                deadline = time.monotonic() + 3
+                while (actual := screenshot(client, page)) != empty:
+                    if time.monotonic() > deadline:
+                        raise ValueError(f'child still visible after removal: {actual=} {empty=}')
+            expect_paths(requests, '/empty', '/reference', '/remote')
+            expect_paths(child_requests, '/tile')
+            print('remote child matched the clipped, occluded local tile', reference, flush=True)
+
+
 def remote_frame(client: capture.Cdp) -> None:
     child = ('text/html', b"""<!doctype html><title>Order</title>
         <body style="margin:0;background:#0080ff"><script>
@@ -3373,6 +3431,7 @@ def connected(browser: Path, profile: Path | None = None) -> Iterator[capture.Cd
 
 CONTROL_CASES = {
     Case.REMOTE_FRAME: remote_frame,
+    Case.REMOTE_PAINT: remote_paint,
     Case.ORIGIN_NAVIGATION: origin_navigation,
     Case.WORKER_FETCH: worker_fetch,
     Case.SERVICE_REQUEST: service_request,

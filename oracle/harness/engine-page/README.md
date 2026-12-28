@@ -1247,7 +1247,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `5c614748` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `32ed6310` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -1347,7 +1347,24 @@ request to its CDP event in `--case child-refusal`.
 The local child contracts still apply. A different port on the same
 hostname remains outside both child paths. The remote trial excludes
 form submission, subresources, storage, transferable objects, nested
-frames, additional child slots and child screenshots.
+frames, additional child slots and input to the child.
+
+### Painting a cross-site child
+
+Run `--case remote-paint` on Hydrogen, the direct host and the static
+browser. Each browser compares its own screenshots. A 120 by 64
+frame must report its viewport, match the local tile through a
+113 by 58 clip with a sibling covering part of the tile and match
+the empty page after frame removal. The child serves one request.
+
+The parent renderer paints the frame slot over black and over white.
+The difference gives the child contribution per pixel after clipping
+and occlusion. The renderer refuses changed placement or unequal
+channel differences. The [browser](frame-layer.patch) checks the
+layer and the opaque child surface, then uses Vanadium's compositor
+to combine the two before PNG encoding. Neither renderer receives
+the other's pixels. This test covers a stationary rectangular child.
+It leaves transforms, filters and moving or resizing a child open.
 
 ### Local frame behavior
 
@@ -1950,16 +1967,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,357,888 byte static PIE,
-SHA-256 `b490a52054b2d3c2b21504031274aae9a6dde26799dfb42c09aadc2fe975e4c0`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/5c6147487bbeb472c03a3a45dcf794f2eb4dcec8/tools/libweb-probe)
+On 2026-12-28 the browser linked a 164,362,632 byte static PIE,
+SHA-256 `76a18d58d9ec59ccb8ee605696634531cc7ed752f3933f6db550e298858b0c2b`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/32ed6310b8a93030c35cd82b1770a4dd64f2388c/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 53 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 54 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1969,10 +1986,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,704 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,851,328 bytes charged and the whole trial at
-  163,745,792. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 123,944,960 renderer bytes.
+  page used 99,696 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 126,402,560 bytes charged and the whole trial at
+  163,852,288. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 123,482,112 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1991,7 +2008,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,244 KiB under
+  page or network worker. Network virtual size was 133,248 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2019,11 +2036,11 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,868 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 174,067 bytes. Some of the largest inputs follow.
+contributed 177,215 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,256,064 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,255,912 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,321,811 |
 | OpenSSL crypto | 858 | 3,461,957 |

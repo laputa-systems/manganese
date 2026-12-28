@@ -1,0 +1,69 @@
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -38,5 +38,5 @@
+             }
+             let output = if command == Command::Screenshot {
+-                page.screenshot(800, 600, browser::Capture::Viewport)?
++                page.screenshot(800, 600, browser::Capture::Viewport, None)?
+             } else {
+                 dom.into_bytes()
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -498,5 +498,7 @@
+     }
+
+-    pub fn screenshot(&mut self, width: u32, height: u32, area: Capture) -> io::Result<Vec<u8>> {
++    pub fn screenshot(
++        &mut self, width: u32, height: u32, area: Capture, child: Option<(&mut Page, web_protocol::FrameViewport)>,
++    ) -> io::Result<Vec<u8>> {
+         let request = match area {
+             Capture::Viewport => ToPage::Render { id: self.process.next, width, height },
+@@ -510,11 +512,34 @@
+         };
+         request.attachment_len().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+-        let (FromPage::Frame { width, height, .. }, Some(pixels)) = self.process.call(request, None)? else {
++        let (reply, Some(mut pixels)) = self.process.call(request, None)? else {
+             return Err(io::ErrorKind::InvalidData.into());
+         };
+-        if !pixels.chunks_exact(4).all(|p| p[3] == 255) {
+-            self.process.worker.terminate();
+-            return Err(io::ErrorKind::InvalidData.into());
+-        }
++        let (width, height) = match reply {
++            FromPage::Frame { width, height, .. } if pixels.chunks_exact(4).all(|p| p[3] == 255) => (width, height),
++            FromPage::Layer { layer, .. } => {
++                let Some((page, viewport)) = child else {
++                    self.process.worker.terminate();
++                    return Err(io::ErrorKind::InvalidData.into());
++                };
++                let request = ToPage::Render { id: page.process.next, width: viewport.width(), height: viewport.height() };
++                let (FromPage::Frame { .. }, Some(image)) = page.process.call(request, None)? else {
++                    page.process.worker.terminate();
++                    return Err(io::ErrorKind::InvalidData.into());
++                };
++                layer.compose(&mut pixels, viewport, &image).map_err(|error| {
++                    if error == web_protocol::Error::InvalidChildImage {
++                        page.process.worker.terminate();
++                    } else {
++                        self.process.worker.terminate();
++                    }
++                    io::Error::new(io::ErrorKind::InvalidData, error)
++                })?;
++                (layer.width, layer.height)
++            }
++            _ => {
++                self.process.worker.terminate();
++                return Err(io::ErrorKind::InvalidData.into());
++            }
++        };
+         crate::png(width, height, &pixels)
+     }
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -248,5 +248,5 @@
+             _ => crate::browser::Capture::Viewport,
+         };
+-        let png = self.page.screenshot(self.width, self.height, area)?;
++        let png = self.page.screenshot(self.width, self.height, area, self.child.surface())?;
+         let data = base64::engine::general_purpose::STANDARD.encode(png);
+         Ok(format!(r#"{{"data":"{data}"}}"#))

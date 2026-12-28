@@ -53,7 +53,23 @@ unsafe extern "C" {
     unsafe fn lb_mouse(page: *mut c_void, x: f64, y: f64, action: u32, click_count: u32) -> c_int;
     #[cfg(feature = "pixels")]
     unsafe fn lb_render(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
+    #[cfg(feature = "local-page")]
+    unsafe fn lb_capture(page: *mut c_void, width: u32, height: u32, output: *mut u8,
+        capacity: usize, written: &mut usize) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_render_layer(page: *mut c_void, width: u32, height: u32, whole: bool,
+        layer: &mut Placement, output: *mut u8, capacity: usize) -> c_int;
     unsafe fn lb_close(page: *mut c_void);
+}
+
+#[cfg(feature = "embedded")]
+#[repr(C)]
+struct Placement {
+    width: u32,
+    height: u32,
+    left: i32,
+    top: i32,
+    visible: u32,
 }
 
 pub(super) struct Host {
@@ -80,6 +96,46 @@ impl Drop for Host {
 }
 
 impl Host {
+    #[cfg(feature = "pixels")]
+    fn pixels(&mut self, id: std::num::NonZeroU64, width: u32, height: u32, whole: bool) -> Result<(FromPage, Vec<u8>), Failure> {
+        let frame = FromPage::Frame { id, width, height };
+        let mut rgba = buffer(&frame)?;
+        #[cfg(feature = "embedded")]
+        if let Some(viewport) = super::frame::child_viewport() {
+            let mut layer = Placement { width: viewport.width(), height: viewport.height(), left: 0, top: 0, visible: 0 };
+            // SAFETY: this page owns the live document. The facade checks the full buffer
+            // extent before replay and borrows both outputs exclusively until it returns.
+            let status = unsafe { lb_render_layer(self.page, width, height, whole, &mut layer, rgba.as_mut_ptr(), rgba.len()) };
+            check(status, 0, rgba.len())?;
+            return match layer.visible {
+                0 => {
+                    compose(status, rgba.len(), &mut rgba)?;
+                    Ok((frame, rgba))
+                }
+                1 => {
+                    let layer = web_protocol::FrameLayer { width, height, left: layer.left, top: layer.top };
+                    Ok((FromPage::Layer { id, layer }, rgba))
+                }
+                _ => Err(Failure::Internal),
+            };
+        }
+        let mut written = 0;
+        // SAFETY: dispatch owns the open document and both writable outputs.
+        // The vector covers the checked viewport or content dimensions.
+        let status = unsafe {
+            if whole {
+                #[cfg(feature = "local-page")]
+                { lb_capture(self.page, width, height, rgba.as_mut_ptr(), rgba.len(), &mut written) }
+                #[cfg(not(feature = "local-page"))]
+                { return Err(Failure::Unsupported); }
+            } else {
+                lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written)
+            }
+        };
+        compose(status, written, &mut rgba)?;
+        Ok((frame, rgba))
+    }
+
     pub(super) fn initialize(root: super::Root) -> io::Result<Self> {
         // SAFETY: a fresh single-threaded worker initializes one root before any page input.
         let status = unsafe {
@@ -225,12 +281,7 @@ impl Host {
                 let metrics = self.viewport(width, height)?;
                 #[cfg(not(feature = "local-page"))]
                 if (width, height) != (800, 600) { return Err(Failure::Unsupported); }
-                let frame = FromPage::Frame { id, width, height };
-                let mut rgba = buffer(&frame)?;
-                let mut written = 0;
-                // SAFETY: the open document and both writable outputs are exclusive.
-                let status = unsafe { lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written) };
-                compose(status, written, &mut rgba)?;
+                let (frame, mut rgba) = self.pixels(id, width, height, false)?;
                 #[cfg(feature = "local-page")]
                 viewport::gutters(&mut rgba, width, height, metrics);
                 Ok((frame, Some(rgba)))

@@ -30,6 +30,13 @@ pub(super) enum Child {
 }
 
 impl Child {
+    pub(super) fn surface(&mut self) -> Option<(&mut Page, FrameViewport)> {
+        match self {
+            Self::Active { page, viewport, .. } => Some((page, *viewport)),
+            _ => None,
+        }
+    }
+
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Load>> {
         match self {
             Self::Loading { request, .. } => request.as_mut().poll(cx),

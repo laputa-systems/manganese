@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  164,357,888 byte file with embedded fonts. All 53 browser journeys,
+  164,362,632 byte file with embedded fonts. All 54 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,851,328 charged
-  bytes and at 123,944,960 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 126,402,560 charged
+  bytes and at 123,482,112 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `5c614748`. The
+  the protocol and facade from Vanadium `32ed6310`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -328,7 +328,10 @@ This is the single plan for this repository: all current and future work, and th
   The [cross-site child](../oracle/harness/engine-page/README.md#cross-site-child-navigation)
   trial uses one additional renderer. Check postMessage through a
   child reload and a top-level checkout navigation, then verify
-  process teardown on removal. Child painting remains open.
+  process teardown on removal. The [screenshot test](../oracle/harness/engine-page/README.md#painting-a-cross-site-child)
+  compares clipped child content under a sibling to a local reference.
+  Each of the three browsers also matched its empty page after removal.
+  Remote input, nested frames and additional children remain open.
   The SDK now [records unapproved image requests](../oracle/harness/engine-page/README.md#pausing-image-requests).
   The browser refuses off-origin parser images even if the client
   continues or supplies a response. The SDK now observes readiness

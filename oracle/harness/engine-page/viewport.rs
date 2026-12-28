@@ -2,7 +2,7 @@
 use std::ffi::{c_int, c_void};
 use web_protocol::{Failure, FromPage, Rect, ToPage, ViewportMetrics, encode_rects};
 
-use super::{Host, Reply, buffer, check, compose};
+use super::{Host, Reply, check};
 
 #[repr(C)]
 #[derive(Default)]
@@ -55,8 +55,6 @@ unsafe extern "C" {
     unsafe fn lb_scroll(page: *mut c_void, x: u32, y: u32) -> c_int;
     unsafe fn lb_wheel(page: *mut c_void, x: f64, y: f64, delta_x: f64, delta_y: f64) -> c_int;
     unsafe fn lb_bounds(page: *mut c_void, node: u32, rect: &mut Bounds) -> c_int;
-    unsafe fn lb_capture(page: *mut c_void, width: u32, height: u32, output: *mut u8,
-        capacity: usize, written: &mut usize) -> c_int;
     unsafe fn lb_viewport(page: *mut c_void, width: u32, height: u32, metrics: &mut Metrics) -> c_int;
 }
 
@@ -124,12 +122,7 @@ impl Host {
             ToPage::Capture { width, height, content_width: w, content_height: h, .. } => {
                 let m = self.viewport(width, height)?;
                 if (m.content_width, m.content_height) != (w, h) { return Err(Failure::Unsupported); }
-                let frame = FromPage::Frame { id, width: w, height: h };
-                let mut rgba = buffer(&frame)?;
-                let mut written = 0;
-                // SAFETY: dispatch owns the page and both outputs. The buffer covers the checked content dimensions.
-                let status = unsafe { lb_capture(self.page, w, h, rgba.as_mut_ptr(), rgba.len(), &mut written) };
-                compose(status, written, &mut rgba)?;
+                let (frame, rgba) = self.pixels(id, w, h, true)?;
                 return Ok((frame, Some(rgba)));
             }
             _ => return Err(Failure::Unsupported),
