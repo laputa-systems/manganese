@@ -117,12 +117,27 @@ fn restrict() -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn run() -> io::Result<()> {
+#[cfg(feature = "embedded")]
+#[path = "frame.rs"]
+mod frame;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Root {
+    Top,
+    #[cfg(feature = "embedded")]
+    Frame,
+}
+
+pub(crate) fn run() -> io::Result<()> { run_page(Root::Top) }
+
+pub(crate) fn run_page(root: Root) -> io::Result<()> {
+    #[cfg(not(feature = "live"))]
+    let _ = root;
     let socket = child::channel()?;
     #[cfg(feature = "embedded")]
     rustix::thread::disable_transparent_huge_pages(true)?;
     #[cfg(feature = "live")]
-    let host = live::Host::initialize()?;
+    let host = live::Host::initialize(root)?;
     restrict()?;
     #[cfg(feature = "requests")]
     let mut host = host;

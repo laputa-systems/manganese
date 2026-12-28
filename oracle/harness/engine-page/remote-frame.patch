@@ -1,0 +1,245 @@
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -54,4 +54,7 @@
+         return page::embedded(page::run);
+     }
++    if let [role] = args.as_slice() && role == "--frame" {
++        return page::embedded(|| page::run_page(page::Root::Frame));
++    }
+     if let [role] = args.as_slice() && role == "--dedicated" {
+         return page::embedded(|| page::dedicated::run(child::Role::Dedicated));
+--- a/crates/manganese/src/child.rs
++++ b/crates/manganese/src/child.rs
+@@ -13,4 +13,5 @@
+ pub enum Role {
+     Page,
++    Frame,
+     Dedicated,
+     Service,
+@@ -56,4 +57,5 @@
+         let (role, output) = match role {
+             Role::Page => ("--page", Stdio::null()),
++            Role::Frame => ("--frame", Stdio::null()),
+             Role::Dedicated => ("--dedicated", Stdio::null()),
+             Role::Service => ("--service", Stdio::null()),
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -46,8 +46,8 @@
+
+ impl Process {
+-    fn spawn(target: Option<Target>) -> io::Result<Self> {
++    fn spawn(role: Role, target: Option<Target>) -> io::Result<Self> {
+         interrupt::checkpoint()?;
+         if target.as_ref().is_some_and(Target::closed) { return Err(io::ErrorKind::ConnectionAborted.into()); }
+-        Ok(Self { worker: Worker::spawn(Role::Page)?, target, next: NonZeroU64::MIN, budget: packet::Budget::new() })
++        Ok(Self { worker: Worker::spawn(role)?, target, next: NonZeroU64::MIN, budget: packet::Budget::new() })
+     }
+
+@@ -125,4 +125,5 @@
+
+ pub enum PageRequest {
++    RemoteFrame(web_protocol::FrameAction),
+     Worker { serial: NonZeroU64, action: web_protocol::WorkerAction },
+     Socket { serial: NonZeroU64, action: web_protocol::SocketAction },
+@@ -189,4 +190,26 @@
+         address: &str, path: String, html: &[u8], target: Option<(Target, Identity, &PageSettings)>, scripts: &[String],
+     ) -> io::Result<(Self, String)> {
++        Self::load_in(Role::Page, address, path, html, target, scripts)
++    }
++
++    pub(crate) fn load_frame(
++        &self, document: &crate::network::Load, navigator: Identity, settings: &PageSettings,
++    ) -> io::Result<Self> {
++        let owner = self.process.target.as_ref().ok_or(io::ErrorKind::InvalidData)?;
++        let parent = self.base().ok_or(io::ErrorKind::InvalidData)?;
++        // A child with no base has no cookie, storage or parser network authority.
++        let isolated = Target {
++            browser: owner.browser.clone(), storage: owner.storage.clone(), events: owner.events.clone(),
++            tab: owner.tab.clone(), loading: None, base: None,
++            referrer: Some(format!("{}/", parent.origin().ascii_serialization())),
++        };
++        Self::load_in(Role::Frame, document.url.as_str(), document.url.path().into(), &document.body,
++            Some((isolated, navigator, settings)), &[]).map(|(page, _)| page)
++    }
++
++    fn load_in(
++        role: Role, address: &str, path: String, html: &[u8],
++        target: Option<(Target, Identity, &PageSettings)>, scripts: &[String],
++    ) -> io::Result<(Self, String)> {
+         if html.len() > web_protocol::MAX_HTML { return Err(io::ErrorKind::InvalidInput.into()); }
+         if scripts.len() > web_protocol::MAX_PRELOADS {
+@@ -197,5 +220,5 @@
+             None => (None, PageIdentity::resolve(None).map_err(io::Error::other)?.navigator, None),
+         };
+-        let mut process = Process::spawn(target)?;
++        let mut process = Process::spawn(role, target)?;
+         process.set_identity(navigator)?;
+         let bytes = u32::try_from(address.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+@@ -271,4 +294,5 @@
+             }
+             FromPage::Request { serial, kind, reference, .. } => Ok(Some(PageRequest::Transfer { serial, kind, reference })),
++            FromPage::RemoteFrame { action, .. } => Ok(Some(PageRequest::RemoteFrame(action))),
+             FromPage::Worker { serial, action, .. } => Ok(Some(PageRequest::Worker { serial, action })),
+             FromPage::Socket { serial, action, .. } => Ok(Some(PageRequest::Socket { serial, action })),
+@@ -297,4 +321,8 @@
+     }
+
++    pub(crate) fn frame_event(&mut self, event: web_protocol::FrameEvent) -> io::Result<()> {
++        self.deliver(ToPage::RemoteFrame { id: self.process.next, event })
++    }
++
+     pub fn worker_event(&mut self, serial: NonZeroU64, event: web_protocol::WorkerEvent) -> io::Result<()> {
+         self.deliver(ToPage::Worker { id: self.process.next, serial, event })
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -355,4 +355,19 @@
+ }
+
++pub(crate) async fn remote_frame(
++    events: devtools_endpoint::endpoint::EventPublisher, frame: String, loader: String,
++    parent: Document, address: String,
++) -> io::Result<Load> {
++    let url = cross_origin_destination(&parent.url, &address)?;
++    if parent.url.host_str() == url.host_str() { return Err(io::ErrorKind::PermissionDenied.into()); }
++    // Keep child cookies, cached entries and connections out of both origins' first-party sessions.
++    let mut child = Session::new().bind(url.clone(), CachePolicy::Bypass);
++    child.agent = parent.agent;
++    let fetch = Fetch { document: &child, policy: CachePolicy::Bypass };
++    let mut navigation = Navigation::frame(&events, &frame, &loader, &parent.url);
++    load(url, fetch, Instant::now() + Duration::from_secs(15), || false, &mut navigation).await
++        .inspect_err(|error| navigation.failed(error))
++}
++
+ pub async fn subresource(
+     events: devtools_endpoint::endpoint::EventPublisher, frame: String, loader: String, base: Option<Document>,
+--- a/crates/manganese/src/network/transport.rs
++++ b/crates/manganese/src/network/transport.rs
+@@ -39,5 +39,5 @@
+ impl FetchSite {
+     pub(super) fn for_request(kind: Kind, url: &RequestUrl, referer: &str) -> io::Result<Self> {
+-        if kind != Kind::Document { return Ok(Self::SameOrigin); }
++        if !matches!(kind, Kind::Document | Kind::ChildDocument) { return Ok(Self::SameOrigin); }
+         if referer.is_empty() { return Ok(Self::Direct); }
+         let from = RequestUrl::parse(referer).map_err(|_| io::ErrorKind::InvalidInput)?;
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -23,5 +23,5 @@
+
+ #[derive(Clone, Copy, Eq, PartialEq)]
+-enum Initiator<'a> { Navigation, Location(&'a Url), Parser, Script }
++enum Initiator<'a> { Navigation, Location(&'a Url), Parser(Option<&'a Url>), Script }
+
+ pub struct Navigation<'a> {
+@@ -129,11 +129,15 @@
+         match self.initiator {
+             Initiator::Navigation => None,
+-            Initiator::Location(url) => Some(url),
+-            Initiator::Parser | Initiator::Script => Some(&document.url),
++            Initiator::Location(url) | Initiator::Parser(Some(url)) => Some(url),
++            Initiator::Parser(None) | Initiator::Script => Some(&document.url),
+         }
+     }
+
+     pub(super) fn parser(events: &'a EventPublisher, frame: &'a str, loader: &'a str, kind: Kind) -> Self {
+-        Self::new(events, frame, loader, kind, Initiator::Parser)
++        Self::new(events, frame, loader, kind, Initiator::Parser(None))
++    }
++
++    pub(super) fn frame(events: &'a EventPublisher, frame: &'a str, loader: &'a str, parent: &'a Url) -> Self {
++        Self::new(events, frame, loader, Kind::ChildDocument, Initiator::Parser(Some(parent)))
+     }
+
+@@ -195,9 +199,13 @@
+         let fragment = url.fragment().map_or_else(String::new, |value| format!(r#","urlFragment":{}"#, string(&format!("#{value}"))));
+         let url = &url[..Position::AfterQuery];
+-        let document = if self.kind == Kind::Document { url } else { &base.url[..Position::AfterQuery] };
++        let document = match (self.kind, self.initiator) {
++            (Kind::Document, _) => url,
++            (_, Initiator::Parser(Some(parent))) => &parent[..Position::AfterQuery],
++            _ => &base.url[..Position::AfterQuery],
++        };
+         let (initiator, priority) = match self.initiator {
+             Initiator::Navigation => (r#"{"type":"other"}"#.to_owned(), FetchPriority::VeryHigh),
+             Initiator::Location(_) | Initiator::Script => (r#"{"type":"script"}"#.to_owned(), FetchPriority::High),
+-            Initiator::Parser => (
++            Initiator::Parser(_) => (
+                 format!(r#"{{"type":"parser","url":{}}}"#, string(document)),
+                 if self.kind == Kind::Style { FetchPriority::VeryHigh } else { FetchPriority::High },
+@@ -222,5 +230,5 @@
+                 Initiator::Navigation | Initiator::Location(_) => self.events.observe_document(self.frame, self.loader),
+                 Initiator::Script => self.events.observe_resource(self.network_target, self.loader, &self.request)?,
+-                Initiator::Parser => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
++                Initiator::Parser(_) => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
+             });
+         }
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -1,3 +1,5 @@
+ mod inspector;
++#[path = "../../../oracle/harness/engine-page/frame-host.rs"]
++mod frame_host;
+ pub(crate) use inspector::WorkerEvaluation;
+
+@@ -36,4 +38,5 @@
+     agent: Option<Arc<UserAgentOverride>>,
+     pending: Vec<Pending>,
++    child: frame_host::Child,
+     socket: crate::network::socket::PageSocket,
+     dedicated: crate::network::dedicated::Dedicated,
+@@ -123,7 +126,13 @@
+         let mut socket_actions = 0;
+         let mut worker_actions = 0;
+-        while let Some(request) = self.page.take_request()? {
++        let mut frame_budget = frame_host::MAX_ACTIONS;
++        while let Some(request) = self.next_request(events, &mut frame_budget)? {
+             let (serial, kind, reference) = match request {
+                 PageRequest::Transfer { serial, kind, reference } => (serial, kind, reference),
++                PageRequest::RemoteFrame(action) => {
++                    frame_budget = frame_budget.checked_sub(1).ok_or(io::ErrorKind::InvalidData)?;
++                    self.parent_action(events, action)?;
++                    continue;
++                }
+                 PageRequest::Worker { serial, action } => {
+                     worker_actions += 1;
+@@ -180,4 +189,5 @@
+
+ enum Action {
++    Frame(io::Result<crate::network::Load>),
+     Worker(std::num::NonZeroU64, web_protocol::WorkerEvent),
+     Socket(std::num::NonZeroU64, web_protocol::SocketEvent),
+@@ -196,5 +206,8 @@
+             }
+         }
+-        if self.page.wake.is_some_and(|deadline| deadline <= Instant::now()) || self.has_detached_evaluation() {
++        if let Poll::Ready(result) = self.child.poll(cx) {
++            return Poll::Ready(Some(Action::Frame(result)));
++        }
++        if self.wake().is_some_and(|deadline| deadline <= Instant::now()) || self.has_detached_evaluation() {
+             return Poll::Ready(Some(Action::Wake));
+         }
+@@ -210,4 +223,5 @@
+     fn act(&mut self, action: Action, events: &EventPublisher) -> io::Result<()> {
+         match action {
++            Action::Frame(result) => self.commit_child(events, result),
+             Action::Worker(serial, event) => {
+                 self.sync_identity(events, None)?;
+@@ -234,5 +248,5 @@
+         loop {
+             interrupt::checkpoint()?;
+-            let deadline = self.page.wake;
++            let deadline = self.wake();
+             let activity = poll_fn(|cx| self.poll_action(cx));
+             let action = if let Some(deadline) = deadline {
+@@ -259,5 +273,5 @@
+ async fn next(requests: &NavigationReceiver, tabs: &mut [Tab]) -> Event {
+     let check = Instant::now() + Duration::from_millis(50);
+-    let deadline = tabs.iter().filter_map(|tab| tab.page.wake).fold(check, Instant::min);
++    let deadline = tabs.iter().filter_map(Tab::wake).fold(check, Instant::min);
+     let inspector = poll_fn(|cx| {
+         for (index, tab) in tabs.iter_mut().enumerate() {
+@@ -398,4 +412,5 @@
+             agent: command.user_agent_override(),
+             frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), navigation: None,
++            child: frame_host::Child::default(),
+             socket: crate::network::socket::PageSocket::default(),
+             dedicated: crate::network::dedicated::Dedicated::default(), evaluations: Vec::new(),

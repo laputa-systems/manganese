@@ -38,6 +38,8 @@ mod tree;
 #[cfg_attr(not(any(feature = "pixels", feature = "requests")), link(name = "web-probe"))]
 unsafe extern "C" {
     unsafe fn lb_initialize() -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_initialize_frame() -> c_int;
     #[cfg(not(feature = "requests"))]
     unsafe fn lb_open(html: *const u8, length: usize) -> *mut c_void;
     unsafe fn lb_serialize(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
@@ -55,6 +57,8 @@ unsafe extern "C" {
 }
 
 pub(super) struct Host {
+    #[cfg(feature = "embedded")]
+    root: super::Root,
     page: *mut c_void,
     #[cfg(feature = "requests")]
     tree: tree::Tree,
@@ -76,17 +80,27 @@ impl Drop for Host {
 }
 
 impl Host {
-    pub(super) fn initialize() -> io::Result<Self> {
-        // SAFETY: fresh single-threaded worker, before any page input.
-        if unsafe { lb_initialize() } != 0 { return Err(io::Error::other("lb_initialize failed")); }
+    pub(super) fn initialize(root: super::Root) -> io::Result<Self> {
+        // SAFETY: a fresh single-threaded worker initializes one root before any page input.
+        let status = unsafe {
+            match root {
+                super::Root::Top => lb_initialize(),
+                #[cfg(feature = "embedded")]
+                super::Root::Frame => lb_initialize_frame(),
+            }
+        };
+        if status != 0 { return Err(io::Error::other("page initialization failed")); }
         #[cfg(feature = "local-page")]
         services::install()?;
         #[cfg(feature = "embedded")]
         {
             socket::install();
-            super::dedicated::install();
+            super::frame::install();
+            if root == super::Root::Top { super::dedicated::install(); }
         }
         Ok(Self {
+            #[cfg(feature = "embedded")]
+            root,
             page: std::ptr::null_mut(),
             #[cfg(feature = "requests")]
             tree: tree::Tree::default(),

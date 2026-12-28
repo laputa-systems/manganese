@@ -68,6 +68,7 @@ class Case(StrEnum):
     CHILD_LOAD = 'child-load'
     CHILD_INLINE = 'child-inline'
     CHILD_REFUSAL = 'child-refusal'
+    REMOTE_FRAME = 'remote-frame'
     SILENT = 'silent'
     SOCKET = 'socket'
     SOCKET_EXCHANGE = 'socket-exchange'
@@ -2055,6 +2056,91 @@ def child_inline(client: capture.Cdp) -> None:
             print('inline child inherited the parent origin and base with its own document and globals', flush=True)
 
 
+def remote_frame(client: capture.Cdp) -> None:
+    child = ('text/html', b"""<!doctype html><title>Order</title>
+        <body style="margin:0;background:#0080ff"><script>
+            let blocked = false;
+            try { parent.document.title; } catch (e) { blocked = e.name === 'SecurityError'; }
+            onmessage = e => {
+                if (e.source !== parent) return;
+                if (e.data === 'reload') location.reload();
+                else parent.postMessage([document.title, e.data.kind, e.origin], e.origin);
+            };
+            const initial = [innerWidth, innerHeight];
+            function report() {
+                if (!innerWidth && !innerHeight) {
+                    requestAnimationFrame(report);
+                    return;
+                }
+                parent.postMessage([location.pathname, top === parent, parent !== window, blocked,
+                                    innerWidth, innerHeight, initial], '*');
+            }
+            report();
+        </script>""")
+    final = ('text/html', b'<!doctype html><link rel=icon href=data:,><title>Receipt</title>done')
+    with application('', assets={'/order': child, '/receipt': final}) as (shop, remote, _, _):
+        destination = shop.removesuffix('/menu').replace('127.0.0.1', 'localhost')
+        content = f"""<!doctype html><link rel=icon href=data:,><title>Checkout</title>
+            <script>
+                window.log = [];
+                window.first = null;
+                window.complete = new Promise(resolve => window.finish = resolve);
+                onmessage = e => {{
+                    const child = document.querySelector('iframe');
+                    if (e.origin !== '{destination}' || e.source !== child.contentWindow) return;
+                    if (!first) first = e.source;
+                    let blocked = false;
+                    try {{ e.source.document; }} catch (err) {{ blocked = err.name === 'SecurityError'; }}
+                    log.push([e.data, first === e.source, child.contentDocument === null, blocked]);
+                    if (e.data[0] === '/order') {{
+                        e.source.postMessage({{kind:'wrong'}}, location.origin);
+                        e.source.postMessage({{kind:'tea'}}, e.origin);
+                    }}
+                    if (log.length === 2) e.source.postMessage('reload', e.origin);
+                    if (log.length === 4) finish();
+                }};
+            </script>
+            <body style="margin:0">Checkout
+            <iframe style="position:absolute;top:40px;left:20px;width:160px;height:80px;border:0"
+                src="{destination}/order"></iframe>
+            <script>window.hostSize = document.querySelector('iframe').offsetWidth;</script>"""
+        with application('', assets={'/checkout': ('text/html', content.encode())}) as (source, local, _, _):
+            origin = source.removesuffix('/menu')
+            with capture.visit(client, origin + '/checkout') as page:
+                value = client.evaluate(page, "complete.then(() => JSON.stringify([hostSize, frames.length, log]))", timeout=6)
+
+                def exchange(initial: list[int]) -> list:
+                    return [
+                        [['/order', True, True, True, 160, 80, initial], True, True, True],
+                        [['Order', 'tea', origin], True, True, True],
+                    ]
+
+                # Chromium can start the first script before the child has a layout viewport.
+                outcomes = [([160, 1, exchange(first) + exchange([160, 80])], first) for first in ([0, 0], [160, 80])]
+                actual = json.loads(value) if isinstance(value, str) else None
+                for expected, first in outcomes:
+                    if actual == expected:
+                        print(f'first script viewport {first}, settled and reloaded at 160x80', flush=True)
+                        break
+                else:
+                    raise ValueError(f'wrong cross-origin exchange: {value!r}')
+                expect_paths(local, '/checkout')
+                expect_paths(remote, '/order', '/order')
+                print('cross-origin frame isolated globals and exchanged messages over reload', flush=True)
+                text(client, page, f"setTimeout(() => location.assign('{destination}/receipt'), 30); 'leaving'")
+                expect_paths(remote, '/receipt')
+                deadline = time.monotonic() + 5
+                while text(client, page, 'document.title') != 'Receipt':
+                    if time.monotonic() > deadline:
+                        raise TimeoutError('top-level checkout navigation stalled')
+                if text(client, page, "JSON.stringify([location.href, frames.length, typeof first])") != json.dumps(
+                        [destination + '/receipt', 0, 'undefined'], separators=(',', ':')):
+                    raise ValueError('cross-origin checkout retained prior state')
+                if not local.empty() or not remote.empty():
+                    raise ValueError('checkout made additional requests')
+                print('cross-origin navigation replaced the frame tree', flush=True)
+
+
 def refused_children(client: capture.Cdp) -> None:
     with (
         application(ANSWER) as (other, peer, _, _),
@@ -2079,7 +2165,26 @@ def refused_children(client: capture.Cdp) -> None:
             screenshot(client, page)
         if requests.get(timeout=2)[0] != '/replacement' or not requests.empty() or not peer.empty():
             raise ValueError('a refused child generated an extra request')
-        print('cross-origin, sandboxed, missing, fragmented, userinfo, restricted and nested child loads refused', flush=True)
+        address = other.removesuffix('/menu').replace('127.0.0.1', 'localhost') + '/restricted'
+        with capture.visit(client, root + '/replacement') as page:
+            client.send('Network.enable', session=page)
+            text(client, page, f"""
+                const child = document.createElement('iframe');
+                child.src = '{address}';
+                document.body.appendChild(child);
+                'requested'
+            """)
+            sent = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+            failed = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+            if (sent['request']['url'] != address or failed['requestId'] != sent['requestId']
+                    or failed['type'] != 'Document' or failed['errorText'] != 'Unsupported frame response'):
+                raise ValueError(f'wrong cross-site failure: {sent!r}, {failed!r}')
+            if text(client, page, "child.remove(); location.pathname") != '/replacement':
+                raise ValueError('cross-site frame refusal lost its parent')
+            screenshot(client, page)
+        expect_paths(requests, '/replacement')
+        expect_paths(peer, '/restricted')
+        print('cross-port, sandboxed, missing, fragmented, userinfo, restricted and nested child loads refused', flush=True)
 
 
 def child_load(client: capture.Cdp) -> None:
@@ -3267,6 +3372,7 @@ def connected(browser: Path, profile: Path | None = None) -> Iterator[capture.Cd
 
 
 CONTROL_CASES = {
+    Case.REMOTE_FRAME: remote_frame,
     Case.ORIGIN_NAVIGATION: origin_navigation,
     Case.WORKER_FETCH: worker_fetch,
     Case.SERVICE_REQUEST: service_request,

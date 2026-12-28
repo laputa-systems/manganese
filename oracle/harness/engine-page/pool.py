@@ -269,6 +269,64 @@ def dedicated_lifetime(pages: Path, host: Path) -> None:
     print('dedicated worker charged separately, blocked startup canceled, replacement and tab closure reaped', flush=True)
 
 
+def remote_lifetime(pages: Path, host: Path) -> None:
+    frame = b"""<!doctype html><title>Order</title>
+        <script>
+            onmessage = e => { if (e.source === parent && e.data === 'reload') location.reload(); };
+            parent.postMessage(document.referrer, '*');
+        </script>"""
+    traffic: SimpleQueue[tuple[str, dict[str, str]]] = SimpleQueue()
+    with (
+        journey.connected(host) as client,
+        journey.application('', assets={'/order': ('text/html', frame)}, observed=traffic) as shop,
+        journey.application('') as local,
+    ):
+        target = shop[0].removesuffix('/menu').replace('127.0.0.1', 'localhost')
+        source = local[0].removesuffix('/menu')
+        initial, = pages.glob('page-*')
+        blank = inspect(initial)
+        with journey.capture.visit(client, target + '/menu') as seed:
+            cookie = journey.text(client, seed, "document.cookie='private=one; SameSite=Lax'; document.cookie")
+            if 'private=one' not in cookie or traffic.get(timeout=5)[0] != '/menu':
+                raise ValueError('could not seed the child origin')
+        with journey.capture.visit(client, local[0]) as page:
+            stable = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
+            if len(stable) != 2 or stable.get(initial) != blank:
+                raise ValueError('expected only the new tab and the original blank tab')
+
+            def request(script: str) -> int:
+                result = client.evaluate(page, f"""new Promise(resolve => {{
+                    window.onmessage = e => {{
+                        if (e.source === frames[0] && e.origin === '{target}') resolve(e.data);
+                    }};
+                    {script}
+                }})""", timeout=5)
+                path, headers = traffic.get(timeout=5)
+                if (result != source + '/' or path != '/order' or headers.get('referer') != result
+                        or headers.get('sec-fetch-site') != 'cross-site' or headers.get('sec-fetch-dest') != 'iframe'
+                        or 'cookie' in headers):
+                    raise ValueError(f'unexpected child request: {path!r}, {headers!r}, {result!r}')
+                return worker_pid(pages, stable, b'--frame')
+
+            first = request(f"""
+                const frame = document.createElement('iframe');
+                frame.src = '{target}/order';
+                document.body.appendChild(frame);
+            """)
+            second = request(f"frames[0].postMessage('reload', '{target}');")
+            if second == first or (Path('/proc') / str(first)).exists():
+                raise ValueError('reloading the child retained its process')
+            if journey.text(client, page, "document.querySelector('iframe').remove(); 'removed'") != 'removed':
+                raise ValueError('could not remove the child')
+            wait_for_exit(client, pages, stable, second)
+            if not traffic.empty():
+                raise ValueError('unexpected request during child removal')
+        wait_for_exit(client, pages, {initial: blank}, second)
+    if list(pages.glob('page-*')) or counters(pages / 'memory.events')['max']:
+        raise ValueError('unexpected renderer retention or memory pressure after child removal')
+    print('isolated child reloaded and exited without first-party cookies or parent replacement', flush=True)
+
+
 def service_lifetime(pages: Path, host: Path) -> None:
     script = b"""
         self.oninstall = e => e.waitUntil(skipWaiting());
@@ -591,6 +649,7 @@ def main() -> None:
             dedicated_lifetime(pages, host)
             service_lifetime(pages, host)
             service_burst(pages, host)
+            remote_lifetime(pages, host)
         admission(pages, host, args.linkage)
         pressure(pages, host)
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)

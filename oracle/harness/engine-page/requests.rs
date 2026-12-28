@@ -14,6 +14,8 @@ unsafe extern "C" {
     unsafe fn lb_identity(agent: Span, platform: Span, languages: *const Span, count: usize) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_emulate(width: u32, height: u32, locale: Span, time_zone: Span) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_frame_address(frame: Span, parent: Span) -> c_int;
     unsafe fn lb_address(data: *const u8, length: usize) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_address_with_referrer(data: *const u8, length: usize, referrer: Span) -> c_int;
@@ -66,7 +68,18 @@ impl Host {
         let address = request.address_text(&data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if request.id() <= id { return Err(io::ErrorKind::InvalidData.into()); }
         let id = request.id();
+        #[cfg(feature = "embedded")]
+        let child = self.root == super::super::Root::Frame;
+        #[cfg(feature = "embedded")]
+        if child && !matches!(request, ToPage::SetAddressWithReferrer { .. }) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let status = match &request {
+            #[cfg(feature = "embedded")]
+            // SAFETY: the isolated frame copies the two validated spans during this call.
+            ToPage::SetAddressWithReferrer { referrer, .. } if child => unsafe {
+                lb_frame_address(span(address), span(referrer))
+            },
             // SAFETY: the host owns the initialized document. The URL is borrowed only for this call.
             ToPage::SetAddress { .. } => unsafe { lb_address(address.as_ptr(), address.len()) },
             #[cfg(feature = "embedded")]
@@ -177,11 +190,18 @@ impl Host {
                 FromPage::Completed { id }
             }
             #[cfg(feature = "embedded")]
+            (ToPage::RemoteFrame { event, .. }, None) => {
+                super::super::frame::deliver(event)?;
+                FromPage::Completed { id }
+            }
+            #[cfg(feature = "embedded")]
             (ToPage::Worker { serial, event, .. }, None) => {
                 super::super::dedicated::deliver(serial, event)?;
                 FromPage::Completed { id }
             }
             (ToPage::TakeRequest { .. }, None) => {
+                #[cfg(feature = "embedded")]
+                if let Some(message) = super::super::frame::take(id) { return Ok((message, None)); }
                 #[cfg(feature = "embedded")]
                 if let Some(message) = super::socket::take(id) { return Ok((message, None)); }
                 #[cfg(feature = "embedded")]
@@ -193,6 +213,7 @@ impl Host {
                     Some(message) => message,
                     #[cfg(feature = "embedded")]
                     None => {
+                        if let Some(message) = super::super::frame::take(id) { return Ok((message, None)); }
                         if let Some(message) = super::socket::take(id) { return Ok((message, None)); }
                         if let Some(message) = super::super::dedicated::take(id)? { return Ok((message, None)); }
                         if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
