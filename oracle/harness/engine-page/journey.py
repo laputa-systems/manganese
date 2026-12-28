@@ -72,6 +72,7 @@ class Case(StrEnum):
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
+    ASSETS = 'assets'
     QUEUE = 'queue'
     FRAGMENTS = 'fragments'
     WIDE = 'wide'
@@ -739,6 +740,60 @@ def timed_services(client: capture.Cdp) -> None:
                 raise ValueError('sibling did not see the committed values')
         print('silent timer and animation frame wrote cookies and storage visible to a sibling', flush=True)
 
+
+def live_assets(client: capture.Cdp) -> None:
+    css = b'#asset { color: rgb(13, 42, 71) }'
+    script = b'window.executions++; document.querySelector("#asset").textContent = "ready"'
+    assets = {
+        '/assets': ('text/html', b'<!doctype html><p id=asset>loading</p>'),
+        '/late.css?v=2': ('text/css', css),
+        '/late.js': ('application/javascript', script),
+        '/wrong.css': ('text/plain', b'#asset { color: red }'),
+        '/wrong.js': ('text/plain', b'window.executions++'),
+    }
+    with application('', assets=assets) as (url, requests, _, _), capture.visit(client, url.removesuffix('/menu') + '/assets') as page:
+        root = url.removesuffix('/menu')
+        client.send('Network.enable', session=page)
+        response = client.send('Runtime.evaluate', {'expression': """
+            window.executions = 0;
+            window.addAsset = (tag, path) => new Promise(resolve => {
+                const element = document.createElement(tag);
+                if (tag === 'link') {
+                    element.rel = 'stylesheet';
+                    element.href = path;
+                } else {
+                    element.src = path;
+                }
+                element.onload = () => resolve('loaded');
+                element.onerror = () => resolve('error');
+                document.head.append(element);
+            });
+            new Promise(resolve => setTimeout(resolve, 30)).then(() =>
+                Promise.all([addAsset('link', '/late.css?v=2'), addAsset('script', '/late.js')])
+            ).then(JSON.stringify)
+        """, 'returnByValue': True, 'awaitPromise': True}, session=page, timeout=8)
+        if response.get('result', {}).get('value') != '["loaded","loaded"]':
+            raise ValueError(f'late resources did not load: {response!r}')
+        state = """[executions, document.querySelector('#asset').textContent,
+                    getComputedStyle(document.querySelector('#asset')).color].join('|')"""
+        if text(client, page, state) != '1|ready|rgb(13, 42, 71)':
+            raise ValueError('script or stylesheet missing from the live document')
+        pending = {root + '/late.js': ('Script', script), root + '/late.css?v=2': ('Stylesheet', css)}
+        while pending:
+            event = client.wait_event('Network.responseReceived', session=page, timeout=5)
+            kind, body = pending.pop(event['response']['url'])
+            report = client.send('Network.getResponseBody', {'requestId': event['requestId']}, session=page)
+            if event['type'] != kind or report != {'body': body.decode(), 'base64Encoded': False}:
+                raise ValueError(f'wrong resource type or body: {event!r} {report!r}')
+        refused = client.send('Runtime.evaluate', {'expression': """
+            Promise.all([addAsset('link', '/wrong.css'), addAsset('script', '/wrong.js')]).then(JSON.stringify)
+        """, 'returnByValue': True, 'awaitPromise': True}, session=page, timeout=8)
+        if (refused.get('result', {}).get('value') != '["error","error"]'
+                or text(client, page, state) != '1|ready|rgb(13, 42, 71)'):
+            raise ValueError(f'wrong type changed the document: {refused!r}')
+        arrived = [requests.get(timeout=5)[0] for _ in range(len(assets))]
+        if sorted(arrived) != sorted(assets) or not requests.empty():
+            raise ValueError(f'wrong asset requests: {arrived!r}')
 
 def queued_fetches(client: capture.Cdp) -> None:
     paths = [f'/query-{i}' for i in range(8)]
@@ -2335,6 +2390,8 @@ def run(browser: Path, case: Case) -> None:
             media_elements(client)
         elif case is Case.INCOMPLETE:
             incomplete(client)
+        elif case is Case.ASSETS:
+            live_assets(client)
         elif case is Case.QUEUE:
             queued_fetches(client)
         elif case is Case.FRAGMENTS:

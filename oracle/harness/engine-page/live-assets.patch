@@ -1,0 +1,130 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -250,3 +250,3 @@
+
+-    pub fn take_request(&mut self) -> io::Result<Option<(NonZeroU64, String)>> {
++    pub fn take_request(&mut self) -> io::Result<Option<(NonZeroU64, web_protocol::RequestKind, String)>> {
+         self.wake = None;
+@@ -260,3 +260,3 @@
+             }
+-            FromPage::Request { serial, reference, .. } => Ok(Some((serial, reference))),
++            FromPage::Request { serial, kind, reference, .. } => Ok(Some((serial, kind, reference))),
+             _ => Err(io::ErrorKind::InvalidData.into()),
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -117,3 +117,3 @@
+     fn update_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
+-        while let Some((serial, reference)) = self.page.take_request()? {
++        while let Some((serial, kind, reference)) = self.page.take_request()? {
+             if self.pending.len() == MAX_ACTIVE_SUBRESOURCES || self.pending.iter().any(|item| item.serial == serial) {
+@@ -121,4 +121,4 @@
+             }
+-            let transfer = crate::network::xhr(events.clone(), self.frame.clone(), self.loader.clone(),
+-                self.page.network_document().cloned(), reference);
++            let transfer = crate::network::subresource(events.clone(), self.frame.clone(), self.loader.clone(),
++                self.page.network_document().cloned(), kind, reference);
+             self.pending.push(Pending { serial, transfer: Box::pin(transfer) });
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -273,3 +273,7 @@
+         if !http1::redirect::is_redirect_status(response.head.response_code()) {
+-            let request_format = request_format(&response.head, navigation.kind());
++            let request_format = if navigation.is_live_resource() && matches!(navigation.kind(), Kind::Style | Kind::Script) {
++                Some(web_protocol::ResponseFormat::Text)
++            } else {
++                request_format(&response.head, navigation.kind())
++            };
+             if navigation.kind() != Kind::Image && request_format != Some(web_protocol::ResponseFormat::Wasm) {
+@@ -285,2 +289,5 @@
+         }
++        if navigation.is_live_resource() && matches!(navigation.kind(), Kind::Style | Kind::Script) {
++            return Err(io::Error::new(io::ErrorKind::Unsupported, "Redirected live resource"));
++        }
+         let mut locations = response.head.enumerate_header(b"Location");
+@@ -314,4 +321,5 @@
+
+-pub async fn xhr(
+-    events: devtools_endpoint::endpoint::EventPublisher, frame: String, loader: String, base: Option<Document>, reference: String,
++pub async fn subresource(
++    events: devtools_endpoint::endpoint::EventPublisher, frame: String, loader: String, base: Option<Document>,
++    kind: web_protocol::RequestKind, reference: String,
+ ) -> io::Result<Load> {
+@@ -319,3 +327,3 @@
+     let url = document.url.join(&reference).map_err(|_| io::ErrorKind::InvalidInput)?;
+-    let mut observation = Navigation::new(&events, &frame, &loader, Kind::Xhr);
++    let mut observation = Navigation::live(&events, &frame, &loader, kind);
+     let deadline = Instant::now() + Duration::from_secs(15);
+@@ -337,3 +345,3 @@
+     let url = base.url.join(reference).map_err(|_| io::ErrorKind::InvalidInput)?;
+-    let mut observation = Navigation::new(&loading.events, &loading.frame, &loading.loader, kind);
++    let mut observation = Navigation::parser(&loading.events, &loading.frame, &loading.loader, kind);
+     let fetch = Fetch { document: base, policy: base.policy };
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -23,3 +23,7 @@
+
++#[derive(Clone, Copy, Eq, PartialEq)]
++enum Initiator { Navigation, Parser, Script }
++
+ pub struct Navigation<'a> {
++    initiator: Initiator,
+     kind: Kind,
+@@ -111,9 +115,24 @@
+     pub fn start(events: &'a EventPublisher, frame: &'a str, loader: &'a str) -> Self {
+-        Self::new(events, frame, loader, Kind::Document)
++        Self::new(events, frame, loader, Kind::Document, Initiator::Navigation)
++    }
++
++    pub(super) fn parser(events: &'a EventPublisher, frame: &'a str, loader: &'a str, kind: Kind) -> Self {
++        Self::new(events, frame, loader, kind, Initiator::Parser)
+     }
+
+-    pub(super) fn new(events: &'a EventPublisher, frame: &'a str, loader: &'a str, kind: Kind) -> Self {
++    pub(super) fn live(events: &'a EventPublisher, frame: &'a str, loader: &'a str, request: web_protocol::RequestKind) -> Self {
++        let kind = match request {
++            web_protocol::RequestKind::Fetch => Kind::Xhr,
++            web_protocol::RequestKind::Style => Kind::Style,
++            web_protocol::RequestKind::Script => Kind::Script,
++        };
++        Self::new(events, frame, loader, kind, Initiator::Script)
++    }
++
++    pub(super) fn is_live_resource(&self) -> bool { self.initiator == Initiator::Script }
++
++    fn new(events: &'a EventPublisher, frame: &'a str, loader: &'a str, kind: Kind, initiator: Initiator) -> Self {
+         let request = if kind == Kind::Document { loader.to_owned() } else { RandomIds.target_id() };
+         let child_frame = (kind == Kind::ChildDocument).then(|| RandomIds.target_id());
+-        Self { events, frame, loader, child_frame, kind, request, capture: None, redirect: None }
++        Self { events, frame, loader, child_frame, initiator, kind, request, capture: None, redirect: None }
+     }
+@@ -152,6 +171,6 @@
+         let document = if self.kind == Kind::Document { url } else { &base.url[..Position::AfterQuery] };
+-        let (initiator, priority) = match self.kind {
+-            Kind::Document => (r#"{"type":"other"}"#.to_owned(), "VeryHigh"),
+-            Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), "High"),
+-            Kind::Script | Kind::Style | Kind::Image | Kind::ChildDocument => (
++        let (initiator, priority) = match self.initiator {
++            Initiator::Navigation => (r#"{"type":"other"}"#.to_owned(), "VeryHigh"),
++            Initiator::Script => (r#"{"type":"script"}"#.to_owned(), "High"),
++            Initiator::Parser => (
+                 format!(r#"{{"type":"parser","url":{}}}"#, string(document)),
+@@ -167,6 +186,6 @@
+         if self.capture.is_none() {
+-            self.capture = Some(match self.kind {
+-                Kind::Document => self.events.observe_document(self.frame, self.loader),
+-                Kind::Xhr => self.events.observe_resource(self.frame, self.loader, &self.request)?,
+-                Kind::Style | Kind::Script | Kind::Image | Kind::ChildDocument => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
++            self.capture = Some(match self.initiator {
++                Initiator::Navigation => self.events.observe_document(self.frame, self.loader),
++                Initiator::Script => self.events.observe_resource(self.frame, self.loader, &self.request)?,
++                Initiator::Parser => self.events.observe_parser_resource(self.frame, self.loader, &self.request)?,
+             });
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -534,3 +534,5 @@
+             let command = ToPage::TakeRequest { id };
+-            let request = FromPage::Request { id, serial: NonZeroU64::MIN, reference: "/tea".into() };
++            let request = FromPage::Request {
++                id, serial: NonZeroU64::MIN, kind: web_protocol::RequestKind::Fetch, reference: "/tea".into(),
++            };
+             reply(&b, &request, None).unwrap();

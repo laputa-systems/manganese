@@ -3,7 +3,7 @@ use std::ffi::{c_int, c_uint, c_void};
 use std::io;
 use std::num::NonZeroU64;
 
-use web_protocol::{Failure, FromPage, Identity, RequestState, ResponseFormat, ToPage, Utf16};
+use web_protocol::{Failure, FromPage, Identity, RequestKind, RequestState, ResponseFormat, ToPage, Utf16};
 
 use super::{Host, Reply, packet};
 use super::super::Span;
@@ -18,7 +18,7 @@ unsafe extern "C" {
     #[cfg(feature = "embedded")]
     unsafe fn lb_navigate_fragment(page: *mut c_void, address: *const u8, length: usize) -> c_int;
     unsafe fn lb_title(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
-    unsafe fn lb_take_request(page: *mut c_void, serial: &mut u64, path: *mut u8,
+    unsafe fn lb_take_request(page: *mut c_void, kind: &mut u32, serial: &mut u64, path: *mut u8,
         capacity: usize, written: &mut usize) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_next_wake(page: *mut c_void, milliseconds: &mut u32) -> c_int;
@@ -141,16 +141,22 @@ impl Host {
             }
             (ToPage::TakeRequest { .. }, None) => {
                 let mut path = [0; web_protocol::MAX_PATH];
-                let (mut serial, mut written) = (0, 0);
-                // SAFETY: the document is live on this thread and all three writable outputs are disjoint.
+                let (mut kind, mut serial, mut written) = (u32::MAX, 0, 0);
+                // SAFETY: the document is live on this thread and all four writable outputs are disjoint.
                 let status = unsafe {
-                    lb_take_request(self.page, &mut serial, path.as_mut_ptr(), path.len(), &mut written)
+                    lb_take_request(self.page, &mut kind, &mut serial, path.as_mut_ptr(), path.len(), &mut written)
                 };
                 super::check(status, written, path.len())?;
                 match NonZeroU64::new(serial) {
                     Some(serial) => {
                         let reference = std::str::from_utf8(&path[..written]).map_err(|_| Failure::Internal)?;
-                        FromPage::Request { id, serial, reference: reference.into() }
+                        let kind = match kind {
+                            0 => RequestKind::Fetch,
+                            1 => RequestKind::Style,
+                            2 => RequestKind::Script,
+                            _ => return Err(Failure::Internal),
+                        };
+                        FromPage::Request { id, serial, kind, reference: reference.into() }
                     }
                     #[cfg(feature = "embedded")]
                     None if written == 0 => {

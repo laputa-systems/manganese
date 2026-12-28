@@ -132,7 +132,7 @@ impl Browser {
 
     fn pending_get(&mut self, expected: RequestState) -> ResultOf<(FromPage, NonZeroU64)> {
         let (message, body) = self.exchange(ToPage::TakeRequest { id: self.next_id }, None)?;
-        let (FromPage::Request { serial, reference, .. }, None) = (&message, body) else {
+        let (FromPage::Request { serial, reference, kind: web_protocol::RequestKind::Fetch, .. }, None) = (&message, body) else {
             return Err(format!("expected a pending GET, got {message:?}").into());
         };
         if reference != "/next" { return Err(format!("unexpected request {reference:?}").into()); }
