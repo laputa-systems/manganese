@@ -645,7 +645,7 @@ fingerprinting alone rebuilt 12, including LibWeb and its bindings.
 Each C++ input uses its own response file. Compile at most one
 file per reserved CPU.
 
-[The host link](browser.sh) overlays the normal Cargo inputs and
+[The host link](browser_linux.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
 with [worker.rs](worker.rs), removes the direct control JavaScript and font
 dependencies, and uses the same [protocol source](https://github.com/laputa-systems/vanadium/tree/be19a34163ce1ff38940ec55af5bfcd546a3ba60/crates/web-protocol)

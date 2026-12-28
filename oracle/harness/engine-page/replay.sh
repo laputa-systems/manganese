@@ -252,7 +252,7 @@ if [ "$variant" = static ]; then
     run_job sh "$patches/suffix.sh" "$wpt_stage" "$out"
     run_job sh "$patches/check-static.sh" "$probe" "$wpt_stage"
     run_job sh "$patches/page-shell.sh" "$wpt_stage" "$out" "$runtime"
-    run_job sh "$patches/browser.sh" "$wpt_stage" "$out"
+    run_job sh "$patches/browser_linux.sh" "$wpt_stage" "$out"
     exit
 fi
 lib="$root/Build/release/lib/liblagom-web.so.0.1.0"

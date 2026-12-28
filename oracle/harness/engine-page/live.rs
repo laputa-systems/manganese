@@ -120,17 +120,17 @@ impl Host {
             };
         }
         let mut written = 0;
-        // SAFETY: dispatch owns the open document and both writable outputs.
-        // The vector covers the checked viewport or content dimensions.
-        let status = unsafe {
-            if whole {
-                #[cfg(feature = "local-page")]
-                { lb_capture(self.page, width, height, rgba.as_mut_ptr(), rgba.len(), &mut written) }
-                #[cfg(not(feature = "local-page"))]
-                { return Err(Failure::Unsupported); }
-            } else {
-                lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written)
-            }
+        let status = if whole {
+            #[cfg(feature = "local-page")]
+            // SAFETY: dispatch owns the open document and the two exclusive outputs.
+            // The buffer covers the checked full content dimensions.
+            unsafe { lb_capture(self.page, width, height, rgba.as_mut_ptr(), rgba.len(), &mut written) }
+            #[cfg(not(feature = "local-page"))]
+            return Err(Failure::Unsupported);
+        } else {
+            // SAFETY: dispatch owns the open document and the two exclusive outputs.
+            // The buffer covers the checked viewport.
+            unsafe { lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written) }
         };
         compose(status, written, &mut rgba)?;
         Ok((frame, rgba))
