@@ -1,4 +1,4 @@
-//! Browser-mediated GETs. Each serial identifies one in-flight response.
+//! Browser-mediated GETs and WebSocket traffic. Each serial is local to a document and request type.
 use std::ffi::{c_int, c_uint, c_void};
 use std::io;
 use std::num::NonZeroU64;
@@ -158,7 +158,14 @@ impl Host {
                 let data = super::encode_text(&text[..written])?;
                 return Ok((FromPage::Title { id, bytes: data.len() as u32 }, Some(data)));
             }
+            #[cfg(feature = "embedded")]
+            (ToPage::Socket { serial, event, .. }, None) => {
+                super::socket::deliver(serial, event)?;
+                FromPage::Completed { id }
+            }
             (ToPage::TakeRequest { .. }, None) => {
+                #[cfg(feature = "embedded")]
+                if let Some(message) = super::socket::take(id) { return Ok((message, None)); }
                 let mut path = [0; web_protocol::MAX_PATH];
                 #[cfg(feature = "embedded")]
                 if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
@@ -181,6 +188,7 @@ impl Host {
                     }
                     #[cfg(feature = "embedded")]
                     None if written == 0 => {
+                        if let Some(message) = super::socket::take(id) { return Ok((message, None)); }
                         if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
                         let mut delay = 0;
                         // SAFETY: the live page and delay slot are exclusive for this call.

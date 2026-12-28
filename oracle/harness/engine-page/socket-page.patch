@@ -1,0 +1,120 @@
+--- a/Libraries/LibWeb/WebSockets/WebSocket.cpp
++++ b/Libraries/LibWeb/WebSockets/WebSocket.cpp
+@@ -16,2 +16,3 @@
+ #include <LibFetch/UpgradeInsecureRequests/AbstractOperations.h>
++#include <AK/NeverDestroyed.h>
+ #include <LibGC/Heap.h>
+@@ -52,2 +53,3 @@
+     void close() { m_close_requested = true; }
++    GC::Cell* socket() const { return m_web_socket.ptr(); }
+
+@@ -115,5 +117,59 @@
+
+-bool web_web_socket_has_connection(void*)
++enum class SocketOp : u32 {
++    Open = 1,
++    Text = 2,
++    Binary = 3,
++    Close = 4,
++    Sent = 5,
++    Failed = 6,
++};
++using QueueSocketAction = bool (*)(u32, u16, u8 const*, size_t);
++static QueueSocketAction queue_action;
++static NeverDestroyed<GC::Root<WebSocketConnection>> active_root;
++static auto& active = active_root.get();
++
++extern "C" void lb_install_socket(QueueSocketAction);
++extern "C" bool lb_socket_event(u32, u32, u8 const*, size_t);
++
++extern "C" void lb_install_socket(QueueSocketAction callback)
++{
++    active = {};
++    queue_action = callback;
++}
++
++extern "C" bool lb_socket_event(u32 kind, u32 value, u8 const* bytes, size_t length)
++{
++    if (!active)
++        return false;
++    auto* target = active->socket();
++    auto op = static_cast<SocketOp>(kind);
++    switch (op) {
++    case SocketOp::Open:
++        web_web_socket_on_open(target);
++        break;
++    case SocketOp::Text:
++    case SocketOp::Binary:
++        web_web_socket_on_message(target, { bytes, length }, op == SocketOp::Text);
++        break;
++    case SocketOp::Sent:
++        web_web_socket_on_message_bytes_transmitted(target, value);
++        break;
++    case SocketOp::Close:
++        web_web_socket_on_closing_handshake_started(target);
++        web_web_socket_on_close(target, value, Utf16String::from_utf8(StringView { bytes, length }).into_raw(), true);
++        active = {};
++        break;
++    case SocketOp::Failed:
++        active->fail_to_connect();
++        active = {};
++        break;
++    default:
++        return false;
++    }
++    return true;
++}
++
++bool web_web_socket_has_connection(void* connection)
+ {
+-    return false;
++    return active && active.ptr() == &connection_from_abi(connection);
+ }
+@@ -125,10 +181,22 @@
+
+-void web_web_socket_close(void* connection, u16, ReadonlyBytes)
++void web_web_socket_close(void* connection, u16 code, ReadonlyBytes reason)
+ {
+     connection_from_abi(connection).close();
++    if (!web_web_socket_has_connection(connection))
++        return;
++    if (!queue_action(to_underlying(SocketOp::Close), code, reason.data(), reason.size())) {
++        active->fail_to_connect();
++        active = {};
++    }
+ }
+
+-void web_web_socket_send(void* connection, ReadonlyBytes, bool)
++void web_web_socket_send(void* connection, ReadonlyBytes bytes, bool is_text)
+ {
+-    connection_from_abi(connection).fail_to_connect();
++    if (!web_web_socket_has_connection(connection))
++        return;
++    auto op = is_text ? SocketOp::Text : SocketOp::Binary;
++    if (!queue_action(to_underlying(op), 0, bytes.data(), bytes.size())) {
++        active->fail_to_connect();
++        active = {};
++    }
+ }
+@@ -208,3 +276,3 @@
+
+-ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::Request> const&, Vector<Utf16String> const&, HTML::EnvironmentSettingsObject&, NonnullRefPtr<LoaderConfigSnapshot const> const&)
++ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::Request> const& request, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const&)
+ {
+@@ -215,3 +283,15 @@
+         return Error::from_string_literal("The document of the WebSocket was unloaded before it connected");
+-    return Error::from_string_literal("RequestServer is currently unavailable");
++    auto const& url = request->current_url();
++    if (!queue_action || active || !protocols.is_empty() || url.scheme() != "http"sv || url.includes_credentials()
++        || !url.origin().is_same_origin(client.origin()))
++        return Error::from_string_literal("Unsupported WebSocket request");
++    auto path = url.serialize_path();
++    auto query = url.query();
++    if (path.contains("//"sv) || path.length() > 4096 || (query.has_value() && query->length() > 4096))
++        return Error::from_string_literal("Unsupported WebSocket path");
++    auto reference = query.has_value() ? TRY(String::formatted("{}?{}", path, *query)) : TRY(String::from_utf8(path));
++    if (!queue_action(to_underlying(SocketOp::Open), 0, reference.bytes().data(), reference.bytes().size()))
++        return Error::from_string_literal("WebSocket connection refused");
++    active = GC::make_root(*this);
++    return {};
+ }

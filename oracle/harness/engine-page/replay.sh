@@ -214,7 +214,7 @@ if [ "$variant" = static ]; then
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client frame suffix caption margin-trim trim-layout; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page frame suffix caption margin-trim trim-layout; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     if [ -d "$out/inputs" ]; then

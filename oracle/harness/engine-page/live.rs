@@ -22,6 +22,10 @@ mod viewport;
 #[path = "requests.rs"]
 mod requests;
 
+#[cfg(feature = "embedded")]
+#[path = "socket-page.rs"]
+mod socket;
+
 #[cfg(feature = "requests")]
 #[path = "tree.rs"]
 mod tree;
@@ -58,6 +62,8 @@ pub(super) struct Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        #[cfg(feature = "embedded")]
+        socket::release();
         // SAFETY: the initial thread owns the sole handle until drop. The
         // facade accepts null if opening the document failed or was skipped.
         unsafe { lb_close(self.page) }
@@ -70,6 +76,8 @@ impl Host {
         if unsafe { lb_initialize() } != 0 { return Err(io::Error::other("lb_initialize failed")); }
         #[cfg(feature = "local-page")]
         services::install()?;
+        #[cfg(feature = "embedded")]
+        socket::install();
         Ok(Self {
             page: std::ptr::null_mut(),
             #[cfg(feature = "requests")]

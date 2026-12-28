@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket socket-exchange keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -830,16 +830,51 @@ to stop and release its lease on destruction, even though this host
 never hands it a donor request. Removing that last object failed to
 link the loader and the handle.
 
-The `socket` journey opens a WebSocket to a local listener. At
+The `socket` journey asks for the unsupported `order` subprotocol. At
 `58f20740` the page disconnected. Now the script observes CONNECTING,
 then an error and an unclean close with code 1006 and state CLOSED.
 Sending while connecting throws InvalidStateError. Sending after
 close or while a second socket is closing triggers no extra callback. Closing
 the second socket immediately produces just one error and close for
 that socket. Only the final HTTP callback reaches the listener.
-This checks refusal and continued page service. WebSocket transport
-remains unsupported. Removing six native inputs reduced the static
-file by 613,144 bytes. The linked shell was byte-identical.
+This checks refusal and continued page service. Removing six native
+inputs originally reduced the static file by 613,144 bytes. The
+linked shell was byte-identical.
+
+### WebSockets on loopback
+
+The `socket-exchange` journey uses a [local peer](socket_fixture.py).
+Hydrogen r2 and the direct Ladybird host both upgraded the request,
+echoed text and binary data, reported nine buffered bytes after both
+sends and closed cleanly with code 3000 and reason `bye`. The embedded
+page originally failed before the request. The private browser now
+uses the donor's WebSocket bindings and events with a
+[document queue](socket-page.rs) and a [network worker](socket-network.rs).
+
+The browser resolves a path and query against the committed HTTP
+document. It checks the origin and restricts the destination to
+loopback. The page never gets a stream, a handshake key or the
+HttpOnly cookie. The browser starts a fresh `--socket` role with
+an already connected stream. Under the network filter this worker
+upgrades the connection, handles control frames and sends typed
+events. The browser matches sent lengths in order and drops the
+worker on abort, document replacement or tab close. The handshake
+has ten seconds and a requested close has five seconds.
+
+The test checks the Origin and HttpOnly cookie at the peer, client
+masking, ping and pong, a fragmented UTF-8 code point, binary data
+and orderly close. It also checks a refused upgrade, refusal before
+a second origin sees a request and EOF at the peer when JavaScript
+or tab teardown cancels a pending handshake. A batch of 16 sends
+including a 4,096-byte message reaches the server. A seventeenth
+send or a 4,097-byte message aborts the queued batch. A gateway
+close with registered status [1014](https://www.iana.org/assignments/websocket)
+round-trips even though script cannot initiate it. At Vanadium
+`b640fec3` the same peer close surfaced as 1006.
+
+The page supports one active connection per document. Secure and
+remote WebSockets, subprotocols, compression, response cookie writes
+and CDP WebSocket events remain open.
 
 ### Loupe reader
 
@@ -1069,7 +1104,7 @@ compatibility tests, with different failures in the first test.
 | `crawler_tabs` | 1/1 | 1/1 |
 | `chromium_persistence` | 2/4 | 2/4 |
 | `shd56_detach` | 0/1 | 1/1 |
-| `capture_contract` | 10/15 | 13/15 |
+| `capture_contract` | 11/15 | 13/15 |
 
 The crawler used to stop on `about:blank#second`. It now passes
 with the [fragment command](#same-document-history). The detach workload
@@ -1080,7 +1115,9 @@ document-start isolation test now passes with [a new page](#page-initiated-docum
 Pool relaunch and reveal finalization failed on both browsers.
 The [image policy check](#pausing-image-requests) now passes for
 unapproved HTTP egress. The explicit prefix check still fails.
-Other static failures cover worker targets and WebSockets.
+The [socket relay](#websockets-on-loopback) brings
+`readiness_waits_for_fetch_xhr_timers_and_custom_elements` to a pass.
+The frame and worker target check still fails.
 The pinned SDK's
 `pre_capture_serializes_resources_and_shadow_dom` now passes.
 After the image preloads arrived, the previous failure at
@@ -1667,16 +1704,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 163,703,064 byte static PIE,
-SHA-256 `9a251de2fcada0d54bd7045747c131b95996cd1e1e8609fc151e39e09c6a3e82`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/0b4d13e143f3c1832cfb016fa093c4e82408661c/tools/libweb-probe)
+On 2026-12-28 the browser linked a 164,006,392 byte static PIE,
+SHA-256 `db3c1c75a710a19e00894e854be5c1e8bade7aaadf1274f19bc25a67dd6d8df7`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/4ca09c41fa1b526846be9437ef59c60a4ecbcaf6/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 42 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 43 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1686,10 +1723,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,736 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 123,932,672 bytes charged and the whole trial at
-  165,847,040. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,474,496 renderer bytes.
+  page used 97,928 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,313,600 bytes charged and the whole trial at
+  167,354,368. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 121,929,728 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1705,7 +1742,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,728 KiB under
+  page or network worker. Network virtual size was 132,924 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1731,15 +1768,15 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,116,649 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,118,935 bytes
 of text across 20 Ladybird components. Four additional facade objects
 contributed 126,624 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,237,449 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,241,536 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 363 | 3,277,880 |
+| LibWeb C++ | 363 | 3,280,166 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |

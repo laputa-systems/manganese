@@ -25,11 +25,15 @@ from sample import Basis, CdpError, Document, Outcome, Pair, Reference, Relation
 HERE = Path(__file__).resolve().parent
 
 
-def interrupt_probe() -> None:
+def interrupt_probe(ignore_term: bool) -> None:
     def execute() -> None:
         client = Mock()
         client.send.side_effect = lambda *args: os.kill(os.getpid(), signal.SIGINT)
-        with subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'], start_new_session=True) as child:
+        setup = 'signal.signal(signal.SIGTERM, signal.SIG_IGN);' if ignore_term else ''
+        source = f'import signal; signal.alarm(8); {setup} print("ready", flush=True); signal.pause()'
+        with subprocess.Popen([sys.executable, '-c', source], start_new_session=True, stdout=subprocess.PIPE) as child:
+            if child.stdout.readline() != b'ready\n':
+                raise RuntimeError('interrupt control did not start')
             with patch('journey.subprocess.Popen', return_value=child), patch('capture.Cdp', return_value=client), \
                     patch('journey.local.endpoint', return_value='endpoint'):
                 try:
@@ -430,12 +434,14 @@ class SampleTests(unittest.TestCase):
                 self.assertIn(script + ' -h', result.stderr)
 
     def test_interrupt_reaps_browser_during_sample(self):
-        probe = 'from test_sample import interrupt_probe; interrupt_probe()'
-        result = subprocess.run([sys.executable, '-B', '-c', probe], cwd=HERE,
-                                capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, -signal.SIGINT, result.stderr)
-        self.assertIn(f'closed=1 sends=1 child={-signal.SIGKILL}\nInterrupted.', result.stderr)
-        self.assertNotIn('Traceback', result.stderr)
+        for ignore_term, expected in ((False, signal.SIGTERM), (True, signal.SIGKILL)):
+            with self.subTest(ignore_term=ignore_term):
+                probe = f'from test_sample import interrupt_probe; interrupt_probe({ignore_term})'
+                result = subprocess.run([sys.executable, '-B', '-c', probe], cwd=HERE,
+                                        capture_output=True, text=True, timeout=12)
+                self.assertEqual(result.returncode, -signal.SIGINT, result.stderr)
+                self.assertIn(f'closed=1 sends=1 child={-expected}\nInterrupted.', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
 
     def test_protocol_errors_and_profile_differences_prevent_grading(self):
         doc = Document('dom/a.html', {'one': Basis.HYDROGEN})

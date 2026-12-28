@@ -34,7 +34,9 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/live-assets.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/page-navigation.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/blocked-image.patch"
 child=crates/manganese/src/child.rs
-patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$child" <"$harness/pool.patch"
+cp "$child" "$wpt_stage/$child"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/socket-host.patch"
+patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \
     Cargo.toml >"$wpt_stage/workspace.toml"
@@ -46,6 +48,7 @@ jaq -se --to toml '
     select(length == 3 and .[2].features."local-page" == ["pixels", "requests"]) |
     (.[1] | del(.dependencies."js-engine", .dependencies."font-match", .dependencies."web-font") |
         .dependencies."img-jpeg" = {path: "../../vendor/img/codecs/jpeg"} |
+        .dependencies.websocket = {path: "../websocket"} |
         .dependencies.rand_chacha = "=0.3.1") +
         {features: (.[2].features + {embedded:["local-page"]})}' \
     "$wpt_stage/inputs.json" >"$wpt_stage/Cargo.toml"
@@ -53,7 +56,7 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["img-jpeg","rand_chacha 0.3.1"]
+            .dependencies += ["img-jpeg","rand_chacha 0.3.1","websocket"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"

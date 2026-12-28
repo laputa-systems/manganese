@@ -439,5 +439,5 @@ fn validated_deflate(extensions: &str) -> Result<super::DeflateParams, OpenError
 }
 
 fn valid_close_code(code: u16) -> bool {
-    matches!(code, 1000..=1003 | 1007..=1013 | 3000..=4999)
+    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
 }

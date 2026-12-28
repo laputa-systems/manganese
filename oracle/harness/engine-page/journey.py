@@ -28,6 +28,7 @@ import todos
 import loupe
 import local
 import renderer_pool
+import socket_fixture
 from cdp import CdpError
 from resources_linux import prepare_loopback
 
@@ -69,6 +70,7 @@ class Case(StrEnum):
     CHILD_REFUSAL = 'child-refusal'
     SILENT = 'silent'
     SOCKET = 'socket'
+    SOCKET_EXCHANGE = 'socket-exchange'
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
@@ -135,7 +137,7 @@ def expect_paths(requests: SimpleQueue[tuple[str, str]], *paths: str) -> None:
 @contextmanager
 def application(
     answer: str, *, image_origin: str | None = None, assets: dict[str, tuple[str, bytes]] | None = None,
-    redirects: dict[str, str] | None = None,
+    redirects: dict[str, str] | None = None, sockets: socket_fixture.Peer | None = None,
 ) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
     release = threading.Event()
@@ -153,6 +155,9 @@ def application(
 
         def do_GET(self) -> None:
             requests.put((self.path, self.headers.get('User-Agent', '')))
+            if sockets is not None and self.path in ('/room?table=1', '/denied', '/pending', '/limit', '/overflow'):
+                sockets.serve(self)
+                return
             if redirects is not None and self.path in redirects:
                 self.send_response(302)
                 self.send_header('Location', redirects[self.path])
@@ -2262,6 +2267,113 @@ def incomplete(client: capture.Cdp) -> None:
         print('unsupported navigation and incomplete capture, live DOM and fresh page', flush=True)
 
 
+def socket_exchange(client: capture.Cdp) -> None:
+    peer = socket_fixture.Peer()
+
+    def finished(page: str, expected: list[object]) -> None:
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            events = json.loads(text(client, page, 'JSON.stringify(window.tape)'))
+            if 'closed' in events:
+                if events != expected:
+                    raise ValueError(f'wrong socket events: {events!r}')
+                return
+            time.sleep(0.025)
+        raise ValueError('socket close timed out')
+
+    with application(ANSWER, sockets=peer) as (menu, requests, _, _), application(ANSWER) as (other, second, _, _):
+        url = menu.removesuffix('/menu') + '/basket'
+        with capture.visit(client, url) as page:
+            expect_paths(requests, '/basket')
+            started = text(client, page, """
+                window.tape = [];
+                window.channel = new WebSocket('ws://' + location.host + '/room?table=1');
+                channel.binaryType = 'arraybuffer';
+                channel.onopen = () => {
+                    tape.push('open', channel.readyState);
+                    channel.send('prêts');
+                    channel.send(new Uint8Array([0, 254, 255]));
+                    tape.push(channel.bufferedAmount);
+                };
+                channel.onmessage = e => {
+                    if (typeof e.data === 'string') tape.push(e.data);
+                    else {
+                        tape.push(Array.from(new Uint8Array(e.data)));
+                        channel.close(3000, 'bye');
+                    }
+                };
+                channel.onclose = e => tape.push('closed', e.code, e.reason, e.wasClean,
+                    channel.readyState, channel.bufferedAmount);
+                channel.onerror = () => tape.push('error');
+                JSON.stringify([channel.readyState, document.cookie])
+            """)
+            if json.loads(started) != [0, '']:
+                raise ValueError(f'wrong initial state or exposed HttpOnly cookie: {started}')
+            finished(page, ['open', 1, 9, 'prêts', [0, 254, 255], 'closed', 3000, 'bye', True, 3, 0])
+            expect_paths(requests, '/room?table=1')
+            peer.check([(0x81, 'prêts'.encode()), (0x82, b'\x00\xfe\xff'), (0x8a, b'q'), (0x88, b'\x0b\xb8bye')])
+
+            for path, count, size in (('/limit', 16, 4096), ('/overflow', 17, 1), ('/overflow', 1, 4097)):
+                text(client, page, f"""
+                    window.tape = [];
+                    window.channel = new WebSocket('ws://' + location.host + '{path}');
+                    channel.onopen = () => {{
+                        tape.push('open');
+                        channel.send('x'.repeat({size}));
+                        for (let i = 1; i < {count}; ++i) channel.send(String(i));
+                    }};
+                    channel.onerror = () => tape.push('error');
+                    channel.onclose = e => tape.push('closed', e.code, e.wasClean);
+                    'scheduled'
+                """)
+                if path == '/limit':
+                    finished(page, ['open', 'closed', 1014, True])
+                    peer.check([(0x81, b'x' * size), *((0x81, str(i).encode()) for i in range(1, count)),
+                                (0x88, b'\x03\xf6')])
+                else:
+                    finished(page, ['open', 'error', 'closed', 1006, False])
+                    peer.check([])
+                expect_paths(requests, path)
+
+            def attempt(target: str) -> None:
+                result = text(client, page, f"""
+                    window.tape = [];
+                    window.channel = new WebSocket({json.dumps(target.replace('http:', 'ws:', 1))});
+                    channel.onerror = () => tape.push('error');
+                    channel.onclose = e => tape.push('closed', e.code, e.wasClean);
+                    String(channel.readyState)
+                """)
+                if result != '0':
+                    raise ValueError(f'unexpected initial state: {result}')
+
+            root = menu.removesuffix('/menu')
+            attempt(root + '/denied')
+            finished(page, ['error', 'closed', 1006, False])
+            expect_paths(requests, '/denied')
+            peer.check([])
+            attempt(other.removesuffix('/menu') + '/denied')
+            finished(page, ['error', 'closed', 1006, False])
+            if not second.empty() or not requests.empty():
+                raise ValueError('off-origin socket escaped confinement')
+            attempt(root + '/pending')
+            if not peer.accepted.wait(timeout=5):
+                raise ValueError('no pending handshake')
+            if text(client, page, 'channel.close(); String(channel.readyState)') != '2':
+                raise ValueError('close during the handshake did not enter CLOSING')
+            finished(page, ['error', 'closed', 1006, False])
+            expect_paths(requests, '/pending')
+            peer.check([])
+            peer.accepted.clear()
+            attempt(root + '/pending')
+            if not peer.accepted.wait(timeout=5):
+                raise ValueError('no pending handshake before tab close')
+        expect_paths(requests, '/pending')
+        peer.check([])
+        if not second.empty() or not requests.empty():
+            raise ValueError('unexpected socket request')
+        print('WebSocket upgrade, fragmented echo, binary, close, refusal, cancellation and tab teardown', flush=True)
+
+
 def socket_failure(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, requests, _, _), capture.visit(client, menu) as page:
         if requests.get(timeout=5)[0] != '/menu':
@@ -2494,8 +2606,12 @@ def running(browser: Path, profile: Path | None = None) -> Iterator[tuple[subpro
                 client.close()
         finally:
             if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
             if process.returncode:
                 log.seek(0)
                 sys.stderr.buffer.write(log.read(4096))
@@ -2521,7 +2637,7 @@ Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a she
 A second Ctrl-C forces exit. Restart from the beginning.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), Path(todos.__file__), Path(loupe.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, MARGIN_CASES,
+    modules = (Path(__file__), Path(todos.__file__), Path(loupe.__file__), Path(socket_fixture.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, MARGIN_CASES,
                Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
                local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
@@ -2620,6 +2736,8 @@ def run(browser: Path, case: Case) -> None:
             silent(client)
         elif case is Case.SOCKET:
             socket_failure(client)
+        elif case is Case.SOCKET_EXCHANGE:
+            socket_exchange(client)
         elif case is Case.MEDIA:
             media_surface(client)
             media_elements(client)
