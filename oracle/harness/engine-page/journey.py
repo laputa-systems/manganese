@@ -4133,6 +4133,57 @@ def desktop_session(
                 raise RuntimeError('Tinyland or browser failed during shutdown')
 
 
+def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:
+    def form(color: str) -> tuple[str, bytes]:
+        return 'text/html', f"""<!doctype html><link rel=icon href=data:,>
+            <style>html{{background:#{color}}}input{{width:200px;height:70px}}</style>
+            <input id=note><script>
+            const events = [];
+            note.onclick = e => events.push(e.isTrusted);
+            note.oninput = e => events.push(e.isTrusted);
+            </script>""".encode()
+
+    def check(page: str, value: str) -> None:
+        expected = value + ':' + ','.join(['true'] * (len(value) * 2))
+        end = time.monotonic() + 4
+        while (actual := text(client, page, "note.value + ':' + events.join(',')")) != expected:
+            if not value or time.monotonic() >= end:
+                raise ValueError(f'unexpected tab input {actual!r}, expected {expected!r}')
+            time.sleep(.025)
+
+    def visible(page: str, color: str) -> None:
+        wait_color(output, bytes.fromhex(color + 'ff'))
+        presented_png(output, screenshot_png(client, page))
+
+    colors = {'/menu': 'e6831a', '/second': '216da6', '/third': '99bb44'}
+    assets = {path: form(color) for path, color in colors.items()}
+    with application('', assets=assets) as (url, requests, _, _), capture.visit(client, url) as one:
+        visible(one, colors['/menu'])
+        first = client.send('Target.getTargetInfo', session=one)['targetInfo']
+        with capture.visit(client, url.removesuffix('menu') + 'second') as two:
+            visible(two, colors['/second'])
+            client.send('Target.activateTarget', {'targetId': first['targetId']})
+            visible(one, colors['/menu'])
+            client.events.clear()
+            client.send('Page.navigate', {'url': url.removesuffix('menu') + 'third'}, session=two)
+            client.wait_event('Page.loadEventFired', session=two, timeout=6)
+            expect_paths(requests, '/menu', '/second', '/third')
+            visible(one, colors['/menu'])
+            peer_click(runtime, 50, 40)
+            peer_key(runtime, 30)
+            check(one, 'a')
+            check(two, '')
+            client.send('Page.bringToFront', session=two)
+            visible(two, colors['/third'])
+            peer_click(runtime, 50, 40)
+            peer_key(runtime, 48)
+            check(two, 'b')
+            check(one, 'a')
+        visible(one, colors['/menu'])
+        check(one, 'a')
+    print('Tinyland tab selection, background navigation, trusted input and close restored the previous page', flush=True)
+
+
 def desktop(browser: Path, tools: Path, source: Path) -> None:
     assets = {
         '/pickup': ('text/html', b"""<!doctype html><meta charset=utf-8><title>Pickup</title>
@@ -4178,6 +4229,7 @@ def desktop(browser: Path, tools: Path, source: Path) -> None:
                 wait_color(output, bytes.fromhex(color[1:] + 'ff'))
                 text(client, page, "document.documentElement.style.background = '#ade'")
         print('Tinyland closed ten active pages during repaint', flush=True)
+        desktop_tabs(client, runtime, output)
         todo_applications(client, source, (runtime, output))
 
 

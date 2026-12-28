@@ -1,0 +1,45 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -441,4 +441,9 @@
+     }
+
++    pub(crate) fn selected_page(&self, window: i32) -> Option<&Target> {
++        self.targets.iter().filter(|target| target.kind == TargetKind::Page && target.window_id == window)
++            .min_by_key(|target| std::cmp::Reverse(target.activity))
++    }
++
+     /// Targets with the most recently used first.
+     pub fn by_activity(&self) -> Vec<&Target> {
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -569,4 +569,14 @@
+
+ impl EventPublisher {
++    /// Update the visible page from the active window. Returns true on a focus change.
++    pub fn sync_foreground(&self, frame: &mut Option<String>) -> bool {
++        let handler = self.0.upgrade();
++        let registry = handler.as_ref().map(|handler| handler.registry());
++        let selected = registry.as_ref().and_then(|r| r.selected_page(r.active_window()));
++        if selected.map(|target| &target.id) == frame.as_ref() { return false; }
++        *frame = selected.map(|target| target.id.clone());
++        true
++    }
++
+     /// Register a child target after its host has admitted the script and process.
+     pub fn script_worker(&self, frame: String, url: String, worker: crate::handler::worker::Worker) -> io::Result<crate::handler::worker::Registration> {
+@@ -1202,5 +1212,5 @@
+         let mut selected_by_window = std::collections::BTreeMap::new();
+         for window in targets.iter().map(|target| target.window_id()).collect::<std::collections::BTreeSet<_>>() {
+-            let local_selected = registry.by_activity().into_iter().find(|target| target.kind == crate::registry::TargetKind::Page && target.window_id() == window)
++            let local_selected = registry.selected_page(window)
+                 .and_then(|selected| targets.iter().filter(|target| target.window_id() == window).position(|target| target.id == selected.id))
+                 .unwrap_or(0);
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -480,5 +480,5 @@
+         });
+         if let Some(desktop) = &mut self.desktop && result.is_ok() {
+-            desktop.show(command.target_id());
++            desktop.navigated(command.target_id());
+         }
+         let frame_id = command.target_id().to_owned();

@@ -10,11 +10,19 @@ use web_protocol::{KeyboardInput, MouseAction, MouseInput, WheelInput};
 use super::{DEFAULT_HEIGHT, DEFAULT_WIDTH, EventPublisher, Tab};
 use crate::browser::Capture;
 
+#[derive(PartialEq)]
+enum Focus {
+    Hidden,
+    Submitted(u64),
+    Visible,
+}
+
 pub(super) struct Desktop {
     window: Window,
     keyboard: Keyboard,
     pointer: Option<(f64, f64)>,
-    target: String,
+    target: Option<String>,
+    focus: Focus,
     size: Option<(u32, u32)>,
     dirty: bool,
     sequence: u64,
@@ -71,29 +79,35 @@ impl Desktop {
         }
         let window = Window::connect(UnixStream::connect(path)?).map_err(wayland)?;
         Ok(Self {
-            window, keyboard: Keyboard::default(), pointer: None, target: String::new(),
+            window, keyboard: Keyboard::default(), pointer: None, target: None, focus: Focus::Hidden,
             size: None, dirty: false, sequence: 0, waiting: None, buffers: Vec::new(),
         })
     }
 
-    pub(super) fn show(&mut self, frame: &str) {
-        frame.clone_into(&mut self.target);
-        self.dirty = true;
+    pub(super) fn navigated(&mut self, frame: &str) {
+        if self.target.as_deref() == Some(frame) {
+            self.focus = Focus::Hidden;
+            self.dirty = true;
+        }
     }
 
     pub(super) fn changed(&mut self, frame: &str) {
-        if frame == self.target { self.dirty = true; }
+        if self.target.as_deref() == Some(frame) { self.dirty = true; }
     }
 
     pub(super) fn pump(&mut self, tabs: &mut [Tab], publisher: &EventPublisher,
                        requests: &super::NavigationReceiver) -> io::Result<bool> {
-        let active = tabs.iter().position(|tab| tab.frame == self.target && !tab.document.is_closed())
-            .or_else(|| tabs.iter().position(|tab| !tab.document.is_closed()));
-        let mut current = active.map(|index| &mut tabs[index]);
-        if let Some(tab) = &current && self.target != tab.frame { self.show(&tab.frame); }
+        if publisher.sync_foreground(&mut self.target) {
+            self.focus = Focus::Hidden;
+            self.dirty = true;
+        }
+        let mut current = tabs.iter_mut().find(|tab| {
+            Some(tab.frame.as_str()) == self.target.as_deref() && !tab.document.is_closed()
+        });
         let mut input = false;
         for event in self.window.poll_events().map_err(wayland)? {
             let key = self.keyboard.handle_event(&event)?.and_then(key_input);
+            let visible = current.as_deref_mut().filter(|_| self.focus == Focus::Visible);
             let action = match event {
                 Event::Close => return Ok(false),
                 Event::Configure { width, height } => {
@@ -101,9 +115,17 @@ impl Desktop {
                     self.dirty = true;
                     continue;
                 }
-                Event::Frame { surface: Surface::Toplevel, id, .. }
-                | Event::FrameCancelled { surface: Surface::Toplevel, id } => {
+                Event::Frame { surface: Surface::Toplevel, id, .. } => {
                     if self.waiting == Some(id) { self.waiting = None; }
+                    if self.focus == Focus::Submitted(id) { self.focus = Focus::Visible; }
+                    continue;
+                }
+                Event::FrameCancelled { surface: Surface::Toplevel, id } => {
+                    if self.waiting == Some(id) { self.waiting = None; }
+                    if self.focus == Focus::Submitted(id) {
+                        self.focus = Focus::Hidden;
+                        self.dirty = true;
+                    }
                     continue;
                 }
                 Event::Released { id } => {
@@ -121,7 +143,7 @@ impl Desktop {
                     else { MouseAction::Release { click_count: 1 } }
                 }
                 Event::PointerAxis { axis, value, .. } => {
-                    if let (Some((x, y)), Some(tab)) = (self.pointer, current.as_deref_mut()) {
+                    if let (Some((x, y)), Some(tab)) = (self.pointer, visible) {
                         let (dx, dy) = match axis {
                             Axis::Horizontal => (value, 0.0),
                             Axis::Vertical => (0.0, value),
@@ -132,36 +154,41 @@ impl Desktop {
                     continue;
                 }
                 _ => {
-                    if let (Some(key), Some(tab)) = (key, current.as_deref_mut()) {
+                    if let (Some(key), Some(tab)) = (key, visible) {
                         input |= page_reply(tab.page.keyboard(key), tab, requests)?.is_some();
                     }
                     continue;
                 }
             };
-            if let (Some((x, y)), Some(tab)) = (self.pointer, current.as_deref_mut()) {
+            if let (Some((x, y)), Some(tab)) = (self.pointer, visible) {
                 let mouse = MouseInput::new(x, y, action).map_err(io::Error::other)?;
                 input |= page_reply(tab.page.mouse(tab.width, tab.height, mouse), tab, requests)?.is_some();
             }
         }
-        let Some(tab) = current else { return Ok(true); };
-        if input {
+        if input && let Some(tab) = current.as_deref_mut() {
             self.dirty = true;
             if page_reply(tab.poll_requests(publisher), tab, requests)?.is_none() { return Ok(true); }
         }
         let Some((width, height)) = self.size else { return Ok(true); };
         if self.dirty && self.waiting.is_none() && self.buffers.len() < 2 {
-            tab.width = width;
-            tab.height = height;
-            let frame = tab.page.pixels(width, height, Capture::Viewport, tab.child.surface());
-            let Some((w, h, mut pixels)) = page_reply(frame, tab, requests)? else { return Ok(true); };
-            if (w, h) != (width, height) { return Err(io::ErrorKind::InvalidData.into()); }
-            // wl_shm ARGB8888 is little-endian BGRA on this target.
-            for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
+            let pixels = if let Some(tab) = current {
+                tab.width = width;
+                tab.height = height;
+                let frame = tab.page.pixels(width, height, Capture::Viewport, tab.child.surface());
+                let Some((w, h, mut pixels)) = page_reply(frame, tab, requests)? else { return Ok(true); };
+                if (w, h) != (width, height) { return Err(io::ErrorKind::InvalidData.into()); }
+                // wl_shm ARGB8888 is little-endian BGRA on this target.
+                for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
+                pixels
+            } else {
+                vec![255; width as usize * height as usize * 4]
+            };
             let file = crate::packet::seal(&pixels)?;
             self.sequence = self.sequence.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
-            self.window.submit(self.sequence, &file, w as i32, h as i32).map_err(wayland)?;
+            self.window.submit(self.sequence, &file, width as i32, height as i32).map_err(wayland)?;
             self.buffers.push((self.sequence, file));
             self.waiting = Some(self.sequence);
+            if self.focus == Focus::Hidden { self.focus = Focus::Submitted(self.sequence); }
             self.dirty = false;
         }
         Ok(true)

@@ -1245,8 +1245,7 @@ and arbitrary device scale factors remain open.
 single [Wayland window](desktop_linux.rs). The browser connects to
 `WAYLAND_DISPLAY` and keeps up to two sealed BGRA buffers for release
 by the compositor. It handles configure, frame and buffer callbacks
-alongside the page commands. The most recently navigated page fills
-the window. The compositor supplies pointer events, wheel movement
+alongside the page commands. The selected page fills the window. The compositor supplies pointer events, wheel movement
 and an XKB keymap. Printable keys can include a consumed Shift.
 This path does not include browser controls, clipboard or text input
 methods.
@@ -1417,6 +1416,11 @@ Manganese comparison, including closing the popup with its owner.
 
 ### Persistent extension settings
 
+The first packaged document preload returns an installer function.
+Vanadium's [page bridge](https://github.com/laputa-systems/vanadium/blob/d27a3bbec1f22a43757f1f28c4a1e1bdd934c609/tools/libweb-probe/navigation.rs#L346-L361)
+calls that completion value with a private native callback.
+The host never publishes the callback on the page global.
+
 A packaged page can request `storage` and use promise-based
 `chrome.storage.local.get` with a string, list of strings or object
 of defaults. A `set` call writes an object as a single batch.
@@ -1443,6 +1447,15 @@ that language after a new browser opens the profile. Use
 journeys. Add `--tinyland "$tools"` for compositor input and
 frame checks. Use `--hydrogen "$hydrogen"` for the reference.
 `--full` copies the complete suite for the Hydrogen control.
+
+### Desktop tab selection
+
+The browser publishes the selected page to the Wayland window
+after a target change. A background navigation leaves the selection
+alone. While switching pages the window suppresses input until the
+compositor acknowledges the new frame. The Tinyland run checks
+`Target.activateTarget`, `Page.bringToFront`, selection on close,
+pointer input and the image shown after each switch.
 
 ### Live objects in the main world
 
@@ -2324,8 +2337,8 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,499,360 byte static PIE,
-SHA-256 `76832b688a6794bc6e02d12aa6e7a2b043ca2ebad43dce515a7e92c2e080c22a`.
+On 2026-12-28 the browser linked a 166,508,072 byte static PIE,
+SHA-256 `8938997bf664b550a18fa2770c30eee185944c419843acb7458e1ad032a0f292`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/d27a3bbec1f22a43757f1f28c4a1e1bdd934c609/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
@@ -2343,10 +2356,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 100,068 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,294,272 bytes charged and the whole trial at
-  161,210,368. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,081,280 renderer bytes.
+  page used 102,104 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,990,592 bytes charged and the whole trial at
+  162,189,312. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,712,064 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2365,7 +2378,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,708 KiB under
+  page or network worker. Network virtual size was 134,632 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
