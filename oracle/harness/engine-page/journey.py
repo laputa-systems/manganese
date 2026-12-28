@@ -3466,6 +3466,8 @@ A second Ctrl-C forces exit. Restart from the beginning.
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--loupe', type=Path, metavar='DIR', help='exercise the generated Loupe reader and Wasm module')
     mode.add_argument('--todos', type=Path, metavar='DIR', help='exercise the pinned TinySpeedo applications in the live DOM')
+    mode.add_argument('--all-cases', action='store_true',
+                      help='run every named browser case with a fresh delegated renderer pool per case')
     mode.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
                         help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, trusted keys, text insertion, document scripts, local pages, timer services, storage, properties, origins, page turns, awaited evaluations, desktop settings, script, Wasm, media, socket refusal or unsupported navigation and capture')
     if not sys.argv[1:]:
@@ -3475,6 +3477,8 @@ A second Ctrl-C forces exit. Restart from the beginning.
     selected = args.browser or args.hydrogen
     if len(selected) != 1:
         parser.error('supply one browser executable')
+    if args.all_cases and (args.hydrogen or args.limits is not renderer_pool.Limits.DELEGATED):
+        parser.error('--all-cases requires --browser and --limits delegated')
     if args.hydrogen and (args.loupe or args.todos or args.case not in CONTROL_CASES
                           or args.limits is not renderer_pool.Limits.SHARED):
         parser.error('--hydrogen requires shared limits and --case from ' + ', '.join(CONTROL_CASES))
@@ -3487,6 +3491,13 @@ A second Ctrl-C forces exit. Restart from the beginning.
         with tempfile.TemporaryDirectory() as profile:
             journey = CONTROL_CASES[args.case]
             capture.replay(browser, Path(profile), '', [args.case.value], lambda client, _: journey(client))
+        return
+    if args.all_cases:
+        for case in Case:
+            print('running', case.value, flush=True)
+            with renderer_pool.delegated():
+                run(browser, case)
+        print('passed', len(Case), 'browser cases', flush=True)
         return
     with renderer_pool.budget(args.limits):
         if args.loupe:

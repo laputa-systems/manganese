@@ -590,10 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin origin-navigation origin-retry pages turns silent runtime media incomplete orders startup services geometry socket socket-exchange dedicated worker-target worker-channel worker-fetch worker-burst service-request service-retry keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
-    child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
-    run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
-done
+run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --all-cases
 run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM"
 ```
 
@@ -611,6 +608,99 @@ before launching the browser in the empty root.
 To check a second C library on the interpreter, follow the
 [Crabc trial](../engine-js/README.md#crabc-on-x86-64). It retains
 the standard browser and shell outputs.
+
+### Full browser on Crabc
+
+The combined build has a separate runtime check. Run it as soon as
+a candidate can start a page. Keep the musl control and compare
+identical workloads on both artifacts. The interpreter-only trial
+above uses an earlier release. That archive lacks the three System V
+shared memory symbols referenced by the static OpenSSL objects.
+
+Use [Crabc fbead6ba](https://github.com/joshuarli/crabc/tree/fbead6ba176aa17b89a1f1d7b6790cca300a200b)
+and its [static product build](https://github.com/joshuarli/crabc/blob/fbead6ba176aa17b89a1f1d7b6790cca300a200b/docs/build-and-install.md).
+Use a fresh work directory. Run the following steps inside its
+native x86-64 build image with the checkout at `/workspace`, under
+`agent-admit` and `cpu-slot` on Threadripper. The trial used the
+exported image `sha256:12ed386d21a2b6ce43c3209b1b4863307ec33b65768f77f4e4476b9dfb2fd243`
+with mimalloc 3.5.0. Populate a fresh offline Cargo home for
+the unwinder with the sparse registry entries and crate archives
+for gimli 0.34.0, libc 0.2.186 and unwinding 0.2.10. Set
+`UNWIND_CARGO_HOME` to that directory in the image.
+
+```sh
+cd /workspace
+work=.work/x86_64/browser
+python3 -B compat/x86_64/owned_posix_static_products.py prepare "$PWD/$work"
+python3 -B unwinder/build.py --cargo-home "$UNWIND_CARGO_HOME" --output "$work/unwind"
+python3 -B .github/scripts/static_product.py package x86_64 "$work" "$work/dist"
+```
+
+Two builds in separate work directories gave the same archive digest,
+`7384c6511db3886b8a5f2fc15ef729d58d786c24cdc8edbc27824b0994d7e9c1`.
+Use the [same XSH linker](../engine-js/README.md#crabc-on-x86-64) and
+the static page environment above. Set `CRABC` to the Crabc checkout
+on the host. The interpreter and browser use the same runtime archive.
+
+```sh
+export CRABC_STATIC="$CRABC/.work/x86_64/browser/dist/crabc-static-x86_64-unknown-linux-musl.tar.xz" XSH_SOURCE
+agent-admit --memory-max 8G --wait 2h -- cpu-slot run --cpus 4 -- \
+    sh "$p/replay.sh" --static-crabc-browser
+run_page_trial "$p/pool.py" --linkage static "$test_bin"
+run_page_trial "$p/pool.py" --linkage crabc "$test_bin"
+for browser in "$page/manganese" "$page/manganese-crabc"; do
+    run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --all-cases
+    run_page_trial "$p/sample.py" --limits delegated --browser "$browser" --engine "$VANADIUM" --contracts
+done
+```
+
+Only compare outputs from a successful paired invocation. The
+[linker checks](crabc_linux.sh) verify the archive, startup files,
+builtins, libc and unwinder. The pinned linker emits an extraction
+trace, so the browser check also inspects linked GC symbols. Keep
+`browser-crabc.trace` separate from the interpreter's `crabc.trace`.
+The existing x86-64 Rust target, C++ objects and LLVM build remain.
+
+The [child environment](pool.patch) requests 64 MiB allocator arenas
+before Crabc initializes. A 1 GiB reservation exceeded both the page
+startup envelope and the network budget. Disable transparent huge
+pages early and purge unused pages immediately. Delayed release
+prevented the ten-tab crawler from opening its last tabs. Keep the
+same renderer, aggregate, swap and network limits on both links.
+
+When a [thread workspace](regex-work.patch) fails to reserve address
+space, limit the retry to 32 MiB unless the allocation needs more.
+With Crabc, a retry for the regular expression compiler could take
+the full 64 MiB growth allowance and leave no space for a small
+media allocation. Keep the original compile limit and support for
+additional regions. Capping the entire zone at 32 MiB broke the
+braced Unicode RegExp tests. Retest both media and Test262 when
+changing this policy or the allocator.
+
+On 2026-12-28 the paired build used Vanadium `32ed6310` and Ladybird
+`1f8ec02e`. These identifiers describe the local static PIE files.
+
+| Runtime | Bytes | SHA-256 |
+|---|---:|---|
+| musl | 164,363,184 | `23f0b68d130f3f8b8fd05f5e39c2542f909e4e023b7e3d630d987a244d55c2fb` |
+| Crabc | 164,801,208 | `c3df954d7f184f1563762ffa0708f52f9bdc0963650ad92fb809f21142fd3fee` |
+
+Both links passed all 54 browser cases. The page-linked interpreters
+each passed 93,004 of 93,004 admitted test262 cases. Both browsers
+passed the 178 protected web contracts, 16 CSS box pairs and all
+134 scripted assertions in the area sample. They met nine of twelve
+sample CSS relations. The reports after the browser path line were
+identical. So were the twelve TodoMVC PNG digests. Both ran Loupe
+and its Wasm extractor, both ten-tab crawler orders, the distinct
+origin trial, cancellation, frame teardown and the pressure controls.
+
+The renderer pool charged 122,437,632 bytes at peak on musl and
+142,491,648 on Crabc. Repeating the trial gave 122,101,760 and
+142,315,520 respectively. The [managed SDK](#managed-sdk-tests)
+passed the same 19 of 23 checks on both, plus four Linux consumer
+checks each. Keep all four SDK failures visible. This comparison
+covers the experimental static browser on x86-64. It leaves the
+product pin, production runtime and compiler choice unchanged.
 
 ### What the link changes
 
@@ -1967,8 +2057,8 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,362,632 byte static PIE,
-SHA-256 `76a18d58d9ec59ccb8ee605696634531cc7ed752f3933f6db550e298858b0c2b`.
+On 2026-12-28 the browser linked a 164,363,184 byte static PIE,
+SHA-256 `23f0b68d130f3f8b8fd05f5e39c2542f909e4e023b7e3d630d987a244d55c2fb`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/32ed6310b8a93030c35cd82b1770a4dd64f2388c/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
@@ -1986,10 +2076,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,696 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 126,402,560 bytes charged and the whole trial at
-  163,852,288. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 123,482,112 renderer bytes.
+  page used 99,796 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,437,632 bytes charged and the whole trial at
+  159,289,344. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,101,760 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2008,7 +2098,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,248 KiB under
+  page or network worker. Network virtual size was 133,240 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

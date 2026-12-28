@@ -5,6 +5,7 @@ set -eu
 . oracle/harness/engine-page/gc-link.sh
 wpt_stage=$1
 out=$2
+runtime=$3
 harness=$PWD/oracle/harness/engine-page
 mkdir -p "$TMPDIR/target" "$out/host"
 inspector=crates/manganese/src/devtools/inspector.rs
@@ -69,7 +70,7 @@ jaq -e --from toml --to toml '
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"
 export ENGINE_POOL="$harness/pool.rs" PAGE_MAP="$wpt_stage/browser.map" PAGE_LINK="$wpt_stage/page.rsp"
-bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
+set -- bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
     --ro-bind "$wpt_stage/crates/manganese/src/main.rs" "$PWD/crates/manganese/src/main.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/browser.rs" "$PWD/crates/manganese/src/browser.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/devtools.rs" "$PWD/crates/manganese/src/devtools.rs" \
@@ -81,7 +82,8 @@ bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
     --ro-bind "$wpt_stage/Cargo.lock" "$PWD/Cargo.lock" \
     --ro-bind "$wpt_stage/Cargo.toml" "$PWD/$manifest" --ro-bind "$wpt_stage/scripts/native" "$PWD/scripts/native" \
     --ro-bind "$wpt_stage/child.rs" "$PWD/$child" --bind "$out/host" "$TMPDIR/target" \
-    --chdir "$PWD" -- sh scripts/native native-release >&2
+    --chdir "$PWD" --
+"$@" sh scripts/native native-release >&2
 binary="$out/host/x86_64-unknown-linux-musl/release/manganese"
 require_static_pie "$binary" "$wpt_stage"
 require_gc_link "$PAGE_MAP" "$wpt_stage"
@@ -92,3 +94,12 @@ mv "$wpt_stage/link.tsv" "$out/link.tsv"
 mv "$wpt_stage/manganese" "$out/manganese"
 wc -c "$out/manganese"
 sha256sum "$out/manganese"
+if [ "$runtime" = crabc-browser ]; then
+    "$@" sh "$harness/crabc_linux.sh" "$wpt_stage" "$runtime" browser >&2
+    candidate=$wpt_stage/crabc-browser
+    require_static_pie "$candidate/manganese" "$candidate"
+    mv "$candidate/browser.trace" "$out/browser-crabc.trace"
+    mv "$candidate/manganese" "$out/manganese-crabc"
+    wc -c "$out/manganese-crabc"
+    sha256sum "$out/manganese-crabc"
+fi

@@ -22,11 +22,13 @@ from crawler import SCRATCH, WPT
 
 POOLED = SCRATCH / 'engine-page/pooled/x86_64-unknown-linux-musl/release/manganese'
 EMBEDDED = SCRATCH / 'engine-static/page/manganese'
+CRABC = EMBEDDED.with_name('manganese-crabc')
 
 
 class Linkage(StrEnum):
     SHARED = 'shared'
     STATIC = 'static'
+    CRABC = 'crabc'
 
 
 def address_space(proc: Path) -> tuple[int, int]:
@@ -428,7 +430,7 @@ def admission(pages: Path, host: Path, linkage: Linkage) -> None:
         workers = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
         if len(workers) != 2:
             raise ValueError('expected two live renderer groups')
-        if linkage is Linkage.STATIC:
+        if linkage is not Linkage.SHARED:
             for pid in workers.values():
                 status = (Path('/proc') / str(pid) / 'status').read_text()
                 if not re.search(r'^THP_enabled:\s+0$', status, re.MULTILINE):
@@ -440,7 +442,7 @@ def admission(pages: Path, host: Path, linkage: Linkage) -> None:
         with cleanup() as stack:
             stack.callback(limit.write_text, str(original))
             limit.write_text(str(cap))
-            if linkage is Linkage.STATIC:
+            if linkage is not Linkage.SHARED:
                 targets = client.send('Target.getTargets')
                 try:
                     client.send('Target.createTarget', destination)
@@ -597,10 +599,10 @@ def sandbox(pages: Path) -> list[str]:
     return command
 
 
-def standalone(pages: Path, executable: Path, case: crawler.TestCase) -> list[str]:
+def standalone(pages: Path, host: Path, executable: Path, case: crawler.TestCase) -> list[str]:
     return [*sandbox(pages), '--setenv', 'MANGANESE', '/manganese',
             '--setenv', 'MANGANESE_TEST_PROFILE', '/tmp/profile',
-            '--ro-bind', str(EMBEDDED), '/manganese', '--ro-bind', str(executable), '/crawler',
+            '--ro-bind', str(host), '/manganese', '--ro-bind', str(executable), '/crawler',
             '--remount-ro', '/', '--', '/crawler', *case.arguments()]
 
 
@@ -620,18 +622,18 @@ def run_client(command: list[str], timeout: int, *, env: dict[str, str] | None =
 
 def main() -> None:
     parser = crawler.options(__doc__, 'Use cpu-slot outside a 384 MiB agent-admit leaf. Build with host.sh --pool '
-                             'or use --linkage static after replay.sh --static.', Path(__file__), Path(journey.__file__), Path(renderer_pool.__file__),
+                             'or use --linkage static or crabc after replay.sh --static or --static-crabc-browser.', Path(__file__), Path(journey.__file__), Path(renderer_pool.__file__),
                              WPT / 'local.py', journey.capture.ROOT / 'oracle/launch/cdp.py')
     parser.add_argument('--linkage', type=Linkage, choices=Linkage, default=Linkage.SHARED,
                         help='run the passive crawler on a shared build (default), or both crawler modes and the render pool on a static browser in an empty root')
     args = crawler.parse(parser)
-    static = args.linkage is Linkage.STATIC
-    host = EMBEDDED if static else POOLED
+    static = args.linkage is not Linkage.SHARED
+    host = {Linkage.SHARED: POOLED, Linkage.STATIC: EMBEDDED, Linkage.CRABC: CRABC}[args.linkage]
     with delegated() as pages, tempfile.TemporaryDirectory(dir=SCRATCH) as profile:
         env = dict(os.environ, MANGANESE=str(host), MANGANESE_TEST_PROFILE=profile)
         cases = tuple(crawler.Journey) if static else (crawler.Journey.PASSIVE,)
         for case in cases:
-            command = standalone(pages, args.crawler, case) if static else [args.crawler, *case.arguments()]
+            command = standalone(pages, host, args.crawler, case) if static else [args.crawler, *case.arguments()]
             crawler.verify(run_client(command, 90, env=env), case)
             leftovers = list(pages.glob('page-*'))
             if leftovers:

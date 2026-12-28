@@ -1,0 +1,18 @@
+Copyright (c) 2026-present, the Ladybird developers. BSD-2-Clause.
+See ../engine-js/LICENSE.ladybird.
+
+--- a/AK/Rust/src/region.rs
++++ b/AK/Rust/src/region.rs
+@@ -417,5 +417,11 @@
+             }
+             assert!(size > needed, "mapping address space for a region failed");
+-            size = (size / 2).next_multiple_of(page_size).max(needed);
++            // After a failed reservation, a thread workspace such as the regex compiler
++            // can otherwise take the renderer's entire 64 MiB address growth allowance.
++            let retry = match self.kind {
++                Kind::ThreadWork => (size / 2).min(32 << 20),
++                Kind::Job => size / 2,
++            };
++            size = retry.next_multiple_of(page_size).max(needed);
+         }
+     }

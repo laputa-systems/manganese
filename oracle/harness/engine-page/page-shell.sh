@@ -15,8 +15,8 @@ rustc=$(rustup which rustc)
 set -- --edition=2024 --target=x86_64-unknown-linux-musl \
     -C panic=abort -C opt-level=2 -C force-frame-pointers=yes -C target-cpu=native -Csymbol-mangling-version=v0 \
     -C target-feature=+crt-static -C "link-arg=$dir/test/standalone-random.o" "$@"
-if [ "$runtime" = crabc ]; then
-    sh oracle/harness/engine-page/crabc_linux.sh "$dir" "$rustc" "$@"
+if [ "$runtime" != musl ]; then
+    sh oracle/harness/engine-page/crabc_linux.sh "$dir" "$runtime" interpreter "$rustc" "$@"
     require_static_pie "$dir/crabc/engine-js" "$dir/crabc"
 fi
 set -- "$@" -C linker=clang -C link-arg=-fuse-ld=lld -C "link-arg=-Wl,@$dir/standalone.rsp"
@@ -34,7 +34,7 @@ check_shell() {
     TMPDIR="$1" unshare -Urnp --mount-proc --kill-child prlimit --core=0:0 -- sh oracle/harness/engine-js/check.sh --static-page
 }
 check_shell "$dir"
-if [ "$runtime" = crabc ]; then
+if [ "$runtime" != musl ]; then
     check_shell "$dir/crabc"
     mv "$dir/crabc/engine-js.crabc-link-trace" "$dest/crabc.trace"
     mv "$dir/crabc/engine-js" "$dest/engine-js-crabc"

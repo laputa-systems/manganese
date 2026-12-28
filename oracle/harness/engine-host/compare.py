@@ -20,6 +20,7 @@ import renderer_pool
 class Host(StrEnum):
     EMBEDDED = 'embedded'
     DIRECT = 'direct'
+    CRABC = 'crabc'
 
 
 class HostTest(crawler.TestCase):
@@ -30,20 +31,22 @@ class HostTest(crawler.TestCase):
 
 def main() -> None:
     parser = crawler.options(__doc__,
-        'Pass --host direct for launch.py. The default runs the embedded build with delegated '
-        'renderer limits. Use cpu-slot outside agent-admit and a 384 MiB leaf for the latter.',
+        'Pass --host direct for launch.py, --host embedded (default) for the musl browser, or '
+        '--host crabc for the paired Crabc link. Use cpu-slot outside agent-admit and a 384 MiB leaf.',
         Path(__file__), HERE / 'hosts.rs', HERE / 'launch.py', PAGE / 'pool.py', PAGE / 'renderer_pool.py')
     parser.add_argument('--host', choices=[host.value for host in Host], default=Host.EMBEDDED.value)
     parser.add_argument('--case', choices=[case.name.lower() for case in HostTest])
     args = crawler.parse(parser)
     cases = (HostTest[args.case.upper()],) if args.case else tuple(HostTest)
-    direct = Host(args.host) is Host.DIRECT
+    host = Host(args.host)
+    direct = host is Host.DIRECT
+    browser = pool.CRABC if host is Host.CRABC else pool.EMBEDDED
     with (nullcontext() if direct else renderer_pool.delegated()) as pages:
         for case in cases:
             with tempfile.TemporaryDirectory(dir=crawler.SCRATCH) as profile:
                 env = dict(os.environ, MANGANESE=str(HERE / 'launch.py'), MANGANESE_TEST_PROFILE=profile)
                 command = ([args.crawler, *case.arguments()] if direct else
-                           pool.standalone(pages, args.crawler, case))
+                           pool.standalone(pages, browser, args.crawler, case))
                 with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, text=True) as process:
                     try:

@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  164,362,632 byte file with embedded fonts. All 54 browser journeys,
+  164,363,184 byte file with embedded fonts. All 54 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 126,402,560 charged
-  bytes and at 123,482,112 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,437,632 charged
+  bytes and at 122,101,760 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -190,8 +190,14 @@ This is the single plan for this repository: all current and future work, and th
   three timeouts and 9,073 deferred scripts. All 93,004 test262 cases
   still passed. A separate [Crabc link](../oracle/harness/engine-js/README.md#crabc-on-x86-64)
   of that interpreter passed the same 93,004 cases on x86-64.
-  Keep the browser on musl. The link trial leaves Intl, Wasm,
-  browser behavior and performance open. The independent engine's
+  The [full Crabc browser](../oracle/harness/engine-page/README.md#full-browser-on-crabc)
+  at Vanadium `32ed6310` passed all 54 journeys. Its page-linked
+  interpreter passed the same 93,004 cases as musl. Both browsers
+  passed all 178 protected web cases and the same 19 of 23 SDK
+  tests, plus four Linux checks. The renderer pool peaked at
+  142,491,648 bytes on Crabc and 122,437,632 on musl. Keep this
+  lane independent of P1 through P3 with musl as the control. Intl,
+  Wasm and performance remain open. The independent engine's
   pass ledger stays unchanged.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
@@ -1148,7 +1154,13 @@ supported. Preserve the current 16-page limit and origin isolation.
 - **Fonts and other fixed data are embedded.** Page processes cannot open files, and all processes share the mapped pages. Measure the size with CJK and emoji fonts at P3.
 - **Sound** cannot use `libasound`, which loads plugins. P3 settles how to reach the device.
 
-**Runtime: Crabc is the target, musl is the start.** Crabc lists x86-64 as in development and not yet supported (`d23a77cb`). Build with static musl until it is. Then switch when the same suites pass with both and nothing measured gets worse. A release does not wait for this. Try it early with the engine alone, which is small: at the end of H5, link `vsh` with Crabc and run test262.
+**Runtime.** Crabc is the target. Keep the static musl browser as
+the deployment control while x86-64 support is in development.
+Run the [paired browser build](../oracle/harness/engine-page/README.md#full-browser-on-crabc)
+independently of Shadowdriver, MV3 and desktop completion. Compare the
+same admitted scripts, page journeys, renderer limits and consumer suites.
+Send reproducible runtime defects to Crabc. Switch when both pass the same
+suites and measured performance holds. A release can still use musl.
 
 **Compiler: Forge is the target, LLVM is the control.** Forge replaces the code generator of rustc, not its front end. Strict Forge matched stock Rust here once ([spike](#deferred-spike-qualify-forge-for-manganese)).
 

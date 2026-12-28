@@ -245,6 +245,10 @@ compare_hosts --host embedded
 compare_hosts --host direct
 ```
 
+After a [paired build](../engine-page/README.md#full-browser-on-crabc),
+also run `compare_hosts --host crabc`. This uses the same crawler,
+fixtures, profile checks and memory limits as the musl build.
+
 The [comparison](hosts.rs) uses the original crawler's session,
 server, readiness function, page opener and PNG checks. It runs
 passive and instrumented ten-tab orders and a separate check on
