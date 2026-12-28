@@ -21,7 +21,7 @@ from driver import session
 from runtime import replacements
 
 
-def command(source: Path, profile: Path) -> list[str]:
+def command(source: Path, profile: Path, extension: Path | None = None) -> list[str]:
     release = source / 'Build/release'
     deps = source / 'Build/release-deps/x64-linux-dynamic/lib'
     result = ['bwrap', '--unshare-all', '--share-net', '--die-with-parent', '--clearenv']
@@ -42,6 +42,17 @@ def command(source: Path, profile: Path) -> list[str]:
     result.extend(['--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--tmpfs', '/run',
                    '--perms', '0700', '--dir', '/run/home', '--perms', '0700', '--dir', '/run/session',
                    '--bind', str(profile), '/profile', '--chdir', '/run/home'])
+    if extension is not None:
+        if not runtime:
+            raise ValueError('use a staged HOST_RUNTIME for the extension control')
+        # The pinned WebDriver has no switch for passing the browser its extension path.
+        binary = release / 'bin'
+        staged = Path(runtime) / binary.relative_to('/')
+        result.extend(['--ro-bind', str(extension), '/run/mv3', '--ro-bind', '/bin/busybox', '/run/sh',
+                       '--tmpfs', str(binary),
+                       '--ro-bind', str(staged / 'ladybird-driver'), str(binary / 'ladybird-driver'),
+                       '--ro-bind', str(staged / 'ladybird'), str(binary / 'host'),
+                       '--ro-bind', str(HERE / 'extension_linux.sh'), str(binary / 'ladybird')])
     env = {'HOME': '/run/home', 'XDG_RUNTIME_DIR': '/run/session', 'TMPDIR': '/tmp', 'TZ': 'UTC', 'LANG': 'C.UTF-8',
            'PATH': f'{release}/bin:/usr/bin:/bin', 'LADYBIRD_SOURCE_DIR': str(source),
            'LD_LIBRARY_PATH': f'/driver:{release}/lib:{deps}', 'LIBJS_JIT': 'off',
@@ -61,9 +72,9 @@ def command(source: Path, profile: Path) -> list[str]:
     return [*result, '--', *program]
 
 
-def run(source: Path, profile: Path, bridge: Path) -> None:
+def run(source: Path, profile: Path, bridge: Path, extension: Path | None = None) -> None:
     with tempfile.TemporaryFile() as log, subprocess.Popen(
-        command(source, profile), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
+        command(source, profile, extension), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
     ) as proc:
         try:
             with session(proc) as endpoint:
@@ -105,6 +116,8 @@ waits up to 30 seconds for a client to connect or reconnect.
     parser.add_argument('--remote-debugging-port', choices=['0'], required=True)
     parser.add_argument('--remote-debugging-address', choices=['127.0.0.1'])
     parser.add_argument('--user-data-dir', type=Path)
+    parser.add_argument('--load-extension', type=Path, metavar='DIR',
+                        help='load one test extension under TMPDIR with the staged HOST_RUNTIME')
     parser.add_argument('url', choices=['about:blank'])
     if not sys.argv[1:]:
         parser.print_help()
@@ -120,6 +133,11 @@ waits up to 30 seconds for a client to connect or reconnect.
     scratch = Path(os.environ['TMPDIR']).resolve(strict=True)
     if (source / 'Build/release/COMMIT').read_bytes().strip() != (WPT / 'ladybird.rev').read_bytes().strip():
         parser.error('wrong Ladybird revision')
+    extension = args.load_extension
+    if extension is not None:
+        extension = extension.resolve(strict=True)
+        if scratch not in extension.parents or not extension.is_dir() or not os.getenv('HOST_RUNTIME'):
+            parser.error('expected a test extension directory under TMPDIR and a staged HOST_RUNTIME')
     bridge = scratch / 'host-cdp/x86_64-unknown-linux-musl/debug/examples/host-cdp'
     with ExitStack() as stack:
         profile = args.user_data_dir
@@ -131,7 +149,7 @@ waits up to 30 seconds for a client to connect or reconnect.
         profile.mkdir(mode=0o700, exist_ok=True)
         adopt_descendants()
         try:
-            run(source, profile, bridge)
+            run(source, profile, bridge, extension)
         except BaseException:
             try:
                 reap()

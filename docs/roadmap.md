@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  164,496,672 byte file with embedded fonts. All 58 browser journeys,
+  164,575,736 byte file with embedded fonts. All 60 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,150,912 charged
-  bytes and at 122,155,008 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,580,992 charged
+  bytes and at 122,560,512 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `9726f1e0`. The
+  the protocol and facade from Vanadium `bb7aa6ff`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -86,8 +86,13 @@ This is the single plan for this repository: all current and future work, and th
   The [Loupe reader](../oracle/harness/engine-page/README.md#loupe-reader)
   fetched its generated Wasm module. All eight extractor names and
   the article, Markdown and metadata matched Hydrogen and the
-  direct host. Extension installation and general Wasm qualification
-  remain open.
+  direct host. General Wasm qualification remains open.
+  [P2](../oracle/harness/engine-page/README.md#unpacked-mv3-extensions)
+  now runs unpacked MV3 document-start scripts on matching hosts.
+  Hydrogen and direct Ladybird agreed on isolated properties, a
+  trusted click and redirect exclusion. The combined browser also
+  checks two extensions, main-world injection and the CDP inventory.
+  Keep the installed suite and permission-bearing APIs open.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also
   lays out and reparents 2,048 siblings and reports source errors

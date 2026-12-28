@@ -292,8 +292,17 @@ export HOST_RUNTIME
 compare_hosts --host direct
 direct_check journey.py --case image
 direct_check journey.py --case child
+direct_check journey.py --case extension-labels
 direct_check journey.py --todos "$VANADIUM/.work/src/js-benchmarks/TinySpeedo"
 ```
+
+The last extension check uses the staged runtime and one unpacked
+MV3 directory under the trial's temporary root. WebDriver cannot
+forward this browser switch. [The launcher](launch.py) mounts the
+directory read-only and uses [a launch wrapper](extension_linux.sh)
+to pass it to the original browser. This check covers the content
+script and the isolated world. The deployed browser uses neither the
+wrapper nor the adapter.
 
 The full-root discovery run hides Vulkan driver manifests and limits
 Ladybird's optional system FFmpeg lookup to an unpopulated path under

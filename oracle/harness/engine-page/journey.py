@@ -66,6 +66,8 @@ class Case(StrEnum):
     CHILD_NETWORK = 'child-network'
     HANDLE_BUDGET = 'handle-budget'
     OBJECT_HANDLES = 'object-handles'
+    EXTENSION_LABELS = 'extension-labels'
+    EXTENSION_BUDGET = 'extension-budget'
     CHILD_TREE = 'child-tree'
     CHILD_FORM = 'child-form'
     CHILD_LOAD = 'child-load'
@@ -3660,8 +3662,12 @@ def profile(client: capture.Cdp) -> None:
 
 
 @contextmanager
-def running(browser: Path, profile: Path | None = None) -> Iterator[tuple[subprocess.Popen[bytes], capture.Cdp]]:
+def running(
+    browser: Path, profile: Path | None = None, *, extensions: tuple[Path, ...] = (),
+) -> Iterator[tuple[subprocess.Popen[bytes], capture.Cdp]]:
     options = [] if profile is None else [f'--user-data-dir={profile}']
+    if extensions:
+        options.append('--load-extension=' + ','.join(map(str, extensions)))
     with tempfile.TemporaryFile() as log, subprocess.Popen(
         [browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', *options, 'about:blank'],
         stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
@@ -3690,8 +3696,8 @@ def running(browser: Path, profile: Path | None = None) -> Iterator[tuple[subpro
 
 
 @contextmanager
-def connected(browser: Path, profile: Path | None = None) -> Iterator[capture.Cdp]:
-    with running(browser, profile) as (process, client):
+def connected(browser: Path, profile: Path | None = None, *, extensions: tuple[Path, ...] = ()) -> Iterator[capture.Cdp]:
+    with running(browser, profile, extensions=extensions) as (process, client):
         yield client
         client.send('Browser.close')
         if process.wait(timeout=10):
@@ -3700,6 +3706,7 @@ def connected(browser: Path, profile: Path | None = None) -> Iterator[capture.Cd
 
 
 CONTROL_CASES = {
+    Case.EXTENSION_LABELS: lambda client: extension_labels(client),
     Case.OBJECT_HANDLES: object_handles,
     Case.CHILD_TREE: child_tree,
     Case.CHILD_NETWORK: child_network,
@@ -3743,7 +3750,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     mode.add_argument('--all-cases', action='store_true',
                       help='run every named browser case with a fresh delegated renderer pool per case')
     mode.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, trusted keys, text insertion, document scripts, local pages, timer services, storage, properties, origins, page turns, awaited evaluations, desktop settings, script, Wasm, media, socket refusal or unsupported navigation and capture')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, trusted keys, text insertion, document scripts, unpacked MV3, local pages, timer services, storage, properties, origins, page turns, awaited evaluations, desktop settings, script, Wasm, media, socket refusal or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -3783,7 +3790,154 @@ A second Ctrl-C forces exit. Restart from the beginning.
             run(browser, args.case)
 
 
+def check_extensions(client: capture.Cdp, expected: dict[Path, str]) -> None:
+    entries = []
+    for path, name in expected.items():
+        digest = hashlib.sha256(os.fsencode(path.resolve())).hexdigest()[:32]
+        identifier = digest.translate(str.maketrans('0123456789abcdef', 'abcdefghijklmnop'))
+        entries.append({'id': identifier, 'name': name, 'version': '1', 'path': str(path.resolve()), 'enabled': True})
+    observed = client.send('Extensions.getExtensions').get('extensions')
+    if not isinstance(observed, list) or len(observed) != len(entries) or any(item not in observed for item in entries):
+        raise ValueError(f'wrong unpacked extension inventory: {observed!r}')
+
+
+def extension_budget(browser: Path) -> None:
+    match = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start'}
+    script = {**match, 'js': ['start.js']}
+    manifest = {'manifest_version': 3, 'name': 'Orders', 'version': '1', 'content_scripts': [script]}
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder)
+        first, second = base / 'orders', base / 'checkout'
+        first.mkdir()
+        second.mkdir()
+        config, source = first / 'manifest.json', first / 'start.js'
+
+        def reject(name: str, raw: str, paths: str = str(first)) -> None:
+            config.write_text(raw, encoding='utf-8')
+            result = subprocess.run([browser, '--headless', '--remote-debugging-port=0', f'--load-extension={paths}'],
+                                    capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+            if result.returncode != 1 or b'manganese: ' not in result.stderr or b'DevTools listening' in result.stderr:
+                raise ValueError(f'expected a startup rejection for {name}, got {result.returncode}: {result.stderr[:200]!r}')
+
+        valid = json.dumps(manifest)
+        source.write_text('void 0', encoding='utf-8')
+        reject('duplicate root', valid, f'{first},{first}/.')
+        reject('duplicate manifest key', '{"name":"Other",' + valid[1:])
+        reject('permission', json.dumps({**manifest, 'permissions': ['tabs']}))
+        reject('manifest size', valid.ljust(65537))
+        for name, fields in [('missing file', {'js': ['missing.js']}), ('script count', {'js': ['start.js'] * 129}),
+                             ('script timing', {'run_at': 'document_idle'}), ('world', {'world': 'PAGE'}),
+                             ('host wildcard', {'matches': ['http://*/*']})]:
+            reject(name, json.dumps({**manifest, 'content_scripts': [{**script, **fields}]}))
+        (first / 'link.js').symlink_to('start.js')
+        reject('symbolic link', json.dumps({**manifest, 'content_scripts': [{**script, 'js': ['link.js']}]}))
+        source.write_bytes(b' ' * 524289)
+        reject('source size', valid)
+        config.write_text(json.dumps({**manifest, 'content_scripts': [
+            {**script, 'world': 'ISOLATED', 'js': ['start.js', 'observe.js']},
+            {**match, 'world': 'MAIN', 'js': ['main.js']},
+        ]}), encoding='utf-8')
+        source.write_text("globalThis.label='tea'; document.order='one';", encoding='utf-8')
+        (first / 'observe.js').write_text("""document.addEventListener('invoice', () => {
+            document.documentElement.dataset.first = label + ':' + document.order
+        })""", encoding='utf-8')
+        (first / 'main.js').write_text("globalThis.receipt = 'printed';", encoding='utf-8')
+        (second / 'manifest.json').write_text(json.dumps({**manifest, 'name': 'Checkout'}), encoding='utf-8')
+        (second / 'start.js').write_text("""const before = typeof globalThis.label + ':' + typeof document.order
+            globalThis.label='coffee'; document.order='two';
+            document.addEventListener('invoice', () => {
+                document.documentElement.dataset.second = before + ':' + label + ':' + document.order
+            })""", encoding='utf-8')
+        page = b"""<!doctype html><title>Checkout</title><link rel=icon href=data:,><script>
+            document.dispatchEvent(new Event('invoice'))
+            const tags = document.documentElement.dataset
+            document.title = [tags.first,tags.second,receipt,typeof window.label,typeof document.order].join('/')
+        </script>"""
+        assets = {'/checkout': ('text/html', page)}
+        with connected(browser) as client:
+            check_extensions(client, {})
+        with application('', assets=assets) as (url, requests, _, _), connected(browser, extensions=(first, second)) as client:
+            check_extensions(client, {first: 'Orders', second: 'Checkout'})
+            source.write_text("globalThis.label='changed';", encoding='utf-8')
+            (second / 'start.js').unlink()
+            for _ in range(2):
+                with capture.visit(client, url.removesuffix('menu') + 'checkout') as session:
+                    title = text(client, session, 'document.title')
+                    if title != 'tea:one/undefined:undefined:coffee:two/printed/undefined/undefined':
+                        raise ValueError(f'wrong isolated or main world labels: {title!r}')
+                    expect_paths(requests, '/checkout')
+            if not requests.empty():
+                raise ValueError('unexpected extension network activity')
+            check_extensions(client, {first: 'Orders', second: 'Checkout'})
+    print('two immutable unpacked extensions, CDP inventory, ordered worlds, manifest and script limits', flush=True)
+
+
+@contextmanager
+def unpacked(browser: Path | capture.Cdp, root: Path) -> Iterator[capture.Cdp]:
+    if isinstance(browser, Path):
+        with connected(browser, extensions=(root,)) as client:
+            yield client
+    else:
+        loaded = browser.send('Extensions.loadUnpacked', {'path': str(root.resolve())})
+        if not loaded.get('id'):
+            raise ValueError('Hydrogen did not return an extension ID')
+        yield browser
+
+
+def extension_labels(browser: Path | capture.Cdp) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Order labels', 'version': '1.0',
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['label.js'], 'run_at': 'document_start'}],
+    }
+    markup = b"""<!doctype html><script>
+        globalThis.pageMarker = 'page';
+        document.pageMarker = 'page';
+        document.dispatchEvent(new Event('order-start'));
+    </script><title>Order</title><link rel=icon href=data:,>
+    <button style="position:absolute;left:0;top:0;width:210px;height:80px" id=item data-count=3>Order</button>"""
+    source = """globalThis.extensionMarker = 'private'
+    document.extensionMarker = 'private'
+    document.addEventListener('order-start', () => document.documentElement.dataset.started = 'yes')
+    addEventListener('DOMContentLoaded', () => {
+        const item = document.getElementById('item')
+        item.textContent = 'Tea ' + item.dataset.count
+        item.addEventListener('click', event => {
+            item.textContent = [event.isTrusted, globalThis.extensionMarker, document.extensionMarker,
+                typeof globalThis.pageMarker, typeof document.pageMarker].join('/')
+        })
+    })"""
+    state = """[document.title, typeof globalThis.extensionMarker, typeof document.extensionMarker,
+        document.documentElement.dataset.started || '-', document.getElementById('item').textContent].join('|')"""
+    redirects: dict[str, str] = {}
+    with tempfile.TemporaryDirectory() as temp, application('', assets={'/menu': ('text/html', markup)},
+                                                         redirects=redirects) as (url, requests, _, _):
+        root = Path(temp)
+        (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        (root / 'label.js').write_text(source, encoding='utf-8')
+        other = url.replace('127.0.0.1', 'localhost')
+        redirects['/leave'] = other
+        with unpacked(browser, root) as client:
+            with capture.visit(client, url) as page:
+                expected = 'Order|undefined|undefined|yes|'
+                if (before := text(client, page, state)) != expected + 'Tea 3':
+                    raise ValueError(f'wrong extension start or isolated state: {before!r}')
+                click(client, page, 45, 32)
+                if (after := text(client, page, state)) != expected + 'true/private/private/undefined/undefined':
+                    raise ValueError(f'wrong extension click result: {after!r}')
+            with capture.visit(client, url.removesuffix('menu') + 'leave') as page:
+                if (other_state := text(client, page, state)) != 'Order|undefined|undefined|-|Order':
+                    raise ValueError(f'content script matched the redirect source: {other_state!r}')
+            expect_paths(requests, '/menu', '/leave', '/menu')
+            print('isolated labels before the first page script, trusted click and redirect exclusion', flush=True)
+
+
 def run(browser: Path, case: Case) -> None:
+    if case is Case.EXTENSION_BUDGET:
+        extension_budget(browser)
+        return
+    if case is Case.EXTENSION_LABELS:
+        extension_labels(browser)
+        return
     if case is Case.ORDERS:
         orders(browser)
         return

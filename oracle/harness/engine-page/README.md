@@ -1231,6 +1231,37 @@ locale and time zone separately from the navigator's language.
 This covers desktop settings at unit scale. Mobile emulation
 and arbitrary device scale factors remain open.
 
+### Unpacked MV3 extensions
+
+Start the combined browser with `--load-extension=/absolute/dir`
+or a comma-separated list of directories. The [loader](extensions_linux.rs)
+opens each canonical directory once. It reads a UTF-8 manifest of
+at most 64 KiB and regular script files beneath that directory without
+following symlinks. A repeated directory, unsupported field, duplicate
+manifest field, missing file or excess input fails before DevTools
+starts. `Extensions.getExtensions` lists the installed packages.
+Unkeyed IDs use the Chromium encoding of the canonical path digest.
+The host reuses Graviola from the existing TLS graph for SHA-256.
+
+For content scripts, give each package a name, version, manifest
+version 3 and a nonempty `content_scripts` list. Each group needs
+`js`, `matches` and `run_at: "document_start"`. Match an exact HTTP
+or HTTPS host across ports with a path of `/*`. Only the final URL
+selects the scripts. The default isolated world and an explicit
+`ISOLATED` share one slot for that package. `MAIN` runs in the page.
+The document has at most 32 world slots. The browser supplies source
+and world slots to Vanadium. All document-start scripts together,
+including CDP scripts, must fit 128 entries and 1 MiB of UTF-16LE.
+
+* Run `--case extension-labels` for a live label change before the
+  page script, a trusted click, separate wrapper and global properties,
+  and a redirect off the matched host. Hydrogen r2 and the
+  [direct host](../engine-host/README.md#stage-the-actual-browser)
+  agreed. The direct host loads its own unpacked extension.
+* Run `--case extension-budget` on the embedded host. Check startup
+  refusals, inventory, the order of scripts across two isolated worlds
+  and a main-world group, and an edit on disk after startup.
+
 ### Live objects in the main world
 
 [`Runtime.evaluate` and `Runtime.callFunctionOn`](handles.rs) can
@@ -1376,7 +1407,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `9726f1e0` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `bb7aa6ff` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2111,16 +2142,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,496,672 byte static PIE,
-SHA-256 `d33b046a25ded5ebccf690091bb72378c0e80dee28ecd9991dd06494e31f4737`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/9726f1e094939b39b7ec2108aa677924ef891ebc/tools/libweb-probe)
+On 2026-12-28 the browser linked a 164,575,736 byte static PIE,
+SHA-256 `9e40a23df5fdaf0b650184887105df861d9f7f70febccf01158cc9c38ed09a90`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/bb7aa6ff0f61632f4f4c3b5639748576f3afd8d1/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 58 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 60 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2130,10 +2161,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,684 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,150,912 bytes charged and the whole trial at
-  166,821,888. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,155,008 renderer bytes.
+  page used 101,684 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,580,992 bytes charged and the whole trial at
+  169,406,464. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,560,512 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2152,7 +2183,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,312 KiB under
+  page or network worker. Network virtual size was 133,372 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2180,7 +2211,7 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,510 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 188,304 bytes. Some of the largest inputs follow.
+contributed 188,864 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

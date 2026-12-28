@@ -1,0 +1,258 @@
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -3,4 +3,6 @@
+ mod cli;
+ mod devtools;
++#[path = "../../../oracle/harness/engine-page/extensions_linux.rs"]
++mod extensions;
+ mod identity;
+ mod interrupt;
+@@ -28,5 +30,8 @@
+     interrupt::checkpoint()?;
+     let output = match command {
+-        Command::DevTools { port, profile, user_agent } => return devtools::serve(port, profile.as_deref(), user_agent),
++        Command::DevTools { port, profile, user_agent, extensions } => {
++            let loaded = extensions::load(extensions.as_deref())?;
++            return devtools::serve(port, profile.as_deref(), user_agent, loaded);
++        }
+         Command::Help => cli::help().into_bytes(),
+         Command::Version => cli::version().into_bytes(),
+--- a/crates/manganese/src/cli.rs
++++ b/crates/manganese/src/cli.rs
+@@ -8,5 +8,5 @@
+ pub enum Command {
+     Help, Version, DumpDom, Screenshot,
+-    DevTools { port: u16, profile: Option<PathBuf>, user_agent: UserAgentPolicy },
++    DevTools { port: u16, profile: Option<PathBuf>, user_agent: UserAgentPolicy, extensions: Option<String> },
+ }
+
+@@ -48,4 +48,8 @@
+     description: "Allow DevTools user-agent overrides (configurable, the default) or refuse them (native-only).",
+ };
++const EXTENSIONS: Argument = Argument {
++    names: &["--load-extension"], value: Some("DIR[,DIR...]"),
++    description: "Read unpacked MV3 document-start scripts from absolute directories at startup.",
++};
+ const PROFILE: Argument = Argument {
+     names: &["--user-data-dir"], value: Some("DIR"),
+@@ -65,5 +69,5 @@
+     Form { command: Command::DumpDom, action: literal(&["--dump-dom"], "Write serialized UTF-8 HTML to stdout.") },
+     Form { command: Command::Screenshot, action: literal(&["--screenshot"], "Write an 800 by 600 PNG to stdout.") },
+-    Form { command: Command::DevTools { port: 0, profile: None, user_agent: UserAgentPolicy::Configurable }, action: PORT },
++    Form { command: Command::DevTools { port: 0, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }, action: PORT },
+ ];
+
+@@ -76,6 +80,6 @@
+             Command::DumpDom | Command::Screenshot => format!("{headless} {name} {}", INPUT.name()),
+             Command::DevTools { port, .. } if example => format!("{headless} {name}={port}"),
+-            Command::DevTools { .. } => format!("{headless} {} [{}] [{}] [{}] [{}]",
+-                self.action.syntax(), ADDRESS.syntax(), PROFILE.syntax(), AGENT_POLICY.syntax(), START.syntax()),
++            Command::DevTools { .. } => format!("{headless} {} [{}] [{}] [{}] [{}] [{}]",
++                self.action.syntax(), ADDRESS.syntax(), PROFILE.syntax(), AGENT_POLICY.syntax(), EXTENSIONS.syntax(), START.syntax()),
+         }
+     }
+@@ -83,5 +87,5 @@
+
+ fn arguments() -> impl Iterator<Item = Argument> {
+-    std::iter::once(HEADLESS).chain(FORMS.iter().map(|form| form.action)).chain([ADDRESS, PROFILE, AGENT_POLICY, START, INPUT])
++    std::iter::once(HEADLESS).chain(FORMS.iter().map(|form| form.action)).chain([ADDRESS, PROFILE, AGENT_POLICY, EXTENSIONS, START, INPUT])
+ }
+
+@@ -132,5 +136,5 @@
+
+ fn is_debugger(name: &str) -> bool {
+-    [PORT, ADDRESS, PROFILE, AGENT_POLICY].iter().any(|flag| flag.matches(name.as_ref()))
++    [PORT, ADDRESS, PROFILE, AGENT_POLICY, EXTENSIONS].iter().any(|flag| flag.matches(name.as_ref()))
+ }
+
+@@ -140,4 +144,5 @@
+     let mut profile = None;
+     let mut user_agent = None;
++    let mut extensions = None;
+     while let Some(arg) = args.next() {
+         if START.matches(arg) || arg == "--" {
+@@ -174,4 +179,11 @@
+                 });
+             }
++            key if EXTENSIONS.matches(key.as_ref()) && extensions.is_none() => {
++                let paths = value()?.to_str().ok_or_else(|| format!("expected {}", EXTENSIONS.syntax()))?;
++                if paths.split(',').any(|path| !std::path::Path::new(path).is_absolute()) {
++                    return Err(format!("expected absolute paths for {key}"));
++                }
++                extensions = Some(paths.to_owned());
++            }
+             key if PROFILE.matches(key.as_ref()) && profile.is_none() => {
+                 let directory = value()?;
+@@ -186,5 +198,5 @@
+     }
+     let port = port.ok_or_else(|| format!("missing {}", PORT.name()))?;
+-    Ok(Command::DevTools { port, profile, user_agent: user_agent.unwrap_or(UserAgentPolicy::Configurable) })
++    Ok(Command::DevTools { port, profile, extensions, user_agent: user_agent.unwrap_or(UserAgentPolicy::Configurable) })
+ }
+
+@@ -223,15 +235,19 @@
+     fn devtools_requires_one_loopback_listener() {
+         let check = |line: &str| parse(&line.split_ascii_whitespace().map(OsString::from).collect::<Vec<_>>());
+-        assert_eq!(check("--headless --remote-debugging-port=65535 -- about:blank"), Ok(Command::DevTools { port: 65535, profile: None, user_agent: UserAgentPolicy::Configurable }));
+-        assert_eq!(check("--headless --remote-debugging-address 127.0.0.1 --remote-debugging-port 0"), Ok(Command::DevTools { port: 0, profile: None, user_agent: UserAgentPolicy::Configurable }));
++        assert_eq!(check("--headless --remote-debugging-port=65535 -- about:blank"), Ok(Command::DevTools { port: 65535, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
++        assert_eq!(check("--headless --remote-debugging-address 127.0.0.1 --remote-debugging-port 0"), Ok(Command::DevTools { port: 0, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
+         for option in ["--user-data-dir=profile", "--user-data-dir profile"] {
+             assert_eq!(check(&format!("--headless {option} --remote-debugging-port 9")),
+-                Ok(Command::DevTools { port: 9, profile: Some("profile".into()), user_agent: UserAgentPolicy::Configurable }));
++                Ok(Command::DevTools { port: 9, profile: Some("profile".into()), user_agent: UserAgentPolicy::Configurable, extensions: None }));
+         }
+         assert_eq!(check("--headless --user-agent-policy configurable --remote-debugging-port=9"),
+-            Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::Configurable }));
++            Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
+         assert_eq!(check("--headless --user-agent-policy=native-only --remote-debugging-port=9"),
+-            Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::NativeOnly }));
++            Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::NativeOnly, extensions: None }));
++        assert_eq!(check("--headless --load-extension=/a,/b --remote-debugging-port=9"),
++            Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: Some("/a,/b".into()) }));
+         for flags in [
++            "--remote-debugging-port=9 --load-extension=/a --load-extension=/a",
++            "--remote-debugging-port=9 --load-extension=x", "--remote-debugging-port=9 --load-extension=/a,",
+             "--user-agent-policy=native-only", "--remote-debugging-port 9 --user-agent-policy=0",
+             "--remote-debugging-port 9 --user-agent-policy",
+@@ -264,5 +280,5 @@
+             args.extend(option);
+             args.push("--remote-debugging-port=0".into());
+-            assert_eq!(parse(&args), Ok(Command::DevTools { port: 0, profile: Some(path.into()), user_agent: UserAgentPolicy::Configurable }));
++            assert_eq!(parse(&args), Ok(Command::DevTools { port: 0, profile: Some(path.into()), user_agent: UserAgentPolicy::Configurable, extensions: None }));
+         }
+     }
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -315,4 +315,5 @@
+
+ struct Browser {
++    extensions: Vec<crate::extensions::Injection>,
+     network: crate::network::Session,
+     storage: Rc<RefCell<crate::storage::Storage>>,
+@@ -339,7 +340,8 @@
+             return Ok(None);
+         }
+-        let scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
++        let mut scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
+             .flat_map(|(_, entries)| entries.into_iter().map(|entry| entry.source))
+             .chain(command.reload_script().map(str::to_owned))
++            .map(|source| (None, source))
+             .collect();
+         let loader = RandomIds.target_id();
+@@ -380,4 +382,7 @@
+             target.referrer = source.as_ref().map(|_| nav.referer(&document, &load.url));
+             observation = Some(nav);
++            for injection in &self.extensions {
++                injection.append(&load.url, &mut scripts);
++            }
+             let url = load.url.as_str().to_owned();
+             let path = load.url.path().to_owned();
+@@ -500,5 +505,6 @@
+ }
+
+-pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy) -> io::Result<()> {
++pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy,
++             loaded: crate::extensions::Loaded) -> io::Result<()> {
+     let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
+     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+@@ -512,7 +518,8 @@
+     };
+     let initial = Target::new(&RandomIds.target_id(), TargetKind::Page, BLANK, BLANK);
+-    let registry = Registry::new(Box::new(RandomIds), None, vec![initial]);
++    let registry = Registry::new(Box::new(RandomIds), None, vec![initial]).with_extensions(loaded.inventory);
+     let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::check_new_page)?;
+     let browser = Browser {
++        extensions: loaded.scripts,
+         network: crate::network::Session::new(), storage: storage.clone(),
+         requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -189,5 +189,5 @@
+
+     pub fn load(
+-        address: &str, path: String, html: &[u8], target: Option<(Target, Identity, &PageSettings)>, scripts: &[String],
++        address: &str, path: String, html: &[u8], target: Option<(Target, Identity, &PageSettings)>, scripts: &[(Option<web_protocol::WorldSlot>, String)],
+     ) -> io::Result<(Self, String)> {
+         Self::load_in(Role::Page, address, path, html, target, scripts)
+@@ -211,5 +211,5 @@
+     fn load_in(
+         role: Role, address: &str, path: String, html: &[u8],
+-        target: Option<(Target, Identity, &PageSettings)>, scripts: &[String],
++        target: Option<(Target, Identity, &PageSettings)>, scripts: &[(Option<web_protocol::WorldSlot>, String)],
+     ) -> io::Result<(Self, String)> {
+         if html.len() > web_protocol::MAX_HTML { return Err(io::ErrorKind::InvalidInput.into()); }
+@@ -234,10 +234,16 @@
+         if let Some(settings) = settings { process.emulate(settings)?; }
+         let mut remaining = web_protocol::MAX_SCRIPT;
+-        for script in scripts {
++        for (world, script) in scripts {
+             let units = script.encode_utf16().collect::<Vec<_>>();
+             let data = Utf16::Script.encode(&units).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+             remaining = remaining.checked_sub(data.len()).ok_or_else(||
+                 io::Error::new(io::ErrorKind::InvalidInput, "Document-start scripts exceed 1 MiB"))?;
+-            process.call(ToPage::Preload { id: process.next, bytes: data.len() as u32 }, Some(&data))?;
++            let id = process.next;
++            let bytes = data.len() as u32;
++            let message = match world {
++                Some(slot) => ToPage::PreloadWorld { id, slot: *slot, bytes },
++                None => ToPage::Preload { id, bytes },
++            };
++            process.call(message, Some(&data))?;
+         }
+         let commit = ToPage::Commit { id: process.next, path, bytes: html.len() as u32 };
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -215,5 +215,14 @@
+ }
+
++/// One unpacked extension accepted by the browser at launch.
++pub struct ExtensionInfo {
++    pub id: String,
++    pub name: String,
++    pub path: String,
++    pub version: String,
++}
++
+ pub struct Registry {
++    pub(crate) extensions: Vec<ExtensionInfo>,
+     browser_id: String,
+     context_id: String,
+@@ -252,5 +261,11 @@
+         }
+         let window_creation_ordinal = window_bounds.len();
+-        Self { browser_id, context_id, targets, workers: Vec::new(), clock, ids, discovery: Vec::new(), active_window, next_window_id, window_bounds, window_creation_ordinal }
++        Self { browser_id, context_id, extensions: Vec::new(), targets, workers: Vec::new(), clock, ids, discovery: Vec::new(), active_window, next_window_id, window_bounds, window_creation_ordinal }
++    }
++
++    /// Publish the browser's immutable unpacked extension list.
++    pub fn with_extensions(mut self, extensions: Vec<ExtensionInfo>) -> Self {
++        self.extensions = extensions;
++        self
+     }
+
+--- a/crates/devtools-endpoint/src/cdp.rs
++++ b/crates/devtools-endpoint/src/cdp.rs
+@@ -877,4 +877,13 @@
+         }
+         "Runtime.runIfWaitingForDebugger" => Reply { call_id: Some(call_id), body: Ok("{}".to_owned()) },
++        "Extensions.getExtensions" if current_target.is_none() => with_params(call_id, params, &[], |_| {
++            use crate::json::{Json, pretty};
++            let items = registry.extensions.iter().map(|info| Json::dict([
++                ("id", Json::str(&info.id)), ("name", Json::str(&info.name)),
++                ("path", Json::str(&info.path)), ("version", Json::str(&info.version)),
++                ("enabled", Json::Bool(true)),
++            ])).collect();
++            Ok(pretty(&Json::dict([("extensions", Json::List(items))])))
++        }),
+         "Browser.getVersion" => {
+             let mut out = String::from("{\"protocolVersion\":");
+--- a/crates/devtools-endpoint/method-inventory.tsv
++++ b/crates/devtools-endpoint/method-inventory.tsv
+@@ -37,5 +37,5 @@
+ Emulation.setTimezoneOverride	renderer	trace
+ Emulation.setUserAgentOverride	native	docs/native-cdp.tsv
+-Extensions.getExtensions	pending	trace	Extension enumeration has no handler
++Extensions.getExtensions	native	trace
+ Extensions.loadUnpacked	pending	trace	Unpacked extension loading has no handler
+ Extensions.triggerAction	pending	trace	Extension action dispatch has no handler

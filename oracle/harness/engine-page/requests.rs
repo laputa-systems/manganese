@@ -7,9 +7,16 @@ use web_protocol::{Failure, FromPage, Identity, RequestKind, RequestState, Respo
 
 use super::{Host, Reply, packet};
 use super::super::Span;
+use web_protocol::WorldSlot;
+
+#[repr(C)]
+struct Preload {
+    source: Span,
+    world: u8,
+}
 
 unsafe extern "C" {
-    unsafe fn lb_open_with_scripts(html: *const u8, length: usize, scripts: *const Span, count: usize) -> *mut c_void;
+    unsafe fn lb_open_with_scripts(html: *const u8, length: usize, scripts: *const Preload, count: usize) -> *mut c_void;
     unsafe fn lb_execute(page: *mut c_void, script: Span) -> c_int;
     unsafe fn lb_identity(agent: Span, platform: Span, languages: *const Span, count: usize) -> c_int;
     #[cfg(feature = "embedded")]
@@ -106,9 +113,13 @@ impl Host {
                 last = id;
                 continue;
             }
-            if !matches!(request, ToPage::Preload { .. }) { return Ok((request, data)); }
+            let world = match request {
+                ToPage::Preload { .. } => None,
+                ToPage::PreloadWorld { slot, .. } => Some(slot),
+                _ => return Ok((request, data)),
+            };
             let bytes = data.ok_or(io::ErrorKind::InvalidData)?;
-            if let Err(reason) = preload(&mut self.preloads, &mut remaining, &bytes) {
+            if let Err(reason) = preload(&mut self.preloads, &mut remaining, world, &bytes) {
                 return reject(socket, id, reason);
             }
             packet::reply(socket, &FromPage::Prepared { id }, None)?;
@@ -118,7 +129,10 @@ impl Host {
 
     pub(super) fn open(&mut self, html: &[u8]) {
         let scripts = std::mem::take(&mut self.preloads);
-        let spans: Vec<_> = scripts.iter().map(|source| Span { data: source.as_ptr(), size: source.len() }).collect();
+        let spans: Vec<_> = scripts.iter().map(|(world, source)| Preload {
+            source: span(source),
+            world: world.map_or(0, WorldSlot::get),
+        }).collect();
         // SAFETY: the sealed HTML, scripts and span array remain readable for this one
         // synchronous open. The facade copies sources and Drop releases the live page.
         self.page = unsafe { lb_open_with_scripts(html.as_ptr(), html.len(), spans.as_ptr(), spans.len()) };
@@ -297,11 +311,13 @@ impl Host {
     }
 }
 
-fn preload(batch: &mut Vec<String>, remaining: &mut usize, bytes: &[u8]) -> Result<(), Failure> {
+fn preload(
+    batch: &mut Vec<(Option<WorldSlot>, String)>, remaining: &mut usize, world: Option<WorldSlot>, bytes: &[u8],
+) -> Result<(), Failure> {
     if batch.len() >= web_protocol::MAX_PRELOADS || bytes.len() > *remaining {
         return Err(Failure::Limit);
     }
-    batch.push(script(bytes)?);
+    batch.push((world, script(bytes)?));
     *remaining -= bytes.len();
     Ok(())
 }
@@ -328,18 +344,20 @@ mod tests {
     fn scripts_are_bounded_in_wire_bytes() {
         let mut batch = Vec::new();
         let mut remaining = MAX_SCRIPT;
-        assert_eq!(preload(&mut batch, &mut remaining, &0xd800u16.to_le_bytes()), Err(Failure::Unsupported));
+        assert_eq!(preload(&mut batch, &mut remaining, None, &0xd800u16.to_le_bytes()), Err(Failure::Unsupported));
         assert!(batch.is_empty());
         assert_eq!(remaining, MAX_SCRIPT);
         let mut input = 0x4e00u16.to_le_bytes().repeat(MAX_SCRIPT / 2);
         assert_eq!(script(&input).unwrap().len(), MAX_SCRIPT / 2 * 3);
-        preload(&mut batch, &mut remaining, &input).unwrap();
+        let world = WorldSlot::new(1).unwrap();
+        preload(&mut batch, &mut remaining, Some(world), &input).unwrap();
+        assert_eq!(batch[0].0, Some(world));
         assert_eq!(remaining, 0);
-        assert_eq!(preload(&mut batch, &mut remaining, &[0, 0]), Err(Failure::Limit));
+        assert_eq!(preload(&mut batch, &mut remaining, None, &[0, 0]), Err(Failure::Limit));
         for _ in 1..MAX_PRELOADS {
-            preload(&mut batch, &mut remaining, &[]).unwrap();
+            preload(&mut batch, &mut remaining, None, &[]).unwrap();
         }
-        assert_eq!(preload(&mut batch, &mut remaining, &[]), Err(Failure::Limit));
+        assert_eq!(preload(&mut batch, &mut remaining, Some(world), &[]), Err(Failure::Limit));
         assert_eq!(batch.len(), MAX_PRELOADS);
         input.extend([0, 0]);
         assert_eq!(script(&input), Err(Failure::Limit));

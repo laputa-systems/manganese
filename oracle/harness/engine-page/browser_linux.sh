@@ -13,8 +13,9 @@ endpoint=crates/devtools-endpoint/src/endpoint.rs
 registry=crates/devtools-endpoint/src/registry.rs
 handler=crates/devtools-endpoint/src/handler.rs
 cdp=crates/devtools-endpoint/src/cdp.rs
+inventory=crates/devtools-endpoint/method-inventory.tsv
 mkdir -p "$wpt_stage/crates/manganese/src/devtools" "$wpt_stage/scripts" "$wpt_stage/${endpoint%/*}"
-for file in "$endpoint" "$registry" "$handler" "$cdp" "$inspector" crates/manganese/src/main.rs crates/manganese/src/browser.rs crates/manganese/src/devtools.rs scripts/native; do cp "$file" "$wpt_stage/$file"; done
+for file in "$endpoint" "$registry" "$handler" "$cdp" "$inventory" "$inspector" crates/manganese/src/cli.rs crates/manganese/src/main.rs crates/manganese/src/browser.rs crates/manganese/src/devtools.rs scripts/native; do cp "$file" "$wpt_stage/$file"; done
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/embedded.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scheduling.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/keyboard.patch"
@@ -47,6 +48,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/remote-frame.patch
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/frame-layer.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/frame-tree.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/handles.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/mv3.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \
@@ -59,6 +61,7 @@ jaq -se --to toml '
     select(length == 3 and .[2].features."local-page" == ["pixels", "requests"]) |
     (.[1] | del(.dependencies."js-engine", .dependencies."font-match", .dependencies."web-font") |
         .dependencies."img-jpeg" = {path: "../../vendor/img/codecs/jpeg"} |
+        .dependencies.graviola = (."dev-dependencies"."rustls-graviola" | del(.features)) |
         .dependencies.websocket = {path: "../websocket"} |
         .dependencies.rand_chacha = "=0.3.1") +
         {features: (.[2].features + {embedded:["local-page"]})}' \
@@ -67,17 +70,19 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["img-jpeg","rand_chacha 0.3.1","websocket"]
+            .dependencies += ["graviola","img-jpeg","rand_chacha 0.3.1","websocket"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"
 export ENGINE_POOL="$harness/pool.rs" PAGE_MAP="$wpt_stage/browser.map" PAGE_LINK="$wpt_stage/page.rsp"
 set -- bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
     --ro-bind "$wpt_stage/crates/manganese/src/main.rs" "$PWD/crates/manganese/src/main.rs" \
+    --ro-bind "$wpt_stage/crates/manganese/src/cli.rs" "$PWD/crates/manganese/src/cli.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/browser.rs" "$PWD/crates/manganese/src/browser.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/devtools.rs" "$PWD/crates/manganese/src/devtools.rs" \
     --ro-bind "$wpt_stage/$endpoint" "$PWD/$endpoint" --ro-bind "$wpt_stage/$registry" "$PWD/$registry" \
     --ro-bind "$wpt_stage/$handler" "$PWD/$handler" --ro-bind "$wpt_stage/$cdp" "$PWD/$cdp" \
+    --ro-bind "$wpt_stage/$inventory" "$PWD/$inventory" \
     --ro-bind "$wpt_stage/$inspector" "$PWD/$inspector" \
     --ro-bind "$wpt_stage/url.rs" "$PWD/crates/url/src/lib.rs" \
     --ro-bind "$wpt_stage/workspace.toml" "$PWD/Cargo.toml" \

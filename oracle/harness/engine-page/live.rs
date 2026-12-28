@@ -79,7 +79,7 @@ pub(super) struct Host {
     #[cfg(feature = "requests")]
     tree: tree::Tree,
     #[cfg(feature = "requests")]
-    preloads: Vec<String>,
+    preloads: Vec<(Option<web_protocol::WorldSlot>, String)>,
 }
 
 impl Drop for Host {
