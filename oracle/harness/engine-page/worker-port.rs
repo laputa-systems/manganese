@@ -1,18 +1,19 @@
 
 // Appended to LibWeb's html/message_port.rs in the static build.
-mod browser_relay {
+pub(crate) mod browser_relay {
     use super::*;
     use crate::bindings::interface::InterfaceCell;
     use crate::html::structured_serialize::transfer_data_holder::CarriedChannelEnd;
 
     // Both sides use the donor's structured clone format. Only this relay
     // interprets the prefix. No descriptor is sent to the browser.
+    const MAX_BATCH: usize = 16;
     const MESSAGE: u8 = 0;
     const TRANSFER: u8 = 1;
     const PORT_MESSAGE: u8 = 2;
     const CLOSE: u8 = 3;
 
-    enum Channel {
+    pub(crate) enum Channel {
         Unused,
         Open { end: PortChannelEnd, pending: VecDeque<PortMessage> },
         Closed,
@@ -28,7 +29,7 @@ mod browser_relay {
             if let Self::Open { end, pending } = self {
                 if pending.is_empty() {
                     let (queue, peer) = end.read();
-                    if queue.len() > 16 || matches!(peer, PeerState::Transport(_)) { return Err(()); }
+                    if queue.len() > MAX_BATCH || matches!(peer, PeerState::Transport(_)) { return Err(()); }
                     if queue.is_empty() && matches!(peer, PeerState::Gone) {
                         *self = Self::Closed;
                         out[0] = CLOSE;
@@ -42,7 +43,12 @@ mod browser_relay {
                 }
             }
             let relay = port.object::<MessagePort>();
-            let Some(record) = relay.port_message_queue.borrow_mut(vm).pop_front() else { return Ok(0); };
+            let record = {
+                let mut queue = relay.port_message_queue.borrow_mut(vm);
+                if queue.len() > MAX_BATCH { return Err(()); }
+                let Some(record) = queue.pop_front() else { return Ok(0); };
+                record
+            };
             let mut kind = MESSAGE;
             {
                 let mut holders = record.data_holders.borrow_mut();
@@ -56,13 +62,12 @@ mod browser_relay {
             encode(vm, record, kind, out)
         }
 
-        fn deliver(&mut self, port: &InterfaceCell, bytes: &[u8]) -> Result<(), ()> {
+        pub(crate) fn receive(&mut self, vm: &Vm, bytes: &[u8]) -> Result<Option<TransferRecordRef>, ()> {
             let (&kind, data) = bytes.split_first().ok_or(())?;
             if kind == CLOSE && data.is_empty() && !matches!(self, Self::Unused) {
                 *self = Self::Closed;
-                return Ok(());
+                return Ok(None);
             }
-            let vm = port.vm();
             let mut decoder = Decoder::new(data, []);
             let record = TransferRecord::decode(vm, &mut decoder).map_err(|_| ())?;
             if decoder.remaining_bytes() != 0 || !local_record(record) { return Err(()); }
@@ -76,16 +81,37 @@ mod browser_relay {
                     self.open(end);
                 }
                 PORT_MESSAGE => return match self {
-                    Self::Open { end, .. } => end.send(TransferRecord::into_port_message(record, vm)).map_err(|_| ()),
-                    Self::Closed => Ok(()),
+                    Self::Open { end, .. } => end.send(TransferRecord::into_port_message(record, vm)).map(|()| None).map_err(|_| ()),
+                    Self::Closed => Ok(None),
                     Self::Unused => Err(()),
                 },
                 _ => return Err(()),
             }
+            Ok(Some(record))
+        }
+
+        fn deliver(&mut self, port: &InterfaceCell, bytes: &[u8]) -> Result<(), ()> {
+            let vm = port.vm();
+            let Some(record) = self.receive(vm, bytes)? else { return Ok(()); };
             let relay = port.object::<MessagePort>();
             let receiver = relay.remote_port.get().ok_or(())?;
             MessagePort::add_message_task(receiver, vm, record);
             Ok(())
+        }
+    }
+
+    unsafe extern "C" {
+        unsafe fn lb_service_channel(id: u64) -> *const InterfaceCell;
+    }
+
+    pub(crate) fn post_to_service(vm: &Vm, id: u64, record: TransferRecordRef) {
+        // SAFETY: this runs on the document thread and cannot start a script.
+        let relay = unsafe { lb_service_channel(id) };
+        // SAFETY: the page roots the returned interface in this VM until deregistration.
+        if let Some(port) = unsafe { relay.as_ref() } {
+            port.object::<MessagePort>().port_message_queue.borrow_mut(vm).push_back(record);
+        } else {
+            TransferRecord::discard(record);
         }
     }
 
@@ -121,7 +147,8 @@ mod browser_relay {
     #[unsafe(no_mangle)]
     unsafe extern "C" fn lb_channel_drop(channel: *mut Channel) {
         // SAFETY: the corresponding Rust port owns this allocation until drop.
-        unsafe { drop(Box::from_raw(channel)); }
+        let channel = unsafe { Box::from_raw(channel) };
+        drop(channel);
     }
 
     #[unsafe(no_mangle)]

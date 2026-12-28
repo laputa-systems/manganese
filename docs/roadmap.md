@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  164,094,000 byte file with embedded fonts. All 46 browser journeys,
+  164,207,568 byte file with embedded fonts. All 50 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,560,512 charged
-  bytes and at 124,018,688 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 124,297,216 charged
+  bytes and at 122,478,592 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `06ef4a59`. The
+  the protocol and facade from Vanadium `0899bf4a`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -174,7 +174,7 @@ This is the single plan for this repository: all current and future work, and th
   still cross C++. Both traversals passed the same refusal and
   collection checks.
   In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
-  all 31 patches applied cleanly at the pin and 27 at Ladybird
+  all 32 patches applied cleanly at the pin and 28 at Ladybird
   `495196aa`, up from 15 of the first 18. Font serialization,
   render scheduling, token cleanup and column layout changed. Keep
   the current pin. The [shell loader](../oracle/harness/engine-js/README.md#text-modules)
@@ -291,15 +291,16 @@ This is the single plan for this repository: all current and future work, and th
   wait across a timer, a request or collection without blocking
   another client command. Detach frees the waiting slots.
   The [managed SDK tests](../oracle/harness/engine-page/README.md#managed-sdk-tests)
-  at `401a3c99` passed 17 of 23 on the static browser and 19 on
-  Hydrogen r2. Both tab tests and persistent process reconnect passed.
+  at `401a3c99` passed 19 of 23 on each browser. The failures differ.
+  Only the embedded host missed cross-origin detach. It passed
+  the identity mismatch test that failed on Hydrogen r2.
   The [launch policy](development.md#native-browser) now distinguishes
   native and emulated user agents on reconnect. With the SDK's process
-  lookup available in the client, the `make native-release` control
-  passed three of four persistence cases. The remaining case requests
-  macOS compatibility on Linux. Repeat on the next combined build.
+  lookup available in the client, the combined browser and
+  `make native-release` control passed three of four persistence
+  cases. The remaining case requests macOS compatibility on Linux.
   Three additional [Linux consumer checks](../oracle/harness/engine-page/README.md#linux-consumer-checks)
-  passed on Hydrogen and the combined development build. They cover
+  passed on Hydrogen and the combined static build. They cover
   that rejection, pool recovery after browser death, permanent pool
   shutdown and Grab's explicit reveal hook. Keep the original 23 tests
   and report the pinned discrepancies to the SDK owner.
@@ -322,10 +323,14 @@ This is the single plan for this repository: all current and future work, and th
   a dedicated worker with queued messages, a timer, self-close and
   restart. The embedded worker runs in its own process under the
   page memory and syscall limits. The SDK's frame and worker target
-  test passes. Both controls got a service worker reply through a
-  transferred port. The embedded browser supports one such port
-  on a dedicated worker. Next check worker fetches and service
-  worker registration for the explicit HTTP prefix test.
+  test passes. Both controls and the embedded host also pass the
+  [service worker retry](../oracle/harness/engine-page/README.md#worker-requests-and-service-registrations)
+  check. A classic service worker can now install, activate, claim
+  its client and reply over a transferred port. Both worker roles
+  use browser-mediated requests. The SDK now blocks the explicit
+  HTTP prefix and allows the rest of the origin. The browser also
+  passed cancellation, default scope and tab closure checks. Keep
+  shared registrations, persistence, updates and fetch events open.
   Full history across documents remains open.
   The test launch adapter is private. Keep the full native backend open.
 
@@ -1399,7 +1404,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Runtime | 98 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 438 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the four separate facade objects as their last calls move. |
 
-The last row accounts for 3,657,215 bytes of text. It dominates the
+The last row accounts for 3,663,605 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

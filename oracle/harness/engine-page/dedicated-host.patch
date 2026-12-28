@@ -1,22 +1,27 @@
 --- a/crates/manganese/src/child.rs
 +++ b/crates/manganese/src/child.rs
-@@ -14,2 +14,3 @@
+@@ -14,2 +14,4 @@
      Page,
 +    Dedicated,
++    Service,
      Network(TcpStream),
-@@ -55,2 +56,3 @@
+@@ -55,2 +57,4 @@
              Role::Page => ("--page", Stdio::null()),
 +            Role::Dedicated => ("--dedicated", Stdio::null()),
++            Role::Service => ("--service", Stdio::null()),
              Role::Network(stream) => ("--network", Stdio::from(OwnedFd::from(stream))),
 --- a/crates/manganese/src/main.rs
 +++ b/crates/manganese/src/main.rs
-@@ -53,3 +53,6 @@
+@@ -53,3 +53,9 @@
      if let [role] = args.as_slice() && role == "--page" {
 -        return page::embedded();
 +        return page::embedded(page::run);
 +    }
 +    if let [role] = args.as_slice() && role == "--dedicated" {
-+        return page::embedded(page::dedicated::run);
++        return page::embedded(|| page::dedicated::run(false));
++    }
++    if let [role] = args.as_slice() && role == "--service" {
++        return page::embedded(|| page::dedicated::run(true));
      }
 --- a/crates/manganese/src/network.rs
 +++ b/crates/manganese/src/network.rs
@@ -25,6 +30,16 @@
 +#[path = "../../../oracle/harness/engine-page/dedicated-host.rs"]
 +pub(crate) mod dedicated;
  mod transport;
+@@ -232,2 +234,3 @@
+     let Some(content) = head.normalized_header(b"Content-Type") else {
++        if kind == Kind::Script { return Err(io::Error::new(io::ErrorKind::Unsupported, dedicated::InvalidScriptType)); }
+         return if kind == Kind::Xhr { Ok(()) } else { Err(io::Error::other("Missing Content-Type")) };
+@@ -243,2 +246,5 @@
+     };
++    if kind == Kind::Script && !valid {
++        return Err(io::Error::new(io::ErrorKind::Unsupported, dedicated::InvalidScriptType));
++    }
+     if !valid || parts.any(|param| !param.is_empty() && !param.eq_ignore_ascii_case(b"charset=utf-8")
 --- a/crates/manganese/src/browser.rs
 +++ b/crates/manganese/src/browser.rs
 @@ -125,2 +125,3 @@

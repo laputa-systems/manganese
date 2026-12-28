@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket socket-exchange dedicated worker-target worker-channel keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket socket-exchange dedicated worker-target worker-channel worker-fetch worker-burst service-request service-retry keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -747,11 +747,12 @@ only that decision, so the check stays intact.
 With [navigator](navigator.patch) after `services`, then
 [socket-page](socket-page.patch) and [worker-agent](worker-agent.patch)
 between `request-client` and `frame`, the result was 31/31 and 27/31.
-The four conflicts below remained. The two Rust source files
-`html/message_port.rs` and `html/port_channel.rs` under
-`LibWeb/Bindings/Rust/src` had identical blobs at both revisions.
-Count
-only patches to Ladybird here. Check the separate source additions,
+Adding [service-message](service-message.patch) after `worker-agent`
+gave 32/32 at the pin and 28/32 at `495196aa`. The four conflicts
+below remained. Under `LibWeb/Bindings/Rust/src`, `html/message_port.rs`,
+`html/port_channel.rs`, `service_worker/messages.rs` and
+`service_worker/service_worker.rs` had identical blobs at both revisions.
+Count only patches to Ladybird here. Check the separate source additions,
 generated files and host changes at build time.
 
 | Rejected patch | What changed | Check at the next update |
@@ -872,15 +873,15 @@ One top-level document can own one live agent. Each direction carries
 bounded clone records, up to 4,096 bytes each. At most 16 messages
 wait in the browser for a busy worker. A seventeenth waiting message
 stops the worker and reports an error to its owner. This limit applies
-to the browser queue. The worker can still emit a larger batch in
-one turn. The browser binds each reply
+to the browser queue. The worker can emit at most 16 clone records
+in one turn. An overflow discards the batch and fails that worker.
+The browser binds each reply
 to a command and the worker to a document serial. It never parses
 the donor's serialized environment or clone payload. The process is
 reaped when the owner terminates it, leaves the document, or closes
 the tab. Each outstanding worker command has a ten-second deadline.
 This experiment covers classic HTTP scripts from the page's own
-origin. It leaves module workers, nested workers, worker network
-requests and persistent service registrations open.
+origin. Module and nested workers remain open.
 
 The [port relay](worker-port.rs) supports one transferred endpoint
 over the lifetime of the worker. It retains the original entanglement
@@ -903,6 +904,60 @@ timers, close, failed loads, message limits and replacement. The static
 pool test cancels a pending script, checks its late cookie and verifies
 the worker's thread count, memory limits and exit separately from the
 parent document.
+
+### Worker requests and service registrations
+
+Run `--case service-retry` through the
+[direct control](../engine-host/README.md#how-to-isolate-a-missing-capability)
+with `direct_check journey.py --case service-retry`. On Hydrogen,
+use a short scratch path under `$HOME/.s` for Chromium's profile
+sockets. Set `HYDROGEN` to the r2 package's `chromium` launcher. The
+runner checks both executable hashes against the frozen manifest.
+
+```sh
+(
+    set -eu
+    short=$(mktemp -d "$HOME/.s/mn.XXXXXXXX")
+    ln -s "$PWD/.work/tmp" "$short/t"
+    trap 'unlink "$short/t"; rmdir "$short"' EXIT
+    export TMPDIR="$short/t"
+    for trial in service-retry service-request worker-fetch; do
+        agent-admit --memory-max 1450M --wait 30m -- cpu-slot run --cpus 1 -- \
+            unshare -Urn python3 -B oracle/harness/engine-page/journey.py \
+            --hydrogen "$HYDROGEN" --case "$trial"
+    done
+)
+```
+
+Both worker roles can make same-origin HTTP GETs from scripts, timers
+and message handlers. The browser resolves each request against the
+worker script, applies its network and cookie policy and binds the
+response to that worker's serial and process. In `worker-fetch`, enable
+Network on the dedicated worker and Fetch on its parent. Match the
+request IDs, let one request through and block a second. Abort a held
+request from a message handler and check the result and late cookie.
+In `worker-burst` check delivery of 16 messages, refusal of 17 and
+delivery from a new worker after that refusal.
+
+For `service-request`, pause a `service_worker` target. Enable Fetch in
+its own session, resume it and check install, activation, `clients.claim`
+and an exchange over a transferred port. Only the first of its two
+requests may reach the server. The [message adapter](service-message.rs)
+passes a client snapshot to LibWeb. The [worker process](dedicated.rs)
+uses LibWeb's own service worker global and extendable events. In
+`service-retry`, take `ready` before the first registration and check both
+origin errors, a missing script, wrong MIME, invalid syntax and a rejected
+install. The failed installation must become redundant. A fresh script
+waits on a timer during installation and then answers without claiming
+the client. `ready` must still resolve to that same registration.
+
+The [pool check](pool.py) closes the client during a held service worker
+request. It checks the process and charge disappear before the server
+replies and that no late cookie reaches the browser. This trial has
+one worker slot per document. It admits a classic script without a query
+at its default directory scope on the local HTTP fixture. Closing or
+replacing the document ends the registration. Persistent or shared
+registrations, updates, fetch events and background wakeups remain open.
 
 ### WebSockets on loopback
 
@@ -1171,8 +1226,8 @@ JSON test report. A successful process with zero matching tests
 is a failure. On the static browser the two tab checks and the
 persistent close and reconnect test passed. The latter checks the
 same port, process and metadata across reconnect, then verifies
-shutdown. Both browsers missed the identity mismatch and macOS
-compatibility tests, with different failures in the first test.
+shutdown. Only Hydrogen missed the identity mismatch case. The SDK
+rejected the macOS compatibility test on Linux for both browsers.
 
 Use `--browser "$TMPDIR/target/x86_64-unknown-linux-musl/release/manganese"`
 with `--target chromium_persistence` to check the `make native-release`
@@ -1181,13 +1236,13 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static at `04f027e9` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `0899bf4a` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
-| `chromium_persistence` | 2/4 | 2/4 |
+| `chromium_persistence` | 3/4 | 2/4 |
 | `shd56_detach` | 0/1 | 1/1 |
-| `capture_contract` | 12/15 | 13/15 |
+| `capture_contract` | 13/15 | 13/15 |
 
 The crawler used to stop on `about:blank#second`. It now passes
 with the [fragment command](#same-document-history). The detach workload
@@ -1197,7 +1252,9 @@ The next run failed the same assertion and released all groups. The
 document-start isolation test now passes with [a new page](#page-initiated-document-navigation).
 Pool relaunch and reveal finalization failed on both browsers.
 The [image policy check](#pausing-image-requests) now passes for
-unapproved HTTP egress. The explicit prefix check still fails.
+unapproved HTTP egress. The [service worker](#worker-requests-and-service-registrations)
+also passed the explicit prefix check. Its blocked request never
+reached the server and the other request succeeded.
 The [socket relay](#websockets-on-loopback) brings
 `readiness_waits_for_fetch_xhr_timers_and_custom_elements` to a pass.
 The [dedicated worker](#dedicated-workers) now passes
@@ -1814,16 +1871,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,094,000 byte static PIE,
-SHA-256 `57d1d30622398dd838c97fb7b4e309cb5a647caffd9040a7789228fc6d009872`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/06ef4a59555e2a8cfbd536eb8366e6638db4c08a/tools/libweb-probe)
+On 2026-12-28 the browser linked a 164,207,568 byte static PIE,
+SHA-256 `5ef57aee79e2b961e7559b8b78b55a748a5166bdfabd6e7e72ff06f947b1468f`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/0899bf4aa1afb5d21b7b04d46b275e57e08da87b/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 46 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 50 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1833,10 +1890,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,788 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,560,512 bytes charged and the whole trial at
-  165,810,176. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 124,018,688 renderer bytes.
+  page used 97,796 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,297,216 bytes charged and the whole trial at
+  167,571,456. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,478,592 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1852,7 +1909,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,944 KiB under
+  page or network worker. Network virtual size was 133,136 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1878,25 +1935,25 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,122,016 bytes
-of text across 20 Ladybird components. Five additional facade objects
-contributed 132,067 bytes. Some of the largest inputs follow.
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,127,907 bytes
+of text across 20 Ladybird components. Six additional facade objects
+contributed 153,878 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,246,275 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,270,800 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 363 | 3,283,558 |
+| LibWeb C++ | 363 | 3,290,083 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
 | FreeType | 29 | 551,034 |
-| LibFetch C++ | 52 | 541,594 |
+| LibFetch C++ | 52 | 541,078 |
 | GNU C++ library | 88 | 402,401 |
 | AK C++ | 39 | 400,376 |
-| LibWebCommon C++ | 75 | 373,657 |
+| LibWebCommon C++ | 75 | 373,522 |
 | LibUnicode C++ | 29 | 350,916 |
-| Compositor C++ | 12 | 181,008 |
+| Compositor C++ | 12 | 180,857 |
 | LibCore C++ | 31 | 240,677 |
 | LibGC C++ | 15 | 133,284 |
 

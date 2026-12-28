@@ -127,7 +127,7 @@ if [ "$variant" != requests ]; then
     mkdir -p "$root/${scripts%/*}"
     cat "$scripts" "$navigation" >"$root/$scripts"
     bindings=Libraries/LibWeb/Bindings/Rust/src
-    mkdir -p "$root/$bindings/dom" "$root/$bindings/bindings"
+    mkdir -p "$root/$bindings/service_worker" "$root/$bindings/dom" "$root/$bindings/bindings"
     for file in html/storage.rs html/window.rs html/location.rs dom/document.rs bindings/platform_object.rs; do
         cp "$bindings/$file" "$root/$bindings/$file"
     done
@@ -207,6 +207,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Rust/src/css/computed_value_types.rs Libraries/LibWeb/Rust/src/css/computed_values.rs \
         Libraries/LibWeb/Rust/src/css/computed_value_views.rs Libraries/LibWeb/Rust/src/css/table_group_builder.rs \
         Libraries/LibWeb/Rust/src/layout/block_formatting_context.rs \
+        "$bindings/service_worker/messages.rs" "$bindings/service_worker/service_worker.rs" \
         Libraries/LibWeb/WebSockets/WebSocket.cpp Libraries/LibWeb/HTML/WorkerAgentParent.cpp \
         Libraries/LibMediaClient/Rust/src/ffi.rs \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp; do
@@ -214,11 +215,12 @@ if [ "$variant" = static ]; then
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent frame suffix caption margin-trim trim-layout; do
+    for change in embedded-fonts page-tables skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message frame suffix caption margin-trim trim-layout; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     cat "$images/message_port.rs" "$patches/worker-port.rs" >"$root/$images/message_port.rs"
-    sha256sum "$patches/worker-port.rs"
+    cat "$patches/service-message.rs" >>"$root/$bindings/service_worker/messages.rs"
+    sha256sum "$patches/worker-port.rs" "$patches/service-message.rs"
     if [ -d "$out/inputs" ]; then
         for dir in "$root/AK" "$root/Meta" "$root/Services" "$root"/Libraries/* "$root"/Libraries/LibWeb/*; do
             if [ "$dir" = "$root/Libraries/LibWeb" ]; then continue; fi

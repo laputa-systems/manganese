@@ -1,4 +1,4 @@
-"""Drive the trusted loopback page through Manganese's CDP endpoint."""
+"""Drive local CDP journeys through Manganese or a pinned browser control."""
 
 import argparse
 import base64
@@ -74,6 +74,10 @@ class Case(StrEnum):
     DEDICATED = 'dedicated'
     WORKER_TARGET = 'worker-target'
     WORKER_CHANNEL = 'worker-channel'
+    WORKER_FETCH = 'worker-fetch'
+    WORKER_BURST = 'worker-burst'
+    SERVICE_REQUEST = 'service-request'
+    SERVICE_RETRY = 'service-retry'
     MEDIA = 'media'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
@@ -2270,6 +2274,264 @@ def incomplete(client: capture.Cdp) -> None:
         print('unsupported navigation and incomplete capture, live DOM and fresh page', flush=True)
 
 
+def worker_fetch(client: capture.Cdp) -> None:
+    assets = {
+        '/owner': ('text/html', b'<!doctype html><link rel=icon href="data:,"><title>Owner</title>'),
+        '/thread.js': ('application/javascript', b"""
+            let transfer;
+            self.onmessage = async event => {
+                if (event.data === 'cancel') { transfer.abort(); return; }
+                transfer = new AbortController();
+                try {
+                    const response = await fetch(event.data, {signal: transfer.signal});
+                    postMessage([response.status, await response.text()]);
+                } catch (error) {
+                    postMessage(['failed', error.name]);
+                }
+            };
+            postMessage('ready');
+        """),
+        '/api/tea?id=1': ('text/plain', b'jasmine'),
+        '/api/blocked': ('text/plain', b'not intercepted'),
+    }
+    with application('', assets=assets) as (menu, requests, _, _), capture.visit(client, menu.removesuffix('menu') + 'owner') as page:
+        frame = client.send('Page.getFrameTree', session=page)['frameTree']['frame']['id']
+        client.send('Target.setAutoAttach', {
+            'autoAttach': True, 'flatten': True, 'waitForDebuggerOnStart': True,
+            'filter': [{'type': 'worker'}, {'exclude': True}],
+        }, session=page)
+        client.send('Network.enable', session=page)
+        client.send('Fetch.enable', {'patterns': [{'urlPattern': '*/api/*', 'requestStage': 'Request'}]}, session=page)
+        text(client, page, """
+            window.agent = new Worker('/thread.js', {name: 'order'});
+            window.next = path => new Promise(resolve => {
+                agent.onmessage = e => resolve(JSON.stringify(e.data));
+                agent.onerror = () => resolve('error');
+                if (path) agent.postMessage(path);
+            });
+            window.answer = next(); 'pending'""")
+        info = client.wait_event('Target.attachedToTarget', session=page, timeout=6)
+        child = info['sessionId']
+        client.send('Network.enable', session=child)
+        client.send('Runtime.runIfWaitingForDebugger', session=child)
+
+        def receive(expected: object) -> None:
+            value = client.evaluate(page, 'window.answer', timeout=6)
+            if not isinstance(value, str) or json.loads(value) != expected:
+                raise ValueError(f'wrong worker fetch response: {value}')
+
+        receive('ready')
+        for path, allowed in [('/api/tea?id=1', True), ('/api/blocked', False)]:
+            text(client, page, f"window.answer = next({json.dumps(path)}); 'sent'")
+            sent = client.wait_event('Network.requestWillBeSent', session=child, timeout=6)
+            paused = client.wait_event('Fetch.requestPaused', session=page, timeout=6)
+            url = menu.removesuffix('/menu') + path
+            if (not paused.get('requestId') or not sent.get('requestId') or paused.get('networkId') != sent['requestId']
+                    or sent['request']['url'] != url or paused['request']['url'] != url
+                    or paused.get('frameId') != frame or paused.get('resourceType') != 'XHR'):
+                raise ValueError(f'worker request routed incorrectly: {sent} {paused}')
+            if allowed:
+                client.send('Fetch.continueRequest', {'requestId': paused['requestId']}, session=page)
+                receive([200, 'jasmine'])
+            else:
+                client.send('Fetch.failRequest', {
+                    'requestId': paused['requestId'], 'errorReason': 'BlockedByClient',
+                }, session=page)
+                receive(['failed', 'TypeError'])
+            method = 'Network.loadingFinished' if allowed else 'Network.loadingFailed'
+            deadline = time.monotonic() + 6
+            while client.wait_event(method, session=child, timeout=deadline - time.monotonic())['requestId'] != sent['requestId']:
+                pass
+        client.send('Fetch.disable', session=page)
+        expect_paths(requests, '/owner', '/thread.js', '/api/tea?id=1')
+
+        text(client, page, "window.answer = next('/next'); 'sent'")
+        expect_paths(requests, '/next')
+        text(client, page, "agent.postMessage('cancel'); 'aborting'")
+        receive(['failed', 'AbortError'])
+        text(client, page, "window.answer = next('/after-abort'); 'sent'")
+        receive([200, 'replaced'])
+        expect_paths(requests, '/after-abort')
+        if client.send('Network.getCookies', {'urls': [menu]}, session=page).get('cookies') != []:
+            raise ValueError('canceled worker fetch set a cookie')
+        text(client, page, "agent.terminate(); 'stopped'")
+        detached = client.wait_event('Target.detachedFromTarget', session=page, timeout=6)
+        if detached.get('sessionId') != child or not requests.empty():
+            raise ValueError('worker fetch outlived the worker or dispatched a refused request')
+    print('dedicated worker GET, owner interception, worker network events and abort', flush=True)
+
+
+def worker_burst(client: capture.Cdp) -> None:
+    script = ('application/javascript', b"""
+        const n = Number(location.search.slice(1));
+        for (let i = 0; i < n; ++i) postMessage(i);
+        close();
+    """)
+    assets = {
+        '/owner': ('text/html', b'<!doctype html><link rel=icon href=data:,><title>Queue</title>'),
+        '/burst.js?16': script, '/burst.js?17': script,
+    }
+    with application('', assets=assets) as (menu, requests, _, _), capture.visit(client, menu.removesuffix('menu') + 'owner') as page:
+        for count in (16, 17, 16):
+            expression = f"""new Promise(resolve => {{
+                const agent = new Worker('/burst.js?{count}');
+                const log = [];
+                const done = () => {{ agent.terminate(); resolve(JSON.stringify(log)); }};
+                agent.onmessage = e => {{
+                    log.push(e.data);
+                    if (log.length === {count}) done();
+                }};
+                agent.onerror = e => {{ e.preventDefault(); log.push('failed'); done(); }};
+            }})"""
+            answer = client.evaluate(page, expression, timeout=6)
+            expected = list(range(16)) if count == 16 else ['failed']
+            if not isinstance(answer, str) or json.loads(answer) != expected:
+                raise ValueError(f'wrong worker burst of {count}: {answer!r}')
+        expect_paths(requests, '/owner', '/burst.js?16', '/burst.js?17', '/burst.js?16')
+    print('worker message burst and recovery', flush=True)
+
+
+def service_request(client: capture.Cdp) -> None:
+    assets = {
+        '/owner': ('text/html', b'<!doctype html><link rel=icon href="data:,"><title>Owner</title>'),
+        '/service.js': ('application/javascript', b"""
+            let phase = 0;
+            oninstall = event => {
+                phase++;
+                event.waitUntil(self.skipWaiting());
+            };
+            onactivate = event => {
+                phase *= 3;
+                event.waitUntil(clients.claim());
+            };
+            onmessage = event => {
+                const report = value => event.ports[0].postMessage([
+                    phase, typeof document, location.pathname, event.data, event.origin,
+                    event.source.url, event.ports.length, value,
+                ]);
+                event.waitUntil(fetch('/api/tea').then(r => r.text()).then(tea =>
+                    fetch('/runtime/tea').then(r => r.text()).then(
+                        extra => report([tea, extra]), error => report([tea, error.name]))));
+            };
+        """),
+        '/api/tea': ('text/plain', b'jasmine'),
+        '/runtime/tea': ('text/plain', b'unexpected'),
+    }
+    with application('', assets=assets) as (menu, requests, _, _), capture.visit(client, menu.removesuffix('menu') + 'owner') as page:
+        origin = menu.removesuffix('/menu')
+        client.send('Target.setAutoAttach', {
+            'autoAttach': True, 'flatten': True, 'waitForDebuggerOnStart': True,
+            'filter': [{'type': 'service_worker'}, {'exclude': True}],
+        }, session=page)
+        text(client, page, """
+            window.answer = (async () => {
+                await navigator.serviceWorker.register('/service.js');
+                const registration = await navigator.serviceWorker.ready;
+                const channel = new MessageChannel();
+                const result = new Promise(resolve => channel.port1.onmessage = e => {
+                    channel.port1.close();
+                    resolve(e.data);
+                });
+                registration.active.postMessage('order', [channel.port2]);
+                const data = await result;
+                return JSON.stringify([registration.scope, registration.active.state,
+                    registration.active === navigator.serviceWorker.controller, data]);
+            })().catch(e => String(e)); 'pending'""")
+        info = client.wait_event('Target.attachedToTarget', session=page, timeout=6)
+        target = info['targetInfo']
+        if (target.get('type') != 'service_worker' or target.get('url') != origin + '/service.js'
+                or target.get('title') != 'Service Worker ' + origin + '/service.js'
+                or 'parentId' in target or 'parentFrameId' in target
+                or not info['waitingForDebugger'] or not target.get('attached')):
+            raise ValueError(f'wrong service worker session on startup: {info!r}')
+        child = info['sessionId']
+        client.send('Fetch.enable', {'patterns': [{'urlPattern': '*/runtime/*', 'requestStage': 'Request'}]}, session=child)
+        client.send('Runtime.runIfWaitingForDebugger', session=child)
+        client.send('Runtime.enable', session=child)
+        client.send('Network.enable', session=child)
+        paused = client.wait_event('Fetch.requestPaused', session=child, timeout=6)
+        if (paused.get('request', {}).get('url') != origin + '/runtime/tea'
+                or paused.get('frameId') != target.get('targetId') or paused.get('resourceType') != 'XHR'):
+            raise ValueError(f'wrong intercepted service worker request: {paused!r}')
+        client.send('Fetch.failRequest', {
+            'requestId': paused['requestId'], 'errorReason': 'BlockedByClient',
+        }, session=child)
+        value = client.evaluate(page, 'window.answer', timeout=6)
+        expected = [origin + '/', 'activated', True, [
+            3, 'undefined', '/service.js', 'order', origin, origin + '/owner', 1, ['jasmine', 'TypeError'],
+        ]]
+        if not isinstance(value, str) or json.loads(value) != expected:
+            raise ValueError(f'wrong service worker result: {value!r}')
+        expect_paths(requests, '/owner', '/service.js', '/api/tea')
+        if not requests.empty():
+            raise ValueError('blocked service worker request reached the server')
+        client.send('Target.setAutoAttach', {
+            'autoAttach': False, 'flatten': True, 'waitForDebuggerOnStart': False,
+        }, session=page)
+        detached = client.wait_event('Target.detachedFromTarget', session=page, timeout=6)
+        if detached.get('sessionId') != child or detached.get('targetId') != target['targetId']:
+            raise ValueError(f'wrong service worker session detached: {detached!r}')
+    print('service worker install, claim, transferred port and request policy', flush=True)
+
+
+def service_retry(client: capture.Cdp) -> None:
+    assets = {
+        '/owner': ('text/html', b'<!doctype html><link rel=icon href="data:,"><title>Retry</title>'),
+        '/plain.js': ('text/plain', b'void 0'),
+        '/invalid.js': ('application/javascript', b'if ('),
+        '/reject.js': ('application/javascript', b"""
+            self.oninstall = event => event.waitUntil(Promise.reject('declined'));
+        """),
+        '/worker.js': ('application/javascript', b"""
+            let installed = false;
+            self.oninstall = event => event.waitUntil(new Promise(resolve => {
+                setTimeout(() => { installed = true; resolve(); }, 10);
+            }));
+            self.onmessage = e => e.ports[0].postMessage([installed, e.data]);
+        """),
+    }
+    with application('', assets=assets) as (menu, requests, _, _), capture.visit(client, menu.removesuffix('menu') + 'owner') as page:
+        result = client.evaluate(page, """(async () => {
+            const trace = [];
+            const sw = navigator.serviceWorker;
+            const ready = sw.ready;
+            const refused = async (url, options) => {
+                try { await sw.register(url, options); return 'unexpected'; } catch (e) { return e.name; }
+            };
+            trace.push(await refused(location.origin.replace('127.0.0.1', 'localhost') + '/foreign.js'));
+            trace.push(await refused('/own.js', { scope: location.origin.replace('127.0.0.1', 'localhost') + '/' }));
+            trace.push(await refused('/missing.js'));
+            trace.push(await refused('/plain.js'));
+            trace.push(await refused('/invalid.js'));
+            const rejected = await sw.register('/reject.js');
+            const installing = rejected.installing;
+            if (installing && installing.state !== 'redundant') {
+                await new Promise(resolve => {
+                    installing.onstatechange = () => { if (installing.state === 'redundant') resolve(); };
+                });
+            }
+            trace.push([installing?.state, rejected.active === null]);
+            const registered = await sw.register('/worker.js');
+            const registration = await ready;
+            const channel = new MessageChannel();
+            const reply = new Promise(resolve => channel.port1.onmessage = e => {
+                channel.port1.close();
+                resolve(e.data);
+            });
+            registration.active.postMessage('again', [channel.port2]);
+            trace.push([registered === registration, await reply, sw.controller === null]);
+            return JSON.stringify(trace);
+        })().catch(e => String(e))""", timeout=10)
+        expected = ['SecurityError', 'SecurityError', 'TypeError', 'SecurityError', 'TypeError',
+                    ['redundant', True], [True, [True, 'again'], True]]
+        if not isinstance(result, str) or json.loads(result) != expected:
+            raise ValueError(f'wrong registration outcome: {result!r}')
+        expect_paths(requests, '/owner', '/missing.js', '/plain.js', '/invalid.js', '/reject.js', '/worker.js')
+        if not requests.empty():
+            raise ValueError('unexpected registration request')
+    print('service worker registration rejection, state changes and retry', flush=True)
+
+
 def worker_channel(client: capture.Cdp) -> None:
     assets = {
         '/channel': ('text/html', b'<!doctype html><link rel=icon href="data:,"><title>Port</title>'),
@@ -2882,6 +3144,13 @@ def connected(browser: Path, profile: Path | None = None) -> Iterator[capture.Cd
         print('closed')
 
 
+CONTROL_CASES = {
+    Case.WORKER_FETCH: worker_fetch,
+    Case.SERVICE_REQUEST: service_request,
+    Case.SERVICE_RETRY: service_retry,
+}
+
+
 def main() -> None:
     parser = capture.Parser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
                             epilog=f"""Run on Threadripper under agent-admit and cpu-slot, which supplies CPU_SLOT_COUNT.
@@ -2894,14 +3163,18 @@ A second Ctrl-C forces exit. Restart from the beginning.
 {capture.FOOTER}""")
     modules = (Path(__file__), Path(todos.__file__), Path(loupe.__file__), Path(socket_fixture.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, MARGIN_CASES,
                Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
-               local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py')
+               local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py',
+               local.HERE.parent / 'session-storage/restore.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'
     parser.add_argument('-v', '--version', action='version',
                         version=version + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
     renderer_pool.add_limits(parser)
-    parser.add_argument('--browser', type=Path, action='append', required=True, metavar='FILE',
-                        help='Manganese executable (required once)')
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--browser', type=Path, action='append', metavar='FILE',
+                        help='Manganese executable or direct host launcher')
+    target.add_argument('--hydrogen', type=Path, action='append', metavar='FILE',
+                        help='verified Hydrogen r2 launcher for ' + ', '.join(CONTROL_CASES))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--loupe', type=Path, metavar='DIR', help='exercise the generated Loupe reader and Wasm module')
     mode.add_argument('--todos', type=Path, metavar='DIR', help='exercise the pinned TinySpeedo applications in the live DOM')
@@ -2911,12 +3184,22 @@ A second Ctrl-C forces exit. Restart from the beginning.
         parser.print_help()
         return
     args = parser.parse_args()
-    if len(args.browser) != 1:
-        parser.error('supply --browser once')
+    selected = args.browser or args.hydrogen
+    if len(selected) != 1:
+        parser.error('supply one browser executable')
+    if args.hydrogen and (args.loupe or args.todos or args.case not in CONTROL_CASES
+                          or args.limits is not renderer_pool.Limits.SHARED):
+        parser.error('--hydrogen requires shared limits and --case from ' + ', '.join(CONTROL_CASES))
     if not os.getenv('TMPDIR') or not os.getenv('CPU_SLOT_COUNT'):
         parser.error('run under cpu-slot with TMPDIR set to checkout scratch')
-    browser = args.browser[0].resolve(strict=True)
+    browser = selected[0].resolve(strict=True)
     prepare_loopback()
+    if args.hydrogen:
+        print('Hydrogen r2 chrome sha256', capture.verify_browser(browser), flush=True)
+        with tempfile.TemporaryDirectory() as profile:
+            journey = CONTROL_CASES[args.case]
+            capture.replay(browser, Path(profile), '', [args.case.value], lambda client, _: journey(client))
+        return
     with renderer_pool.budget(args.limits):
         if args.loupe:
             with connected(browser) as client:
@@ -2999,6 +3282,10 @@ def run(browser: Path, case: Case) -> None:
             worker_target(client)
         elif case is Case.WORKER_CHANNEL:
             worker_channel(client)
+        elif case in CONTROL_CASES:
+            CONTROL_CASES[case](client)
+        elif case is Case.WORKER_BURST:
+            worker_burst(client)
         elif case is Case.MEDIA:
             media_surface(client)
             media_elements(client)

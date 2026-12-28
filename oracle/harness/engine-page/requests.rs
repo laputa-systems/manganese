@@ -176,25 +176,10 @@ impl Host {
                 let mut path = [0; web_protocol::MAX_PATH];
                 #[cfg(feature = "embedded")]
                 if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
-                let (mut kind, mut serial, mut written) = (u32::MAX, 0, 0);
-                // SAFETY: the document is live on this thread and all four writable outputs are disjoint.
-                let status = unsafe {
-                    lb_take_request(self.page, &mut kind, &mut serial, path.as_mut_ptr(), path.len(), &mut written)
-                };
-                super::check(status, written, path.len())?;
-                match NonZeroU64::new(serial) {
-                    Some(serial) => {
-                        let reference = std::str::from_utf8(&path[..written]).map_err(|_| Failure::Internal)?;
-                        let kind = match kind {
-                            0 => RequestKind::Fetch,
-                            1 => RequestKind::Style,
-                            2 => RequestKind::Script,
-                            _ => return Err(Failure::Internal),
-                        };
-                        FromPage::Request { id, serial, kind, reference: reference.into() }
-                    }
+                match Self::take_transfer(self.page, id, &mut path)? {
+                    Some(message) => message,
                     #[cfg(feature = "embedded")]
-                    None if written == 0 => {
+                    None => {
                         if let Some(message) = super::socket::take(id) { return Ok((message, None)); }
                         if let Some(message) = super::super::dedicated::take(id)? { return Ok((message, None)); }
                         if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
@@ -207,14 +192,49 @@ impl Host {
                         }
                     }
                     #[cfg(not(feature = "embedded"))]
-                    None if written == 0 => FromPage::Idle { id },
-                    None => return Err(Failure::Internal),
+                    None => FromPage::Idle { id },
                 }
             }
+            (request, data) => Self::finish_transfer(self.page, request, data)?,
+        };
+        Ok((response, None))
+    }
+
+    #[cfg(feature = "embedded")]
+    pub(crate) fn take_worker_request(id: NonZeroU64) -> Result<Option<FromPage>, Failure> {
+        Self::take_transfer(std::ptr::null_mut(), id, &mut [0; web_protocol::MAX_PATH])
+    }
+
+    fn take_transfer(page: *mut c_void, id: NonZeroU64, path: &mut [u8]) -> Result<Option<FromPage>, Failure> {
+        let (mut kind, mut serial, mut written) = (u32::MAX, 0, 0);
+        // SAFETY: the current agent is live on this thread. Null selects the worker role.
+        let status = unsafe { lb_take_request(page, &mut kind, &mut serial, path.as_mut_ptr(), path.len(), &mut written) };
+        super::check(status, written, path.len())?;
+        let Some(serial) = NonZeroU64::new(serial) else {
+            return if written == 0 { Ok(None) } else { Err(Failure::Internal) };
+        };
+        let reference = std::str::from_utf8(&path[..written]).map_err(|_| Failure::Internal)?;
+        let kind = match kind {
+            0 => RequestKind::Fetch,
+            1 => RequestKind::Style,
+            2 => RequestKind::Script,
+            _ => return Err(Failure::Internal),
+        };
+        Ok(Some(FromPage::Request { id, serial, kind, reference: reference.into() }))
+    }
+
+    #[cfg(feature = "embedded")]
+    pub(crate) fn worker_response(request: ToPage, data: Option<Vec<u8>>) -> Result<FromPage, Failure> {
+        Self::finish_transfer(std::ptr::null_mut(), request, data)
+    }
+
+    fn finish_transfer(page: *mut c_void, request: ToPage, data: Option<Vec<u8>>) -> Result<FromPage, Failure> {
+        let id = request.id();
+        Ok(match (request, data) {
             (ToPage::CheckRequest { serial, .. }, None) => {
                 let mut active = 0;
-                // SAFETY: the open page and the output are exclusively borrowed for this call.
-                let status = unsafe { lb_check_request(self.page, serial.get(), &mut active) };
+                // SAFETY: the current agent and the output are exclusively borrowed for this call.
+                let status = unsafe { lb_check_request(page, serial.get(), &mut active) };
                 let state = match (status, active) {
                     (0, 1) => RequestState::Live,
                     (0, 0) => RequestState::Aborted,
@@ -227,20 +247,19 @@ impl Host {
                     ResponseFormat::Text => (0, message.response_text(&data).map_err(|_| Failure::Internal)?.as_bytes()),
                     ResponseFormat::Wasm => (1, message.wasm_bytes(&data).map_err(|_| Failure::Internal)?),
                 };
-                // SAFETY: the open page consumes the borrowed response bytes synchronously.
-                if unsafe { lb_response(self.page, serial.get(), status.into(), kind, body.as_ptr(), body.len()) } != 0 {
+                // SAFETY: the current agent consumes the borrowed response bytes synchronously.
+                if unsafe { lb_response(page, serial.get(), status.into(), kind, body.as_ptr(), body.len()) } != 0 {
                     return Err(Failure::Internal);
                 }
                 FromPage::Completed { id }
             }
             (ToPage::NetworkError { serial, .. }, None) => {
-                // SAFETY: the document is live and the owning thread has exclusive access.
-                if unsafe { lb_network_error(self.page, serial.get()) } != 0 { return Err(Failure::Internal); }
+                // SAFETY: the agent is live and the owning thread has exclusive access.
+                if unsafe { lb_network_error(page, serial.get()) } != 0 { return Err(Failure::Internal); }
                 FromPage::Completed { id }
             }
             _ => return Err(Failure::Unsupported),
-        };
-        Ok((response, None))
+        })
     }
 }
 

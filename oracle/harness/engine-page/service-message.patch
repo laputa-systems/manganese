@@ -1,0 +1,60 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Bindings/Rust/src/service_worker/service_worker.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/service_worker/service_worker.rs
+@@ -17,3 +17,2 @@
+ use crate::bindings::conversions::UsvString;
+-use crate::bindings::environment_settings_object::settings_object_of_realm;
+ use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+@@ -24,3 +23,2 @@
+ use crate::html::message_port::StructuredSerializeOptions;
+-use crate::html::structured_serialize::transfer_record::TransferRecord;
+ use crate::html::structured_serialize::{TransferListEntry, structured_serialize_with_transfer};
+@@ -28,12 +26,2 @@
+
+-unsafe extern "C" {
+-    /// Sends the message to the service worker, with the realm's settings object as its source. LibWeb takes the
+-    /// record over.
+-    fn web_service_worker_post_message_to_service_worker(
+-        settings_object: *mut c_void,
+-        service_worker_id: u64,
+-        record: *mut c_void,
+-    );
+-}
+-
+ // https://w3c.github.io/ServiceWorker/#enumdef-serviceworkerstate
+@@ -164,11 +152,3 @@
+         // 6. Run these substeps in parallel:
+-        // NB: The Hub runs step 5 and the substeps, and the service worker's process queues the task.
+-        // SAFETY: The realm is live, and LibWeb takes the record over.
+-        unsafe {
+-            web_service_worker_post_message_to_service_worker(
+-                settings_object_of_realm(Vm::of_this_thread(), self.realm).as_ptr(),
+-                self.id,
+-                TransferRecord::into_cpp(serialize_with_transfer_result, cx.vm()).into_raw(),
+-            );
+-        }
++        crate::html::message_port::browser_relay::post_to_service(cx.vm(), self.id, serialize_with_transfer_result);
+         Ok(())
+--- a/Libraries/LibWeb/Bindings/Rust/src/service_worker/messages.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/service_worker/messages.rs
+@@ -29,3 +29,3 @@
+ use crate::html::structured_serialize::structured_deserialize_with_transfer;
+-use crate::html::structured_serialize::transfer_record::TransferRecord;
++use crate::html::structured_serialize::transfer_record::{TransferRecord, TransferRecordRef};
+ use crate::service_worker::client::{AnyClient, Client, ServiceWorkerClientSnapshot};
+@@ -199,3 +199,3 @@
+     origin: Origin,
+-    serialize_with_transfer_result: OwnedSerializedTransferRecord,
++    serialize_with_transfer_result: TransferRecordRef,
+ ) -> Option<u64> {
+@@ -238,3 +238,2 @@
+         //     checkpoint can be performed after each listener.
+-        let serialize_with_transfer_result = TransferRecord::from_cpp(vm, serialize_with_transfer_result.record());
+         let deserialize_record = with_temporary_execution_context(realm, || {
+@@ -336,2 +335,3 @@
+     set_on_pending_events_changed(ctx, on_pending_events_changed);
++    let record = TransferRecord::from_cpp(vm, record.record());
+     dispatch_message_event(vm, realm, global, source, origin, record).unwrap_or(0)

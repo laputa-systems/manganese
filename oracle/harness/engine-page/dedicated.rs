@@ -7,12 +7,13 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::ptr::NonNull;
 
 use web_protocol::{
-    Failure, FromPage, MAX_WORKER_MESSAGE, ToPage, WorkerAction, WorkerEvent,
+    Failure, FromPage, MAX_WORKER_MESSAGE, ToPage, ServiceState, WorkerAction, WorkerEvent, WorkerExit, WorkerKind,
 };
 
 use super::Span;
 use crate::{child, packet};
 
+type Receive = unsafe extern "C" fn(*mut c_void, *mut c_void, Span, Span, *const c_void, NonNull<c_void>, Span) -> bool;
 type Launch = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, *const u8, usize) -> bool;
 
 #[repr(C)]
@@ -22,16 +23,26 @@ struct Output {
 }
 
 unsafe extern "C" {
-    fn lb_install_dedicated(launch: Option<Launch>);
-    fn lb_finish_dedicated(failed: bool) -> bool;
-    fn lb_channel_new() -> NonNull<c_void>;
-    fn lb_channel_drop(channel: NonNull<c_void>);
-    fn lb_port_take(port: *mut c_void, channel: NonNull<c_void>, out: Output) -> usize;
-    fn lb_port_deliver(port: *mut c_void, channel: NonNull<c_void>, data: Span) -> bool;
-    fn lb_prepare_worker_parser() -> bool;
-    fn lb_initialize_dedicated() -> c_int;
-    fn lb_run_dedicated(address: Span, name: Span, environment: Span, source: Span) -> *mut c_void;
-    fn lb_step_dedicated(delay: &mut u32) -> c_int;
+    unsafe fn lb_install_dedicated(launch: Option<Launch>);
+    unsafe fn lb_finish_dedicated(failed: bool) -> bool;
+    safe fn lb_channel_new() -> NonNull<c_void>;
+    unsafe fn lb_channel_drop(channel: NonNull<c_void>);
+    unsafe fn lb_port_take(port: *mut c_void, channel: NonNull<c_void>, out: Output) -> usize;
+    unsafe fn lb_port_deliver(port: *mut c_void, channel: NonNull<c_void>, data: Span) -> bool;
+    unsafe fn lb_install_service(launch: Option<unsafe extern "C" fn(*mut c_void, Span, Span) -> bool>);
+    unsafe fn lb_update_service(state: c_int) -> c_int;
+    unsafe fn lb_initialize_service() -> c_int;
+    unsafe fn lb_run_service(address: Span, environment: Span, source: Span) -> *mut c_void;
+    unsafe fn lb_take_service_state() -> c_int;
+    unsafe fn lb_service_message(channel: NonNull<c_void>, data: Span, receive: Receive) -> bool;
+    unsafe fn lb_receive_service(
+        settings: *mut c_void, global: *mut c_void, id: Span, url: Span, origin: *const c_void,
+        channel: NonNull<c_void>, data: Span,
+    ) -> bool;
+    unsafe fn lb_prepare_worker_parser() -> bool;
+    unsafe fn lb_initialize_dedicated() -> c_int;
+    unsafe fn lb_run_dedicated(address: Span, name: Span, environment: Span, source: Span) -> *mut c_void;
+    unsafe fn lb_step_dedicated(delay: &mut u32) -> c_int;
 }
 
 fn span(data: &[u8]) -> Span { Span { data: data.as_ptr(), size: data.len() } }
@@ -50,8 +61,7 @@ impl Drop for Port {
 
 impl Port {
     fn new(relay: NonNull<c_void>) -> Self {
-        // SAFETY: the new channel holds no GC references and cannot outlive the port.
-        Self { relay, channel: unsafe { lb_channel_new() } }
+        Self { relay, channel: lb_channel_new() }
     }
 
     fn message(&mut self) -> Result<Option<Vec<u8>>, Failure> {
@@ -76,15 +86,24 @@ impl Port {
 struct Owner {
     last: u64,
     port: Option<Port>,
+    service: bool,
     start: Option<WorkerAction>,
     retiring: Option<NonZeroU64>,
 }
 
 impl Owner {
-    fn finish(&mut self, failed: bool) -> Result<(), Failure> {
+    fn finish(&mut self, reason: WorkerExit) -> Result<(), Failure> {
         self.port = None;
-        // SAFETY: the donor queues the error event and releases its root after removal of the port.
-        if !unsafe { lb_finish_dedicated(failed) } { return Err(Failure::Internal); }
+        let done = if self.service {
+            let failure = if reason == WorkerExit::InvalidScriptType { -2 } else { -1 };
+            // SAFETY: the live document still owns the registration, and its port has been released.
+            (unsafe { lb_update_service(failure) }) == 0
+        } else {
+            // SAFETY: the donor queues the error and releases its root after removal of the port.
+            unsafe { lb_finish_dedicated(reason != WorkerExit::Closed) }
+        };
+        self.service = false;
+        if !done { return Err(Failure::Internal); }
         Ok(())
     }
 }
@@ -94,43 +113,65 @@ thread_local! { static OWNER: RefCell<Owner> = RefCell::default(); }
 pub(super) fn install() {
     // SAFETY: the owner callback lives until release on this same document thread.
     unsafe { lb_install_dedicated(Some(launch)); }
+    // SAFETY: the registration callback has the same document thread and lifetime.
+    unsafe { lb_install_service(Some(register)); }
 }
 
 pub(super) fn release() {
     OWNER.with_borrow_mut(|state| *state = Owner::default());
     // SAFETY: the heap is still alive and Rust no longer retains a port pointer.
     unsafe { lb_install_dedicated(None); }
+    // SAFETY: no registration can be delivered after the owner is cleared above.
+    unsafe { lb_install_service(None); }
+}
+
+unsafe extern "C" fn register(port: *mut c_void, path: Span, environment: Span) -> bool {
+    // SAFETY: the client lends both input spans until this function returns.
+    unsafe { open(port, path, WorkerKind::Service, environment) }
 }
 
 unsafe extern "C" fn launch(
     port: *mut c_void, path: *const u8, size: usize, label: *const u8, name_size: usize,
     environment: *const u8, length: usize,
 ) -> bool {
-    OWNER.with_borrow_mut(|owner| {
-        let Some(port) = NonNull::new(port) else {
-            if owner.port.take().is_none() { return false; }
+    if port.is_null() {
+        return OWNER.with_borrow_mut(|owner| {
+            if owner.service || owner.port.take().is_none() { return false; }
             if owner.start.take().is_none() { owner.retiring = NonZeroU64::new(owner.last); }
-            return true;
-        };
-        if owner.port.is_some() || path.is_null() || environment.is_null()
-            || size == 0 || length == 0 || (name_size != 0 && label.is_null())
-            || size.saturating_add(length).saturating_add(name_size) > MAX_WORKER_MESSAGE - 4
+            true
+        });
+    }
+    if name_size > MAX_WORKER_MESSAGE || (name_size != 0 && label.is_null()) { return false; }
+    // SAFETY: the callback lends a non-null bounded name for this call unless it is empty.
+    let name = if name_size == 0 { &[] } else { unsafe { std::slice::from_raw_parts(label, name_size) } };
+    let Ok(name) = str::from_utf8(name) else { return false; };
+    let path = Span { data: path, size };
+    let environment = Span { data: environment, size: length };
+    // SAFETY: both input spans are borrowed from LibWeb throughout the call.
+    unsafe { open(port, path, WorkerKind::Dedicated(name.to_owned()), environment) }
+}
+
+unsafe fn open(port: *mut c_void, path: Span, kind: WorkerKind, environment: Span) -> bool {
+    OWNER.with_borrow_mut(|owner| {
+        let Some(port) = NonNull::new(port) else { return false; };
+        let extra = match &kind { WorkerKind::Dedicated(name) => 4 + name.len(), WorkerKind::Service => 2 };
+        if owner.port.is_some() || path.data.is_null() || environment.data.is_null()
+            || path.size == 0 || environment.size == 0
+            || path.size.saturating_add(environment.size).saturating_add(extra) > MAX_WORKER_MESSAGE
         {
             return false;
         }
         let Some(serial) = owner.last.checked_add(1) else { return false; };
-        // SAFETY: the donor holds both bounded spans for this callback. The queue takes owned copies.
-        let (reference, environment) = unsafe {
-            (std::slice::from_raw_parts(path, size), std::slice::from_raw_parts(environment, length))
-        };
+        // SAFETY: the donor lends this nonempty bounded path throughout the callback.
+        let reference = unsafe { std::slice::from_raw_parts(path.data, path.size) };
+        // SAFETY: the bounded environment is initialized and borrowed until the queue takes its copy.
+        let environment = unsafe { std::slice::from_raw_parts(environment.data, environment.size) };
         let Ok(reference) = str::from_utf8(reference) else { return false; };
-        // SAFETY: the callback lends a non-null bounded name for this call unless it is empty.
-        let name = if name_size == 0 { &[] } else { unsafe { std::slice::from_raw_parts(label, name_size) } };
-        let Ok(name) = str::from_utf8(name) else { return false; };
         if reference.contains(['#', '\\']) || reference.chars().any(char::is_control) { return false; }
         owner.last = serial;
         owner.port = Some(Port::new(port));
-        owner.start = Some(WorkerAction::Start { reference: reference.into(), name: name.into(), environment: environment.to_vec() });
+        owner.service = kind == WorkerKind::Service;
+        owner.start = Some(WorkerAction::Start { reference: reference.into(), kind, environment: environment.to_vec() });
         true
     })
 }
@@ -147,7 +188,7 @@ pub(super) fn take(id: NonZeroU64) -> Result<Option<FromPage>, Failure> {
                 Ok(Some(bytes)) => WorkerAction::Message(bytes),
                 Ok(None) => return Ok(None),
                 Err(Failure::Unsupported) => {
-                    owner.finish(true)?;
+                    owner.finish(WorkerExit::Failed)?;
                     WorkerAction::Terminate
                 }
                 Err(other) => return Err(other),
@@ -165,20 +206,33 @@ pub(super) fn deliver(serial: NonZeroU64, event: WorkerEvent) -> Result<(), Fail
         if owner.last != serial.get() || owner.start.is_some() || owner.retiring.is_some() { return Err(Failure::Internal); }
         let port = owner.port.as_mut().ok_or(Failure::Internal)?;
         match event {
-            WorkerEvent::Run { .. } => Err(Failure::Internal),
+            WorkerEvent::Registration(state) if owner.service => {
+                let value = match state {
+                    ServiceState::Installing => 1,
+                    ServiceState::Active { claimed: false } => 2,
+                    ServiceState::Active { claimed: true } => 3,
+                };
+                // SAFETY: the registration belongs to this live document and serial.
+                if unsafe { lb_update_service(value) } != 0 { return Err(Failure::Internal); }
+                Ok(())
+            }
+            WorkerEvent::Run { .. } | WorkerEvent::Registration(_) => Err(Failure::Internal),
             WorkerEvent::Message(bytes) => port.deliver(&bytes),
-            WorkerEvent::Closed | WorkerEvent::Failed => owner.finish(event == WorkerEvent::Failed),
+            WorkerEvent::Exit(reason) => owner.finish(reason),
         }
     })
 }
 
 fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
 
-pub(crate) fn run() -> io::Result<()> {
+pub(crate) fn run(service: bool) -> io::Result<()> {
     let channel = child::channel()?;
     rustix::thread::disable_transparent_huge_pages(true)?;
+    let initialize = if service { lb_initialize_service } else { lb_initialize_dedicated };
     // SAFETY: called once in the new single-threaded role before reading any page input.
-    if unsafe { lb_initialize_dedicated() != 0 || !lb_prepare_worker_parser() } { return Err(invalid()); }
+    if unsafe { initialize() } != 0 { return Err(invalid()); }
+    // SAFETY: reserve the parser's work zone in this initialized VM before confinement.
+    if !unsafe { lb_prepare_worker_parser() } { return Err(invalid()); }
     super::restrict()?;
     let (ToPage::SetIdentity { id: setup, identity }, None) = packet::request(&channel)? else {
         return Err(invalid());
@@ -186,12 +240,23 @@ pub(crate) fn run() -> io::Result<()> {
     super::live::set_identity(&identity).map_err(|_| invalid())?;
     packet::reply(&channel, &FromPage::IdentitySet { id: setup }, None)?;
     let (start, Some(body)) = packet::request(&channel)? else { return Err(invalid()); };
-    let ToPage::Worker { id, serial, event: WorkerEvent::Run { address, name, environment, .. } } = start else {
+    let ToPage::Worker { id, serial, event: WorkerEvent::Run { address, kind, environment, .. } } = start else {
         return Err(invalid());
     };
     if id <= setup { return Err(invalid()); }
-    // SAFETY: each span is valid throughout bootstrap. The worker roots the returned relay until exit.
-    let raw = unsafe { lb_run_dedicated(span(address.as_bytes()), span(name.as_bytes()), span(&environment), span(&body)) };
+    let url = span(address.as_bytes());
+    let settings = span(&environment);
+    let source = span(&body);
+    let raw = match kind {
+        // SAFETY: the spans live throughout bootstrap. The service scope roots the relay until exit.
+        WorkerKind::Service if service => unsafe { lb_run_service(url, settings, source) },
+        WorkerKind::Dedicated(name) if !service => {
+            let name = span(name.as_bytes());
+            // SAFETY: the spans and name live throughout bootstrap. The worker roots its relay until exit.
+            unsafe { lb_run_dedicated(url, name, settings, source) }
+        }
+        _ => return Err(invalid()),
+    };
     let mut port = Port::new(NonNull::new(raw).ok_or_else(invalid)?);
     drop(body);
     packet::reply(&channel, &FromPage::Completed { id }, None)?;
@@ -208,16 +273,34 @@ pub(crate) fn run() -> io::Result<()> {
             packet::reply(&channel, &reply, value.as_deref())?;
             continue;
         }
+        if matches!(command, ToPage::CheckRequest { .. } | ToPage::Response { .. } | ToPage::NetworkError { .. }) {
+            let reply = super::live::Host::worker_response(command, data).map_err(|_| invalid())?;
+            packet::reply(&channel, &reply, None)?;
+            continue;
+        }
         if data.is_some() { return Err(invalid()); }
         let response = match command {
             ToPage::TakeRequest { .. } => {
                 let mut delay = 0;
                 // SAFETY: this thread owns the worker and the delay slot during this turn.
                 let closed = unsafe { lb_step_dedicated(&mut delay) } != 0;
-                if let Some(bytes) = port.message().map_err(|_| invalid())? {
+                let state = if service {
+                    // SAFETY: only the service worker process owns this lifecycle.
+                    match unsafe { lb_take_service_state() } {
+                        0 => None,
+                        1 => Some(ServiceState::Installing),
+                        value @ (2 | 3) => Some(ServiceState::Active { claimed: value == 3 }),
+                        _ => return Err(invalid()),
+                    }
+                } else { None };
+                if let Some(state) = state {
+                    FromPage::Worker { id, serial, action: WorkerAction::Registration(state) }
+                } else if let Some(bytes) = port.message().map_err(|_| invalid())? {
                     FromPage::Worker { id, serial, action: WorkerAction::Message(bytes) }
                 } else if closed {
                     FromPage::Worker { id, serial, action: WorkerAction::Terminate }
+                } else if let Some(request) = super::live::Host::take_worker_request(id).map_err(|_| invalid())? {
+                    request
                 } else if let Some(milliseconds) = NonZeroU32::new(delay) {
                     FromPage::WakeAfter { id, milliseconds }
                 } else {
@@ -225,7 +308,12 @@ pub(crate) fn run() -> io::Result<()> {
                 }
             }
             ToPage::Worker { serial: peer, event: WorkerEvent::Message(data), .. } if peer == serial => {
-                port.deliver(&data).map_err(|_| invalid())?;
+                if service {
+                    // SAFETY: the synchronous message handler borrows the channel and data only for this turn.
+                    if !unsafe { lb_service_message(port.channel, span(&data), lb_receive_service) } { return Err(invalid()); }
+                } else {
+                    port.deliver(&data).map_err(|_| invalid())?;
+                }
                 FromPage::Completed { id }
             }
             _ => return Err(invalid()),

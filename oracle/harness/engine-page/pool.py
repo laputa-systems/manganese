@@ -201,6 +201,29 @@ def switch_origin(pages: Path, host: Path) -> None:
     print('two origin switches, renderers reaped before late replies, sibling and storage intact', flush=True)
 
 
+def worker_pid(pages: Path, stable: dict[Path, int], role: bytes) -> int:
+    live = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
+    if not stable.items() <= live.items():
+        raise ValueError('worker startup replaced a page process')
+    worker, = live.keys() - stable.keys()
+    pid = live[worker]
+    args = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
+    if args[1:] != [role, b'']:
+        raise ValueError(f'expected {role!r} in its own renderer group')
+    return pid
+
+
+def wait_for_worker_exit(pages: Path, initial: Path, blank: int, pid: int) -> None:
+    # Target.detachedFromTarget precedes the browser's asynchronous tab teardown.
+    deadline = time.monotonic() + 2
+    while (Path('/proc') / str(pid)).exists() or set(pages.glob('page-*')) != {initial}:
+        if time.monotonic() >= deadline:
+            raise TimeoutError('page closure left a worker or renderer group')
+        time.sleep(.01)
+    if inspect(initial) != blank:
+        raise ValueError('page closure disturbed the initial tab')
+
+
 def dedicated_lifetime(pages: Path, host: Path) -> None:
     assets = {'/alive.js': ('application/javascript', b"onmessage = e => postMessage(e.data + 1);")}
     with journey.connected(host) as client, journey.application('late', assets=assets) as app:
@@ -227,15 +250,7 @@ def dedicated_lifetime(pages: Path, host: Path) -> None:
                 if started != 43:
                     raise ValueError(f'could not replace dedicated worker: {started}')
                 expect_request(requests, '/alive.js')
-                live = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
-                if not stable.items() <= live.items():
-                    raise ValueError('worker startup replaced a page process')
-                worker, = live.keys() - stable.keys()
-                pid = live[worker]
-                args = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
-                if args[1:] != [b'--dedicated', b'']:
-                    raise ValueError('expected the dedicated worker role in its own renderer group')
-                return pid
+                return worker_pid(pages, stable, b'--dedicated')
 
             first = replace()
             release.set()
@@ -246,17 +261,51 @@ def dedicated_lifetime(pages: Path, host: Path) -> None:
             second = replace()
             if (Path('/proc') / str(first)).exists():
                 raise ValueError('terminated worker process survived replacement')
-        # Target.detachedFromTarget precedes the browser's asynchronous tab teardown.
-        deadline = time.monotonic() + 2
-        while (Path('/proc') / str(second)).exists() or set(pages.glob('page-*')) != {initial}:
-            if time.monotonic() >= deadline:
-                raise TimeoutError('page closure left a worker or renderer group')
-            time.sleep(.01)
-        if inspect(initial) != blank:
-            raise ValueError('page closure disturbed the initial tab')
+        wait_for_worker_exit(pages, initial, blank, second)
     if list(pages.glob('page-*')) or counters(pages / 'memory.events')['max']:
         raise ValueError('dedicated worker trial left renderer groups or reached a limit')
     print('dedicated worker charged separately, blocked startup canceled, replacement and tab closure reaped', flush=True)
+
+
+def service_lifetime(pages: Path, host: Path) -> None:
+    script = b"""
+        self.oninstall = e => e.waitUntil(skipWaiting());
+        self.onactivate = e => e.waitUntil(clients.claim());
+        self.onmessage = e => e.waitUntil(fetch('/next'));
+    """
+    assets = {'/observe.js': ('application/javascript', script)}
+    with journey.connected(host) as client, journey.application('late', assets=assets) as app:
+        menu, requests, release, delivered = app
+        initial, = pages.glob('page-*')
+        blank = inspect(initial)
+        session = initial_session(client)
+        with journey.capture.visit(client, menu) as page:
+            stable = {leaf: inspect(leaf) for leaf in pages.glob('page-*')}
+            if len(stable) != 2 or stable.get(initial) != blank:
+                raise ValueError('expected a new tab and the original blank tab')
+            state = client.evaluate(page, """
+                (async () => {
+                    await navigator.serviceWorker.register('/observe.js');
+                    const {active} = await navigator.serviceWorker.ready;
+                    active.postMessage('go');
+                    return active.state;
+                })()
+            """, timeout=6)
+            if state != 'activated':
+                raise ValueError(f'failed to activate service worker: {state}')
+            journey.expect_paths(requests, '/menu', '/observe.js', '/next')
+            pid = worker_pid(pages, stable, b'--service')
+        wait_for_worker_exit(pages, initial, blank, pid)
+        release.set()
+        if not delivered.wait(timeout=5):
+            raise TimeoutError('no late service worker response')
+        if client.send('Network.getCookies', {'urls': [menu]}, session=session).get('cookies') != []:
+            raise ValueError('closed service worker set a cookie')
+        if not requests.empty():
+            raise ValueError('service worker requested more data after closing')
+    if list(pages.glob('page-*')) or counters(pages / 'memory.events')['max']:
+        raise ValueError('service worker left renderer groups or reached a limit')
+    print('service worker charged separately and reaped with its pending request', flush=True)
 
 
 def initial_session(client: journey.capture.Cdp) -> str:
@@ -501,6 +550,7 @@ def main() -> None:
             switch_origin(pages, host)
             sample_hosts(pages, host)
             dedicated_lifetime(pages, host)
+            service_lifetime(pages, host)
         admission(pages, host, args.linkage)
         pressure(pages, host)
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)
