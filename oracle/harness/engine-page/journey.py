@@ -3821,7 +3821,8 @@ def extension_budget(browser: Path) -> None:
 
         valid = json.dumps(manifest)
         source.write_text('void 0', encoding='utf-8')
-        reject('duplicate root', valid, f'{first},{first}/.')
+        reject('noncanonical root', valid, f'{first}/.')
+        reject('duplicate root', valid, f'{first},{first}')
         reject('duplicate manifest key', '{"name":"Other",' + valid[1:])
         reject('permission', json.dumps({**manifest, 'permissions': ['tabs']}))
         reject('manifest size', valid.ljust(65537))
