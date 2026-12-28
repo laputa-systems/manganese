@@ -15,7 +15,7 @@
      pub fn heap_usage(&mut self) -> io::Result<HeapUsage> {
 --- a/crates/manganese/src/devtools.rs
 +++ b/crates/manganese/src/devtools.rs
-@@ -57,2 +57,33 @@
+@@ -57,2 +57,34 @@
  impl Tab {
 +    fn navigate_fragment(&mut self, command: &NavigationCommand, events: &EventPublisher, url: &str) -> Result<(), NavigationFailure> {
 +        self.sync_identity(events, None).map_err(|error| error.to_string())?;
@@ -29,11 +29,12 @@
 +        events.publish_page(&session, &format!(
 +            r#"{{"method":"Page.frameStartedLoading","params":{{"frameId":"{frame}"}}}}"#,
 +        ));
-+        let result = self.page.navigate_fragment(url).map_err(|error| match error.kind() {
++        let push = command.push_fragment(&mut self.document, url, || self.page.navigate_fragment(url));
++        let result = push.map_err(|error| match error.kind() {
 +            io::ErrorKind::Interrupted => NavigationFailure::Stopped,
 +            _ => NavigationFailure::Failed(error.to_string()),
-+        }).and_then(|()| {
-+            if !command.commit_fragment(&mut self.document, url) { return Err(NavigationFailure::Stopped); }
++        }).and_then(|committed| {
++            if !committed { return Err(NavigationFailure::Stopped); }
 +            events.publish_page(&session, &format!(
 +                r#"{{"method":"Page.navigatedWithinDocument","params":{{"frameId":"{frame}","url":{address},"navigationType":"fragment"}}}}"#,
 +            ));
@@ -49,12 +50,12 @@
 +    }
 +
      fn sync_identity(&mut self, events: &EventPublisher, proposal: Option<&RendererCommand>) -> io::Result<()> {
-@@ -177,3 +208,3 @@
+@@ -177,3 +209,3 @@
  impl Browser {
 -    async fn commit(&mut self, command: &NavigationCommand) -> Result<String, NavigationFailure> {
 +    async fn commit(&mut self, command: &NavigationCommand) -> Result<Option<String>, NavigationFailure> {
          let frame = command.target_id();
-@@ -183,2 +214,10 @@
+@@ -183,2 +215,10 @@
          if command.target_lifetime().is_closed() || stop.requested() { return Err(NavigationFailure::Stopped); }
 +        if let Some(index) = existing
 +            && command.url().contains('#')
@@ -65,12 +66,12 @@
 +            return Ok(None);
 +        }
          let scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
-@@ -262,3 +301,3 @@
+@@ -262,3 +302,3 @@
          self.tabs.push(tab);
 -        Ok(loader)
 +        Ok(Some(loader))
      }
-@@ -276,3 +315,3 @@
+@@ -276,3 +316,3 @@
          let reply = NavigationResult {
 -            frame_id, loader_id: result.as_ref().ok().cloned(),
 +            frame_id, loader_id: result.as_ref().ok().cloned().flatten(),
@@ -84,7 +85,7 @@
      let mut out = String::new();
 --- a/crates/devtools-endpoint/src/endpoint.rs
 +++ b/crates/devtools-endpoint/src/endpoint.rs
-@@ -310,2 +310,28 @@
+@@ -310,2 +310,55 @@
  impl NavigationCommand {
 +    /// Only a fresh navigation on the live target can push a fragment.
 +    pub fn can_push_fragment(&self, document: &CommittedDocument, url: &str) -> bool {
@@ -95,8 +96,35 @@
 +            })
 +    }
 +
-+    /// Publish a page-confirmed URL without replacing its loader or renderer.
-+    pub fn commit_fragment(&self, document: &mut CommittedDocument, url: &str) -> bool {
++    /// Accept stops through the last registry check before dispatch. A
++    /// synchronous push has no pending load to stop after that point. The
++    /// callback can call browser services, so release the lock before it runs.
++    ///
++    /// # Errors
++    /// Returns the page error. Input refusal and a page veto leave the old
++    /// document live. Retire an unconfirmed document before reuse.
++    pub fn push_fragment(&self, document: &mut CommittedDocument, url: &str, apply: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
++        let Some(registry) = self.registry.upgrade() else { return Ok(false); };
++        {
++            let targets = registry.lock().expect("the target registry is not poisoned");
++            if !self.can_push_fragment(document, url) || self.stop.requested()
++                || !targets.get(&self.target_id).is_some_and(|target| target.url == document.url)
++            {
++                return Ok(false);
++            }
++        }
++        if let Err(error) = apply() {
++            if !matches!(error.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported | io::ErrorKind::Interrupted) {
++                document.replaced.close();
++            }
++            return Err(error);
++        }
++        let committed = self.commit_fragment(document, url);
++        if !committed { document.replaced.close(); }
++        Ok(committed)
++    }
++
++    fn commit_fragment(&self, document: &mut CommittedDocument, url: &str) -> bool {
 +        let Some(registry) = self.registry.upgrade() else { return false; };
 +        let mut registry = registry.lock().expect("the target registry is not poisoned");
 +        if !self.can_push_fragment(document, url) { return false; }

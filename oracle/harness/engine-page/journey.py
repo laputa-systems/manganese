@@ -369,7 +369,10 @@ def fragment_navigation(client: capture.Cdp) -> None:
                 localStorage.hash = e.newURL;
             };
             var request = new XMLHttpRequest();
-            request.onload = () => window.stock = request.responseText;
+            window.finished = new Promise(done => {
+                request.onload = () => done(request.responseText);
+                request.onerror = () => done('failed');
+            });
             request.open('GET', '/next');
             request.send();
             String(history.length)"""))
@@ -379,6 +382,7 @@ def fragment_navigation(client: capture.Cdp) -> None:
         if text(client, page, 'String(resolvers.length)') != '1':
             raise ValueError('the promise was not pending before the fragment')
         visited = []
+        navigation_ids = {original['loaderId']}
         changes = []
         previous = url
         for raw, fragment in [('#tea', '#tea'), ('#tea', '#tea'), ('#a b', '#a%20b'), ('#', '#')]:
@@ -415,15 +419,17 @@ def fragment_navigation(client: capture.Cdp) -> None:
                     or relevant[0]['params'].get('navigationType') != 'sameDocument'
                     or relevant[0]['params'].get('url') != expected
                     or not relevant[0]['params'].get('loaderId')
+                    or relevant[0]['params']['loaderId'] in navigation_ids
                     or relevant[2]['params'].get('navigationType') != 'fragment'
                     or relevant[2]['params'].get('url') != expected):
                 raise ValueError(f'wrong fragment event details: {relevant!r}')
+            navigation_ids.add(relevant[0]['params']['loaderId'])
         release.set()
-        deadline = time.monotonic() + 8
-        while text(client, page, 'String(window.stock)') != 'served':
-            if time.monotonic() >= deadline:
-                raise TimeoutError('navigation lost the original request')
-            time.sleep(.02)
+        stock = client.send('Runtime.evaluate', {
+            'expression': 'window.finished', 'returnByValue': True, 'awaitPromise': True,
+        }, session=page, timeout=8)
+        if stock.get('result', {}).get('value') != 'served':
+            raise ValueError(f'navigation lost the original request: {stock!r}')
         if not requests.empty():
             raise ValueError('navigation contacted the server again')
         text(client, page, "resolvers[0]('still live'); 'done'")
@@ -438,9 +444,56 @@ def fragment_navigation(client: capture.Cdp) -> None:
         text(client, page, "navigation.addEventListener('navigate', e => e.preventDefault(), {once:true}); 'ready'")
         reply = client.send('Page.navigate', {'url': url + '#cancel'}, session=page)
         if (reply.get('errorText') != 'net::ERR_ABORTED' or history() != actual
-                or text(client, page, 'document.URL') != previous):
+                or text(client, page, 'document.URL') != previous
+                or text(client, page, 'String(history.length)') != str(start + len(visited))):
             raise ValueError(f'canceled fragment changed the document: {reply!r}')
+        refused = client.send('Page.navigate', {'url': url + '#:~:text=menu'}, session=page)
+        if (not refused.get('errorText') or history() != actual or text(client, page, 'document.URL') != previous
+                or text(client, page, 'String(history.length)') != str(start + len(visited))):
+            raise ValueError(f'unsupported directive lost the live document: {refused!r}')
         print('fragment pushes and cancellation kept the loader, state, pending request and Promise')
+
+
+def stop_before_fragment(client: capture.Cdp) -> None:
+    with application('blocked') as (url, requests, release, _), capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('missing initial document')
+        original = client.send('Page.getNavigationHistory', session=page)
+        state = 'JSON.stringify([document.URL, history.length, window.pushes])'
+        previous = text(client, page, "window.pushes=0; navigation.onnavigate = () => ++pushes; " + state)
+
+        def enqueue(method: str, params: dict[str, str]) -> int:
+            client.next_id += 1
+            client.socket.send_text(json.dumps({
+                'method': method, 'params': params, 'sessionId': page, 'id': client.next_id,
+            }))
+            return client.next_id
+
+        try:
+            blocked = enqueue('Page.navigate', {'url': url.removesuffix('/menu') + '/next'})
+            if requests.get(timeout=5)[0] != '/next':
+                raise ValueError('missing held navigation')
+            fragment = enqueue('Page.navigate', {'url': url + '#stopped'})
+            stop = enqueue('Page.stopLoading', {})
+            replies = {}
+            deadline = time.monotonic() + 8
+            while len(replies) < 3:
+                message = client.next_message(deadline)
+                if 'id' in message:
+                    if message.get('sessionId') != page or 'error' in message:
+                        raise ValueError(f'bad navigation reply: {message!r}')
+                    replies[message['id']] = message['result']
+            if (replies.get(stop) != {} or any(replies.get(key, {}).get('errorText') != 'net::ERR_ABORTED'
+                                                for key in (blocked, fragment))):
+                raise ValueError(f'stop did not cancel both pending commands: {replies!r}')
+        finally:
+            release.set()
+        if (text(client, page, state) != previous or client.send('Page.getNavigationHistory', session=page) != original
+                or not requests.empty()):
+            raise ValueError('a stopped fragment changed the live document or browser history')
+        result = client.send('Page.navigate', {'url': url + '#live'}, session=page)
+        if 'errorText' in result or text(client, page, 'document.URL') != url + '#live':
+            raise ValueError(f'stop canceled a later push: {result!r}')
 
 
 def session_history(client: capture.Cdp) -> None:
@@ -720,6 +773,8 @@ def queued_fetches(client: capture.Cdp) -> None:
             """, ['TypeError'])
             evaluate("abort.abort(); Promise.all([waiting[1]])", ['AbortError'])
             text(client, page, "waiting.push(read('/query-5')); 'queued'")
+            if not requests.empty():
+                raise ValueError('more than four live transfers before release')
         finally:
             release.set()
         evaluate("Promise.all(waiting)", ['/query-0', 'AbortError', '/query-2', '/query-3', '/query-5'])
@@ -2284,6 +2339,7 @@ def run(browser: Path, case: Case) -> None:
             queued_fetches(client)
         elif case is Case.FRAGMENTS:
             fragment_navigation(client)
+            stop_before_fragment(client)
         elif case is Case.HISTORY:
             session_history(client)
         elif case is Case.WIDE:

@@ -15,6 +15,7 @@ import zlib
 from unittest.mock import Mock, patch
 
 import loupe
+import managed
 import pixels
 from sample import Protocol, browser_digest, controls, coverage, frame, report, verify_canary
 from corpus import chunk, filtered
@@ -74,6 +75,20 @@ def contracts_probe(reference: str) -> None:
 
 
 class SampleTests(unittest.TestCase):
+    def test_managed_suite_requires_the_exact_test_count(self) -> None:
+        report = {'type': 'suite', 'event': 'ok', 'passed': 1, 'failed': 0, 'ignored': 0, 'measured': 0, 'filtered_out': 3}
+        target = managed.Target.CRAWLER
+        good = json.dumps(report)
+        managed.verify(subprocess.CompletedProcess([], 0, stdout='test output\n' + good + '\n'), target)
+        with self.assertRaises(subprocess.CalledProcessError):
+            managed.verify(subprocess.CompletedProcess([], 101, stdout=good), target)
+        for invalid in ['', 'bad JSON', '[]', json.dumps({**report, 'passed': 0}), json.dumps({**report, 'passed': True}),
+                        json.dumps({**report, 'failed': 1}), good + '\ntrailing output']:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                managed.verify(subprocess.CompletedProcess([], 0, stdout=invalid), target)
+        with self.assertRaises(ValueError):
+            managed.verify(subprocess.CompletedProcess([], 0, stdout=good), managed.Target.TABS)
+
     def test_loupe_reader_rejects_wrong_or_trailing_module_bytes(self):
         with tempfile.TemporaryDirectory() as root:
             module = Path(root) / 'reader.wasm'

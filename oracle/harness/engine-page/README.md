@@ -1078,7 +1078,10 @@ relaunch and reveal finalization failed on both browsers. Other
 static failures cover document replacement, worker targets,
 resource capture, WebSockets and network policy. All the expected
 image preloads now reach the server. The next missing response is
-`/dynamic.css`, added after load by a timer.
+`/dynamic.css`, added after load by a timer. In the pinned SDK's
+`pre_capture_serializes_resources_and_shadow_dom` the assertion at
+`tests/capture_contract.rs:419` failed after the shadow content,
+image requests and `/base.css` checks passed.
 Keep the failing groups in the qualification. A focused render pool
 pass does not close these obligations.
 
@@ -1336,8 +1339,19 @@ its renderer, loader, certificate chain and script context. The page
 can call storage services during the navigation. Check the four CDP
 events, the absence of a new loader in the command reply, a repeated
 hash, an encoded space and an empty fragment. A canceled push must
-leave both histories intact. A pending XHR and an awaited expression
-started before the first push must still finish.
+leave both histories intact. Refusing a text fragment directive
+must leave the old document usable too. A pending XHR and an awaited expression
+started before the first push must still finish. Hydrogen and the
+static host both give each start event a distinct loader ID while
+preserving the frame's original loader.
+
+A held navigation keeps a second push queued. `Page.stopLoading`
+cancels both pending commands and leaves the old document and both
+histories unchanged. The next push must succeed. The browser checks
+the stop signal under the target registry lock before dispatch, then
+releases the lock for the synchronous page operation. After dispatch
+a stop has no pending transfer to cancel. If the browser cannot
+publish a confirmed push, retire the document before more commands.
 
 Hydrogen and the static browser both kept the blank tab's global
 and advanced its history on each push, with no second hash change

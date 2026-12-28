@@ -30,7 +30,9 @@ def verify(result: subprocess.CompletedProcess[str], target: Target) -> None:
         raise ValueError(f'{target} returned no test report')
     report = json.loads(lines[-1])
     expected = {'type': 'suite', 'event': 'ok', 'passed': CASES[target], 'failed': 0, 'ignored': 0, 'measured': 0}
-    if not isinstance(report, dict) or any(report.get(key) != value for key, value in expected.items()):
+    if not isinstance(report, dict) or any(
+        type(report.get(key)) is not type(value) or report[key] != value for key, value in expected.items()
+    ):
         raise ValueError(f'expected exactly {CASES[target]} passing tests in {target}, got {report!r}')
 
 
