@@ -71,15 +71,27 @@ def options_page(client: capture.Cdp, popup_status: str | None, desktop: tuple[P
         print('production popup, right-click status', state, flush=True)
         press(client, popup, 'open-options', desktop)
         target = extension_target(client, address, 'Browser Extensions settings')
-        if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
-            raise ValueError('wrong popup session detached')
-        session = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+        session = None
+        failure = None
         try:
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
+                raise ValueError('wrong popup session detached')
+            session = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+            if not isinstance(session, str) or not session:
+                raise ValueError('missing settings session')
             yield session
+        except BaseException as error:
+            failure = error
+            raise
         finally:
-            client.send('Target.closeTarget', {'targetId': target})
-            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != session:
-                raise ValueError('wrong settings session detached')
+            try:
+                client.send('Target.closeTarget', {'targetId': target})
+                if session is not None and client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != session:
+                    raise ValueError('wrong settings session detached')
+            except Exception as error:
+                if failure is None:
+                    raise
+                failure.add_note(f'closing settings also failed: {error}')
         expect_paths(requests, '/menu')
 
 
