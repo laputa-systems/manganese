@@ -184,9 +184,12 @@ This is the single plan for this repository: all current and future work, and th
   The static shell linked with the page inputs passed all 93,004
   admitted test262 cases twice. A confined page passed the shared
   view tests. [Vanadium's second suite](https://github.com/laputa-systems/vanadium/blob/83a89985fe279f336268a05726fa5137fc0b1049/docs/shell.md#v8-scripts)
-  gave the same shell 587 passes, 38 failures and three timeouts
-  on 628 V8 mjsunit scripts, with 9,073 deferred. Crabc, Intl, Wasm
-  and browser qualification remain open. The independent engine's
+  initially gave that shell 587 passes on 628 V8 mjsunit scripts.
+  With [d8 diagnostic output](../oracle/harness/engine-js/README.md)
+  the shell passed 588, including `print.js`. There were 37 failures,
+  three timeouts and 9,073 deferred scripts. All 93,004 test262 cases
+  still passed. Crabc, Intl, Wasm and browser qualification remain
+  open. The independent engine's
   pass ledger stays unchanged.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).

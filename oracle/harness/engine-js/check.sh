@@ -38,6 +38,19 @@ printf '%s\n' 'function bare(){return this === undefined} print(bare())' >mode.j
 printf '%s\n' 'class Example { async read() { return 42; }} const held = new Example();' >setup.js
 printf '%s\n' 'held.read().then(n => print(n));' >promise.js
 printf '%s\n' 'print("tail")' >last.js
+cat >diagnostics.js <<'JS'
+printErr(123, Symbol('π'), Symbol(), null);
+printErr();
+const failure = {};
+try {
+    printErr("first", {toString() { throw failure; }}, "unreachable");
+    throw new Error("lost conversion exception");
+} catch (error) {
+    if (error !== failure) throw error;
+}
+printErr("last");
+print("stdout");
+JS
 printf '%s\n' 'function bad( {' >syntax.js
 printf '%s\n' 'export const item = 123;' >other.js
 printf '%s\n' 'import {missing} from "./other.js";' >broken.js
@@ -50,6 +63,9 @@ printf '%s\n' 'print(Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,0
 printf '%s\n' 'let ab = new ArrayBuffer(8, {maxByteLength:8}); let view = new DataView(ab, 1, 2); ab.resize(1); print(view.byteLength+" "+view.byteOffset);' >bounds.js
 expect 0 'timed-out' '' --script=wait.js
 expect 1 '' 'vsh: uncaught runtime TypeError:' --no-can-block --script=wait.js
+expect 0 stdout '123 π undefined null' --script=diagnostics.js
+printf '123 π undefined null\n\nfirst \nlast\n' >expected-error
+cmp expected-error "$work/error"
 expect 0 false '' --script=mode.js
 expect 0 true '' --strict=mode.js
 expect 0 '42

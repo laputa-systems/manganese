@@ -44,6 +44,17 @@ the test262 global. It reports uncaught exceptions by phase and
 constructor. It has no test-specific exceptions, GC stress mode,
 heap limit switch or application sandbox. Use only trusted pinned inputs.
 
+The shell also exposes d8's
+[`printErr`](https://github.com/v8/v8/blob/c9b3cfcab30ace06c21f9b48a0f0a34805e81e9d/src/d8/d8.cc#L3679-L3725)
+for the [V8 scripts](https://github.com/laputa-systems/vanadium/blob/482fb08/docs/shell.md#v8-scripts).
+It writes arguments to standard error in order, with a space between
+them and a final newline. A symbol contributes its description. A
+conversion exception reaches the caller after the line ends. The
+[shell checks](check.sh) compare the exact bytes, including a blank
+line and a partial line. This host function stays out of page globals.
+Pass `mjsunit/print.js` to `climb mjsunit` to check the two output
+functions with V8's own assertion helper.
+
 The adapter links the Rust libraries compiled for LibWeb directly.
 It needs none of the LibJSStandalone C++ wrapper objects. The direct
 shared libraries are Lagom GC, Unicode and AK, libgcc_s and musl.

@@ -1,7 +1,7 @@
 //! Runs the pinned LibJS interpreter behind Vanadium's conformance shell interface.
 //! Uses the test realm and module host from Ladybird's test262 runner.
 
-use ak::Utf16String;
+use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::contrib::test262::global_object::Test262GlobalObject;
 use libjs_rust::gc::root::Root;
 use libjs_rust::interpreter::vm::{Vm, VmOptions};
@@ -11,8 +11,11 @@ use libjs_rust::layout::value::Value;
 use libjs_rust::parser_error::ParserError;
 use libjs_rust::runtime::agent::AgentRecord;
 use libjs_rust::runtime::common_property_names::NAMES;
+use libjs_rust::runtime::completion::ThrowCompletionOr;
 use libjs_rust::runtime::cyclic_module::ModuleStatus;
 use libjs_rust::runtime::promise::PromiseState;
+use libjs_rust::runtime::property_attributes::{Attribute, PropertyAttributes};
+use libjs_rust::runtime::property_key::PropertyKey;
 use libjs_rust::runtime::source_text_module::SourceTextModule;
 use libjs_rust::script::Script;
 use libjs_rust::source_code::SourceCode;
@@ -102,6 +105,31 @@ fn run(vm: &Vm, realm: Gc<Realm>, args: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
+// Like d8, write each converted argument in order and terminate the
+// diagnostic line even when a user-defined conversion throws.
+fn print_err(vm: &Vm) -> ThrowCompletionOr<Value> {
+    for index in 0..vm.argument_count() {
+        if index != 0 { eprint!(" "); }
+        let value = vm.argument(index);
+        if value.is_symbol() {
+            match value.as_symbol().description() {
+                Some(name) => eprint!("{}", Utf16View::of_string(name).to_utf8()),
+                None => eprint!("undefined"),
+            }
+        } else {
+            match value.to_utf16_string(vm) {
+                Ok(text) => eprint!("{}", Utf16View::of_string(&text).to_utf8()),
+                Err(thrown) => {
+                    eprintln!();
+                    return Err(thrown);
+                }
+            }
+        }
+    }
+    eprintln!();
+    Ok(Value::UNDEFINED)
+}
+
 fn execute(args: &[String]) -> Result<(), Failure> {
     if std::env::var("LIBJS_JIT").as_deref() != Ok("off") {
         return Err(Failure::Shell("set LIBJS_JIT=off for the interpreter comparison".into()));
@@ -112,7 +140,13 @@ fn execute(args: &[String]) -> Result<(), Failure> {
     let create = |realm| Test262GlobalObject::allocate(&vm, realm).upcast();
     let context = Realm::initialize_host_defined_realm(&vm, Some(&create), None)
         .map_err(|_| Failure::Shell("realm initialization failed".into()))?;
-    let result = run(&vm, context.realm().expect("initialized realm"), args);
+    let realm = context.realm().expect("initialized realm");
+    realm.global_object().define_native_function(
+        &vm, realm, &PropertyKey::from(Utf16FlyString::from_utf8("printErr")),
+        libjs_rust::raw_native!(print_err), 0,
+        PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE), None,
+    );
+    let result = run(&vm, realm, args);
     assert_eq!(vm.pop_execution_context(), context.as_non_null());
     result
 }
