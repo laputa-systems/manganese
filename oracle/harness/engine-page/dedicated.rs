@@ -14,7 +14,7 @@ use super::Span;
 use crate::{child, packet};
 
 type Receive = unsafe extern "C" fn(*mut c_void, *mut c_void, Span, Span, *const c_void, NonNull<c_void>, Span) -> bool;
-type Launch = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, *const u8, usize) -> bool;
+type Launch = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, *const u8, usize, bool) -> bool;
 
 #[repr(C)]
 struct Output {
@@ -41,7 +41,7 @@ unsafe extern "C" {
     ) -> bool;
     unsafe fn lb_prepare_worker_parser() -> bool;
     unsafe fn lb_initialize_dedicated() -> c_int;
-    unsafe fn lb_run_dedicated(address: Span, name: Span, environment: Span, source: Span) -> *mut c_void;
+    unsafe fn lb_run_dedicated(address: Span, name: Span, environment: Span, source: Span, module: bool) -> *mut c_void;
     unsafe fn lb_step_dedicated(delay: &mut u32) -> c_int;
 }
 
@@ -132,7 +132,7 @@ unsafe extern "C" fn register(port: *mut c_void, path: Span, environment: Span) 
 
 unsafe extern "C" fn launch(
     port: *mut c_void, path: *const u8, size: usize, label: *const u8, name_size: usize,
-    environment: *const u8, length: usize,
+    environment: *const u8, length: usize, module: bool,
 ) -> bool {
     if port.is_null() {
         return OWNER.with_borrow_mut(|owner| {
@@ -147,8 +147,9 @@ unsafe extern "C" fn launch(
     let Ok(name) = str::from_utf8(name) else { return false; };
     let path = Span { data: path, size };
     let environment = Span { data: environment, size: length };
+    let kind = if module { WorkerKind::DedicatedModule(name.into()) } else { WorkerKind::Dedicated(name.into()) };
     // SAFETY: both input spans are borrowed from LibWeb throughout the call.
-    unsafe { open(port, path, WorkerKind::Dedicated(name.to_owned()), environment) }
+    unsafe { open(port, path, kind, environment) }
 }
 
 /// # Safety
@@ -161,7 +162,10 @@ unsafe extern "C" fn launch(
 unsafe fn open(port: *mut c_void, path: Span, kind: WorkerKind, environment: Span) -> bool {
     OWNER.with_borrow_mut(|owner| {
         let Some(port) = NonNull::new(port) else { return false; };
-        let extra = match &kind { WorkerKind::Dedicated(name) => 4 + name.len(), WorkerKind::Service => 2 };
+        let extra = match &kind {
+            WorkerKind::Dedicated(name) | WorkerKind::DedicatedModule(name) => 4 + name.len(),
+            WorkerKind::Service => 2,
+        };
         if owner.port.is_some() || path.data.is_null() || environment.data.is_null()
             || path.size == 0 || environment.size == 0
             || path.size.saturating_add(environment.size).saturating_add(extra) > MAX_WORKER_MESSAGE
@@ -258,14 +262,15 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
     let url = span(address.as_bytes());
     let settings = span(&environment);
     let source = span(&body);
+    let module = matches!(kind, WorkerKind::DedicatedModule(_));
     let service = matches!(role, child::Role::Service);
     let raw = match kind {
         // SAFETY: the spans live throughout bootstrap. The service scope roots the relay until exit.
         WorkerKind::Service if service => unsafe { lb_run_service(url, settings, source) },
-        WorkerKind::Dedicated(name) if !service => {
+        WorkerKind::Dedicated(name) | WorkerKind::DedicatedModule(name) if !service => {
             let name = span(name.as_bytes());
             // SAFETY: the spans and name live throughout bootstrap. The worker roots its relay until exit.
-            unsafe { lb_run_dedicated(url, name, settings, source) }
+            unsafe { lb_run_dedicated(url, name, settings, source, module) }
         }
         _ => return Err(invalid()),
     };
@@ -295,7 +300,11 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
             ToPage::TakeRequest { .. } => {
                 let mut delay = 0;
                 // SAFETY: this thread owns the worker and the delay slot during this turn.
-                let closed = unsafe { lb_step_dedicated(&mut delay) } != 0;
+                let closed = match unsafe { lb_step_dedicated(&mut delay) } {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid()),
+                };
                 let state = if service {
                     // SAFETY: only the service worker process owns this lifecycle.
                     match unsafe { lb_take_service_state() } {

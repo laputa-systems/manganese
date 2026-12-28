@@ -959,7 +959,7 @@ script path against the committed document and applies the script
 request policy before starting another process from the same binary.
 The new role has the same syscall filter and separate memory charge
 as a page. It receives the script through a sealed file only after
-confinement. LibWeb creates a worker realm, runs the classic script,
+confinement. LibWeb creates a worker realm, runs the entry script,
 clones messages and services timers. A close can interrupt the worker
 VM without interrupting a document.
 
@@ -974,8 +974,21 @@ to a command and the worker to a document serial. It never parses
 the donor's serialized environment or clone payload. The process is
 reaped when the owner terminates it, leaves the document, or closes
 the tab. Each outstanding worker command has a ten-second deadline.
-This experiment covers classic HTTP scripts from the page's own
-origin. Module and nested workers remain open.
+This experiment covers classic and module scripts on the local
+HTTP origin. Nested workers remain open.
+
+For `--case worker-module`, the [parent](worker-agent.patch) sends
+the script type along with the worker settings. The browser checks
+the entry and only accepts script dependency requests from a worker
+it started as a module. LibWeb loads the checked entry into its
+module map with the full URL and requests its imports through the
+browser. Each response must have a JavaScript MIME type.
+
+Hydrogen r2, the direct host and Manganese received the same invoice
+total over a queued message. The entry retained its query string.
+Two imports shared one request and one execution. The three hosts
+also reported a worker error for a wrong entry type, a wrong
+dependency type and a syntax error.
 
 The [port relay](worker-port.rs) supports one transferred endpoint
 over the lifetime of the worker. It retains the original entanglement
@@ -1337,7 +1350,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `32ed6310` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `365b1f6a` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2057,16 +2070,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,363,184 byte static PIE,
-SHA-256 `23f0b68d130f3f8b8fd05f5e39c2542f909e4e023b7e3d630d987a244d55c2fb`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/32ed6310b8a93030c35cd82b1770a4dd64f2388c/tools/libweb-probe)
+On 2026-12-28 the browser linked a 164,374,280 byte static PIE,
+SHA-256 `521989bc59c92fdec9f25f49e680fedbaab2d30e457bd365a7fb22fc8e1fbfa2`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/365b1f6af2ca88a040a3d88e2eacc72d6527b32e/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 54 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 55 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2076,10 +2089,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,796 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,437,632 bytes charged and the whole trial at
-  159,289,344. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,101,760 renderer bytes.
+  page used 99,764 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,118,144 bytes charged and the whole trial at
+  165,756,928. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,253,312 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2098,7 +2111,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,240 KiB under
+  page or network worker. Network virtual size was 133,244 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2124,20 +2137,20 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,868 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,682 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 177,215 bytes. Some of the largest inputs follow.
+contributed 181,448 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,255,912 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,256,602 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 363 | 3,321,811 |
+| LibWeb C++ | 363 | 3,321,790 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
 | FreeType | 29 | 551,034 |
-| LibFetch C++ | 52 | 540,650 |
+| LibFetch C++ | 52 | 540,485 |
 | GNU C++ library | 88 | 402,401 |
 | AK C++ | 39 | 400,376 |
 | LibWebCommon C++ | 75 | 373,183 |

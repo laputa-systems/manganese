@@ -58,7 +58,10 @@ async fn launch(
     let response = subresource(events.clone(), frame.clone(), loader, Some(document.clone()), RequestKind::Script, reference).await?;
     if response.url != url || !(200..300).contains(&response.status) { return Err(invalid()); }
     let (role, target, registration) = match &kind {
-        WorkerKind::Dedicated(name) => (Role::Dedicated, Target::Dedicated(name.clone()), Phase::Dedicated),
+        WorkerKind::Dedicated(name) | WorkerKind::DedicatedModule(name) => (
+            Role::Dedicated, Target::Dedicated(name.clone()),
+            Phase::Dedicated { module: matches!(kind, WorkerKind::DedicatedModule(_)) },
+        ),
         WorkerKind::Service => (Role::Service, Target::Service, Phase::Registering),
     };
     let event = WorkerEvent::Run {
@@ -107,7 +110,7 @@ impl Turn {
 }
 
 async fn get(
-    events: EventPublisher, frame: String, target: String, mut script: Document, reference: String,
+    events: EventPublisher, frame: String, target: String, mut script: Document, reference: String, kind: RequestKind,
 ) -> io::Result<super::Load> {
     let url = script.url.join(&reference).map_err(|_| invalid())?;
     policy(&url, Some(&script.url))?;
@@ -117,7 +120,7 @@ async fn get(
     if let Some(agent) = events.selected_user_agent(&target, None) {
         script.agent = PageIdentity::resolve(Some(&agent)).map_err(io::Error::other)?.headers;
     }
-    let mut observation = super::Navigation::worker(&events, &frame, &target);
+    let mut observation = super::Navigation::worker(&events, &frame, &target, kind);
     let deadline = Instant::now() + Duration::from_secs(15);
     let fetch = super::Fetch { document: &script, policy: events.resource_cache_policy(&frame) };
     super::load(url, fetch, deadline, || false, &mut observation).await
@@ -131,7 +134,7 @@ struct Pending {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Dedicated,
+    Dedicated { module: bool },
     Registering,
     Installing,
     Active,
@@ -193,11 +196,15 @@ impl Running {
         self.send(request, data)
     }
 
-    fn request(&mut self, serial: NonZeroU64, reference: String) -> io::Result<()> {
+    fn request(&mut self, serial: NonZeroU64, reference: String, kind: RequestKind) -> io::Result<()> {
         self.budget.take(serial)?;
         if self.pending.len() >= MAX_ACTIVE_SUBRESOURCES { return Err(invalid()); }
-        let interception = if self.registration == Phase::Dedicated { &self.frame } else { self.target.id() };
-        let task = get(self.events.clone(), interception.to_owned(), self.target.id().to_owned(), self.script.clone(), reference);
+        match (kind, self.registration) {
+            (RequestKind::Fetch, _) | (RequestKind::Script, Phase::Dedicated { module: true }) => {}
+            _ => return Err(invalid()),
+        }
+        let interception = if matches!(self.registration, Phase::Dedicated { .. }) { &self.frame } else { self.target.id() };
+        let task = get(self.events.clone(), interception.to_owned(), self.target.id().to_owned(), self.script.clone(), reference, kind);
         self.pending.push(Pending { serial, transfer: Box::pin(task) });
         self.issue(ToPage::TakeRequest { id: self.next })
     }
@@ -217,7 +224,7 @@ impl Running {
                     self.respond(index, result)?;
                     continue;
                 }
-                if matches!(self.registration, Phase::Dedicated | Phase::Active) && let Some(bytes) = queue.pop_front() {
+                if matches!(self.registration, Phase::Dedicated { .. } | Phase::Active) && let Some(bytes) = queue.pop_front() {
                     let event = WorkerEvent::Message(bytes);
                     self.issue(ToPage::Worker { id: self.next, serial: self.serial, event })?;
                     continue;
@@ -250,7 +257,7 @@ impl Running {
                     if id.get() == 2 { self.target.ready(); }
                     self.issue(ToPage::TakeRequest { id: self.next })?;
                 }
-                FromPage::Request { kind: RequestKind::Fetch, serial, reference, .. } => self.request(serial, reference)?,
+                FromPage::Request { kind, serial, reference, .. } => self.request(serial, reference, kind)?,
                 FromPage::RequestState { serial, state, .. } => {
                     let slot = self.pending.iter().position(|p| p.serial == serial).ok_or_else(invalid)?;
                     match state {
@@ -280,7 +287,7 @@ impl Running {
                         return Poll::Ready(Ok(WorkerEvent::Registration(state)));
                     }
                     WorkerAction::Message(data) => {
-                        if !matches!(self.registration, Phase::Dedicated | Phase::Active) { return Poll::Ready(Err(invalid())); }
+                        if !matches!(self.registration, Phase::Dedicated { .. } | Phase::Active) { return Poll::Ready(Err(invalid())); }
                         self.issue(ToPage::TakeRequest { id: self.next })?;
                         return Poll::Ready(Ok(WorkerEvent::Message(data)));
                     }

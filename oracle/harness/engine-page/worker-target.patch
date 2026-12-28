@@ -370,10 +370,10 @@
      loader: &'a str,
 @@ -139,2 +140,10 @@
 
-+    pub(super) fn worker(events: &'a EventPublisher, frame: &'a str, worker: &'a str) -> Self {
++    pub(super) fn worker(events: &'a EventPublisher, frame: &'a str, worker: &'a str, kind: web_protocol::RequestKind) -> Self {
 +        // Dedicated workers publish Network events on their own sessions,
 +        // but Fetch pauses on the owning frame's session.
-+        let mut observation = Self::new(events, frame, "", Kind::Xhr, Initiator::Script);
++        let mut observation = Self::live(events, frame, "", kind);
 +        observation.network_target = worker;
 +        observation
 +    }

@@ -12,7 +12,7 @@ See ../engine-js/LICENSE.ladybird.
  #include <AK/Diagnostics.h>
 @@ -82,2 +85,54 @@
 
-+using LaunchDedicated = bool (*)(void*, u8 const*, size_t, u8 const*, size_t, u8 const*, size_t);
++using LaunchDedicated = bool (*)(void*, u8 const*, size_t, u8 const*, size_t, u8 const*, size_t, bool);
 +static LaunchDedicated launch_dedicated;
 +static WorkerAgentOwnerToken dedicated_token;
 +static NeverDestroyed<GC::Root<WorkerAgentParent>> dedicated_root;
@@ -43,7 +43,7 @@ See ../engine-js/LICENSE.ladybird.
 +
 +static bool launch_in_browser(MessagePort& relay, EnvironmentSettingsObject& owner, URL::URL const& url, WorkerOptions const& options)
 +{
-+    if (dedicated || options.type != Bindings::WorkerType::Classic
++    if (dedicated || (options.type == Bindings::WorkerType::Module && options.credentials != Bindings::RequestCredentials::SameOrigin)
 +        || !is<Window>(owner.global_object_impl()) || url.scheme() != "http"sv
 +        || url.includes_credentials() || !url.origin().is_same_origin(owner.origin()))
 +        return false;
@@ -61,7 +61,7 @@ See ../engine-js/LICENSE.ladybird.
 +    auto bytes = reference.value().bytes();
 +    auto name = options.name.to_utf8();
 +    return launch_dedicated(&relay, bytes.data(), bytes.size(), name.bytes().data(), name.bytes().size(),
-+        settings.data().data(), settings.data().size());
++        settings.data().data(), settings.data().size(), options.type == Bindings::WorkerType::Module);
 +}
 +
  void WorkerAgentParent::start()
@@ -83,7 +83,7 @@ See ../engine-js/LICENSE.ladybird.
 @@ -190,2 +257,9 @@
  {
 +    if (dedicated && dedicated.ptr() == this) {
-+        launch_dedicated(nullptr, nullptr, 0, nullptr, 0, nullptr, 0);
++        launch_dedicated(nullptr, nullptr, 0, nullptr, 0, nullptr, 0, false);
 +        forget_agent();
 +        dedicated_token = 0;
 +        dedicated = {};

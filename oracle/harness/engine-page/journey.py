@@ -77,6 +77,7 @@ class Case(StrEnum):
     WORKER_TARGET = 'worker-target'
     WORKER_CHANNEL = 'worker-channel'
     WORKER_FETCH = 'worker-fetch'
+    WORKER_MODULE = 'worker-module'
     WORKER_BURST = 'worker-burst'
     SERVICE_REQUEST = 'service-request'
     SERVICE_RETRY = 'service-retry'
@@ -2559,6 +2560,66 @@ def incomplete(client: capture.Cdp) -> None:
         print('unsupported navigation and incomplete capture, live DOM and fresh page', flush=True)
 
 
+def module_worker(client: capture.Cdp) -> None:
+    assets = {
+        '/reader': ('text/html', b"""<!doctype html><title>Totals</title><link rel=icon href=data:,>
+            <script>
+            window.total = new Promise(resolve => {
+                const agent = window.reader = new Worker('/order/index.js?version=1', {type:'module', name:'invoice'});
+                agent.onerror = error => resolve('error: ' + error.message);
+                agent.onmessage = event => resolve(JSON.stringify(event.data));
+                agent.postMessage([4, 7]);
+            });
+            </script>"""),
+        '/order/index.js?version=1': ('application/javascript', b"""
+            import { total, priceURL } from './price.js';
+            import './price.js';
+            const url = new URL(import.meta.url);
+            self.onmessage = async event => {
+                const result = await total(event.data);
+                postMessage([result, name, self === globalThis, this === undefined,
+                             typeof document, url.href === location.href, url.pathname,
+                             url.search, priceURL, self.imports]);
+            };
+        """),
+        '/order/price.js': ('text/javascript', b"""
+            self.imports = (self.imports || 0) + 1;
+            export const priceURL = new URL(import.meta.url).pathname;
+            export async function total(quantities) {
+                return quantities[0] * 3 + quantities[1] * 5;
+            }
+        """),
+        '/bad-import.js': ('text/javascript', b"import './wrong.js'; postMessage('imported');"),
+        '/wrong.js': ('text/html', b"postMessage('ran');"),
+        '/broken.js': ('text/javascript', b"export const = 1"),
+        '/rejected.js': ('text/html', b"postMessage('ran');"),
+    }
+    with application('', assets=assets) as (url, requests, _, _):
+        with capture.visit(client, url.removesuffix('menu') + 'reader') as page:
+            value = client.evaluate(page, 'total', timeout=6)
+            expected = [47, 'invoice', True, True, 'undefined', True, '/order/index.js', '?version=1', '/order/price.js', 1]
+            if not isinstance(value, str) or value != json.dumps(expected, separators=(',', ':')):
+                raise ValueError(f'wrong module worker result: {value!r}')
+            expect_paths(requests, '/reader', '/order/index.js?version=1', '/order/price.js')
+            text(client, page, "reader.terminate(); 'closed'")
+            for path, hops in [
+                ('/rejected.js', ['/rejected.js']),
+                ('/bad-import.js', ['/bad-import.js', '/wrong.js']),
+                ('/broken.js', ['/broken.js']),
+            ]:
+                wrong = client.evaluate(page, """new Promise(resolve => {
+                    const rejected = new Worker(PATH, {type:'module'});
+                    rejected.onerror = () => { rejected.terminate(); resolve('error'); };
+                    rejected.onmessage = event => resolve(event.data);
+                })""".replace('PATH', json.dumps(path)), timeout=6)
+                if wrong != 'error':
+                    raise ValueError(f'unexpected module script outcome for {path}: {wrong!r}')
+                expect_paths(requests, *hops)
+            if not requests.empty():
+                raise ValueError('unexpected module request')
+    print('module worker resolved a shared import once and rejected wrong MIME and syntax', flush=True)
+
+
 def worker_fetch(client: capture.Cdp) -> None:
     assets = {
         '/owner': ('text/html', b'<!doctype html><link rel=icon href="data:,"><title>Owner</title>'),
@@ -3434,6 +3495,7 @@ CONTROL_CASES = {
     Case.REMOTE_PAINT: remote_paint,
     Case.ORIGIN_NAVIGATION: origin_navigation,
     Case.WORKER_FETCH: worker_fetch,
+    Case.WORKER_MODULE: module_worker,
     Case.SERVICE_REQUEST: service_request,
     Case.SERVICE_RETRY: service_retry,
 }
