@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg \
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -939,6 +939,35 @@ requests in the server log. The [facade test](https://github.com/laputa-systems/
 requires zero published bytes for both full and viewport captures.
 It repeats serialization and both captures after removing the iframe
 or stylesheet and rejects a title read after close. This tests error handling.
+
+### Desktop emulation
+
+Run `--case emulation` with the static page. A second DevTools
+session sets a 1920 by 947 viewport, the user agent, MacIntel,
+an en-US language preference, a fr-CA locale and the Los Angeles
+time zone. Check the live document, a document-start script, the
+parser's inline script and the request headers on navigation.
+The test expects the January and July offsets to differ by one
+hour. It rejects a negative width and detaches the second session.
+The remaining session must see its original values again. Hydrogen
+passed the same check. The two browsers start at different viewport
+sizes, so each must restore its own dimensions.
+
+[The browser](emulation.rs) keeps overrides per attachment and
+commits them after the page accepts the update. The [static
+binding](navigator.patch) reads the selected platform. The
+[page settings](requests.rs) update the page viewport and ICU
+locale and time zone separately from the navigator's language.
+This covers desktop settings at unit scale. Mobile emulation
+and arbitrary device scale factors remain open.
+
+Shadowdriver's four-tab render pool needs these settings. It also
+awaits the Promise returned by its resource preload. Replaying
+the pinned `ts/browser/generated/preload.js` with
+`Runtime.evaluate`, `awaitPromise` and `returnByValue` returned
+`undefined` on Hydrogen and direct Ladybird. The embedded page
+reported a copy error. Keep that test separate from the two
+successful ten-tab crawls.
 
 ### Local frame behavior
 
@@ -1399,18 +1428,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 163,738,000 byte static PIE,
-SHA-256 `986791b620edd711141e25ceb9f774370b50139691709e878100e708082a0c56`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/f60b400edfde7b9bad9dd41ed8f5ff3c09401314/tools/libweb-probe)
-and host were relinked against the donor archives from the static
-replay at Vanadium `49491f9`. The updated facade releases unused
-viewport gutters and keeps child queries. The static controls use
-these same link inputs.
+On 2026-12-28 the browser linked a 163,706,008 byte static PIE,
+SHA-256 `b5e3c59e0aa1c4851cc992daac7436d3249ae471fe63ae13742136dc70a0b434`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/6f826bf0faf7ead26c621c45b612898b16244239/tools/libweb-probe)
+and [navigator binding](navigator.patch) were rebuilt together.
+The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
-* The facade passed the sixteen previous checks and the new wide-tree
-  check. Both deep-tree and missing-table refusals passed. The
-  browser passed all 35 journey modes, including 19/19 local pages,
+* The facade passed its navigation, input, form, storage, viewport,
+  emulation and pixel checks. Both deep-tree and missing-table
+  refusals passed. The browser passed all 36 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1419,10 +1446,10 @@ Reproducible release bytes remain open.
   Shadowdriver journeys. Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,472 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,060,800 bytes charged and the whole trial at
-  159,670,272. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 123,711,488 renderer bytes.
+  page used 99,716 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,452,864 bytes charged and the whole trial at
+  159,772,672. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,511,360 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1438,7 +1465,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,668 KiB under
+  page or network worker. Network virtual size was 132,596 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1466,11 +1493,11 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,117,443 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 118,647 bytes. Some of the largest inputs follow.
+contributed 119,751 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,243,025 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,243,232 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,278,674 |
 | OpenSSL crypto | 858 | 3,461,957 |

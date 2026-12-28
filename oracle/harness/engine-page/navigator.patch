@@ -1,0 +1,18 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Bindings/Rust/src/html/navigator_mixins.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/html/navigator_mixins.rs
+@@ -41,3 +41,3 @@
+     /// The platform that the user agent reports, as the bytes that LibWeb lends for the call.
+-    fn web_html_default_platform(context: *mut c_void, on_value: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>));
++    fn lb_navigator_platform(context: *mut c_void, on_value: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>));
+     /// The preferred languages of the user, each as the bytes that LibWeb lends for the call.
+@@ -128,4 +128,4 @@
+     // SAFETY: The platform outlives the call.
+-    unsafe { web_html_default_platform((&raw mut platform).cast(), on_bytes) };
++    unsafe { lb_navigator_platform((&raw mut platform).cast(), on_bytes) };
+-    Utf16String::from_latin1(&platform)
++    Utf16String::from_utf8(str::from_utf8(&platform).expect("the page supplies a UTF-8 platform"))
+ }

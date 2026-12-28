@@ -45,6 +45,7 @@ class Case(StrEnum):
     ORDERS = 'orders'
     SERVICES = 'services'
     STARTUP = 'startup'
+    EMULATION = 'emulation'
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
     TURNS = 'turns'
@@ -588,6 +589,66 @@ def timed_services(client: capture.Cdp) -> None:
             if text(client, sibling, "localStorage.getItem('stage')+'|'+document.cookie") != 'frame|stage=frame':
                 raise ValueError('sibling did not see the committed values')
         print('silent timer and animation frame wrote cookies and storage visible to a sibling', flush=True)
+
+
+def emulation(client: capture.Cdp) -> None:
+    probe = """JSON.stringify([navigator.userAgent, navigator.platform, navigator.language, innerWidth, innerHeight,
+        Intl.DateTimeFormat().resolvedOptions().locale, Intl.DateTimeFormat().resolvedOptions().timeZone,
+        new Date(0).getTimezoneOffset(), new Date(17000000000).getTimezoneOffset()])"""
+    agent = 'shadowdriver-test/1.0'
+    expected = [agent, 'MacIntel', 'en-US', 1920, 947, 'fr-CA', 'America/Los_Angeles', 480, 420]
+    document = f'<!doctype html><script>var parsed={probe}</script>'.encode()
+    with application('', assets={'/emulated': ('text/html', document)}) as (url, requests, _, _):
+        with capture.visit(client, url) as page:
+            client.send('Emulation.clearDeviceMetricsOverride', session=page)
+            initial = json.loads(text(client, page, probe))
+            targets = client.send('Target.getTargets')['targetInfos']
+            [target] = [t['targetId'] for t in targets if t['url'] == url]
+            other = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+            client.send('Emulation.setDeviceMetricsOverride',
+                        {'width': 1920, 'height': 947, 'deviceScaleFactor': 1, 'mobile': False}, session=other)
+            client.send('Emulation.setTimezoneOverride', {'timezoneId': expected[6]}, session=other)
+            client.send('Emulation.setLocaleOverride', {'locale': expected[5]}, session=other)
+            client.send('Network.setUserAgentOverride',
+                        {'userAgent': agent, 'platform': expected[1], 'acceptLanguage': expected[2]}, session=other)
+            try:
+                client.send('Emulation.setDeviceMetricsOverride',
+                            {'width': -1, 'height': 100, 'deviceScaleFactor': 1, 'mobile': False}, session=other)
+            except CdpError as error:
+                if error.error['code'] != -32602:
+                    raise
+            else:
+                raise ValueError('accepted a negative viewport width')
+            live = json.loads(text(client, page, probe))
+            if live != expected:
+                raise ValueError(f'wrong live environment {live!r}')
+            client.send('Page.addScriptToEvaluateOnNewDocument', {'source': f'var before={probe}'}, session=page)
+            reply = client.send('Page.navigate', {'url': url.removesuffix('menu') + 'emulated'}, session=page)
+            if reply.get('errorText') or not reply.get('loaderId'):
+                raise capture.NavigationError(reply)
+            deadline = time.monotonic() + 15
+            while True:
+                event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
+                if event.get('loaderId') == reply['loaderId'] and event.get('name') == 'load':
+                    break
+            for expression in ('before', 'parsed', probe):
+                observed = json.loads(text(client, page, expression))
+                if observed != expected:
+                    raise ValueError(f'wrong environment at {expression}: {observed!r}')
+            headers = []
+            while not requests.empty():
+                path, header = requests.get_nowait()
+                if path == '/emulated':
+                    headers.append(header)
+            if headers != [agent]:
+                raise ValueError(f'wrong navigation headers {headers!r}')
+            client.send('Target.detachFromTarget', {'sessionId': other})
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != other:
+                raise ValueError('unrelated session detached')
+            restored = json.loads(text(client, page, probe))
+            if restored != initial:
+                raise ValueError(f'environment survived detach: {restored!r}, initial {initial!r}')
+            print('identity, viewport, time zone and locale matched live, at startup, after parsing and on detach')
 
 
 def startup(client: capture.Cdp) -> None:
@@ -1927,6 +1988,8 @@ def run(browser: Path, case: Case) -> None:
             keyboard(client)
         elif case is Case.SERVICES:
             timed_services(client)
+        elif case is Case.EMULATION:
+            emulation(client)
         elif case is Case.STARTUP:
             startup(client)
         elif case is Case.TURNS:

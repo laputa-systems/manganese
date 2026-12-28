@@ -3,7 +3,7 @@ use std::ffi::{c_int, c_uint, c_void};
 use std::io;
 use std::num::NonZeroU64;
 
-use web_protocol::{Failure, FromPage, RequestState, ResponseFormat, ToPage, Utf16};
+use web_protocol::{Failure, FromPage, Identity, RequestState, ResponseFormat, ToPage, Utf16};
 
 use super::{Host, Reply, packet};
 use super::super::Span;
@@ -12,6 +12,8 @@ unsafe extern "C" {
     unsafe fn lb_open_with_scripts(html: *const u8, length: usize, scripts: *const Span, count: usize) -> *mut c_void;
     unsafe fn lb_execute(page: *mut c_void, script: Span) -> c_int;
     unsafe fn lb_identity(agent: Span, platform: Span, languages: *const Span, count: usize) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_emulate(width: u32, height: u32, locale: Span, time_zone: Span) -> c_int;
     unsafe fn lb_address(data: *const u8, length: usize) -> c_int;
     unsafe fn lb_title(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     unsafe fn lb_take_request(page: *mut c_void, serial: &mut u64, path: *mut u8,
@@ -23,19 +25,35 @@ unsafe extern "C" {
     unsafe fn lb_network_error(page: *mut c_void, serial: u64) -> c_int;
 }
 
+fn span(s: &str) -> Span { Span { data: s.as_ptr(), size: s.len() } }
+
+#[cfg(feature = "embedded")]
+fn emulate(width: u32, height: u32, locale: &str, time_zone: &str) -> Result<(), Failure> {
+    // SAFETY: Only the page thread runs here. The validated packet lends both
+    // strings through this call and the engine copies the settings it uses.
+    if unsafe { lb_emulate(width, height, span(locale), span(time_zone)) } != 0 {
+        return Err(Failure::Unsupported);
+    }
+    Ok(())
+}
+
+fn set_identity(identity: &Identity) -> Result<(), Failure> {
+    let languages: Vec<_> = identity.languages().iter().map(|s| span(s)).collect();
+    // SAFETY: The page thread owns the loader before opening and between commands.
+    // All spans borrow the validated identity until the loader copies the values.
+    let status = unsafe {
+        lb_identity(span(identity.user_agent()), span(identity.platform()), languages.as_ptr(), languages.len())
+    };
+    if status != 0 { return Err(Failure::Unsupported); }
+    Ok(())
+}
+
 impl Host {
     pub(crate) fn prepare(&mut self, socket: &io::Stdin) -> io::Result<(ToPage, Option<Vec<u8>>)> {
         let (ToPage::SetIdentity { id, identity }, None) = packet::request(socket)? else {
             return Err(io::ErrorKind::InvalidData.into());
         };
-        let span = |s: &str| Span { data: s.as_ptr(), size: s.len() };
-        let languages: Vec<_> = identity.languages().iter().map(|s| span(s)).collect();
-        // SAFETY: the initialized document remains unopened. The identity and language
-        // descriptors own every referenced byte throughout the call, which copies the values.
-        let status = unsafe {
-            lb_identity(span(identity.user_agent()), span(identity.platform()), languages.as_ptr(), languages.len())
-        };
-        if status != 0 { return reject(socket, id, Failure::Unsupported); }
+        if let Err(reason) = set_identity(&identity) { return reject(socket, id, reason); }
         packet::reply(socket, &FromPage::IdentitySet { id }, None)?;
         let (request, Some(data)) = packet::request(socket)? else { return Err(io::ErrorKind::InvalidData.into()); };
         let address = request.address_text(&data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -44,12 +62,21 @@ impl Host {
         // SAFETY: the host owns the initialized document. The URL is borrowed only for this call.
         if unsafe { lb_address(address.as_ptr(), address.len()) } != 0 { return reject(socket, id, Failure::Unsupported); }
         packet::reply(socket, &FromPage::AddressSet { id }, None)?;
-        let mut last = id;
+        let address_id = id;
+        let mut last = address_id;
         let mut remaining = web_protocol::MAX_SCRIPT;
         loop {
             let (request, data) = packet::request(socket)?;
             let id = request.id();
             if id <= last { return Err(io::ErrorKind::InvalidData.into()); }
+            #[cfg(feature = "embedded")]
+            if last == address_id && data.is_none()
+                && let ToPage::Emulate { width, height, locale, time_zone, .. } = &request {
+                if let Err(reason) = emulate(*width, *height, locale, time_zone) { return reject(socket, id, reason); }
+                packet::reply(socket, &FromPage::Emulated { id }, None)?;
+                last = id;
+                continue;
+            }
             if !matches!(request, ToPage::Preload { .. }) { return Ok((request, data)); }
             let bytes = data.ok_or(io::ErrorKind::InvalidData)?;
             if let Err(reason) = preload(&mut self.preloads, &mut remaining, &bytes) {
@@ -71,6 +98,15 @@ impl Host {
     pub(super) fn request(&mut self, request: ToPage, data: Option<Vec<u8>>) -> Result<Reply, Failure> {
         let id = request.id();
         let response = match (request, data) {
+            #[cfg(feature = "embedded")]
+            (ToPage::Emulate { width, height, locale, time_zone, .. }, None) => {
+                emulate(width, height, &locale, &time_zone)?;
+                FromPage::Emulated { id }
+            }
+            (ToPage::SetIdentity { identity, .. }, None) => {
+                set_identity(&identity)?;
+                FromPage::IdentitySet { id }
+            }
             (ToPage::Execute { .. }, Some(bytes)) => {
                 let source = script(&bytes)?;
                 let span = Span { data: source.as_ptr(), size: source.len() };

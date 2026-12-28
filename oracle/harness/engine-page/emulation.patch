@@ -1,0 +1,119 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -31,2 +31,9 @@
+
++pub(crate) struct PageSettings {
++    pub width: u32,
++    pub height: u32,
++    pub locale: String,
++    pub time_zone: String,
++}
++
+ struct Process {
+@@ -61,2 +68,14 @@
+
++    fn emulate(&mut self, settings: &PageSettings) -> io::Result<()> {
++        let message = ToPage::Emulate {
++            id: self.next, width: settings.width, height: settings.height,
++            locale: settings.locale.clone(), time_zone: settings.time_zone.clone(),
++        };
++        message.attachment_len().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
++        match self.call(message, None)?.0 {
++            FromPage::Emulated { .. } => Ok(()),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
+     fn set_identity(&mut self, identity: Identity) -> io::Result<()> {
+@@ -159,3 +178,3 @@
+     pub fn load(
+-        address: &str, path: String, html: &[u8], target: Option<(Target, Identity)>, scripts: &[String],
++        address: &str, path: String, html: &[u8], target: Option<(Target, Identity, &PageSettings)>, scripts: &[String],
+     ) -> io::Result<(Self, String)> {
+@@ -165,5 +184,5 @@
+         }
+-        let (target, navigator) = match target {
+-            Some((target, navigator)) => (Some(target), navigator),
+-            None => (None, PageIdentity::resolve(None).map_err(io::Error::other)?.navigator),
++        let (target, navigator, settings) = match target {
++            Some((target, navigator, settings)) => (Some(target), navigator, Some(settings)),
++            None => (None, PageIdentity::resolve(None).map_err(io::Error::other)?.navigator, None),
+         };
+@@ -177,2 +196,3 @@
+         };
++        if let Some(settings) = settings { process.emulate(settings)?; }
+         let mut remaining = web_protocol::MAX_SCRIPT;
+@@ -190,2 +210,6 @@
+     }
++
++    pub fn emulate(&mut self, settings: &PageSettings) -> io::Result<()> {
++        self.process.emulate(settings)
++    }
+
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -45,2 +45,3 @@
+     dom: inspector::Dom,
++    overrides: inspector::Overrides,
+     width: u32,
+@@ -56,2 +57,3 @@
+     fn sync_identity(&mut self, events: &EventPublisher, proposal: Option<&RendererCommand>) -> io::Result<()> {
++        self.expire_overrides()?;
+         let selected = events.selected_user_agent(&self.frame, proposal);
+@@ -208,3 +210,5 @@
+         };
+-        let (mut page, _) = Page::load(&url, path, &html, Some((target, identity.navigator)), &scripts)
++        let overrides = inspector::Overrides::navigation(existing.map(|index| &self.tabs[index]), &self.events, frame)?;
++        let settings = overrides.selected();
++        let (mut page, _) = Page::load(&url, path, &html, Some((target, identity.navigator, &settings)), &scripts)
+             .map_err(|error| error.to_string())?;
+@@ -224,3 +228,3 @@
+             commands: Box::pin(recv), context, exception_id: 0, unique: UniqueContextId::random(), runtime: Vec::new(),
+-            width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, dom: inspector::Dom::new(self.nodes.clone()),
++            width: settings.width, height: settings.height, overrides, dom: inspector::Dom::new(self.nodes.clone()),
+         };
+@@ -234,3 +238,2 @@
+         }
+-        tab.restore_metrics(&self.events);
+         let session = Session::Page(frame.into());
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -2,2 +2,4 @@
+
++include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/emulation.rs"));
++
+ pub(super) use dom::{Dom, NodeIds};
+@@ -277,3 +279,3 @@
+
+-    fn metrics(&mut self, params: Option<&[u8]>) -> Result<()> {
++    fn metrics(params: Option<&[u8]>) -> Result<(u32, u32)> {
+         use FieldKind::{Bool, Double, Int, Object};
+@@ -298,16 +300,3 @@
+         }
+-        self.width = width;
+-        self.height = height;
+-        Ok(())
+-    }
+-
+-    pub(super) fn restore_metrics(&mut self, events: &EventPublisher) {
+-        for (_, message) in events.renderer_overrides(&self.frame) {
+-            if let Ok(cbor) = to_cbor(&message)
+-                && let Ok(command) = Dispatchable::parse(&cbor)
+-                && command.method() == b"Emulation.setDeviceMetricsOverride"
+-                && let Err(error) = self.metrics(command.params()) {
+-                eprintln!("manganese: cannot restore viewport: {}", error.message().1);
+-            }
+-        }
++        Ok((width, height))
+     }
+@@ -362,7 +351,5 @@
+             "Page.captureScreenshot" => return self.screenshot(params),
+-            "Emulation.setDeviceMetricsOverride" => self.metrics(params)?,
+-            "Emulation.clearDeviceMetricsOverride" => {
+-                self.width = DEFAULT_WIDTH;
+-                self.height = DEFAULT_HEIGHT;
+-            }
++            "Emulation.setDeviceMetricsOverride" | "Emulation.clearDeviceMetricsOverride"
++            | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride" =>
++                self.emulate(request.client(), method, params)?,
+             name => return self.dom_command(&request.client(), name, params),
