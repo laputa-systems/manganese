@@ -152,8 +152,11 @@ unsafe extern "C" fn launch(
 }
 
 /// # Safety
-/// Each non-null span must be readable for its length during this call.
-/// On success the donor must root the relay port on this document thread
+/// Each non-null span must be aligned for u8, initialized and readable in
+/// a single allocation for its entire length, with no mutation during this
+/// call. Null or empty spans are rejected before forming slices.
+/// A non-null port must point to a live, correctly aligned LibWeb relay
+/// on this document thread. On success the donor must keep it rooted
 /// until the owner finishes or releases the worker.
 unsafe fn open(port: *mut c_void, path: Span, kind: WorkerKind, environment: Span) -> bool {
     OWNER.with_borrow_mut(|owner| {

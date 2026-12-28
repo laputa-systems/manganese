@@ -213,15 +213,17 @@ def worker_pid(pages: Path, stable: dict[Path, int], role: bytes) -> int:
     return pid
 
 
-def wait_for_worker_exit(pages: Path, initial: Path, blank: int, pid: int) -> None:
-    # Target.detachedFromTarget precedes the browser's asynchronous tab teardown.
+def wait_for_exit(client: journey.capture.Cdp, pages: Path, stable: dict[Path, int], pid: int) -> None:
+    # Target.detachedFromTarget can precede asynchronous teardown. Observe
+    # complete browser command turns until both the PID and its charge are gone.
     deadline = time.monotonic() + 2
-    while (Path('/proc') / str(pid)).exists() or set(pages.glob('page-*')) != {initial}:
-        if time.monotonic() >= deadline:
-            raise TimeoutError('page closure left a worker or renderer group')
-        time.sleep(.01)
-    if inspect(initial) != blank:
-        raise ValueError('page closure disturbed the initial tab')
+    while (Path('/proc') / str(pid)).exists() or set(pages.glob('page-*')) != stable.keys():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'renderer {pid} or its group survived teardown')
+        client.send('Target.getTargets', timeout=remaining)
+    if any(inspect(leaf) != expected for leaf, expected in stable.items()):
+        raise ValueError('renderer teardown disturbed a surviving page')
 
 
 def dedicated_lifetime(pages: Path, host: Path) -> None:
@@ -261,7 +263,7 @@ def dedicated_lifetime(pages: Path, host: Path) -> None:
             second = replace()
             if (Path('/proc') / str(first)).exists():
                 raise ValueError('terminated worker process survived replacement')
-        wait_for_worker_exit(pages, initial, blank, second)
+        wait_for_exit(client, pages, {initial: blank}, second)
     if list(pages.glob('page-*')) or counters(pages / 'memory.events')['max']:
         raise ValueError('dedicated worker trial left renderer groups or reached a limit')
     print('dedicated worker charged separately, blocked startup canceled, replacement and tab closure reaped', flush=True)
@@ -295,7 +297,7 @@ def service_lifetime(pages: Path, host: Path) -> None:
                 raise ValueError(f'failed to activate service worker: {state}')
             journey.expect_paths(requests, '/menu', '/observe.js', '/next')
             pid = worker_pid(pages, stable, b'--service')
-        wait_for_worker_exit(pages, initial, blank, pid)
+        wait_for_exit(client, pages, {initial: blank}, pid)
         release.set()
         if not delivered.wait(timeout=5):
             raise TimeoutError('no late service worker response')
@@ -337,13 +339,7 @@ def service_burst(pages: Path, host: Path) -> None:
         journey.expect_paths(requests, '/menu', '/batch.js')
         pid = worker_pid(pages, stable, b'--service')
         journey.text(client, page, "for (let i = 0; i < 4096; ++i) recipient.postMessage(i); 'sent'")
-        deadline = time.monotonic() + 2
-        while (Path('/proc') / str(pid)).exists() or set(pages.glob('page-*')) != stable.keys():
-            if time.monotonic() >= deadline:
-                raise TimeoutError('overflow left service worker or renderer group')
-            time.sleep(.01)
-        if stable != {leaf: inspect(leaf) for leaf in pages.glob('page-*')}:
-            raise ValueError('overflow replaced a page process')
+        wait_for_exit(client, pages, stable, pid)
         if journey.text(client, page, 'location.pathname') != '/menu' or not requests.empty():
             raise ValueError('service message overflow disturbed its owner')
     if list(pages.glob('page-*')) or counters(pages / 'memory.events')['max']:
