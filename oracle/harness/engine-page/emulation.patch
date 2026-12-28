@@ -25,12 +25,12 @@
 +    }
 +
      fn set_identity(&mut self, identity: Identity) -> io::Result<()> {
-@@ -159,3 +178,3 @@
+@@ -160,3 +179,3 @@
      pub fn load(
 -        address: &str, path: String, html: &[u8], target: Option<(Target, Identity)>, scripts: &[String],
 +        address: &str, path: String, html: &[u8], target: Option<(Target, Identity, &PageSettings)>, scripts: &[String],
      ) -> io::Result<(Self, String)> {
-@@ -165,5 +184,5 @@
+@@ -166,5 +185,5 @@
          }
 -        let (target, navigator) = match target {
 -            Some((target, navigator)) => (Some(target), navigator),
@@ -39,11 +39,11 @@
 +            Some((target, navigator, settings)) => (Some(target), navigator, Some(settings)),
 +            None => (None, PageIdentity::resolve(None).map_err(io::Error::other)?.navigator, None),
          };
-@@ -177,2 +196,3 @@
+@@ -178,2 +197,3 @@
          };
 +        if let Some(settings) = settings { process.emulate(settings)?; }
          let mut remaining = web_protocol::MAX_SCRIPT;
-@@ -190,2 +210,6 @@
+@@ -191,2 +211,6 @@
      }
 +
 +    pub fn emulate(&mut self, settings: &PageSettings) -> io::Result<()> {
@@ -60,35 +60,41 @@
      fn sync_identity(&mut self, events: &EventPublisher, proposal: Option<&RendererCommand>) -> io::Result<()> {
 +        self.expire_overrides()?;
          let selected = events.selected_user_agent(&self.frame, proposal);
-@@ -208,3 +210,5 @@
+@@ -216,3 +218,6 @@
          };
 -        let (mut page, _) = Page::load(&url, path, &html, Some((target, identity.navigator)), &scripts)
-+        let overrides = inspector::Overrides::navigation(existing.map(|index| &self.tabs[index]), &self.events, frame)?;
++        let overrides = inspector::Overrides::navigation(existing.map(|index| &self.tabs[index]), &self.events, frame)
++            .map_err(|error| error.message().1.into_owned())?;
 +        let settings = overrides.selected();
 +        let (mut page, _) = Page::load(&url, path, &html, Some((target, identity.navigator, &settings)), &scripts)
              .map_err(|error| error.to_string())?;
-@@ -224,3 +228,3 @@
+@@ -232,3 +237,3 @@
              commands: Box::pin(recv), context, exception_id: 0, unique: UniqueContextId::random(), runtime: Vec::new(),
 -            width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, dom: inspector::Dom::new(self.nodes.clone()),
 +            width: settings.width, height: settings.height, overrides, dom: inspector::Dom::new(self.nodes.clone()),
          };
-@@ -234,3 +238,2 @@
+@@ -242,3 +247,2 @@
          }
 -        tab.restore_metrics(&self.events);
          let session = Session::Page(frame.into());
 --- a/crates/manganese/src/devtools/inspector.rs
 +++ b/crates/manganese/src/devtools/inspector.rs
-@@ -2,2 +2,4 @@
+@@ -4,2 +4,4 @@
 
 +include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/emulation.rs"));
 +
  pub(super) use dom::{Dom, NodeIds};
-@@ -277,3 +279,3 @@
+@@ -20,3 +22,3 @@
+ #[derive(Debug)]
+-enum Error {
++pub(super) enum Error {
+     Page(std::io::Error),
+@@ -279,3 +281,3 @@
 
 -    fn metrics(&mut self, params: Option<&[u8]>) -> Result<()> {
-+    fn metrics(params: Option<&[u8]>) -> Result<(u32, u32)> {
++    fn metrics(params: Option<&[u8]>) -> Result<Viewport> {
          use FieldKind::{Bool, Double, Int, Object};
-@@ -298,16 +300,3 @@
+@@ -300,16 +302,3 @@
          }
 -        self.width = width;
 -        self.height = height;
@@ -104,16 +110,25 @@
 -                eprintln!("manganese: cannot restore viewport: {}", error.message().1);
 -            }
 -        }
-+        Ok((width, height))
++        Ok(Viewport { width, height })
      }
-@@ -362,7 +351,5 @@
+@@ -334,2 +323,6 @@
+         let params = command.params();
++        if let Some(change) = Emulation::parse(method.as_bytes(), params)? {
++            self.emulate(request.client(), change)?;
++            return Ok("{}".into());
++        }
+         match method.as_str() {
+@@ -369,7 +362,2 @@
              "Page.captureScreenshot" => return self.screenshot(params),
 -            "Emulation.setDeviceMetricsOverride" => self.metrics(params)?,
 -            "Emulation.clearDeviceMetricsOverride" => {
 -                self.width = DEFAULT_WIDTH;
 -                self.height = DEFAULT_HEIGHT;
 -            }
-+            "Emulation.setDeviceMetricsOverride" | "Emulation.clearDeviceMetricsOverride"
-+            | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride" =>
-+                self.emulate(request.client(), method, params)?,
              name => return self.dom_command(&request.client(), name, params),
+@@ -403,3 +391,3 @@
+ impl Error {
+-    fn message(&self) -> (i32, std::borrow::Cow<'_, str>) {
++    pub(super) fn message(&self) -> (i32, std::borrow::Cow<'_, str>) {
+         match self {

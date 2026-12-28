@@ -70,6 +70,7 @@ if [ "$mode" = build ] || [ "$mode" = release ]; then
     patch -s --batch --forward -F0 "$stage/source/tests/support/http.rs" <"$probe/listener.patch"
     cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"
     mkdir "$stage/source/tests/manganese"
+    cp "$probe/render.rs" "$stage/source/tests/manganese/render.rs"
     cp "$probe/../../engine-host/hosts.rs" "$stage/source/tests/manganese/hosts.rs"
     cd "$stage/source"
     export TMPDIR="$stage"
@@ -82,6 +83,7 @@ fi
 "$test_bin" --list --format terse >"$stage/tests"
 rg -Fx 'crawler_captures_independent_pages_and_releases_them: test' "$stage/tests" >&2
 rg -Fx 'crawler_tracks_requests_across_instrumented_pages: test' "$stage/tests" >&2
+rg -Fx 'render::concurrent_render_pool: test' "$stage/tests" >&2
 if [ "$mode" = build ]; then
     printf '%s\n' "$test_bin"
     exit 0

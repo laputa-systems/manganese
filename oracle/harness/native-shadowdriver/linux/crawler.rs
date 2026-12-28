@@ -11,6 +11,8 @@ use shadowdriver::{BrowserInstrumentation, CrawlerSession, CrawlerTab, TabOption
 
 #[path = "manganese/hosts.rs"]
 mod hosts;
+#[path = "manganese/render.rs"]
+mod render;
 mod support;
 use support::http::{LocalHttpServer, Request, Response};
 

@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation \
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -949,9 +949,12 @@ time zone. Check the live document, a document-start script, the
 parser's inline script and the request headers on navigation.
 The test expects the January and July offsets to differ by one
 hour. It rejects a negative width and detaches the second session.
-The remaining session must see its original values again. Hydrogen
-passed the same check. The two browsers start at different viewport
-sizes, so each must restore its own dimensions.
+Hydrogen and Manganese both restored their initial values in that
+check. The browsers start at different viewport sizes. Also check
+the WebDriver signal and wait for a timer to observe restoration
+and make a request with the original identity before another client
+command. Manganese rejects an unknown zone. Hydrogen accepted the
+same command in the comparison.
 
 [The browser](emulation.rs) keeps overrides per attachment and
 commits them after the page accepts the update. The [static
@@ -961,13 +964,43 @@ locale and time zone separately from the navigator's language.
 This covers desktop settings at unit scale. Mobile emulation
 and arbitrary device scale factors remain open.
 
-Shadowdriver's four-tab render pool needs these settings. It also
-awaits the Promise returned by its resource preload. Replaying
-the pinned `ts/browser/generated/preload.js` with
-`Runtime.evaluate`, `awaitPromise` and `returnByValue` returned
-`undefined` on Hydrogen and direct Ladybird. The embedded page
-reported a copy error. Keep that test separate from the two
-successful ten-tab crawls.
+### Awaiting script results
+
+The pinned Shadowdriver preload returns a Promise. With
+`Runtime.evaluate`, `awaitPromise` and `returnByValue`, Hydrogen
+and the [direct host](../engine-host/README.md) returned `undefined`.
+The embedded host used to report a copy error.
+
+The [browser](await.rs) keeps the command and frees the source
+buffer once the page returns a pending ID. The [page](inspection.rs)
+roots the Promise. Ordinary page turns still handle timers and
+browser services. A poll reads the result without running the
+expression again. On detach the host cancels the wait, and on
+document replacement the old command fails. Neither operation
+tries to cancel the underlying JavaScript.
+
+Run `--case promises`. Check microtasks, timers, a flat object,
+an XHR sent just once and rejection before and after returning
+from the script. Hydrogen matched the primitive values and
+`Uncaught (in promise)`. The direct CDP adapter returned an
+undefined result with the reason as the exception text. The
+embedded host follows Hydrogen here. Object reasons and script
+exceptions give a generic exception. Remote objects and nested
+results remain open.
+
+The same case starts two expressions, explicitly collects the heap,
+settles them in reverse order and checks command and session IDs.
+A seventeenth outstanding wait must fail before running the script.
+Detaching the owning session must free the slots. Navigation must
+reject the outstanding command and drop the old page globals.
+
+The static [pool trial](pool.py) also runs the Rust SDK's actual
+[render pool](../native-shadowdriver/linux/render.rs) against four
+distinct pages concurrently in one generation. It checks each
+document-start hook, title and page marker, two stable visual
+samples, layout dimensions and reported targets. It terminates
+the pool and closes the browser. Keep this check separate from
+the ten-tab crawler and the broader managed launch suite.
 
 ### Local frame behavior
 
@@ -1428,28 +1461,29 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 163,706,008 byte static PIE,
-SHA-256 `b5e3c59e0aa1c4851cc992daac7436d3249ae471fe63ae13742136dc70a0b434`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/6f826bf0faf7ead26c621c45b612898b16244239/tools/libweb-probe)
+On 2026-12-28 the browser linked a 163,653,000 byte static PIE,
+SHA-256 `2bd7880c763194460c8127829a3be79b0c3bd8f7fcaee8cc6a542d29719b2577`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/99afb7d485b4e69c8aa26b026b7ca9de857e48e7/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 36 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 37 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
   [TodoMVC applications](#four-todomvc-applications) also passed.
 * [The crawler](pool.py) passed both passive and instrumented
-  Shadowdriver journeys. Each ran with two executables in a fresh
+  Shadowdriver journeys and the [four-tab render pool](#awaiting-script-results).
+  Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,716 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,452,864 bytes charged and the whole trial at
-  159,772,672. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,511,360 renderer bytes.
+  page used 101,456 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 124,268,544 bytes charged and the whole trial at
+  160,362,496. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 124,432,384 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1465,7 +1499,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,596 KiB under
+  page or network worker. Network virtual size was 132,684 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1493,11 +1527,11 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,117,443 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 119,751 bytes. Some of the largest inputs follow.
+contributed 120,167 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,243,232 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,237,449 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,278,674 |
 | OpenSSL crypto | 858 | 3,461,957 |

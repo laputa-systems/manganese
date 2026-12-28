@@ -23,6 +23,7 @@ unsafe extern "C" {
     unsafe fn lb_snapshot(page: *mut c_void, context: *mut c_void, visit: Visit) -> c_int;
     unsafe fn lb_versions(page: *mut c_void, tree: &mut u64, text: &mut u64) -> c_int;
     unsafe fn lb_heap(page: *mut c_void, used: &mut usize, allocated: &mut usize) -> c_int;
+    unsafe fn lb_collect_garbage(page: *mut c_void) -> c_int;
     unsafe fn lb_counters(page: *mut c_void, nodes: &mut usize, listeners: &mut usize) -> c_int;
 }
 
@@ -101,6 +102,11 @@ impl Host {
         let id = request.id();
         let mut counts = (0, 0);
         let message = match request {
+            ToPage::CollectGarbage { .. } => {
+                // SAFETY: the open page is on its owning thread, outside a script or callback.
+                if unsafe { lb_collect_garbage(self.page) } != 0 { return Err(Failure::Internal); }
+                FromPage::GarbageCollected { id }
+            }
             ToPage::HeapUsage { .. } => {
                 // SAFETY: only the page thread reads its heap and owns both output slots.
                 if unsafe { lb_heap(self.page, &mut counts.0, &mut counts.1) } != 0 { return Err(Failure::Internal); }

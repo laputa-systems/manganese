@@ -18,6 +18,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scheduling.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/keyboard.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/target-budget.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/emulation.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/await.patch"
 set --
 mkdir -p "$wpt_stage/crates/manganese/src/network"
 for file in network.rs network/navigation.rs network/wire.rs network/h2.rs network/transport.rs resources.rs packet.rs; do

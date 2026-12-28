@@ -1,8 +1,40 @@
 use crate::browser::PageSettings;
 
+#[derive(Clone, Copy)]
+struct Viewport {
+    width: u32,
+    height: u32,
+}
+
+enum Emulation {
+    Metrics(Option<Viewport>),
+    Locale(Option<String>),
+    TimeZone(Option<String>),
+}
+
+impl Emulation {
+    fn parse(method: &[u8], params: Option<&[u8]>) -> Result<Option<Self>> {
+        Ok(Some(match method {
+            b"Emulation.setDeviceMetricsOverride" => Self::Metrics(Some(Tab::metrics(params)?)),
+            b"Emulation.clearDeviceMetricsOverride" => Self::Metrics(None),
+            b"Emulation.setLocaleOverride" => Self::Locale(match fields(params, [optional("locale", FieldKind::String)])? {
+                [Some(FieldValue::String(value))] if !value.is_empty() => Some(value),
+                _ => None,
+            }),
+            b"Emulation.setTimezoneOverride" => {
+                let [Some(FieldValue::String(zone))] = fields(params, [required("timezoneId", FieldKind::String)])? else {
+                    return Err(Error::Invalid("Missing time zone".into()));
+                };
+                Self::TimeZone((!zone.is_empty()).then_some(zone))
+            }
+            _ => return Ok(None),
+        }))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Overrides {
-    viewport: Vec<(RendererClient, (u32, u32))>,
+    viewport: Vec<(RendererClient, Viewport)>,
     locale: Vec<(RendererClient, String)>,
     time_zone: Vec<(RendererClient, String)>,
 }
@@ -13,7 +45,7 @@ fn replace<T>(entries: &mut Vec<(RendererClient, T)>, client: RendererClient, ne
 }
 
 impl Overrides {
-    pub(super) fn navigation(old: Option<&Tab>, events: &EventPublisher, frame: &str) -> std::result::Result<Self, String> {
+    pub(super) fn navigation(old: Option<&Tab>, events: &EventPublisher, frame: &str) -> Result<Self> {
         if let Some(old) = old {
             let mut active = old.overrides.clone();
             active.retain_active();
@@ -21,10 +53,9 @@ impl Overrides {
         }
         let mut active = Self::default();
         for (client, message) in events.renderer_overrides(frame) {
-            let cbor = to_cbor(&message).map_err(|_| "Cannot read page override")?;
-            let command = Dispatchable::parse(&cbor).map_err(|_| "Invalid page override")?;
-            if command.method() == b"Emulation.setDeviceMetricsOverride" {
-                let size = Tab::metrics(command.params()).map_err(|error| error.message().1.into_owned())?;
+            let cbor = to_cbor(&message).map_err(|_| Error::Invalid("Cannot read page override".into()))?;
+            let command = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid page override".into()))?;
+            if let Some(Emulation::Metrics(Some(size))) = Emulation::parse(command.method(), command.params())? {
                 active.viewport.push((client, size));
             }
         }
@@ -32,7 +63,8 @@ impl Overrides {
     }
 
     pub(super) fn selected(&self) -> PageSettings {
-        let (width, height) = self.viewport.last().map_or((DEFAULT_WIDTH, DEFAULT_HEIGHT), |(_, size)| *size);
+        let default = Viewport { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT };
+        let Viewport { width, height } = self.viewport.last().map_or(default, |(_, size)| *size);
         PageSettings {
             width, height,
             locale: self.locale.last().map_or("en-US", |(_, s)| s.as_str()).to_owned(),
@@ -68,25 +100,12 @@ impl Tab {
         Ok(())
     }
 
-    fn emulate(&mut self, client: RendererClient, method: &str, params: Option<&[u8]>) -> Result<()> {
+    fn emulate(&mut self, client: RendererClient, change: Emulation) -> Result<()> {
         let mut next = self.overrides.clone();
-        match method {
-            "Emulation.setDeviceMetricsOverride" => replace(&mut next.viewport, client, Some(Self::metrics(params)?)),
-            "Emulation.clearDeviceMetricsOverride" => replace(&mut next.viewport, client, None),
-            "Emulation.setLocaleOverride" => {
-                let value = match fields(params, [optional("locale", FieldKind::String)])? {
-                    [Some(FieldValue::String(value))] if !value.is_empty() => Some(value),
-                    _ => None,
-                };
-                replace(&mut next.locale, client, value);
-            }
-            "Emulation.setTimezoneOverride" => {
-                let [Some(FieldValue::String(zone))] = fields(params, [required("timezoneId", FieldKind::String)])? else {
-                    return Err(Error::Invalid("Missing time zone".into()));
-                };
-                replace(&mut next.time_zone, client, (!zone.is_empty()).then_some(zone));
-            }
-            _ => return Err(Error::Unknown),
+        match change {
+            Emulation::Metrics(value) => replace(&mut next.viewport, client, value),
+            Emulation::Locale(value) => replace(&mut next.locale, client, value),
+            Emulation::TimeZone(value) => replace(&mut next.time_zone, client, value),
         }
         self.apply_overrides(next).map_err(|error| match error.kind() {
             std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported =>

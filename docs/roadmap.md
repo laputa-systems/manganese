@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,706,008 byte file with embedded fonts. All 36 browser journeys,
+  163,653,000 byte file with embedded fonts. All 37 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,452,864 charged
-  bytes and at 122,511,360 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 124,268,544 charged
+  bytes and at 124,432,384 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,13 +75,12 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `6f826bf0`. The
+  the protocol and facade from Vanadium `99afb7d4`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
-  across document start, navigation and debugger detach. The SDK's
-  four-tab render pool reaches the preload step. It needs CDP
-  to await a Promise. Hydrogen and direct Ladybird both returned
-  the settled result. The
+  across document start, navigation and debugger detach. The static
+  page now [awaits the SDK's preload](../oracle/harness/engine-page/README.md#awaiting-script-results)
+  and passes the four-tab render pool. The
   [Loupe reader](../oracle/harness/engine-page/README.md#loupe-reader)
   fetched its generated Wasm module. All eight extractor names and
   the article, Markdown and metadata matched Hydrogen and the
@@ -272,9 +271,14 @@ This is the single plan for this repository: all current and future work, and th
   page nor browser UI belongs to this subscription. No worker targets
   are available yet. The browser session still requires flattened
   delivery and refuses debugger suspension. Run the endpoint tests
-  with `make native-test`. The SDK now passes this setup call on the
-  static experiment. Live emulation and the four concurrent captures
-  remain open independently of the passing crawler.
+  with `make native-test`. The static experiment passed live
+  emulation and all four concurrent captures through the real SDK,
+  including two stable visual samples per tab. An evaluation can
+  wait across a timer, a request or collection without blocking
+  another client command. Detach frees the waiting slots. Run the
+  pinned SDK's managed launch tests next. The broader suite still
+  needs same-document navigation from an empty tab, page-initiated
+  navigation, workers and network policy observations.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium
   `92b310a`. Its test shell returns DOM, layout and pixels for simple
@@ -386,7 +390,8 @@ This is the single plan for this repository: all current and future work, and th
   journey separate from conformance. The control page shell cannot
   load Shadowdriver's generated `document_start.js` without JavaScript
   `Set`. The static candidate above passes the instrumented journey.
-  The full SDK, render pool and Grab remain open.
+  The static experiment has since passed the render pool. The
+  full SDK and native Grab remain open.
 
 - **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
   instruction. Main is `7d7186b9`, no pull request is open, and

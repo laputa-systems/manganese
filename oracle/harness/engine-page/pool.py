@@ -401,7 +401,7 @@ def main() -> None:
                              'or use --linkage static after replay.sh --static.', Path(__file__), Path(journey.__file__), Path(renderer_pool.__file__),
                              WPT / 'local.py', journey.capture.ROOT / 'oracle/launch/cdp.py')
     parser.add_argument('--linkage', type=Linkage, choices=Linkage, default=Linkage.SHARED,
-                        help='run the passive crawler on a shared build (default), or both modes on a static browser in an empty root')
+                        help='run the passive crawler on a shared build (default), or both crawler modes and the render pool on a static browser in an empty root')
     args = crawler.parse(parser)
     static = args.linkage is Linkage.STATIC
     host = EMBEDDED if static else POOLED

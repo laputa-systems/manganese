@@ -46,6 +46,7 @@ class Case(StrEnum):
     SERVICES = 'services'
     STARTUP = 'startup'
     EMULATION = 'emulation'
+    PROMISES = 'promises'
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
     TURNS = 'turns'
@@ -591,6 +592,122 @@ def timed_services(client: capture.Cdp) -> None:
         print('silent timer and animation frame wrote cookies and storage visible to a sibling', flush=True)
 
 
+def promises(client: capture.Cdp) -> None:
+    assets = {'/tea': ('text/plain', b'oolong')}
+    with application('', assets=assets) as (url, requests, _, _), capture.visit(client, url) as page:
+        def evaluate(script: str) -> dict[str, object]:
+            return client.send('Runtime.evaluate', {'expression': script, 'returnByValue': True, 'awaitPromise': True},
+                               session=page, timeout=8)
+
+        for expression, expected in [
+            ("Promise.resolve(23)", 23),
+            ("(async () => {await 0; return 'after'})()", 'after'),
+            ("Promise.resolve({count:3,name:'tea'})", {'count': 3, 'name': 'tea'}),
+            ("new Promise(done => setTimeout(() => done(7), 50))", 7),
+            ("""new Promise((resolve, reject) => {
+                let req = new XMLHttpRequest();
+                req.open('GET', '/tea');
+                req.onload = () => resolve(req.responseText);
+                req.onerror = () => reject('request failed');
+                req.send();
+            })""", 'oolong'),
+        ]:
+            response = evaluate(expression)
+            if 'exceptionDetails' in response or response['result']['value'] != expected:
+                raise ValueError(f'wrong awaited value for {expression}: {response!r}')
+        for expression, expected in [
+            ("Promise.reject('reason')", 'reason'),
+            ("Promise.resolve().then(() => {throw 7})", 7),
+            ("new Promise((_, reject) => setTimeout(() => reject('later'), 50))", 'later'),
+        ]:
+            response = evaluate(expression)
+            if (response['result'].get('value') != expected
+                    or response.get('exceptionDetails', {}).get('text') != 'Uncaught (in promise)'):
+                raise ValueError(f'missing Promise rejection for {expression}: {response!r}')
+        if text(client, page, "'still live'") != 'still live':
+            raise ValueError('page stopped after a rejection')
+        paths = []
+        while not requests.empty():
+            path, _ = requests.get_nowait()
+            if path != '/favicon.ico':
+                paths.append(path)
+        if paths != ['/menu', '/tea']:
+            raise ValueError(f'expected one request from the awaited script, got {paths!r}')
+        print('awaited microtask, object, timer, network reply and rejection')
+
+
+def await_resolver(client: capture.Cdp, session: str) -> int:
+    client.next_id += 1
+    client.socket.send_text(json.dumps({
+        'method': 'Runtime.evaluate', 'id': client.next_id, 'sessionId': session,
+        'params': {'expression': 'new Promise(done => resolvers.push(done))',
+                   'returnByValue': True, 'awaitPromise': True},
+    }))
+    return client.next_id
+
+
+def pending_evaluations(client: capture.Cdp) -> None:
+    with application('') as (url, _, _, _), capture.visit(client, url) as page:
+        text(client, page, "window.resolvers=[]; 'ready'")
+        identifiers = [await_resolver(client, page) for _ in range(2)]
+        if text(client, page, 'String(resolvers.length)') != '2':
+            raise ValueError('each pending expression must run once')
+        client.send('HeapProfiler.collectGarbage', {}, session=page)
+        for index in (1, 0):
+            expected = f'tea-{index}'
+            text(client, page, f"resolvers[{index}]('{expected}'); 'resolved'")
+            deadline = time.monotonic() + 5
+            while True:
+                response = client.next_message(deadline)
+                if 'id' in response:
+                    break
+            if (response.get('id') != identifiers[index] or response.get('sessionId') != page
+                    or response.get('result', {}).get('result', {}).get('value') != expected):
+                raise ValueError(f'wrong completion for pending evaluation {index}: {response!r}')
+        if text(client, page, 'String(resolvers.length)') != '2':
+            raise ValueError('polling executed an expression again')
+        print('two pending evaluations survived collection and resolved in reverse order')
+
+        targets = client.send('Target.getTargets')['targetInfos']
+        [target] = [entry['targetId'] for entry in targets if entry['url'] == url]
+        other = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+        for _ in range(16):
+            await_resolver(client, other)
+        params = {'expression': 'Promise.resolve(resolvers.push(null))', 'returnByValue': True, 'awaitPromise': True}
+        try:
+            client.send('Runtime.evaluate', params, session=other, timeout=8)
+        except CdpError as error:
+            if error.error != {'code': -32000, 'message': 'Too many pending evaluations'}:
+                raise
+        else:
+            raise ValueError('accepted an evaluation past the pending limit')
+        if text(client, page, 'String(resolvers.length)') != '18':
+            raise ValueError('overflow ran script or missed an earlier evaluation')
+        client.send('Target.detachFromTarget', {'sessionId': other})
+        if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != other:
+            raise ValueError('unrelated session detached')
+        if client.send('Runtime.evaluate', params, session=page, timeout=8)['result'].get('value') != 19:
+            raise ValueError('pending evaluations survived detach')
+
+        pending = await_resolver(client, page)
+        if text(client, page, 'String(resolvers.length)') != '20':
+            raise ValueError('pending evaluation was not started before navigation')
+        reply = client.send('Page.navigate', {'url': url}, session=page)
+        if reply.get('errorText') or not reply.get('loaderId'):
+            raise capture.NavigationError(reply)
+        deadline = time.monotonic() + 8
+        while True:
+            reply = client.next_message(deadline)
+            if 'id' in reply:
+                break
+        if (reply.get('id') != pending or reply.get('sessionId') != page
+                or reply.get('error', {}).get('code') != -32000):
+            raise ValueError(f'wrong reply for navigation during evaluation: {reply!r}')
+        if text(client, page, 'typeof window.resolvers') != 'undefined':
+            raise ValueError('resolvers survived navigation')
+        print('pending limit rejected before evaluation, detach freed slots and navigation rejected the old command')
+
+
 def emulation(client: capture.Cdp) -> None:
     probe = """JSON.stringify([navigator.userAgent, navigator.platform, navigator.language, innerWidth, innerHeight,
         Intl.DateTimeFormat().resolvedOptions().locale, Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -598,10 +715,12 @@ def emulation(client: capture.Cdp) -> None:
     agent = 'shadowdriver-test/1.0'
     expected = [agent, 'MacIntel', 'en-US', 1920, 947, 'fr-CA', 'America/Los_Angeles', 480, 420]
     document = f'<!doctype html><script>var parsed={probe}</script>'.encode()
-    with application('', assets={'/emulated': ('text/html', document)}) as (url, requests, _, _):
+    with application('', assets={'/emulated': ('text/html', document), '/restored': ('text/plain', b'ok')}) as (url, requests, _, _):
         with capture.visit(client, url) as page:
             client.send('Emulation.clearDeviceMetricsOverride', session=page)
             initial = json.loads(text(client, page, probe))
+            if text(client, page, 'String(navigator.webdriver)') != 'true':
+                raise ValueError('automated browser has no webdriver signal')
             targets = client.send('Target.getTargets')['targetInfos']
             [target] = [t['targetId'] for t in targets if t['url'] == url]
             other = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
@@ -619,6 +738,13 @@ def emulation(client: capture.Cdp) -> None:
                     raise
             else:
                 raise ValueError('accepted a negative viewport width')
+            try:
+                client.send('Emulation.setTimezoneOverride', {'timezoneId': 'NoSuch/Zone'}, session=other)
+            except CdpError as error:
+                if error.error['code'] != -32602:
+                    raise
+            else:
+                raise ValueError('accepted an unavailable time zone')
             live = json.loads(text(client, page, probe))
             if live != expected:
                 raise ValueError(f'wrong live environment {live!r}')
@@ -642,9 +768,20 @@ def emulation(client: capture.Cdp) -> None:
                     headers.append(header)
             if headers != [agent]:
                 raise ValueError(f'wrong navigation headers {headers!r}')
+            text(client, page, f"""setTimeout(function check() {{
+                if (navigator.userAgent === '{agent}') return setTimeout(check, 25);
+                window.afterDetach = {probe};
+                let request = new XMLHttpRequest();
+                request.open('GET', '/restored');
+                request.send();
+            }}, 25); 'scheduled'""")
             client.send('Target.detachFromTarget', {'sessionId': other})
             if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != other:
                 raise ValueError('unrelated session detached')
+            if requests.get(timeout=8) != ('/restored', initial[0]):
+                raise ValueError('detached session still controlled the next request')
+            if json.loads(text(client, page, 'afterDetach')) != initial:
+                raise ValueError('environment survived detach in a timer callback')
             restored = json.loads(text(client, page, probe))
             if restored != initial:
                 raise ValueError(f'environment survived detach: {restored!r}, initial {initial!r}')
@@ -1918,7 +2055,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     mode.add_argument('--loupe', type=Path, metavar='DIR', help='exercise the generated Loupe reader and Wasm module')
     mode.add_argument('--todos', type=Path, metavar='DIR', help='exercise the pinned TinySpeedo applications in the live DOM')
     mode.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
-                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, trusted keys, text insertion, document scripts, local pages, timer services, storage, properties, origins, page turns, script, Wasm, media, socket refusal or unsupported navigation and capture')
+                        help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, trusted keys, text insertion, document scripts, local pages, timer services, storage, properties, origins, page turns, awaited evaluations, desktop settings, script, Wasm, media, socket refusal or unsupported navigation and capture')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -1988,6 +2125,9 @@ def run(browser: Path, case: Case) -> None:
             keyboard(client)
         elif case is Case.SERVICES:
             timed_services(client)
+        elif case is Case.PROMISES:
+            promises(client)
+            pending_evaluations(client)
         elif case is Case.EMULATION:
             emulation(client)
         elif case is Case.STARTUP:

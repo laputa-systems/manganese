@@ -1,4 +1,4 @@
-//! Synchronous completion values from a classic script in the page's main world.
+//! Classic script completions and awaited Promise results in the page's main world.
 use std::ffi::{c_int, c_void};
 use std::num::NonZeroU64;
 use web_protocol::{Failure, FromPage, InspectorValue as Value, MAX_STRING, MAX_VALUE_BYTES,
@@ -19,6 +19,21 @@ type Emit = unsafe extern "C" fn(*mut c_void, *const u16, usize, &Field) -> bool
 unsafe extern "C" {
     unsafe fn lb_inspect(page: *mut c_void, source: *const u8, length: usize,
         context: *mut c_void, emit: Emit) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_await(page: *mut c_void, id: u64, source: *const u8, length: usize,
+        context: *mut c_void, emit: Emit) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_poll_awaited(page: *mut c_void, id: u64, context: *mut c_void, emit: Emit) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_cancel_awaited(page: *mut c_void, id: u64) -> bool;
+}
+
+pub(super) enum Inspection<'a> {
+    Immediate { source: &'a str, by_value: bool },
+    #[cfg(feature = "embedded")]
+    Await(&'a str),
+    #[cfg(feature = "embedded")]
+    Poll(NonZeroU64),
 }
 
 enum Output {
@@ -68,12 +83,30 @@ unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize,
 }
 
 impl Host {
-    pub(super) fn inspect(&mut self, id: NonZeroU64, source: &str, by_value: bool) -> Result<Reply, Failure> {
+    #[cfg(feature = "embedded")]
+    pub(super) fn cancel_evaluation(&mut self, id: NonZeroU64, evaluation: NonZeroU64) -> Result<Reply, Failure> {
+        // SAFETY: the page is live on its owner thread. The ID never identifies a pointer.
+        if !unsafe { lb_cancel_awaited(self.page, evaluation.get()) } { return Err(Failure::Unsupported); }
+        Ok((FromPage::EvaluationCanceled { id }, None))
+    }
+
+    pub(super) fn inspect(&mut self, id: NonZeroU64, operation: Inspection<'_>) -> Result<Reply, Failure> {
         let mut output = Output::Empty;
+        let context = std::ptr::from_mut(&mut output).cast();
+        let by_value = !matches!(operation, Inspection::Immediate { by_value: false, .. });
         // SAFETY: the worker owns the live document. The callback cannot reenter
-        // the VM. Its exclusive output and the borrowed source outlive the call.
+        // the VM. Each call lends only its local output and any source bytes.
+        // A pending evaluation retains a JS root, never the source or sink.
         let status = unsafe {
-            lb_inspect(self.page, source.as_ptr(), source.len(), std::ptr::from_mut(&mut output).cast(), receive)
+            match operation {
+                Inspection::Immediate { source, .. } =>
+                    lb_inspect(self.page, source.as_ptr(), source.len(), context, receive),
+                #[cfg(feature = "embedded")]
+                Inspection::Await(source) =>
+                    lb_await(self.page, id.get(), source.as_ptr(), source.len(), context, receive),
+                #[cfg(feature = "embedded")]
+                Inspection::Poll(evaluation) => lb_poll_awaited(self.page, evaluation.get(), context, receive),
+            }
         };
         let unsupported = || {
             if by_value {
@@ -85,9 +118,18 @@ impl Host {
         match status {
             0 => {}
             2 => return unsupported(),
+            #[cfg(feature = "embedded")]
+            3 if matches!(output, Output::Empty) && !matches!(operation, Inspection::Immediate { .. }) =>
+                return Ok((FromPage::EvaluationPending { id }, None)),
             4 => return Err(Failure::Exception),
+            5 if !matches!(operation, Inspection::Immediate { .. }) => {}
+            6 => return Err(Failure::Limit),
             _ => return Err(Failure::Internal),
         }
+        let reply = |value, data| {
+            let result = if status == 5 { FromPage::Thrown { id, value } } else { FromPage::Evaluated { id, value } };
+            Ok((result, data))
+        };
         let value = match output {
             Output::Undefined => Primitive::Undefined,
             Output::Scalar(Value::Null) => Primitive::Null,
@@ -96,15 +138,15 @@ impl Host {
             Output::Scalar(Value::String(text)) => {
                 let bytes = Utf16::String.encode(&text).map_err(|_| Failure::Limit)?;
                 let value = Primitive::String { bytes: bytes.len() as u32 };
-                return Ok((FromPage::Evaluated { id, value }, Some(bytes)));
+                return reply(value, Some(bytes));
             }
             Output::Object { fields, .. } => {
-                if !by_value { return unsupported(); }
+                if !by_value || status == 5 { return unsupported(); }
                 let Ok(data) = encode_value(&Value::Object(fields)) else { return unsupported(); };
                 return Ok((FromPage::ByValue { id, bytes: data.len() as u32 }, Some(data)));
             }
             _ => return Err(Failure::Internal),
         };
-        Ok((FromPage::Evaluated { id, value }, None))
+        reply(value, None)
     }
 }

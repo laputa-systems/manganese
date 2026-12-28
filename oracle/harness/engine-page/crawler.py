@@ -24,6 +24,7 @@ class TestCase(StrEnum):
 class Journey(TestCase):
     PASSIVE = 'crawler_captures_independent_pages_and_releases_them'
     INSTRUMENTED = 'crawler_tracks_requests_across_instrumented_pages'
+    RENDER = 'render::concurrent_render_pool'
 
 
 def options(description: str, instructions: str, *sources: Path) -> capture.Parser:

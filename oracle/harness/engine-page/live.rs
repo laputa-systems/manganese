@@ -104,17 +104,22 @@ impl Host {
         encode_text(&output[..written])
     }
 
+    fn script_source(bytes: &[u8]) -> Result<String, Failure> {
+        let units = Utf16::Script.decode(bytes).map_err(|_| Failure::Internal)?;
+        let source = String::from_utf16(&units).map_err(|_| Failure::Unsupported)?;
+        if source.len() > web_protocol::MAX_SCRIPT { return Err(Failure::Limit); }
+        Ok(source)
+    }
+
     fn dispatch(&mut self, request: ToPage, data: Option<Vec<u8>>) -> Result<Reply, Failure> {
         if self.page.is_null() { return Err(Failure::Internal); }
         #[cfg(feature = "local-page")]
         let by_value = matches!(&request, ToPage::EvaluateByValue { .. });
         match (request, data) {
             (ToPage::Evaluate { id, .. } | ToPage::EvaluateByValue { id, .. }, Some(bytes)) => {
-                let units = Utf16::Script.decode(&bytes).map_err(|_| Failure::Internal)?;
-                let source = String::from_utf16(&units).map_err(|_| Failure::Unsupported)?;
-                if source.len() > web_protocol::MAX_SCRIPT { return Err(Failure::Limit); }
+                let source = Self::script_source(&bytes)?;
                 #[cfg(feature = "local-page")]
-                { self.inspect(id, &source, by_value) }
+                { self.inspect(id, inspection::Inspection::Immediate { source: &source, by_value }) }
                 #[cfg(not(feature = "local-page"))]
                 {
                     let result = self.string_result(&source)?;
@@ -122,6 +127,16 @@ impl Host {
                     Ok((FromPage::Evaluated { id, value }, Some(result)))
                 }
             }
+            #[cfg(feature = "embedded")]
+            (ToPage::AwaitValue { id, .. }, Some(bytes)) => {
+                let source = Self::script_source(&bytes)?;
+                self.inspect(id, inspection::Inspection::Await(&source))
+            }
+            #[cfg(feature = "embedded")]
+            (ToPage::PollEvaluation { id, evaluation }, None) =>
+                self.inspect(id, inspection::Inspection::Poll(evaluation)),
+            #[cfg(feature = "embedded")]
+            (ToPage::CancelEvaluation { id, evaluation }, None) => self.cancel_evaluation(id, evaluation),
             #[cfg(feature = "local-page")]
             (ToPage::Query { id, scope, .. }, Some(bytes)) => {
                 let selector = Utf16::Selector.decode(&bytes).map_err(|_| Failure::Internal)?;
@@ -191,8 +206,8 @@ impl Host {
                 Ok((frame, Some(rgba)))
             }
             #[cfg(feature = "requests")]
-            (request @ (ToPage::Counters { .. } | ToPage::HeapUsage { .. } | ToPage::ObserveChanges { .. }
-                | ToPage::Snapshot { .. } | ToPage::DrainChanges { .. } | ToPage::DisableChanges { .. }), None) =>
+            (request @ (ToPage::Counters { .. } | ToPage::HeapUsage { .. } | ToPage::CollectGarbage { .. }
+                | ToPage::ObserveChanges { .. } | ToPage::Snapshot { .. } | ToPage::DrainChanges { .. } | ToPage::DisableChanges { .. }), None) =>
                 self.read_document(request),
             (ToPage::Serialize { id } | ToPage::OuterHtml { id, node: 0 }, None) => {
                 let dom = self.serialize()?;

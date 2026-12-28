@@ -1,0 +1,187 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -96,2 +96,3 @@
+ pub enum Evaluation {
++    Pending(NonZeroU64),
+     Returned(Value),
+@@ -442,3 +443,3 @@
+
+-    pub fn evaluate(&mut self, source: &[u16], by_value: bool) -> io::Result<Evaluation> {
++    pub fn evaluate(&mut self, source: &[u16], by_value: bool, await_promise: bool) -> io::Result<Evaluation> {
+         let data = Utf16::Script.encode(source).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+@@ -446,4 +447,30 @@
+         let bytes = data.len() as u32;
+-        let request = if by_value { ToPage::EvaluateByValue { id, bytes } } else { ToPage::Evaluate { id, bytes } };
+-        let (reply, data) = self.process.call(request, Some(&data))?;
++        let request = if await_promise {
++            ToPage::AwaitValue { id, bytes }
++        } else if by_value {
++            ToPage::EvaluateByValue { id, bytes }
++        } else {
++            ToPage::Evaluate { id, bytes }
++        };
++        self.read_evaluation(request, Some(&data))
++    }
++
++    pub fn poll_evaluation(&mut self, evaluation: NonZeroU64) -> io::Result<Evaluation> {
++        self.read_evaluation(ToPage::PollEvaluation { id: self.process.next, evaluation }, None)
++    }
++
++    pub fn cancel_evaluation(&mut self, evaluation: NonZeroU64) -> io::Result<()> {
++        let request = ToPage::CancelEvaluation { id: self.process.next, evaluation };
++        match self.process.call(request, None)?.0 {
++            FromPage::EvaluationCanceled { .. } => Ok(()),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
++    fn read_evaluation(&mut self, request: ToPage, script: Option<&[u8]>) -> io::Result<Evaluation> {
++        let evaluation = match &request {
++            ToPage::PollEvaluation { evaluation, .. } => *evaluation,
++            _ => request.id(),
++        };
++        let (reply, data) = self.process.call(request, script)?;
+         if let FromPage::ByValue { .. } = reply {
+@@ -455,2 +482,3 @@
+         match reply {
++            FromPage::EvaluationPending { .. } => Ok(Evaluation::Pending(evaluation)),
+             FromPage::Evaluated { value, .. } => Ok(Evaluation::Returned(decode(value)?)),
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -36,2 +36,3 @@
+     pending: Vec<Pending>,
++    evaluations: Vec<inspector::Awaited>,
+     frame: String,
+@@ -72,3 +73,4 @@
+         if self.document.is_closed() { return Ok(()); }
+-        let result = self.update_requests(events);
++        let result = self.update_requests(events).and_then(|()| self.poll_evaluations());
++        if result.is_err() { self.abandon_evaluations(); }
+         if let Err(changes) = self.report_changes() {
+@@ -130,3 +132,3 @@
+             }
+-            if tab.page.wake.is_some_and(|deadline| deadline <= Instant::now()) {
++            if tab.page.wake.is_some_and(|deadline| deadline <= Instant::now()) || tab.has_detached_evaluation() {
+                 return Poll::Ready(Event::Wake(index));
+@@ -235,3 +237,3 @@
+             agent: command.user_agent_override(),
+-            frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(),
++            frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), evaluations: Vec::new(),
+             commands: Box::pin(recv), context, exception_id: 0, unique: UniqueContextId::random(), runtime: Vec::new(),
+@@ -314,2 +316,3 @@
+                             && (self.requests.is_shutdown() || tab.document.is_closed())) {
++                        tab.abandon_evaluations();
+                         eprintln!("manganese: failed to advance the page: {error}");
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -5,2 +5,3 @@
+ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/emulation.rs"));
++include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/await.rs"));
+
+@@ -139,5 +140,5 @@
+
+-    fn evaluate(&mut self, params: Option<&[u8]>) -> Result<String> {
++    fn evaluate(&mut self, params: Option<&[u8]>) -> Result<Dispatch> {
+         use FieldKind::{Bool, Double, Int, Object, String as Text, Utf16};
+-        let [source, id, unique, command_line, gesture, side_effect, timeout, repl, options, by_value] = fields(params, [
++        let [source, id, unique, command_line, gesture, side_effect, timeout, repl, options, by_value, await_promise] = fields(params, [
+             required("expression", Utf16), optional("contextId", Int), optional("uniqueContextId", Text),
+@@ -145,3 +146,3 @@
+             optional("timeout", Double), optional("replMode", Bool), optional("serializationOptions", Object),
+-            optional("returnByValue", Bool),
++            optional("returnByValue", Bool), optional("awaitPromise", Bool),
+         ])?;
+@@ -167,3 +168,16 @@
+         let by_value = matches!(by_value, Some(FieldValue::Bool(true)));
+-        match self.page.evaluate(&source, by_value)? {
++        let awaited = matches!(await_promise, Some(FieldValue::Bool(true)));
++        if awaited && self.evaluations.len() >= 16 {
++            return Err(Error::Unavailable("Too many pending evaluations".into()));
++        }
++        match self.page.evaluate(&source, by_value, awaited)? {
++            Evaluation::Pending(evaluation) => Ok(Dispatch::Await { evaluation, by_value }),
++            value => self.evaluation_result(value, by_value, awaited).map(Dispatch::Ready),
++        }
++    }
++
++    fn evaluation_result(&mut self, value: Evaluation, by_value: bool, awaited: bool) -> Result<String> {
++        match value {
++            Evaluation::Pending(_) => Err(Error::Unavailable("Evaluation did not settle".into())),
++            Evaluation::ByValue(_) if !by_value => Err(Error::Unavailable("Remote object handles unavailable".into())),
+             Evaluation::ByValue(value) => {
+@@ -182,2 +196,3 @@
+                     .ok_or_else(|| Error::Unavailable("Exception ID limit reached".into()))?;
++                let text = if awaited && value.is_some() { "Uncaught (in promise)" } else { "Uncaught" };
+                 let (object, exception) = match value {
+@@ -191,3 +206,3 @@
+                 Ok(format!(
+-                    r#"{{"result":{object},"exceptionDetails":{{"exceptionId":{},"text":"Uncaught","lineNumber":0,"columnNumber":0,"executionContextId":{}{exception}}}}}"#,
++                    r#"{{"result":{object},"exceptionDetails":{{"exceptionId":{},"text":"{text}","lineNumber":0,"columnNumber":0,"executionContextId":{}{exception}}}}}"#,
+                     self.exception_id, self.context,
+@@ -305,3 +320,3 @@
+
+-    fn handle(&mut self, events: &EventPublisher, request: &RendererCommand, poll_requests: &mut bool) -> Result<String> {
++    fn handle(&mut self, events: &EventPublisher, request: &RendererCommand, poll_requests: &mut bool) -> Result<Dispatch> {
+         if let Some(change) = request.user_agent_override() {
+@@ -309,3 +324,3 @@
+             self.sync_identity(events, Some(request))?;
+-            return Ok("{}".into());
++            return Ok(Dispatch::Ready("{}".into()));
+         }
+@@ -316,3 +331,3 @@
+                 self.page.execute(&script.source)?;
+-                return Ok(format!(r#"{{"identifier":"{}"}}"#, script.identifier));
++                return Ok(Dispatch::Ready(format!(r#"{{"identifier":"{}"}}"#, script.identifier)));
+             }
+@@ -325,3 +340,3 @@
+             self.emulate(request.client(), change)?;
+-            return Ok("{}".into());
++            return Ok(Dispatch::Ready("{}".into()));
+         }
+@@ -356,18 +371,25 @@
+                 let crate::browser::HeapUsage { used, allocated } = self.page.heap_usage()?;
+-                return Ok(format!(r#"{{"usedSize":{used},"totalSize":{allocated},"embedderHeapUsedSize":0,"backingStorageSize":0}}"#));
++                return Ok(Dispatch::Ready(format!(r#"{{"usedSize":{used},"totalSize":{allocated},"embedderHeapUsedSize":0,"backingStorageSize":0}}"#)));
+             }
+             "HeapProfiler.collectGarbage" | "Memory.forciblyPurgeJavaScriptMemory" => self.page.collect_garbage()?,
+-            "Page.getFrameTree" => return Ok(format!(r#"{{"frameTree":{{"frame":{}}}}}"#, self.frame_info())),
+-            "Page.getLayoutMetrics" => return self.layout_metrics(),
+-            "Page.captureScreenshot" => return self.screenshot(params),
+-            name => return self.dom_command(&request.client(), name, params),
++            "Page.getFrameTree" => return Ok(Dispatch::Ready(format!(r#"{{"frameTree":{{"frame":{}}}}}"#, self.frame_info()))),
++            "Page.getLayoutMetrics" => return self.layout_metrics().map(Dispatch::Ready),
++            "Page.captureScreenshot" => return self.screenshot(params).map(Dispatch::Ready),
++            name => return self.dom_command(&request.client(), name, params).map(Dispatch::Ready),
+         }
+-        Ok("{}".into())
++        Ok(Dispatch::Ready("{}".into()))
+     }
+
+-    pub(super) fn inspect(&mut self, request: RendererCommand, events: &EventPublisher) -> std::io::Result<()> {
++    pub(super) fn inspect(&mut self, mut request: RendererCommand, events: &EventPublisher) -> std::io::Result<()> {
+         if !request.client().is_active() { return Ok(()); }
+         let mut poll_requests = false;
+-        let id = request.id;
+-        let result = self.handle(events, &request, &mut poll_requests);
++        let result = match self.handle(events, &request, &mut poll_requests) {
++            Ok(Dispatch::Await { evaluation, by_value }) => {
++                if let RendererRequest::Protocol { message, .. } = &mut request.request { *message = Vec::new(); }
++                self.evaluations.push(Awaited { evaluation, by_value, command: request });
++                return self.poll_requests(events);
++            }
++            Ok(Dispatch::Ready(value)) => Ok(value),
++            Err(error) => Err(error),
++        };
+         let follow_up = if poll_requests { self.poll_requests(events) } else { Ok(()) };
+@@ -378,10 +400,3 @@
+         };
+-        match result {
+-            Ok(value) => request.respond(format!(r#"{{"id":{id},"result":{value}}}"#).as_bytes()),
+-            Err(error) => {
+-                let (code, text) = error.message();
+-                let reply = format!(r#"{{"id":{id},"error":{{"code":{code},"message":{}}}}}"#, quote(&text));
+-                request.reject(reply.as_bytes());
+-            }
+-        }
++        Self::finish_command(request, result);
+         follow_up
