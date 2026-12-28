@@ -1370,6 +1370,16 @@ a stable name across installs. It conveys no authority.
 suite at `7e3cbdc`. The browser and its isolated script must agree
 on `iollcidiekkhoepdpmghaihbjccfkhla`, as on Hydrogen r2.
 
+### Tab discovery for extension actions
+
+Chromium's extension commands take a tab target ID. A page session
+has a different ID. Use a `Target.getTargets` or discovery filter
+of `[{"type":"tab"}]` to select tabs. Without explicit or inherited
+tab discovery the ordinary list keeps its page view. An empty
+filter matches nothing. `--case tab-targets` checks distinct IDs,
+filtered creation and change events, navigation and tab destruction
+against Hydrogen r2. The direct adapter exposes pages only.
+
 ### Live objects in the main world
 
 [`Runtime.evaluate` and `Runtime.callFunctionOn`](handles.rs) can
@@ -2250,8 +2260,8 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,310,864 byte static PIE,
-SHA-256 `468af3fb2be92465339103b62fd45a52c3a8495e10c35eb7ef97f33ea7ff1efd`.
+On 2026-12-28 the browser linked a 166,321,536 byte static PIE,
+SHA-256 `5fb1be84ba8bb0e299b3987dd06d66004d2a43653d106e9fa835db731c494733`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/bc8a9c0d8f92c13766a714874c1f78adfb6e126b/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
@@ -2259,7 +2269,7 @@ Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 65 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 66 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2269,10 +2279,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 102,028 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,433,536 bytes charged and the whole trial at
-  161,304,576. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,929,152 renderer bytes.
+  page used 102,056 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,667,008 bytes charged and the whole trial at
+  160,423,936. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 124,469,248 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2291,7 +2301,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,640 KiB under
+  page or network worker. Network virtual size was 134,652 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

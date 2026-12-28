@@ -67,6 +67,7 @@ class Case(StrEnum):
     CHILD_BUDGET = 'child-budget'
     CHILD_NETWORK = 'child-network'
     HANDLE_BUDGET = 'handle-budget'
+    TAB_TARGETS = 'tab-targets'
     ISOLATED_WORLD = 'isolated-world'
     OBJECT_HANDLES = 'object-handles'
     EXTENSION_KEY = 'extension-key'
@@ -1207,6 +1208,59 @@ def handle_budget(client: capture.Cdp) -> None:
             raise ValueError('unrelated session detached')
         if keep(page) in ids:
             raise ValueError('reused detached session identifier')
+
+
+def tab_targets(client: capture.Cdp) -> None:
+    tabs = [{'type': 'tab'}]
+    pages = [{'type': 'page'}]
+
+    def items(**fields: object) -> list[dict[str, object]]:
+        return client.send('Target.getTargets', fields)['targetInfos']
+
+    def tab_for(url: str) -> dict[str, object]:
+        result = items()
+        matches = [t for t in result if t['url'] == url]
+        if any(t['type'] != 'tab' for t in result) or len(matches) != 1:
+            raise ValueError(f'expected one matching tab in the filtered list: {result!r}')
+        return matches[0]
+
+    html = b'<!doctype html><title>Checkout</title><link rel=icon href=data:,>'
+    with application('', assets={'/menu': ('text/html', html), '/menu?next': ('text/html', html)}) as (url, requests, _, _):
+        with capture.visit(client, url) as page:
+            if items(filter=[]) or any(item['type'] == 'tab' for item in items()):
+                raise ValueError('default or empty target filter exposed tabs')
+            target = client.send('Target.getTargetInfo', session=page)['targetInfo']
+            selected = items(filter=tabs)
+            client.events.clear()
+            client.send('Target.setDiscoverTargets', {'discover': True, 'filter': tabs})
+            tab = tab_for(url)
+            tab_id = tab['targetId']
+            if (tab not in selected or tab_id == target['targetId'] or tab['title'] != 'Checkout'
+                    or tab['browserContextId'] != target['browserContextId'] or tab['attached']
+                    or tab['embedderData'] != {'tabActive': True, 'tabPinned': False, 'tabStripIndex': 1}):
+                raise ValueError(f'incorrect tab metadata: {tab!r}')
+            observed = [e['params']['targetInfo'] for e in client.events if e.get('method') == 'Target.targetCreated']
+            if tab not in observed or client.send('Target.getTargetInfo', {'targetId': tab_id})['targetInfo'] != tab:
+                raise ValueError('target query and discovery events disagree')
+            if (target not in items(filter=pages) or items(filter=[{'type': 'tab', 'exclude': True}, *tabs])
+                    or tab_for(url) != tab):
+                raise ValueError('explicit filter changed the browser discovery subscription')
+            client.send('Page.enable', session=page)
+            client.events.clear()
+            client.send('Page.navigate', {'url': url + '?next'}, session=page)
+            client.wait_event('Page.loadEventFired', session=page, timeout=6)
+            if tab_for(url + '?next')['targetId'] != tab_id:
+                raise ValueError('replaced the tab identity at navigation')
+        if any(item['targetId'] == tab_id for item in items()):
+            raise ValueError('closed tab still listed')
+        destroyed = client.wait_event('Target.targetDestroyed', timeout=6)
+        if destroyed['targetId'] != tab_id:
+            raise ValueError(f'unexpected destruction event: {destroyed!r}')
+        client.send('Target.setDiscoverTargets', {'discover': False})
+        if any(item['type'] == 'tab' for item in items()):
+            raise ValueError('tab subscription survived cancellation')
+        expect_paths(requests, '/menu', '/menu?next')
+        print('distinct tab ID, filtered discovery, navigation and destruction', flush=True)
 
 
 def isolated_world(client: capture.Cdp) -> None:
@@ -3872,6 +3926,7 @@ def connected(browser: Path, profile: Path | None = None, *, extensions: tuple[P
 
 
 CONTROL_CASES = {
+    Case.TAB_TARGETS: tab_targets,
     Case.ISOLATED_WORLD: isolated_world,
     Case.EXTENSION_KEY: lambda client: extension_key(client),
     Case.EXTENSION_INSTALL: lambda client: extension_install(client),

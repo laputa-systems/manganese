@@ -1,0 +1,349 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -117,4 +117,10 @@
+ pub(crate) struct DiscoveryFilter(pub Vec<(Option<String>, bool)>);
+
++impl Default for DiscoveryFilter {
++    fn default() -> Self {
++        Self(vec![(Some("browser".into()), true), (Some("tab".into()), true), (None, false)])
++    }
++}
++
+ impl DiscoveryFilter {
+     pub(crate) fn matches(&self, target: &Target) -> bool {
+@@ -135,4 +141,19 @@
+
+ impl DiscoverySubscription {
++    fn tab(&mut self, method: &str, info: &TabInfo<'_>, context: &str) {
++        if self.filter.allows("tab") && let Some(sink) = self.sink.upgrade() {
++            let publish = if method == "Target.targetCreated" {
++                self.known.insert(info.id.to_owned())
++            } else {
++                self.known.contains(info.id)
++            };
++            if publish {
++                let data = crate::cdp::tab_info(info, context);
++                let event = format!(r#"{{"method":"{method}","params":{{"targetInfo":{data}}}}}"#);
++                sink.push(event.as_bytes());
++            }
++        }
++    }
++
+     fn worker_created(&mut self, worker: &crate::handler::worker::Target, context: &str) {
+         if self.filter.allows(worker.worker.kind()) && self.known.insert(worker.id.clone())
+@@ -143,4 +164,21 @@
+ }
+
++pub(crate) struct TabInfo<'a> {
++    pub id: &'a str,
++    pub page: &'a Target,
++    pub index: usize,
++    pub active: bool,
++}
++
++impl<'a> TabInfo<'a> {
++    pub(crate) fn new(page: &'a Target, targets: &[Target]) -> Option<Self> {
++        let id = page.tab_id.as_deref()?;
++        let window = targets.iter().filter(|t| t.window_id == page.window_id && t.tab_id.is_some());
++        let index = window.clone().position(|t| t.id == page.id)?;
++        let active = window.max_by_key(|t| t.activity)?.id == page.id;
++        Some(Self { id, page, index, active })
++    }
++}
++
+ /// Where the endpoint gets the random identifiers a browser generates: its UUID, its default
+ /// browser context and the targets it creates.
+@@ -170,4 +208,5 @@
+     pub id: String,
+     pub kind: TargetKind,
++    tab_id: Option<String>,
+     pub title: String,
+     pub url: String,
+@@ -196,5 +235,6 @@
+         let (close, closed) = smol::channel::bounded(1);
+         let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
+-        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, window_id: 1, session_namespace: RandomIds.browser_id().replace('-', "_"), history: NavigationHistory::new(url), close, closed,
++        let tab_id = (kind == TargetKind::Page).then(|| RandomIds.target_id());
++        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, tab_id, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, window_id: 1, session_namespace: RandomIds.browser_id().replace('-', "_"), history: NavigationHistory::new(url), close, closed,
+             attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
+     }
+@@ -271,4 +311,13 @@
+     }
+
++    pub(crate) fn discovery_filter(&self, sink: &Arc<SessionSink>) -> Option<&DiscoveryFilter> {
++        self.discovery.iter().find(|entry| entry.sink.ptr_eq(&Arc::downgrade(sink))).map(|entry| &entry.filter)
++    }
++
++    pub(crate) fn tab(&self, id: &str) -> Option<TabInfo<'_>> {
++        let page = self.targets.iter().find(|page| page.tab_id.as_deref() == Some(id))?;
++        TabInfo::new(page, &self.targets)
++    }
++
+     pub(crate) fn set_discovery(&mut self, sink: &Arc<SessionSink>, filter: Option<DiscoveryFilter>) {
+         self.discovery.retain(|entry| entry.sink.strong_count() > 0);
+@@ -288,4 +337,7 @@
+         targets.sort_by_key(|target| target.kind == TargetKind::Page);
+         for target in targets {
++            if entry.filter.allows("tab") && let Some(tab) = TabInfo::new(target, &self.targets) {
++                entry.tab("Target.targetCreated", &tab, &self.context_id);
++            }
+             if entry.filter.matches(target) && entry.known.insert(target.id.clone()) {
+                 sink.push(discovery_target_event("Target.targetCreated", target, &self.context_id).as_bytes());
+@@ -310,4 +362,7 @@
+         self.discovery.retain(|entry| entry.sink.strong_count() > 0);
+         for entry in &mut self.discovery {
++            if entry.filter.allows("tab") && let Some(tab) = TabInfo::new(target, &self.targets) {
++                entry.tab("Target.targetCreated", &tab, &self.context_id);
++            }
+             if entry.filter.matches(target) && entry.known.insert(target.id.clone())
+                 && let Some(sink) = entry.sink.upgrade() {
+@@ -320,5 +375,8 @@
+         let Some(target) = self.targets.iter().find(|target| target.id == id) else { return; };
+         self.discovery.retain(|entry| entry.sink.strong_count() > 0);
+-        for entry in &self.discovery {
++        for entry in &mut self.discovery {
++            if entry.filter.allows("tab") && let Some(tab) = TabInfo::new(target, &self.targets) {
++                entry.tab("Target.targetInfoChanged", &tab, &self.context_id);
++            }
+             if entry.known.contains(id) && entry.filter.matches(target) && let Some(sink) = entry.sink.upgrade() {
+                 sink.push(discovery_target_event("Target.targetInfoChanged", target, &self.context_id).as_bytes());
+@@ -463,4 +521,7 @@
+             target.close.close();
+         }
++        if let Some(tab_id) = self.get(id).and_then(|page| page.tab_id.clone()) {
++            self.publish_destroyed(&tab_id);
++        }
+         let before = self.targets.len();
+         self.targets.retain(|target| target.id != id);
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -770,8 +770,9 @@
+     /// Answers one DevTools message for `session`; the connection applies an enabled `Network` domain.
+     pub fn handle_message(&self, session: &Session, message: &[u8]) -> Answer {
+-        self.handle_scoped_message(session, message, false)
++        self.handle_scoped_message(session, message, false, None)
+     }
+
+-    pub(crate) fn handle_scoped_message(&self, session: &Session, message: &[u8], attached: bool) -> Answer {
++    pub(crate) fn handle_scoped_message(&self, session: &Session, message: &[u8], attached: bool,
++                                        root: Option<&Arc<SessionSink>>) -> Answer {
+         let mut registry = self.registry();
+         if let Session::Page(id) = session
+@@ -784,5 +785,5 @@
+         let count = registry.targets().len();
+         let current_target = match session { Session::Page(id) => Some(id.as_str()), Session::Browser => None };
+-        let mut answer = crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, attached, current_target);
++        let mut answer = crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, attached, current_target, root);
+         let created = registry.targets().get(count).cloned();
+         let created = created.filter(|target| {
+--- a/crates/devtools-endpoint/src/connection.rs
++++ b/crates/devtools-endpoint/src/connection.rs
+@@ -374,5 +374,5 @@
+                                 .or_else(|| handler.handle_navigation(&page, &attachment.sink, &message))
+                                 .or_else(|| handler.handle_session_control(&page, &attachment.sink, &message))
+-                                .unwrap_or_else(|| handler.handle_scoped_message(&page, &message, true));
++                                .unwrap_or_else(|| handler.handle_scoped_message(&page, &message, true, None));
+                             if answer.enabled_network { attachment.sink.enable_network(); }
+                             if !answer.reply.is_empty() { reply = crate::cdp::scoped(&answer.reply, &session_id); }
+@@ -385,5 +385,5 @@
+                         let answer = handler.handle_cookie_query(session, root, &message).or_else(|| handler.handle_local_storage(session, root, &message)).or_else(|| handler.handle_navigation(session, root, &message))
+                             .or_else(|| handler.handle_session_control(session, root, &message))
+-                            .unwrap_or_else(|| handler.handle_message(session, &message));
++                            .unwrap_or_else(|| handler.handle_scoped_message(session, &message, false, Some(root)));
+                         if answer.enabled_network { root.enable_network(); }
+                         reply = answer.reply;
+--- a/crates/devtools-endpoint/src/cdp.rs
++++ b/crates/devtools-endpoint/src/cdp.rs
+@@ -12,5 +12,6 @@
+ use crate::registry::Registry;
+ use crate::registry::Target;
+-use crate::registry::DiscoveryFilter;
++use crate::registry::{DiscoveryFilter, TabInfo};
++use crate::handler::SessionSink;
+ use crate::cbor::{Token, Tokenizer};
+ use url_parser::Url;
+@@ -812,14 +813,25 @@
+
+ pub(crate) fn target_info(target: &Target, context_id: &str) -> String {
++    describe_target(target, context_id, None)
++}
++
++pub(crate) fn tab_info(tab: &TabInfo<'_>, context_id: &str) -> String {
++    describe_target(tab.page, context_id, Some(tab))
++}
++
++fn describe_target(target: &Target, context_id: &str, tab: Option<&TabInfo<'_>>) -> String {
+     let mut out = String::from("{\"targetId\":");
+-    protocol_string(&target.id, &mut out);
++    protocol_string(tab.map_or(target.id.as_str(), |t| t.id), &mut out);
+     out.push_str(",\"type\":");
+-    protocol_string(target.kind.as_str(), &mut out);
++    protocol_string(if tab.is_some() { "tab" } else { target.kind.as_str() }, &mut out);
+     out.push_str(",\"title\":");
+     protocol_string(&target.title, &mut out);
+     out.push_str(",\"url\":");
+     protocol_string(&target.url, &mut out);
+-    out.push_str(if target.is_attached() { ",\"attached\":true,\"canAccessOpener\":false,\"browserContextId\":" } else { ",\"attached\":false,\"canAccessOpener\":false,\"browserContextId\":" });
++    out.push_str(if tab.is_none() && target.is_attached() { ",\"attached\":true,\"canAccessOpener\":false,\"browserContextId\":" } else { ",\"attached\":false,\"canAccessOpener\":false,\"browserContextId\":" });
+     protocol_string(context_id, &mut out);
++    if let Some(tab) = tab {
++        out.push_str(&format!(r#","embedderData":{{"tabActive":{},"tabPinned":false,"tabStripIndex":{}}}"#, tab.active, tab.index));
++    }
+     out.push('}');
+     out
+@@ -844,5 +856,6 @@
+ }
+
+-fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut Registry, identity: &Identity, current_target: Option<&str>) -> (Reply, bool) {
++fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut Registry, identity: &Identity, current_target: Option<&str>,
++               root: Option<&Arc<SessionSink>>) -> (Reply, bool) {
+     let reply = match method {
+         "Page.bringToFront" if current_target.is_some() => with_params(call_id, params, &[], |_| {
+@@ -910,7 +923,16 @@
+             Reply { call_id: Some(call_id), body: Ok(out) }
+         }
+-        "Target.getTargets" => with_params(call_id, params, &[], |_| {
+-            let mut infos: Vec<String> = registry.targets().iter().map(|target| target_info(target, registry.context_id())).collect();
+-            infos.extend(registry.workers.iter().map(|worker| worker.info(registry.context_id())));
++        "Target.getTargets" => with_params(call_id, params, &[Field { name: "filter", kind: FieldKind::Array, optional: true }], |values| {
++            let explicit = target_filter(values[0].as_ref()).map_err(|()| (INVALID_PARAMS, "Invalid filter".to_owned()))?;
++            let default = DiscoveryFilter::default();
++            let filter = explicit.as_ref().or_else(|| root.and_then(|sink| registry.discovery_filter(sink))).unwrap_or(&default);
++            let mut infos = Vec::new();
++            for page in registry.targets() {
++                if filter.matches(page) { infos.push(target_info(page, registry.context_id())); }
++                if filter.allows("tab") && let Some(tab) = TabInfo::new(page, registry.targets()) {
++                    infos.push(tab_info(&tab, registry.context_id()));
++                }
++            }
++            infos.extend(registry.workers.iter().filter(|w| filter.allows(w.worker.kind())).map(|w| w.info(registry.context_id())));
+             Ok(format!("{{\"targetInfos\":[{}]}}", infos.join(",")))
+         }),
+@@ -932,8 +954,14 @@
+         "Target.getTargetInfo" => with_params(call_id, params, &[Field { name: "targetId", kind: FieldKind::String, optional: true }], |values| {
+             match string_field(values, 0).or(current_target) {
+-                Some(id) => match registry.get(id) {
+-                    Some(target) => Ok(format!("{{\"targetInfo\":{}}}", target_info(target, registry.context_id()))),
+-                    None => Err((INVALID_PARAMS, TARGET_NOT_FOUND.to_owned())),
+-                },
++                Some(id) => {
++                    let info = if let Some(target) = registry.get(id) {
++                        target_info(target, registry.context_id())
++                    } else if let Some(tab) = registry.tab(id) {
++                        tab_info(&tab, registry.context_id())
++                    } else {
++                        return Err((INVALID_PARAMS, TARGET_NOT_FOUND.to_owned()));
++                    };
++                    Ok(format!(r#"{{"targetInfo":{info}}}"#))
++                }
+                 None => {
+                     let mut out = String::from("{\"targetInfo\":{\"targetId\":");
+@@ -964,8 +992,9 @@
+ /// Answers one DevTools message the way Chromium's browser endpoint does.
+ pub fn handle_message(message: &[u8], registry: &mut Registry, identity: &Identity) -> Answer {
+-    handle_scoped_message(message, registry, identity, false, None)
++    handle_scoped_message(message, registry, identity, false, None, None)
+ }
+
+-pub(crate) fn handle_scoped_message(message: &[u8], registry: &mut Registry, identity: &Identity, attached: bool, current_target: Option<&str>) -> Answer {
++pub(crate) fn handle_scoped_message(message: &[u8], registry: &mut Registry, identity: &Identity, attached: bool, current_target: Option<&str>,
++                                   root: Option<&Arc<SessionSink>>) -> Answer {
+     let answer = |reply: Reply| Answer { reply: reply.serialize(), enabled_network: false };
+     let cbor = match to_cbor(message) {
+@@ -988,5 +1017,5 @@
+     }
+     let method = String::from_utf8_lossy(dispatchable.method()).into_owned();
+-    let (reply, enabled_network) = run_command(call_id, &method, dispatchable.params(), registry, identity, current_target);
++    let (reply, enabled_network) = run_command(call_id, &method, dispatchable.params(), registry, identity, current_target, root);
+     Answer { reply: reply.serialize(), enabled_network }
+ }
+@@ -998,4 +1027,23 @@
+ }
+
++fn target_filter(field: Option<&FieldValue>) -> Result<Option<DiscoveryFilter>, ()> {
++    let Some(FieldValue::Array(bytes)) = field else { return Ok(None); };
++    let mut filter = Vec::new();
++    let mut tokenizer = Tokenizer::new(bytes);
++    tokenizer.enter_envelope();
++    tokenizer.next();
++    while tokenizer.token() != Token::Stop {
++        if tokenizer.token() != Token::Envelope { return Err(()); }
++        let fields = [
++            Field { name: "type", kind: FieldKind::String, optional: true },
++            Field { name: "exclude", kind: FieldKind::Bool, optional: true },
++        ];
++        let entry = deserialize_params(Some(tokenizer.envelope()), &fields).map_err(|_| ())?;
++        filter.push((string_field(&entry, 0).map(str::to_owned), entry[1] == Some(FieldValue::Bool(true))));
++        tokenizer.next();
++    }
++    Ok(Some(DiscoveryFilter(filter)))
++}
++
+ pub(crate) fn discovery_request(message: &[u8]) -> Option<Result<(i32, Option<DiscoveryFilter>), Vec<u8>>> {
+     let cbor = to_cbor(message).ok()?;
+@@ -1014,25 +1062,6 @@
+         return Some(if values[1].is_some() { Err(Reply::error(Some(id), INVALID_PARAMS, "Filter should not be present with `discover` is off").serialize()) } else { Ok((id, None)) });
+     }
+-    let mut filter = Vec::new();
+-    if let Some(FieldValue::Array(bytes)) = &values[1] {
+-        let mut tokenizer = Tokenizer::new(bytes);
+-        tokenizer.enter_envelope();
+-        tokenizer.next();
+-        while tokenizer.token() != Token::Stop {
+-            if tokenizer.token() != Token::Envelope { return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid parameters").serialize())); }
+-            let fields = [
+-                Field { name: "type", kind: FieldKind::String, optional: true },
+-                Field { name: "exclude", kind: FieldKind::Bool, optional: true },
+-            ];
+-            let Ok(entry) = deserialize_params(Some(tokenizer.envelope()), &fields) else {
+-                return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid parameters").serialize()));
+-            };
+-            filter.push((string_field(&entry, 0).map(str::to_owned), entry[1] == Some(FieldValue::Bool(true))));
+-            tokenizer.next();
+-        }
+-    } else {
+-        filter = vec![(Some("browser".into()), true), (Some("tab".into()), true), (None, false)];
+-    }
+-    Some(Ok((id, Some(DiscoveryFilter(filter)))))
++    Some(target_filter(values[1].as_ref()).map(|filter| (id, Some(filter.unwrap_or_default())))
++        .map_err(|()| Reply::error(Some(id), INVALID_PARAMS, "Invalid parameters").serialize()))
+ }
+
+@@ -1081,26 +1110,9 @@
+         }
+     }
+-    let mut filter = Vec::new();
+-    if let Some(FieldValue::Array(bytes)) = &values[3] {
+-        let mut tokenizer = Tokenizer::new(bytes);
+-        tokenizer.enter_envelope();
+-        tokenizer.next();
+-        while tokenizer.token() != Token::Stop {
+-            if tokenizer.token() != Token::Envelope { return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid parameters").serialize())); }
+-            let fields = [
+-                Field { name: "type", kind: FieldKind::String, optional: true },
+-                Field { name: "exclude", kind: FieldKind::Bool, optional: true },
+-            ];
+-            let Ok(entry) = deserialize_params(Some(tokenizer.envelope()), &fields) else {
+-                return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid parameters").serialize()));
+-            };
+-            filter.push((string_field(&entry, 0).map(str::to_owned), entry[1] == Some(FieldValue::Bool(true))));
+-            tokenizer.next();
+-        }
+-    } else {
+-        filter = vec![(Some("browser".into()), true), (Some("tab".into()), true), (None, false)];
+-    }
++    let Ok(filter) = target_filter(values[3].as_ref()) else {
++        return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid parameters").serialize()));
++    };
+     Some(Ok(AutoAttachRequest { id, wait: values[1] == Some(FieldValue::Bool(true)), enabled: values[0] == Some(FieldValue::Bool(true)),
+-        flattened: values[2] == Some(FieldValue::Bool(true)), filter: DiscoveryFilter(filter) }))
++        flattened: values[2] == Some(FieldValue::Bool(true)), filter: filter.unwrap_or_default() }))
+ }
+
+@@ -1306,5 +1318,5 @@
+     fn window_lookup_defaults_to_attached_target_and_reports_chromium_errors() {
+         let mut registry = registry();
+-        let attached = handle_scoped_message(br#"{"id":1,"method":"Browser.getWindowForTarget"}"#, &mut registry, &identity(), true, Some("T1"));
++        let attached = handle_scoped_message(br#"{"id":1,"method":"Browser.getWindowForTarget"}"#, &mut registry, &identity(), true, Some("T1"), None);
+         assert!(String::from_utf8(attached.reply).unwrap().contains(r#""windowId":1"#));
+         let unscoped = handle_message(br#"{"id":1,"method":"Browser.getWindowForTarget"}"#, &mut registry, &identity());
