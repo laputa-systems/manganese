@@ -25,7 +25,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/await.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/fragment.patch"
 set --
 mkdir -p "$wpt_stage/crates/manganese/src/network"
-for file in network.rs network/navigation.rs network/wire.rs network/h2.rs network/transport.rs network/session.rs network/cache.rs resources.rs packet.rs; do
+for file in network.rs network/navigation.rs network/wire.rs network/h2.rs network/transport.rs network/session.rs network/cache.rs resources.rs packet.rs storage.rs; do
     path="crates/manganese/src/$file"
     cp "$path" "$wpt_stage/$path"
     set -- "$@" --ro-bind "$wpt_stage/$path" "$PWD/$path"
@@ -55,6 +55,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/unpacked.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/tab-targets.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/extension-documents.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/popup.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/settings.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \

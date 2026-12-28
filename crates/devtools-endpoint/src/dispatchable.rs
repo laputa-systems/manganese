@@ -196,6 +196,27 @@ fn deserialize_fields(tokenizer: &mut Tokenizer<'_>, fields: &[Field], path: &mu
     Ok(values)
 }
 
+/// Read one member of a CBOR map and advance to its next field or stop
+/// token. Preserve UTF-16 names and return values as standalone JSON.
+pub fn read_json_member(tokens: &mut Tokenizer<'_>) -> Result<(Vec<u16>, String), Status> {
+    let key = match tokens.token() {
+        Token::String8 => std::str::from_utf8(tokens.string8()).map_err(|_| tokens.status(Error::JsonInvalidString))?
+            .encode_utf16().collect(),
+        Token::String16 => tokens.string16_units(),
+        _ => return Err(tokens.status(Error::CborInvalidMapKey)),
+    };
+    tokens.next();
+    let value = read_json_value(tokens)?;
+    tokens.next();
+    Ok((key, value))
+}
+
+fn read_json_value(tokens: &mut Tokenizer<'_>) -> Result<String, Status> {
+    let mut value = String::new();
+    json_value(tokens, &mut value, 0)?;
+    Ok(value)
+}
+
 fn json_value(tokens: &mut Tokenizer<'_>, out: &mut String, depth: u8) -> Result<(), Status> {
     if depth > 64 { return Err(tokens.status(Error::JsonStackLimitExceeded)); }
     enter(tokens);
@@ -242,11 +263,7 @@ fn deserialize_field(tokenizer: &mut Tokenizer<'_>, kind: FieldKind, path: &mut 
 {
     let bad = |tokenizer: &Tokenizer<'_>, error| Err(failure(path, tokenizer.status(error)));
     Ok(match (kind, tokenizer.token()) {
-        (FieldKind::Json, _) => {
-            let mut value = String::new();
-            json_value(tokenizer, &mut value, 0).map_err(|error| failure(path, error))?;
-            FieldValue::Json(value)
-        }
+        (FieldKind::Json, _) => FieldValue::Json(read_json_value(tokenizer).map_err(|error| failure(path, error))?),
         (FieldKind::String, Token::String8) => FieldValue::String(String::from_utf8_lossy(tokenizer.string8()).into_owned()),
         (FieldKind::String, Token::String16) => FieldValue::String(tokenizer.string16()),
         (FieldKind::Utf16, Token::String8) => FieldValue::Utf16(String::from_utf8_lossy(tokenizer.string8()).encode_utf16().collect()),
@@ -309,6 +326,19 @@ mod tests {
             Ok(parsed) => Ok((parsed.call_id(), parsed.method().to_vec())),
             Err((id, status)) => Err((id, status.error.message().to_owned())),
         }
+    }
+
+    #[test]
+    fn json_members_keep_lone_surrogates_and_nested_maps() {
+        let input = to_cbor(br#"{"\ud800":[{},1],"name":null}"#).unwrap();
+        let mut tokens = Tokenizer::new(&input);
+        tokens.enter_envelope();
+        assert_eq!(tokens.token(), Token::MapStart);
+        tokens.next();
+        assert_eq!(read_json_member(&mut tokens).unwrap(), (vec![0xd800], "[{},1]".into()));
+        assert_eq!(read_json_member(&mut tokens).unwrap(), ("name".encode_utf16().collect(), "null".into()));
+        assert_eq!(tokens.token(), Token::Stop);
+        assert!(read_json_member(&mut tokens).is_err());
     }
 
     #[test]

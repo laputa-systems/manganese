@@ -145,7 +145,12 @@ impl Storage {
         Ok(area)
     }
 
-    pub fn page(&mut self, origin: &str, request: StorageRequest, mut text: Vec<u16>) -> Result<PageReply, StorageResult> {
+    pub fn page(&mut self, origin: &str, request: StorageRequest, text: Vec<u16>) -> Result<PageReply, StorageResult> {
+        let key = StorageKey::first_party_origin(origin).map_err(|_| StorageResult::Denied)?;
+        self.page_in(key, request, text)
+    }
+
+    pub(crate) fn page_in(&mut self, key: StorageKey, request: StorageRequest, mut text: Vec<u16>) -> Result<PageReply, StorageResult> {
         let mutation = match request {
             StorageRequest::Set { key_bytes, .. } => {
                 let split = key_bytes as usize / 2;
@@ -155,28 +160,28 @@ impl Storage {
             }
             StorageRequest::Remove { .. } => Operation::Remove { name: text },
             StorageRequest::Clear => Operation::Clear,
-            StorageRequest::Key { index } => return self.with_area(origin, |_, _, area| {
+            StorageRequest::Key { index } => return self.with_area(key, |_, _, area| {
                 Ok(PageReply::Text(area.order.keys().nth(index as usize).map(|k| k.0.clone())))
             }).map_err(storage_failure),
-            StorageRequest::Get { .. } => return self.with_area(origin, |_, _, area| {
+            StorageRequest::Get { .. } => return self.with_area(key, |_, _, area| {
                 Ok(PageReply::Text(area.values.get(&DomString(text)).map(|v| v.0.clone())))
             }).map_err(storage_failure),
-            StorageRequest::Length => return self.with_area(origin, |_, _, area| {
+            StorageRequest::Length => return self.with_area(key, |_, _, area| {
                 Ok(PageReply::Length(area.values.len() as u32))
             }).map_err(storage_failure),
         };
-        match self.execute(origin, &mutation).map_err(storage_failure)? {
+        match self.with_area(key, |storage, key, area| storage.apply(key, area, &mutation)).map_err(storage_failure)? {
             Outcome::Mutation(event) => Ok(PageReply::Done(event)),
             Outcome::Items(_) => Err(StorageResult::Internal),
         }
     }
 
     fn execute(&mut self, origin: &str, operation: &Operation) -> Result<Outcome, Error> {
-        self.with_area(origin, |storage, key, area| storage.apply(key, area, operation))
+        let key = StorageKey::first_party_origin(origin).map_err(Error::Database)?;
+        self.with_area(key, |storage, key, area| storage.apply(key, area, operation))
     }
 
-    fn with_area<T>(&mut self, origin: &str, action: impl FnOnce(&mut Self, &StorageKey, &mut Area) -> Result<T, Error>) -> Result<T, Error> {
-        let key = StorageKey::first_party_origin(origin).map_err(Error::Database)?;
+    fn with_area<T>(&mut self, key: StorageKey, action: impl FnOnce(&mut Self, &StorageKey, &mut Area) -> Result<T, Error>) -> Result<T, Error> {
         let mut area = self.load(&key)?;
         let result = action(self, &key, &mut area);
         if !area.values.is_empty() { self.areas.insert(key, area); }
@@ -276,6 +281,26 @@ mod tests {
     use super::*;
 
     const ORIGIN: &str = "https://storage.test";
+
+    #[test]
+    fn extension_areas_are_bound_to_an_installation_and_invisible_to_web_origins() {
+        let id = "a".repeat(32);
+        let directory = "b".repeat(32);
+        assert!(StorageKey::extension_local(&id, &"q".repeat(32)).is_err());
+        assert!(StorageKey::extension_local("", &directory).is_err());
+        let installed = StorageKey::extension_local(&id, &directory).unwrap();
+        let mut storage = Storage::open(None).unwrap();
+        let set = StorageRequest::Set { key_bytes: 2, value_bytes: 2 };
+        let get = StorageRequest::Get { key_bytes: 2 };
+        assert!(matches!(storage.page_in(installed.clone(), set, vec![17, 23]), Ok(PageReply::Done(_))));
+        for other in [StorageKey::extension_local(&id, &id), StorageKey::extension_local(&directory, &directory)] {
+            assert!(matches!(storage.page_in(other.unwrap(), get, vec![17]), Ok(PageReply::Text(None))));
+        }
+        assert!(matches!(storage.page(ORIGIN, get, vec![17]), Ok(PageReply::Text(None))));
+        let private = format!("extension-local:{id}:{directory}");
+        assert!(matches!(storage.page(&private, get, vec![17]), Err(StorageResult::Denied)));
+        assert!(matches!(storage.page_in(installed, get, vec![17]), Ok(PageReply::Text(Some(value))) if value == [23]));
+    }
 
     #[test]
     fn scripts_and_devtools_share_exact_key_and_value_units_within_one_origin() {

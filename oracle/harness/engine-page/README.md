@@ -1415,6 +1415,35 @@ owner relationship until close. A second popup on the same owner
 is refused. Use `--case extension-popup` for the Hydrogen r2 and
 Manganese comparison, including closing the popup with its owner.
 
+### Persistent extension settings
+
+A packaged page can request `storage` and use promise-based
+`chrome.storage.local.get` with a string, list of strings or object
+of defaults. A `set` call writes an object as a single batch.
+The browser derives the storage area from the committed package
+and install location. Its [storage handler](extension-area.rs)
+validates the whole update before publishing or persisting it.
+This path excludes web origins, content script packages and
+extensions without the permission. Read-all, change events, sync
+storage and storage in workers remain open.
+
+Use `--case extension-storage` to compare with Hydrogen r2. It
+checks packaged module imports, data types, defaults, isolation
+and permission denial. The embedded check also fills the quota
+and verifies that the last accepted language value survives.
+
+Run [settings.py](settings.py) on Threadripper with the production
+`dist/extension-suite` directory from extensions `7e3cbdc` as
+`--suite` and a fresh temporary profile. It checks the hashes of
+the original HTML, CSS, options module and its imported chunk.
+Only the manifest is narrowed to exercise the installed options
+page independently. The browser must save `zh-CN`, exit, and show
+that language after a new browser opens the profile. Use
+`--browser "$browser"` with the same delegated limits as the
+journeys. Add `--tinyland "$tools"` for compositor input and
+frame checks. Use `--hydrogen "$hydrogen"` for the reference.
+`--full` copies the complete suite for the Hydrogen control.
+
 ### Live objects in the main world
 
 [`Runtime.evaluate` and `Runtime.callFunctionOn`](handles.rs) can
@@ -1560,7 +1589,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `2f95725e` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `d27a3bbe` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2295,16 +2324,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,351,704 byte static PIE,
-SHA-256 `499458faf8da59607222a2745cb5c479ec0b165ae5dd6124482a80506f948cfc`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2f95725e7b4523ea8f1c18bec17286e0162ece62/tools/libweb-probe)
+On 2026-12-28 the browser linked a 166,499,360 byte static PIE,
+SHA-256 `76832b688a6794bc6e02d12aa6e7a2b043ca2ebad43dce515a7e92c2e080c22a`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/d27a3bbec1f22a43757f1f28c4a1e1bdd934c609/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 68 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 69 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2314,10 +2343,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 100,184 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,617,856 bytes charged and the whole trial at
-  161,550,336. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,781,696 renderer bytes.
+  page used 100,068 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,294,272 bytes charged and the whole trial at
+  161,210,368. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,081,280 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2336,7 +2365,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,676 KiB under
+  page or network worker. Network virtual size was 134,708 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2364,11 +2393,11 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,157,560 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 194,024 bytes. Some of the largest inputs follow.
+contributed 194,424 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,251,977 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,296,797 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,321,721 |
 | OpenSSL crypto | 858 | 3,461,957 |

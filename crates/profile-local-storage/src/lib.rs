@@ -47,7 +47,7 @@ impl From<std::io::Error> for Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// A canonical HTTP or HTTPS first-party origin; partitioned and opaque keys are unsupported.
+/// A canonical HTTP(S) first-party origin or a private browser extension area.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StorageKey(String);
 
@@ -59,6 +59,17 @@ impl StorageKey {
             return Err(Error::InvalidOrigin);
         }
         Ok(Self(serialized))
+    }
+
+    /// A browser-installed extension and the stable ID of its installation
+    /// directory. An unpacked manifest can copy another extension's public key.
+    pub fn extension_local(id: &str, directory_id: &str) -> Result<Self> {
+        for part in [id, directory_id] {
+            if part.len() != 32 || !part.bytes().all(|byte| matches!(byte, b'a'..=b'p')) {
+                return Err(Error::InvalidOrigin);
+            }
+        }
+        Ok(Self(format!("extension-local:{id}:{directory_id}")))
     }
 
     fn prefix(&self) -> Vec<u8> {

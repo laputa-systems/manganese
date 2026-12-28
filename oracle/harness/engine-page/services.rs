@@ -30,6 +30,8 @@ enum Operation {
     Set,
     Remove,
     Clear,
+    ExtensionGet,
+    ExtensionSet,
 }
 
 impl TryFrom<u32> for Operation {
@@ -45,6 +47,8 @@ impl TryFrom<u32> for Operation {
             5 => Ok(Self::Set),
             6 => Ok(Self::Remove),
             7 => Ok(Self::Clear),
+            8 => Ok(Self::ExtensionGet),
+            9 => Ok(Self::ExtensionSet),
             _ => Err(Error::Internal),
         }
     }
@@ -184,7 +188,7 @@ unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> 
         let operation = Operation::try_from(input.operation)?;
         if input.key.is_null() || input.value.is_null() { return Err(Error::Internal); }
         if input.key_length.saturating_add(input.value_length) > MAX_STORAGE_BYTES / 2 {
-            return Err(if matches!(operation, Operation::Set) { Error::Quota } else { Error::Limit });
+            return Err(if matches!(operation, Operation::Set | Operation::ExtensionSet) { Error::Quota } else { Error::Limit });
         }
         // SAFETY: the matching LibWeb binding lends both bounded spans until this callback returns.
         let key = unsafe { std::slice::from_raw_parts(input.key, input.key_length) };
@@ -219,6 +223,19 @@ unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> 
                 turn.storage(request, Some(&bytes), emit)
             }
             Operation::Clear => turn.storage(StorageRequest::Clear, None, emit),
+            Operation::ExtensionGet | Operation::ExtensionSet => {
+                let id = turn.parent.id();
+                let serial = turn.storage;
+                let (message, data) = match operation {
+                    Operation::ExtensionGet if value.is_empty() =>
+                        (FromPage::ReadExtensionSetting { id, serial, bytes: (key.len() * 2) as u32 }, key),
+                    Operation::ExtensionSet if key.is_empty() =>
+                        (FromPage::WriteExtensionSettings { id, serial, bytes: (value.len() * 2) as u32 }, value),
+                    _ => return Err(Error::Internal),
+                };
+                let bytes = Utf16::Storage.encode(data).map_err(|_| Error::Limit)?;
+                turn.storage_exchange(message, Some(&bytes), emit)
+            }
         }
     }).unwrap_or_else(|error| error as i32)
 }
@@ -256,9 +273,14 @@ impl Pending {
 
     fn storage(&mut self, request: StorageRequest, bytes: Option<&[u8]>,
         emit: impl FnOnce(&[u16]) -> Result<i32, Error>) -> Result<i32, Error> {
+        let message = FromPage::LocalStorage { id: self.parent.id(), serial: self.storage, request };
+        self.storage_exchange(message, bytes, emit)
+    }
+
+    fn storage_exchange(&mut self, message: FromPage, bytes: Option<&[u8]>,
+        emit: impl FnOnce(&[u16]) -> Result<i32, Error>) -> Result<i32, Error> {
         let serial = self.storage;
         if serial.get() > STORAGE_OPERATIONS { return Err(Error::Limit); }
-        let message = FromPage::LocalStorage { id: self.parent.id(), serial, request };
         message.validate_storage(&self.parent, serial).map_err(|_| Error::Internal)?;
         self.remaining = self.remaining.checked_sub(bytes.map_or(0, <[u8]>::len)).ok_or(Error::Limit)?;
         self.storage = serial.checked_add(1).ok_or(Error::Limit)?;

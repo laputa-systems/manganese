@@ -72,6 +72,7 @@ class Case(StrEnum):
     OBJECT_HANDLES = 'object-handles'
     EXTENSION_OPTIONS = 'extension-options'
     EXTENSION_POPUP = 'extension-popup'
+    EXTENSION_STORAGE = 'extension-storage'
     EXTENSION_KEY = 'extension-key'
     EXTENSION_INSTALL = 'extension-install'
     EXTENSION_LABELS = 'extension-labels'
@@ -3932,6 +3933,7 @@ CONTROL_CASES = {
     Case.ISOLATED_WORLD: isolated_world,
     Case.EXTENSION_OPTIONS: lambda client: extension_options(client),
     Case.EXTENSION_POPUP: lambda client: extension_popup(client),
+    Case.EXTENSION_STORAGE: lambda client: extension_storage(client),
     Case.EXTENSION_KEY: lambda client: extension_key(client),
     Case.EXTENSION_INSTALL: lambda client: extension_install(client),
     Case.EXTENSION_LABELS: lambda client: extension_labels(client),
@@ -4113,6 +4115,24 @@ def desktop_endpoint(process: subprocess.Popen[bytes], fd: int) -> str:
     raise RuntimeError('no local DevTools endpoint from Tinyland child')
 
 
+@contextmanager
+def desktop_session(
+    browser: Path, tools: Path, *options: str,
+) -> Iterator[tuple[capture.Cdp, Path, Path]]:
+    with tempfile.TemporaryDirectory(dir=Path.home() / '.s') as name, tempfile.TemporaryDirectory() as directory:
+        runtime, output = Path(name), Path(directory)
+        xkb = os.environ.get('TINYLAND_XKB_ROOT', '/usr/share/X11/xkb')
+        environment = {**os.environ, 'XDG_RUNTIME_DIR': name, 'XKB_CONFIG_ROOT': xkb,
+                       'TINYLAND_XKB_ROOT': xkb, 'MANGANESE_PEER_DESKTOP': '1'}
+        command = [tools / 'remote-host', output, tools / 'tinyland', '--remote', '--width', '800', '--height', '600',
+                   '--socket', 'wayland-test', '--', browser, '--wayland', '--remote-debugging-port=0', *options, 'about:blank']
+        with launched(command, environment) as (process, client):
+            yield client, runtime, output
+            client.send('Browser.close')
+            if process.wait(timeout=10):
+                raise RuntimeError('Tinyland or browser failed during shutdown')
+
+
 def desktop(browser: Path, tools: Path, source: Path) -> None:
     assets = {
         '/pickup': ('text/html', b"""<!doctype html><meta charset=utf-8><title>Pickup</title>
@@ -4135,40 +4155,30 @@ def desktop(browser: Path, tools: Path, source: Path) -> None:
         </script>"""),
         '/reserve?initial=a': ('text/plain', b'pickup at 16:30'),
     }
-    with tempfile.TemporaryDirectory(dir=Path.home() / '.s') as name, tempfile.TemporaryDirectory() as directory:
-        runtime, output = Path(name), Path(directory)
-        xkb = os.environ.get('TINYLAND_XKB_ROOT', '/usr/share/X11/xkb')
-        environment = {**os.environ, 'XDG_RUNTIME_DIR': name, 'XKB_CONFIG_ROOT': xkb,
-                       'TINYLAND_XKB_ROOT': xkb, 'MANGANESE_PEER_DESKTOP': '1'}
-        command = [tools / 'remote-host', output, tools / 'tinyland', '--remote', '--width', '800', '--height', '600',
-                   '--socket', 'wayland-test', '--', browser, '--wayland', '--remote-debugging-port=0', 'about:blank']
-        with application('', assets=assets) as (url, requests, _, _), launched(command, environment) as (process, client):
+    with application('', assets=assets) as (url, requests, _, _), desktop_session(browser, tools) as (client, runtime, output):
+        with capture.visit(client, url.removesuffix('menu') + 'pickup') as page:
+            expect_paths(requests, '/pickup')
+            wait_color(output, bytes.fromhex('556688ff'))
+            peer_click(runtime, 57, 43)
+            peer_key(runtime, 30)
+            peer_command(runtime, b'\x07')
+            expect_paths(requests, '/reserve?initial=a')
+            wait_color(output, bytes.fromhex('2a7cd4ff'))
+            expected = 'click:true,down:a:true,edit:a:true,up:a:true,wheel:true:true|pickup at 16:30'
+            observed = text(client, page, "seen.join(',') + '|' + result.textContent")
+            if observed != expected or not requests.empty():
+                raise ValueError(f'unexpected desktop events or extra requests: {observed!r}')
+            presented_png(output, screenshot_png(client, page))
+            print('Tinyland trusted click, key, edit, wheel, request, repaint and capture', flush=True)
+        for n in range(10):
             with capture.visit(client, url.removesuffix('menu') + 'pickup') as page:
                 expect_paths(requests, '/pickup')
-                wait_color(output, bytes.fromhex('556688ff'))
-                peer_click(runtime, 57, 43)
-                peer_key(runtime, 30)
-                peer_command(runtime, b'\x07')
-                expect_paths(requests, '/reserve?initial=a')
-                wait_color(output, bytes.fromhex('2a7cd4ff'))
-                expected = 'click:true,down:a:true,edit:a:true,up:a:true,wheel:true:true|pickup at 16:30'
-                observed = text(client, page, "seen.join(',') + '|' + result.textContent")
-                if observed != expected or not requests.empty():
-                    raise ValueError(f'unexpected desktop events or extra requests: {observed!r}')
-                presented_png(output, screenshot_png(client, page))
-                print('Tinyland trusted click, key, edit, wheel, request, repaint and capture', flush=True)
-            for n in range(10):
-                with capture.visit(client, url.removesuffix('menu') + 'pickup') as page:
-                    expect_paths(requests, '/pickup')
-                    color = f'#{64 + n:02x}5577'
-                    text(client, page, f"document.documentElement.style.background = '{color}'")
-                    wait_color(output, bytes.fromhex(color[1:] + 'ff'))
-                    text(client, page, "document.documentElement.style.background = '#ade'")
-            print('Tinyland closed ten active pages during repaint', flush=True)
-            todo_applications(client, source, (runtime, output))
-            client.send('Browser.close')
-            if process.wait(timeout=10):
-                raise RuntimeError('Tinyland or browser failed during shutdown')
+                color = f'#{64 + n:02x}5577'
+                text(client, page, f"document.documentElement.style.background = '{color}'")
+                wait_color(output, bytes.fromhex(color[1:] + 'ff'))
+                text(client, page, "document.documentElement.style.background = '#ade'")
+        print('Tinyland closed ten active pages during repaint', flush=True)
+        todo_applications(client, source, (runtime, output))
 
 
 # Public extension ID input from extensions 7e3cbdc, extension-suite/src/manifest.ts.
@@ -4340,6 +4350,89 @@ def extension_popup(browser: Path | capture.Cdp) -> None:
                 raise ValueError('original tab did not become active again')
             expect_paths(requests, '/menu')
             print('action on active tab opened separate extension targets, trusted popup input and clean close', flush=True)
+
+
+def extension_storage(browser: Path | capture.Cdp) -> None:
+    manifest = {'manifest_version': 3, 'name': 'Language preferences', 'version': '1', 'options_page': 'settings.html'}
+    html = '<!doctype html><title>Settings</title><script type=module src="main.js"></script>'
+    module = """import {read} from './chunks/read.js';
+        globalThis.saved = read();"""
+    read = """export async function read() {
+        const data = await chrome.storage.local.get({language: null, size: 7});
+        return [data.language, data.size];
+    }"""
+
+    with tempfile.TemporaryDirectory() as directory:
+        roots = [Path(directory) / name for name in ('catalog', 'orders', 'plain')]
+        for root in roots:
+            (root / 'chunks').mkdir(parents=True)
+            if root != roots[-1]:
+                (root / 'main.js').write_text(module, encoding='utf-8')
+                (root / 'chunks/read.js').write_text(read, encoding='utf-8')
+            options = manifest if root == roots[-1] else dict(manifest, permissions=['storage'])
+            (root / 'manifest.json').write_text(json.dumps(options), encoding='utf-8')
+            (root / 'settings.html').write_text(html if root != roots[-1] else '<title>No permission</title>', encoding='utf-8')
+        instances = connected(browser, extensions=tuple(roots)) if isinstance(browser, Path) else nullcontext(browser)
+        with instances as client:
+            if not isinstance(browser, Path):
+                for root in roots:
+                    installed = client.send('Extensions.loadUnpacked', {'path': str(root.resolve())})
+                    if installed['id'] != extension_path_id(root):
+                        raise ValueError('wrong installation')
+            first, second, plain = [f'chrome-extension://{extension_path_id(root)}/settings.html' for root in roots]
+
+            def check(page: str, expression: str, expected: object) -> None:
+                result = client.send('Runtime.evaluate', {
+                    'expression': f'Promise.resolve({expression}).then(JSON.stringify)',
+                    'returnByValue': True, 'awaitPromise': True,
+                }, session=page, timeout=6)
+                value = result['result'].get('value')
+                if not isinstance(value, str) or json.loads(value) != expected:
+                    raise ValueError(f'expected stored value {expected!r}, got {result!r}')
+
+            with capture.visit(client, first) as page:
+                check(page, 'globalThis.saved', [None, 7])
+                check(page, """(async () => {
+                    const local = chrome.storage.local;
+                    const choice = {tag:'zh-CN', labels:['茶',false,null]};
+                    await local.set({language: choice, failure: null});
+                    choice.tag = 'changed';
+                    await local.set({['__proto__']: 42});
+                    const selected = await local.get(['language','missing','__proto__','failure']);
+                    return [selected.language, Object.hasOwn(selected, 'missing'), selected.failure === null,
+                            Object.hasOwn(selected, '__proto__'), selected.__proto__];
+                })()""", [{'tag': 'zh-CN', 'labels': ['茶', False, None]}, False, True, True, 42])
+                client.send('HeapProfiler.collectGarbage', session=page)
+                check(page, "chrome.storage.local.get('language').then(x => x.language.tag)", 'zh-CN')
+            with capture.visit(client, second) as page:
+                check(page, 'globalThis.saved', [None, 7])
+            with capture.visit(client, plain) as page:
+                if text(client, page, 'typeof chrome.storage') != 'undefined':
+                    raise ValueError('storage exposed without permission')
+            with capture.visit(client, first) as page:
+                check(page, 'globalThis.saved', [{'tag': 'zh-CN', 'labels': ['茶', False, None]}, 7])
+                check(page, """(async () => {
+                    const cycle = {};
+                    cycle.self = cycle;
+                    const local = chrome.storage.local;
+                    await local.set({language:8, failure:cycle, fields:{date:new Date(0), inf:Infinity, cb(){}, toJSON(){return 2}},
+                        list:[10n,undefined,,9]});
+                    const data = await local.get(['language','failure','fields','list']);
+                    return [data.language, data.failure, data.fields, data.list];
+                })()""", [8, {'self': None}, {'date': {}}, [None, None, None, 9]])
+                check(page, """(async () => {
+                    const local = chrome.storage.local;
+                    const fill = 'a'.repeat(512 * 1024);
+                    for (let i = 0; i < 24; ++i) {
+                        try { await local.set({language:i, failure:-i, ['pad'+i]:fill}); }
+                        catch {
+                            const saved = await local.get(['language','failure','pad'+i]);
+                            return i > 0 && saved.language === i-1 && saved.failure === 1-i && !('pad'+i in saved);
+                        }
+                    }
+                    return false;
+                })()""", True)
+            print('extension module imports, storage isolation, defaults, values and permission checked', flush=True)
 
 
 def extension_key(browser: Path | capture.Cdp) -> None:
@@ -4628,6 +4721,9 @@ def run(browser: Path, case: Case) -> None:
         return
     if case is Case.EXTENSION_POPUP:
         extension_popup(browser)
+        return
+    if case is Case.EXTENSION_STORAGE:
+        extension_storage(browser)
         return
     if case is Case.EXTENSION_KEY:
         extension_key(browser)

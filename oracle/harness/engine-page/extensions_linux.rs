@@ -31,13 +31,15 @@ pub(crate) struct Injection {
 }
 
 pub(crate) struct ExtensionPackage {
+    pub(crate) storage: Option<profile_local_storage::StorageKey>,
     pages: std::collections::HashMap<String, Vec<u8>>,
     assets: std::collections::HashMap<String, Vec<u8>>,
 }
 
 impl ExtensionPackage {
-    fn read(dir: &File, id: &str, pages: &[&str], budget: &mut usize) -> io::Result<Self> {
-        // Package only flat, local documents and parser assets. After startup
+    fn read(dir: &File, id: &str, pages: &[&str], budget: &mut usize,
+            storage: Option<profile_local_storage::StorageKey>) -> io::Result<Self> {
+        // Package only local documents and parser assets. After startup
         // neither a URL nor a renderer message can name a filesystem object.
         let filename = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
         let mut documents = std::collections::HashMap::new();
@@ -50,16 +52,27 @@ impl ExtensionPackage {
             documents.insert(url, html);
         }
         let mut assets = std::collections::HashMap::new();
-        for (index, entry) in rustix::fs::Dir::read_from(dir)?.enumerate() {
-            if index >= 512 { return Err(invalid()); }
-            let entry = entry?;
-            let Ok(file) = entry.file_name().to_str() else { continue; };
-            if !filename(file) || !(file.ends_with(".css") || file.ends_with(".js")) { continue; }
-            let body = read(dir, file, *budget)?.into_bytes();
-            *budget -= body.len();
-            if assets.insert(format!("/{file}"), body).is_some() { return Err(invalid()); }
+        let mut remaining = 512;
+        let mut queue = vec![(dir.try_clone()?, "")];
+        while let Some((root, prefix)) = queue.pop() {
+            for entry in rustix::fs::Dir::read_from(&root)? {
+                if remaining == 0 { return Err(invalid()); }
+                remaining -= 1;
+                let entry = entry?;
+                let Ok(file) = entry.file_name().to_str() else { continue; };
+                if file == "chunks" && prefix.is_empty() {
+                    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+                    let child = openat2(&root, file, flags, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS)?;
+                    queue.push((File::from(child), "/chunks"));
+                    continue;
+                }
+                if !filename(file) || !(file.ends_with(".css") || file.ends_with(".js")) { continue; }
+                let body = read(&root, file, *budget)?.into_bytes();
+                *budget -= body.len();
+                if assets.insert(format!("{prefix}/{file}"), body).is_some() { return Err(invalid()); }
+            }
         }
-        Ok(Self { pages: documents, assets })
+        Ok(Self { pages: documents, assets, storage })
     }
 
     pub(crate) fn resource(&self, path: &str, destination: web_protocol::Destination)
@@ -270,6 +283,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let mut key = None;
         let mut options_page = None;
         let mut popup = None;
+        let mut storage = false;
         let mut groups = Vec::new();
         while tokens.token() != Token::Stop {
             match string(&mut tokens)?.as_str() {
@@ -282,6 +296,10 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                         .map_err(|_| invalid())?;
                     if bytes.is_empty() { return Err(invalid()); }
                     key = Some(bytes);
+                }
+                "permissions" if !storage => {
+                    if strings(&mut tokens)? != ["storage"] { return Err(invalid()); }
+                    storage = true;
                 }
                 "action" if popup.is_none() => popup = Some(action_popup(&mut tokens)?),
                 "options_page" if options_page.is_none() => options_page = Some(string(&mut tokens)?),
@@ -300,14 +318,21 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         }
         let pages: Vec<_> = options_page.iter().chain(&popup).map(String::as_str).collect();
         if !mv3 || (groups.is_empty() && pages.is_empty()) { return Err(invalid()); }
+        if storage && (pages.is_empty() || !groups.is_empty()) { return Err(invalid()); }
         let id = extension_id(key.as_deref().unwrap_or(identity));
         if inventory.iter().any(|item| item.id == id) { return Err(invalid()); }
         let package = if pages.is_empty() { None } else {
-            Some(Rc::new(ExtensionPackage::read(&dir, &id, &pages, &mut package_bytes)?))
+            let area = storage.then(|| profile_local_storage::StorageKey::extension_local(
+                &id, &extension_id(identity))).transpose().map_err(|_| invalid())?;
+            Some(Rc::new(ExtensionPackage::read(&dir, &id, &pages, &mut package_bytes, area)?))
         };
         let runtime = if package.is_some() || groups.iter().any(|group| group.world.is_some()) {
             count = count.checked_sub(1).ok_or_else(invalid)?;
-            let source = runtime_script(&id, &text);
+            let mut source = runtime_script(&id, &text);
+            if storage {
+                source.push_str(";\n");
+                source.push_str(include_str!("extension-storage.js"));
+            }
             remaining = remaining.checked_sub(source.encode_utf16().count() * 2).ok_or_else(invalid)?;
             Some(source)
         } else {
@@ -356,6 +381,7 @@ mod tests {
     fn packaged_resources_require_the_declared_type_and_exact_name() {
         use web_protocol::Destination::{ChildDocument, ClassicScript, Image, Style};
         let page = ExtensionPackage {
+            storage: None,
             pages: Default::default(),
             assets: [("/options.js".into(), vec![1]), ("/options.css".into(), vec![2])].into(),
         };

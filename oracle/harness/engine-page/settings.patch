@@ -1,0 +1,87 @@
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -200,5 +200,4 @@
+         if serial.get() > STORAGE_OPERATIONS { return Err(invalid()); }
+         message.validate_storage(parent, serial).map_err(protocol)?;
+-        let FromPage::LocalStorage { request, .. } = message else { return Err(invalid()); };
+         let size = message.attachment_len().map_err(protocol)?;
+         self.remaining = self.remaining.checked_sub(size.unwrap_or(0)).ok_or_else(invalid)?;
+@@ -208,12 +207,22 @@
+             None => Vec::new(),
+         };
+-        let area = target.and_then(|target| {
+-            let url = &target.base()?.url;
+-            matches!(url.scheme(), "https" | "http").then(|| (target, url.origin().ascii_serialization()))
+-        });
+-        let reply = match area {
+-            None => Err(StorageResult::Denied),
+-            Some((target, origin)) => {
+-                if target.closed() { return Err(io::ErrorKind::ConnectionAborted.into()); }
++        let reply = match (message, target) {
++            (_, Some(target)) if target.closed() => return Err(io::ErrorKind::ConnectionAborted.into()),
++            (FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. }, Some(target))
++                if let crate::browser::Document::Extension(package) = &target.document
++                    && let Some(key) = &package.storage =>
++            {
++                let mut storage = target.storage.borrow_mut();
++                if let FromPage::ReadExtensionSetting { bytes, .. } = message {
++                    let request = web_protocol::StorageRequest::Get { key_bytes: *bytes };
++                    storage.page_in(key.clone(), request, text)
++                } else {
++                    storage.write_settings(key, text)
++                }
++            }
++            (FromPage::LocalStorage { request, .. }, Some(target)) if let Some(base) = target.base()
++                && matches!(base.url.scheme(), "https" | "http") =>
++            {
++                let origin = base.url.origin().ascii_serialization();
+                 let result = target.storage.borrow_mut().page(&origin, *request, text);
+                 if let Ok(PageReply::Done(Some(event))) = &result {
+@@ -222,4 +231,5 @@
+                 result
+             }
++            _ => Err(StorageResult::Denied),
+         };
+         let (result, body) = match reply {
+@@ -265,6 +275,8 @@
+         let (len, attachment) = receive(socket, &mut packet)?;
+         let reply = FromPage::decode(&packet[..len]).map_err(protocol)?;
+-        if matches!(reply, FromPage::ReadCookie { .. } | FromPage::WriteCookie { .. } | FromPage::LocalStorage { .. }) {
+-            let (response, data) = if matches!(reply, FromPage::LocalStorage { .. }) {
++        let is_storage = matches!(reply, FromPage::LocalStorage { .. }
++            | FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. });
++        if is_storage || matches!(reply, FromPage::ReadCookie { .. } | FromPage::WriteCookie { .. }) {
++            let (response, data) = if is_storage {
+                 storage.answer(request, &reply, attachment, target)?
+             } else {
+@@ -343,4 +355,22 @@
+
+     #[test]
++    fn extension_and_local_storage_share_a_serial_even_when_no_area_is_authorized() {
++        use web_protocol::{StorageRequest, StorageResult};
++        let mut turn = StorageTurn::new();
++        let id = NonZeroU64::MIN;
++        let serial = turn.serial;
++        let script = ToPage::Evaluate { id, bytes: 4 };
++        let request = StorageRequest::Get { key_bytes: 2 };
++        let extension = FromPage::ReadExtensionSetting { id, serial, bytes: 2 };
++        let sealed = || Some(seal(&[17, 0]).unwrap().into());
++        assert!(turn.answer(&script, &extension, None, None).is_err());
++        assert_eq!(turn.answer(&script, &extension, sealed(), None).unwrap(),
++            (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
++        let stale = FromPage::LocalStorage { id, serial, request };
++        assert!(turn.answer(&script, &stale, sealed(), None).is_err());
++        assert!(turn.answer(&script, &extension, sealed(), None).is_err());
++    }
++
++    #[test]
+     fn storage_requires_a_matching_turn_and_a_sealed_attachment_even_on_denial() {
+         use web_protocol::{StorageRequest, StorageResult};
+--- a/crates/manganese/src/storage.rs
++++ b/crates/manganese/src/storage.rs
+@@ -1,2 +1,5 @@
++#[path = "../../../oracle/harness/engine-page/extension-area.rs"]
++mod settings;
++
+ use std::cell::RefCell;
+ use std::collections::{BTreeMap, HashMap};
