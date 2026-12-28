@@ -8,7 +8,7 @@ mod transport;
 mod wire;
 
 use std::io;
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use devtools_endpoint::endpoint::CachePolicy;
@@ -75,10 +75,21 @@ fn checkpoint(deadline: Instant, closed: &impl Fn() -> bool) -> io::Result<()> {
     Ok(())
 }
 
-async fn connect(url: &RequestUrl, deadline: Instant, closed: &impl Fn() -> bool) -> io::Result<TcpStream> {
+async fn endpoints(url: &RequestUrl) -> io::Result<Vec<SocketAddr>> {
     let destination = url.destination();
-    let endpoints = smol::net::resolve((destination.host(), destination.port())).await
-        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "net::ERR_NAME_NOT_RESOLVED"))?;
+    let port = destination.port();
+    if let Ok(ip) = destination.host().parse() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if url.is_localhost() {
+        return Ok(vec![(Ipv6Addr::LOCALHOST, port).into(), (Ipv4Addr::LOCALHOST, port).into()]);
+    }
+    smol::net::resolve((destination.host(), port)).await
+        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "net::ERR_NAME_NOT_RESOLVED"))
+}
+
+async fn connect(url: &RequestUrl, deadline: Instant, closed: &impl Fn() -> bool) -> io::Result<TcpStream> {
+    let endpoints = endpoints(url).await?;
     let mut failure = io::ErrorKind::NotFound;
     for address in endpoints.into_iter().take(16) {
         checkpoint(deadline, closed)?;
@@ -338,6 +349,24 @@ struct Response {
     encoded_len: usize,
     body: Vec<u8>,
     certificates: Vec<Vec<u8>>,
+}
+
+#[test]
+fn localhost_names_use_both_loopbacks_and_literals_keep_their_address() {
+    fn addresses(spec: &str) -> Vec<SocketAddr> {
+        let url = policy(&Url::parse(spec).unwrap(), None).unwrap();
+        smol::block_on(endpoints(&url)).unwrap()
+    }
+    let local = [SocketAddr::from((Ipv6Addr::LOCALHOST, 8080)), SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))];
+    for host in ["localhost", "LocalHost.", "app.localhost", "a.b.localhost."] {
+        assert_eq!(addresses(&format!("http://{host}:8080/")), local, "{host}");
+    }
+    assert_eq!(addresses("http://[::1]:8080/"), [local[0]]);
+    assert_eq!(addresses("http://127.0.0.2/"), [SocketAddr::from(([127, 0, 0, 2], 80))]);
+    assert_eq!(addresses("https://[2001:db8::1]/"), ["[2001:db8::1]:443".parse::<SocketAddr>().unwrap()]);
+    for host in ["notlocalhost", "localhost.example"] {
+        assert!(!RequestUrl::parse(&format!("https://{host}/")).unwrap().is_localhost());
+    }
 }
 
 #[test]

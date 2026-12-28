@@ -578,8 +578,11 @@ decoded response body. Run the `network::cache` tests with the native
 suite to exercise hit, miss, interception and clear during a stalled load.
 
 The browser checks the [Fetch port list](https://fetch.spec.whatwg.org/#port-blocking),
-redirects, origin, response policy and type. It resolves a name and
-connects directly. A separate filtered process receives one connected
+redirects, origin, response policy and type. IP literals keep their exact
+address. The browser tries IPv6 and IPv4 loopback for `localhost` and
+names ending in `.localhost`, even in an empty filesystem without a
+hosts file. The URL and HTTP authority keep the requested name. Other
+names use the system resolver. A separate filtered process receives one connected
 TCP stream. It uses HTTP/1.1 on cleartext streams.
 For HTTPS the worker verifies the peer with the embedded Chrome Root
 Store and offers `h2` and `http/1.1` through ALPN. Without ALPN it
