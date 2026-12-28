@@ -1292,8 +1292,8 @@ starts. `Extensions.getExtensions` lists the installed packages.
 Unkeyed IDs use the Chromium encoding of the canonical path digest.
 The host reuses Graviola from the existing TLS graph for SHA-256.
 
-For content scripts, give each package a name, version, manifest
-version 3 and a nonempty `content_scripts` list. Each group needs
+Give each package a name, version and manifest version 3. For
+content scripts, add a nonempty `content_scripts` list. Each group needs
 `js`, `matches` and `run_at: "document_start"`. Match an exact HTTP
 or HTTPS host across ports with a path of `/*`. Only the final URL
 selects the scripts. The default isolated world and an explicit
@@ -1379,6 +1379,31 @@ tab discovery the ordinary list keeps its page view. An empty
 filter matches nothing. `--case tab-targets` checks distinct IDs,
 filtered creation and change events, navigation and tab destruction
 against Hydrogen r2. The direct adapter exposes pages only.
+
+### Packaged pages
+
+An unpacked package may declare an `options_page` at its root.
+Give the page a plain filename ending in `.html`. A package with
+only an options page needs no content scripts. The browser snapshots
+the HTML and the JavaScript and CSS files at startup. The renderer
+gets the declared document and type-checked assets through browser
+requests. It receives no directory handle.
+
+Use `--case extension-options` on Manganese and Hydrogen r2. The
+page runs in a `chrome-extension://` origin. A default-deny policy
+allows same-origin scripts and styles and data images. No inline
+script runs. The [LibURL overlay](extension-origin.patch) and
+Vanadium's document check require the expected ID alphabet, no port
+and no credentials. The static build runs the overlaid URL library's
+release tests. Its standalone entropy object supplies the same host
+symbol used in the other standalone checks.
+
+The embedded loader accepts declared documents as browser navigations.
+It can read same-origin JavaScript and CSS during initial loading,
+including module dependencies. New asset requests after loading,
+network loads and arbitrary packaged navigations remain outside this
+path. The direct adapter could run the unpacked content script but
+could not navigate to an extension document.
 
 ### Live objects in the main world
 
@@ -1525,7 +1550,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `bc8a9c0d` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `2f95725e` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2260,16 +2285,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,321,536 byte static PIE,
-SHA-256 `5fb1be84ba8bb0e299b3987dd06d66004d2a43653d106e9fa835db731c494733`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/bc8a9c0d8f92c13766a714874c1f78adfb6e126b/tools/libweb-probe)
+On 2026-12-28 the browser linked a 166,333,600 byte static PIE,
+SHA-256 `654f79858f78b2b07e0ba2f4bcfcf5934f551b39541aa9eb2468bebe3b3d0b3c`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2f95725e7b4523ea8f1c18bec17286e0162ece62/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 66 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 67 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2279,10 +2304,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 102,056 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,667,008 bytes charged and the whole trial at
-  160,423,936. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 124,469,248 renderer bytes.
+  page used 102,104 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 123,031,552 bytes charged and the whole trial at
+  160,923,648. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,093,568 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2301,7 +2326,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,652 KiB under
+  page or network worker. Network virtual size was 134,660 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2327,20 +2352,20 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,510 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,157,560 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 191,730 bytes. Some of the largest inputs follow.
+contributed 194,024 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
 | LibWeb bindings archive including bundled Rust | 178 | 42,251,977 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 363 | 3,321,790 |
+| LibWeb C++ | 363 | 3,321,721 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
 | FreeType | 29 | 551,034 |
-| LibFetch C++ | 52 | 540,485 |
+| LibFetch C++ | 52 | 539,604 |
 | GNU C++ library | 88 | 402,401 |
 | AK C++ | 39 | 400,376 |
 | LibWebCommon C++ | 75 | 373,183 |

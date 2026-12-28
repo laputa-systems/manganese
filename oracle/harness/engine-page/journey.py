@@ -70,6 +70,7 @@ class Case(StrEnum):
     TAB_TARGETS = 'tab-targets'
     ISOLATED_WORLD = 'isolated-world'
     OBJECT_HANDLES = 'object-handles'
+    EXTENSION_OPTIONS = 'extension-options'
     EXTENSION_KEY = 'extension-key'
     EXTENSION_INSTALL = 'extension-install'
     EXTENSION_LABELS = 'extension-labels'
@@ -3928,6 +3929,7 @@ def connected(browser: Path, profile: Path | None = None, *, extensions: tuple[P
 CONTROL_CASES = {
     Case.TAB_TARGETS: tab_targets,
     Case.ISOLATED_WORLD: isolated_world,
+    Case.EXTENSION_OPTIONS: lambda client: extension_options(client),
     Case.EXTENSION_KEY: lambda client: extension_key(client),
     Case.EXTENSION_INSTALL: lambda client: extension_install(client),
     Case.EXTENSION_LABELS: lambda client: extension_labels(client),
@@ -4196,6 +4198,53 @@ def check_extensions(client: capture.Cdp, expected: dict[Path, str]) -> None:
         raise ValueError(f'wrong unpacked extension inventory: {observed!r}')
 
 
+def extension_options(browser: Path | capture.Cdp) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Tea orders', 'version': '1', 'options_page': 'options.html',
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['link.js'], 'run_at': 'document_start'}],
+    }
+    menu = b"""<!doctype html><link rel=icon href=data:,><title>Order</title><script>
+        document.dispatchEvent(new Event('settings'))
+    </script>"""
+    link = """document.addEventListener('settings', () => { document.title = chrome.runtime.getURL('options.html') });"""
+    options = """<!doctype html><title>Preferences</title><link rel=icon href=data:,>
+        <link rel=stylesheet href="options.css">
+        <button>Apply</button><script>document.title='inline'</script>
+        <script src="options.js"></script>"""
+    source = """const apply = document.querySelector('button');
+        apply.textContent = chrome.runtime.getManifest().name;
+        apply.addEventListener('click', e => {
+            document.title = e.isTrusted + '|' + chrome.runtime.id;
+        });"""
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        root = Path(directory)
+        for name, data in [('manifest.json', json.dumps(manifest)), ('link.js', link), ('options.html', options),
+                           ('options.css', 'body{margin:0}button{width:120px;height:60px;color:rgb(7,89,35)}'),
+                           ('options.js', source)]:
+            (root / name).write_text(data, encoding='utf-8')
+        with unpacked(browser, root) as client:
+            with capture.visit(client, url) as page:
+                address = text(client, page, 'document.title')
+                if not address.endswith('/options.html'):
+                    raise ValueError(f'no extension options URL: {address!r}')
+            origin = address.removesuffix('/options.html')
+            identifier = origin.split('://', 1)[1]
+            if not origin.startswith('chrome-extension://') or identifier != extension_path_id(root):
+                raise ValueError(f'unexpected unpacked extension origin: {origin!r}')
+            with capture.visit(client, address) as page:
+                state = text(client, page, """[location.href, location.origin, self.origin, document.title,
+                    document.querySelector('button').textContent, getComputedStyle(document.querySelector('button')).color,
+                    chrome.runtime.getURL('options.html')].join('|')""")
+                expected = '|'.join((address, origin, origin, 'Preferences', 'Tea orders', 'rgb(7, 89, 35)', address))
+                if state != expected:
+                    raise ValueError(f'wrong extension document: {state!r}')
+                click(client, page, 44, 24)
+                if text(client, page, 'document.title') != f'true|{identifier}':
+                    raise ValueError('options script did not handle trusted input')
+            expect_paths(requests, '/menu')
+            print('extension options URL and origin, script policy, local stylesheet, runtime and trusted input', flush=True)
+
+
 def extension_key(browser: Path | capture.Cdp) -> None:
     script = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start', 'js': ['start.js']}
     manifest = {'manifest_version': 3, 'name': 'Orders', 'version': '1', 'content_scripts': [script], 'key': SUITE_KEY}
@@ -4318,6 +4367,15 @@ def extension_budget(browser: Path) -> None:
             reject(name, json.dumps({**manifest, 'content_scripts': [{**script, **fields}]}))
         (first / 'link.js').symlink_to('start.js')
         reject('symbolic link', json.dumps({**manifest, 'content_scripts': [{**script, 'js': ['link.js']}]}))
+        options = json.dumps({**manifest, 'options_page': 'prefs.html'})
+        reject('missing options document', options)
+        (first / 'prefs.html').write_text('<!doctype html><title>Tea</title>', encoding='utf-8')
+        reject('linked package script', options)
+        (first / 'link.js').unlink()
+        for name in ('/prefs.html', 'prefs.html?query', 'start.js'):
+            reject('invalid options page', json.dumps({**manifest, 'options_page': name}))
+        (first / 'prefs.html').write_bytes(b' ' * 1048577)
+        reject('options size', options)
         source.write_bytes(b' ' * 524289)
         reject('source size', valid)
         config.write_text(json.dumps({**manifest, 'content_scripts': [
@@ -4468,6 +4526,9 @@ def extension_labels(browser: Path | capture.Cdp) -> None:
 
 
 def run(browser: Path, case: Case) -> None:
+    if case is Case.EXTENSION_OPTIONS:
+        extension_options(browser)
+        return
     if case is Case.EXTENSION_KEY:
         extension_key(browser)
         return

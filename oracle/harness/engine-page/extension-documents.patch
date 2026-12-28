@@ -1,0 +1,104 @@
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -354,5 +354,6 @@
+         };
+         let mut target = crate::browser::Target {
+-            tab: command.target_lifetime(), browser: self.requests.clone(), base: None, loading: Some(loading), referrer: None,
++            tab: command.target_lifetime(), browser: self.requests.clone(), loading: Some(loading), referrer: None,
++            document: crate::browser::Document::Local,
+             storage: self.storage.clone(), events: self.events.clone(),
+         };
+@@ -396,6 +397,13 @@
+             let url = load.url.as_str().to_owned();
+             let path = load.url.path().to_owned();
+-            target.base = Some(document);
++            target.document = crate::browser::Document::Network(document);
+             (url, path, load.body, load.chain)
++        } else if source.is_none() && requested.starts_with("chrome-extension://") {
++            let active = command.enabled_extensions().map_err(|_| NavigationFailure::Stopped)?;
++            let (page, runtime) = self.extensions.iter().filter(|item| active.contains(&item.id))
++                .find_map(|item| item.options(requested)).ok_or_else(|| "net::ERR_BLOCKED_BY_CLIENT".to_owned())?;
++            scripts.insert(0, (None, runtime));
++            target.document = crate::browser::Document::Extension(page.clone());
++            (page.url.clone(), "/".into(), page.html.clone(), None)
+         } else {
+             let body = crate::resources::document(requested).map_err(str::to_owned)?;
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -15,4 +15,10 @@
+ const TIMEOUT: Duration = Duration::from_secs(10);
+
++pub(crate) enum Document {
++    Local,
++    Network(crate::network::Document),
++    Extension(Rc<crate::extensions::OptionsPage>),
++}
++
+ pub struct Target {
+     pub browser: Rc<NavigationReceiver>,
+@@ -21,9 +27,16 @@
+     pub tab: TargetLifetime,
+     pub loading: Option<crate::network::Loading>,
+-    pub base: Option<crate::network::Document>,
++    pub(crate) document: Document,
+     pub referrer: Option<String>,
+ }
+
+ impl Target {
++    pub(crate) fn base(&self) -> Option<&crate::network::Document> {
++        match &self.document {
++            Document::Network(base) => Some(base),
++            _ => None,
++        }
++    }
++
+     pub fn closed(&self) -> bool {
+         self.browser.is_shutdown() || self.tab.is_closed() || self.loading.as_ref().is_some_and(|load| load.stop.requested())
+@@ -181,5 +194,5 @@
+
+     pub fn network_document(&self) -> Option<&crate::network::Document> {
+-        self.process.target.as_ref()?.base.as_ref()
++        self.process.target.as_ref()?.base()
+     }
+
+@@ -202,5 +215,5 @@
+         let isolated = Target {
+             browser: owner.browser.clone(), storage: owner.storage.clone(), events: owner.events.clone(),
+-            tab: owner.tab.clone(), loading: None, base: None,
++            tab: owner.tab.clone(), loading: None, document: Document::Local,
+             referrer: Some(format!("{}/", parent.origin().ascii_serialization())),
+         };
+@@ -259,5 +272,5 @@
+     pub fn set_identity(&mut self, identity: PageIdentity) -> io::Result<()> {
+         self.process.set_identity(identity.navigator)?;
+-        if let Some(base) = self.process.target.as_mut().and_then(|target| target.base.as_mut()) {
++        if let Some(Target { document: Document::Network(base), .. }) = &mut self.process.target {
+             base.agent = identity.headers;
+         }
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -209,5 +209,5 @@
+         };
+         let area = target.and_then(|target| {
+-            let url = &target.base.as_ref()?.url;
++            let url = &target.base()?.url;
+             matches!(url.scheme(), "https" | "http").then(|| (target, url.origin().ascii_serialization()))
+         });
+@@ -269,5 +269,5 @@
+                 storage.answer(request, &reply, attachment, target)?
+             } else {
+-                let document = target.and_then(|target| target.base.as_ref());
++                let document = target.and_then(crate::browser::Target::base);
+                 let result = cookie(request, &reply, attachment, cookie_serial, document)?;
+                 cookie_serial = cookie_serial.checked_add(1).ok_or_else(invalid)?;
+@@ -287,6 +287,8 @@
+         if attachment.is_some() { return Err(invalid()); }
+         budget.admit()?;
+-        let resource = match target.and_then(|target| target.base.as_ref()) {
+-            Some(base) if !reference.starts_with("data:") => {
++        use crate::browser::Document;
++        let resource = match target.map(|t| &t.document) {
++            Some(Document::Extension(page)) => page.resource(reference, destination),
++            Some(Document::Network(base)) if !reference.starts_with("data:") => {
+                 use web_protocol::FetchFailure;
+                 let loading = target.and_then(|t| t.loading.as_ref()).ok_or_else(invalid)?;

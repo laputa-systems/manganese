@@ -1,0 +1,48 @@
+--- a/Libraries/LibURL/Rust/src/url/scheme.rs
++++ b/Libraries/LibURL/Rust/src/url/scheme.rs
+@@ -54,11 +54,10 @@
+     /// An extension in the format of Firefox, whose files are moz-extension: URLs.
+     Firefox,
+-    // FIXME: Add the flavor of extensions in the format of Chrome, whose files are chrome-extension: URLs, once the
+-    //        browser loads them. The Hub then has to check that the scheme of a document's origin is that of the
+-    //        extension that the host of the origin names, wherever it finds an extension by the UUID of a document.
++    /// A Chrome-format extension mounted by the embedding browser.
++    Chrome,
+ }
+
+ impl ExtensionFlavor {
+-    const ALL: [Self; 1] = [Self::Firefox];
++    const ALL: [Self; 2] = [Self::Firefox, Self::Chrome];
+
+     /// The scheme of the URLs of the extensions of the flavor. This is the one place that names these schemes: all
+@@ -67,4 +66,5 @@
+         match self {
+             Self::Firefox => "moz-extension",
++            Self::Chrome => "chrome-extension",
+         }
+     }
+--- a/Libraries/LibURL/Rust/src/origin.rs
++++ b/Libraries/LibURL/Rust/src/origin.rs
+@@ -413,5 +413,5 @@
+         // NB: No extension that the browser loads has these schemes, so their URLs have the opaque origin of any
+         //     other scheme that is not special.
+-        for scheme in ["ladybird-extension", "chrome-extension"] {
++        for scheme in ["ladybird-extension", "chromium-extension"] {
+             assert!(!is_extension_scheme(scheme), "{scheme}");
+             assert!(
+@@ -431,4 +431,15 @@
+     }
+
++    #[test]
++    fn chrome_and_firefox_keep_separate_extension_origins() {
++        let site = format!("chrome-extension://{EXTENSION_ID}");
++        let origin = origin_of(&format!("{site}/options.html"));
++        assert_eq!(ExtensionFlavor::of_scheme("chrome-extension"), Some(ExtensionFlavor::Chrome));
++        assert_eq!(origin.serialize(), site);
++        assert!(origin.is_same_origin(&origin_of(&format!("blob:{site}/x"))));
++        assert!(!origin.is_same_origin(&origin_of(&format!("moz-extension://{EXTENSION_ID}/"))));
++        assert!(origin_of(&format!("{site}:8080/")).is_opaque());
++    }
++
+     #[test]
+     fn blob_urls_of_extension_pages_have_the_extension_origin() {

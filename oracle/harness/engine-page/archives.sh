@@ -33,6 +33,11 @@ env -u LADYBIRD_LINKS_AK CARGO_BUILD_FINGERPRINT=content cargo run -Zchecksum-fr
     "$web/CSS/Default.css" "$web/CSS/QuirksMode.css" "$web/MathML/Default.css" "$web/SVG/Default.css" "$stage/ua.rs"
 if ! cmp -s "$stage/ua.rs" "$out/ua.rs"; then mv "$stage/ua.rs" "$out/ua.rs"; fi
 export LIBWEB_PREPARSED_UA_STYLESHEETS="$out/ua.rs"
+clang -Wall -Wextra -Werror -fPIE -std=c11 -c "$probe/standalone-random.c" -o "$out/url-test-random.o"
+env -u LADYBIRD_LINKS_AK CARGO_BUILD_FINGERPRINT=content \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS -Clink-arg=$out/url-test-random.o" \
+    cargo test -Zchecksum-freshness --release --lib --locked --offline \
+    --target=x86_64-unknown-linux-musl --target-dir "$out/style-cargo" -p liburl_rust
 
 CARGO_BUILD_FINGERPRINT=content cargo build -Zchecksum-freshness --release --lib --locked --offline \
     --message-format=json-render-diagnostics --target=x86_64-unknown-linux-musl \

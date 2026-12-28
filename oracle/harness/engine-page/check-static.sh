@@ -34,6 +34,7 @@ for test in navigation smoke requests scroll pixels; do
     if [ "$test" = navigation ]; then
         check navigation --opaque
         check navigation --blank-history
+        check navigation --extension
         check navigation --keyboard
         check navigation --snapshot
         check navigation --frame

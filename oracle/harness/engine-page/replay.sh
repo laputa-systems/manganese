@@ -189,7 +189,8 @@ if [ "$variant" = static ]; then
     for file in Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
         Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
-        AK/Rust/src/lib.rs AK/Rust/src/region.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs Libraries/LibCrypto/Rust/src/lib.rs \
+        AK/Rust/src/lib.rs AK/Rust/src/region.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
+        Libraries/LibURL/Rust/src/url/scheme.rs Libraries/LibCrypto/Rust/src/lib.rs \
         Libraries/LibJS/Rust/src/runtime/finalization_registry.rs \
         Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
         Libraries/LibWeb/Rust/src/css/style/random_bases.rs Libraries/LibWasm/Engine/src/runtime/memory.rs \
@@ -220,7 +221,7 @@ if [ "$variant" = static ]; then
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables regex-work skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message frame suffix caption margin-trim trim-layout; do
+    for change in embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message frame suffix caption margin-trim trim-layout; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     cat "$images/message_port.rs" "$patches/worker-port.rs" >"$root/$images/message_port.rs"

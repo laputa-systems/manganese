@@ -1,4 +1,4 @@
-//! Browser-side unpacked MV3 scripts. The renderer receives source and a
+//! Browser-side unpacked MV3 content scripts and extension documents. The renderer receives source and a
 //! document-local world slot. It never sees a directory or a file descriptor.
 
 use base64::Engine as _;
@@ -7,6 +7,7 @@ use graviola::hashing::{Hash, Sha256};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use std::fs::File;
 use std::io::{self, Read};
+use std::rc::Rc;
 use url_parser::Url;
 use web_protocol::{MAX_PRELOADS, MAX_SCRIPT, WorldSlot};
 
@@ -26,6 +27,48 @@ pub(crate) struct Injection {
     pub(crate) id: String,
     groups: Vec<ContentScript>,
     runtime: Option<String>,
+    options: Option<Rc<OptionsPage>>,
+}
+
+pub(crate) struct OptionsPage {
+    pub url: String,
+    pub html: Vec<u8>,
+    assets: std::collections::HashMap<String, Vec<u8>>,
+}
+
+impl OptionsPage {
+    fn read(dir: &File, id: &str, name: &str, budget: &mut usize) -> io::Result<Self> {
+        // Package only flat, local documents and parser assets. After startup
+        // neither a URL nor a renderer message can name a filesystem object.
+        let filename = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
+        if !filename(name) || !name.ends_with(".html") { return Err(invalid()); }
+        let html = read(dir, name, (*budget).min(web_protocol::MAX_HTML))?.into_bytes();
+        *budget -= html.len();
+        let mut assets = std::collections::HashMap::new();
+        for (index, entry) in rustix::fs::Dir::read_from(dir)?.enumerate() {
+            if index >= 512 { return Err(invalid()); }
+            let entry = entry?;
+            let Ok(file) = entry.file_name().to_str() else { continue; };
+            if !filename(file) || !(file.ends_with(".css") || file.ends_with(".js")) { continue; }
+            let body = read(dir, file, *budget)?.into_bytes();
+            *budget -= body.len();
+            if assets.insert(format!("/{file}"), body).is_some() { return Err(invalid()); }
+        }
+        Ok(Self { url: format!("chrome-extension://{id}/{name}"), html, assets })
+    }
+
+    pub(crate) fn resource(&self, path: &str, destination: web_protocol::Destination)
+        -> Result<crate::network::Resource, web_protocol::FetchFailure>
+    {
+        use web_protocol::{Destination, FetchFailure};
+        match destination {
+            Destination::Style if path.ends_with(".css") => {}
+            Destination::ClassicScript if path.ends_with(".js") => {}
+            _ => return Err(FetchFailure::Unsupported),
+        }
+        let body = self.assets.get(path).ok_or(FetchFailure::Resource)?;
+        Ok(crate::network::Resource { path: path.to_owned(), body: body.clone(), child: None })
+    }
 }
 
 struct ContentScript {
@@ -35,6 +78,11 @@ struct ContentScript {
 }
 
 impl Injection {
+    pub(crate) fn options(&self, address: &str) -> Option<(Rc<OptionsPage>, String)> {
+        let page = self.options.as_ref().filter(|page| page.url == address)?;
+        Some((Rc::clone(page), self.runtime.clone()?))
+    }
+
     pub(crate) fn append(&self, url: &Url, batch: &mut Vec<(Option<WorldSlot>, String)>) {
         let mut runtime = self.runtime.as_ref();
         for group in &self.groups {
@@ -61,7 +109,7 @@ fn runtime_script(id: &str, manifest: &str) -> String {
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid or unsupported unpacked MV3 content script")
+    io::Error::new(io::ErrorKind::InvalidData, "invalid or unsupported unpacked MV3 extension")
 }
 
 fn read(dir: &File, path: &str, limit: usize) -> io::Result<String> {
@@ -181,6 +229,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
     let mut scripts = Vec::new();
     let mut remaining = MAX_SCRIPT;
     let mut count = MAX_PRELOADS;
+    let mut package_bytes = web_protocol::MAX_RESOURCE;
     let mut roots = std::collections::HashSet::new();
     for (index, path) in paths.enumerate() {
         let slot = WorldSlot::new(u8::try_from(index + 1).map_err(|_| invalid())?).map_err(|_| invalid())?;
@@ -198,6 +247,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         begin(&mut tokens, Token::MapStart)?;
         let (mut mv3, mut name, mut number) = (false, None, None);
         let mut key = None;
+        let mut options_page = None;
         let mut groups = Vec::new();
         while tokens.token() != Token::Stop {
             match string(&mut tokens)?.as_str() {
@@ -211,6 +261,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     if bytes.is_empty() { return Err(invalid()); }
                     key = Some(bytes);
                 }
+                "options_page" if options_page.is_none() => options_page = Some(string(&mut tokens)?),
                 "name" if name.is_none() => name = Some(string(&mut tokens)?),
                 "version" if number.is_none() => number = Some(string(&mut tokens)?),
                 "content_scripts" if groups.is_empty() => {
@@ -224,10 +275,12 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                 _ => return Err(invalid()),
             }
         }
-        if !mv3 || groups.is_empty() { return Err(invalid()); }
+        if !mv3 || (groups.is_empty() && options_page.is_none()) { return Err(invalid()); }
         let id = extension_id(key.as_deref().unwrap_or(identity));
         if inventory.iter().any(|item| item.id == id) { return Err(invalid()); }
-        let runtime = if groups.iter().any(|group| group.world.is_some()) {
+        let options = options_page.map(|page| OptionsPage::read(&dir, &id, &page, &mut package_bytes).map(Rc::new))
+            .transpose()?;
+        let runtime = if options.is_some() || groups.iter().any(|group| group.world.is_some()) {
             count = count.checked_sub(1).ok_or_else(invalid)?;
             let source = runtime_script(&id, &text);
             remaining = remaining.checked_sub(source.encode_utf16().count() * 2).ok_or_else(invalid)?;
@@ -235,7 +288,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         } else {
             None
         };
-        scripts.push(Injection { id: id.clone(), groups, runtime });
+        scripts.push(Injection { id: id.clone(), groups, runtime, options });
         inventory.push(ExtensionInfo {
             id, enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
@@ -259,7 +312,7 @@ mod tests {
         let injection = Injection {
             id: "orders".into(),
             groups: vec![group(None, "ordinary"), group(world, "1"), group(world, "2")],
-            runtime: Some("init".into()),
+            runtime: Some("init".into()), options: None,
         };
         let mut batch = Vec::new();
         for url in ["http://example.com/", "https://a.example.com/", "https://example.com@else.test/"] {
@@ -270,6 +323,24 @@ mod tests {
         assert_eq!(batch, [(None, "ordinary".into()), (world, "init".into()), (world, "1".into()), (world, "2".into())]);
         for value in ["*://example.com/*", "http://*/*", "http://a:80/*", "http://a/path/*", "file://a/*", "http://127.1/*"] {
             assert!(pattern(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn packaged_resources_require_the_declared_type_and_exact_name() {
+        use web_protocol::Destination::{ChildDocument, ClassicScript, Image, Style};
+        let page = OptionsPage {
+            url: "chrome-extension://orders/options.html".into(),
+            html: vec![],
+            assets: [("/options.js".into(), vec![1]), ("/options.css".into(), vec![2])].into(),
+        };
+        assert_eq!(page.resource("/options.js", ClassicScript).unwrap().body, [1]);
+        assert_eq!(page.resource("/options.css", Style).unwrap().body, [2]);
+        for destination in [Image, Style, ChildDocument] {
+            assert!(page.resource("/options.js", destination).is_err());
+        }
+        for name in ["/options.css", "/options.js?q", "/other.js"] {
+            assert!(page.resource(name, ClassicScript).is_err());
         }
     }
 
