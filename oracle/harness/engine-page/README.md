@@ -1231,6 +1231,32 @@ locale and time zone separately from the navigator's language.
 This covers desktop settings at unit scale. Mobile emulation
 and arbitrary device scale factors remain open.
 
+### Live objects in the main world
+
+[`Runtime.evaluate` and `Runtime.callFunctionOn`](handles.rs) can
+retain an object in the committed page. Vanadium roots the value.
+The browser maps a random CDP ID to that root for one client session.
+It drops the association on release, group release, detach or document
+replacement. A call result inherits its receiver's group unless the
+caller supplies one. A Promise can be retained or awaited by value.
+Awaiting a handle result and passing CDP `unserializableValue` remain
+open.
+
+Use one receiver or one current execution context. A call accepts up to
+64 arguments and 1 MiB of UTF-16 declaration and JSON data together.
+Each argument is a same-session handle, JSON value or empty record for
+`undefined`. The VM parses the data separately from the declaration.
+This preserves an own `__proto__` key and lone surrogates.
+
+* Run `--case object-handles` to update a button across two collections,
+  pass nested JSON, await a timer through a returned array and check
+  invalidation. Hydrogen r2 matched. The direct host's BiDi handle
+  reproduced the counts 4 and 7 and the DOM edit before disowning it.
+* Run `--case handle-budget` on the embedded browser. Two sessions use
+  the same group name. Only the owner may pass or release a reference.
+  At 256 retained objects a new retention attempt must fail before
+  running the script. Detaching the owner restores capacity.
+
 ### Awaiting script results
 
 The pinned Shadowdriver preload returns a Promise. With
@@ -1252,8 +1278,8 @@ from the script. Hydrogen matched the primitive values and
 `Uncaught (in promise)`. The direct CDP adapter returned an
 undefined result with the reason as the exception text. The
 embedded host follows Hydrogen here. Object reasons and script
-exceptions give a generic exception. Remote objects and nested
-results remain open.
+exceptions give a generic exception. Returning nested
+objects by value remains open.
 
 The same case starts two expressions, explicitly collects the heap,
 settles them in reverse order and checks command and session IDs.
@@ -1350,7 +1376,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `9ec04956` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `9726f1e0` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2085,16 +2111,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,412,464 byte static PIE,
-SHA-256 `9de30bd696ba9ed06b01599793b6fd92b866f882db62620e96303ddbb8118464`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/9ec04956c08efc615cdf26fc8239d0ed98824072/tools/libweb-probe)
+On 2026-12-28 the browser linked a 164,496,672 byte static PIE,
+SHA-256 `d33b046a25ded5ebccf690091bb72378c0e80dee28ecd9991dd06494e31f4737`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/9726f1e094939b39b7ec2108aa677924ef891ebc/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 56 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 58 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2104,10 +2130,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 97,944 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,089,472 bytes charged and the whole trial at
-  166,842,368. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,429,440 renderer bytes.
+  page used 99,684 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,150,912 bytes charged and the whole trial at
+  166,821,888. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,155,008 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2126,7 +2152,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,276 KiB under
+  page or network worker. Network virtual size was 133,312 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2152,13 +2178,13 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,640 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,510 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 187,406 bytes. Some of the largest inputs follow.
+contributed 188,304 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,256,602 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,268,159 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,321,790 |
 | OpenSSL crypto | 858 | 3,461,957 |

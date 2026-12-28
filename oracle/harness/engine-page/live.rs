@@ -214,6 +214,10 @@ impl Host {
                 }
             }
             #[cfg(feature = "embedded")]
+            (op @ (ToPage::Retain { .. } | ToPage::CallFunction { .. }), Some(bytes)) => self.inspect_object(&op, &bytes),
+            #[cfg(feature = "embedded")]
+            (ToPage::ReleaseObject { id, object }, None) => self.release_object(id, object),
+            #[cfg(feature = "embedded")]
             (ToPage::AwaitValue { id, .. }, Some(bytes)) => {
                 let source = Self::script_source(&bytes)?;
                 self.inspect(id, inspection::Inspection::Await(&source))

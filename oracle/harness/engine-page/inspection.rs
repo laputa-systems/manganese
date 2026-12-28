@@ -4,6 +4,9 @@ use std::num::NonZeroU64;
 use web_protocol::{Failure, FromPage, InspectorValue as Value, MAX_STRING, MAX_VALUE_BYTES,
     MAX_VALUE_NODES, Primitive, Utf16, ValueFailure, encode_value};
 
+#[cfg(feature = "embedded")]
+use web_protocol::{CallArgument, CallMode, ObjectKind, ToPage};
+
 use super::{Host, Reply};
 
 #[repr(C)]
@@ -16,7 +19,34 @@ struct Field {
 
 type Emit = unsafe extern "C" fn(*mut c_void, *const u16, usize, &Field) -> bool;
 
+#[cfg(feature = "embedded")]
+#[repr(C)]
+struct Argument {
+    object: u64,
+    json: *const u16,
+    length: usize,
+}
+
+#[cfg(feature = "embedded")]
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub(super) enum Operation { Retain, InvokeRetain, InvokeValue, InvokeAwait }
+
+#[cfg(feature = "embedded")]
+#[repr(C)]
+struct Invocation {
+    operation: Operation,
+    receiver: u64,
+    arguments: *const Argument,
+    count: usize,
+}
+
 unsafe extern "C" {
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_inspect_object(page: *mut c_void, id: u64, source: *const u8, length: usize,
+        request: &Invocation, context: *mut c_void, emit: Emit) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_release_object(page: *mut c_void, id: u64) -> bool;
     unsafe fn lb_inspect(page: *mut c_void, source: *const u8, length: usize,
         context: *mut c_void, emit: Emit) -> c_int;
     #[cfg(feature = "embedded")]
@@ -33,6 +63,14 @@ unsafe extern "C" {
 pub(super) enum Inspection<'a> {
     #[cfg(feature = "embedded")]
     Dedicated(&'a str),
+    #[cfg(feature = "embedded")]
+    Objects {
+        source: &'a str,
+        receiver: Option<NonZeroU64>,
+        arguments: &'a [CallArgument],
+        data: &'a [u16],
+        operation: Operation,
+    },
     Immediate { source: &'a str, by_value: bool },
     #[cfg(feature = "embedded")]
     Await(&'a str),
@@ -44,6 +82,8 @@ enum Output {
     Empty,
     Undefined,
     Scalar(Value),
+    #[cfg(feature = "embedded")]
+    Reference(ObjectKind),
     Object { fields: Vec<(Vec<u16>, Value)>, remaining: usize },
 }
 
@@ -58,6 +98,18 @@ unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize,
         if fields.len() >= MAX_VALUE_NODES - 1 { return false; }
         let Some(bytes) = remaining.checked_sub(2 * (size + field.length)) else { return false; };
         *remaining = bytes;
+    }
+    #[cfg(feature = "embedded")]
+    if root && (7..=11).contains(&field.kind) {
+        *output = Output::Reference(match field.kind {
+            7 => ObjectKind::Object,
+            8 => ObjectKind::Function,
+            9 => ObjectKind::Array,
+            10 => ObjectKind::Node,
+            11 => ObjectKind::Promise,
+            _ => return false,
+        });
+        return true;
     }
     let value = match field.kind {
         0 if root => { *output = Output::Undefined; return true; }
@@ -88,6 +140,33 @@ unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize,
 
 impl Host {
     #[cfg(feature = "embedded")]
+    pub(super) fn release_object(&mut self, id: NonZeroU64, object: NonZeroU64) -> Result<Reply, Failure> {
+        // SAFETY: the worker owns the live page and passes an opaque request number.
+        if !unsafe { lb_release_object(self.page, object.get()) } { return Err(Failure::Unsupported); }
+        Ok((FromPage::ObjectReleased { id }, None))
+    }
+
+    #[cfg(feature = "embedded")]
+    pub(super) fn inspect_object(&mut self, request: &ToPage, bytes: &[u8]) -> Result<Reply, Failure> {
+        let (declaration, receiver, arguments, operation) = match request {
+            ToPage::Retain { bytes, .. } => (*bytes, None, &[][..], Operation::Retain),
+            ToPage::CallFunction { declaration, receiver, arguments, mode, .. } => {
+                let op = match mode {
+                    CallMode::Handle => Operation::InvokeRetain,
+                    CallMode::Value => Operation::InvokeValue,
+                    CallMode::AwaitValue => Operation::InvokeAwait,
+                };
+                (*declaration, *receiver, arguments.as_slice(), op)
+            }
+            _ => return Err(Failure::Internal),
+        };
+        let (source, encoded) = bytes.split_at_checked(declaration as usize).ok_or(Failure::Internal)?;
+        let source = Self::script_source(source)?;
+        let data = Utf16::Script.decode(encoded).map_err(|_| Failure::Internal)?;
+        self.inspect(request.id(), Inspection::Objects { source: &source, receiver, arguments, data: &data, operation })
+    }
+
+    #[cfg(feature = "embedded")]
     pub(super) fn cancel_evaluation(&mut self, id: NonZeroU64, evaluation: NonZeroU64) -> Result<Reply, Failure> {
         // SAFETY: the page is live on its owner thread. The ID never identifies a pointer.
         if !unsafe { lb_cancel_awaited(self.page, evaluation.get()) } { return Err(Failure::Unsupported); }
@@ -107,21 +186,57 @@ impl Host {
     fn read_value(page: *mut c_void, id: NonZeroU64, operation: Inspection<'_>) -> Result<Reply, Failure> {
         let mut output = Output::Empty;
         let context = std::ptr::from_mut(&mut output).cast();
-        let by_value = !matches!(operation, Inspection::Immediate { by_value: false, .. });
-        // SAFETY: the worker owns the live document. The callback cannot reenter
-        // the VM. Each call lends only its local output and any source bytes.
-        // A pending evaluation retains a JS root, never the source or sink.
-        let status = unsafe {
-            match operation {
-                #[cfg(feature = "embedded")]
-                Inspection::Dedicated(source) => lb_inspect_dedicated(source.as_ptr(), source.len(), context, receive),
-                Inspection::Immediate { source, .. } =>
-                    lb_inspect(page, source.as_ptr(), source.len(), context, receive),
-                #[cfg(feature = "embedded")]
-                Inspection::Await(source) =>
-                    lb_await(page, id.get(), source.as_ptr(), source.len(), context, receive),
-                #[cfg(feature = "embedded")]
-                Inspection::Poll(evaluation) => lb_poll_awaited(page, evaluation.get(), context, receive),
+        let by_value;
+        let status = match operation {
+            #[cfg(feature = "embedded")]
+            Inspection::Dedicated(source) => {
+                by_value = true;
+                // SAFETY: the worker owns its VM and lends source and sink for the synchronous call.
+                unsafe { lb_inspect_dedicated(source.as_ptr(), source.len(), context, receive) }
+            }
+            Inspection::Immediate { source, by_value: copy } => {
+                by_value = copy;
+                // SAFETY: the document is live and the sink does not call back into the VM.
+                unsafe { lb_inspect(page, source.as_ptr(), source.len(), context, receive) }
+            }
+            #[cfg(feature = "embedded")]
+            Inspection::Await(source) => {
+                by_value = true;
+                // SAFETY: the active page retains only a Promise root after this call.
+                unsafe { lb_await(page, id.get(), source.as_ptr(), source.len(), context, receive) }
+            }
+            #[cfg(feature = "embedded")]
+            Inspection::Poll(evaluation) => {
+                by_value = true;
+                // SAFETY: the page is live. Poll borrows only the local result sink.
+                unsafe { lb_poll_awaited(page, evaluation.get(), context, receive) }
+            }
+            #[cfg(feature = "embedded")]
+            Inspection::Objects { source, receiver, arguments, mut data, operation } => {
+                by_value = matches!(operation, Operation::InvokeValue | Operation::InvokeAwait);
+                let mut values = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    let (object, json) = match *argument {
+                        CallArgument::Object(id) => (id.get(), &[][..]),
+                        CallArgument::Undefined => (0, &[][..]),
+                        CallArgument::Json { bytes } => {
+                            let (value, rest) = data.split_at_checked(bytes as usize / 2).ok_or(Failure::Internal)?;
+                            data = rest;
+                            (0, value)
+                        }
+                    };
+                    values.push(Argument { object, json: json.as_ptr(), length: json.len() });
+                }
+                if !data.is_empty() { return Err(Failure::Internal); }
+                let request = Invocation {
+                    operation,
+                    receiver: receiver.map_or(0, NonZeroU64::get),
+                    arguments: values.as_ptr(),
+                    count: values.len(),
+                };
+                // SAFETY: the worker owns the active page. The source, argument records,
+                // aligned JSON slices and result sink all outlive the synchronous call.
+                unsafe { lb_inspect_object(page, id.get(), source.as_ptr(), source.len(), &request, context, receive) }
             }
         };
         let unsupported = || {
@@ -147,6 +262,8 @@ impl Host {
             Ok((result, data))
         };
         let value = match output {
+            #[cfg(feature = "embedded")]
+            Output::Reference(kind) if !by_value && status == 0 => return Ok((FromPage::Retained { id, kind }, None)),
             Output::Undefined => Primitive::Undefined,
             Output::Scalar(Value::Null) => Primitive::Null,
             Output::Scalar(Value::Boolean(value)) => Primitive::Boolean(value),

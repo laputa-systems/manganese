@@ -64,6 +64,8 @@ class Case(StrEnum):
     CHILD_INPUT = 'child-input'
     CHILD_BUDGET = 'child-budget'
     CHILD_NETWORK = 'child-network'
+    HANDLE_BUDGET = 'handle-budget'
+    OBJECT_HANDLES = 'object-handles'
     CHILD_TREE = 'child-tree'
     CHILD_FORM = 'child-form'
     CHILD_LOAD = 'child-load'
@@ -1141,6 +1143,140 @@ def queued_fetches(client: capture.Cdp) -> None:
         evaluate("Promise.all(held)", ['discount', '{"id":"tea","name":"Jasmine tea"}',
                                        '{"regular":"$3","discount":"$2"}', '{"available":true}'])
         received(['/query-0', '/query-2', '/query-3', '/query-5'])
+
+def handle_budget(client: capture.Cdp) -> None:
+    with application('') as (url, _, _, _), capture.visit(client, url) as page:
+        targets = client.send('Target.getTargets')['targetInfos']
+        [target] = [entry['targetId'] for entry in targets if entry['url'] == url]
+        other = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+
+        def keep(session: str) -> str:
+            return client.send('Runtime.evaluate', {
+                'expression': '({self:document})', 'objectGroup': 'shared',
+            }, session=session)['result']['objectId']
+
+        def rejected(method: str, params: dict[str, object], code: int) -> None:
+            try:
+                client.send('Runtime.' + method, params, session=page, timeout=5)
+            except CdpError as error:
+                if error.error.get('code') == code:
+                    return
+                raise
+            raise ValueError(f'accepted invalid Runtime.{method}')
+
+        owned = keep(page)
+        foreign = keep(other)
+        call = {'objectId': owned, 'functionDeclaration': 'function(){window.invalid=true}'}
+        rejected('callFunctionOn', dict(call, objectId=foreign), -32000)
+        rejected('callFunctionOn', dict(call, arguments=[{'objectId': foreign}]), -32000)
+        rejected('releaseObject', {'objectId': foreign}, -32000)
+        rejected('callFunctionOn', dict(call, arguments=[{'value': 1, 'objectId': owned}]), -32602)
+        rejected('callFunctionOn', dict(call, arguments=[{}] * 65), -32602)
+        value = client.send('Runtime.callFunctionOn', {
+            'functionDeclaration': """function(data) {
+                return Object.hasOwn(data,'__proto__') && data.__proto__===17 && data.s.charCodeAt(0)===55296;
+            }""",
+            'objectId': owned, 'returnByValue': True, 'arguments': [{'value': {'__proto__': 17, 's': '\ud800'}}],
+        }, session=page)
+        if value['result'].get('value') is not True:
+            raise ValueError(f'lost JSON key or UTF-16 code unit: {value}')
+        client.send('Runtime.releaseObjectGroup', {'objectGroup': 'shared'}, session=page)
+        value = client.send('Runtime.callFunctionOn', {
+            'functionDeclaration': 'function(){return this.self===document}',
+            'objectId': foreign, 'returnByValue': True,
+        }, session=other)
+        if value['result'].get('value') is not True:
+            raise ValueError('released another session’s group')
+        ids = {keep(other) for _ in range(255)}
+        if len(ids) != 255 or foreign in ids:
+            raise ValueError('reused a live object ID')
+        rejected('evaluate', {'expression': 'window.invalid=true; ({})'}, -32000)
+        if text(client, page, 'String(window.invalid)') != 'undefined':
+            raise ValueError('rejected call ran code')
+        client.send('Target.detachFromTarget', {'sessionId': other})
+        if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != other:
+            raise ValueError('unrelated session detached')
+        if keep(page) in ids:
+            raise ValueError('reused detached session identifier')
+
+
+def object_handles(client: capture.Cdp) -> None:
+    html = '<!doctype html><title>world</title><body><button id="item">start</button>'
+    assets = {'/menu': ('text/html', html.encode()), '/menu?next': ('text/html', html.encode())}
+    with application('', assets=assets) as (url, _, _, _), capture.visit(client, url) as page:
+        def result(method: str, **params: object) -> dict[str, object]:
+            response = client.send('Runtime.' + method, params, session=page, timeout=6)
+            if 'exceptionDetails' in response:
+                raise ValueError(f'exception during {method}: {response!r}')
+            return response['result']
+
+        def rejected(object_id: str) -> None:
+            try:
+                client.send('Runtime.callFunctionOn', {
+                    'objectId': object_id,
+                    'functionDeclaration': 'function(){window.stale=true}',
+                }, session=page, timeout=5)
+            except CdpError as error:
+                if error.error.get('code') == -32000:
+                    return
+                raise
+            raise ValueError('retained an invalid object')
+
+        client.events.clear()
+        client.send('Runtime.enable', session=page)
+        context = client.wait_event('Runtime.executionContextCreated', session=page, timeout=6)['context']
+        response = result('evaluate', expression="""({
+            item:document.getElementById('item'), count:1,
+            get fail(){document.title='read'; throw Error('unexpected getter')}
+        })""", objectGroup='cart')
+        node = result('evaluate', expression="document.getElementById('item')")
+        if response['type'] != 'object' or node.get('subtype') != 'node':
+            raise ValueError(f'wrong object types: {response}, {node}')
+        receiver = response['objectId']
+        item = node['objectId']
+        for total in (4, 7):
+            client.send('HeapProfiler.collectGarbage', {}, session=page)
+            value = result('callFunctionOn', objectId=receiver, functionDeclaration="""function(el,n) {
+                if(this.item!==el) throw Error('lost node');
+                this.count+=n;
+                el.textContent=String(this.count);
+                return this.count;
+            }""", arguments=[{'objectId': item}, {'value': 3}], returnByValue=True)
+            if value.get('value') != total:
+                raise ValueError(f'lost receiver state: {value}')
+        if text(client, page, "document.title+'|'+document.body.innerText.trim()") != 'world|7':
+            raise ValueError('getter executed or missing element edit')
+        args = [{'value': {'key': 17, 'rows': [True, None, '"\\\nλ']}}, {}]
+        value = result('callFunctionOn', executionContextId=context['id'], functionDeclaration="""function(data, empty) {
+            return this===window && data.key===17 && empty===undefined && data.rows[0] &&
+                data.rows[1]===null ? data.rows[2] : 'fail';
+        }""", arguments=args, returnByValue=True)
+        if value.get('value') != args[0]['value']['rows'][2]:
+            raise ValueError(f'wrong execution context or argument decoding: {value}')
+        copy = result('callFunctionOn', objectId=receiver, functionDeclaration='function(){return [this.item]}')
+        if copy.get('subtype') != 'array':
+            raise ValueError(f'lost returned reference: {copy}')
+        value = result('callFunctionOn', objectId=copy['objectId'], returnByValue=True, awaitPromise=True,
+                       functionDeclaration="""function(){return new Promise(done=>setTimeout(()=>done(this[0].id),10))}""")
+        if value.get('value') != 'item':
+            raise ValueError(f'wrong async result: {value}')
+        client.send('Runtime.releaseObjectGroup', {'objectGroup': 'cart'}, session=page)
+        rejected(receiver)
+        rejected(copy['objectId'])
+        if result('callFunctionOn', objectId=item, returnByValue=True,
+                  functionDeclaration='function(){return this.id}')['value'] != 'item':
+            raise ValueError('lost ungrouped object')
+        client.send('Runtime.releaseObject', {'objectId': item}, session=page)
+        rejected(item)
+        if text(client, page, 'String(window.stale)') != 'undefined':
+            raise ValueError('called stale receiver')
+        previous = result('evaluate', expression='document')['objectId']
+        client.send('Page.enable', session=page)
+        client.events.clear()
+        client.send('Page.navigate', {'url': url + '?next'}, session=page)
+        client.wait_event('Page.loadEventFired', session=page, timeout=6)
+        rejected(previous)
+
 
 def promises(client: capture.Cdp) -> None:
     assets = {'/tea': ('text/plain', b'oolong')}
@@ -3564,6 +3700,7 @@ def connected(browser: Path, profile: Path | None = None) -> Iterator[capture.Cd
 
 
 CONTROL_CASES = {
+    Case.OBJECT_HANDLES: object_handles,
     Case.CHILD_TREE: child_tree,
     Case.CHILD_NETWORK: child_network,
     Case.REMOTE_FRAME: remote_frame,
@@ -3693,6 +3830,8 @@ def run(browser: Path, case: Case) -> None:
             keyboard(client)
         elif case is Case.SERVICES:
             timed_services(client)
+        elif case is Case.HANDLE_BUDGET:
+            handle_budget(client)
         elif case is Case.PROMISES:
             promises(client)
             pending_evaluations(client)

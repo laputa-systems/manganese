@@ -1,0 +1,142 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -97,4 +97,5 @@
+ pub enum Evaluation {
+     Pending(NonZeroU64),
++    Retained(NonZeroU64, web_protocol::ObjectKind),
+     Returned(Value),
+     ByValue(web_protocol::InspectorValue),
+@@ -575,9 +576,24 @@
+             ToPage::EvaluateByValue { id, bytes }
+         } else {
+-            ToPage::Evaluate { id, bytes }
++            ToPage::Retain { id, bytes }
+         };
+         self.read_evaluation(request, Some(&data))
+     }
+
++    pub(crate) fn call_function(&mut self, receiver: Option<NonZeroU64>, declaration: u32,
++        arguments: Vec<web_protocol::CallArgument>, mode: web_protocol::CallMode, data: &[u8],
++    ) -> io::Result<Evaluation> {
++        let id = self.process.next;
++        self.read_evaluation(ToPage::CallFunction { id, receiver, declaration, arguments, mode }, Some(data))
++    }
++
++    pub(crate) fn release_object(&mut self, object: NonZeroU64) -> io::Result<()> {
++        let request = ToPage::ReleaseObject { id: self.process.next, object };
++        match self.process.call(request, None)?.0 {
++            FromPage::ObjectReleased { .. } => Ok(()),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
+     pub fn poll_evaluation(&mut self, evaluation: NonZeroU64) -> io::Result<Evaluation> {
+         self.read_evaluation(ToPage::PollEvaluation { id: self.process.next, evaluation }, None)
+@@ -609,4 +625,5 @@
+         let decode = |value| decode_primitive(value, data);
+         match reply {
++            FromPage::Retained { kind, .. } => Ok(Evaluation::Retained(evaluation, kind)),
+             FromPage::EvaluationPending { .. } => Ok(Evaluation::Pending(evaluation)),
+             FromPage::Evaluated { value, .. } => Ok(Evaluation::Returned(decode(value)?)),
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -40,4 +40,5 @@
+     child: frame_host::Child,
+     local_frames: Vec<inspector::LocalIdentity>,
++    objects: Vec<inspector::RemoteObject>,
+     socket: crate::network::socket::PageSocket,
+     dedicated: crate::network::dedicated::Dedicated,
+@@ -112,4 +113,5 @@
+     fn poll_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
+         if self.document.is_closed() { return Ok(()); }
++        self.release_detached_objects()?;
+         let result = self.update_requests(events).and_then(|()| self.poll_evaluations());
+         if result.is_err() { self.abandon_evaluations(); }
+@@ -210,5 +212,6 @@
+             return Poll::Ready(Some(Action::Frame(result)));
+         }
+-        if self.wake().is_some_and(|deadline| deadline <= Instant::now()) || self.has_detached_evaluation() {
++        if self.wake().is_some_and(|deadline| deadline <= Instant::now())
++            || self.has_detached_evaluation() || self.has_detached_object() {
+             return Poll::Ready(Some(Action::Wake));
+         }
+@@ -413,5 +416,5 @@
+             agent: command.user_agent_override(),
+             frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), navigation: None,
+-            child: frame_host::Child::default(), local_frames: Vec::new(),
++            child: frame_host::Child::default(), local_frames: Vec::new(), objects: Vec::new(),
+             socket: crate::network::socket::PageSocket::default(),
+             dedicated: crate::network::dedicated::Dedicated::default(), evaluations: Vec::new(),
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -8,4 +8,5 @@
+ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/emulation.rs"));
+ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/await.rs"));
++include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../oracle/harness/engine-page/handles.rs"));
+
+ pub(super) use dom::{Dom, NodeIds};
+@@ -151,11 +152,11 @@
+     }
+
+-    fn expression(params: Option<&[u8]>, context: i32, unique_id: UniqueContextId) -> Result<(Vec<u16>, bool, bool)> {
++    fn expression(params: Option<&[u8]>, context: i32, unique_id: UniqueContextId) -> Result<(Vec<u16>, EvaluationOptions)> {
+         use FieldKind::{Bool, Double, Int, Object, String as Text, Utf16};
+-        let [source, id, unique, command_line, gesture, side_effect, timeout, repl, options, by_value, await_promise] = fields(params, [
++        let [source, id, unique, command_line, gesture, side_effect, timeout, repl, options, by_value, await_promise, group] = fields(params, [
+             required("expression", Utf16), optional("contextId", Int), optional("uniqueContextId", Text),
+             optional("includeCommandLineAPI", Bool), optional("userGesture", Bool), optional("throwOnSideEffect", Bool),
+             optional("timeout", Double), optional("replMode", Bool), optional("serializationOptions", Object),
+-            optional("returnByValue", Bool), optional("awaitPromise", Bool),
++            optional("returnByValue", Bool), optional("awaitPromise", Bool), optional("objectGroup", Text),
+         ])?;
+         let Some(FieldValue::Utf16(source)) = source else { return Err(Error::Invalid("expression".into())); };
+@@ -180,16 +181,12 @@
+         let by_value = matches!(by_value, Some(FieldValue::Bool(true)));
+         let awaited = matches!(await_promise, Some(FieldValue::Bool(true)));
+-        Ok((source, by_value, awaited))
++        Ok((source, EvaluationOptions { by_value, awaited, group: object_group(group)? }))
+     }
+
+-    fn evaluate(&mut self, params: Option<&[u8]>) -> Result<Dispatch> {
+-        let (source, by_value, awaited) = Self::expression(params, self.context, self.unique)?;
+-        if awaited && self.evaluations.len() >= 16 {
+-            return Err(Error::Unavailable("Too many pending evaluations".into()));
+-        }
+-        match self.page.evaluate(&source, by_value, awaited)? {
+-            Evaluation::Pending(evaluation) => Ok(Dispatch::Await { evaluation, by_value }),
+-            value => self.evaluation_result(value, by_value, awaited).map(Dispatch::Ready),
+-        }
++    fn evaluate(&mut self, params: Option<&[u8]>, client: RendererClient) -> Result<Dispatch> {
++        let (source, options) = Self::expression(params, self.context, self.unique)?;
++        self.check_capacity(&options)?;
++        let value = self.page.evaluate(&source, options.by_value, options.awaited)?;
++        self.inspected(value, options, client)
+     }
+
+@@ -200,4 +197,5 @@
+     fn format_evaluation(value: Evaluation, by_value: bool, awaited: bool, context: i32, exception_id: &mut u32) -> Result<String> {
+         match value {
++            Evaluation::Retained(..) => Err(Error::Unavailable("Unexpected object reference".into())),
+             Evaluation::Pending(_) => Err(Error::Unavailable("Evaluation did not settle".into())),
+             Evaluation::ByValue(_) if !by_value => Err(Error::Unavailable("Remote object handles unavailable".into())),
+@@ -365,6 +363,12 @@
+             "Runtime.evaluate" => {
+                 *poll_requests = true;
+-                return self.evaluate(params);
++                return self.evaluate(params, request.client());
++            }
++            "Runtime.callFunctionOn" => {
++                *poll_requests = true;
++                return self.call_function(params, request.client());
+             }
++            "Runtime.releaseObject" => self.release_object(params, &request.client())?,
++            "Runtime.releaseObjectGroup" => self.release_group(params, &request.client())?,
+             "Input.dispatchKeyEvent" | "Input.insertText" => {
+                 let input = if method == "Input.insertText" { keyboard::insert(params)? } else { keyboard::event(params)? };
+@@ -437,5 +441,5 @@
+             let cbor = to_cbor(message).map_err(|_| Error::Invalid("Invalid message".into()))?;
+             let request = Dispatchable::parse(&cbor).map_err(|_| Error::Invalid("Invalid command".into()))?;
+-            let (source, by_value, awaited) = Tab::expression(request.params(), 1, unique)?;
++            let (source, EvaluationOptions { by_value, awaited, .. }) = Tab::expression(request.params(), 1, unique)?;
+             if awaited { return Err(Error::Unavailable("Worker promise evaluation unavailable".into())); }
+             let bytes = web_protocol::Utf16::Script.encode(&source).map_err(|_| Error::Invalid("Invalid source".into()))?;
