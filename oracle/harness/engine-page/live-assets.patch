@@ -100,12 +100,12 @@
 @@ -152,6 +171,6 @@
          let document = if self.kind == Kind::Document { url } else { &base.url[..Position::AfterQuery] };
 -        let (initiator, priority) = match self.kind {
--            Kind::Document => (r#"{"type":"other"}"#.to_owned(), "VeryHigh"),
--            Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), "High"),
+-            Kind::Document => (r#"{"type":"other"}"#.to_owned(), FetchPriority::VeryHigh),
+-            Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), FetchPriority::High),
 -            Kind::Script | Kind::Style | Kind::Image | Kind::ChildDocument => (
 +        let (initiator, priority) = match self.initiator {
-+            Initiator::Navigation => (r#"{"type":"other"}"#.to_owned(), "VeryHigh"),
-+            Initiator::Script => (r#"{"type":"script"}"#.to_owned(), "High"),
++            Initiator::Navigation => (r#"{"type":"other"}"#.to_owned(), FetchPriority::VeryHigh),
++            Initiator::Script => (r#"{"type":"script"}"#.to_owned(), FetchPriority::High),
 +            Initiator::Parser => (
                  format!(r#"{{"type":"parser","url":{}}}"#, string(document)),
 @@ -167,6 +186,6 @@

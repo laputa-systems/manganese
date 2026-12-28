@@ -227,8 +227,10 @@ fn masked_text(payload: &[u8]) -> Vec<u8> {
 }
 
 fn field(message: &str, name: &str) -> String {
-    let prefix = format!("\"{name}\":\"");
-    message.split(&prefix).nth(1).expect("field exists").split('"').next().unwrap().to_owned()
+    let prefix = format!("\"{name}\":");
+    let (_, rest) = message.split_once(&prefix).expect("field exists");
+    let value = rest.trim_start().strip_prefix('"').expect("string field");
+    value.split_once('"').expect("closing quote").0.into()
 }
 
 fn send_command(stream: &mut TcpStream, command: &str) {
@@ -237,6 +239,48 @@ fn send_command(stream: &mut TcpStream, command: &str) {
 
 fn next_message(stream: &mut TcpStream) -> String {
     String::from_utf8(read_frame(stream).expect("a frame").1).expect("UTF-8")
+}
+
+#[test]
+fn stalled_fetches_are_bounded_and_release_their_own_slots() {
+    use devtools_endpoint::endpoint::{DocumentDecision, FetchPriority, FetchRequest, FetchResource, MAX_ACTIVE_SUBRESOURCES};
+
+    let (endpoint, _navigation) = Endpoint::start_browser(
+        "127.0.0.1:0".parse().unwrap(), launch::embedded_config(), launch::random_registry(),
+    ).unwrap();
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    send_command(&mut page, r#"{"id":1,"method":"Fetch.enable"}"#);
+    assert!(next_message(&mut page).contains(r#""result":{}"#));
+    let publisher = endpoint.event_publisher();
+    let start = |network_id: &'static str| {
+        Box::pin(publisher.pause_request(launch::PAGE_ID, FetchRequest {
+            frame: launch::PAGE_ID, network_id, resource: FetchResource::Xhr, priority: FetchPriority::High,
+            url: "http://example.invalid/api", headers: &[(b"Cookie", b"private=value")],
+        }))
+    };
+    let mut held = Vec::new();
+    for _ in 0..=MAX_ACTIVE_SUBRESOURCES {
+        let mut request = start("pending");
+        assert!(smol::block_on(smol::future::poll_once(request.as_mut())).is_none());
+        let event = next_message(&mut page);
+        assert!(event.contains("Fetch.requestPaused") && !event.contains("private=value"), "{event}");
+        held.push((field(&event, "requestId"), request));
+    }
+    let refused = smol::block_on(smol::future::poll_once(start("overflow")));
+    assert!(matches!(refused, Some(DocumentDecision::Fail(-12))));
+    let (removed, cancel) = held.swap_remove(1);
+    drop(cancel);
+    let mut next = start("replacement");
+    assert!(smol::block_on(smol::future::poll_once(next.as_mut())).is_none());
+    let event = next_message(&mut page);
+    assert_ne!(field(&event, "requestId"), removed);
+    send_command(&mut page, &format!(r#"{{"id":2,"method":"Fetch.continueRequest","params":{{"requestId":"{removed}"}}}}"#));
+    assert!(next_message(&mut page).contains("Invalid InterceptionId."));
+    send_command(&mut page, r#"{"id":3,"method":"Fetch.disable"}"#);
+    assert!(next_message(&mut page).contains(r#""result":{}"#));
+    for request in held.into_iter().map(|(_, request)| request).chain([next]) {
+        assert!(matches!(smol::block_on(smol::future::poll_once(request)), Some(DocumentDecision::Continue(None))));
+    }
 }
 
 #[test]

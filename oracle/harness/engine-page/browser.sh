@@ -32,6 +32,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/image-network.patc
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/wasm-response.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/live-assets.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/page-navigation.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/blocked-image.patch"
 child=crates/manganese/src/child.rs
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")

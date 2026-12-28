@@ -17,7 +17,10 @@ use smol::Async;
 
 use crate::cdp::UserAgentOverride;
 pub use crate::downloads::DownloadCancellation;
-pub use crate::fetch_interception::{AuthenticationResponse, AuthenticationScheme, DocumentDecision, DocumentInterception, DocumentRequest, FulfilledDocument};
+pub use crate::fetch_interception::{
+    AuthenticationResponse, AuthenticationScheme, DocumentDecision, DocumentInterception, DocumentRequest, FetchPriority,
+    FetchRequest, FetchResource, FulfilledDocument,
+};
 use crate::connection::Connection;
 use crate::connection::BrowserClose;
 use crate::handler::Config;
@@ -679,13 +682,23 @@ impl EventPublisher {
     /// Waits for the first Fetch-enabled session on the target to continue this request.
     /// Disabling Fetch, detaching the session or closing the endpoint releases the pause.
     pub async fn pause_document_request(&self, request: DocumentRequest<'_>) -> DocumentDecision {
+        self.pause_request(request.frame, FetchRequest {
+            frame: request.frame, network_id: request.loader, resource: FetchResource::Document,
+            priority: FetchPriority::VeryHigh, url: request.url, headers: request.headers,
+        }).await
+    }
+
+    /// Offer a request to the first matching debugger. A matched pause that
+    /// cannot be registered or published must never dispatch the request.
+    pub async fn pause_request(&self, target: &str, request: FetchRequest<'_>) -> DocumentDecision {
         let paused = self.0.upgrade().and_then(|handler| {
-            handler.subscribers(&Session::Page(request.frame.to_owned())).iter().find_map(|sink| {
+            handler.subscribers(&Session::Page(target.to_owned())).iter().find_map(|sink| {
                 crate::fetch_interception::PausedRequest::begin(sink, &handler.fetch_id, &request)
             })
         });
         match paused {
-            Some(paused) => paused.wait().await,
+            Some(Ok(paused)) => paused.wait().await,
+            Some(Err(())) => DocumentDecision::Fail(-12),
             None => DocumentDecision::Continue(None),
         }
     }

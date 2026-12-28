@@ -9,12 +9,17 @@ use crate::json::{Json, pretty};
 #[derive(Default)]
 pub(crate) struct FetchSession {
     settings: Option<Arc<FetchSettings>>,
-    pending: Option<PendingRequest>,
+    pending: Vec<PendingRequest>,
 }
 
 pub(crate) struct FetchSettings {
     pub(crate) handle_auth: bool,
-    pub(crate) documents: Vec<String>,
+    pub(crate) patterns: Vec<RequestPattern>,
+}
+
+pub(crate) struct RequestPattern {
+    pub(crate) resource: Option<FetchResource>,
+    pub(crate) url: String,
 }
 
 struct PendingRequest {
@@ -34,27 +39,31 @@ impl FetchSession {
 
     pub(crate) fn disable(&mut self) {
         self.settings.take();
-        self.pending.take();
+        self.pending.clear();
     }
 
     pub(crate) fn resume(&mut self, id: &str, decision: RequestDecision) -> Result<(), ResolutionError> {
-        let pending = self.pending.take_if(|request| request.id == id && matches!(request.phase, InterceptionPhase::BeforeRequest(_)));
-        let Some(PendingRequest { phase: InterceptionPhase::BeforeRequest(resume), .. }) = pending else {
-            return Err(self.mismatch(id, ResolutionError::AuthResponseRequired));
+        let slot = self.slot(id)?;
+        let InterceptionPhase::BeforeRequest(resume) = &self.pending[slot].phase else {
+            return Err(ResolutionError::AuthResponseRequired);
         };
-        resume.try_send(decision).map_err(|_| ResolutionError::UnknownInterception)
+        let result = resume.try_send(decision);
+        self.pending.swap_remove(slot);
+        result.map_err(|_| ResolutionError::UnknownInterception)
     }
 
     pub(crate) fn respond_to_auth(&mut self, id: &str, response: AuthenticationResponse) -> Result<(), ResolutionError> {
-        let pending = self.pending.take_if(|request| request.id == id && matches!(request.phase, InterceptionPhase::Authentication(_)));
-        let Some(PendingRequest { phase: InterceptionPhase::Authentication(resume), .. }) = pending else {
-            return Err(self.mismatch(id, ResolutionError::AuthResponseNotExpected));
+        let slot = self.slot(id)?;
+        let InterceptionPhase::Authentication(resume) = &self.pending[slot].phase else {
+            return Err(ResolutionError::AuthResponseNotExpected);
         };
-        resume.try_send(response).map_err(|_| ResolutionError::UnknownInterception)
+        let result = resume.try_send(response);
+        self.pending.swap_remove(slot);
+        result.map_err(|_| ResolutionError::UnknownInterception)
     }
 
-    fn mismatch(&self, id: &str, wrong_phase: ResolutionError) -> ResolutionError {
-        if self.pending.as_ref().is_some_and(|request| request.id == id) { wrong_phase } else { ResolutionError::UnknownInterception }
+    fn slot(&self, id: &str) -> Result<usize, ResolutionError> {
+        self.pending.iter().position(|request| request.id == id).ok_or(ResolutionError::UnknownInterception)
     }
 }
 
@@ -99,6 +108,53 @@ pub enum DocumentDecision {
     Fail(i32),
 }
 
+/// Resource types that the browser can pause at the request stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchResource { Document, Stylesheet, Script, Image, Xhr }
+
+impl FetchResource {
+    pub(crate) const SUPPORTED: [Self; 5] = [Self::Document, Self::Stylesheet, Self::Script, Self::Image, Self::Xhr];
+
+    /// Name shared by the Network and Fetch domains.
+    pub const fn protocol_name(self) -> &'static str {
+        match self {
+            Self::Document => "Document", Self::Stylesheet => "Stylesheet", Self::Script => "Script",
+            Self::Image => "Image", Self::Xhr => "XHR",
+        }
+    }
+}
+
+impl std::fmt::Display for FetchResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.protocol_name()) }
+}
+
+/// Initial priority of a paused GET.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchPriority { High, VeryHigh }
+
+impl FetchPriority {
+    /// Value of Network.Request.initialPriority.
+    pub const fn protocol_name(self) -> &'static str {
+        match self { Self::High => "High", Self::VeryHigh => "VeryHigh" }
+    }
+}
+
+impl std::fmt::Display for FetchPriority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.protocol_name()) }
+}
+
+/// A browser request before dispatch, with its matching Network identity.
+pub struct FetchRequest<'a> {
+    /// Frame reported in Network.requestWillBeSent.
+    pub frame: &'a str,
+    /// The Network request ID. Only a top-level GET uses the loader ID.
+    pub network_id: &'a str,
+    pub resource: FetchResource,
+    pub priority: FetchPriority,
+    pub url: &'a str,
+    pub headers: &'a [(&'a [u8], &'a [u8])],
+}
+
 /// The request fields exposed by the Fetch domain for a document navigation.
 pub struct DocumentRequest<'a> {
     /// The target frame that will receive the response.
@@ -138,6 +194,7 @@ pub struct DocumentInterception {
     id: String,
     frame: String,
     request: Json,
+    resource: FetchResource,
 }
 
 pub(crate) struct PausedRequest {
@@ -151,32 +208,42 @@ struct PendingPause {
     id: String,
 }
 
+const MAX_PAUSES: usize = crate::endpoint::MAX_ACTIVE_SUBRESOURCES + 1;
+
 impl PausedRequest {
-    pub(crate) fn begin(sink: &Arc<SessionSink>, identities: &AtomicU64, document: &DocumentRequest<'_>) -> Option<Self> {
+    pub(crate) fn begin(sink: &Arc<SessionSink>, identities: &AtomicU64, input: &FetchRequest<'_>) -> Option<Result<Self, ()>> {
         let (id, settings, continuation) = {
             let mut state = sink.fetch.lock().expect("fetch session state is not poisoned");
-            if state.pending.is_some() || !sink.is_active() { return None; }
+            if !sink.is_active() { return None; }
             let settings = state.settings.as_ref()?;
-            if !settings.documents.iter().any(|pattern| matches_url(pattern.as_bytes(), document.url.as_bytes())) { return None; }
+            if !settings.patterns.iter().any(|pattern| {
+                pattern.resource.is_none_or(|resource| resource == input.resource)
+                    && matches_url(pattern.url.as_bytes(), input.url.as_bytes())
+            }) { return None; }
+            if state.pending.len() >= MAX_PAUSES { return Some(Err(())); }
             let settings = Arc::downgrade(settings);
-            let sequence = identities.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).ok()?;
+            let Ok(sequence) = identities.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)) else {
+                return Some(Err(()));
+            };
             let id = format!("interception-job-{sequence}.0");
             let (resume, continuation) = smol::channel::bounded(1);
-            state.pending = Some(PendingRequest { id: id.clone(), phase: InterceptionPhase::BeforeRequest(resume) });
+            state.pending.push(PendingRequest { id: id.clone(), phase: InterceptionPhase::BeforeRequest(resume) });
             (id, settings, continuation)
         };
-        let headers = document.headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(b"cookie"))
+        let headers = input.headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(b"cookie"))
             .map(|(name, value)| (String::from_utf8_lossy(name).into_owned(), Json::str(String::from_utf8_lossy(value))))
             .collect();
-        let request = Json::dict([("url", Json::str(document.url)), ("method", Json::str("GET")),
-            ("headers", Json::Dict(headers)), ("initialPriority", Json::str("VeryHigh")),
+        let request = Json::dict([("url", Json::str(input.url)), ("method", Json::str("GET")),
+            ("headers", Json::Dict(headers)), ("initialPriority", Json::str(input.priority.protocol_name())),
             ("referrerPolicy", Json::str("strict-origin-when-cross-origin"))]);
-        let interception = DocumentInterception { sink: Arc::downgrade(sink), settings, id: id.clone(), frame: document.frame.into(), request };
+        let interception = DocumentInterception {
+            sink: Arc::downgrade(sink), settings, id: id.clone(), frame: input.frame.into(), request, resource: input.resource,
+        };
         let paused = Self { interception, continuation, _pending: PendingPause { sink: Arc::downgrade(sink), id } };
         let mut params = paused.interception.event_params();
-        if sink.network.lock().expect("network state is not poisoned").is_some() { params.insert("networkId".into(), Json::str(document.loader)); }
+        if sink.network.lock().expect("network state is not poisoned").is_some() { params.insert("networkId".into(), Json::str(input.network_id)); }
         let event = event("Fetch.requestPaused", params);
-        paused._pending.publish(sink, &event).then_some(paused)
+        Some(if paused._pending.publish(sink, &event) { Ok(paused) } else { Err(()) })
     }
 
     pub(crate) async fn wait(self) -> DocumentDecision {
@@ -232,8 +299,9 @@ impl DocumentInterception {
         {
             let mut state = sink.fetch.lock().expect("fetch session state is not poisoned");
             let settings = state.settings.as_ref()?;
-            if !Weak::ptr_eq(&self.settings, &Arc::downgrade(settings)) || state.pending.is_some() || !sink.is_active() { return None; }
-            state.pending = Some(PendingRequest { id: self.id.clone(), phase: InterceptionPhase::Authentication(resume) });
+            if !Weak::ptr_eq(&self.settings, &Arc::downgrade(settings)) || !sink.is_active()
+                || state.pending.len() >= MAX_PAUSES || state.slot(&self.id).is_ok() { return None; }
+            state.pending.push(PendingRequest { id: self.id.clone(), phase: InterceptionPhase::Authentication(resume) });
         }
         let pending = PendingPause { sink: self.sink.clone(), id: self.id.clone() };
         let mut params = self.event_params();
@@ -246,7 +314,7 @@ impl DocumentInterception {
     fn event_params(&self) -> std::collections::BTreeMap<String, Json> {
         [
             ("requestId".to_owned(), Json::str(&self.id)), ("request".to_owned(), self.request.clone()),
-            ("frameId".to_owned(), Json::str(&self.frame)), ("resourceType".to_owned(), Json::str("Document")),
+            ("frameId".to_owned(), Json::str(&self.frame)), ("resourceType".to_owned(), Json::str(self.resource.protocol_name())),
         ].into_iter().collect()
     }
 }
@@ -258,14 +326,14 @@ fn event(method: &str, params: std::collections::BTreeMap<String, Json>) -> Stri
 impl PendingPause {
     fn publish(&self, sink: &SessionSink, event: &str) -> bool {
         let state = sink.fetch.lock().expect("fetch session state is not poisoned");
-        state.pending.as_ref().is_some_and(|pending| pending.id == self.id) && sink.push(event.as_bytes())
+        state.slot(&self.id).is_ok() && sink.push(event.as_bytes())
     }
 }
 
 impl Drop for PendingPause {
     fn drop(&mut self) {
         if let Some(sink) = self.sink.upgrade() {
-            sink.fetch.lock().expect("fetch session state is not poisoned").pending.take_if(|request| request.id == self.id);
+            sink.fetch.lock().expect("fetch session state is not poisoned").pending.retain(|request| request.id != self.id);
         }
     }
 }

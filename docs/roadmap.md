@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,695,712 byte file with embedded fonts. All 41 browser journeys,
+  163,703,064 byte file with embedded fonts. All 42 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 124,039,168 charged
-  bytes and at 123,752,448 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 123,932,672 charged
+  bytes and at 122,474,496 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `5bc486c9`. The
+  the protocol and facade from Vanadium `0b4d13e1`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -214,8 +214,13 @@ This is the single plan for this repository: all current and future work, and th
   The mean across 30 areas was 80.89% in each. Only DOM abort,
   collections and lists passed all requirements. Eleven documents
   lost the renderer per profile and one observation differed. The
-  run failed. Require matching profiles before reporting a joint
-  score and keep the independent engine's results separate.
+  run failed. With the 20-second reporting interval at `c7e4ca2f`,
+  both profiles passed 171,851/173,804 scripted cases. The first met
+  2,661/3,492 required reference relations and the second met 2,662.
+  One CSS Grid reference disconnected in the first profile only.
+  Both lost two custom element documents. The run failed agreement.
+  Require matching profiles before reporting a joint score and keep
+  the independent engine's results separate.
 
   The embedded browser also compares [whole areas](../oracle/harness/engine-page/README.md#whole-web-areas)
   in two fresh profiles. At `f98f2160` it passed 55/55 required cases
@@ -277,7 +282,7 @@ This is the single plan for this repository: all current and future work, and th
   wait across a timer, a request or collection without blocking
   another client command. Detach frees the waiting slots.
   The [managed SDK tests](../oracle/harness/engine-page/README.md#managed-sdk-tests)
-  at `401a3c99` passed 14 of 23 on the static browser and 19 on
+  at `401a3c99` passed 15 of 23 on the static browser and 19 on
   Hydrogen r2. Both tab tests and persistent process reconnect passed.
   The crawler now keeps independent blank tabs across
   [fragment navigation](../oracle/harness/engine-page/README.md#same-document-history).
@@ -290,8 +295,10 @@ This is the single plan for this repository: all current and future work, and th
   document-start isolation test passed. A newer fragment push
   invalidates a queued GET. An evaluation queued behind the
   replacement parser stays in its original document.
-  Carrying full history across
-  documents, worker targets and network policy remain open.
+  The SDK now [records unapproved image requests](../oracle/harness/engine-page/README.md#pausing-image-requests).
+  The browser refuses off-origin parser images even if the client
+  continues or supplies a response. Full history across documents,
+  worker targets and the explicit HTTP prefix test remain open.
   The test launch adapter is private. Keep the full native backend open.
 
 - **D1 and P1 in progress.** The first static page landed at Vanadium

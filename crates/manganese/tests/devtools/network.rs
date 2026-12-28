@@ -689,6 +689,62 @@ fn xhr_after_evaluation_denies_cross_origin_and_opaque_pages_before_dialing() {
 }
 
 #[test]
+fn concurrent_pauses_match_network_ids_and_only_resume_the_selected_xhr() {
+    let listener = server();
+    let mut client = Client::open();
+    let tab = &client.initial();
+    client.call(tab, "Network.enable", json!({}));
+    client.call(tab, "Fetch.enable", json!({"patterns":[
+        {"resourceType":"XHR", "urlPattern":"*/held/*", "requestStage":"Request"},
+        {"resourceType":"Image", "urlPattern":"*/app"}
+    ]}));
+    let navigation = local_page(&mut client, tab, &listener, "<script>var state=''</script>");
+    client.eval(tab, "var a=new XMLHttpRequest(), b=new XMLHttpRequest(), c=new XMLHttpRequest();\
+        a.open('GET','/held/first'); b.open('GET','/held/second'); c.open('GET','/held/third');\
+        a.onload=function(){state+=a.responseText};b.onerror=function(){state+='blocked;'};\
+        c.onabort=function(){state+='aborted;'};a.send();b.send();c.send()");
+    while client.events.iter().filter(|event| event["method"] == "Fetch.requestPaused").count() < 3 {
+        let message: serde_json::Value = serde_json::from_slice(&client.receive()).unwrap();
+        assert!(message["method"].is_string(), "{message}");
+        client.events.push(message);
+    }
+    let paused = |path: &str| {
+        let url = format!("http://{}/held/{path}", listener.local_addr().unwrap());
+        let sent = client.events.iter().find(|e| e["method"] == "Network.requestWillBeSent"
+            && e["params"]["request"]["url"] == url).unwrap();
+        let event = client.events.iter().find(|e| e["method"] == "Fetch.requestPaused"
+            && e["params"]["request"]["url"] == url).unwrap();
+        let params = &event["params"];
+        assert_eq!(event["sessionId"], *tab);
+        assert_eq!(params["frameId"], navigation["frameId"]);
+        assert_eq!(params["resourceType"], "XHR");
+        assert_eq!(params["networkId"], sent["params"]["requestId"]);
+        assert_ne!(params["networkId"], navigation["loaderId"]);
+        assert_eq!(params["request"]["initialPriority"], sent["params"]["request"]["initialPriority"]);
+        params["requestId"].as_str().unwrap().to_owned()
+    };
+    let (first, second, third) = (paused("first"), paused("second"), paused("third"));
+    assert!(first != second && third != first && third != second);
+    client.call(tab, "Fetch.failRequest", json!({"requestId":second, "errorReason":"BlockedByClient"}));
+    wait_for_state(&mut client, tab, "blocked;");
+    client.eval(tab, "c.abort()");
+    wait_for_state(&mut client, tab, "blocked;aborted;");
+    for id in [second, third] {
+        let stale = client.request(tab, "Fetch.continueRequest", json!({"requestId":id}));
+        assert_eq!(stale["error"]["message"], "Invalid InterceptionId.", "{stale}");
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    client.call(tab, "Fetch.continueRequest", json!({"requestId":first}));
+    let (socket, line) = request(&listener);
+    assert!(line.starts_with("GET /held/first HTTP/1.1"), "{line}");
+    reply(socket, "200 OK\r\nContent-Type: text/plain", "continued");
+    wait_for_state(&mut client, tab, "blocked;aborted;continued");
+    client.close();
+}
+
+#[test]
 fn replacement_reaps_an_outstanding_xhr_without_delivery_to_the_next_page() {
     let listener = server();
     let mut client = Client::open();

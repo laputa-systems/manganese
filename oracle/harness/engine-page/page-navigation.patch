@@ -392,9 +392,9 @@
 +    fn new(events: &'a EventPublisher, frame: &'a str, loader: &'a str, kind: Kind, initiator: Initiator<'a>) -> Self {
          let request = if kind == Kind::Document { loader.to_owned() } else { RandomIds.target_id() };
 @@ -173,3 +181,3 @@
-             Initiator::Navigation => (r#"{"type":"other"}"#.to_owned(), "VeryHigh"),
--            Initiator::Script => (r#"{"type":"script"}"#.to_owned(), "High"),
-+            Initiator::Location(_) | Initiator::Script => (r#"{"type":"script"}"#.to_owned(), "High"),
+             Initiator::Navigation => (r#"{"type":"other"}"#.to_owned(), FetchPriority::VeryHigh),
+-            Initiator::Script => (r#"{"type":"script"}"#.to_owned(), FetchPriority::High),
++            Initiator::Location(_) | Initiator::Script => (r#"{"type":"script"}"#.to_owned(), FetchPriority::High),
              Initiator::Parser => (
 @@ -179,5 +187,8 @@
          };

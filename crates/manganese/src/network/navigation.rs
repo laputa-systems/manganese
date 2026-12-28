@@ -1,8 +1,8 @@
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use devtools_endpoint::endpoint::{DocumentCapture, DocumentDecision, DocumentRequest, EventPublisher,
-    FulfilledDocument, monotonic_timestamp};
+use devtools_endpoint::endpoint::{DocumentCapture, DocumentDecision, EventPublisher,
+    FetchPriority, FetchRequest, FetchResource, FulfilledDocument, monotonic_timestamp};
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::registry::{IdSource, RandomIds};
 use devtools_endpoint::json::{Json, pretty, protocol_string};
@@ -118,12 +118,12 @@ impl<'a> Navigation<'a> {
 
     pub(super) fn kind(&self) -> Kind { self.kind }
 
-    fn resource_type(&self) -> &'static str {
+    fn resource_type(&self) -> FetchResource {
         match self.kind {
-            Kind::Document => "Document",
-            Kind::Xhr => "XHR",
-            Kind::Script => "Script",
-            Kind::Style => "Stylesheet",
+            Kind::Document => FetchResource::Document,
+            Kind::Xhr => FetchResource::Xhr,
+            Kind::Script => FetchResource::Script,
+            Kind::Style => FetchResource::Stylesheet,
         }
     }
 
@@ -141,11 +141,11 @@ impl<'a> Navigation<'a> {
         let url = &url[..Position::AfterQuery];
         let document = if self.kind == Kind::Document { url } else { &base.url[..Position::AfterQuery] };
         let (initiator, priority) = match self.kind {
-            Kind::Document => (r#"{"type":"other"}"#.to_owned(), "VeryHigh"),
-            Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), "High"),
+            Kind::Document => (r#"{"type":"other"}"#.to_owned(), FetchPriority::VeryHigh),
+            Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), FetchPriority::High),
             Kind::Script | Kind::Style => (
                 format!(r#"{{"type":"parser","url":{}}}"#, string(document)),
-                if self.kind == Kind::Style { "VeryHigh" } else { "High" },
+                if self.kind == Kind::Style { FetchPriority::VeryHigh } else { FetchPriority::High },
             ),
         };
         let mut fields = transport::headers(self.kind, parsed, &base.agent);
@@ -165,9 +165,10 @@ impl<'a> Navigation<'a> {
             r#""loaderId":"{}","frameId":"{}","type":"{}","documentURL":{},"wallTime":{wall},"request":{{"url":{}{fragment},"method":"GET","headers":{},"initialPriority":"{priority}","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{initiator},"redirectHasExtraInfo":false{redirect}"#,
             self.loader, self.frame, self.resource_type(), string(document), string(url), headers(&fields)
         ));
-        if self.kind != Kind::Document { return Ok(None); }
-        let request = DocumentRequest { frame: self.frame, loader: self.loader, url, headers: &fields };
-        let action = self.events.pause_document_request(request).await;
+        let request = FetchRequest {
+            frame: self.frame, network_id: &self.request, resource: self.resource_type(), priority, url, headers: &fields,
+        };
+        let action = self.events.pause_request(self.frame, request).await;
         match action {
             DocumentDecision::Fulfill(input) => fulfill(input).map(Some),
             DocumentDecision::Fail(code) => Err(rejected(code)),

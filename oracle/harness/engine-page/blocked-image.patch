@@ -1,0 +1,57 @@
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -143,6 +143,16 @@
+     };
+-    let parsed = policy(url, source)?;
++    let parsed = match policy(url, source) {
++        Ok(parsed) => parsed,
++        Err(error) if kind == Kind::Image && error.kind() == io::ErrorKind::PermissionDenied
++            && source.is_some_and(|base| url.origin() != base.origin()) =>
++        {
++            checkpoint(deadline, closed)?;
++            navigation.intercept(url, None, cache_load, document).await?;
++            return Err(error);
++        }
++        Err(error) => return Err(error),
++    };
+     let referer = source.map(|base| base[..url_parser::Position::AfterQuery].to_owned()).unwrap_or_default();
+     checkpoint(deadline, closed)?;
+-    if let Some(response) = navigation.intercept(url, &parsed, cache_load, document).await? {
++    if let Some(response) = navigation.intercept(url, Some(&parsed), cache_load, document).await? {
+         return Ok((response, Source::Interception));
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -174,3 +174,3 @@
+
+-    pub(super) async fn intercept(&mut self, url: &Url, parsed: &RequestUrl, cache_load: http1::request::CacheLoad, base: &super::Document)
++    pub(super) async fn intercept(&mut self, url: &Url, parsed: Option<&RequestUrl>, cache_load: http1::request::CacheLoad, base: &super::Document)
+         -> io::Result<Option<Response>> {
+@@ -187,8 +187,13 @@
+         };
+-        let source = self.source(base);
+-        let mut fields = transport::headers(self.kind, parsed, &base.agent, source.is_some());
+-        fields.extend(cache_load.headers().iter().map(|&(name, value)| (name.to_vec(), value.to_vec())));
+-        if let Some(source) = source {
+-            fields.push((b"Referer".to_vec(), source[..Position::AfterQuery].as_bytes().to_vec()));
+-        }
++        let fields = if let Some(parsed) = parsed {
++            let source = self.source(base);
++            let mut fields = transport::headers(self.kind, parsed, &base.agent, source.is_some());
++            fields.extend(cache_load.headers().iter().map(|&(name, value)| (name.to_vec(), value.to_vec())));
++            if let Some(source) = source {
++                fields.push((b"Referer".to_vec(), source[..Position::AfterQuery].as_bytes().to_vec()));
++            }
++            fields
++        } else {
++            Vec::new()
++        };
+         let fields: Vec<_> = fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+@@ -210,3 +215,3 @@
+         let request = FetchRequest {
+-            frame: self.frame, network_id: &self.request, resource: self.resource_type(), priority, url, headers: &fields,
++            frame, network_id: &self.request, resource: self.resource_type(), priority, url, headers: &fields,
+         };
+@@ -214,2 +219,3 @@
+         match action {
++            DocumentDecision::Fulfill(_) if parsed.is_none() => Ok(None),
+             DocumentDecision::Fulfill(input) => fulfill(input).map(Some),

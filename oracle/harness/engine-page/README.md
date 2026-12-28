@@ -590,7 +590,7 @@ run_page_trial() {
         unshare -Urn python3 -B "$@"
 }
 run_page_trial "$p/pool.py" --linkage static "$test_bin"
-for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation \
+for case_name in unicode ascii cancel profile properties origin pages turns silent runtime media incomplete orders startup services geometry socket keyboard insert margins image png history wide canvas jpeg emulation promises fragments queue assets navigation interception \
     child child-pixels child-input child-budget child-network child-form child-load child-inline child-refusal; do
     run_page_trial "$p/journey.py" --limits delegated --browser "$browser" --case "$case_name"
 done
@@ -1069,15 +1069,19 @@ compatibility tests, with different failures in the first test.
 | `crawler_tabs` | 1/1 | 1/1 |
 | `chromium_persistence` | 2/4 | 2/4 |
 | `shd56_detach` | 0/1 | 1/1 |
-| `capture_contract` | 9/15 | 13/15 |
+| `capture_contract` | 10/15 | 13/15 |
 
 The crawler used to stop on `about:blank#second`. It now passes
 with the [fragment command](#same-document-history). The detach workload
-uses cross-origin frames and page-initiated navigation. The
+uses cross-origin frames and page-initiated navigation. All combined
+renders failed. One run left an empty page group after the failure.
+The next run failed the same assertion and released all groups. The
 document-start isolation test now passes with [a new page](#page-initiated-document-navigation).
 Pool relaunch and reveal finalization failed on both browsers.
-Other static failures cover worker targets, WebSockets and network
-policy. The pinned SDK's
+The [image policy check](#pausing-image-requests) now passes for
+unapproved HTTP egress. The explicit prefix check still fails.
+Other static failures cover worker targets and WebSockets.
+The pinned SDK's
 `pre_capture_serializes_resources_and_shadow_dom` now passes.
 After the image preloads arrived, the previous failure at
 `tests/capture_contract.rs:419` was a missing `/dynamic.css` in
@@ -1250,6 +1254,34 @@ The independent source review closed for these one-page host calls,
 including the preload batch limit and recovery after invalid input.
 Review future interface changes separately. The review excludes
 VM reuse, the full sandbox and the final shipping binary.
+
+### Pausing image requests
+
+The `interception` journey serves a PNG on the document origin and on
+another loopback port. The direct Ladybird host fetched the second
+origin. Its CDP adapter rejected `Fetch.enable`. Hydrogen fetched the
+image without interception and honored `Fetch.failRequest` with no
+second request to the image server.
+
+In the private browser the [page reports](blocked-image.patch)
+an off-origin HTTP or HTTPS parser image for refusal. The browser
+publishes the URL with no request headers. A matching client can
+pause the attempt and record why it blocked the URL. Neither
+`continueRequest` nor a synthetic PNG in `fulfillRequest` can bypass
+the refusal. No connection reaches the other listener. For a local
+image a failure prevents dispatch and a continuation loads the PNG.
+The test compares the frame, priority, request ID and type against
+the Network events, checks that the loader ID stays separate, then
+checks completion, the DOM and both server queues.
+
+The host matches Fetch patterns by URL and resource type before
+dispatch. A session can pause one navigation and four concurrent
+page requests per target. Each pause has its own ID. Dropping a
+request retires only that ID and disabling Fetch releases outstanding
+waits. The endpoint and loopback tests cover saturation, stale replies
+and out-of-order decisions. The current page protocol groups script
+fetches with XHR. Cross-origin image loading and response interception
+remain open.
 
 ### Concurrent GETs and a persistent order
 
@@ -1635,16 +1667,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 163,695,712 byte static PIE,
-SHA-256 `db05c16157d0a7752d12dbb5bd405d058673cf493424a1b12cd3eec90421de3b`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/5bc486c96ec753ce4256662235f1ffcc2c050768/tools/libweb-probe)
+On 2026-12-28 the browser linked a 163,703,064 byte static PIE,
+SHA-256 `9a251de2fcada0d54bd7045747c131b95996cd1e1e8609fc151e39e09c6a3e82`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/0b4d13e143f3c1832cfb016fa093c4e82408661c/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 41 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 42 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -1654,10 +1686,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 97,816 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 124,039,168 bytes charged and the whole trial at
-  160,526,336. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 123,752,448 renderer bytes.
+  page used 99,736 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 123,932,672 bytes charged and the whole trial at
+  165,847,040. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,474,496 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -1673,7 +1705,7 @@ Reproducible release bytes remain open.
 * Deliberate page and aggregate pressure then produced one group kill
   each. The page test preserved the other tabs. Both tests loaded a
   replacement. Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,712 KiB under
+  page or network worker. Network virtual size was 132,728 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -1701,7 +1733,7 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,116,649 bytes
 of text across 20 Ladybird components. Four additional facade objects
-contributed 126,398 bytes. Some of the largest inputs follow.
+contributed 126,624 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
@@ -2039,8 +2071,33 @@ Both profiles visited all 5,547 documents. Each counted 162,331
 required passes, with 10 script disconnections and one lost reference
 case. The pool reported two group kills. The observation-only
 `intersection-observer/animating.html` timed out once and completed
-once. The command returned failure. Repeat with the full reporting
-interval before comparing newer builds.
+once. The command returned failure.
+
+The 20-second run used the browser at `c7e4ca2f` (Vanadium
+`6f826bf0`, executable SHA-256
+`b5e3c59e0aa1c4851cc992daac7436d3249ae471fe63ae13742136dc70a0b434`)
+and the driver at `eceb0a90` (source digest `cab1548a2f0c`).
+Both profiles reached the end. Each passed 171,851 of the 173,804
+required scripted cases. Of 1,699 script documents, 1,646 completed,
+23 were unsupported, 18 incomplete, nine timed out, two disconnected
+and one failed. The first profile met 2,661 of 3,492 required reference
+relations and the second met 2,662. CSS Box, DOM abort, collections,
+lists and traversal met all required cases in each profile.
+
+The comparison failed. The first profile lost the renderer during
+the reference capture for `css/css-grid/abspos/positioned-grid-items-negative-indices-002.html`.
+The second matched. In a single fresh browser, 16 repetitions of
+`positioned-grid-items-026.html` followed by the two negative-index
+cases matched all 48 relations. That repeat does not establish why
+the full profiles differed.
+
+Both profiles lost the renderer during navigation to the same two
+custom element documents. Repeating each twice under the same limits
+reproduced both losses. The renderer pool's group OOM counter advanced
+only on `form-associated/ElementInternals-target-element-is-held-strongly.html`,
+which retains 100,000 element internals and checks the shadow roots.
+The loss on `append-children-to-new-parent-cycle.html` remains
+unexplained. Preserve both losses in the inventory.
 
 ### Protected web cases in the browser
 

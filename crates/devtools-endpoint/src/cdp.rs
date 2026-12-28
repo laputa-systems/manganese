@@ -15,7 +15,7 @@ use crate::registry::DiscoveryFilter;
 use crate::cbor::{Token, Tokenizer};
 use url_parser::Url;
 use base64::Engine as _;
-use crate::fetch_interception::{FetchSettings, FulfilledDocument, RequestDecision};
+use crate::fetch_interception::{FetchResource, FetchSettings, FulfilledDocument, RequestDecision, RequestPattern};
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -395,8 +395,10 @@ const FETCH_RESOURCE_TYPES: [&str; 12] = ["Document", "Stylesheet", "Image", "Me
     "XHR", "Fetch", "EventSource", "CSPViolationReport", "Ping", "Other"];
 
 fn fetch_settings(value: Option<&FieldValue>, handle_auth: bool) -> Result<FetchSettings, String> {
-    let Some(FieldValue::List(patterns)) = value else { return Ok(FetchSettings { handle_auth, documents: vec!["*".into()] }); };
-    let mut documents = Vec::new();
+    let Some(FieldValue::List(patterns)) = value else {
+        return Ok(FetchSettings { handle_auth, patterns: vec![RequestPattern { resource: None, url: "*".into() }] });
+    };
+    let mut selected = Vec::new();
     for entry in patterns {
         let FieldValue::Record(fields) = entry else { unreachable!("the pattern is a record"); };
         let resource_type = string_field(fields, 1).unwrap_or_default();
@@ -406,10 +408,18 @@ fn fetch_settings(value: Option<&FieldValue>, handle_auth: bool) -> Result<Fetch
         if !matches!(string_field(fields, 2), None | Some("Request")) {
             return Err("Unsupported request interception options".into());
         }
-        if matches!(resource_type, "" | "Document") { documents.push(string_field(fields, 0).unwrap_or("*").into()); }
+        let resource = if resource_type.is_empty() {
+            None
+        } else {
+            let Some(resource) = FetchResource::SUPPORTED.into_iter().find(|kind| kind.protocol_name() == resource_type) else {
+                continue;
+            };
+            Some(resource)
+        };
+        selected.push(RequestPattern { resource, url: string_field(fields, 0).unwrap_or("*").into() });
     }
     if patterns.is_empty() && handle_auth { return Err("Can't specify empty patterns with handleAuth set".into()); }
-    Ok(FetchSettings { handle_auth, documents })
+    Ok(FetchSettings { handle_auth, patterns: selected })
 }
 
 fn fetch_resolution(values: &[Option<FieldValue>], decision: RequestDecision) -> FetchCommand {

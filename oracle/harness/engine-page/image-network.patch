@@ -64,15 +64,15 @@
      }
 @@ -122,3 +131,3 @@
          match self.kind {
--            Kind::Document => "Document",
-+            Kind::Document | Kind::ChildDocument => "Document",
-             Kind::Xhr => "XHR",
+-            Kind::Document => FetchResource::Document,
++            Kind::Document | Kind::ChildDocument => FetchResource::Document,
+             Kind::Xhr => FetchResource::Xhr,
 @@ -126,2 +135,3 @@
-             Kind::Style => "Stylesheet",
-+            Kind::Image => "Image",
+             Kind::Style => FetchResource::Stylesheet,
++            Kind::Image => FetchResource::Image,
          }
 @@ -145,3 +155,3 @@
-             Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), "High"),
+             Kind::Xhr => (r#"{"type":"script"}"#.to_owned(), FetchPriority::High),
 -            Kind::Script | Kind::Style => (
 +            Kind::Script | Kind::Style | Kind::Image | Kind::ChildDocument => (
                  format!(r#"{{"type":"parser","url":{}}}"#, string(document)),

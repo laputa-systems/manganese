@@ -74,6 +74,7 @@ class Case(StrEnum):
     HISTORY = 'history'
     NAVIGATION = 'navigation'
     ASSETS = 'assets'
+    INTERCEPTION = 'interception'
     QUEUE = 'queue'
     FRAGMENTS = 'fragments'
     WIDE = 'wide'
@@ -122,6 +123,13 @@ def striped_png(*, indexed: bool, oversized: bool = False) -> bytes:
     padding = chunk(b'paDd', bytes(4 << 20)) if oversized else b''
     return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + palette + padding +
             chunk(b'IDAT', zlib.compress(red * 48 + blue * 48)) + chunk(b'IEND', b''))
+
+
+def expect_paths(requests: SimpleQueue[tuple[str, str]], *paths: str) -> None:
+    for path in paths:
+        received = requests.get(timeout=5)[0]
+        if received != path:
+            raise ValueError(f'expected request for {path!r}, received {received!r}')
 
 
 @contextmanager
@@ -383,13 +391,15 @@ def pending_navigation(client: capture.Cdp) -> None:
             if 'id' in item:
                 if item['id'] != identifier or item.get('sessionId') != page or 'error' in item:
                     raise ValueError(f'unexpected command result: {item!r}')
-                return item['result']
+                result = item.get('result')
+                if not isinstance(result, dict):
+                    raise ValueError(f'invalid command result: {item!r}')
+                return result
 
     with application('held') as (url, requests, release, _), capture.visit(client, url) as page:
         try:
             text(client, page, "location.assign('/next'); 'waiting'")
-            if [requests.get(timeout=5)[0] for _ in range(2)] != ['/menu', '/next']:
-                raise ValueError('missing provisional navigation')
+            expect_paths(requests, '/menu', '/next')
             push = enqueue(client, page, 'Page.navigate', {'url': url + '#newer'})
             text(client, page, "location.assign('/obsolete'); 'offered'")
             change = reply(push)
@@ -404,8 +414,7 @@ def pending_navigation(client: capture.Cdp) -> None:
         client.events.clear()
         try:
             text(client, page, "window.before=42; location.assign('/parsed'); 'waiting'")
-            if [requests.get(timeout=5)[0] for _ in range(3)] != ['/menu', '/parsed', '/next']:
-                raise ValueError('missing parser request')
+            expect_paths(requests, '/menu', '/parsed', '/next')
             queued = enqueue(client, page, 'Runtime.evaluate', {
                 'expression': "window.touched = true; String(window.before)", 'returnByValue': True,
             })
@@ -944,7 +953,8 @@ def live_assets(client: capture.Cdp) -> None:
             Promise.all([addAsset('link', '/wrong.css'), addAsset('script', '/wrong.js'), addAsset('link', '/missing.css'),
                          addAsset('script', '/bad.js'), addAsset('link', '/redirect.css')]).then(JSON.stringify)
         """, 'returnByValue': True, 'awaitPromise': True}, session=page, timeout=8)
-        if (refused.get('result', {}).get('value') != json.dumps(['error'] * 5, separators=(',', ':'))
+        encoded = refused.get('result', {}).get('value')
+        if (not isinstance(encoded, str) or json.loads(encoded) != ['error'] * 5
                 or text(client, page, state) != '1|ready|rgb(13, 42, 71)'):
             raise ValueError(f'invalid resource changed the document: {refused!r}')
         expected = sorted([*assets, *redirects])
@@ -2114,6 +2124,78 @@ def painted_stripes(client: capture.Cdp, page: str) -> None:
     print(f'painted stripes {painted}', flush=True)
 
 
+def intercepted_images(client: capture.Cdp) -> None:
+    with (
+        application(ANSWER) as (other, peer, _, _),
+        application(ANSWER, image_origin=other.removesuffix('/menu')) as (url, requests, _, _),
+        capture.visit(client, url) as page,
+    ):
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('missing initial page')
+        root = url.removesuffix('/menu')
+        client.send('Network.enable', session=page)
+        client.send('Fetch.enable', {'patterns': [{'resourceType': 'Image', 'requestStage': 'Request'}]}, session=page)
+        for path, decision in [
+            ('/cross', 'failRequest'), ('/cross', 'continueRequest'), ('/cross', 'fulfillRequest'),
+            ('/stripes', 'failRequest'), ('/stripes', 'continueRequest'),
+        ]:
+            client.events.clear()
+            navigation = enqueue(client, page, 'Page.navigate', {'url': root + path})
+            paused = client.wait_event('Fetch.requestPaused', session=page, timeout=5)
+            expected = (root if path == '/stripes' else other.removesuffix('/menu')) + '/stripes.png'
+            network = paused['networkId']
+            sent = [e['params'] for e in client.events if e.get('sessionId') == page
+                    and e.get('method') == 'Network.requestWillBeSent' and e['params']['requestId'] == network]
+            if (paused['resourceType'] != 'Image' or paused['request']['url'] != expected or len(sent) != 1
+                    or sent[0]['type'] != 'Image' or sent[0]['frameId'] != paused['frameId']
+                    or sent[0]['request']['url'] != expected or sent[0]['loaderId'] == network
+                    or sent[0]['request']['initialPriority'] != paused['request']['initialPriority']):
+                raise ValueError(f'incorrect image pause: {paused!r} {sent!r}')
+            if path == '/cross' and (paused['request']['headers'] or sent[0]['request']['headers']):
+                raise ValueError('constructed headers for an off-origin image')
+            if requests.get(timeout=2)[0] != path or not requests.empty() or not peer.empty():
+                raise ValueError('image was dispatched before the pause')
+            params = {'requestId': paused['requestId']}
+            if decision == 'failRequest':
+                params['errorReason'] = 'BlockedByClient'
+            elif decision == 'fulfillRequest':
+                params.update({
+                    'responseCode': 200,
+                    'responseHeaders': [{'name': 'Content-Type', 'value': 'image/png'}],
+                    'body': base64.b64encode(striped_png(indexed=False)).decode(),
+                })
+            client.send('Fetch.' + decision, params, session=page)
+            outcomes = []
+            ready = False
+            reply = None
+            deadline = time.monotonic() + 5
+            while not ready or reply is None:
+                message = client.next_message(deadline)
+                if message.get('sessionId') != page:
+                    continue
+                if message.get('id') == navigation:
+                    reply = message
+                    if reply.get('result', {}).get('loaderId') != sent[0]['loaderId']:
+                        raise ValueError(f'wrong document after interception: {reply!r}')
+                elif message.get('method') == 'Page.loadEventFired':
+                    ready = True
+                elif (message.get('method') in ('Network.loadingFinished', 'Network.loadingFailed')
+                      and message['params']['requestId'] == network):
+                    outcomes.append(message)
+            allowed = path == '/stripes' and decision == 'continueRequest'
+            finished = 'Network.loadingFinished' if allowed else 'Network.loadingFailed'
+            if (len(outcomes) != 1 or outcomes[0]['method'] != finished
+                    or (not allowed and outcomes[0]['params']['errorText'] != 'net::ERR_BLOCKED_BY_CLIENT')):
+                raise ValueError(f'wrong image outcome for {path} {decision}: {outcomes!r}')
+            state = text(client, page, '[tile.complete, tile.naturalWidth, tile.naturalHeight].join()')
+            if state != ('true,128,96' if allowed else 'true,0,0'):
+                raise ValueError(f'wrong image after {decision}: {state!r}')
+            if allowed and requests.get(timeout=2)[0] != '/stripes.png':
+                raise ValueError('expected the local PNG')
+            if not requests.empty() or not peer.empty():
+                raise ValueError('unexpected transfer after interception')
+
+
 def network_png(client: capture.Cdp) -> None:
     with (
         application(ANSWER) as (other, peer, _, _),
@@ -2546,6 +2628,8 @@ def run(browser: Path, case: Case) -> None:
         elif case is Case.NAVIGATION:
             document_navigation(client)
             pending_navigation(client)
+        elif case is Case.INTERCEPTION:
+            intercepted_images(client)
         elif case is Case.ASSETS:
             live_assets(client)
         elif case is Case.QUEUE:
