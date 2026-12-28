@@ -1282,7 +1282,7 @@ pass does not close these obligations.
 ### Linux consumer checks
 
 Run `run_managed_group consumer` and repeat the Hydrogen command
-with `group=consumer`. The [three Linux checks](../native-shadowdriver/linux/consumer.rs)
+with `group=consumer`. The [four Linux checks](../native-shadowdriver/linux/consumer.rs)
 use the same SDK and fixtures as the five groups above. The suite also
 needs the Grab policy and script from Shadowdriver
 `31e59198392509062b42a9a7efaf37a7398b8cd9`. Both browsers passed
@@ -1299,6 +1299,13 @@ these checks. Keep their results separate from the 23 pinned tests.
   the previous generation's provenance. As in the pool death check,
   the test reclaims the killed browsers' empty renderer groups. A live
   renderer, an unrelated group or a memory limit hit fails the run.
+* For a deterministic detach, use a second SDK connection to close
+  the checkout tab once its script reaches the server. Verify the
+  retry captures the page. Repeat on each of the SDK's three attempts.
+  Require a transient page error identifying a detached session, four
+  different closed tab IDs, five checkout requests and a successful
+  subsequent render in the original browser generation. This tests a
+  deliberate close. Keep the separate frame-promotion case in the suite.
 * The finalization test expects a Grab marker without supplying a
   hook. At this SDK revision generic readiness leaves the page alone.
   Render the same URL with and without Grab's `offline_reveal_hook`.

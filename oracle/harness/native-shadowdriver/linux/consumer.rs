@@ -14,9 +14,95 @@ mod mirror_policy;
 mod support;
 
 use support::chromium::{browser_test_lock, render_pool, temp_profile_dir};
-use support::http::LocalHttpServer;
+use support::http::{LocalHttpServer, Response};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+
+async fn close_render_tab(session: &CrawlerSession, url: &str) -> Result<String, Box<dyn Error>> {
+    use miniserde::json::{Object, Value};
+
+    let Value::Object(mut result) = session.command("Target.getTargets", Value::Object(Object::new())).await? else {
+        return Err("missing target response".into());
+    };
+    let Some(Value::Array(targets)) = result.remove("targetInfos") else {
+        return Err("missing target list".into());
+    };
+    let mut matching = targets.iter().filter_map(|target| {
+        let Value::Object(info) = target else { return None };
+        let Some(Value::String(address)) = info.get("url") else { return None };
+        let Some(Value::String(kind)) = info.get("type") else { return None };
+        let Some(Value::String(id)) = info.get("targetId") else { return None };
+        (address == url && kind == "page").then_some(id)
+    });
+    let id = matching.next().ok_or("missing render tab")?;
+    assert!(matching.next().is_none());
+    let mut params = Object::new();
+    params.insert("targetId".into(), Value::String(id.clone()));
+    let response = session.command("Target.closeTarget", Value::Object(params)).await?;
+    assert!(matches!(response, Value::Object(ref result) if matches!(result.get("success"), Some(Value::Bool(true)))));
+    Ok(id.clone())
+}
+
+#[test]
+#[ignore = "requires the staged browser"]
+fn closing_a_render_tab_retries_the_page_without_replacing_the_browser() -> Result<(), Box<dyn Error>> {
+    let _lock = browser_test_lock();
+    let (started, page) = async_channel::bounded(1);
+    let server = LocalHttpServer::bind_handler(move |request| {
+        let response = match request.target.as_str() {
+            "/home" => Response::ok("text/html", "<body>still available</body>"),
+            "/checkout" => Response::ok("text/html", "<body>order ready<script>fetch('/started')</script></body>"),
+            "/started" => {
+                started.try_send(()).unwrap();
+                Response::ok("text/plain", "ok")
+            }
+            _ => return Response::not_found(),
+        };
+        response.with_header("Cache-Control", "no-store")
+    });
+    let root = temp_profile_dir("manganese-tab-retry");
+    let marker = root.join("profile/devtools-port");
+    async_io::block_on(async {
+        let pool = render_pool(root, Duration::from_millis(500), false, VisualStabilityMode::Disabled).await?;
+        let first = pool.render(&server.url("/home")).await?;
+        let port: u16 = std::fs::read_to_string(marker)?.trim().parse()?;
+        let session = CrawlerSession::connect_external(format!("http://127.0.0.1:{port}"), false).await?;
+        let url = server.url("/checkout");
+        let mut closed = std::collections::HashSet::new();
+        // The pinned SDK allows three attempts per page.
+        for total in [1, 3] {
+            let interrupt = async {
+                for _ in 0..total {
+                    futures_lite::future::or(async { page.recv().await.map_err(|_| "server closed") }, async {
+                        async_io::Timer::after(Duration::from_secs(5)).await;
+                        Err("render never started")
+                    }).await?;
+                    assert!(closed.insert(close_render_tab(&session, &url).await?));
+                }
+                Ok::<_, Box<dyn Error>>(())
+            };
+            let (capture, interrupted) = futures_lite::future::zip(Box::pin(pool.render(&url)), interrupt).await;
+            interrupted?;
+            if total == 1 {
+                let retry = capture?;
+                assert_eq!(retry.browser_generation, first.browser_generation);
+                assert!(retry.html.contains("order ready"));
+                page.try_recv()?;
+            } else {
+                let Err(error) = capture else { return Err("expected retry exhaustion".into()) };
+                assert!(matches!(&error, BrowserError::Protocol { message, .. } if message.contains("was detached")), "{error}");
+                assert!(error.is_transient_render_error() && !error.is_infrastructure(), "{error}");
+            }
+        }
+        session.close(false).await;
+        let last = pool.render(&server.url("/home")).await?;
+        pool.terminate().await;
+        assert_eq!(last.browser_generation, first.browser_generation);
+        assert!(last.html.contains("still available"));
+        assert_eq!(server.requests().iter().filter(|entry| entry.request.target == "/checkout").count(), 5);
+        Ok(())
+    })
+}
 
 // A browser killed by this test cannot run its renderer charge destructors.
 // The kernel refuses to remove a populated leaf.

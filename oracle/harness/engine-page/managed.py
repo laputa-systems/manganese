@@ -22,7 +22,7 @@ class Target(StrEnum):
     CONSUMER = 'consumer'
 
 
-CASES = {Target.TABS: 2, Target.CRAWLER: 1, Target.PERSISTENCE: 4, Target.DETACH: 1, Target.CAPTURE: 15, Target.CONSUMER: 3}
+CASES = {Target.TABS: 2, Target.CRAWLER: 1, Target.PERSISTENCE: 4, Target.DETACH: 1, Target.CAPTURE: 15, Target.CONSUMER: 4}
 
 
 def verify(result: subprocess.CompletedProcess[str], target: Target) -> None:

@@ -304,10 +304,11 @@ This is the single plan for this repository: all current and future work, and th
   lookup available in the client, the combined browser and
   `make native-release` control passed three of four persistence
   cases. The remaining case requests macOS compatibility on Linux.
-  Three additional [Linux consumer checks](../oracle/harness/engine-page/README.md#linux-consumer-checks)
+  Four additional [Linux consumer checks](../oracle/harness/engine-page/README.md#linux-consumer-checks)
   passed on Hydrogen and the combined static build. They cover
-  that rejection, pool recovery after browser death, permanent pool
-  shutdown and Grab's explicit reveal hook. Keep the original 23 tests
+  that rejection, retries after a tab closes, pool recovery after
+  browser death, permanent pool shutdown and Grab's explicit reveal
+  hook. Keep the original 23 tests
   and report the pinned discrepancies to the SDK owner.
   The crawler now keeps independent blank tabs across
   [fragment navigation](../oracle/harness/engine-page/README.md#same-document-history).
