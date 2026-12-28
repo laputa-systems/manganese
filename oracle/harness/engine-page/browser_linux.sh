@@ -49,6 +49,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/frame-layer.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/frame-tree.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/handles.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/mv3.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/desktop.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \
@@ -63,6 +64,8 @@ jaq -se --to toml '
         .dependencies."img-jpeg" = {path: "../../vendor/img/codecs/jpeg"} |
         .dependencies.graviola = (."dev-dependencies"."rustls-graviola" | del(.features)) |
         .dependencies.websocket = {path: "../websocket"} |
+        .dependencies."input-xkb" = {path: "../input-xkb"} |
+        .dependencies."ozone-wayland" = {path: "../ozone-wayland"} |
         .dependencies.rand_chacha = "=0.3.1") +
         {features: (.[2].features + {embedded:["local-page"]})}' \
     "$wpt_stage/inputs.json" >"$wpt_stage/Cargo.toml"
@@ -70,7 +73,7 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["graviola","img-jpeg","rand_chacha 0.3.1","websocket"]
+            .dependencies += ["graviola","img-jpeg","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"

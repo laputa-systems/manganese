@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -1736,11 +1737,12 @@ def loupe_reader(client: capture.Cdp, source: Path) -> None:
             print('Loupe fetched JS and Wasm, matched all extractors, metadata, article HTML and Markdown')
 
 
-def todo_applications(browser: Path, source: Path) -> None:
+def todo_applications(client: capture.Cdp, source: Path, desktop: tuple[Path, Path] | None = None) -> None:
+    runtime = desktop[0] if desktop else None
     with tempfile.TemporaryDirectory() as directory:
         tree = Path(directory)
         todos.stage(source, tree)
-        with connected(browser) as client, capture.serve(tree) as root:
+        with capture.serve(tree) as root:
             for name in todos.APPLICATIONS:
                 with capture.visit(client, f'{root}/{name}.html') as page:
                     def wait_for(expected: TodoState) -> None:
@@ -1765,6 +1767,12 @@ def todo_applications(browser: Path, source: Path) -> None:
                                 raise ValueError(f'{name} expected {expected}, saw {state!r}')
                             time.sleep(0.02)
 
+                    def point_click(x: float, y: float) -> None:
+                        if runtime is None:
+                            click(client, page, x, y)
+                        else:
+                            peer_click(runtime, int(x), int(y))
+
                     def press(selector: str) -> None:
                         center = text(client, page, f"""(() => {{
                             const rect = document.querySelector({json.dumps(selector)}).getBoundingClientRect();
@@ -1774,22 +1782,36 @@ def todo_applications(browser: Path, source: Path) -> None:
                         if (not isinstance(point, list) or len(point) != 2
                                 or not all(type(p) in (int, float) and math.isfinite(p) for p in point)):
                             raise ValueError(f'{name} invalid center for {selector}: {point!r}')
-                        click(client, page, *point)
+                        point_click(*point)
+
+                    def visible_frame() -> str:
+                        png = screenshot_png(client, page)
+                        if desktop:
+                            presented_png(desktop[1], png)
+                        return hashlib.sha256(png).hexdigest()
 
                     wait_for(TodoState.EMPTY)
-                    before = screenshot(client, page)
+                    before = visible_frame()
                     press('.new-todo')
-                    client.send('Input.insertText', {'text': 'Buy tea'}, session=page)
-                    send_key(client, page, KeyPhase.DOWN, 'Enter', 'Enter', 13, '\r')
-                    send_key(client, page, KeyPhase.UP, 'Enter', 'Enter', 13)
-                    click(client, page, 10, 10)
+                    if runtime is None:
+                        client.send('Input.insertText', {'text': 'Buy tea'}, session=page)
+                        send_key(client, page, KeyPhase.DOWN, 'Enter', 'Enter', 13, '\r')
+                        send_key(client, page, KeyPhase.UP, 'Enter', 'Enter', 13)
+                    else:
+                        # Linux evdev codes for Shift+B, u, y, space, t, e, a and Return.
+                        peer_command(runtime, struct.pack('<BH', 5, 42))
+                        peer_key(runtime, 48)
+                        peer_command(runtime, struct.pack('<BH', 6, 42))
+                        for code in (22, 21, 57, 20, 18, 30, 28):
+                            peer_key(runtime, code)
+                    point_click(10, 10)
+                    wait_for(TodoState.PENDING)
                     if text(client, page, 'String(window.trustedEdit && window.trustedEnter)') != 'true':
                         raise ValueError(f'{name} missed trusted input or Enter')
-                    wait_for(TodoState.PENDING)
-                    pending = screenshot(client, page)
+                    pending = visible_frame()
                     press('.todo-list input.toggle')
                     wait_for(TodoState.COMPLETE)
-                    complete = screenshot(client, page)
+                    complete = visible_frame()
                     if len({before, pending, complete}) != 3:
                         raise ValueError(f'{name} had identical frames for distinct states')
                     press('button.clear-completed')
@@ -3668,12 +3690,23 @@ def running(
     options = [] if profile is None else [f'--user-data-dir={profile}']
     if extensions:
         options.append('--load-extension=' + ','.join(map(str, extensions)))
+    command: list[str | Path] = [
+        browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', *options, 'about:blank',
+    ]
+    with launched(command) as session:
+        yield session
+
+
+@contextmanager
+def launched(
+    command: list[str | Path], desktop_environment: dict[str, str] | None = None,
+) -> Iterator[tuple[subprocess.Popen[bytes], capture.Cdp]]:
+    endpoint = local.endpoint if desktop_environment is None else desktop_endpoint
     with tempfile.TemporaryFile() as log, subprocess.Popen(
-        [browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', *options, 'about:blank'],
-        stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
+        command, env=desktop_environment, stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
     ) as process:
         try:
-            client = capture.Cdp(local.endpoint(process, log.fileno()))
+            client = capture.Cdp(endpoint(process, log.fileno()))
             try:
                 yield process, client
             finally:
@@ -3749,6 +3782,8 @@ A second Ctrl-C forces exit. Restart from the beginning.
     mode.add_argument('--todos', type=Path, metavar='DIR', help='exercise the pinned TinySpeedo applications in the live DOM')
     mode.add_argument('--all-cases', action='store_true',
                       help='run every named browser case with a fresh delegated renderer pool per case')
+    mode.add_argument('--tinyland', type=Path, nargs=2, metavar=('TOOLS', 'TINYSPEEDO'),
+                      help='drive the Wayland window and TodoMVC apps with Tinyland and remote-host')
     mode.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
                         help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, trusted keys, text insertion, document scripts, unpacked MV3, local pages, timer services, storage, properties, origins, page turns, awaited evaluations, desktop settings, script, Wasm, media, socket refusal or unsupported navigation and capture')
     if not sys.argv[1:]:
@@ -3760,6 +3795,8 @@ A second Ctrl-C forces exit. Restart from the beginning.
         parser.error('supply one browser executable')
     if args.all_cases and (args.hydrogen or args.limits is not renderer_pool.Limits.DELEGATED):
         parser.error('--all-cases requires --browser and --limits delegated')
+    if args.tinyland and (args.hydrogen or args.limits is not renderer_pool.Limits.DELEGATED):
+        parser.error('--tinyland requires --browser and --limits delegated')
     if args.hydrogen and (args.loupe or args.todos or args.case not in CONTROL_CASES
                           or args.limits is not renderer_pool.Limits.SHARED):
         parser.error('--hydrogen requires shared limits and --case from ' + ', '.join(CONTROL_CASES))
@@ -3781,13 +3818,160 @@ A second Ctrl-C forces exit. Restart from the beginning.
         print('passed', len(Case), 'browser cases', flush=True)
         return
     with renderer_pool.budget(args.limits):
-        if args.loupe:
+        if args.tinyland:
+            desktop(browser, args.tinyland[0].resolve(strict=True), args.tinyland[1])
+        elif args.loupe:
             with connected(browser) as client:
                 loupe_reader(client, args.loupe)
         elif args.todos:
-            todo_applications(browser, args.todos)
+            with connected(browser) as client:
+                todo_applications(client, args.todos)
         else:
             run(browser, args.case)
+
+
+def peer_command(runtime: Path, command: bytes) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(5)
+        peer.connect(str(runtime / 'local-drag.sock'))
+        peer.sendall(command)
+        if peer.recv(1) != b'\x01':
+            raise RuntimeError('Tinyland input was not acknowledged')
+
+
+def peer_key(runtime: Path, code: int) -> None:
+    for action in (5, 6):
+        peer_command(runtime, struct.pack('<BH', action, code))
+
+
+def peer_click(runtime: Path, x: int, y: int) -> None:
+    peer_command(runtime, struct.pack('<BII', 4, x, y))
+    peer_command(runtime, b'\x03')
+    peer_command(runtime, b'\x02')
+
+
+def presented_png(output: Path, png: bytes) -> None:
+    # The native screenshot encoder uses 8-bit RGBA, noninterlaced, with the PNG Up filter.
+    if png[24:29] != b'\x08\x06\0\0\0':
+        raise ValueError('unexpected native screenshot format')
+    compressed = bytearray()
+    offset = 8
+    while offset < len(png):
+        length, kind = struct.unpack_from('>I4s', png, offset)
+        if kind == b'IDAT':
+            compressed.extend(png[offset + 8:offset + 8 + length])
+        offset += 12 + length
+    decoder = zlib.decompressobj()
+    stride = 800 * 4
+    size = (stride + 1) * 600
+    rows = decoder.decompress(compressed, size + 1)
+    if len(rows) != size or not decoder.eof or decoder.unused_data:
+        raise ValueError('invalid screenshot image data')
+    pixels = bytearray()
+    previous = bytes(stride)
+    for start in range(0, size, stride + 1):
+        if rows[start] != 2:
+            raise ValueError('expected an Up-filtered screenshot')
+        encoded = rows[start + 1:start + stride + 1]
+        previous = bytes((a + b) & 255 for a, b in zip(previous, encoded, strict=True))
+        pixels.extend(previous)
+    end = time.monotonic() + 4
+    while True:
+        observed = (output / 'frame.rgba').read_bytes()
+        if observed == pixels:
+            return
+        if time.monotonic() >= end:
+            changed = sum(a != b for a, b in zip(observed, pixels, strict=True))
+            raise ValueError(f'Tinyland frame differs from the browser in {changed} bytes')
+        time.sleep(.025)
+
+
+def wait_color(output: Path, color: bytes) -> None:
+    pixel = (384 * 800 + 256) * 4
+    end = time.monotonic() + 6
+    observed = b''
+    while time.monotonic() < end:
+        try:
+            frame = (output / 'frame.rgba').read_bytes()
+        except FileNotFoundError:
+            pass
+        else:
+            if len(frame) != 800 * 600 * 4:
+                raise ValueError('unexpected Tinyland frame dimensions')
+            observed = frame[pixel:pixel + 4]
+            if observed == color:
+                return
+        time.sleep(.025)
+    raise RuntimeError(f'expected Tinyland RGBA {color.hex()}, saw {observed.hex()}')
+
+
+def desktop_endpoint(process: subprocess.Popen[bytes], fd: int) -> str:
+    end = time.monotonic() + 10
+    prefix = b'DevTools listening on '
+    while time.monotonic() < end and process.poll() is None:
+        for line in os.pread(fd, 16384, 0).split(b'\n')[:-1]:
+            if line.startswith(prefix + b'ws://127.0.0.1:'):
+                return line.removeprefix(prefix).decode('ascii')
+        time.sleep(.025)
+    raise RuntimeError('no local DevTools endpoint from Tinyland child')
+
+
+def desktop(browser: Path, tools: Path, source: Path) -> None:
+    assets = {
+        '/pickup': ('text/html', b"""<!doctype html><meta charset=utf-8><title>Pickup</title>
+        <link rel=icon href=data:,><style>
+          html{background:#568}body{margin:0}input{display:block;width:300px;height:70px;margin:20px}
+        </style>
+        <input id=initial aria-label=Initial><output id=result></output>
+        <script>
+        const seen = [];
+        initial.onclick = e => seen.push('click:' + e.isTrusted);
+        initial.onkeydown = e => seen.push('down:' + e.key + ':' + e.isTrusted);
+        initial.oninput = e => seen.push('edit:' + e.target.value + ':' + e.isTrusted);
+        initial.onkeyup = e => seen.push('up:' + e.key + ':' + e.isTrusted);
+        window.addEventListener('wheel', async e => {
+            seen.push('wheel:' + (e.deltaY > 0) + ':' + e.isTrusted);
+            const reply = await fetch('/reserve?initial=' + encodeURIComponent(initial.value));
+            result.textContent = await reply.text();
+            document.documentElement.style.background = '#2a7cd4';
+        }, {once:true});
+        </script>"""),
+        '/reserve?initial=a': ('text/plain', b'pickup at 16:30'),
+    }
+    with tempfile.TemporaryDirectory(dir=Path.home() / '.s') as name, tempfile.TemporaryDirectory() as directory:
+        runtime, output = Path(name), Path(directory)
+        xkb = os.environ.get('TINYLAND_XKB_ROOT', '/usr/share/X11/xkb')
+        environment = {**os.environ, 'XDG_RUNTIME_DIR': name, 'XKB_CONFIG_ROOT': xkb,
+                       'TINYLAND_XKB_ROOT': xkb, 'MANGANESE_PEER_DESKTOP': '1'}
+        command = [tools / 'remote-host', output, tools / 'tinyland', '--remote', '--width', '800', '--height', '600',
+                   '--socket', 'wayland-test', '--', browser, '--wayland', '--remote-debugging-port=0', 'about:blank']
+        with application('', assets=assets) as (url, requests, _, _), launched(command, environment) as (process, client):
+            with capture.visit(client, url.removesuffix('menu') + 'pickup') as page:
+                expect_paths(requests, '/pickup')
+                wait_color(output, bytes.fromhex('556688ff'))
+                peer_click(runtime, 57, 43)
+                peer_key(runtime, 30)
+                peer_command(runtime, b'\x07')
+                expect_paths(requests, '/reserve?initial=a')
+                wait_color(output, bytes.fromhex('2a7cd4ff'))
+                expected = 'click:true,down:a:true,edit:a:true,up:a:true,wheel:true:true|pickup at 16:30'
+                observed = text(client, page, "seen.join(',') + '|' + result.textContent")
+                if observed != expected or not requests.empty():
+                    raise ValueError(f'unexpected desktop events or extra requests: {observed!r}')
+                presented_png(output, screenshot_png(client, page))
+                print('Tinyland trusted click, key, edit, wheel, request, repaint and capture', flush=True)
+            for n in range(10):
+                with capture.visit(client, url.removesuffix('menu') + 'pickup') as page:
+                    expect_paths(requests, '/pickup')
+                    color = f'#{64 + n:02x}5577'
+                    text(client, page, f"document.documentElement.style.background = '{color}'")
+                    wait_color(output, bytes.fromhex(color[1:] + 'ff'))
+                    text(client, page, "document.documentElement.style.background = '#ade'")
+            print('Tinyland closed ten active pages during repaint', flush=True)
+            todo_applications(client, source, (runtime, output))
+            client.send('Browser.close')
+            if process.wait(timeout=10):
+                raise RuntimeError('Tinyland or browser failed during shutdown')
 
 
 def check_extensions(client: capture.Cdp, expected: dict[Path, str]) -> None:

@@ -36,6 +36,12 @@ impl Peer {
                         client.read_exact(&mut coordinates)?;
                         HostMessage::Pointer { source: 1, x: u32::from_le_bytes(coordinates[..4].try_into().unwrap()), y: u32::from_le_bytes(coordinates[4..].try_into().unwrap()) }
                     }
+                    5 | 6 => {
+                        let mut code = [0; 2];
+                        client.read_exact(&mut code)?;
+                        HostMessage::Key { source: 1, code: u16::from_le_bytes(code), pressed: command[0] == 5 }
+                    }
+                    7 => HostMessage::Wheel { source: 1, horizontal: 0, vertical: -1 },
                     _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid local drag command")),
                 };
                 write_host(output, &message)?;

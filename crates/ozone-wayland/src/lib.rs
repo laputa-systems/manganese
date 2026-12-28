@@ -160,6 +160,12 @@ impl State {
         else { self.invalid_event = true; None }
     }
 
+    fn check_events(&self) -> io::Result<()> {
+        if self.invalid_event { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Wayland event")); }
+        if self.overflowed { return Err(io::Error::other("Wayland event queue overflow")); }
+        Ok(())
+    }
+
     fn emit(&mut self, event: Event) {
         if self.events.len() == 256 {
             self.overflowed = true;
@@ -352,10 +358,27 @@ impl Window {
 
     pub fn globals(&self) -> &[Global] { &self.globals }
 
+    /// Flush outgoing requests and drain a batch without waiting for input.
+    /// The owner must poll again to receive new events and key repeats.
+    pub fn poll_events(&mut self) -> Result<impl Iterator<Item = Event> + '_, Box<dyn Error>> {
+        self.queue.flush()?;
+        if let Some(guard) = self.queue.prepare_read() {
+            match guard.read() {
+                Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                result => { result?; }
+            }
+        }
+        self.queue.dispatch_pending(&mut self.state)?;
+        if let Some(key) = self.state.repeat.commit(Instant::now()) {
+            self.state.emit(Event::KeyRepeated { key });
+        }
+        self.state.check_events()?;
+        Ok(self.state.events.drain(..))
+    }
+
     pub fn next_event(&mut self) -> Result<Event, Box<dyn Error>> {
         loop {
-            if self.state.invalid_event { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Wayland event").into()); }
-            if self.state.overflowed { return Err(io::Error::other("Wayland event queue overflow").into()); }
+            self.state.check_events()?;
             if let Some(event) = self.state.events.pop_front() { return Ok(event); }
             let Some(deadline) = self.state.repeat.deadline() else {
                 self.queue.blocking_dispatch(&mut self.state)?;

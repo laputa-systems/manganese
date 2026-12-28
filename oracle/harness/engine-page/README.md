@@ -1231,6 +1231,47 @@ locale and time zone separately from the navigator's language.
 This covers desktop settings at unit scale. Mobile emulation
 and arbitrary device scale factors remain open.
 
+### Tinyland window
+
+`--wayland --remote-debugging-port=0` gives the combined browser a
+single [Wayland window](desktop_linux.rs). The browser connects to
+`WAYLAND_DISPLAY` and keeps up to two sealed BGRA buffers for release
+by the compositor. It handles configure, frame and buffer callbacks
+alongside the page commands. The most recently navigated page fills
+the window. The compositor supplies pointer events, wheel movement
+and an XKB keymap. Printable keys can include a consumed Shift.
+This path does not include browser controls, clipboard or text input
+methods.
+
+After [building the static browser](#reproduce-on-threadripper), use
+the XKB data from the [client setup](../../launch/contract/shadowdriver/README.md)
+if the host does not supply it under `/usr/share/X11/xkb`. Point
+`TINYLAND_XKB_ROOT` at the directory containing `rules` and `symbols`.
+The launcher builds Tinyland at `4796621b` and the remote host.
+
+```sh
+tools=$(agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- sh -ec '
+    export CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
+    cd oracle/launch
+    python3 -B -c "import launch; print(launch.ensure_compositor().parent)"
+')
+run_page_trial "$p/journey.py" --limits delegated --browser "$browser" \
+    --tinyland "$tools" "$VANADIUM/.work/src/js-benchmarks/TinySpeedo"
+```
+
+The remote host uses `MANGANESE_PEER_DESKTOP` for explicit input
+through Tinyland. It accepts commands on a private socket. A pickup form checks
+a trusted click, key presses, an edit and a wheel event. It fetches
+a pickup time using that edit and changes the page color. The same
+window then runs the four [TodoMVC applications](#four-todomvc-applications).
+For the form and the twelve application states, compare the entire
+800 × 600 RGBA compositor frame with the decoded browser screenshot.
+Close ten pages while a new paint is pending and open the next one.
+A cancelled page call can continue only if the browser or document
+has closed. Other errors still stop the run.
+On three development runs the frames matched and all twelve application
+captures matched the separate headless run.
+
 ### Unpacked MV3 extensions
 
 Start the combined browser with `--load-extension=/absolute/dir`
@@ -2142,8 +2183,8 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,575,736 byte static PIE,
-SHA-256 `9e40a23df5fdaf0b650184887105df861d9f7f70febccf01158cc9c38ed09a90`.
+On 2026-12-28 the browser linked a 166,385,440 byte static PIE,
+SHA-256 `d2ad8e8c9ebdd4b87a0708e07dce41421c00cee770869a11425855c7fd7ec3f4`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/bb7aa6ff0f61632f4f4c3b5639748576f3afd8d1/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
@@ -2161,10 +2202,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 101,684 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,580,992 bytes charged and the whole trial at
-  169,406,464. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,560,512 renderer bytes.
+  page used 100,028 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,327,040 bytes charged and the whole trial at
+  161,157,120. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,798,080 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2183,7 +2224,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,372 KiB under
+  page or network worker. Network virtual size was 134,632 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

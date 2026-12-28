@@ -27,9 +27,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(UnixListener::bind(runtime.join("drag.sock"))?)
     } else { None };
     let mut drag_step = 0;
-    let mut local_drag = if drag_mode.as_deref().is_some_and(|mode| mode == "local" || mode == "browser") {
+    let desktop = env::var_os("MANGANESE_PEER_DESKTOP").is_some();
+    let mut local_drag = if desktop || drag_mode.as_deref().is_some_and(|mode| mode == "local" || mode == "browser") {
         let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
-        Some(local_drag::Peer::bind(&runtime)?)
+        let mut peer = local_drag::Peer::bind(&runtime)?;
+        if desktop { peer.mapped(); }
+        Some(peer)
     } else { None };
     let mut repeat = if env::var_os("MANGANESE_PEER_REPEAT").is_some() {
         let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);

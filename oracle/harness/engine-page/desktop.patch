@@ -1,0 +1,218 @@
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -30,7 +30,7 @@
+     interrupt::checkpoint()?;
+     let output = match command {
+-        Command::DevTools { port, profile, user_agent, extensions } => {
++        Command::DevTools { display, port, profile, user_agent, extensions } => {
+             let loaded = extensions::load(extensions.as_deref())?;
+-            return devtools::serve(port, profile.as_deref(), user_agent, loaded);
++            return devtools::serve(display, port, profile.as_deref(), user_agent, loaded);
+         }
+         Command::Help => cli::help().into_bytes(),
+--- a/crates/manganese/src/cli.rs
++++ b/crates/manganese/src/cli.rs
+@@ -5,8 +5,11 @@
+ use std::path::PathBuf;
+
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Display { Headless, Wayland }
++
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub enum Command {
+     Help, Version, DumpDom, Screenshot,
+-    DevTools { port: u16, profile: Option<PathBuf>, user_agent: UserAgentPolicy, extensions: Option<String> },
++    DevTools { display: Display, port: u16, profile: Option<PathBuf>, user_agent: UserAgentPolicy, extensions: Option<String> },
+ }
+
+@@ -34,4 +37,5 @@
+ }
+
++const WAYLAND: Argument = literal(&["--wayland"], "Show the active page in a Wayland window.");
+ const HEADLESS: Argument = literal(&["--headless"], "Render without a window.");
+ const INPUT: Argument = literal(&["-"], "Read up to 1 MiB of UTF-8 HTML from stdin.");
+@@ -69,5 +73,5 @@
+     Form { command: Command::DumpDom, action: literal(&["--dump-dom"], "Write serialized UTF-8 HTML to stdout.") },
+     Form { command: Command::Screenshot, action: literal(&["--screenshot"], "Write an 800 by 600 PNG to stdout.") },
+-    Form { command: Command::DevTools { port: 0, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }, action: PORT },
++    Form { command: Command::DevTools { display: Display::Headless, port: 0, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }, action: PORT },
+ ];
+
+@@ -80,6 +84,6 @@
+             Command::DumpDom | Command::Screenshot => format!("{headless} {name} {}", INPUT.name()),
+             Command::DevTools { port, .. } if example => format!("{headless} {name}={port}"),
+-            Command::DevTools { .. } => format!("{headless} {} [{}] [{}] [{}] [{}] [{}]",
+-                self.action.syntax(), ADDRESS.syntax(), PROFILE.syntax(), AGENT_POLICY.syntax(), EXTENSIONS.syntax(), START.syntax()),
++            Command::DevTools { .. } => format!("({headless}|{}) {} [{}] [{}] [{}] [{}] [{}]",
++                WAYLAND.name(), self.action.syntax(), ADDRESS.syntax(), PROFILE.syntax(), AGENT_POLICY.syntax(), EXTENSIONS.syntax(), START.syntax()),
+         }
+     }
+@@ -87,5 +91,5 @@
+
+ fn arguments() -> impl Iterator<Item = Argument> {
+-    std::iter::once(HEADLESS).chain(FORMS.iter().map(|form| form.action)).chain([ADDRESS, PROFILE, AGENT_POLICY, EXTENSIONS, START, INPUT])
++    [HEADLESS, WAYLAND].into_iter().chain(FORMS.iter().map(|form| form.action)).chain([ADDRESS, PROFILE, AGENT_POLICY, EXTENSIONS, START, INPUT])
+ }
+
+@@ -139,5 +143,5 @@
+ }
+
+-fn debugger(mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String> {
++fn debugger(display: Display, mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String> {
+     let mut port = None;
+     let mut address = None;
+@@ -198,5 +202,5 @@
+     }
+     let port = port.ok_or_else(|| format!("missing {}", PORT.name()))?;
+-    Ok(Command::DevTools { port, profile, extensions, user_agent: user_agent.unwrap_or(UserAgentPolicy::Configurable) })
++    Ok(Command::DevTools { display, port, profile, extensions, user_agent: user_agent.unwrap_or(UserAgentPolicy::Configurable) })
+ }
+
+@@ -208,8 +212,9 @@
+     let mut args = args.iter();
+     let head = args.next().unwrap();
++    if WAYLAND.matches(head) { return debugger(Display::Wayland, args); }
+     if !HEADLESS.matches(head) { return Err(format!("expected {}, got {head:?}", HEADLESS.name())); }
+     if let Some((name, _)) = args.as_slice().first().and_then(|arg| split_option(arg))
+         && is_debugger(name) {
+-        return debugger(args);
++        return debugger(Display::Headless, args);
+     }
+     let action = args.next().ok_or_else(|| format!("missing action after {}", HEADLESS.name()))?;
+@@ -235,16 +240,20 @@
+     fn devtools_requires_one_loopback_listener() {
+         let check = |line: &str| parse(&line.split_ascii_whitespace().map(OsString::from).collect::<Vec<_>>());
+-        assert_eq!(check("--headless --remote-debugging-port=65535 -- about:blank"), Ok(Command::DevTools { port: 65535, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
+-        assert_eq!(check("--headless --remote-debugging-address 127.0.0.1 --remote-debugging-port 0"), Ok(Command::DevTools { port: 0, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
++        assert_eq!(check("--headless --remote-debugging-port=65535 -- about:blank"), Ok(Command::DevTools { display: Display::Headless, port: 65535, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
++        assert_eq!(check("--headless --remote-debugging-address 127.0.0.1 --remote-debugging-port 0"), Ok(Command::DevTools { display: Display::Headless, port: 0, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
+         for option in ["--user-data-dir=profile", "--user-data-dir profile"] {
+             assert_eq!(check(&format!("--headless {option} --remote-debugging-port 9")),
+-                Ok(Command::DevTools { port: 9, profile: Some("profile".into()), user_agent: UserAgentPolicy::Configurable, extensions: None }));
++                Ok(Command::DevTools { display: Display::Headless, port: 9, profile: Some("profile".into()), user_agent: UserAgentPolicy::Configurable, extensions: None }));
+         }
+         assert_eq!(check("--headless --user-agent-policy configurable --remote-debugging-port=9"),
+-            Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
++            Ok(Command::DevTools { display: Display::Headless, port: 9, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
+         assert_eq!(check("--headless --user-agent-policy=native-only --remote-debugging-port=9"),
+-            Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::NativeOnly, extensions: None }));
++            Ok(Command::DevTools { display: Display::Headless, port: 9, profile: None, user_agent: UserAgentPolicy::NativeOnly, extensions: None }));
+         assert_eq!(check("--headless --load-extension=/a,/b --remote-debugging-port=9"),
+-            Ok(Command::DevTools { port: 9, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: Some("/a,/b".into()) }));
++            Ok(Command::DevTools { display: Display::Headless, port: 9, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: Some("/a,/b".into()) }));
++        assert_eq!(check("--wayland --remote-debugging-port=0"),
++            Ok(Command::DevTools { display: Display::Wayland, port: 0, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
++        assert!(check("--wayland --headless --remote-debugging-port=0").is_err());
++        assert!(check("--wayland --dump-dom -").is_err());
+         for flags in [
+             "--remote-debugging-port=9 --load-extension=/a --load-extension=/a",
+@@ -280,5 +289,5 @@
+             args.extend(option);
+             args.push("--remote-debugging-port=0".into());
+-            assert_eq!(parse(&args), Ok(Command::DevTools { port: 0, profile: Some(path.into()), user_agent: UserAgentPolicy::Configurable, extensions: None }));
++            assert_eq!(parse(&args), Ok(Command::DevTools { display: Display::Headless, port: 0, profile: Some(path.into()), user_agent: UserAgentPolicy::Configurable, extensions: None }));
+         }
+     }
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -1,3 +1,5 @@
+ mod inspector;
++#[path = "../../../oracle/harness/engine-page/desktop_linux.rs"]
++mod desktop;
+ #[path = "../../../oracle/harness/engine-page/frame-host.rs"]
+ mod frame_host;
+@@ -275,6 +277,6 @@
+ }
+
+-async fn next(requests: &NavigationReceiver, tabs: &mut [Tab]) -> Event {
+-    let check = Instant::now() + Duration::from_millis(50);
++async fn next(requests: &NavigationReceiver, tabs: &mut [Tab], interval: Duration) -> Event {
++    let check = Instant::now() + interval;
+     let deadline = tabs.iter().filter_map(Tab::wake).fold(check, Instant::min);
+     let inspector = poll_fn(|cx| {
+@@ -315,4 +317,5 @@
+
+ struct Browser {
++    desktop: Option<desktop::Desktop>,
+     extensions: Vec<crate::extensions::Injection>,
+     network: crate::network::Session,
+@@ -460,4 +463,7 @@
+             }
+         });
++        if let Some(desktop) = &mut self.desktop && result.is_ok() {
++            desktop.show(command.target_id());
++        }
+         let frame_id = command.target_id().to_owned();
+         let reply = NavigationResult {
+@@ -479,8 +485,13 @@
+             Err(NavigationFailure::Failed(reason)) => return Err(io::Error::other(reason)),
+         }
++        let interval = Duration::from_millis(if self.desktop.is_some() { 16 } else { 50 });
+         eprintln!("DevTools listening on {}", endpoint.browser_url());
+         loop {
+             interrupt::checkpoint()?;
+-            match next(&self.requests, &mut self.tabs).await {
++            if let Some(desktop) = &mut self.desktop
++                && !desktop.pump(&mut self.tabs, &self.events, &self.requests)? {
++                return Ok(());
++            }
++            match next(&self.requests, &mut self.tabs, interval).await {
+                 Event::Page(None) => return Ok(()),
+                 Event::Page(Some(PageCommand::StopLoading(stop))) => { stop.respond(); }
+@@ -496,4 +507,7 @@
+                         eprintln!("manganese: failed to advance the page: {error}");
+                     }
++                    if let Some(desktop) = &mut self.desktop {
++                        desktop.changed(&self.tabs[index].frame);
++                    }
+                     self.tabs.rotate_left(index + 1);
+                 }
+@@ -505,6 +519,10 @@
+ }
+
+-pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy,
++pub fn serve(display: crate::cli::Display, port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy,
+              loaded: crate::extensions::Loaded) -> io::Result<()> {
++    let desktop = match display {
++        crate::cli::Display::Headless => None,
++        crate::cli::Display::Wayland => Some(desktop::Desktop::connect()?),
++    };
+     let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
+     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+@@ -521,5 +539,5 @@
+     let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::check_new_page)?;
+     let browser = Browser {
+-        extensions: loaded.scripts,
++        desktop, extensions: loaded.scripts,
+         network: crate::network::Session::new(), storage: storage.clone(),
+         requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -519,4 +519,11 @@
+         &mut self, width: u32, height: u32, area: Capture, child: Option<(&mut Page, web_protocol::FrameViewport)>,
+     ) -> io::Result<Vec<u8>> {
++        let (width, height, rgba) = self.pixels(width, height, area, child)?;
++        crate::png(width, height, &rgba)
++    }
++
++    pub fn pixels(
++        &mut self, width: u32, height: u32, area: Capture, child: Option<(&mut Page, web_protocol::FrameViewport)>,
++    ) -> io::Result<(u32, u32, Vec<u8>)> {
+         let request = match area {
+             Capture::Viewport => ToPage::Render { id: self.process.next, width, height },
+@@ -560,5 +567,5 @@
+             }
+         };
+-        crate::png(width, height, &pixels)
++        Ok((width, height, pixels))
+     }
+
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -24,5 +24,5 @@
+ }
+
+-fn seal(bytes: &[u8]) -> io::Result<File> {
++pub(crate) fn seal(bytes: &[u8]) -> io::Result<File> {
+     memory_file("manganese-page", bytes, 0, SEALS)
+ }
