@@ -1350,7 +1350,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `365b1f6a` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `9ec04956` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -1480,7 +1480,8 @@ Use the static page and the delegated limits described above. Run
 | `child-pixels` | A blank child's clipped and translated boxes follow edits and resizing. Removal restores the background. |
 | `child-budget` | At the exact pixel and surface limits the frame matches a CSS box. Pixel, count, width and height overflows each refuse capture. Reducing the size or count restores it. |
 | `child-input` | A trusted click through the frame border focuses the child. It receives text and the parent regains the hit area after removal. |
-| `child-network` | Match the parent and two child documents to three pairs of Network events. Check each response body by request ID. |
+| `child-network` | Match three documents in the frame tree to their Network events. Check each response body by request ID. |
+| `child-tree` | Read four direct children in order, including two loads of the same URL, a blank and an inline document. Remove each in turn and verify every surviving frame and loader ID. |
 | `child-form` | Submit a GET form to the second of two named frames and leave the first blank. Check direction, UTF-8, duplicate fields, replaced query, child URL and the server's request list. |
 | `child-load` | Two child documents load after eight parser scripts. Relative URLs, bodies, globals and script effects identify the right document. |
 | `child-inline` | An inline document inherits its creator's origin and base URL and keeps a distinct global. |
@@ -1490,11 +1491,25 @@ The browser assigns a separate frame ID to each initial child request.
 The loader ID matches the request ID. The page's DevTools session
 continues to own events and response access for all three documents.
 The test matches Hydrogen, including the request's document URL.
-This check covers the Network events. `Page.getFrameTree` still
-reports only the top document.
+[`Page.getFrameTree`](frame-tree.rs) lists live local children in
+document order. A fetched child's document serial selects the
+browser's saved URL and IDs. Blank and inline children have no
+request. The browser tracks them by the live element key and
+retires missing entries on each read. A new top document starts
+with no child IDs. Nested and remote enumeration remain open.
+
+Hydrogen r2 agreed on both journeys, including the name fallback
+to an element ID. The direct host showed the same ordered URLs
+and contents and the same survivors after the first removal.
+Its adapter does not implement this CDP tree query. The static
+browser's `child-budget` journey reads 16 children with 241-byte
+UTF-8 names, refuses a single extra byte or a seventeenth child,
+then recovers every ID after each correction.
 
 The initial local HTML replacement runs through LibWeb's history
-executor. The browser admits a direct same-origin HTTP resource only
+executor. Only an initial blank child can take this replacement.
+An attempt to load over a fetched document stops before requesting
+the new resource. The browser admits a direct same-origin HTTP resource only
 during commit. The request carries the serialized path and optional
 query, together at most 4,096 bytes. The reply identifies the path
 alone. The loader checks that path against the part before the first
@@ -2070,16 +2085,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 164,374,280 byte static PIE,
-SHA-256 `521989bc59c92fdec9f25f49e680fedbaab2d30e457bd365a7fb22fc8e1fbfa2`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/365b1f6af2ca88a040a3d88e2eacc72d6527b32e/tools/libweb-probe)
+On 2026-12-28 the browser linked a 164,412,464 byte static PIE,
+SHA-256 `9de30bd696ba9ed06b01599793b6fd92b866f882db62620e96303ddbb8118464`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/9ec04956c08efc615cdf26fc8239d0ed98824072/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 55 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 56 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2089,10 +2104,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 99,764 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,118,144 bytes charged and the whole trial at
-  165,756,928. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,253,312 renderer bytes.
+  page used 97,944 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,089,472 bytes charged and the whole trial at
+  166,842,368. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,429,440 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2111,7 +2126,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 133,244 KiB under
+  page or network worker. Network virtual size was 133,276 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2137,9 +2152,9 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,682 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,158,640 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 181,448 bytes. Some of the largest inputs follow.
+contributed 187,406 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

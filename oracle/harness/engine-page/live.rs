@@ -286,6 +286,11 @@ impl Host {
                 viewport::gutters(&mut rgba, width, height, metrics);
                 Ok((frame, Some(rgba)))
             }
+            #[cfg(feature = "embedded")]
+            (ToPage::LocalFrames { id }, None) => {
+                // SAFETY: this host owns the current page and no script can reenter the visitor.
+                unsafe { super::frame::inventory(self.page, id) }
+            }
             #[cfg(feature = "requests")]
             (request @ (ToPage::Counters { .. } | ToPage::HeapUsage { .. } | ToPage::CollectGarbage { .. }
                 | ToPage::ObserveChanges { .. } | ToPage::Snapshot { .. } | ToPage::DrainChanges { .. } | ToPage::DisableChanges { .. }), None) =>

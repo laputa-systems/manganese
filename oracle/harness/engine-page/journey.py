@@ -64,6 +64,7 @@ class Case(StrEnum):
     CHILD_INPUT = 'child-input'
     CHILD_BUDGET = 'child-budget'
     CHILD_NETWORK = 'child-network'
+    CHILD_TREE = 'child-tree'
     CHILD_FORM = 'child-form'
     CHILD_LOAD = 'child-load'
     CHILD_INLINE = 'child-inline'
@@ -1873,6 +1874,47 @@ def child_form(client: capture.Cdp) -> None:
         print('form submitted to the child with direction, repeated fields and UTF-8 encoding')
 
 
+def child_tree(client: capture.Cdp) -> None:
+    parent = b"""<!doctype html><title>root</title><body><iframe name="billing" src="/first?a"></iframe>
+        <iframe srcdoc="<body>inline"></iframe><iframe name="spare"></iframe>
+        <iframe id="used" src="/first?a"></iframe>"""
+    assets = {'/tree': ('text/html', parent), '/first?a': ('text/html', b'<!doctype html><body>first')}
+    with application('', assets=assets) as (url, _, _, _):
+        base = url.removesuffix('/menu')
+        with capture.visit(client, base + '/tree') as page:
+            labels = text(client, page, "Array.from(frames, f => f.document.body.textContent).join('|')")
+            if labels != 'first|inline||first':
+                raise ValueError(f'wrong child contents {labels!r}')
+            tree = client.send('Page.getFrameTree', session=page)['frameTree']
+            root = tree['frame']
+            children = tree.get('childFrames', [])
+            if root['url'] != base + '/tree' or 'parentId' in root or len(children) != 4:
+                raise ValueError(f'incomplete or invalid frame tree {tree!r}')
+            frames = {root['id']}
+            loaders = {root['loaderId']}
+            expected = [('billing', base + '/first?a'), ('', 'about:srcdoc'),
+                        ('spare', 'about:blank'), ('used', base + '/first?a')]
+            for child, (name, address) in zip(children, expected, strict=True):
+                frame = child['frame']
+                fetched = address.startswith(base)
+                if (frame['name'] != name or frame['url'] != address or frame['parentId'] != root['id']
+                        or frame['securityOrigin'] != (base if fetched else '://')
+                        or frame['securityOriginDetails']['isLocalhost'] is not fetched
+                        or frame['secureContextType'] != 'SecureLocalhost' or frame['mimeType'] != 'text/html'
+                        or not frame['id'] or not frame['loaderId'] or frame['id'] in frames
+                        or frame['loaderId'] in loaders or child.get('childFrames')):
+                    raise ValueError(f'unexpected local frame {frame!r}')
+                frames.add(frame['id'])
+                loaders.add(frame['loaderId'])
+            for index in range(1, len(children) + 1):
+                remaining = text(client, page, "document.querySelector('iframe').remove();String(frames.length)")
+                tree = client.send('Page.getFrameTree', session=page)['frameTree']
+                if (remaining != str(len(children) - index) or tree['frame'] != root
+                        or tree.get('childFrames', []) != children[index:]):
+                    raise ValueError(f'stale or changed survivors after removal {index}: {tree!r}')
+            print('same URL, inline and blank siblings kept distinct frame and loader IDs through removal')
+
+
 def child_network(client: capture.Cdp) -> None:
     bodies = {
         '/tree': b'<!doctype html><body><iframe src="/first"></iframe><iframe src="/second"></iframe>',
@@ -1934,6 +1976,14 @@ def child_network(client: capture.Cdp) -> None:
             result = client.send('Network.getResponseBody', {'requestId': loader}, session=page)
             if result != {'body': body.decode(), 'base64Encoded': False}:
                 raise ValueError(f'wrong frame response body for {path}: {result!r}')
+        tree = client.send('Page.getFrameTree', session=page)['frameTree']
+        reported = [tree['frame'], *(child['frame'] for child in tree.get('childFrames', []))]
+        if [frame['url'] for frame in reported] != [base + path for path in bodies]:
+            raise ValueError(f'wrong document order {tree!r}')
+        for frame in reported:
+            event = requests[frame['url']]
+            if (frame['id'], frame['loaderId']) != (event['frameId'], event['loaderId']):
+                raise ValueError(f'frame and network identities disagree: {frame!r} {event!r}')
         print('parent and both child documents retained distinct frames, loaders and bodies')
 
 
@@ -1960,6 +2010,26 @@ def child_budget(client: capture.Cdp) -> None:
         """)
         if count != '16' or screenshot(client, page) != reference:
             raise ValueError(f'child surface at exact pixel and frame limits: {count=}')
+        def refused_tree() -> None:
+            try:
+                client.send('Page.getFrameTree', session=page)
+            except CdpError as error:
+                if error.error != {'code': -32000, 'message': 'unsupported page feature'} or error.cleanup_failed:
+                    raise
+            else:
+                raise ValueError('accepted an over-limit child inventory')
+
+        label = 'π' * 120 + 'a'
+        text(client, page, f"for (const tile of tiles) tile.contentWindow.name = '{label}'; 'named'")
+        tree = client.send('Page.getFrameTree', session=page)['frameTree']
+        children = tree['childFrames']
+        if len(children) != 16 or any(child['frame']['name'] != label for child in children):
+            raise ValueError('lost a child or truncated a name within the frame tree limits')
+        text(client, page, "tiles.at(-1).contentWindow.name += 'b'; 'long'")
+        refused_tree()
+        text(client, page, f"tiles.at(-1).contentWindow.name = '{label}'; 'restored'")
+        if client.send('Page.getFrameTree', session=page)['frameTree'] != tree:
+            raise ValueError('frame identity changed after a refused name')
         text(client, page, "tiles[0].style.width = '257px'; 'excess pixels'")
         require_incomplete(client, page)
         text(client, page, "tiles[0].style.width = '256px'; 'restored'")
@@ -1973,7 +2043,10 @@ def child_budget(client: capture.Cdp) -> None:
             'excess frames'
         """)
         require_incomplete(client, page)
+        refused_tree()
         text(client, page, "extra.remove(); 'restored'")
+        if client.send('Page.getFrameTree', session=page)['frameTree'] != tree:
+            raise ValueError('frame identity changed after a refused child count')
         tiny = screenshot(client, page)
         if tiny == reference:
             raise ValueError('capture retained stale child surfaces after resize')
@@ -3491,6 +3564,8 @@ def connected(browser: Path, profile: Path | None = None) -> Iterator[capture.Cd
 
 
 CONTROL_CASES = {
+    Case.CHILD_TREE: child_tree,
+    Case.CHILD_NETWORK: child_network,
     Case.REMOTE_FRAME: remote_frame,
     Case.REMOTE_PAINT: remote_paint,
     Case.ORIGIN_NAVIGATION: origin_navigation,
@@ -3592,8 +3667,6 @@ def run(browser: Path, case: Case) -> None:
                     print(url, 'opaque origin serialized as null', flush=True)
         elif case is Case.CHILD_FORM:
             child_form(client)
-        elif case is Case.CHILD_NETWORK:
-            child_network(client)
         elif case is Case.CHILD_BUDGET:
             child_budget(client)
         elif case is Case.CHILD_INPUT:

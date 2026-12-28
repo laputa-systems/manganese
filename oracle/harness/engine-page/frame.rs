@@ -1,14 +1,17 @@
 //! A page process has at most one peer. The host supplies both origins.
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::ffi::c_uint;
-use std::num::NonZeroU64;
+use std::ffi::{c_uint, c_void};
+use std::num::{NonZeroU32, NonZeroU64};
 
-use web_protocol::{Failure, FrameAction, FrameEvent, FrameMessage, FrameViewport, FromPage, MAX_FRAME_MESSAGE};
+use web_protocol::{Failure, FrameAction, FrameEvent, FrameMessage, FrameViewport, FrameDocument, LocalFrame, FromPage,
+    MAX_FRAME_MESSAGE, MAX_FRAME_NAME, MAX_LOCAL_FRAMES};
 
 use super::Span;
 
 unsafe extern "C" {
+    unsafe fn lb_local_frames(page: *mut c_void, context: *mut c_void,
+        visit: unsafe extern "C" fn(*mut c_void, u64, u32, u32, Span) -> bool) -> bool;
     unsafe fn lb_install_frame_sink(callback: unsafe extern "C" fn(c_uint, Span, u32, u32) -> bool);
     unsafe fn lb_has_remote_frame() -> bool;
     unsafe fn lb_frame_loaded() -> bool;
@@ -19,6 +22,40 @@ unsafe extern "C" {
 thread_local! {
     static PENDING: RefCell<VecDeque<FrameAction>> = const { RefCell::new(VecDeque::new()) };
     static CHILD_VIEWPORT: Cell<Option<FrameViewport>> = const { Cell::new(None) };
+}
+
+/// # Safety
+/// The current page thread must own the open facade for the whole visit.
+pub(super) unsafe fn inventory(page: *mut c_void, id: NonZeroU64) -> Result<super::Reply, Failure> {
+    let mut frames = Vec::<LocalFrame>::new();
+    // SAFETY: the facade synchronously lends this vector to one callback at a time.
+    if !unsafe { lb_local_frames(page, (&raw mut frames).cast(), visit) } {
+        return Err(Failure::Unsupported);
+    }
+    Ok((FromPage::LocalFrames { id, frames }, None))
+}
+
+unsafe extern "C" fn visit(context: *mut c_void, key: u64, source: u32, serial: u32, name: Span) -> bool {
+    // SAFETY: inventory supplies its live, exclusively borrowed vector for this call.
+    let frames = unsafe { &mut *context.cast::<Vec<LocalFrame>>() };
+    if frames.len() >= MAX_LOCAL_FRAMES || name.size > MAX_FRAME_NAME { return false; }
+    let Some(key) = NonZeroU64::new(key) else { return false; };
+    let document = match (source, NonZeroU32::new(serial)) {
+        (0, None) => FrameDocument::Blank,
+        (1, None) => FrameDocument::Inline,
+        (2, Some(serial)) => FrameDocument::Fetched(serial),
+        _ => return false,
+    };
+    let bytes = if name.size == 0 {
+        &[]
+    } else {
+        if name.data.is_null() { return false; }
+        // SAFETY: the caller keeps these UTF-8 bytes alive until visit returns.
+        unsafe { std::slice::from_raw_parts(name.data, name.size) }
+    };
+    let Ok(name) = str::from_utf8(bytes) else { return false; };
+    frames.push(LocalFrame { key, document, name: name.into() });
+    true
 }
 
 pub(super) fn install() {

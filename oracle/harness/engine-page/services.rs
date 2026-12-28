@@ -63,7 +63,7 @@ struct Request {
 type Text = unsafe extern "C" fn(*mut c_void, *const u16, usize) -> bool;
 type Send = unsafe extern "C" fn(&Request, *mut c_void, Text) -> i32;
 type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool;
-type Fetch = unsafe extern "C" fn(u32, *const u8, usize, *mut c_void, Sink) -> bool;
+type Fetch = unsafe extern "C" fn(u32, *const u8, usize, *mut c_void, Sink) -> Option<NonZeroU32>;
 
 unsafe extern "C" {
     unsafe fn lb_install_services(send: Option<Send>) -> bool;
@@ -142,11 +142,11 @@ pub(super) fn install() -> io::Result<()> {
     Ok(())
 }
 
-unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut c_void, emit: Sink) -> bool {
-    if path.is_null() || len > MAX_REFERENCE { return false; }
+unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut c_void, emit: Sink) -> Option<NonZeroU32> {
+    if path.is_null() || len > MAX_REFERENCE { return None; }
     // SAFETY: the loader lends the complete path bytes until fetch returns.
     let bytes = unsafe { std::slice::from_raw_parts(path, len) };
-    let Ok(reference) = std::str::from_utf8(bytes) else { return false; };
+    let reference = std::str::from_utf8(bytes).ok()?;
     let destination = match kind {
         0 => Destination::Style,
         1 => Destination::ClassicScript,
@@ -154,27 +154,26 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
         2 => Destination::Image,
         #[cfg(feature = "embedded")]
         3 => Destination::ChildDocument,
-        _ => return false,
+        _ => return None,
     };
     CURRENT.with(|slot| {
-        let Ok(mut slot) = slot.try_borrow_mut() else { return false; };
-        let Some(turn) = slot.as_mut() else { return false; };
+        let mut slot = slot.try_borrow_mut().ok()?;
+        let turn = slot.as_mut()?;
         let serial = turn.fetch;
         let request = FromPage::Fetch { id: turn.parent.id(), serial, destination, reference: reference.into() };
-        if request.validate_fetch(&turn.parent, serial).is_err() { return false; }
-        let Some(next) = serial.checked_add(1) else { return false; };
-        turn.fetch = next;
-        let Ok((reply, Some(body))) = exchange(&request, None) else { return false; };
-        if reply.validate_fetch_reply(&request).is_err() { return false; }
-        let ToPage::Fetched { path, .. } = reply else { return false; };
+        if request.validate_fetch(&turn.parent, serial).is_err() { return None; }
+        turn.fetch = serial.checked_add(1)?;
+        let Ok((reply, Some(body))) = exchange(&request, None) else { return None; };
+        if reply.validate_fetch_reply(&request).is_err() { return None; }
+        let ToPage::Fetched { path, .. } = reply else { return None; };
         #[cfg(feature = "embedded")]
         let reference = match destination {
             Destination::ChildDocument => reference.split_once('?').map_or(reference, |(path, _)| path),
             _ => reference,
         };
-        if path != reference { return false; }
+        if path != reference { return None; }
         // SAFETY: the loader supplies a non-null synchronous copy function and its exclusive slot.
-        unsafe { emit(context, body.as_ptr(), body.len()) }
+        unsafe { emit(context, body.as_ptr(), body.len()) }.then_some(serial)
     })
 }
 
