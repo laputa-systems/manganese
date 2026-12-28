@@ -69,6 +69,7 @@ class Case(StrEnum):
     ISOLATED_WORLD = 'isolated-world'
     OBJECT_HANDLES = 'object-handles'
     EXTENSION_LABELS = 'extension-labels'
+    EXTENSION_RUNTIME = 'extension-runtime'
     EXTENSION_BUDGET = 'extension-budget'
     CHILD_TREE = 'child-tree'
     CHILD_FORM = 'child-form'
@@ -3870,6 +3871,7 @@ def connected(browser: Path, profile: Path | None = None, *, extensions: tuple[P
 CONTROL_CASES = {
     Case.ISOLATED_WORLD: isolated_world,
     Case.EXTENSION_LABELS: lambda client: extension_labels(client),
+    Case.EXTENSION_RUNTIME: lambda client: extension_runtime(client),
     Case.OBJECT_HANDLES: object_handles,
     Case.CHILD_TREE: child_tree,
     Case.CHILD_NETWORK: child_network,
@@ -4105,11 +4107,15 @@ def desktop(browser: Path, tools: Path, source: Path) -> None:
                 raise RuntimeError('Tinyland or browser failed during shutdown')
 
 
+def extension_path_id(path: Path) -> str:
+    digest = hashlib.sha256(os.fsencode(path.resolve())).hexdigest()[:32]
+    return digest.translate(str.maketrans('0123456789abcdef', 'abcdefghijklmnop'))
+
+
 def check_extensions(client: capture.Cdp, expected: dict[Path, str]) -> None:
     entries = []
     for path, name in expected.items():
-        digest = hashlib.sha256(os.fsencode(path.resolve())).hexdigest()[:32]
-        identifier = digest.translate(str.maketrans('0123456789abcdef', 'abcdefghijklmnop'))
+        identifier = extension_path_id(path)
         entries.append({'id': identifier, 'name': name, 'version': '1', 'path': str(path.resolve()), 'enabled': True})
     observed = client.send('Extensions.getExtensions').get('extensions')
     if not isinstance(observed, list) or len(observed) != len(entries) or any(item not in observed for item in entries):
@@ -4200,6 +4206,55 @@ def unpacked(browser: Path | capture.Cdp, root: Path) -> Iterator[capture.Cdp]:
         yield browser
 
 
+def extension_runtime(browser: Path | capture.Cdp) -> None:
+    display = 'Notes "at noon" \u2028 tea'
+    spec = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start'}
+    manifest = {
+        'manifest_version': 3, 'name': display, 'version': '2.4',
+        'content_scripts': [{**spec, 'js': ['report.js']}, {**spec, 'js': ['finish.js']}],
+    }
+    report = """const api = chrome.runtime;
+        const copied = api.getManifest();
+        copied.name = 'other';
+        copied.content_scripts[0].js[0] = 'none';
+        const first = api.id;
+        document.addEventListener('headers', () => {
+            const copy = api.getManifest();
+            document.documentElement.dataset.manifest = JSON.stringify([
+                first, first === chrome.runtime.id && api === chrome.runtime,
+                copy.name, copy.version, copy.manifest_version, copy.content_scripts[0].js[0],
+                api.getURL('icons/tea.svg?size=16#item'), api.getURL('/options.html'),
+                api.getURL('https://example.net/other')
+            ]);
+        });"""
+    finish = """document.addEventListener('headers', () => {
+        document.documentElement.dataset.extension = chrome.runtime.id;
+    });"""
+    html = b"""<!doctype html><link rel=icon href=data:,><script>
+        document.dispatchEvent(new Event('headers'));
+        document.title = typeof globalThis.chrome?.runtime?.id;
+    </script>"""
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', html)}) as (url, requests, _, _):
+        root = Path(directory)
+        (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        (root / 'report.js').write_text(report, encoding='utf-8')
+        (root / 'finish.js').write_text(finish, encoding='utf-8')
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            first = text(client, page, 'String(document.documentElement.dataset.extension)')
+            fields = text(client, page, 'String(document.documentElement.dataset.manifest)')
+            if text(client, page, 'document.title') != 'undefined':
+                raise ValueError('page received extension identity')
+            identifier = extension_path_id(root)
+            base = f'chrome-extension://{identifier}/'
+            if first != identifier or json.loads(fields) != [identifier, True, display, '2.4', 3, 'report.js',
+                    base + 'icons/tea.svg?size=16#item', base + 'options.html', base + 'https://example.net/other']:
+                raise ValueError(f'wrong runtime ID or metadata {first!r}, {fields!r}')
+            expect_paths(requests, '/menu')
+            if not requests.empty():
+                raise ValueError('unexpected extension request')
+            print('isolated extension ID, two script groups, fresh manifest copies and extension URLs', flush=True)
+
+
 def extension_labels(browser: Path | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Order labels', 'version': '1.0',
@@ -4248,6 +4303,9 @@ def extension_labels(browser: Path | capture.Cdp) -> None:
 
 
 def run(browser: Path, case: Case) -> None:
+    if case is Case.EXTENSION_RUNTIME:
+        extension_runtime(browser)
+        return
     if case is Case.EXTENSION_BUDGET:
         extension_budget(browser)
         return

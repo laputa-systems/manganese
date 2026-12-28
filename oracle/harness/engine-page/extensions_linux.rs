@@ -22,6 +22,11 @@ fn extension_id(path: &str) -> String {
 }
 
 pub(crate) struct Injection {
+    groups: Vec<ContentScript>,
+    runtime: Option<String>,
+}
+
+struct ContentScript {
     origins: Vec<Url>,
     scripts: Vec<String>,
     world: Option<WorldSlot>,
@@ -29,10 +34,28 @@ pub(crate) struct Injection {
 
 impl Injection {
     pub(crate) fn append(&self, url: &Url, batch: &mut Vec<(Option<WorldSlot>, String)>) {
-        if self.origins.iter().any(|p| p.scheme() == url.scheme() && p.host() == url.host()) {
-            batch.extend(self.scripts.iter().map(|script| (self.world, script.clone())));
+        let mut runtime = self.runtime.as_ref();
+        for group in &self.groups {
+            if !group.origins.iter().any(|p| p.scheme() == url.scheme() && p.host() == url.host()) {
+                continue;
+            }
+            if group.world.is_some() && let Some(source) = runtime.take() {
+                batch.push((group.world, source.clone()));
+            }
+            batch.extend(group.scripts.iter().map(|script| (group.world, script.clone())));
         }
     }
+}
+
+fn runtime_script(id: &str, manifest: &str) -> String {
+    use devtools_endpoint::json::protocol_string;
+    let mut source = String::from(include_str!("extension-runtime.js"));
+    source.push('(');
+    protocol_string(id, &mut source);
+    source.push(',');
+    protocol_string(manifest, &mut source);
+    source.push(')');
+    source
 }
 
 fn invalid() -> io::Error {
@@ -93,7 +116,7 @@ fn pattern(value: &str) -> io::Result<Url> {
 
 fn content_script(
     tokens: &mut Tokenizer<'_>, dir: &File, slot: WorldSlot, remaining: &mut usize, count: &mut usize,
-) -> io::Result<Injection> {
+) -> io::Result<ContentScript> {
     begin(tokens, Token::MapStart)?;
     let (mut matches, mut files, mut world) = (None, None, None);
     let mut start = false;
@@ -121,7 +144,7 @@ fn content_script(
         *remaining = remaining.checked_sub(source.encode_utf16().count() * 2).ok_or_else(invalid)?;
         scripts.push(source);
     }
-    Ok(Injection { origins, scripts, world })
+    Ok(ContentScript { origins, scripts, world })
 }
 
 fn version(value: &str) -> bool {
@@ -154,7 +177,8 @@ pub(crate) fn load(paths: Option<&str>) -> io::Result<Loaded> {
         let data = to_cbor(text.as_bytes()).map_err(|_| invalid())?;
         let mut tokens = Tokenizer::new(&data);
         begin(&mut tokens, Token::MapStart)?;
-        let (mut mv3, mut name, mut number, mut content) = (false, None, None, false);
+        let (mut mv3, mut name, mut number) = (false, None, None);
+        let mut groups = Vec::new();
         while tokens.token() != Token::Stop {
             match string(&mut tokens)?.as_str() {
                 "manifest_version" if !mv3 && tokens.token() == Token::Int32(3) => {
@@ -163,21 +187,30 @@ pub(crate) fn load(paths: Option<&str>) -> io::Result<Loaded> {
                 }
                 "name" if name.is_none() => name = Some(string(&mut tokens)?),
                 "version" if number.is_none() => number = Some(string(&mut tokens)?),
-                "content_scripts" if !content => {
+                "content_scripts" if groups.is_empty() => {
                     begin(&mut tokens, Token::ArrayStart)?;
                     while tokens.token() != Token::Stop {
-                        scripts.push(content_script(&mut tokens, &dir, slot, &mut remaining, &mut count)?);
-                        content = true;
+                        groups.push(content_script(&mut tokens, &dir, slot, &mut remaining, &mut count)?);
                     }
-                    if !content { return Err(invalid()); }
+                    if groups.is_empty() { return Err(invalid()); }
                     tokens.next();
                 }
                 _ => return Err(invalid()),
             }
         }
-        if !mv3 || !content { return Err(invalid()); }
+        if !mv3 || groups.is_empty() { return Err(invalid()); }
+        let id = extension_id(path);
+        let runtime = if groups.iter().any(|group| group.world.is_some()) {
+            count = count.checked_sub(1).ok_or_else(invalid)?;
+            let source = runtime_script(&id, &text);
+            remaining = remaining.checked_sub(source.encode_utf16().count() * 2).ok_or_else(invalid)?;
+            Some(source)
+        } else {
+            None
+        };
+        scripts.push(Injection { groups, runtime });
         inventory.push(ExtensionInfo {
-            id: extension_id(path), path: path.to_owned(), name: name.ok_or_else(invalid)?,
+            id, path: path.to_owned(), name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
     }
@@ -190,10 +223,15 @@ mod tests {
 
     #[test]
     fn match_on_final_scheme_and_exact_host_across_ports() {
-        let injection = Injection {
+        let world = Some(WorldSlot::new(1).unwrap());
+        let group = |world, file: &str| ContentScript {
             origins: vec![pattern("https://example.com/*").unwrap()],
-            scripts: vec!["1".into()],
-            world: Some(WorldSlot::new(1).unwrap()),
+            scripts: vec![file.to_owned()],
+            world,
+        };
+        let injection = Injection {
+            groups: vec![group(None, "ordinary"), group(world, "1"), group(world, "2")],
+            runtime: Some("init".into()),
         };
         let mut batch = Vec::new();
         for url in ["http://example.com/", "https://a.example.com/", "https://example.com@else.test/"] {
@@ -201,7 +239,7 @@ mod tests {
         }
         assert!(batch.is_empty());
         injection.append(&Url::parse("https://example.com:4433/checkout").unwrap(), &mut batch);
-        assert_eq!(batch, [(injection.world, "1".into())]);
+        assert_eq!(batch, [(None, "ordinary".into()), (world, "init".into()), (world, "1".into()), (world, "2".into())]);
         for value in ["*://example.com/*", "http://*/*", "http://a:80/*", "http://a/path/*", "file://a/*", "http://127.1/*"] {
             assert!(pattern(value).is_err(), "{value}");
         }
