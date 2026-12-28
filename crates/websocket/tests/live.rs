@@ -269,6 +269,58 @@ fn canceling_a_fragmented_read_preserves_the_message() {
 }
 
 #[test]
+fn connected_upgrade_bounds_whole_messages_but_allows_control_frames() {
+    for oversized in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = Worker::start(listener, move |listener| {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                peer.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head = std::str::from_utf8(&head).unwrap();
+            assert!(head.starts_with("GET /live?room=7 HTTP/1.1\r\n"));
+            assert!(head.contains(&format!("Origin: http://{address}\r\n")));
+            assert!(!head.contains("Sec-WebSocket-Extensions:"));
+            let key = head.lines().find_map(|line| line.strip_prefix("Sec-WebSocket-Key: ")).unwrap();
+            let hash = Sha1::digest(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+            let accept = base64::engine::general_purpose::STANDARD.encode(hash);
+            write!(peer, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+            assert_eq!(read_masked(&mut peer), (0x82, vec![0, 1, 255]));
+            peer.write_all(b"\x01\x02ab\x89\x04ping").unwrap();
+            assert_eq!(read_masked(&mut peer), (0x8a, b"ping".to_vec()));
+            if oversized {
+                peer.write_all(b"\x80\x02cd").unwrap();
+                assert_eq!(read_masked(&mut peer), (0x88, 1009u16.to_be_bytes().to_vec()));
+            } else {
+                peer.write_all(b"\x80\x01c").unwrap();
+                assert_eq!(read_masked(&mut peer), (0x88, Vec::new()));
+                peer.write_all(b"\x88\x00").unwrap();
+            }
+        });
+        block_on(async {
+            let request = OpenRequest::new(format!("ws://{address}/live?room=7"), format!("http://{address}"), "client");
+            let socket = smol::Async::<TcpStream>::connect(address).await.unwrap();
+            let (mut channel, _) = websocket::upgrade(socket, &request, 3).await.unwrap();
+            assert!(matches!(channel.send_text("four").await, Err(websocket::ChannelError::MessageTooLarge)));
+            channel.send_binary(&[0, 1, 255]).await.unwrap();
+            if oversized {
+                assert!(matches!(channel.receive().await, Err(websocket::ChannelError::MessageTooLarge)));
+            } else {
+                assert_eq!(channel.receive().await.unwrap(), websocket::Message::Text("abc".into()));
+                channel.close_without_status().await.unwrap();
+                assert_eq!(channel.receive().await.unwrap(), websocket::Message::Close(Vec::new()));
+            }
+        });
+        worker.join();
+    }
+}
+
+#[test]
 fn masked_server_frames_are_rejected() {
     let (address, worker) = peer(false, false, false, false, true, None);
     let relay = SocksConnector::new(address, TcpRelay, Arc::new(AsyncIoTimer));

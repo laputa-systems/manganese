@@ -142,8 +142,15 @@ This is the single plan for this repository: all current and future work, and th
   cut 625,728 bytes. The shell kept its 92,983 passes. Removing the
   [request clients](../oracle/harness/engine-page/README.md#request-clients)
   cut 613,144 bytes. A refused WebSocket now closes asynchronously
-  and the handler can fetch through the browser. The static build also
-  checks script and fragment limits, sink refusal and scroll replies.
+  and the handler can fetch through the browser. On a loopback echo
+  server, Hydrogen and the direct host agreed on the upgrade, ping,
+  UTF-8 and binary messages, buffered bytes and a clean close.
+  The embedded page failed before reaching the server. The existing
+  [WebSocket client](../crates/websocket/src/live.rs) now accepts a
+  connected stream with an explicit message limit. Run `cargo test
+  --locked --offline -p websocket` under both limits. Page delivery
+  through a confined worker is next. The static build also checks
+  script and fragment limits, sink refusal and scroll replies.
   The browser matched the test's CSS coordinates before and after
   scrolling. [Two origin changes](../oracle/harness/engine-page/README.md#origin-changes-with-a-pending-transfer)
   reaped the previous renderer before the server released each

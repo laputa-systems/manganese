@@ -3,13 +3,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures_lite::io::{AsyncRead, AsyncWrite};
-use h12tiny_web::{WebSocketClientFrameReader, WebSocketClientHandshake, WebSocketClientWriter, WebSocketConnectError, WebSocketHandshakeOutcome};
+use h12tiny_web::{WebSocketClientFrameReader, WebSocketClientHandshake, WebSocketClientRequest, WebSocketClientWriter, WebSocketConnectError, WebSocketHandshakeOutcome};
 use fastwebsockets::{Frame, OpCode, Payload, WebSocketError};
 use super::{Channel, deflate_params, write_compressed};
 use socks_egress::{Destination, RelayDialer, SocksConnector, Tunnel};
 use tls_client::{BrowserTls, NextProto, TlsFailure, TlsStream};
 
-/// An opening request for a WebSocket through the appliance relay.
+/// An HTTP/1.1 WebSocket opening request.
 #[derive(Clone, Debug)]
 pub struct OpenRequest {
     url: String,
@@ -45,7 +45,7 @@ impl OpenRequest {
     }
 }
 
-/// Failure to establish a WebSocket through the relay.
+/// Failure to establish a WebSocket.
 #[derive(Debug)]
 pub enum OpenError {
     /// The destination is not an acceptable WebSocket URL.
@@ -181,10 +181,11 @@ struct Incoming {
     bytes: Vec<u8>,
 }
 
-/// A live client channel. Dropping it closes the underlying tunnel.
+/// A live client channel. Dropping it releases the underlying stream.
 pub struct LiveChannel<S: AsyncRead + AsyncWrite> {
-    reader: WebSocketClientFrameReader<Transport<S>>,
-    writer: WebSocketClientWriter<Transport<S>>,
+    reader: WebSocketClientFrameReader<S>,
+    writer: WebSocketClientWriter<S>,
+    size_limit: usize,
     channel: Channel,
     incoming: Option<Incoming>,
     server_no_context_takeover: bool,
@@ -215,7 +216,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LiveChannel<S> {
 
     async fn send(&mut self, opcode: OpCode, bytes: &[u8]) -> Result<(), ChannelError> {
         if self.poisoned || self.ended || self.writer.is_closed() { return Err(ChannelError::Closed); }
-        if bytes.len() >= MAX_MESSAGE { return Err(ChannelError::MessageTooLarge); }
+        if bytes.len() >= self.size_limit { return Err(ChannelError::MessageTooLarge); }
         let frames = if self.channel.deflater.is_some() {
             let code = if opcode == OpCode::Text { 1 } else { 2 };
             write_compressed(&mut self.channel, true, code, bytes).ok_or(ChannelError::Compression)?
@@ -242,6 +243,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LiveChannel<S> {
         if self.ended { return Err(ChannelError::Closed); }
         if !valid_close_code(code) || reason.len() > 123 { return Err(ChannelError::Protocol); }
         self.transmit(Frame::new(true, OpCode::Close, None, Payload::Owned([code.to_be_bytes().as_slice(), reason.as_bytes()].concat()))).await
+    }
+
+    /// Starts a closing handshake without a status code or reason.
+    ///
+    /// # Errors
+    /// Returns a closed-channel or transport error.
+    pub async fn close_without_status(&mut self) -> Result<(), ChannelError> {
+        if self.ended || self.writer.is_closed() { return Err(ChannelError::Closed); }
+        self.transmit(Frame::close_raw(Payload::Owned(Vec::new()))).await
     }
 
     /// Receives one complete message. Reads canceled while waiting for data can be resumed.
@@ -302,14 +312,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LiveChannel<S> {
             let incoming = self.incoming.as_mut().expect("a data frame starts a message");
             if incoming.compressed {
                 let inflater = self.channel.inflater.as_mut().expect("compression was negotiated");
-                let available = MAX_MESSAGE.saturating_sub(incoming.bytes.len());
+                let available = self.size_limit.saturating_sub(incoming.bytes.len());
                 if !inflater.add_bounded(&payload, available) || fin && !inflater.finish_bounded(available) {
                     return Err(ChannelError::Compression);
                 }
                 incoming.bytes.extend(inflater.take_output(inflater.output_len()));
-                if incoming.bytes.len() >= MAX_MESSAGE { return Err(ChannelError::MessageTooLarge); }
+                if incoming.bytes.len() >= self.size_limit { return Err(ChannelError::MessageTooLarge); }
             } else {
-                if payload.len() >= MAX_MESSAGE.saturating_sub(incoming.bytes.len()) { return Err(ChannelError::MessageTooLarge); }
+                if payload.len() >= self.size_limit.saturating_sub(incoming.bytes.len()) { return Err(ChannelError::MessageTooLarge); }
                 incoming.bytes.extend_from_slice(&payload);
             }
             if fin {
@@ -325,11 +335,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LiveChannel<S> {
 
 }
 
-/// Opens an HTTP/1.1 WebSocket over SOCKS. Dropping the future closes an in-progress tunnel.
-///
-/// # Errors
-/// Returns the URL, relay, certificate, TLS, or opening-handshake failure.
-pub async fn open<D: RelayDialer>(relay: &SocksConnector<D>, tls: &BrowserTls, request: &OpenRequest) -> Result<(LiveChannel<D::Stream>, WebSocketHandshakeOutcome), OpenError> {
+fn handshake(request: &OpenRequest) -> Result<(http::Uri, WebSocketClientHandshake), OpenError> {
     let uri: http::Uri = request.url.parse().map_err(|_| OpenError::InvalidUrl)?;
     let secure = match uri.scheme_str() { Some("ws") => false, Some("wss") => true, _ => return Err(OpenError::InvalidUrl) };
     let authority = uri.authority().ok_or(OpenError::InvalidUrl)?;
@@ -337,8 +343,6 @@ pub async fn open<D: RelayDialer>(relay: &SocksConnector<D>, tls: &BrowserTls, r
         return Err(OpenError::InvalidUrl);
     }
     let host = authority.host().trim_start_matches('[').trim_end_matches(']');
-    let port = authority.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let destination = Destination::new(host, port).map_err(|_| OpenError::InvalidUrl)?;
     if request.origin != "null" {
         let origin: http::Uri = request.origin.parse().map_err(|_| OpenError::InvalidOrigin)?;
         if !matches!(origin.scheme_str(), Some("http" | "https"))
@@ -355,27 +359,66 @@ pub async fn open<D: RelayDialer>(relay: &SocksConnector<D>, tls: &BrowserTls, r
     let mut handshake = WebSocketClientHandshake::new(authority_header, target)
         .origin(&request.origin).accept_encoding(encoding)
         .header("Pragma", "no-cache").header("Cache-Control", "no-cache")
-        .header("User-Agent", &request.user_agent)
-        .extension_offer("permessage-deflate; client_max_window_bits");
+        .header("User-Agent", &request.user_agent);
     if let Some(language) = &request.accept_language { handshake = handshake.accept_language(language); }
     for (name, value) in &request.headers { handshake = handshake.header(name, value); }
     for protocol in &request.subprotocols { handshake = handshake.subprotocol(protocol); }
-    let handshake = handshake.prepare().map_err(OpenError::Handshake)?;
+    Ok((uri, handshake))
+}
+
+/// Opens an HTTP/1.1 WebSocket over SOCKS. Dropping the future closes an in-progress tunnel.
+///
+/// # Errors
+/// Returns the URL, relay, certificate, TLS, or opening-handshake failure.
+pub async fn open<D: RelayDialer>(
+    relay: &SocksConnector<D>, tls: &BrowserTls, request: &OpenRequest,
+) -> Result<(LiveChannel<impl AsyncRead + AsyncWrite + Unpin + use<D>>, WebSocketHandshakeOutcome), OpenError> {
+    let (uri, handshake) = handshake(request)?;
+    let secure = uri.scheme_str() == Some("wss");
+    let authority = uri.authority().ok_or(OpenError::InvalidUrl)?;
+    let host = authority.host().trim_start_matches('[').trim_end_matches(']');
+    let port = authority.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let destination = Destination::new(host, port).map_err(|_| OpenError::InvalidUrl)?;
+    let handshake = handshake.extension_offer("permessage-deflate; client_max_window_bits")
+        .prepare().map_err(OpenError::Handshake)?;
     let tunnel = relay.connect(&destination).await.map_err(OpenError::Proxy)?;
     let stream = if secure {
         Transport(TransportKind::Secure(tls.connect(tunnel, host, &[NextProto::Http11]).await.map_err(OpenError::Tls)?))
     } else {
         Transport(TransportKind::Plain(tunnel))
     };
+    establish(stream, handshake, MAX_MESSAGE).await
+}
+
+/// Upgrades a stream already connected to the requested authority. The caller
+/// must authenticate TLS for wss before calling. Does not offer compression.
+/// Data messages in either direction may contain up to `max_payload` bytes,
+/// subject to the channel's hard ceiling of 64 MiB minus one byte.
+///
+/// # Errors
+/// Returns the URL, origin or handshake failure.
+pub async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S, request: &OpenRequest, max_payload: usize,
+) -> Result<(LiveChannel<S>, WebSocketHandshakeOutcome), OpenError> {
+    let (_, handshake) = handshake(request)?;
+    let prepared = handshake.prepare().map_err(OpenError::Handshake)?;
+    establish(stream, prepared, max_payload.saturating_add(1).min(MAX_MESSAGE)).await
+}
+
+async fn establish<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S, handshake: WebSocketClientRequest, size_limit: usize,
+) -> Result<(LiveChannel<S>, WebSocketHandshakeOutcome), OpenError> {
     let (connection, outcome) = handshake.connect_raw(stream).await.map_err(OpenError::Handshake)?;
     let extensions = outcome.extensions();
     let deflate = if extensions.is_empty() { None } else { Some(validated_deflate(extensions)?) };
     let server_no_context_takeover = extensions.split(';').any(|parameter| parameter.trim() == "server_no_context_takeover");
     let (mut reader, writer) = connection.split();
+    // Control frames may carry 125 bytes even with a smaller data-message budget.
+    reader.set_max_message_size(size_limit.max(126));
     reader.set_allow_rsv1(deflate.is_some());
     reader.set_auto_close(false);
     reader.set_auto_pong(false);
-    Ok((LiveChannel { reader, writer, channel: Channel::new(deflate), incoming: None, server_no_context_takeover, poisoned: false, ended: false }, outcome))
+    Ok((LiveChannel { reader, writer, size_limit, channel: Channel::new(deflate), incoming: None, server_no_context_takeover, poisoned: false, ended: false }, outcome))
 }
 
 fn validated_deflate(extensions: &str) -> Result<super::DeflateParams, OpenError> {
