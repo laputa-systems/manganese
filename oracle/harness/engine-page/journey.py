@@ -72,6 +72,7 @@ class Case(StrEnum):
     OBJECT_HANDLES = 'object-handles'
     EXTENSION_OPTIONS = 'extension-options'
     EXTENSION_POPUP = 'extension-popup'
+    EXTENSION_ACTION = 'extension-action'
     EXTENSION_STORAGE = 'extension-storage'
     EXTENSION_KEY = 'extension-key'
     EXTENSION_INSTALL = 'extension-install'
@@ -3933,6 +3934,7 @@ CONTROL_CASES = {
     Case.ISOLATED_WORLD: isolated_world,
     Case.EXTENSION_OPTIONS: lambda client: extension_options(client),
     Case.EXTENSION_POPUP: lambda client: extension_popup(client),
+    Case.EXTENSION_ACTION: lambda client: extension_action(client),
     Case.EXTENSION_STORAGE: lambda client: extension_storage(client),
     Case.EXTENSION_KEY: lambda client: extension_key(client),
     Case.EXTENSION_INSTALL: lambda client: extension_install(client),
@@ -4404,6 +4406,68 @@ def extension_popup(browser: Path | capture.Cdp) -> None:
             print('action on active tab opened separate extension targets, trusted popup input and clean close', flush=True)
 
 
+def extension_target(client: capture.Cdp, url: str, title: str | None = None) -> str:
+    deadline = time.monotonic() + 10
+    while True:
+        targets = client.send('Target.getTargets', {'filter': [{'type': 'page'}]})['targetInfos']
+        matches = [t for t in targets if t['url'] == url]
+        if len(matches) == 1 and (title is None or matches[0]['title'] == title):
+            return matches[0]['targetId']
+        if time.monotonic() >= deadline:
+            raise ValueError(f'expected one loaded page {url!r}, observed {targets!r}')
+        time.sleep(.025)
+
+
+def open_popup(client: capture.Cdp, identity: str, url: str, title: str | None = None) -> tuple[str, str]:
+    tabs = client.send('Target.getTargets', {'filter': [{'type': 'tab'}]})['targetInfos']
+    tab, = [t for t in tabs if t['url'] == url and t.get('embedderData', {}).get('tabActive')]
+    client.send('Extensions.triggerAction', {'id': identity, 'targetId': tab['targetId']})
+    target = extension_target(client, f'chrome-extension://{identity}/popup.html', title)
+    session = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+    return target, session
+
+
+def extension_action(browser: Path | capture.Cdp) -> None:
+    menu = b'<!doctype html><title>Checkout</title><link rel=icon href=data:,>'
+    source = """const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        document.querySelector('button').onclick = () => { void chrome.runtime.openOptionsPage() };
+        document.body.dataset.tab = JSON.stringify(tab);
+        document.title = 'Ready';"""
+    for granted in (False, True):
+        manifest = {
+            'manifest_version': 3, 'name': 'Order picker', 'version': '1',
+            'action': {'default_popup': 'popup.html'}, 'options_page': 'options.html',
+            **({'permissions': ['activeTab']} if granted else {}),
+        }
+        popup = '<!doctype html><button>Options</button><script type=module src=popup.js></script>'
+        options = '<!doctype html><title>Order settings</title><h1>Settings</h1>'
+        with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+            root = Path(directory)
+            identity = extension_path_id(root)
+            for name, data in [('manifest.json', json.dumps(manifest)), ('popup.html', popup),
+                               ('popup.js', source), ('options.html', options)]:
+                (root / name).write_text(data, encoding='utf-8')
+            with unpacked(browser, root) as client, capture.visit(client, url):
+                target, session = open_popup(client, identity, url, 'Ready')
+                tab = json.loads(text(client, session, 'document.body.dataset.tab'))
+                if (type(tab.get('id')) is not int or tab['id'] <= 0 or tab.get('active') is not True
+                        or type(tab.get('windowId')) is not int or tab.get('index') != 1
+                        or tab.get('pinned') is not False
+                        or any((key in tab) != granted for key in ('url', 'title'))
+                        or granted and (tab['url'] != url or tab['title'] != 'Checkout')):
+                    raise ValueError(f'wrong active tab for permission {granted}: {tab!r}')
+                click(client, session, 31, 19)
+                address = f'chrome-extension://{identity}/options.html'
+                settings = extension_target(client, address, 'Order settings')
+                if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != session:
+                    raise ValueError('opening options detached another page')
+                if any(t['targetId'] == target for t in client.send('Target.getTargets')['targetInfos']):
+                    raise ValueError('popup survived activation of the options tab')
+                client.send('Target.closeTarget', {'targetId': settings})
+                expect_paths(requests, '/menu')
+    print('action queried the owning tab, filtered URL and title by activeTab, and opened the declared options page', flush=True)
+
+
 def extension_storage(browser: Path | capture.Cdp) -> None:
     manifest = {'manifest_version': 3, 'name': 'Language preferences', 'version': '1', 'options_page': 'settings.html'}
     html = '<!doctype html><title>Settings</title><script type=module src="main.js"></script>'
@@ -4773,6 +4837,9 @@ def run(browser: Path, case: Case) -> None:
         return
     if case is Case.EXTENSION_POPUP:
         extension_popup(browser)
+        return
+    if case is Case.EXTENSION_ACTION:
+        extension_action(browser)
         return
     if case is Case.EXTENSION_STORAGE:
         extension_storage(browser)

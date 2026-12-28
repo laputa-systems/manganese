@@ -31,6 +31,7 @@ pub(crate) struct Injection {
 }
 
 pub(crate) struct ExtensionPackage {
+    pub(crate) id: String,
     pub(crate) storage: Option<profile_local_storage::StorageKey>,
     pages: std::collections::HashMap<String, Vec<u8>>,
     assets: std::collections::HashMap<String, Vec<u8>>,
@@ -72,7 +73,7 @@ impl ExtensionPackage {
                 if assets.insert(format!("{prefix}/{file}"), body).is_some() { return Err(invalid()); }
             }
         }
-        Ok(Self { pages: documents, assets, storage })
+        Ok(Self { id: id.to_owned(), pages: documents, assets, storage })
     }
 
     pub(crate) fn resource(&self, path: &str, destination: web_protocol::Destination)
@@ -284,6 +285,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let mut options_page = None;
         let mut popup = None;
         let mut storage = false;
+        let mut active_tab = false;
         let mut groups = Vec::new();
         while tokens.token() != Token::Stop {
             match string(&mut tokens)?.as_str() {
@@ -297,9 +299,14 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     if bytes.is_empty() { return Err(invalid()); }
                     key = Some(bytes);
                 }
-                "permissions" if !storage => {
-                    if strings(&mut tokens)? != ["storage"] { return Err(invalid()); }
-                    storage = true;
+                "permissions" if !storage && !active_tab => {
+                    for permission in strings(&mut tokens)? {
+                        match permission.as_str() {
+                            "storage" if !storage => storage = true,
+                            "activeTab" if !active_tab => active_tab = true,
+                            _ => return Err(invalid()),
+                        }
+                    }
                 }
                 "action" if popup.is_none() => popup = Some(action_popup(&mut tokens)?),
                 "options_page" if options_page.is_none() => options_page = Some(string(&mut tokens)?),
@@ -319,6 +326,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let pages: Vec<_> = options_page.iter().chain(&popup).map(String::as_str).collect();
         if !mv3 || (groups.is_empty() && pages.is_empty()) { return Err(invalid()); }
         if storage && (pages.is_empty() || !groups.is_empty()) { return Err(invalid()); }
+        if active_tab && popup.is_none() { return Err(invalid()); }
         let id = extension_id(key.as_deref().unwrap_or(identity));
         if inventory.iter().any(|item| item.id == id) { return Err(invalid()); }
         let package = if pages.is_empty() { None } else {
@@ -329,9 +337,12 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let runtime = if package.is_some() || groups.iter().any(|group| group.world.is_some()) {
             count = count.checked_sub(1).ok_or_else(invalid)?;
             let mut source = runtime_script(&id, &text);
-            if storage {
-                source.push_str(";\n");
-                source.push_str(include_str!("extension-storage.js"));
+            if package.is_some() {
+                source.push_str(";\n(");
+                source.push_str(include_str!("extension-action.js"));
+                source.push_str(")(");
+                if storage { source.push_str(include_str!("extension-storage.js")); }
+                source.push(')');
             }
             remaining = remaining.checked_sub(source.encode_utf16().count() * 2).ok_or_else(invalid)?;
             Some(source)
@@ -341,6 +352,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         scripts.push(Injection { id: id.clone(), groups, runtime, package });
         inventory.push(ExtensionInfo {
             popup: popup.map(|page| format!("chrome-extension://{id}/{page}")),
+            options: options_page.map(|page| format!("chrome-extension://{id}/{page}")), active_tab,
             id, enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
@@ -381,7 +393,7 @@ mod tests {
     fn packaged_resources_require_the_declared_type_and_exact_name() {
         use web_protocol::Destination::{ChildDocument, ClassicScript, Image, Style};
         let page = ExtensionPackage {
-            storage: None,
+            id: "a".repeat(32), storage: None,
             pages: Default::default(),
             assets: [("/options.js".into(), vec![1]), ("/options.css".into(), vec![2])].into(),
         };

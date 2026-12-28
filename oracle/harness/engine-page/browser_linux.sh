@@ -57,6 +57,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/extension-document
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/popup.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/settings.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/selection.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/action.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \

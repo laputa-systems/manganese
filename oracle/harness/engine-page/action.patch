@@ -1,0 +1,234 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -219,4 +219,6 @@
+     tab_id: Option<String>,
+     popup_for: Option<String>,
++    number: u64,
++    active_grants: HashSet<String>,
+     pub title: String,
+     pub url: String,
+@@ -246,5 +248,5 @@
+         let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
+         let tab_id = (kind == TargetKind::Page).then(|| RandomIds.target_id());
+-        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, tab_id, popup_for: None, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, window_id: 1, session_namespace: RandomIds.browser_id().replace('-', "_"), history: NavigationHistory::new(url), close, closed,
++        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, tab_id, popup_for: None, number: 0, active_grants: HashSet::new(), title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, window_id: 1, session_namespace: RandomIds.browser_id().replace('-', "_"), history: NavigationHistory::new(url), close, closed,
+             attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
+     }
+@@ -269,4 +271,6 @@
+     pub enabled: bool,
+     pub popup: Option<String>,
++    pub options: Option<String>,
++    pub active_tab: bool,
+     pub id: String,
+     pub name: String,
+@@ -296,10 +300,18 @@
+ }
+
++fn web_origin(address: &str) -> Option<url_parser::Origin> {
++    let url = url_parser::Url::parse(address).ok()?;
++    matches!(url.scheme(), "http" | "https").then(|| url.origin())
++}
++
+ impl Registry {
+     /// A registry holding `targets` in creation order, each with the time it was last used.
+-    pub fn new(mut ids: Box<dyn IdSource>, browser_id: Option<String>, targets: Vec<Target>) -> Self {
++    pub fn new(mut ids: Box<dyn IdSource>, browser_id: Option<String>, mut targets: Vec<Target>) -> Self {
+         let browser_id = browser_id.unwrap_or_else(|| ids.browser_id());
+         let context_id = ids.context_id();
+-        let clock = targets.iter().map(|target| target.activity).max().unwrap_or(0);
++        for (index, target) in targets.iter_mut().enumerate() {
++            target.number = index as u64 + 1;
++        }
++        let clock = targets.iter().map(|target| target.activity).max().unwrap_or(0).max(targets.len() as u64);
+         let active_window = targets.iter().max_by_key(|target| target.activity).map_or(1, |target| target.window_id);
+         let next_window_id = targets.iter().map(|target| target.window_id).max().unwrap_or(1);
+@@ -431,4 +443,7 @@
+         if !target.history.commit(kind, url, requested) { return None; }
+         let changed = target.url != url;
++        if !target.active_grants.is_empty() && web_origin(&target.url) != web_origin(url) {
++            target.active_grants.clear();
++        }
+         target.url = url.to_owned();
+         target.verified_chain = chain;
+@@ -461,4 +476,28 @@
+     }
+
++    pub(crate) fn query_active_tab(&self, extension: &str, caller: &smol::channel::Receiver<()>) -> Option<String> {
++        if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
++        let window = self.targets.iter().find(|t| t.closed.same_channel(caller))?.window_id;
++        let page = self.targets.iter().filter(|t| {
++            t.window_id == window && t.tab_id.is_some() && t.popup_for.is_none()
++        }).max_by_key(|t| t.activity)?;
++        let index = TabInfo::new(page, &self.targets)?.strip?.index;
++        let id = i32::try_from(page.number).ok()?;
++        let mut tab = format!(r#"[{{"id":{id},"active":true,"index":{index},"windowId":{window},"pinned":false"#);
++        if page.active_grants.contains(extension) {
++            tab.push_str(",\"url\":");
++            crate::json::protocol_string(&page.url, &mut tab);
++            tab.push_str(",\"title\":");
++            crate::json::protocol_string(&page.title, &mut tab);
++        }
++        tab.push_str("}]");
++        Some(tab)
++    }
++
++    pub(crate) fn background_popup(&self) -> Option<&Target> {
++        let foreground = self.selected_page(self.active_window);
++        self.targets.iter().find(|t| t.popup_for.is_some() && foreground.is_none_or(|page| page.id != t.id))
++    }
++
+     pub(crate) fn trigger_action(&mut self, extension: &str, tab_id: &str) -> Result<(), &'static str> {
+         let tab = self.tab(tab_id).ok_or_else(|| if self.get(tab_id).is_some() {
+@@ -473,7 +512,12 @@
+             return Err("An extension popup is already open");
+         }
+-        let address = self.extensions.iter().find(|info| info.id == extension && info.enabled)
+-            .and_then(|info| info.popup.clone()).ok_or("Extension popup unavailable")?;
+-        self.create_in_window(&address, self.active_window, Some(tab.page.id.clone()));
++        let info = self.extensions.iter().find(|info| info.id == extension && info.enabled)
++            .ok_or("Extension popup unavailable")?;
++        let address = info.popup.clone().ok_or("Extension popup unavailable")?;
++        let owner = tab.page.id.clone();
++        if info.active_tab && web_origin(&tab.page.url).is_some() {
++            self.get_mut(&owner).ok_or("Tab closed")?.active_grants.insert(extension.to_owned());
++        }
++        self.create_in_window(&address, self.active_window, Some(owner));
+         Ok(())
+     }
+@@ -491,4 +535,5 @@
+         let mut target = Target::new(&id, TargetKind::Page, "", url);
+         target.activity = self.clock;
++        target.number = self.clock;
+         target.window_id = window_id;
+         target.popup_for = popup_for;
+@@ -722,4 +767,31 @@
+     }
+
++    #[test]
++    fn active_tab_grant_is_private_and_revoked_on_cross_origin_replacement() {
++        let mut registry = launch().with_extensions(["orders", "notes"].map(|id| ExtensionInfo {
++            id: id.into(), name: id.into(), path: format!("/{id}").into(), version: "1".into(), enabled: true,
++            popup: Some(format!("chrome-extension://{id}/popup.html")), options: None, active_tab: true,
++        }).into());
++        let page = registry.create("https://a.test/start");
++        let lifetime = page.closed();
++        let tab = page.tab_id.as_deref().unwrap();
++        assert_eq!(registry.trigger_action("orders", tab), Ok(()));
++        let popup = registry.popup(&page.id).unwrap().closed();
++        let list = |registry: &Registry, id| registry.query_active_tab(id, &popup).unwrap();
++        assert!(list(&registry, "orders").contains(r#""url":"https://a.test/start""#));
++        assert!(!list(&registry, "notes").contains(r#""url""#));
++        assert!(registry.query_active_tab("absent", &popup).is_none());
++        for (url, granted) in [("https://a.test/next", true), ("https://b.test/", false), ("https://a.test/back", false)] {
++            registry.commit_navigation(&page.id, &lifetime, NavigationKind::New, url, url, None).unwrap();
++            assert_eq!(list(&registry, "orders").contains(url), granted);
++        }
++        let other = registry.create("https://b.test/");
++        assert_ne!(page.number, other.number);
++        assert!(registry.background_popup().is_some());
++        let id = registry.popup(&page.id).unwrap().id.clone();
++        assert!(registry.close(&id));
++        assert!(registry.query_active_tab("orders", &popup).is_none());
++    }
++
+     #[test]
+     fn listing_follows_activity_and_creation_order_is_kept() {
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -569,4 +569,19 @@
+
+ impl EventPublisher {
++    /// Return the permitted JSON tab list for a browser-selected extension document.
++    pub fn query_active_tab(&self, extension: &str, caller: &TargetLifetime) -> Option<String> {
++        self.0.upgrade()?.registry().query_active_tab(extension, &caller.0)
++    }
++
++    /// Ask the browser to open the installed package's declared settings page.
++    pub fn open_extension_options(&self, extension: &str, caller: &TargetLifetime) -> bool {
++        self.0.upgrade().is_some_and(|handler| handler.open_options(extension, &caller.0))
++    }
++
++    /// Dismiss popups that lost focus, after delivering the initiating command's reply.
++    pub fn dismiss_background_popups(&self) {
++        if let Some(handler) = self.0.upgrade() { handler.dismiss_background_popups(); }
++    }
++
+     /// Update the visible page from the active window. Returns true on a focus change.
+     pub fn sync_foreground(&self, frame: &mut Option<String>) -> bool {
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -464,4 +464,28 @@
+     }
+
++    pub(crate) fn open_options(&self, extension: &str, caller: &smol::channel::Receiver<()>) -> bool {
++        let mut registry = self.registry();
++        if caller.is_closed() || !registry.targets().iter().any(|t| t.closed().same_channel(caller)) { return false; }
++        let Some(address) = registry.extensions.iter().find(|info| info.enabled && info.id == extension)
++            .and_then(|info| info.options.clone()) else { return false; };
++        let current = registry.targets().iter().find(|t| t.url == address).map(|t| t.id.clone());
++        if let Some(id) = current { return registry.activate(&id); }
++        let target = registry.create(&address);
++        if self.admit_target(&mut registry, &target).is_err() { return false; }
++        drop(registry);
++        self.auto_created(&target);
++        true
++    }
++
++    pub(crate) fn dismiss_background_popups(&self) {
++        loop {
++            let mut registry = self.registry();
++            let Some(page) = registry.background_popup().cloned() else { return; };
++            registry.close(&page.id);
++            drop(registry);
++            self.finish_close(&page.id, Some(&page));
++        }
++    }
++
+     fn finish_close(&self, target: &str, snapshot: Option<&Target>) {
+         let popup = {
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -505,4 +505,5 @@
+         loop {
+             interrupt::checkpoint()?;
++            self.events.dismiss_background_popups();
+             if let Some(desktop) = &mut self.desktop
+                 && !desktop.pump(&mut self.tabs, &self.events, &self.requests)? {
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -209,4 +209,14 @@
+         let reply = match (message, target) {
+             (_, Some(target)) if target.closed() => return Err(io::ErrorKind::ConnectionAborted.into()),
++            (FromPage::QueryActiveTab { .. }, Some(target))
++                if let crate::browser::Document::Extension(package) = &target.document =>
++            {
++                target.events.query_active_tab(&package.id, &target.tab)
++                    .map(|list| PageReply::Text(Some(list.encode_utf16().collect())))
++                    .ok_or(StorageResult::Denied)
++            }
++            (FromPage::OpenExtensionOptions { .. }, Some(target))
++                if let crate::browser::Document::Extension(package) = &target.document
++                    && target.events.open_extension_options(&package.id, &target.tab) => Ok(PageReply::Done(None)),
+             (FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. }, Some(target))
+                 if let crate::browser::Document::Extension(package) = &target.document
+@@ -276,5 +286,6 @@
+         let reply = FromPage::decode(&packet[..len]).map_err(protocol)?;
+         let is_storage = matches!(reply, FromPage::LocalStorage { .. }
+-            | FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. });
++            | FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. }
++            | FromPage::QueryActiveTab { .. } | FromPage::OpenExtensionOptions { .. });
+         if is_storage || matches!(reply, FromPage::ReadCookie { .. } | FromPage::WriteCookie { .. }) {
+             let (response, data) = if is_storage {
+@@ -371,2 +382,12 @@
+         assert!(turn.answer(&script, &extension, sealed(), None).is_err());
++        let serial = turn.serial;
++        let query = FromPage::QueryActiveTab { id, serial };
++        let open = FromPage::OpenExtensionOptions { id, serial };
++        assert!(turn.answer(&script, &query, sealed(), None).is_err());
++        assert_eq!(turn.answer(&script, &query, None, None).unwrap(),
++            (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
++        assert!(turn.answer(&script, &open, None, None).is_err());
++        let serial = turn.serial;
++        assert_eq!(turn.answer(&script, &FromPage::OpenExtensionOptions { id, serial }, None, None).unwrap(),
++            (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
+     }

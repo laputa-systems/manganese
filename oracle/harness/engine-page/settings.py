@@ -1,6 +1,8 @@
 """Exercise the pinned suite's production settings UI across clean browser restarts."""
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +12,8 @@ import tempfile
 import time
 
 from journey import (
-    SUITE_KEY, capture, click, connected, desktop_session, peer_click, peer_command, peer_key,
+    SUITE_KEY, application, capture, click, connected, desktop_session, expect_paths, extension_target,
+    open_popup, peer_click, peer_command, peer_key,
     prepare_loopback, presented_png, renderer_pool, screenshot_png, text,
 )
 
@@ -21,12 +24,67 @@ ASSETS = {
     'options.css': '7a10fd4b0e1ccb23e44c943d751087640eb8d11f31b4b3790eeb8dd98d5a6f7f',
     'chunks/extension-ui-Bb5irv54.js': '9dd7afc5bca7830d98a5d502914f4eb2bbc8abe34d213b115ae9c3adcc66f263',
 }
+POPUP = {
+    'popup.html': 'b4788c6233022fde77d894e4494b6b91cd917b38d0ec0429d167e136f8e327de',
+    'popup.css': 'cf9b822d0f14d2aed9ea2e5cc0a52143bac62dc45f3c04d5616a1bd35e5129f8',
+    'popup.js': 'b805bedc9211acce9a9752d8aac0dd4faf6f8004f74a36954ae524534823d4e5',
+}
 IDENTITY = 'iollcidiekkhoepdpmghaihbjccfkhla'
 
 
-def inspect(client: capture.Cdp, saving: bool, desktop: tuple[Path, Path] | None = None) -> None:
-    url = f'chrome-extension://{IDENTITY}/options.html'
-    with capture.visit(client, url) as page:
+def press(client: capture.Cdp, page: str, selector: str, desktop: tuple[Path, Path] | None) -> None:
+    point = text(client, page, f"""(() => {{
+        const el = document.querySelector('[data-{selector}]');
+        const r = el.getBoundingClientRect();
+        return [r.x + r.width / 2, r.y + r.height / 2].join(',');
+    }})()""")
+    x, y = point.split(',')
+    if desktop is None:
+        click(client, page, float(x), float(y))
+    else:
+        peer_click(desktop[0], round(float(x)), round(float(y)))
+
+
+@contextmanager
+def options_page(client: capture.Cdp, popup_status: str | None, desktop: tuple[Path, Path] | None) -> Iterator[str]:
+    address = f'chrome-extension://{IDENTITY}/options.html'
+    if popup_status is None:
+        with capture.visit(client, address) as page:
+            yield page
+        return
+
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
+    with application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _), capture.visit(client, url):
+        _, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
+        deadline = time.monotonic() + 8
+        while True:
+            state = text(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''")
+            if state and state != 'Checking…':
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError(f'popup did not finish looking up the active tab: {state!r}')
+            time.sleep(.025)
+        if desktop is not None:
+            presented_png(desktop[1], screenshot_png(client, popup))
+        if state != popup_status:
+            raise ValueError(f'unexpected right-click status {state!r}, expected {popup_status!r}')
+        print('production popup, right-click status', state, flush=True)
+        press(client, popup, 'open-options', desktop)
+        target = extension_target(client, address, 'Browser Extensions settings')
+        if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
+            raise ValueError('wrong popup session detached')
+        session = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+        try:
+            yield session
+        finally:
+            client.send('Target.closeTarget', {'targetId': target})
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != session:
+                raise ValueError('wrong settings session detached')
+        expect_paths(requests, '/menu')
+
+
+def inspect(client: capture.Cdp, saving: bool, popup_status: str | None, desktop: tuple[Path, Path] | None = None) -> None:
+    with options_page(client, popup_status, desktop) as page:
         if text(client, page, 'document.title') != 'Browser Extensions settings':
             raise ValueError('wrong options document')
 
@@ -37,23 +95,11 @@ def inspect(client: capture.Cdp, saving: bool, desktop: tuple[Path, Path] | None
                     raise ValueError(f'expected {selector}.{field}={expected!r}, got {actual!r}')
                 time.sleep(0.02)
 
-        def press(selector: str) -> None:
-            point = text(client, page, f"""(() => {{
-                const el = document.querySelector('[data-yt-{selector}]');
-                const r = el.getBoundingClientRect();
-                return [r.x + r.width / 2, r.y + r.height / 2].join(',');
-            }})()""")
-            x, y = point.split(',')
-            if desktop is None:
-                click(client, page, float(x), float(y))
-            else:
-                peer_click(desktop[0], round(float(x)), round(float(y)))
-
         if saving:
             wait_for('language', 'value', '')
             if desktop is not None:
                 presented_png(desktop[1], screenshot_png(client, page))
-            press('language')
+            press(client, page, 'yt-language', desktop)
             if desktop is None:
                 client.send('Input.insertText', {'text': 'zh-CN'}, session=page)
             else:
@@ -66,7 +112,7 @@ def inspect(client: capture.Cdp, saving: bool, desktop: tuple[Path, Path] | None
                 peer_key(runtime, 49)
                 peer_command(runtime, struct.pack('<BH', 6, 42))
             wait_for('language', 'value', 'zh-CN')
-            press('save')
+            press(client, page, 'yt-save', desktop)
             wait_for('status', 'textContent', 'Saved.')
         else:
             wait_for('language', 'value', 'zh-CN')
@@ -90,6 +136,7 @@ def main() -> None:
     target.add_argument('--hydrogen', type=Path)
     parser.add_argument('--suite', type=Path, required=True)
     parser.add_argument('--full', action='store_true', help='use the complete installed extension, including its worker')
+    parser.add_argument('--via-popup', action='store_true', help='reach settings by activating the installed action')
     parser.add_argument('--tinyland', type=Path, help='use native Wayland input and compare presented frames')
     args = parser.parse_args()
     if args.tinyland and not args.browser:
@@ -104,7 +151,8 @@ def main() -> None:
         root = Path(directory).resolve() / 'extension-files'
         if args.full:
             shutil.copytree(suite, root, ignore=shutil.ignore_patterns('_metadata'))
-        for name, digest in ASSETS.items():
+        assets = ASSETS | POPUP if args.via_popup else ASSETS
+        for name, digest in assets.items():
             content = (suite / name).read_bytes()
             if hashlib.sha256(content).hexdigest() != digest:
                 raise ValueError(f'expected extensions 7e3cbdc production file {name}')
@@ -114,24 +162,28 @@ def main() -> None:
         if not args.full:
             manifest = {'name': 'Browser Extensions', 'version': '0.1.0', 'key': SUITE_KEY,
                         'manifest_version': 3, 'options_page': 'options.html', 'permissions': ['storage']}
+            if args.via_popup:
+                manifest['action'] = {'default_popup': 'popup.html', 'default_title': 'Browser Extensions'}
+                manifest['permissions'] = ['storage', 'activeTab']
             (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
-        print('full suite' if args.full else 'settings only, with storage permission', flush=True)
+        print('full suite' if args.full else 'production UI without worker', flush=True)
+        status = ('Not active' if args.full else 'Unavailable on this page') if args.via_popup else None
         for saving in (True, False):
             if args.hydrogen:
                 def run(client: capture.Cdp, _: str) -> None:
                     installed = client.send('Extensions.loadUnpacked', {'path': str(root)})
                     if installed['id'] != IDENTITY:
                         raise ValueError('unexpected extension ID')
-                    inspect(client, saving)
+                    inspect(client, saving, status)
                 capture.replay(args.hydrogen, profile, '', ['options'], run)
             elif args.tinyland:
                 with renderer_pool.delegated(), desktop_session(
                     args.browser, args.tinyland.resolve(strict=True), f'--user-data-dir={profile}', f'--load-extension={root}',
                 ) as (client, runtime, output):
-                    inspect(client, saving, (runtime, output))
+                    inspect(client, saving, status, (runtime, output))
             else:
                 with renderer_pool.delegated(), connected(args.browser, profile, extensions=(root,)) as client:
-                    inspect(client, saving)
+                    inspect(client, saving, status)
 
 
 if __name__ == '__main__':

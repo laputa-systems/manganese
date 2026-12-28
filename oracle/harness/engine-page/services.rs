@@ -32,6 +32,8 @@ enum Operation {
     Clear,
     ExtensionGet,
     ExtensionSet,
+    QueryActiveTab,
+    OpenExtensionOptions,
 }
 
 impl TryFrom<u32> for Operation {
@@ -49,6 +51,8 @@ impl TryFrom<u32> for Operation {
             7 => Ok(Self::Clear),
             8 => Ok(Self::ExtensionGet),
             9 => Ok(Self::ExtensionSet),
+            10 => Ok(Self::QueryActiveTab),
+            11 => Ok(Self::OpenExtensionOptions),
             _ => Err(Error::Internal),
         }
     }
@@ -223,6 +227,17 @@ unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> 
                 turn.storage(request, Some(&bytes), emit)
             }
             Operation::Clear => turn.storage(StorageRequest::Clear, None, emit),
+            Operation::QueryActiveTab | Operation::OpenExtensionOptions => {
+                if input.index != 0 || !key.is_empty() || !value.is_empty() { return Err(Error::Internal); }
+                let id = turn.parent.id();
+                let serial = turn.storage;
+                let message = match operation {
+                    Operation::QueryActiveTab => FromPage::QueryActiveTab { id, serial },
+                    Operation::OpenExtensionOptions => FromPage::OpenExtensionOptions { id, serial },
+                    _ => return Err(Error::Internal),
+                };
+                turn.storage_exchange(message, None, emit)
+            }
             Operation::ExtensionGet | Operation::ExtensionSet => {
                 let id = turn.parent.id();
                 let serial = turn.storage;

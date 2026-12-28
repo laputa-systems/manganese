@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  166,508,072 byte file with embedded fonts. All 69 browser journeys,
+  166,432,672 byte file with embedded fonts. All 70 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,990,592 charged
-  bytes and at 122,712,064 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,167,296 charged
+  bytes and at 122,077,184 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `d27a3bbe`. The
+  the protocol and facade from Vanadium `07c3e28b`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -111,6 +111,9 @@ This is the single plan for this repository: all current and future work, and th
   now saves a language and restores it after browser restart with
   a storage-only manifest. Tinyland checks tab activation,
   foreground input and the return to a surviving page on close.
+  [Extension actions](../oracle/harness/engine-page/README.md#the-active-tab-and-extension-options)
+  grant tab details, open options and dismiss the popup. The
+  production popup still needs a worker for right-click status.
   Keep the complete installed suite open.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also

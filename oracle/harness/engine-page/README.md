@@ -1457,6 +1457,24 @@ compositor acknowledges the new frame. The Tinyland run checks
 `Target.activateTarget`, `Page.bringToFront`, selection on close,
 pointer input and the image shown after each switch.
 
+### The active tab and extension options
+
+The action grants `activeTab` only to the installed package that
+declared it and only on the owner tab. The browser revokes the
+grant on a cross-origin navigation. Packaged pages can query
+`chrome.tabs.query({active:true,currentWindow:true})` and call
+`chrome.runtime.openOptionsPage()`. The result uses a numeric tab
+ID. The browser withholds the page title and URL without a grant.
+It opens the declared options page or focuses the existing one,
+then dismisses a popup that lost its owner selection.
+
+Run `--case extension-action` with and without the grant. Add
+`--via-popup` to the [settings](#persistent-extension-settings)
+journey to exercise the production popup and its options button
+on both sides of a restart. The narrower manifest has no worker,
+so the right-click status reads “Unavailable on this page”.
+The full Hydrogen control reports “Not active”.
+
 ### Live objects in the main world
 
 [`Runtime.evaluate` and `Runtime.callFunctionOn`](handles.rs) can
@@ -1602,7 +1620,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `d27a3bbe` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `07c3e28b` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2337,16 +2355,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,508,072 byte static PIE,
-SHA-256 `8938997bf664b550a18fa2770c30eee185944c419843acb7458e1ad032a0f292`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/d27a3bbec1f22a43757f1f28c4a1e1bdd934c609/tools/libweb-probe)
+On 2026-12-28 the browser linked a 166,432,672 byte static PIE,
+SHA-256 `6025a57b79a11628b57273fb804a12acfcb752506c5ffee3d8ffad34b3c9abf7`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/07c3e28b980e0b7311cf086cb0b423b84f3484c1/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 69 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 70 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2356,10 +2374,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 102,104 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,990,592 bytes charged and the whole trial at
-  162,189,312. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,712,064 renderer bytes.
+  page used 98,164 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,167,296 bytes charged and the whole trial at
+  170,577,920. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,077,184 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2378,7 +2396,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,632 KiB under
+  page or network worker. Network virtual size was 134,728 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2410,7 +2428,7 @@ contributed 194,424 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,296,797 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,284,777 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,321,721 |
 | OpenSSL crypto | 858 | 3,461,957 |
