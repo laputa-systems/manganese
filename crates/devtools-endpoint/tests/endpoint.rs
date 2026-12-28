@@ -108,8 +108,7 @@ fn page_auto_attach_is_limited_to_related_targets() {
     assert_eq!(field(&answer, "sessionId"), session);
     assert!(answer.contains(r#""id":3,"result":{}"#), "{answer}");
     send_command(&mut owner, r#"{"id":8,"method":"Target.setAutoAttach","sessionId":"unknown","params":{"autoAttach":false,"waitForDebuggerOnStart":false}}"#);
-    let unknown = next_message(&mut owner);
-    assert!(unknown.contains(r#""code":-32001"#), "{unknown}");
+    assert_eq!(next_message(&mut owner), r#"{"id":8,"error":{"code":-32001,"message":"Session with given id not found."}}"#);
     send_command(&mut owner, r#"{"id":4,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
     let created = next_message(&mut owner);
     assert!(created.contains(r#""id":4,"result""#), "{created}");

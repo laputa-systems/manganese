@@ -1147,6 +1147,17 @@ pub(crate) fn scoped(message: &[u8], session: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn auto_attach_requires_the_routed_attachment() {
+        let command = br#"{"id":7,"sessionId":"A","method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}"#;
+        let page = Session::Page("example".to_owned());
+        let request = auto_attach_request(command, &page, Some("A")).unwrap().unwrap();
+        assert_eq!(request.id, 7);
+        assert!(request.enabled && request.flattened);
+        assert!(auto_attach_request(command, &page, Some("B")).is_none());
+        assert!(auto_attach_request(command, &page, None).is_none());
+    }
+
+    #[test]
     fn scoped_size_accounts_for_escaping_and_trailing_whitespace() {
         for message in [&b"{}  "[..], &b"not json"[..], &b"  "[..]] {
             let session = "\"\n";
