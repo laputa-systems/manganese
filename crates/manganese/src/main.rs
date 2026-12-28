@@ -24,7 +24,7 @@ fn png(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
 fn run(command: Command) -> io::Result<()> {
     interrupt::checkpoint()?;
     let output = match command {
-        Command::DevTools { port, profile } => return devtools::serve(port, profile.as_deref()),
+        Command::DevTools { port, profile, user_agent } => return devtools::serve(port, profile.as_deref(), user_agent),
         Command::Help => cli::help().into_bytes(),
         Command::Version => cli::version().into_bytes(),
         Command::DumpDom | Command::Screenshot => {

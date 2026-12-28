@@ -135,6 +135,13 @@ pub(crate) enum SessionControl {
     LifecycleEnabled(bool),
 }
 
+/// Whether DevTools sessions may override the browser's navigator and HTTP identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserAgentPolicy {
+    Configurable,
+    NativeOnly,
+}
+
 /// A parsed emulation request. Empty values restore the corresponding browser default.
 pub struct UserAgentOverride {
     pub agent: String,
@@ -170,7 +177,7 @@ impl RendererOverride {
     }
 }
 
-pub(crate) fn renderer_override(message: &[u8], attached: bool) -> Option<Result<(i32, RendererOverride), Vec<u8>>> {
+pub(crate) fn renderer_override(message: &[u8], attached: bool, policy: UserAgentPolicy) -> Option<Result<(i32, RendererOverride), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
     if !attached && !command.session_id().is_empty() { return None; }
@@ -178,7 +185,10 @@ pub(crate) fn renderer_override(message: &[u8], attached: bool) -> Option<Result
     let change = match std::str::from_utf8(command.method()).ok()? {
         DEVICE_METRICS_METHOD => device_metrics(&command, id, message),
         CLEAR_METRICS_METHOD => Ok(RendererOverride::ClearMetrics),
-        USER_AGENT_METHOD | "Emulation.setUserAgentOverride" => user_agent(&command, id, message),
+        USER_AGENT_METHOD | "Emulation.setUserAgentOverride" => match policy {
+            UserAgentPolicy::Configurable => user_agent(&command, id, message),
+            UserAgentPolicy::NativeOnly => Err(Reply::error(Some(id), -32000, "User agent overrides disabled at launch").serialize()),
+        },
         _ => return None,
     };
     Some(change.map(|change| (id, change)))

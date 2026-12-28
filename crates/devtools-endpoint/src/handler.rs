@@ -46,6 +46,7 @@ pub struct Config {
     pub frontend_host: String,
     pub discovery_page: String,
     pub allowed_origins: Vec<String>,
+    pub user_agent_policy: crate::cdp::UserAgentPolicy,
     pub protocol: ProtocolSource,
 }
 
@@ -827,7 +828,7 @@ impl Handler {
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
         let renderer = self.registry().get(target)?.lifecycle.renderer();
-        if let Some(result) = crate::cdp::renderer_override(message, sink.session_id.is_some()) {
+        if let Some(result) = crate::cdp::renderer_override(message, sink.session_id.is_some(), self.config.user_agent_policy) {
             let reply = match result {
                 Ok((id, change)) => Self::dispatch_renderer_override(sink, renderer, id, message, change),
                 Err(reply) => reply,
@@ -1118,6 +1119,7 @@ mod tests {
             frontend_host: "frontend.example".into(),
             discovery_page: String::new(),
             allowed_origins: Vec::new(),
+            user_agent_policy: crate::cdp::UserAgentPolicy::Configurable,
             protocol: ProtocolSource::Bytes(b"{\"version\":{}}".to_vec()),
         };
         let registry = Registry::new(Box::new(SequenceIds::new()), Some("uuid".into()), vec![Target::new("T1", TargetKind::Page, "a<b", "about:blank")]);

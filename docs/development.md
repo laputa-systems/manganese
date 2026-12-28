@@ -167,8 +167,15 @@ as the HTTP workers. The page sees this value in `navigator.userAgent`
 from the first document-start script. Its platform is `Linux x86_64`
 and its preferred languages are `en-US` and `en`.
 
-Use `Network.setUserAgentOverride` or `Emulation.setUserAgentOverride`
-to change the target's user agent, platform and language preferences.
+To keep the browser's own identity across sessions, start DevTools
+with `--no-user-agent-override`. The browser rejects user-agent
+overrides with CDP error `-32000` for the life of that process,
+including on newly attached targets. A new connection cannot remove
+the policy. Device metrics remain configurable.
+
+By default `Network.setUserAgentOverride` and
+`Emulation.setUserAgentOverride` change the target's user agent,
+platform and language preferences.
 The last attached active session with an acknowledged override wins.
 Detaching it restores the next selection before the next script turn.
 The browser keeps all three fields together even if two sessions

@@ -6,6 +6,23 @@ use super::{Client, reply, request, server, wait_for_state, with_peer};
 const AGENT: &str = "Network.setUserAgentOverride";
 
 #[test]
+fn native_user_agent_policy_covers_both_override_methods_and_new_tabs() {
+    let mut client = Client::open_with(&["--no-user-agent-override".as_ref()]);
+    let initial = client.initial();
+    let created = client.call("", "Target.createTarget", json!({"url":"about:blank"}));
+    let other = client.attach(&created["targetId"]);
+    for tab in [&initial, &other] {
+        for method in [AGENT, "Emulation.setUserAgentOverride"] {
+            let response = client.request(tab, method, json!({"userAgent":"replacement","platform":"Other"}));
+            assert_eq!(response["error"]["code"], -32000, "{response}");
+        }
+        assert_eq!(client.eval(tab, "navigator.userAgent")["value"], HEADLESS_USER_AGENT);
+        assert_eq!(client.eval(tab, "navigator.platform")["value"], "Linux x86_64");
+    }
+    client.close();
+}
+
+#[test]
 fn live_identity_is_page_local_and_validated_before_replacement() {
     let mut client = Client::open();
     let tab = &client.initial();

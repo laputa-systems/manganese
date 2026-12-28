@@ -1133,6 +1133,17 @@ fixtures can exceed 128 tasks, including listener threads. The
 the staged path and the process name. The only [patch](../native-shadowdriver/linux/managed.patch)
 selects the supported headless arguments for this runner, including
 on reconnect. It requires the sandbox and refuses extensions.
+For `BrowserNative` it adds [`--no-user-agent-override`](../../../docs/development.md#native-browser).
+The SDK compares the process arguments across reconnects. On the
+default Linux launcher both identity modes had identical arguments,
+so the SDK could reuse the wrong browser.
+
+The client needs Alpine's `/bin/ps` from procps and its shared
+libraries to find a live owner without the PID file. The runner
+mounts them read-only in the client's private root. Without this
+lookup, the missing metadata trial could lose the rendezvous files
+before checking the identity mode. These files belong to the test
+environment. Neither static browser depends on them.
 The tests, CDP transport, profile checks and assertions are unchanged.
 This exercises isolated loopback fixtures. It does not qualify
 Chromium's full launch policy or a production native backend.
@@ -1161,7 +1172,14 @@ same port, process and metadata across reconnect, then verifies
 shutdown. Both browsers missed the identity mismatch and macOS
 compatibility tests, with different failures in the first test.
 
-| SDK group at `401a3c99` | Static | Hydrogen r2 |
+Use `--browser "$TMPDIR/target/x86_64-unknown-linux-musl/release/manganese"`
+with `--target chromium_persistence` to check the `make native-release`
+control. With the new launch policy this passed three of four,
+including the missing and stale metadata cases, both identity orders
+and the explicit external connection. The SDK rejects the macOS
+compatibility option on Linux. Keep this group red.
+
+| SDK group at `401a3c99` | Static at `04f027e9` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |

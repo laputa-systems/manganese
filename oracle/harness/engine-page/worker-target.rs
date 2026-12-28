@@ -253,7 +253,7 @@ impl Handler {
                     Err(error) => return Some(error),
                 }
             }
-            "Network.setUserAgentOverride" => match cdp::renderer_override(message, true)? {
+            "Network.setUserAgentOverride" => match cdp::renderer_override(message, true, self.config.user_agent_policy)? {
                 Ok((_, change @ cdp::RendererOverride::UserAgent(_))) => client.sink.apply_override(change),
                 Ok(_) => return Some(invalid()),
                 Err(error) => return Some(error),
@@ -296,6 +296,22 @@ mod tests {
         let events = root.take_pending();
         assert_eq!(events.len(), 1);
         String::from_utf8(events.into_iter().next().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn worker_sessions_apply_the_browser_user_agent_policy() {
+        let mut handler = super::super::tests::handler();
+        handler.config.user_agent_policy = cdp::UserAgentPolicy::NativeOnly;
+        let host = Arc::new(handler);
+        let (root, _wake) = host.open_session(Session::Browser);
+        let (_, page, _) = host.attach(&root, "T1").unwrap();
+        subscribe(&host, &page, true, false);
+        let _worker = register(&host);
+        let session = host.registry().workers[0].clients[0].sink.session_id().unwrap().to_owned();
+        let request = format!(r#"{{"sessionId":"{session}","id":1,"method":"Network.setUserAgentOverride","params":{{"userAgent":"other"}}}}"#);
+        let reply = host.worker_command(&root, &session, request.as_bytes()).unwrap();
+        assert!(String::from_utf8(reply).unwrap().contains(r#""code":-32000"#));
+        assert!(host.registry().workers[0].clients[0].sink.user_agent.lock().unwrap().is_none());
     }
 
     #[test]

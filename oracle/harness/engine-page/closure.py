@@ -14,14 +14,19 @@ BROWSER = SCRATCH / 'engine-page/browser/x86_64-unknown-linux-musl/release/manga
 WORKER = SCRATCH / 'engine-page/charged/release/engine-page'
 
 
-def dependencies() -> set[Path]:
-    lines = subprocess.check_output([LOADER, '--list', WORKER], env={}, text=True, timeout=10).splitlines()
+def libraries_for(executable: Path) -> set[Path]:
+    lines = subprocess.check_output([LOADER, '--list', executable], env={}, text=True, timeout=10).splitlines()
     result = set()
     for line in lines:
         match = re.fullmatch(r'\s*(?:\S+ => )?(/\S+) \(0x[0-9a-f]+\)', line)
         if not match:
             raise ValueError(f'unrecognized loader entry {line!r}')
         result.add(Path(os.path.normpath(match[1])))
+    return result
+
+
+def dependencies() -> set[Path]:
+    result = libraries_for(WORKER)
     if not {'libweb-probe-local-page.so', 'liblagom-web.so.0', 'liblagom-gc.so.0', LOADER.name} <= {p.name for p in result}:
         raise ValueError('expected the local page with its own LibWeb and musl')
     if len({p.parent for p in result if p.name in {'liblagom-web.so.0', 'liblagom-gc.so.0'}}) != 1:

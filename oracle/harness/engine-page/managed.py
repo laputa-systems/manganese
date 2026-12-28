@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 
+import closure
 import crawler
 import journey
 import pool
@@ -36,13 +37,18 @@ def verify(result: subprocess.CompletedProcess[str], target: Target) -> None:
         raise ValueError(f'expected exactly {CASES[target]} passing tests in {target}, got {report!r}')
 
 
-def managed(suite: Path, target: Target, pages: Path) -> None:
+def managed(suite: Path, target: Target, pages: Path, browser: Path) -> None:
     root = suite / 'source'
     fixtures = root / 'tests/fixtures'
     chrome = str(suite / 'chrome')
-    command = [
-        *pool.sandbox(pages), '--setenv', 'SHADOWDRIVER_CHROMIUM_BINARY', chrome,
-        '--setenv', 'MANGANESE_TEST_LAUNCH', '1', '--ro-bind', str(pool.EMBEDDED), chrome,
+    # The Rust SDK uses ps to find live profile owners when the PID file is absent.
+    ps = Path('/bin/ps')
+    command = [*pool.sandbox(pages), '--setenv', 'PATH', str(ps.parent)]
+    for path in sorted({ps} | closure.libraries_for(ps)):
+        command.extend(['--ro-bind', str(path), str(path)])
+    command += [
+        '--setenv', 'SHADOWDRIVER_CHROMIUM_BINARY', chrome,
+        '--setenv', 'MANGANESE_TEST_LAUNCH', '1', '--ro-bind', str(browser), chrome,
         '--ro-bind', str(suite / target), '/suite', '--ro-bind', str(fixtures), str(fixtures),
         '--tmpfs', str(root / '.work/tmp'), '--remount-ro', '/', '--', '/suite',
         '--ignored', '--test-threads=1', '-Z', 'unstable-options', '--format', 'json',
@@ -62,15 +68,23 @@ def managed(suite: Path, target: Target, pages: Path) -> None:
 def main() -> None:
     parser = crawler.options(__doc__, 'Use cpu-slot outside a 384 MiB agent-admit leaf. Run one target per leaf.',
                              Path(__file__), Path(pool.__file__), Path(renderer_pool.__file__),
-                             Path(journey.__file__), suite=True)
+                             Path(journey.__file__), Path(closure.__file__), suite=True)
+    parser.add_argument('--browser', type=Path, action='append', metavar='FILE',
+                        help='static browser under test (default: the combined engine-page build)')
     parser.add_argument('--target', type=Target, choices=Target, required=True, help='pinned Rust integration target')
     args = crawler.parse(parser)
     if not args.crawler.is_dir():
         parser.error('expected the directory from run.sh --build-suite')
+    if args.browser and len(args.browser) != 1:
+        parser.error('supply --browser at most once')
+    browser = (args.browser[0] if args.browser else pool.EMBEDDED).resolve()
+    if not browser.is_file() or not os.access(browser, os.X_OK):
+        parser.error(f'expected an executable browser at {browser}')
+    print(f'Running {args.target} against {browser}', flush=True)
     old = os.umask(0o077)
     try:
         with renderer_pool.delegated() as pages:
-            managed(args.crawler, args.target, pages)
+            managed(args.crawler, args.target, pages, browser)
     finally:
         os.umask(old)
 

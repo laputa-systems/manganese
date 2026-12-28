@@ -309,10 +309,11 @@ impl Browser {
     }
 }
 
-pub fn serve(port: u16, profile: Option<&std::path::Path>) -> io::Result<()> {
+pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy) -> io::Result<()> {
     let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut config = launch::embedded_config();
+    config.user_agent_policy = user_agent;
     let product = format!("Manganese/{}", env!("CARGO_PKG_VERSION"));
     config.identity = Identity {
         protocol_version: "1.3".into(), user_agent: launch::HEADLESS_USER_AGENT.into(), product,

@@ -293,6 +293,11 @@ This is the single plan for this repository: all current and future work, and th
   The [managed SDK tests](../oracle/harness/engine-page/README.md#managed-sdk-tests)
   at `401a3c99` passed 17 of 23 on the static browser and 19 on
   Hydrogen r2. Both tab tests and persistent process reconnect passed.
+  The [launch policy](development.md#native-browser) now distinguishes
+  native and emulated user agents on reconnect. With the SDK's process
+  lookup available in the client, the `make native-release` control
+  passed three of four persistence cases. The remaining case requests
+  macOS compatibility on Linux. Repeat on the next combined build.
   The crawler now keeps independent blank tabs across
   [fragment navigation](../oracle/harness/engine-page/README.md#same-document-history).
   Eight concurrent fetches now complete with four live transfers,

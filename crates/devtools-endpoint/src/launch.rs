@@ -48,6 +48,7 @@ fn config_with_protocol(protocol: ProtocolSource) -> Config {
         frontend_host: "chrome-devtools-frontend.8pp2p8t.qjz9zk".into(),
         discovery_page: String::new(),
         allowed_origins: Vec::new(),
+        user_agent_policy: crate::cdp::UserAgentPolicy::Configurable,
         protocol,
     }
 }
