@@ -244,7 +244,7 @@ agent-admit --memory-max 8G --wait 2h -- cpu-slot run --cpus 3 -- \
     sh oracle/harness/engine-page/replay.sh --static-crabc
 ```
 
-The [link step](../engine-page/crabc.sh) verifies both inputs and
+The [link step](../engine-page/crabc_linux.sh) verifies both inputs and
 reuses the interpreter's Rust flags and native objects. It puts
 the C++ object group in a thin archive for lazy extraction. Crabc
 supplies builtins ahead of Rust static libraries that can also

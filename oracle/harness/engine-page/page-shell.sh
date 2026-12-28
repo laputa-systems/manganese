@@ -16,7 +16,7 @@ set -- --edition=2024 --target=x86_64-unknown-linux-musl \
     -C panic=abort -C opt-level=2 -C force-frame-pointers=yes -C target-cpu=native -Csymbol-mangling-version=v0 \
     -C target-feature=+crt-static -C "link-arg=$dir/test/standalone-random.o" "$@"
 if [ "$runtime" = crabc ]; then
-    sh oracle/harness/engine-page/crabc.sh "$dir" "$@"
+    sh oracle/harness/engine-page/crabc_linux.sh "$dir" "$rustc" "$@"
     require_static_pie "$dir/crabc/engine-js" "$dir/crabc"
 fi
 set -- "$@" -C linker=clang -C link-arg=-fuse-ld=lld -C "link-arg=-Wl,@$dir/standalone.rsp"

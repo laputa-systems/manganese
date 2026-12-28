@@ -2,7 +2,8 @@
 # Relink the same interpreter with the fleet x86-64 C runtime.
 set -eu
 stage=$1
-shift
+rustc=$2
+shift 2
 out=$stage/crabc
 mkdir "$out"
 : "${CRABC_STATIC:?point to the pinned x86-64 Crabc static release archive}"
@@ -37,7 +38,7 @@ while IFS= read -r item; do
     esac
 done <"$stage/standalone.rsp"
 test "$group" = after
-kache "$(rustup which rustc)" --crate-name engine_js "$@" -o "$out/engine-js" oracle/harness/engine-js/main.rs
+kache "$rustc" --crate-name engine_js "$@" -o "$out/engine-js" oracle/harness/engine-js/main.rs
 trace=$out/engine-js.crabc-link-trace
 for input in sysroot/usr/lib/rcrt1.o sysroot/usr/lib/crti.o sysroot/usr/lib/crtn.o \
     sysroot/usr/lib/libcrabc-builtins.a sysroot/usr/lib/libc.a unwind/libcrabc-unwind.a; do
