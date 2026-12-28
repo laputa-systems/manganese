@@ -13,7 +13,7 @@ case "$#:${1:-}" in
         echo 'Use --build-only to print the compiled test path, then --engine-page PATH'
         echo 'in a 384 MiB no-swap group to test the local engine-page browser.'
         echo 'Use --control-page PATH in a matching group to compare make native.'
-        echo 'Use --build-suite for the pinned Rust integration tests. Pass the'
+        echo 'Use --build-suite for the pinned SDK and Linux consumer tests. Pass the'
         echo 'printed directory to engine-page/managed.py. Both build modes use'
         echo 'the Git checkout at SHADOWDRIVER_SOURCE. They require no browser.'
         echo 'Ctrl-C stops the group, cleans up and exits with SIGINT (130).'
@@ -79,7 +79,14 @@ if [ "$mode" = build ] || [ "$mode" = release ] || [ "$mode" = suite ]; then
         # The tests embed CARGO_MANIFEST_DIR in their fixture and cache paths.
         export CARGO_TARGET_DIR="$stage/target"
         patch -s --batch --forward -F0 "$stage/source/src/chromium.rs" <"$probe/managed.patch"
-        set -- --test chromium_tabs --test crawler_tabs --test chromium_persistence --test shd56_detach --test capture_contract
+        tests="$stage/source/tests"
+        grab=31e59198392509062b42a9a7efaf37a7398b8cd9
+        mkdir -p "$tests/grab/mirror_policy"
+        for file in mirror_policy.rs mirror_policy/offline_reveal.js; do
+            git -C "$source" cat-file blob "$grab:grab/src/$file" >"$tests/grab/$file"
+        done
+        cp "$probe/consumer.rs" "$tests/consumer.rs"
+        set -- --test chromium_tabs --test crawler_tabs --test chromium_persistence --test shd56_detach --test capture_contract --test consumer
     else
         patch -s --batch --forward -F0 "$stage/source/tests/support/http.rs" <"$probe/listener.patch"
         cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"

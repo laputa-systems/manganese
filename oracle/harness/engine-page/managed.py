@@ -19,9 +19,10 @@ class Target(StrEnum):
     PERSISTENCE = 'chromium_persistence'
     DETACH = 'shd56_detach'
     CAPTURE = 'capture_contract'
+    CONSUMER = 'consumer'
 
 
-CASES = {Target.TABS: 2, Target.CRAWLER: 1, Target.PERSISTENCE: 4, Target.DETACH: 1, Target.CAPTURE: 15}
+CASES = {Target.TABS: 2, Target.CRAWLER: 1, Target.PERSISTENCE: 4, Target.DETACH: 1, Target.CAPTURE: 15, Target.CONSUMER: 3}
 
 
 def verify(result: subprocess.CompletedProcess[str], target: Target) -> None:
@@ -44,6 +45,8 @@ def managed(suite: Path, target: Target, pages: Path, browser: Path) -> None:
     # The Rust SDK uses ps to find live profile owners when the PID file is absent.
     ps = Path('/bin/ps')
     command = [*pool.sandbox(pages), '--setenv', 'PATH', str(ps.parent)]
+    if target is Target.CONSUMER:
+        command.extend(['--setenv', 'MANGANESE_TEST_RENDERERS', str(pages)])
     for path in sorted({ps} | closure.libraries_for(ps)):
         command.extend(['--ro-bind', str(path), str(path)])
     command += [

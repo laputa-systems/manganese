@@ -1154,6 +1154,8 @@ Set the staged browser and library paths from the
 `SHADOWDRIVER_CHROMIUM_BINARY` and the package's font configuration.
 Run the same binaries unmodified. With `group` set to one of the
 names below, keep the host user ID and the Chromium sandbox.
+Use a short `TMPDIR` for Chromium's sockets. A private symlink
+under `$HOME/.s` to the scratch directory works.
 
 ```sh
 (
@@ -1208,6 +1210,32 @@ collected responses. The browser now captures the timer-inserted
 stylesheet, preserving the initial sheet order and shadow content.
 Keep the failing groups in the qualification. A focused render pool
 pass does not close these obligations.
+
+### Linux consumer checks
+
+Run `run_managed_group consumer` and repeat the Hydrogen command
+with `group=consumer`. The [three Linux checks](../native-shadowdriver/linux/consumer.rs)
+use the same SDK and fixtures as the five groups above. The suite also
+needs the Grab policy and script from Shadowdriver
+`31e59198392509062b42a9a7efaf37a7398b8cd9`. Both browsers passed
+these checks. Keep their results separate from the 23 pinned tests.
+
+* `chromium_persistence` requests native compatibility on Linux.
+  `ensure_chromium` rejects this macOS mode before launch. Check
+  the error kind, the reason and the absence of a live profile.
+* The pool recovery test in `capture_contract` calls `force_terminate`.
+  This sets the pool's stopping flag. Check that later renders return
+  `PoolClosed`. To test recovery, kill only the browser owned by the
+  test through its PID file descriptor, wait for exit and render again
+  through the live pool. Check the new PID, generation, content and
+  the previous generation's provenance. As in the pool death check,
+  the test reclaims the killed browsers' empty renderer groups. A live
+  renderer, an unrelated group or a memory limit hit fails the run.
+* The finalization test expects a Grab marker without supplying a
+  hook. At this SDK revision generic readiness leaves the page alone.
+  Render the same URL with and without Grab's `offline_reveal_hook`.
+  Check the hook report, revealed content, carousel, closed modal
+  and readiness counts.
 
 ### Local frame behavior
 
