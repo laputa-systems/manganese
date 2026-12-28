@@ -27,23 +27,28 @@ pub(crate) struct Injection {
     pub(crate) id: String,
     groups: Vec<ContentScript>,
     runtime: Option<String>,
-    options: Option<Rc<OptionsPage>>,
+    package: Option<Rc<ExtensionPackage>>,
 }
 
-pub(crate) struct OptionsPage {
-    pub url: String,
-    pub html: Vec<u8>,
+pub(crate) struct ExtensionPackage {
+    pages: std::collections::HashMap<String, Vec<u8>>,
     assets: std::collections::HashMap<String, Vec<u8>>,
 }
 
-impl OptionsPage {
-    fn read(dir: &File, id: &str, name: &str, budget: &mut usize) -> io::Result<Self> {
+impl ExtensionPackage {
+    fn read(dir: &File, id: &str, pages: &[&str], budget: &mut usize) -> io::Result<Self> {
         // Package only flat, local documents and parser assets. After startup
         // neither a URL nor a renderer message can name a filesystem object.
         let filename = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
-        if !filename(name) || !name.ends_with(".html") { return Err(invalid()); }
-        let html = read(dir, name, (*budget).min(web_protocol::MAX_HTML))?.into_bytes();
-        *budget -= html.len();
+        let mut documents = std::collections::HashMap::new();
+        for name in pages {
+            if !filename(name) || !name.ends_with(".html") { return Err(invalid()); }
+            let url = format!("chrome-extension://{id}/{name}");
+            if documents.contains_key(&url) { continue; }
+            let html = read(dir, name, (*budget).min(web_protocol::MAX_HTML))?.into_bytes();
+            *budget -= html.len();
+            documents.insert(url, html);
+        }
         let mut assets = std::collections::HashMap::new();
         for (index, entry) in rustix::fs::Dir::read_from(dir)?.enumerate() {
             if index >= 512 { return Err(invalid()); }
@@ -54,7 +59,7 @@ impl OptionsPage {
             *budget -= body.len();
             if assets.insert(format!("/{file}"), body).is_some() { return Err(invalid()); }
         }
-        Ok(Self { url: format!("chrome-extension://{id}/{name}"), html, assets })
+        Ok(Self { pages: documents, assets })
     }
 
     pub(crate) fn resource(&self, path: &str, destination: web_protocol::Destination)
@@ -78,9 +83,10 @@ struct ContentScript {
 }
 
 impl Injection {
-    pub(crate) fn options(&self, address: &str) -> Option<(Rc<OptionsPage>, String)> {
-        let page = self.options.as_ref().filter(|page| page.url == address)?;
-        Some((Rc::clone(page), self.runtime.clone()?))
+    pub(crate) fn document(&self, address: &str) -> Option<(Rc<ExtensionPackage>, Vec<u8>, String)> {
+        let package = self.package.as_ref()?;
+        let html = package.pages.get(address)?;
+        Some((Rc::clone(package), html.clone(), self.runtime.clone()?))
     }
 
     pub(crate) fn append(&self, url: &Url, batch: &mut Vec<(Option<WorldSlot>, String)>) {
@@ -197,6 +203,21 @@ fn content_script(
     Ok(ContentScript { origins, scripts, world })
 }
 
+fn action_popup(tokens: &mut Tokenizer<'_>) -> io::Result<String> {
+    begin(tokens, Token::MapStart)?;
+    let mut title = None;
+    let mut popup = None;
+    while tokens.token() != Token::Stop {
+        match string(tokens)?.as_str() {
+            "default_title" if title.is_none() => title = Some(string(tokens)?),
+            "default_popup" if popup.is_none() => popup = Some(string(tokens)?),
+            _ => return Err(invalid()),
+        }
+    }
+    tokens.next();
+    popup.ok_or_else(invalid)
+}
+
 fn version(value: &str) -> bool {
     let mut nonzero = false;
     for (index, part) in value.split('.').enumerate() {
@@ -248,6 +269,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let (mut mv3, mut name, mut number) = (false, None, None);
         let mut key = None;
         let mut options_page = None;
+        let mut popup = None;
         let mut groups = Vec::new();
         while tokens.token() != Token::Stop {
             match string(&mut tokens)?.as_str() {
@@ -261,6 +283,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     if bytes.is_empty() { return Err(invalid()); }
                     key = Some(bytes);
                 }
+                "action" if popup.is_none() => popup = Some(action_popup(&mut tokens)?),
                 "options_page" if options_page.is_none() => options_page = Some(string(&mut tokens)?),
                 "name" if name.is_none() => name = Some(string(&mut tokens)?),
                 "version" if number.is_none() => number = Some(string(&mut tokens)?),
@@ -275,12 +298,14 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                 _ => return Err(invalid()),
             }
         }
-        if !mv3 || (groups.is_empty() && options_page.is_none()) { return Err(invalid()); }
+        let pages: Vec<_> = options_page.iter().chain(&popup).map(String::as_str).collect();
+        if !mv3 || (groups.is_empty() && pages.is_empty()) { return Err(invalid()); }
         let id = extension_id(key.as_deref().unwrap_or(identity));
         if inventory.iter().any(|item| item.id == id) { return Err(invalid()); }
-        let options = options_page.map(|page| OptionsPage::read(&dir, &id, &page, &mut package_bytes).map(Rc::new))
-            .transpose()?;
-        let runtime = if options.is_some() || groups.iter().any(|group| group.world.is_some()) {
+        let package = if pages.is_empty() { None } else {
+            Some(Rc::new(ExtensionPackage::read(&dir, &id, &pages, &mut package_bytes)?))
+        };
+        let runtime = if package.is_some() || groups.iter().any(|group| group.world.is_some()) {
             count = count.checked_sub(1).ok_or_else(invalid)?;
             let source = runtime_script(&id, &text);
             remaining = remaining.checked_sub(source.encode_utf16().count() * 2).ok_or_else(invalid)?;
@@ -288,8 +313,9 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         } else {
             None
         };
-        scripts.push(Injection { id: id.clone(), groups, runtime, options });
+        scripts.push(Injection { id: id.clone(), groups, runtime, package });
         inventory.push(ExtensionInfo {
+            popup: popup.map(|page| format!("chrome-extension://{id}/{page}")),
             id, enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
@@ -312,7 +338,7 @@ mod tests {
         let injection = Injection {
             id: "orders".into(),
             groups: vec![group(None, "ordinary"), group(world, "1"), group(world, "2")],
-            runtime: Some("init".into()), options: None,
+            runtime: Some("init".into()), package: None,
         };
         let mut batch = Vec::new();
         for url in ["http://example.com/", "https://a.example.com/", "https://example.com@else.test/"] {
@@ -329,9 +355,8 @@ mod tests {
     #[test]
     fn packaged_resources_require_the_declared_type_and_exact_name() {
         use web_protocol::Destination::{ChildDocument, ClassicScript, Image, Style};
-        let page = OptionsPage {
-            url: "chrome-extension://orders/options.html".into(),
-            html: vec![],
+        let page = ExtensionPackage {
+            pages: Default::default(),
             assets: [("/options.js".into(), vec![1]), ("/options.css".into(), vec![2])].into(),
         };
         assert_eq!(page.resource("/options.js", ClassicScript).unwrap().body, [1]);

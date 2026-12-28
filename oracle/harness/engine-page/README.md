@@ -1405,6 +1405,16 @@ network loads and arbitrary packaged navigations remain outside this
 path. The direct adapter could run the unpacked content script but
 could not navigate to an extension document.
 
+### Action popups
+
+A package can declare a root HTML page as `action.default_popup`
+and an optional `default_title`. Pass a tab target ID and the installed
+extension ID to `Extensions.triggerAction`. The popup gets a separate
+page target and stays outside the tab strip. The browser retains the
+owner relationship until close. A second popup on the same owner
+is refused. Use `--case extension-popup` for the Hydrogen r2 and
+Manganese comparison, including closing the popup with its owner.
+
 ### Live objects in the main world
 
 [`Runtime.evaluate` and `Runtime.callFunctionOn`](handles.rs) can
@@ -2285,8 +2295,8 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,333,600 byte static PIE,
-SHA-256 `654f79858f78b2b07e0ba2f4bcfcf5934f551b39541aa9eb2468bebe3b3d0b3c`.
+On 2026-12-28 the browser linked a 166,351,704 byte static PIE,
+SHA-256 `499458faf8da59607222a2745cb5c479ec0b165ae5dd6124482a80506f948cfc`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2f95725e7b4523ea8f1c18bec17286e0162ece62/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
@@ -2294,7 +2304,7 @@ Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 67 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 68 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2304,10 +2314,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 102,104 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 123,031,552 bytes charged and the whole trial at
-  160,923,648. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,093,568 renderer bytes.
+  page used 100,184 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,617,856 bytes charged and the whole trial at
+  161,550,336. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,781,696 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2326,7 +2336,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,660 KiB under
+  page or network worker. Network virtual size was 134,676 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

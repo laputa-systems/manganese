@@ -71,6 +71,7 @@ class Case(StrEnum):
     ISOLATED_WORLD = 'isolated-world'
     OBJECT_HANDLES = 'object-handles'
     EXTENSION_OPTIONS = 'extension-options'
+    EXTENSION_POPUP = 'extension-popup'
     EXTENSION_KEY = 'extension-key'
     EXTENSION_INSTALL = 'extension-install'
     EXTENSION_LABELS = 'extension-labels'
@@ -3930,6 +3931,7 @@ CONTROL_CASES = {
     Case.TAB_TARGETS: tab_targets,
     Case.ISOLATED_WORLD: isolated_world,
     Case.EXTENSION_OPTIONS: lambda client: extension_options(client),
+    Case.EXTENSION_POPUP: lambda client: extension_popup(client),
     Case.EXTENSION_KEY: lambda client: extension_key(client),
     Case.EXTENSION_INSTALL: lambda client: extension_install(client),
     Case.EXTENSION_LABELS: lambda client: extension_labels(client),
@@ -4245,6 +4247,101 @@ def extension_options(browser: Path | capture.Cdp) -> None:
             print('extension options URL and origin, script policy, local stylesheet, runtime and trusted input', flush=True)
 
 
+def extension_popup(browser: Path | capture.Cdp) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Tea picker', 'version': '1',
+        'action': {'default_title': 'Choose', 'default_popup': 'popup.html'},
+    }
+    menu = b'<!doctype html><title>Checkout</title><link rel=icon href=data:,>'
+    popup = '<!doctype html><title>Popup</title><button>Pick</button><script src="popup.js"></script>'
+    source = """document.title = 'One ' + chrome.runtime.id;
+        document.querySelector('button').onclick = e => document.title = 'chosen:' + e.isTrusted;"""
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        root = Path(directory)
+        for name, data in [('manifest.json', json.dumps(manifest)), ('popup.html', popup), ('popup.js', source)]:
+            (root / name).write_text(data, encoding='utf-8')
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            def targets() -> list[dict[str, object]]:
+                return client.send('Target.getTargets', {'filter': [{}]})['targetInfos']
+
+            identity = extension_path_id(root)
+            address = f'chrome-extension://{identity}/popup.html'
+            client.send('Target.setDiscoverTargets', {'discover': True, 'filter': [{'type': 'tab'}]})
+            tab, = [t for t in client.send('Target.getTargets')['targetInfos'] if t['url'] == url]
+            target = client.send('Target.getTargetInfo', session=page)['targetInfo']
+            for wrong, message in [(target['targetId'], 'Action can only be triggered on a tab target.'),
+                                   ('0' * 32, 'cannot retrieve host for the provided id')]:
+                try:
+                    client.send('Extensions.triggerAction', {'id': identity, 'targetId': wrong})
+                except CdpError as error:
+                    if error.error != {'code': -32000, 'message': message} or error.cleanup_failed:
+                        raise
+                else:
+                    raise ValueError(f'accepted invalid extension action target {wrong}')
+            def trigger(owner: str) -> tuple[dict[str, object], dict[str, object]]:
+                if client.send('Extensions.triggerAction', {'id': identity, 'targetId': owner}) != {}:
+                    raise ValueError('unexpected extension action result')
+                deadline = time.monotonic() + 10
+                while True:
+                    current = targets()
+                    views = [t for t in current if t['url'] == address]
+                    if len(views) == 2 and all(t['title'] == 'One ' + identity for t in views):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ValueError(f'extension popup did not become ready: {views!r}')
+                    time.sleep(0.02)
+                view, = [t for t in views if t['type'] == 'page']
+                peer, = [t for t in views if t['type'] == 'tab']
+                return view, peer
+
+            view, peer = trigger(tab['targetId'])
+            if ('embedderData' in peer or tab not in targets() or view['targetId'] == peer['targetId']
+                    or not tab['embedderData']['tabActive'] or text(client, page, 'document.title') != 'Checkout'):
+                raise ValueError('popup affected the active browser tab')
+            session = client.send('Target.attachToTarget', {'targetId': view['targetId'], 'flatten': True})['sessionId']
+            if text(client, session, 'location.href') != address:
+                raise ValueError('wrong popup document')
+            click(client, session, 32, 17)
+            if text(client, session, 'document.title') != 'chosen:true':
+                raise ValueError('extension popup missed trusted input')
+            if client.send('Target.closeTarget', {'targetId': view['targetId']}) != {'success': True}:
+                raise ValueError('popup close failed')
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != session:
+                raise ValueError('closing popup detached the wrong session')
+            deadline = time.monotonic() + 5
+            while any(t['url'] == address for t in targets()):
+                if time.monotonic() >= deadline:
+                    raise ValueError('popup targets survived close')
+                time.sleep(0.02)
+            if tab not in targets() or text(client, page, 'document.title') != 'Checkout':
+                raise ValueError('original tab did not survive the popup')
+            another = client.send('Target.createTarget', {'url': 'about:blank'})['targetId']
+            attached = client.send('Target.attachToTarget', {'targetId': another, 'flatten': True})['sessionId']
+            owner, = [t for t in targets() if t['type'] == 'tab' and t.get('embedderData', {}).get('tabActive')]
+            if owner['targetId'] == tab['targetId']:
+                raise ValueError('new tab was not selected')
+            second, shell = trigger(owner['targetId'])
+            child = client.send('Target.attachToTarget', {'targetId': second['targetId'], 'flatten': True})['sessionId']
+            if isinstance(browser, Path):
+                try:
+                    client.send('Extensions.triggerAction', {'id': identity, 'targetId': owner['targetId']})
+                except CdpError as error:
+                    if error.error.get('code') != -32000 or error.cleanup_failed:
+                        raise
+                else:
+                    raise ValueError('accepted a second popup for one owner')
+            if client.send('Target.closeTarget', {'targetId': another}) != {'success': True}:
+                raise ValueError('owner close failed')
+            detached = {client.wait_event('Target.detachedFromTarget', timeout=10)['sessionId'] for _ in range(2)}
+            retired = {another, owner['targetId'], second['targetId'], shell['targetId']}
+            if detached != {attached, child} or retired.intersection(t['targetId'] for t in targets()):
+                raise ValueError('closing the owner did not retire both pairs of targets and sessions')
+            if tab not in targets() or text(client, page, 'document.title') != 'Checkout':
+                raise ValueError('original tab did not become active again')
+            expect_paths(requests, '/menu')
+            print('action on active tab opened separate extension targets, trusted popup input and clean close', flush=True)
+
+
 def extension_key(browser: Path | capture.Cdp) -> None:
     script = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start', 'js': ['start.js']}
     manifest = {'manifest_version': 3, 'name': 'Orders', 'version': '1', 'content_scripts': [script], 'key': SUITE_KEY}
@@ -4528,6 +4625,9 @@ def extension_labels(browser: Path | capture.Cdp) -> None:
 def run(browser: Path, case: Case) -> None:
     if case is Case.EXTENSION_OPTIONS:
         extension_options(browser)
+        return
+    if case is Case.EXTENSION_POPUP:
+        extension_popup(browser)
         return
     if case is Case.EXTENSION_KEY:
         extension_key(browser)

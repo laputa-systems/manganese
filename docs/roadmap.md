@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  166,333,600 byte file with embedded fonts. All 67 browser journeys,
+  166,351,704 byte file with embedded fonts. All 68 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 123,031,552 charged
-  bytes and at 122,093,568 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,617,856 charged
+  bytes and at 122,781,696 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -105,6 +105,8 @@ This is the single plan for this repository: all current and future work, and th
   now distinguishes tabs from pages across navigations.
   [Packaged options pages](../oracle/harness/engine-page/README.md#packaged-pages)
   run in extension origins with browser-supplied scripts and styles.
+  An [action popup](../oracle/harness/engine-page/README.md#action-popups)
+  now opens on a selected tab and closes with the owner.
   Keep the installed suite and permission-bearing APIs open.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also
