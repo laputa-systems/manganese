@@ -39,7 +39,7 @@
                  body: response.body,
 --- a/crates/manganese/src/network/wire.rs
 +++ b/crates/manganese/src/network/wire.rs
-@@ -486,4 +486,26 @@
+@@ -544,4 +544,26 @@
 
      #[test]
 +    fn only_exact_wasm_responses_enable_binary_request_delivery() {
@@ -57,12 +57,12 @@
 +            let response = format!("HTTP/1.1 200 OK\r\n{line}\r\n\r\n");
 +            let head = HttpResponseHeaders::try_to_create(response.as_bytes()).unwrap();
 +            assert_eq!(super::super::request_format(&head, Kind::Xhr), Some(expected), "{line}");
-+            for kind in [Kind::Document, Kind::Style, Kind::Script, Kind::Image] {
++            for kind in [Kind::Document, Kind::ChildDocument, Kind::Style, Kind::Script, Kind::Image] {
 +                assert_eq!(super::super::request_format(&head, kind), None);
 +            }
 +        }
 +    }
 +
 +    #[test]
-     fn image_reply_bounds_encoded_and_delivered_bytes_independently() {
+     fn response_lengths_must_match_the_delivered_representation() {
          let (a, b) = sockets();

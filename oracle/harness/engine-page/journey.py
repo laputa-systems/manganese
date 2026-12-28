@@ -160,6 +160,10 @@ def application(
                 content, body = 'text/html', b'<!doctype html><iframe sandbox src="/replacement"></iframe>'
             elif self.path == '/child-query':
                 content, body = 'text/html', b'<!doctype html><iframe src="/replacement?a"></iframe>'
+            elif self.path == '/child-userinfo':
+                content = 'text/html'
+                port = self.server.server_address[1]
+                body = f'<!doctype html><iframe src="http://fixture@127.0.0.1:{port}/replacement?a"></iframe>'.encode()
             elif self.path == '/child-fragment':
                 content, body = 'text/html', b'<!doctype html><iframe src="/replacement?a#b"></iframe>'
             elif self.path == '/child-restricted':
@@ -1103,7 +1107,7 @@ def child_form(client: capture.Cdp) -> None:
                 <input name=tag value="a/b"><input name=tag value="β">
                 <button type=submit>search</button>
             </form>
-            <iframe name=results></iframe>
+            <iframe name=other></iframe><iframe name=results></iframe>
             <script>document.querySelector('button').click()</script>""".encode()),
         destination: ('text/html', b'<!doctype html><title>results</title><body>found'),
     }
@@ -1111,9 +1115,9 @@ def child_form(client: capture.Cdp) -> None:
         base = url.removesuffix('/menu')
         with capture.visit(client, base + '/form') as page:
             result = text(client, page, """[location.pathname, frames.length, frames[0].location.href,
-                frames[0].document.body.textContent,
-                ...new URLSearchParams(frames[0].location.search).getAll('tag')].join('|')""")
-            expected = f'/form|1|{base}{destination}|found|a/b|β'
+                frames.results === frames[1], frames.results.location.href, frames.results.document.body.textContent,
+                ...new URLSearchParams(frames.results.location.search).getAll('tag')].join('|')""")
+            expected = f'/form|2|about:blank|true|{base}{destination}|found|a/b|β'
             if result != expected:
                 raise ValueError(f'wrong submitted document {result!r}, expected {expected!r}')
         paths = []
@@ -1230,14 +1234,15 @@ def child_budget(client: capture.Cdp) -> None:
         tiny = screenshot(client, page)
         if tiny == reference:
             raise ValueError('capture retained stale child surfaces after resize')
-        text(client, page, "tiles[0].style.width = '8192px'; 'maximum width'")
-        if screenshot(client, page) == tiny:
-            raise ValueError('maximum child width did not paint')
-        text(client, page, "tiles[0].style.width = '8193px'; 'excess width'")
-        require_incomplete(client, page)
-        text(client, page, "tiles[0].style.width = '1px'; 'restored'")
-        if screenshot(client, page) != tiny:
-            raise ValueError('child surfaces failed to recover after width overflow')
+        for side in ('width', 'height'):
+            text(client, page, f"tiles[0].style.{side} = '8192px'; 'maximum'")
+            if screenshot(client, page) == tiny:
+                raise ValueError(f'maximum child {side} did not paint')
+            text(client, page, f"tiles[0].style.{side} = '8193px'; 'excess'")
+            require_incomplete(client, page)
+            text(client, page, f"tiles[0].style.{side} = '1px'; 'restored'")
+            if screenshot(client, page) != tiny:
+                raise ValueError(f'child surfaces failed to recover after {side} overflow')
 
 
 def child_pixels(client: capture.Cdp) -> None:
@@ -1318,7 +1323,7 @@ def refused_children(client: capture.Cdp) -> None:
         root = menu.removesuffix('/menu')
         for path, fetches in [
             ('/child-cross', []), ('/child-sandbox', []), ('/child-query', ['/replacement?a']),
-            ('/child-fragment', []),
+            ('/child-fragment', []), ('/child-userinfo', []),
             ('/child-restricted', ['/restricted']), ('/child-nested', ['/nested']),
         ]:
             try:
@@ -1334,7 +1339,7 @@ def refused_children(client: capture.Cdp) -> None:
             screenshot(client, page)
         if requests.get(timeout=2)[0] != '/replacement' or not requests.empty() or not peer.empty():
             raise ValueError('a refused child generated an extra request')
-        print('cross-origin, sandboxed, missing, fragmented, restricted and nested child loads refused', flush=True)
+        print('cross-origin, sandboxed, missing, fragmented, userinfo, restricted and nested child loads refused', flush=True)
 
 
 def child_load(client: capture.Cdp) -> None:

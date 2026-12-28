@@ -949,13 +949,13 @@ Use the static page and the delegated limits described above. Run
 |---|---|
 | `child` | The child's script paints the same pixels as a red CSS box. Removing it changes the screenshot. |
 | `child-pixels` | A blank child's clipped and translated boxes follow edits and resizing. Removal restores the background. |
-| `child-budget` | At the exact pixel and surface limits the frame matches a CSS box. Pixel, count and width overflows each refuse capture. Reducing the size or count restores it. |
+| `child-budget` | At the exact pixel and surface limits the frame matches a CSS box. Pixel, count, width and height overflows each refuse capture. Reducing the size or count restores it. |
 | `child-input` | A trusted click through the frame border focuses the child. It receives text and the parent regains the hit area after removal. |
 | `child-network` | Match the parent and two child documents to three pairs of Network events. Check each response body by request ID. |
-| `child-form` | Submit a GET form to a named child. Check direction, UTF-8, duplicate fields, replaced query, child URL and the server's request list. |
+| `child-form` | Submit a GET form to the second of two named frames and leave the first blank. Check direction, UTF-8, duplicate fields, replaced query, child URL and the server's request list. |
 | `child-load` | Two child documents load after eight parser scripts. Relative URLs, bodies, globals and script effects identify the right document. |
 | `child-inline` | An inline document inherits its creator's origin and base URL and keeps a distinct global. |
-| `child-refusal` | Check both the navigation failures and every server request for cross-origin, sandboxed, missing, fragmented, restricted and nested loads. |
+| `child-refusal` | Check both the navigation failures and every server request for cross-origin, sandboxed, missing, fragmented, credentialed, restricted and nested loads. |
 
 The browser assigns a separate frame ID to each initial child request.
 The loader ID matches the request ID. The page's DevTools session
@@ -973,7 +973,10 @@ alone. The loader checks that path against the part before the first
 matching serial, HTTP 200, UTF-8 HTML
 up to 1 MiB and no redirect, frame restrictions or Refresh. The
 [network tests](image-network.patch) exercise the response policy
-separately from the renderer. Inline `srcdoc` needs no network.
+separately from the renderer. They accept exactly 1 MiB and reject
+one extra byte of encoded or delivered HTML. The static
+`navigation --child-form` check submits a right-to-left field and
+checks the loader at 4,096 and 4,097 bytes. Inline `srcdoc` needs no network.
 A completed synchronous fetch during commit restarts the 32-turn
 drain. The browser still charges every resource to the commit limit.
 With a fixed 32 turns the multiple-script fixture could leave the

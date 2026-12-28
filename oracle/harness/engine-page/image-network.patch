@@ -111,7 +111,7 @@
 +        6 => Kind::Image,
 +        7 => Kind::ChildDocument,
          _ => return Err(invalid()),
-@@ -483,2 +487,46 @@
+@@ -483,2 +487,57 @@
          }
 +    }
 +
@@ -140,22 +140,33 @@
 +    }
 +
 +    #[test]
++    fn child_reply_bounds_encoded_and_delivered_bytes_independently() {
++        reply_limits(Kind::ChildDocument, b"text/html", web_protocol::MAX_HTML);
++    }
++
++    #[test]
 +    fn image_reply_bounds_encoded_and_delivered_bytes_independently() {
++        reply_limits(Kind::Image, b"image/png", 4 << 20);
++    }
++
++    fn reply_limits(kind: Kind, mime: &[u8], max: usize) {
 +        let (a, b) = sockets();
-+        let max = 4 << 20;
++        let mut head = b"HTTP/1.1 200 OK\0Content-Encoding: gzip\0Content-Type: ".to_vec();
++        head.extend_from_slice(mime);
++        head.extend_from_slice(b"\0\0");
 +        for (encoded, delivered, accepted) in [
 +            (max, max, true),
 +            (max + 1, 1, false),
 +            (1, max + 1, false),
 +        ] {
 +            let mut data = Vec::new();
-+            put(&mut data, b"HTTP/1.1 200 OK\0Content-Encoding: gzip\0Content-Type: image/png\0\0").unwrap();
++            put(&mut data, &head).unwrap();
 +            put(&mut data, b"").unwrap();
 +            data.extend_from_slice(&(encoded as u32).to_le_bytes());
 +            data.resize(data.len() + delivered, 0xfa);
 +            send(&a, Turn::FIRST, 4, &data).unwrap();
-+            let result = response(&b, Turn::FIRST, Kind::Image, false);
-+            assert_eq!(result.is_ok(), accepted, "encoded {encoded}, delivered {delivered}");
++            let result = response(&b, Turn::FIRST, kind, false);
++            assert_eq!(result.is_ok(), accepted, "{kind:?} encoded {encoded}, delivered {delivered}");
 +        }
      }
 --- a/crates/manganese/src/network/h2.rs

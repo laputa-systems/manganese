@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `f60b400e`. The
+  the protocol and facade from Vanadium `c04b2184`. The
   [Loupe reader](../oracle/harness/engine-page/README.md#loupe-reader)
   fetched its generated Wasm module. All eight extractor names and
   the article, Markdown and metadata matched Hydrogen and the
@@ -109,7 +109,9 @@ This is the single plan for this repository: all current and future work, and th
   pixels, trusted input, network events and response bodies.
   The custom elements document added five passes. A form targeting
   a named child now preserves its query, adding the last two passes
-  in the sample. Keep cross-origin frames and DevTools frame
+  in the sample. In the larger forms canary both profiles passed
+  3,647 of 3,760 required cases in 313 documents. The direct host
+  passed 3,694. Keep cross-origin frames and DevTools frame
   enumeration open.
   [Software canvas](../oracle/harness/engine-page/README.md#software-canvas-and-jpeg-export)
   matched the CSS reference and all 18 Hydrogen JPEG files. The
