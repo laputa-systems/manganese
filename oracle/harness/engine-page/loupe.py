@@ -36,11 +36,17 @@ EXPECTED = {
 }
 
 
+class InputMismatch(ValueError):
+    def __init__(self, file: Path):
+        self.file = file
+        super().__init__(f'unexpected Loupe input: {file}')
+
+
 def pinned(file: Path, size: int, digest: str) -> bytes:
     with file.open('rb') as stream:
         data = stream.read(size + 1)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError(f'unexpected Loupe input: {file}')
+        raise InputMismatch(file)
     return data
 
 
