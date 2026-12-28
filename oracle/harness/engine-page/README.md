@@ -608,6 +608,10 @@ Without delegation the browser must refuse the first page. The crawler
 also needs a static build. An ordinary dynamic test executable failed
 before launching the browser in the empty root.
 
+To check a second C library on the interpreter, follow the
+[Crabc trial](../engine-js/README.md#crabc-on-x86-64). It retains
+the standard browser and shell outputs.
+
 ### What the link changes
 
 [Replay](replay.sh) builds the ports selected by [ports.jaq](ports.jaq)

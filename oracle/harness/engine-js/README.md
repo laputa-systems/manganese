@@ -217,6 +217,50 @@ before changing directories. After grading the control, run
 Compare the lines beginning with `test262/` in both static logs
 and the dynamic donor log using `cmp` for the exact diagnostics.
 
+## Crabc on x86-64
+
+The interpreter linked from the static page inputs passed the same
+93,004 admitted test262 cases with both C libraries. At Manganese
+`8128f8d1` with the
+[Vanadium facade](https://github.com/laputa-systems/vanadium/tree/0899bf4a/tools/libweb-probe)
+and both JITs excluded, the musl shell was 50,357,936 bytes and
+the Crabc shell was 50,824,888 bytes. This measures the change of
+link, including LLD versus mold. It does not test the browser,
+the sandbox or the performance of either C library.
+
+Use the [static page setup](../engine-page/README.md#static-browser).
+Set `XSH_SOURCE` to an absolute path to an XSH checkout with
+[the pinned linker](https://github.com/laputa-systems/xsh/blob/9fd9ac281543b19bac8185f9e06364c143705d50/dev/crabc-linker.sh).
+On Threadripper, start with an empty destination for the download.
+
+```sh
+export TMPDIR="$PWD/.work/tmp" PROBE="$VANADIUM/tools/libweb-probe"
+export LADYBIRD_ROOT XSH_SOURCE
+pin=d783a6435c41f0878d7556039c93f2fdb12867ba
+file=crabc-static-x86_64-unknown-linux-musl.tar.xz
+export CRABC_STATIC="$TMPDIR/$file"
+gh release download "release-$pin" -R joshuarli/crabc -p "$file" -D "$TMPDIR"
+agent-admit --memory-max 8G --wait 2h -- cpu-slot run --cpus 3 -- \
+    sh oracle/harness/engine-page/replay.sh --static-crabc
+```
+
+The [link step](../engine-page/crabc.sh) verifies both inputs and
+reuses the interpreter's Rust flags and native objects. It puts
+the C++ object group in a thin archive for lazy extraction. Crabc
+supplies builtins ahead of Rust static libraries that can also
+supply them. Keep duplicate symbols fatal. Check both ELF files,
+the Crabc link trace and the same shell controls.
+
+For grading, set `page=$TMPDIR/engine-static/page` and export
+`MANGANESE_PAGE_TABLES=1 LIBGC_MARKER_THREADS=1 LIBGC_PRIMITIVE_STORAGE_CAGE_GIB=16`.
+With the [grader above](#reproduce-on-threadripper), keep the control
+and use `grade 2 "$page/engine-js" musl` and
+`grade 2 "$page/engine-js-crabc" crabc` inside its Vanadium subshell.
+Run [compare.sh](compare.sh) with `--complete`, passing the control,
+musl and Crabc reports in that order. Keep standard error separate
+from the grader's output. Only use the Crabc file after a successful
+`--static-crabc` replay. Ordinary static builds use musl throughout.
+
 ## Text modules
 
 The [static page build at 07588e6f](https://github.com/laputa-systems/manganese/tree/07588e6f/oracle/harness/engine-page)

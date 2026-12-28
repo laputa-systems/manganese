@@ -8,10 +8,12 @@ fail() {
     exit 1
 }
 
+runtime=musl
 case "$#:${1:-}" in
     0:) variant=pixels ;;
     1:--requests) variant=requests ;;
     1:--static|1:--static-dev) variant=static ;;
+    1:--static-crabc) variant=static; runtime=crabc ;;
     1:-h|1:--help)
         echo 'With no arguments build local recording, replay, page services and single-thread collection.'
         echo 'Use --requests to build only the cookie site change.'
@@ -19,6 +21,7 @@ case "$#:${1:-}" in
         echo 'and TMPDIR to an absolute checkout scratch directory. Shared outputs go in libweb-variant.'
         echo "Use --static with TMPDIR=$PWD/.work/tmp to link and test engine-static/page/manganese."
         echo 'This checks the Vanadium pin and source. Use --static-dev to test local Vanadium changes.'
+        echo 'Use --static-crabc with CRABC_STATIC and XSH_SOURCE to also test the Crabc interpreter.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;
@@ -248,7 +251,7 @@ if [ "$variant" = static ]; then
     export PATH="$host_path" CARGO_HOME="$host_cargo"
     run_job sh "$patches/suffix.sh" "$wpt_stage" "$out"
     run_job sh "$patches/check-static.sh" "$probe" "$wpt_stage"
-    run_job sh "$patches/page-shell.sh" "$wpt_stage" "$out"
+    run_job sh "$patches/page-shell.sh" "$wpt_stage" "$out" "$runtime"
     run_job sh "$patches/browser.sh" "$wpt_stage" "$out"
     exit
 fi

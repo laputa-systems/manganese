@@ -188,8 +188,10 @@ This is the single plan for this repository: all current and future work, and th
   With [d8 diagnostic output](../oracle/harness/engine-js/README.md)
   the shell passed 588, including `print.js`. There were 37 failures,
   three timeouts and 9,073 deferred scripts. All 93,004 test262 cases
-  still passed. Crabc, Intl, Wasm and browser qualification remain
-  open. The independent engine's
+  still passed. A separate [Crabc link](../oracle/harness/engine-js/README.md#crabc-on-x86-64)
+  of that interpreter passed the same 93,004 cases on x86-64.
+  Keep the browser on musl. The link trial leaves Intl, Wasm,
+  browser behavior and performance open. The independent engine's
   pass ledger stays unchanged.
 
 - **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
