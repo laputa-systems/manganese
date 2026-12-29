@@ -13,7 +13,6 @@ use ozone_wayland::{Axis, Event, Surface, Window};
 use web_protocol::{KeyboardInput, MouseAction, MouseInput, WheelInput};
 
 use super::{DEFAULT_HEIGHT, DEFAULT_WIDTH, EventPublisher, Tab};
-use crate::browser::Capture;
 
 #[derive(PartialEq)]
 enum Focus {
@@ -30,6 +29,7 @@ pub(super) struct Desktop {
     pointer: Option<(f64, f64)>,
     target: Option<String>,
     focus: Focus,
+    unavailable: bool,
     size: Option<(u32, u32)>,
     dirty: bool,
     sequence: u64,
@@ -99,6 +99,38 @@ fn page_reply<T>(result: io::Result<T>, tab: &Tab, requests: &super::NavigationR
     }
 }
 
+// Keep the emulated CSS viewport at scale one. The window clips large
+// viewports and fills uncovered space without changing page coordinates.
+fn window_pixels(mut pixels: Vec<u8>, viewport: (u32, u32), surface: (u32, u32)) -> Vec<u8> {
+    // wl_shm ARGB8888 is little-endian BGRA on this target.
+    for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
+    if viewport == surface { return pixels; }
+    let stride = surface.0 as usize * 4;
+    let mut output = vec![255; stride * surface.1 as usize];
+    for (row, destination) in pixels.chunks_exact(viewport.0 as usize * 4).zip(output.chunks_exact_mut(stride)) {
+        let count = row.len().min(stride);
+        destination[..count].copy_from_slice(&row[..count]);
+    }
+    output
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // Closing during a remote frame can truncate the compositor stream.
+        // An occluded surface may never receive its frame callback.
+        let Some(pending) = self.waiting else { return; };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            let Ok(mut events) = self.window.poll_events() else { return; };
+            if events.any(|event| matches!(event, Event::Frame { surface: Surface::Toplevel, id, .. }
+                | Event::FrameCancelled { surface: Surface::Toplevel, id } if id == pending)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+}
+
 impl Desktop {
     pub(super) fn connect() -> io::Result<Self> {
         let display = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty())
@@ -112,7 +144,7 @@ impl Desktop {
         let window = Window::connect(UnixStream::connect(path)?).map_err(wayland)?;
         Ok(Self {
             window, keyboard: Keyboard::default(), shortcuts: Vec::new(), address: None, pointer: None, target: None, focus: Focus::Hidden,
-            size: None, dirty: false, sequence: 0, waiting: None, buffers: Vec::new(),
+            unavailable: false, size: None, dirty: false, sequence: 0, waiting: None, buffers: Vec::new(),
         })
     }
 
@@ -190,7 +222,9 @@ impl Desktop {
                 }
             }
             let key = key.and_then(key_input);
-            let visible = current.as_deref_mut().filter(|_| self.focus == Focus::Visible && self.address.is_none());
+            let visible = current.as_deref_mut().filter(|_| {
+                self.focus == Focus::Visible && !self.unavailable && self.address.is_none()
+            });
             let action = match event {
                 Event::Close => return Ok(false),
                 Event::Configure { width, height } => {
@@ -227,7 +261,8 @@ impl Desktop {
                     else { MouseAction::Release { click_count: 1 } }
                 }
                 Event::PointerAxis { axis, value, .. } => {
-                    if let (Some((x, y)), Some(tab)) = (self.pointer, visible) {
+                    if let (Some((x, y)), Some(tab)) = (self.pointer, visible)
+                        && x < f64::from(tab.width) && y < f64::from(tab.height) {
                         let (dx, dy) = match axis {
                             Axis::Horizontal => (value, 0.0),
                             Axis::Vertical => (0.0, value),
@@ -244,7 +279,8 @@ impl Desktop {
                     continue;
                 }
             };
-            if let (Some((x, y)), Some(tab)) = (self.pointer, visible) {
+            if let (Some((x, y)), Some(tab)) = (self.pointer, visible)
+                && x < f64::from(tab.width) && y < f64::from(tab.height) {
                 let mouse = MouseInput::new(x, y, action).map_err(io::Error::other)?;
                 input |= page_reply(tab.dispatch_mouse(mouse), tab, requests)?.is_some();
             }
@@ -259,14 +295,24 @@ impl Desktop {
             let mut pixels = if let Some(cached) = self.address.as_mut().and_then(|bar| bar.frame.take()) {
                 cached
             } else if let Some(tab) = current {
-                tab.width = width;
-                tab.height = height;
-                let frame = tab.page.pixels(width, height, Capture::Viewport, tab.child.surface());
-                let Some((w, h, mut pixels)) = page_reply(frame, tab, requests)? else { return Ok(true); };
-                if (w, h) != (width, height) { return Err(io::ErrorKind::InvalidData.into()); }
-                // wl_shm ARGB8888 is little-endian BGRA on this target.
-                for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
-                pixels
+                let viewport = tab.overrides.viewport().unwrap_or((width, height));
+                (tab.width, tab.height) = viewport;
+                let frame = tab.page.present(tab.width, tab.height, tab.child.surface());
+                let unavailable = matches!(&frame, Err(error) if matches!(
+                    error.get_ref().and_then(|source| source.downcast_ref::<web_protocol::Failure>()),
+                    Some(web_protocol::Failure::Unsupported)
+                ));
+                if self.unavailable != unavailable {
+                    self.unavailable = unavailable;
+                    self.focus = Focus::Hidden;
+                }
+                if unavailable {
+                    address::unavailable(width as usize, height as usize)
+                } else {
+                    let Some((w, h, pixels)) = page_reply(frame, tab, requests)? else { return Ok(true); };
+                    if (w, h) != viewport { return Err(io::ErrorKind::InvalidData.into()); }
+                    window_pixels(pixels, viewport, (width, height))
+                }
             } else {
                 vec![255; width as usize * height as usize * 4]
             };
@@ -287,6 +333,15 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emulated_viewport_clips_and_pads_without_stretching() {
+        let rgba = vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+        assert_eq!(window_pixels(rgba.clone(), (2, 2), (1, 3)),
+                   [3, 2, 1, 255, 9, 8, 7, 255, 255, 255, 255, 255]);
+        assert_eq!(window_pixels(rgba, (2, 2), (3, 1)),
+                   [3, 2, 1, 255, 6, 5, 4, 255, 255, 255, 255, 255]);
+    }
 
     #[test]
     fn configure_keeps_the_unspecified_dimension_within_the_frame_limit() {

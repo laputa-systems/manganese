@@ -1,8 +1,8 @@
-//! Classic script results, including isolated worlds, and main-world Promise completions.
+//! Classic script results and Promise completions across page and extension worlds.
 use std::ffi::{c_int, c_void};
 use std::num::NonZeroU64;
 use web_protocol::{Failure, FromPage, InspectorValue as Value, MAX_STRING, MAX_VALUE_BYTES,
-    MAX_VALUE_NODES, Primitive, Utf16, ValueFailure, encode_value};
+    MAX_VALUE_DEPTH, MAX_VALUE_NODES, Primitive, Utf16, ValueFailure, encode_value};
 
 #[cfg(feature = "embedded")]
 use web_protocol::{CallArgument, CallMode, ObjectKind, ToPage};
@@ -52,7 +52,7 @@ unsafe extern "C" {
     #[cfg(feature = "embedded")]
     unsafe fn lb_install_extension(page: *mut c_void, slot: u8, source: super::super::Span) -> bool;
     #[cfg(feature = "embedded")]
-    unsafe fn lb_inspect_extension(page: *mut c_void, slot: u8, source: *const u8, length: usize,
+    unsafe fn lb_inspect_extension(page: *mut c_void, slot: u8, id: u64, source: *const u8, length: usize,
         context: *mut c_void, emit: Emit) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_inspect_world(page: *mut c_void, slot: u8, source: *const u8, length: usize,
@@ -74,8 +74,6 @@ pub(super) enum World {
     Main,
     #[cfg(feature = "embedded")]
     Inspector(web_protocol::WorldSlot),
-    #[cfg(feature = "embedded")]
-    Extension(web_protocol::WorldSlot),
 }
 
 pub(super) enum Inspection<'a> {
@@ -93,6 +91,8 @@ pub(super) enum Inspection<'a> {
     #[cfg(feature = "embedded")]
     Await(&'a str),
     #[cfg(feature = "embedded")]
+    Extension(web_protocol::WorldSlot, &'a str),
+    #[cfg(feature = "embedded")]
     Poll(NonZeroU64),
 }
 
@@ -102,7 +102,31 @@ enum Output {
     Scalar(Value),
     #[cfg(feature = "embedded")]
     Reference(ObjectKind),
-    Collection { value: Value, remaining: usize },
+    Collection(Collection),
+}
+
+struct Collection {
+    current: Value,
+    parents: Vec<(Value, Vec<u16>)>,
+    remaining: usize,
+    nodes: usize,
+}
+
+impl Collection {
+    fn append(&mut self, name: Vec<u16>, member: Value) -> bool {
+        match &mut self.current {
+            Value::Array(items) if name.is_empty() => items.push(member),
+            Value::Object(fields) => fields.push((name, member)),
+            _ => return false,
+        }
+        true
+    }
+
+    fn close(&mut self) -> bool {
+        let Some((parent, name)) = self.parents.pop() else { return false; };
+        let member = std::mem::replace(&mut self.current, parent);
+        self.append(name, member)
+    }
 }
 
 unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize, field: &Field) -> bool {
@@ -112,15 +136,12 @@ unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize,
     if root != matches!(output, Output::Empty) || size > MAX_VALUE_BYTES / 2 || field.length > MAX_STRING / 2 {
         return false;
     }
-    if let Output::Collection { value, remaining } = output {
-        let count = match value {
-            Value::Object(fields) => fields.len(),
-            Value::Array(items) if size == 0 => items.len(),
-            _ => return false,
-        };
-        if count >= MAX_VALUE_NODES - 1 { return false; }
-        let Some(bytes) = remaining.checked_sub(2 * (size + field.length)) else { return false; };
-        *remaining = bytes;
+    if let Output::Collection(collection) = output {
+        if field.kind == 13 { return size == 0 && field.length == 0 && collection.close(); }
+        if collection.parents.len() + 1 >= MAX_VALUE_DEPTH || collection.nodes >= MAX_VALUE_NODES { return false; }
+        let Some(bytes) = collection.remaining.checked_sub(2 * (size + field.length)) else { return false; };
+        collection.remaining = bytes;
+        collection.nodes += 1;
     }
     #[cfg(feature = "embedded")]
     if root && (7..=11).contains(&field.kind) {
@@ -143,20 +164,24 @@ unsafe extern "C" fn receive(context: *mut c_void, key: *const u16, size: usize,
             // SAFETY: the script reader lends this bounded span until the callback returns.
             Value::String(unsafe { std::slice::from_raw_parts(field.text, field.length) }.to_vec())
         }
-        6 | 12 if root => {
-            let value = if field.kind == 6 { Value::Object(Vec::new()) } else { Value::Array(Vec::new()) };
-            *output = Output::Collection { value, remaining: MAX_VALUE_BYTES };
-            return true;
-        }
+        6 => Value::Object(Vec::new()),
+        12 => Value::Array(Vec::new()),
         _ => return false,
     };
+    let container = matches!(value, Value::Object(_) | Value::Array(_));
     match output {
+        Output::Empty if container => {
+            *output = Output::Collection(Collection {
+                current: value, parents: Vec::new(), remaining: MAX_VALUE_BYTES, nodes: 1,
+            });
+        }
         Output::Empty => *output = Output::Scalar(value),
-        Output::Collection { value: Value::Array(items), .. } => items.push(value),
-        Output::Collection { value: Value::Object(fields), .. } => {
-            // SAFETY: object fields have non-null keys, even for the empty string.
-            let name = unsafe { std::slice::from_raw_parts(key, size) };
-            fields.push((name.to_vec(), value));
+        Output::Collection(collection) => {
+            // SAFETY: all non-root callbacks lend a key, including empty array and object keys.
+            let name = unsafe { std::slice::from_raw_parts(key, size) }.to_vec();
+            if !container { return collection.append(name, value); }
+            let parent = std::mem::replace(&mut collection.current, value);
+            collection.parents.push((parent, name));
         }
         _ => return false,
     }
@@ -242,10 +267,14 @@ impl Host {
                         World::Main => lb_inspect(page, source.as_ptr(), source.len(), context, receive),
                         #[cfg(feature = "embedded")]
                         World::Inspector(slot) => lb_inspect_world(page, slot.get(), source.as_ptr(), source.len(), context, receive),
-                        #[cfg(feature = "embedded")]
-                        World::Extension(slot) => lb_inspect_extension(page, slot.get(), source.as_ptr(), source.len(), context, receive),
                     }
                 }
+            }
+            #[cfg(feature = "embedded")]
+            Inspection::Extension(slot, source) => {
+                by_value = true;
+                // SAFETY: the page retains only the Promise root, keyed by the fresh request ID.
+                unsafe { lb_inspect_extension(page, slot.get(), id.get(), source.as_ptr(), source.len(), context, receive) }
             }
             #[cfg(feature = "embedded")]
             Inspection::Await(source) => {
@@ -321,9 +350,9 @@ impl Host {
                 let value = Primitive::String { bytes: bytes.len() as u32 };
                 return reply(value, Some(bytes));
             }
-            Output::Collection { value, .. } => {
-                if !by_value || status == 5 { return unsupported(); }
-                let Ok(data) = encode_value(&value) else { return unsupported(); };
+            Output::Collection(collection) => {
+                if !by_value || status == 5 || !collection.parents.is_empty() { return unsupported(); }
+                let Ok(data) = encode_value(&collection.current) else { return unsupported(); };
                 return Ok((FromPage::ByValue { id, bytes: data.len() as u32 }, Some(data)));
             }
             _ => return Err(Failure::Internal),

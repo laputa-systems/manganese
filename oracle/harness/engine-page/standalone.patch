@@ -90,7 +90,7 @@
 +        if let Some(endpoint) = endpoint { eprintln!("DevTools listening on {}", endpoint.browser_url()); }
          loop {
              interrupt::checkpoint()?;
-@@ -578,14 +578,16 @@
+@@ -578,14 +578,17 @@
  }
 
 -pub fn serve(display: crate::cli::Display, port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy,
@@ -104,6 +104,7 @@
 +}
 +
 +pub fn serve(mode: Mode, profile: Option<&std::path::Path>, loaded: crate::extensions::Loaded) -> io::Result<()> {
++    crate::child::check_new_page()?;
 +    let desktop = match mode {
 +        Mode::Debug { display: crate::cli::Display::Headless, .. } => None,
 +        _ => Some(desktop::Desktop::connect()?),
@@ -114,7 +115,7 @@
 -    config.user_agent_policy = user_agent;
      let product = format!("Manganese/{}", env!("CARGO_PKG_VERSION"));
      config.identity = Identity {
-@@ -596,20 +598,42 @@
+@@ -596,20 +599,42 @@
      let initial = Target::new(&RandomIds.target_id(), TargetKind::Page, BLANK, BLANK);
      let registry = Registry::new(Box::new(RandomIds), None, vec![initial]).with_extensions(loaded.inventory);
 -    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::check_new_page)?;

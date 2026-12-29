@@ -5,20 +5,33 @@ enum Dispatch {
 
 pub(super) struct Awaited {
     evaluation: std::num::NonZeroU64,
-    by_value: bool,
-    command: RendererCommand,
+    recipient: Recipient,
+}
+
+enum Recipient {
+    Inspector { by_value: bool, command: RendererCommand },
+    Extension(smol::channel::Sender<String>),
+}
+
+impl Recipient {
+    fn detached(&self) -> bool {
+        match self {
+            Self::Inspector { command, .. } => !command.client().is_active(),
+            Self::Extension(reply) => reply.is_closed(),
+        }
+    }
 }
 
 impl Tab {
     pub(super) fn has_detached_evaluation(&self) -> bool {
-        self.evaluations.iter().any(|pending| !pending.command.client().is_active())
+        self.evaluations.iter().any(|pending| pending.recipient.detached())
     }
 
     pub(super) fn poll_evaluations(&mut self) -> std::io::Result<()> {
         let mut slot = 0;
         while slot < self.evaluations.len() {
             let pending = &self.evaluations[slot];
-            if !pending.command.client().is_active() {
+            if pending.recipient.detached() {
                 let detached = self.evaluations.remove(slot);
                 self.page.cancel_evaluation(detached.evaluation)?;
                 continue;
@@ -29,8 +42,13 @@ impl Tab {
                 continue;
             }
             let settled = self.evaluations.remove(slot);
-            let reply = self.evaluation_result(value, settled.by_value, true);
-            Self::finish_command(settled.command, reply);
+            match settled.recipient {
+                Recipient::Inspector { by_value, command } => {
+                    let reply = self.evaluation_result(value, by_value, true);
+                    Self::finish_command(command, reply);
+                }
+                Recipient::Extension(reply) => Self::finish_script(value, reply),
+            }
         }
         Ok(())
     }

@@ -620,6 +620,36 @@ def run_client(command: list[str], timeout: int, *, env: dict[str, str] | None =
         return subprocess.CompletedProcess(command, process.returncode, output)
 
 
+def desktop_pool(host: Path) -> None:
+    with delegated() as outer, cleanup() as stack:
+        root = outer / 'workstation'
+        root.mkdir()
+        stack.callback(root.rmdir)
+        (root / 'memory.swap.max').write_text('0')
+        (root / 'memory.max').write_text(str(384 * MIB))
+        with renderer_pool.renderer_groups(root, outer.parent / 'manager') as pages:
+            for group, field, invalid in [(root, 'memory.max', 385 * MIB), (root, 'memory.swap.max', MIB),
+                                          (pages, 'memory.max', 257 * MIB), (pages, 'memory.swap.max', MIB)]:
+                limit = group / field
+                original = limit.read_text()
+                with cleanup() as restore:
+                    restore.callback(limit.write_text, original)
+                    limit.write_text(str(invalid))
+                    result = subprocess.run([host, '--headless', '--remote-debugging-port=0', 'about:blank'],
+                                            capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+                    if (result.returncode == 0 or b'private renderer pool' not in result.stderr
+                            or b'DevTools listening' in result.stderr or list(pages.glob('page-*'))):
+                        raise ValueError(f'unenforced {limit}: {result.stderr[:200]!r}')
+            with journey.connected(host) as client:
+                if journey.text(client, initial_session(client), 'String(6 * 7)') != '42':
+                    raise ValueError('desktop renderer did not answer')
+                leaf, = pages.glob('page-*')
+                inspect(leaf)
+            if list(pages.glob('page-*')):
+                raise ValueError('desktop renderer survived shutdown')
+            print('desktop delegation enforced both memory and swap limits', flush=True)
+
+
 def main() -> None:
     parser = crawler.options(__doc__, 'Use cpu-slot outside a 384 MiB agent-admit leaf. Build with host.sh --pool '
                              'or use --linkage static or crabc after replay.sh --static or --static-crabc-browser.', Path(__file__), Path(journey.__file__), Path(renderer_pool.__file__),
@@ -629,6 +659,8 @@ def main() -> None:
     args = crawler.parse(parser)
     static = args.linkage is not Linkage.SHARED
     host = {Linkage.SHARED: POOLED, Linkage.STATIC: EMBEDDED, Linkage.CRABC: CRABC}[args.linkage]
+    if static:
+        desktop_pool(host)
     with delegated() as pages, tempfile.TemporaryDirectory(dir=SCRATCH) as profile:
         env = dict(os.environ, MANGANESE=str(host), MANGANESE_TEST_PROFILE=profile)
         cases = tuple(crawler.Journey) if static else (crawler.Journey.PASSIVE,)

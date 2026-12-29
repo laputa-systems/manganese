@@ -105,6 +105,11 @@ impl ExtensionPackage {
         Ok(Self { id: id.to_owned(), pages: documents, assets, storage, listeners: Documents::default() })
     }
 
+    pub(crate) fn worker_script(&self, path: &str) -> Option<&[u8]> {
+        if !path.ends_with(".js") { return None; }
+        self.assets.get(path).map(Vec::as_slice)
+    }
+
     pub(crate) fn resource(&self, path: &str, destination: web_protocol::Destination)
         -> Result<crate::network::Resource, web_protocol::FetchFailure>
     {
@@ -548,8 +553,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             preload.push(')');
             let source = read(&dir, &path, package_bytes.min(MAX_SCRIPT))?;
             package_bytes = package_bytes.checked_sub(preload.len() + source.len()).ok_or_else(invalid)?;
-            let documents = package.as_ref().map(|package| package.listeners.clone()).unwrap_or_default();
-            let (route, worker) = Background::module(&id, &path, preload, &source, settings, documents)?;
+            let (route, worker) = Background::module(&id, &path, preload, &source, settings, package.clone())?;
             workers.push(worker);
             Some(route)
         } else { None };
@@ -705,6 +709,10 @@ mod tests {
         assert_eq!(page.resource("/options.js", ClassicScript).unwrap().body, [1]);
         assert_eq!(page.resource("/options.css", Style).unwrap().body, [2]);
         assert!(page.resource("/inject/controls.js", ClassicScript).is_err());
+        assert_eq!(page.worker_script("/inject/controls.js"), Some([3].as_slice()));
+        for name in ["/inject/../options.js", "/options.css", "/options.js?q", "/missing.js", "//other/options.js"] {
+            assert!(page.worker_script(name).is_none());
+        }
         for destination in [Image, Style, ChildDocument] {
             assert!(page.resource("/options.js", destination).is_err());
         }

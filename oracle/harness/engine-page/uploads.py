@@ -11,7 +11,10 @@ import subprocess
 import tempfile
 import time
 
-from journey import CdpError, application, browser_process, capture, click, connected, prepare_loopback, renderer_pool, text
+from journey import (
+    CdpError, Native, Window, application, browser_process, capture, click, connected, native_process,
+    prepare_loopback, renderer_pool, text,
+)
 
 
 PAYLOAD = (bytes(range(256)) * 586)[:150000]
@@ -91,9 +94,7 @@ def exercise(client: capture.Cdp, file: Path, *, grants: bool) -> None:
             print('duplicate paths selected', text(client, page, "''+control.files.length"), flush=True)
 
 
-def sdk_files(browser: Path, hydrogen: bool, tools: Path, downloads: Path) -> None:
-    if hydrogen:
-        print('Hydrogen r2', capture.verify_browser(browser), flush=True)
+def sdk_files(browser: Native, hydrogen: bool, tools: Path, downloads: Path) -> None:
     sources = Path(__file__).resolve().parents[2] / 'launch/contract/shadowdriver'
     incoming = downloads.with_name('Uploads')
     incoming.mkdir()
@@ -102,14 +103,19 @@ def sdk_files(browser: Path, hydrogen: bool, tools: Path, downloads: Path) -> No
         a.download='client-download.txt';a.click()">Download</button>"""
     posts: SimpleQueue[tuple[str, dict[str, str], bytes]] = SimpleQueue()
     with tempfile.TemporaryDirectory() as profile, application('', assets={'/menu': ('text/html', page)}, posts=posts) as (url, _, _, _):
-        command = [str(browser), '--headless', '--remote-debugging-port=9221', f'--user-data-dir={profile}']
+        options = ['--remote-debugging-port=9221', f'--user-data-dir={profile}']
         env = os.environ.copy()
         if hydrogen:
+            if not isinstance(browser, Path):
+                raise ValueError('expected the Hydrogen executable')
+            print('Hydrogen r2', capture.verify_browser(browser), flush=True)
             env['LD_LIBRARY_PATH'] = str(browser.parent / 'lib')
-            command.extend(['--no-sandbox', '--disable-gpu', '--no-proxy-server'])
+            launch = browser_process([browser, '--headless', *options, '--no-sandbox', '--disable-gpu',
+                                      '--no-proxy-server', 'about:blank'], env)
         else:
             env['MANGANESE_FILE_INPUT'] = str(incoming / 'shadowdriver-upload.bin')
-        with browser_process([*command, 'about:blank'], env) as (process, fd):
+            launch = native_process(browser, *options, environment=env)
+        with launch as (process, fd):
             deadline = time.monotonic() + 20
             while not (match := re.search(rb'DevTools listening on (ws://127\.0\.0\.1:9221/\S+)\n', os.pread(fd, 65536, 0))):
                 if process.poll() is not None or time.monotonic() >= deadline:
@@ -142,8 +148,11 @@ def main() -> None:
     target.add_argument('--browser', type=Path, help='combined static Manganese executable')
     target.add_argument('--hydrogen', type=Path, help='pinned Hydrogen r2 executable')
     target.add_argument('--direct', type=Path, help='direct Ladybird CDP launcher')
+    parser.add_argument('--tinyland', type=Path, metavar='TOOLS', help='run the upload journey in a Tinyland window')
     renderer_pool.add_limits(parser)
     args = parser.parse_args()
+    if args.tinyland and (not args.browser or args.limits is not renderer_pool.Limits.DELEGATED):
+        parser.error('--tinyland requires --browser and --limits delegated')
     prepare_loopback()
     with tempfile.TemporaryDirectory() as folder:
         file = Path(folder).resolve() / 'shadowdriver-upload.bin'
@@ -154,7 +163,10 @@ def main() -> None:
         else:
             if args.browser:
                 os.environ['MANGANESE_FILE_INPUT'] = str(file)
-            with renderer_pool.budget(args.limits), connected(args.browser or args.direct) as client:
+            browser = args.browser or args.direct
+            if args.tinyland:
+                browser = Window(browser.resolve(strict=True), args.tinyland.resolve(strict=True))
+            with renderer_pool.budget(args.limits), connected(browser) as client:
                 exercise(client, file, grants=bool(args.browser))
 
 

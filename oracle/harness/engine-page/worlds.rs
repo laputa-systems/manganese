@@ -45,7 +45,8 @@ impl IsolatedWorld {
 
 impl Tab {
     pub(super) fn run_script(&mut self, extension: &crate::extensions::Injection, script: &web_protocol::ExtensionScript,
-                             events: &EventPublisher) -> Option<String> {
+                             events: &EventPublisher, reply: smol::channel::Sender<String>) -> Option<()> {
+        if self.evaluations.len() >= 16 { return None; }
         let (route, runtime, source) = extension.script(script)?;
         if matches!(script, web_protocol::ExtensionScript::AllFramesFile(_)) {
             let selector = "iframe, frame".encode_utf16().collect::<Vec<_>>();
@@ -66,18 +67,31 @@ impl Tab {
             };
             self.page.evaluate_extension(slot, source)
         };
-        self.poll_requests(events).ok()?;
-        let value = match result.ok()? {
+        match result {
+            Ok(Evaluation::Pending(evaluation)) => {
+                self.evaluations.push(Awaited { evaluation, recipient: Recipient::Extension(reply) });
+                self.poll_requests(events).ok()
+            }
+            value => {
+                self.poll_requests(events).ok()?;
+                Self::finish_script(value.ok()?, reply);
+                Some(())
+            }
+        }
+    }
+
+    fn finish_script(result: Evaluation, reply: smol::channel::Sender<String>) {
+        let value = match result {
             Evaluation::ByValue(value) => value,
             Evaluation::Returned(Value::Boolean(value)) => InspectorValue::Boolean(value),
             Evaluation::Returned(Value::Number(n)) if n.is_finite() => InspectorValue::Number(n),
             Evaluation::Returned(Value::String(units)) => InspectorValue::String(units),
             Evaluation::Returned(Value::Undefined | Value::Null | Value::Number(_)) => InspectorValue::Null,
-            _ => return None,
+            _ => return,
         };
         let mut json = String::new();
         write_value(&value, &mut json);
-        (json.len() <= web_protocol::MAX_WORKER_MESSAGE).then_some(json)
+        if json.len() <= web_protocol::MAX_WORKER_MESSAGE { let _ = reply.try_send(json); }
     }
 
     fn create_isolated_world(&mut self, params: Option<&[u8]>) -> Result<String> {

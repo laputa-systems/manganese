@@ -104,26 +104,36 @@ impl Address {
                 offset = next;
             }
         }
-        let mut x = 14;
-        for &c in &text[start..] {
-            if x + 20 >= width { break; }
-            let glyph = glyph(c);
-            for (mask, row) in glyph[1..].chunks_exact(20).zip(pixels.chunks_exact_mut(width * 4).skip(10)) {
-                for (&alpha, pixel) in mask.iter().zip(row[x * 4..].chunks_exact_mut(4)) {
-                    for (component, ink) in pixel[..3].iter_mut().zip([62u16, 45, 24]) {
-                        let a = u16::from(alpha);
-                        *component = ((u16::from(*component) * (255 - a) + ink * a) / 255) as u8;
-                    }
-                }
-            }
-            x += usize::from(glyph[0]);
-        }
+        draw_text(pixels, width, &text[start..]);
         if !self.selected && offset + 16 < width {
             let column = (offset + 16) * 4;
             for row in pixels.chunks_exact_mut(width * 4).skip(12).take(20) {
                 row[column..column + 4].copy_from_slice(&[173, 89, 24, 255]);
             }
         }
+    }
+}
+
+pub(super) fn unavailable(width: usize, height: usize) -> Vec<u8> {
+    let mut pixels = [245, 241, 237, 255].repeat(width * height);
+    draw_text(&mut pixels, width, b"Cannot display this page. Try reloading or use Ctrl+L to navigate.");
+    pixels
+}
+
+fn draw_text(pixels: &mut [u8], width: usize, text: &[u8]) {
+    let mut x = 14;
+    for &c in text {
+        if x + 20 >= width { break; }
+        let glyph = glyph(c);
+        for (mask, row) in glyph[1..].chunks_exact(20).zip(pixels.chunks_exact_mut(width * 4).skip(10)) {
+            for (&alpha, pixel) in mask.iter().zip(row[x * 4..].chunks_exact_mut(4)) {
+                for (component, ink) in pixel[..3].iter_mut().zip([62u16, 45, 24]) {
+                    let a = u16::from(alpha);
+                    *component = ((u16::from(*component) * (255 - a) + ink * a) / 255) as u8;
+                }
+            }
+        }
+        x += usize::from(glyph[0]);
     }
 }
 

@@ -62,9 +62,12 @@ impl Overrides {
         Ok(active)
     }
 
+    pub(super) fn viewport(&self) -> Option<(u32, u32)> {
+        self.viewport.last().map(|(_, size)| (size.width, size.height))
+    }
+
     pub(super) fn selected(&self) -> PageSettings {
-        let default = Viewport { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT };
-        let Viewport { width, height } = self.viewport.last().map_or(default, |(_, size)| *size);
+        let (width, height) = self.viewport().unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
         PageSettings {
             width, height,
             locale: self.locale.last().map_or("en-US", |(_, s)| s.as_str()).to_owned(),

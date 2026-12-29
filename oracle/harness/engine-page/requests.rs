@@ -436,6 +436,7 @@ impl Host {
                 let (kind, body) = match format {
                     ResponseFormat::Text => (0, message.response_text(&data).map_err(|_| Failure::Internal)?.as_bytes()),
                     ResponseFormat::Wasm => (1, message.wasm_bytes(&data).map_err(|_| Failure::Internal)?),
+                    ResponseFormat::Png => (3, message.png_bytes(&data).map_err(|_| Failure::Internal)?),
                     ResponseFormat::Location => (2, message.redirect_location(&data).map_err(|_| Failure::Internal)?.as_bytes()),
                 };
                 // SAFETY: the current agent consumes the borrowed response bytes synchronously.

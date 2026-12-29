@@ -1,0 +1,44 @@
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -549,9 +549,10 @@
+     }
+
+-    fn inject(&mut self, id: &str, target: std::num::NonZeroU32, script: &web_protocol::ExtensionScript) -> Option<String> {
++    fn inject(&mut self, id: &str, target: std::num::NonZeroU32, script: &web_protocol::ExtensionScript,
++              reply: smol::channel::Sender<String>) -> Option<()> {
+         let frame = self.events.script_target(id, target)?;
+         let extension = self.extensions.iter().find(|item| item.id == id)?;
+         let tab = self.tabs.iter_mut().find(|tab| tab.frame == frame && !tab.document.is_closed())?;
+-        let result = tab.run_script(extension, script, &self.events);
++        let result = tab.run_script(extension, script, &self.events, reply);
+         if let Some(desktop) = &mut self.desktop { desktop.changed(&frame); }
+         result
+@@ -587,9 +588,13 @@
+                 Event::Host(call) => {
+                     if call.reply.is_closed() { continue; }
+-                    let result = match call.action {
+-                        background::HostAction::Inject { tab, script } => self.inject(&call.extension, tab, &script),
+-                        background::HostAction::Offscreen(request) => documents.handle(&self, &call.extension, request),
+-                    };
+-                    let _ = call.reply.try_send(result.unwrap_or_default());
++                    match call.action {
++                        background::HostAction::Inject { tab, script } => {
++                            let _ = self.inject(&call.extension, tab, &script, call.reply);
++                        }
++                        background::HostAction::Offscreen(request) => {
++                            let result = documents.handle(&self, &call.extension, request);
++                            let _ = call.reply.try_send(result.unwrap_or_default());
++                        }
++                    }
+                 }
+                 Event::Page(None) => return Ok(()),
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -425,5 +425,6 @@
+             Ok(Dispatch::Await { evaluation, by_value }) => {
+                 if let RendererRequest::Protocol { message, .. } = &mut request.request { *message = Vec::new(); }
+-                self.evaluations.push(Awaited { evaluation, by_value, command: request });
++                let recipient = Recipient::Inspector { by_value, command: request };
++                self.evaluations.push(Awaited { evaluation, recipient });
+                 return self.poll_requests(events);
+             }

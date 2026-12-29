@@ -80,6 +80,12 @@ def delegated() -> Iterator[Path]:
         raise ValueError('use cpu-slot outside agent-admit so only this test owns the leaf')
     if value(root / 'memory.max') != 384 * MIB or value(root / 'memory.swap.max') != 0:
         raise ValueError('expected a 384 MiB leaf with no swap')
+    with renderer_groups(root, root) as pages:
+        yield pages
+
+
+@contextmanager
+def renderer_groups(root: Path, previous: Path) -> Iterator[Path]:
     control = root / 'cgroup.subtree_control'
     if control.read_text().strip():
         raise ValueError('expected no delegated controllers yet')
@@ -89,7 +95,7 @@ def delegated() -> Iterator[Path]:
         stack.callback(manager.rmdir)
         stack.callback(wait_empty, manager)
         (manager / 'cgroup.procs').write_text('0')
-        stack.callback((root / 'cgroup.procs').write_text, '0')
+        stack.callback((previous / 'cgroup.procs').write_text, '0')
         control.write_text('+memory')
         stack.callback(control.write_text, '-memory')
         pages = root / 'renderers'

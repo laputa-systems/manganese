@@ -2001,7 +2001,7 @@ writes, notifications and cookie access remain withheld from
 this worker. Unknown permissions and
 duplicate grants fail installation. `--case extension-budget`
 checks the distinction along with unsupported policies and icons.
-The installed archive workflows remain open.
+See [offscreen archives](#offscreen-archives) for installed page capture.
 
 ### Offscreen archives
 
@@ -2042,8 +2042,71 @@ Use `--capture "$suite"` separately to exercise the unchanged popup
 and worker. Inspect both the HTML and the ZIP directory, metadata,
 CRC and PNG bytes. The fixture with a damaged image checksum
 tests preservation. The control image must also decode. Hydrogen
-r2 passes both. The browser currently closes the popup without
-saving the first file.
+r2 and the static browser saved both files, 5,772 and 5,775
+bytes. The direct adapter lacks download policy control. The
+worker now receives nested results and fulfilled promises from
+injected code. Pending results have a dedicated recipient. Calls
+from the offscreen document stay bound to their owning worker.
+Large pages and thread capture remain open.
+
+### Desktop and headless qualification
+
+Use [product.sh](product.sh) on Threadripper with one paired build.
+Set `TMPDIR` to this checkout's `.work/tmp`, prepare the
+[Tinyland tools](#tinyland-window) and export `TINYLAND_XKB_ROOT`.
+Use the [TodoMVC input](#four-todomvc-applications), the installed
+extension distribution, [Loupe modules](#loupe-reader) and the
+[XSH client image directory](#file-selection-and-the-shadowdriver-transfer).
+The script takes the slots and private admission leaves for each run.
+
+```sh
+page="$TMPDIR/engine-static/page"
+for binary in manganese-crabc manganese; do
+    sh oracle/harness/engine-page/product.sh "$page/$binary" "$tools" \
+        "$tiny_speedo" "$suite" "$loupe" "$sdk"
+done
+```
+
+On 2026-12-29 the x86-64 Crabc executable weighed 167,826,024 bytes
+with SHA-256 `29a4b496e67d01b9f5e07718dae49879a2a0551aaa0e0d175cde586412d643b2`.
+Both it and the [musl control](#static-results) passed 91 browser
+journeys first in a Tinyland window and then headless. Many window
+checks still drive the page through CDP. The desktop checks also
+placed an order without a debugging socket, quit, recovered the
+receipt, exercised keyboard and pointer input and matched 12 TodoMVC
+frames to headless RGBA. Both modes passed Loupe, uploads, downloads,
+right-click, Organizer, settings directly and through the popup,
+offscreen transfers and installed page capture. This checks specific
+flows of the real suite. Other extension features remain open.
+
+The window keeps a scale-one emulated viewport when the compositor
+configures a different size. During a remote navigation, it reserves
+the clipped opening for the child. A refused paint replaces the page
+with an error and suspends page input until a valid frame returns.
+The desktop test holds a child reply, then exceeds the surface
+budget with local frames and checks clicks before and after recovery.
+CDP capture still refuses incomplete frames. On exit the client
+allows up to half a second for a pending frame callback.
+
+The session can live under a desktop service in the unified cgroup
+hierarchy. Put the browser in `manager` beside `renderers`.
+Enable memory accounting for children. Set hard no-swap caps of at
+most 384 MiB on the session and 256 MiB on the pool. The browser
+creates 64 MiB page groups. It checks both ancestors before opening
+a profile or announcing CDP. [pool.py](pool.py) exercises a nested
+session and independently rejects both excessive limits and swap
+on either group.
+
+The separate crawls passed twice. Renderer charges peaked at
+141,058,048 and 141,844,480 bytes on Crabc. Both browsers passed
+178 protected contracts, all 16 CSS box pairs and the 134 scripted
+assertions in the sample. Both met nine of twelve CSS relations.
+The paired interpreters passed all 93,004 admitted Test262 cases.
+Both browsers passed 19/23 [managed SDK tests](#managed-sdk-tests)
+and 4/4 Linux consumer checks. On an earlier Crabc run the interval
+fixture reached its expected deadline without recording a layout
+shift. Three focused runs per runtime and the full capture replay
+passed that case. Keep tracking the intermittent miss.
 
 ### Live objects in the main world
 
@@ -2190,7 +2253,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `55b53e45` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `b5555c53` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2942,16 +3005,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 167,321,328 byte static PIE,
-SHA-256 `4f59987dac3e9fc8b99c99e58adbce3260f173323af191d8a8c37999cdb2bf20`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/55b53e4563a9c56df41d1f95811251f326bf442b/tools/libweb-probe)
+On 2026-12-29 the browser linked a 167,391,952 byte static PIE,
+SHA-256 `84971a36b6961d6babe4ffc2f64f008963a9b856c0eb4ab4fc045f50cd4e0f9b`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/b5555c53a4f8339dfa888528d451310654369ada/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 90 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 91 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2961,10 +3024,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 102,172 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,908,672 bytes charged and the whole trial at
-  163,135,488. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 120,864,768 renderer bytes.
+  page used 105,136 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 123,604,992 bytes charged and the whole trial at
+  164,478,976. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,130,432 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2983,7 +3046,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,368 KiB under
+  page or network worker. Network virtual size was 135,412 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3011,11 +3074,11 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,152,998 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 208,164 bytes. Some of the largest inputs follow.
+contributed 209,108 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,334,522 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,335,048 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,318,666 |
 | OpenSSL crypto | 858 | 3,461,957 |

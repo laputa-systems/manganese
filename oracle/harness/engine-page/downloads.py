@@ -8,7 +8,10 @@ import subprocess
 import sys
 import tempfile
 
-from journey import application, capture, click, connected, expect_paths, prepare_loopback, renderer_pool, tab_request, text, unpacked
+from journey import (
+    Native, Window, application, capture, click, connected, expect_paths, prepare_loopback,
+    renderer_pool, tab_request, text, unpacked,
+)
 
 
 DIRECTORY = Path('/home/browser/Downloads')
@@ -110,7 +113,7 @@ async function retired() {
 """
 
 
-def extension(browser: Path | capture.Cdp, *, onefile: Path | None) -> None:
+def extension(browser: Native | capture.Cdp, *, onefile: Path | None) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Receipts', 'version': '1',
         'options_page': 'options.html' if onefile else 'helper.html', 'permissions': ['offscreen', 'downloads'],
@@ -183,7 +186,7 @@ chrome.runtime.onMessage.addListener(({key}, sender, reply) => {
             (root / 'helper.html').write_text('<!doctype html><script type="module" src="helper.js"></script>')
             (root / 'helper.js').write_text(script)
         with unpacked(browser, root) as client, capture.visit(client, url) as page:
-            if isinstance(browser, Path):
+            if isinstance(browser, Native):
                 client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'eventsEnabled': True, 'downloadPath': str(DIRECTORY)})
             ids = set()
             files = {}
@@ -195,7 +198,7 @@ chrome.runtime.onMessage.addListener(({key}, sender, reply) => {
                 if type(serial) is not int or serial <= 0 or serial in ids or not address.startswith('blob:chrome-extension://'):
                     raise ValueError(result)
                 ids.add(serial)
-                if isinstance(browser, Path):
+                if isinstance(browser, Native):
                     begin = client.wait_event('Browser.downloadWillBegin', timeout=5)
                     if begin['url'] != address or begin['suggestedFilename'] != 'order.html':
                         raise ValueError(begin)
@@ -217,7 +220,7 @@ chrome.runtime.onMessage.addListener(({key}, sender, reply) => {
                 if {path.name: path.read_bytes() for path in DIRECTORY.iterdir()} != files:
                     raise ValueError(f'wrong published archive for {key}')
             revoked = tab_request(client, page, 'revoked')
-            if isinstance(browser, Path):
+            if isinstance(browser, Native):
                 if revoked != 'Error: Download refused':
                     raise ValueError(f'unexpected revoked blob result: {revoked!r}')
                 client.send('Browser.setDownloadBehavior', {'behavior': 'deny', 'eventsEnabled': True})
@@ -257,9 +260,12 @@ def main() -> None:
     mode.add_argument('--onefile', type=Path, help='use the installed suite offscreen helper from this directory')
     mode.add_argument('--extension', action='store_true', help='archive two blobs from an offscreen extension document')
     mode.add_argument('--sdk', type=Path, help='run the XSH file journey with this client image directory')
+    parser.add_argument('--tinyland', type=Path, help='run the download workflow in a Tinyland window')
     renderer_pool.add_limits(parser)
     parser.add_argument('--private-home', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.tinyland and (not args.browser or args.limits is not renderer_pool.Limits.DELEGATED):
+        parser.error('--tinyland requires --browser and --limits delegated')
     if not args.private_home:
         prepare_loopback()
         home = str(Path.home())
@@ -270,13 +276,15 @@ def main() -> None:
         return
     if not DIRECTORY.parent.parent.is_mount() or list(DIRECTORY.iterdir()):
         raise ValueError('expected a private empty download directory')
+    browser = args.browser or args.hydrogen
+    native = Window(browser.resolve(strict=True), args.tinyland.resolve(strict=True)) if args.tinyland else browser
     if args.sdk:
         from uploads import sdk_files
-        sdk_files(args.hydrogen or args.browser, bool(args.hydrogen), args.sdk.resolve(strict=True), DIRECTORY)
+        sdk_files(native, bool(args.hydrogen), args.sdk.resolve(strict=True), DIRECTORY)
         return
     if args.capture:
         from onefile import exercise as save_page
-        action = partial(save_page, suite=args.capture, directory=DIRECTORY, helper=ONEFILE)
+        action = partial(save_page, suite=args.capture, directory=DIRECTORY, helper=ONEFILE, tools=args.tinyland)
     elif args.extension or args.onefile:
         action = partial(extension, onefile=args.onefile)
     else:
@@ -292,9 +300,9 @@ def main() -> None:
                 }))
             capture.replay(args.hydrogen, Path(profile), '', ['blob'], lambda client, _: action(client))
     elif action is not exercise:
-        action(args.browser)
+        action(browser if args.capture else native)
     else:
-        with connected(args.browser) as client:
+        with connected(native) as client:
             exercise(client)
 
 

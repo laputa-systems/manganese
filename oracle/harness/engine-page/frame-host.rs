@@ -10,6 +10,7 @@ use devtools_endpoint::endpoint::EventPublisher;
 use web_protocol::{FrameAction, FrameEvent, FrameMessage, FrameViewport, MouseInput, WheelInput};
 
 use super::{Page, PageIdentity, PageRequest, Tab};
+use crate::browser::ChildSurface;
 use crate::network::{Load, remote_frame};
 
 const MAX_PENDING: usize = 16;
@@ -25,22 +26,25 @@ pub(super) enum Child {
         pending: Vec<FrameMessage>,
     },
     Active { page: Box<Page>, address: String, viewport: FrameViewport },
-    Refused,
+    Refused(FrameViewport),
     Removed,
 }
 
 impl Child {
-    pub(super) fn surface(&mut self) -> Option<(&mut Page, FrameViewport)> {
+    pub(super) fn surface(&mut self) -> Option<ChildSurface<'_>> {
         match self {
-            Self::Active { page, viewport, .. } => Some((page, *viewport)),
-            _ => None,
+            Self::Active { page, viewport, .. } => Some(ChildSurface::Ready(page, *viewport)),
+            Self::Loading { viewport, .. } | Self::Refused(viewport) => Some(ChildSurface::Empty(*viewport)),
+            Self::Vacant | Self::Removed => None,
         }
     }
 
-    fn input_target(&mut self, x: u32, y: u32) -> io::Result<(&mut Page, FrameViewport)> {
-        let (page, viewport) = self.surface().ok_or(io::ErrorKind::NotConnected)?;
-        if !viewport.contains(x, y) { return Err(invalid()); }
-        Ok((page, viewport))
+    fn input_target(&mut self, x: u32, y: u32) -> io::Result<Option<(&mut Page, FrameViewport)>> {
+        match self.surface() {
+            Some(ChildSurface::Ready(page, view)) if view.contains(x, y) => Ok(Some((page, view))),
+            Some(ChildSurface::Empty(view)) if view.contains(x, y) => Ok(None),
+            _ => Err(invalid()),
+        }
     }
 
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Load>> {
@@ -55,8 +59,8 @@ fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
 
 impl Tab {
     pub(super) fn dispatch_mouse(&mut self, input: MouseInput) -> io::Result<()> {
-        if let Some((x, y)) = self.page.mouse(self.width, self.height, input)? {
-            let (child, view) = self.child.input_target(x, y)?;
+        if let Some((x, y)) = self.page.mouse(self.width, self.height, input)?
+            && let Some((child, view)) = self.child.input_target(x, y)? {
             let event = MouseInput::new(x.into(), y.into(), input.action()).map_err(|_| invalid())?;
             if child.mouse(view.width(), view.height(), event)?.is_some() { return Err(invalid()); }
         }
@@ -64,8 +68,8 @@ impl Tab {
     }
 
     pub(super) fn dispatch_wheel(&mut self, input: WheelInput) -> io::Result<()> {
-        if let Some((x, y)) = self.page.wheel(self.width, self.height, input)? {
-            let (child, view) = self.child.input_target(x, y)?;
+        if let Some((x, y)) = self.page.wheel(self.width, self.height, input)?
+            && let Some((child, view)) = self.child.input_target(x, y)? {
             let event = WheelInput::new(x.into(), y.into(), input.delta_x(), input.delta_y()).map_err(|_| invalid())?;
             if child.wheel(view.width(), view.height(), event)?.is_some() { return Err(invalid()); }
         }
@@ -85,9 +89,10 @@ impl Tab {
     }
 
     pub(super) fn commit_child(&mut self, events: &EventPublisher, result: io::Result<Load>) -> io::Result<()> {
-        let Child::Loading { viewport, pending, .. } = std::mem::replace(&mut self.child, Child::Refused) else {
+        let Child::Loading { viewport, pending, .. } = std::mem::take(&mut self.child) else {
             return Err(invalid());
         };
+        self.child = Child::Refused(viewport);
         let document = result?;
         self.sync_identity(events, None)?;
         let identity = PageIdentity::resolve(self.agent.as_deref()).map_err(io::Error::other)?;
@@ -106,8 +111,8 @@ impl Tab {
             (Child::Vacant, FrameAction::Open { address, viewport }) => self.load_child(events, address, viewport)?,
             (Child::Active { page, .. }, FrameAction::Post(message)) => page.frame_event(FrameEvent::Post(message))?,
             (Child::Loading { pending, .. }, FrameAction::Post(message)) if pending.len() < MAX_PENDING => pending.push(message),
-            (Child::Refused, FrameAction::Post(_)) => {}
-            (Child::Loading { .. } | Child::Active { .. } | Child::Refused, FrameAction::Remove) => self.child = Child::Removed,
+            (Child::Refused(_), FrameAction::Post(_)) => {}
+            (Child::Loading { .. } | Child::Active { .. } | Child::Refused(_), FrameAction::Remove) => self.child = Child::Removed,
             _ => return Err(invalid()),
         }
         Ok(())

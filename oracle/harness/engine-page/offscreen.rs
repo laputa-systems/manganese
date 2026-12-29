@@ -23,7 +23,6 @@ struct Hidden {
     mailbox: background::Mailbox,
     window: Rc<background::ClientWindow>,
     inbox: smol::channel::Receiver<background::ClientPost>,
-    replies: Option<background::ClientReplies>,
     context: String,
     _lifetime: smol::channel::Sender<()>,
 }
@@ -80,7 +79,7 @@ impl Documents {
                 let (mut page, _) = Page::load(&url, "/".into(), &html, Some((target, navigator, &settings)),
                     &[(None, runtime.clone())]).ok()?;
                 page.committed();
-                let mut hidden = Hidden { page, mailbox, window, inbox, replies: None, context, _lifetime: lifetime };
+                let mut hidden = Hidden { page, mailbox, window, inbox, context, _lifetime: lifetime };
                 hidden.drain().ok()?;
                 self.live.insert(id.to_owned(), hidden);
                 Some("null".into())
@@ -90,6 +89,7 @@ impl Documents {
 
     pub(super) fn pump(&mut self) {
         self.live.retain(|_, document| {
+            if document.window.retired() { return false; }
             if let Err(error) = document.pump() {
                 eprintln!("manganese: offscreen document stopped: {error}");
                 return false;
@@ -103,7 +103,7 @@ impl Hidden {
     fn pump(&mut self) -> io::Result<()> {
         // The browser checkpoint drives this bounded mailbox even without tab input.
         if let Ok(post) = self.inbox.try_recv() {
-            self.replies = Some(post.dispatch(&mut self.page)?);
+            post.dispatch(&mut self.page)?;
         } else if let Poll::Ready(reply) = self.mailbox.poll(&mut Context::from_waker(Waker::noop())) {
             self.page.extension_reply(reply)?;
         } else if !self.page.wake.is_some_and(|at| at <= Instant::now()) {
@@ -119,7 +119,7 @@ impl Hidden {
                 Some(PageRequest::Extension(message)) => self.mailbox.submit(message, None)?,
                 Some(PageRequest::Worker {
                     serial: std::num::NonZeroU64::MIN, action: web_protocol::WorkerAction::Message(message),
-                }) => self.replies.as_ref().ok_or(io::ErrorKind::PermissionDenied)?.reply(&self.window, message)?,
+                }) => self.window.reply(message)?,
                 Some(_) => return Err(io::ErrorKind::PermissionDenied.into()),
             }
         }

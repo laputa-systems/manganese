@@ -147,6 +147,34 @@ async fn get(
         .inspect_err(|error| observation.failed(error))
 }
 
+pub(super) async fn extension_png(
+    events: &EventPublisher, extension: &str, reference: &str, deadline: Instant,
+) -> io::Result<(url_parser::Origin, Vec<u8>)> {
+    let url = url_parser::Url::parse(reference).map_err(|_| invalid())?;
+    let parsed = policy(&url, None)?;
+    let origin = url.origin();
+    let revoked = || !events.granted_origin(extension, &origin);
+    if url.as_str() != reference || url.fragment().is_some() || revoked() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // A resource read from the extension origin has no document credentials.
+    // Keep this transfer out of every tab's cookie jar, cache and connection pool.
+    let request = super::Request {
+        kind: super::Kind::Xhr, url: reference.to_owned(), referer: String::new(), cookie: String::new(),
+        post: None, origin_on_get: false, cache_load: super::CacheLoad::BypassCache,
+        agent: PageIdentity::resolve(None).map_err(io::Error::other)?.headers,
+        validators: super::cache::Validators::default(),
+    };
+    let slot = super::connection::Slot::default();
+    let (response, _) = slot.exchange(&parsed, &request, deadline, &revoked).await?;
+    super::checkpoint(deadline, &revoked)?;
+    if response.head.response_code() != 200 || response.body.len() > super::Kind::Image.limit() {
+        return Err(invalid());
+    }
+    super::delivery(&response.head, super::Kind::Image)?;
+    Ok((origin, response.body))
+}
+
 struct Pending {
     serial: NonZeroU64,
     transfer: Pin<Box<dyn Future<Output = io::Result<super::Load>>>>,

@@ -1,0 +1,46 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -545,4 +545,11 @@
+     }
+
++    pub(crate) fn granted_origin(&self, extension: &str, origin: &url_parser::Origin) -> bool {
++        self.extensions.iter().any(|info| info.enabled && info.id == extension)
++            && self.targets.iter().any(|page| {
++                page.active_grants.contains(extension) && web_origin(&page.url).as_ref() == Some(origin)
++            })
++    }
++
+     pub(crate) fn script_target(&self, extension: &str, tab: std::num::NonZeroU32) -> Option<&Target> {
+         if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
+@@ -1000,6 +1007,13 @@
+         let tab = page.tab_id.as_deref().unwrap();
+         let number = page.extension_tab().unwrap().unwrap();
++        let origin = web_origin("https://a.test/tile.png").unwrap();
+         assert!(registry.script_target("orders", number).is_none());
++        assert!(!registry.granted_origin("orders", &origin));
+         assert_eq!(registry.trigger_action("orders", tab), Ok(()));
++        assert!(registry.granted_origin("orders", &origin));
++        assert!(!registry.granted_origin("notes", &origin));
++        for address in ["http://a.test/", "https://a.test:8443/", "https://a.test.other/"] {
++            assert!(!registry.granted_origin("orders", &web_origin(address).unwrap()));
++        }
+         let popup = registry.popup(&page.id).unwrap().closed();
+         assert_eq!(registry.script_target("orders", number).unwrap().id, page.id);
+@@ -1017,4 +1031,5 @@
+             registry.commit_navigation(&page.id, &lifetime, NavigationKind::New, url, url, None).unwrap();
+             assert_eq!(registry.script_target("orders", number).is_some(), granted);
++            assert_eq!(registry.granted_origin("orders", &origin), granted);
+             assert_eq!(list(&registry, "orders").contains(url), granted);
+             let details = registry.lookup_tab("orders", number).unwrap();
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -681,4 +681,9 @@
+     }
+
++    /// Only a live activeTab grant for the exact origin covers an extension fetch.
++    pub fn granted_origin(&self, extension: &str, origin: &url_parser::Origin) -> bool {
++        self.0.upgrade().is_some_and(|handler| handler.registry().granted_origin(extension, origin))
++    }
++
+     /// Resolve the activeTab grant to the live target that received it.
+     /// The browser host checks the calling package's scripting permission.

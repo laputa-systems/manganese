@@ -8,7 +8,7 @@ import tempfile
 import time
 import zipfile
 
-from journey import application, capture, open_popup, text, unpacked
+from journey import application, capture, installed_session, open_popup, presented_png, require_incomplete, screenshot_png, text, wait_color
 from right_click import package, wait_for
 from settings import IDENTITY, press
 
@@ -43,12 +43,16 @@ def validate(file: Path, url: str, png: bytes) -> None:
     print(f'Onefile saved {len(data)} bytes, embedded loader, page text, metadata and the exact PNG', flush=True)
 
 
-def exercise(browser: Path | capture.Cdp, *, suite: Path, directory: Path, helper: dict[str, str]) -> None:
+def exercise(
+    browser: Path | capture.Cdp, *, suite: Path, directory: Path, helper: dict[str, str], tools: Path | None,
+) -> None:
     for png in (PIXEL, INSTALLED_PNG):
-        save(browser, suite, directory, helper, png)
+        save(browser, suite, directory, helper, png, tools)
 
 
-def save(browser: Path | capture.Cdp, suite: Path, directory: Path, helper: dict[str, str], png: bytes) -> None:
+def save(
+    browser: Path | capture.Cdp, suite: Path, directory: Path, helper: dict[str, str], png: bytes, tools: Path | None,
+) -> None:
     assets = {'/menu': ('text/html; charset=utf-8', PAGE.encode()), '/image.png': ('image/png', png)}
     with tempfile.TemporaryDirectory() as tmp, application('', assets=assets) as (url, requests, _, _):
         root = Path(tmp).resolve() / 'suite'
@@ -59,7 +63,7 @@ def save(browser: Path | capture.Cdp, suite: Path, directory: Path, helper: dict
         }).items():
             if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
                 raise ValueError(f'expected suite asset {name} at extensions 7e3cbdc')
-        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+        with installed_session(browser, root, tools) as (client, desktop), capture.visit(client, url) as page:
             if isinstance(browser, Path):
                 client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'eventsEnabled': True, 'downloadPath': str(directory)})
             wait_for(client, page, "document.title + '/' + document.images[0]?.complete", 'Installed capture/true')
@@ -67,11 +71,17 @@ def save(browser: Path | capture.Cdp, suite: Path, directory: Path, helper: dict
                 wait_for(client, page, "document.title + '/' + document.images[0]?.naturalWidth", 'Installed capture/1')
             else:
                 print('installed fixture image width', text(client, page, 'String(document.images[0].naturalWidth)'), flush=True)
+            if png == INSTALLED_PNG and isinstance(browser, Path):
+                require_incomplete(client, page)
+            elif desktop is not None:
+                presented_png(desktop[1], screenshot_png(client, page))
             _, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
             wait_for(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''", 'Not active')
             if text(client, popup, "String(document.querySelector('[data-onefile-save]').disabled)") != 'false':
                 raise ValueError('Onefile is disabled')
-            press(client, popup, 'onefile-save', None)
+            if desktop is not None:
+                presented_png(desktop[1], screenshot_png(client, popup))
+            press(client, popup, 'onefile-save', desktop)
             if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
                 raise ValueError('wrong popup detached')
             deadline = time.monotonic() + 20
@@ -79,7 +89,15 @@ def save(browser: Path | capture.Cdp, suite: Path, directory: Path, helper: dict
                 output = list(directory.iterdir())
                 if len(output) == 1 and output[0].name.endswith('.html'):
                     validate(output[0], url, png)
+                    if desktop is not None:
+                        text(client, page, "document.documentElement.style.background = '#46725e'")
+                        wait_color(desktop[1], bytes.fromhex('46725eff'))
+                    if png == INSTALLED_PNG and isinstance(browser, Path):
+                        require_incomplete(client, page)
                     output[0].unlink()
                     return
                 time.sleep(.05)
-            raise ValueError(f'no archive, files {[p.name for p in directory.iterdir()]}, requests {requests!r}')
+            paths = []
+            while not requests.empty():
+                paths.append(requests.get_nowait()[0])
+            raise ValueError(f'no archive, files {[p.name for p in directory.iterdir()]}, requests {paths!r}')

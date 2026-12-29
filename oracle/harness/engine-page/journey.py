@@ -83,6 +83,7 @@ class Case(StrEnum):
     EXTENSION_EXTERNAL = 'extension-external'
     EXTENSION_RULES = 'extension-rules'
     EXTENSION_OFFSCREEN = 'extension-offscreen'
+    EXTENSION_ASSETS = 'extension-assets'
     EXTENSION_HEADERS = 'extension-headers'
     EXTENSION_CALLBACK = 'extension-callback'
     EXTENSION_MANAGER = 'extension-manager'
@@ -275,6 +276,9 @@ def application(
                 self.wfile.write(value)
                 return
             if assets is not None and self.path in assets:
+                if self.path == '/delayed-frame' and not release.wait(timeout=15):
+                    self.send_error(504)
+                    return
                 content, body = assets[self.path]
             elif self.path == '/menu':
                 content, body = 'text/html', MENU
@@ -1479,6 +1483,8 @@ def promises(client: capture.Cdp) -> None:
             ("Promise.resolve(23)", 23),
             ("(async () => {await 0; return 'after'})()", 'after'),
             ("Promise.resolve({count:3,name:'tea'})", {'count': 3, 'name': 'tea'}),
+            ("Promise.resolve({orders:[{tea:[1,null], '':{}},[]], settled:true})",
+             {'orders': [{'tea': [1, None], '': {}}, []], 'settled': True}),
             ("new Promise(done => setTimeout(() => done(7), 50))", 7),
             ("""new Promise((resolve, reject) => {
                 let req = new XMLHttpRequest();
@@ -1924,7 +1930,10 @@ def loupe_reader(client: capture.Cdp, source: Path) -> None:
             print('Loupe fetched JS and Wasm, matched all extractors, metadata, article HTML and Markdown')
 
 
-def todo_applications(client: capture.Cdp, source: Path, desktop: tuple[Path, Path] | None = None) -> None:
+def todo_applications(
+    client: capture.Cdp, source: Path, desktop: tuple[Path, Path] | None = None,
+) -> dict[str, tuple[str, str, str]]:
+    frames = {}
     runtime = desktop[0] if desktop else None
     with tempfile.TemporaryDirectory() as directory:
         tree = Path(directory)
@@ -2005,10 +2014,20 @@ def todo_applications(client: capture.Cdp, source: Path, desktop: tuple[Path, Pa
                     wait_for(TodoState.EMPTY)
                     if text(client, page, 'String(window.trustedClear)') != 'true':
                         raise ValueError(f'{name} cleared without a trusted click')
+                    frames[name] = (before, pending, complete)
                     print(name, 'submitted, toggled and cleared', before, pending, complete, flush=True)
+    return frames
 
 
-def orders(browser: Path) -> None:
+class Window(NamedTuple):
+    binary: Path
+    tools: Path
+
+
+Native = Path | Window
+
+
+def orders(browser: Native) -> None:
     expected = 'Jasmine tea · $3 · 16:30'
     probe = "document.getElementById('summary').textContent"
     paths = {'/api/promotions', '/api/items/tea', '/api/prices?currency=USD', '/api/availability/tea'}
@@ -2334,7 +2353,7 @@ def child_network(client: capture.Cdp) -> None:
         print('parent and both child documents retained distinct frames, loaders and bodies')
 
 
-def child_budget(client: capture.Cdp) -> None:
+def child_budget(client: capture.Cdp, desktop: tuple[Path, Path] | None = None) -> None:
     with editing(client) as page:
         text(client, page, """
             window.position = 'position:absolute;left:0;top:0;border:0;';
@@ -2377,11 +2396,29 @@ def child_budget(client: capture.Cdp) -> None:
         text(client, page, f"tiles.at(-1).contentWindow.name = '{label}'; 'restored'")
         if client.send('Page.getFrameTree', session=page)['frameTree'] != tree:
             raise ValueError('frame identity changed after a refused name')
+        if desktop:
+            presented_png(desktop[1], screenshot_png(client, page))
+            text(client, page, "window.hits = 0; document.onclick = () => hits++; 'watch'")
         text(client, page, "tiles[0].style.width = '257px'; 'excess pixels'")
+        if desktop:
+            runtime, output = desktop
+            wait_color(output, bytes.fromhex('edf1f5ff'))
+            peer_click(runtime, 500, 300)
         require_incomplete(client, page)
         text(client, page, "tiles[0].style.width = '256px'; 'restored'")
         if screenshot(client, page) != reference:
             raise ValueError('child surfaces failed to recover after pixel overflow')
+        if desktop:
+            presented_png(output, screenshot_png(client, page))
+            if text(client, page, 'String(hits)') != '0':
+                raise ValueError('unavailable page received a click')
+            peer_click(runtime, 500, 300)
+            end = time.monotonic() + 4
+            while text(client, page, 'String(hits)') != '1':
+                if time.monotonic() >= end:
+                    raise ValueError('visible page did not receive the click')
+                time.sleep(.025)
+            print('Tinyland refused excess frame pixels, suppressed input and recovered', flush=True)
         text(client, page, """
             for (const frame of tiles) {
                 frame.style.width = frame.style.height = '1px';
@@ -2534,7 +2571,45 @@ def remote_input(client: capture.Cdp) -> None:
         print('trusted remote click and wheel, clipped and covered hits, frame removal', flush=True)
 
 
+def pending_frame(client: capture.Cdp, desktop: tuple[Path, Path] | None = None) -> None:
+    tile = b"""<!doctype html><body style="margin:0;background:#8020dc">
+        <script>parent.postMessage('ready','*')</script>"""
+    with application('', assets={'/delayed-frame': ('text/html', tile)}) as (remote, child, release, _):
+        origin = remote.removesuffix('/menu').replace('127.0.0.1', 'localhost')
+        page_html = b"""<!doctype html><link rel=icon href=data:,><body style="margin:0;background:#298441">
+            <script>const loaded = new Promise(resolve => onmessage = e => {
+                if (e.source === frames[0]) resolve(e.data)
+            });</script>"""
+        with application('', assets={'/hold': ('text/html', page_html)}) as (app, requests, _, _), \
+                capture.visit(client, app.removesuffix('/menu') + '/hold') as page:
+            if desktop:
+                wait_color(desktop[1], bytes.fromhex('298441ff'))
+            text(client, page, f"""
+                const tile = document.createElement('iframe');
+                tile.src = '{origin}/delayed-frame';
+                tile.style = 'position:absolute;left:240px;top:370px;width:100px;height:50px;border:none';
+                document.body.appendChild(tile); 'added'
+            """)
+            expect_paths(child, '/delayed-frame')
+            try:
+                if desktop:
+                    wait_color(desktop[1], bytes.fromhex('ffffffff'))
+                    peer_click(desktop[0], 256, 384)
+                require_incomplete(client, page)
+            finally:
+                release.set()
+            if client.evaluate(page, 'loaded', timeout=6) != 'ready':
+                raise ValueError('remote frame did not finish')
+            image = screenshot_png(client, page)
+            if desktop:
+                wait_color(desktop[1], bytes.fromhex('8020dcff'))
+                presented_png(desktop[1], image)
+            expect_paths(requests, '/hold')
+            print('remote frame reserved its box, refused early capture and committed', flush=True)
+
+
 def remote_paint(client: capture.Cdp) -> None:
+    pending_frame(client)
     tile = """<style>
         body { margin:0 }
         .tile { position:relative;width:120px;height:64px;background:#2040c0 }
@@ -4241,17 +4316,30 @@ def profile(client: capture.Cdp) -> None:
 
 
 @contextmanager
+def native_process(
+    browser: Native, *options: str, environment: dict[str, str] | None = None,
+) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
+    if isinstance(browser, Window):
+        with window_process(browser.binary, browser.tools, *options, environment=environment) as (process, fd, _, _):
+            yield process, fd
+    else:
+        with browser_process([browser, '--headless', *options, 'about:blank'], environment) as child:
+            yield child
+
+
+def native_endpoint(browser: Native, process: subprocess.Popen[bytes], fd: int) -> str:
+    return desktop_endpoint(process, fd) if isinstance(browser, Window) else local.endpoint(process, fd)
+
+
+@contextmanager
 def running(
-    browser: Path, profile: Path | None = None, *, extensions: tuple[Path, ...] = (),
+    browser: Native, profile: Path | None = None, *, extensions: tuple[Path, ...] = (),
 ) -> Iterator[tuple[subprocess.Popen[bytes], capture.Cdp]]:
     options = [] if profile is None else [f'--user-data-dir={profile}']
     if extensions:
         options.append('--load-extension=' + ','.join(map(str, extensions)))
-    command: list[str | Path] = [
-        browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', *options, 'about:blank',
-    ]
-    with browser_process(command) as (process, fd):
-        client = capture.Cdp(local.endpoint(process, fd))
+    with native_process(browser, '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', *options) as (process, fd):
+        client = capture.Cdp(native_endpoint(browser, process, fd))
         try:
             yield process, client
         finally:
@@ -4285,7 +4373,7 @@ def browser_process(
 
 
 @contextmanager
-def connected(browser: Path, profile: Path | None = None, *, extensions: tuple[Path, ...] = ()) -> Iterator[capture.Cdp]:
+def connected(browser: Native, profile: Path | None = None, *, extensions: tuple[Path, ...] = ()) -> Iterator[capture.Cdp]:
     with running(browser, profile, extensions=extensions) as (process, client):
         yield client
         client.send('Browser.close')
@@ -4295,6 +4383,7 @@ def connected(browser: Path, profile: Path | None = None, *, extensions: tuple[P
 
 
 CONTROL_CASES = {
+    Case.PROMISES: promises,
     Case.TAB_TARGETS: tab_targets,
     Case.ISOLATED_WORLD: isolated_world,
     Case.EXTENSION_OPTIONS: lambda client: extension_options(client),
@@ -4306,6 +4395,7 @@ CONTROL_CASES = {
     Case.EXTENSION_EXTERNAL: lambda client: extension_external(client),
     Case.EXTENSION_RULES: lambda client: extension_rules(client),
     Case.EXTENSION_OFFSCREEN: lambda client: extension_offscreen(client),
+    Case.EXTENSION_ASSETS: lambda client: extension_assets(client),
     Case.EXTENSION_HEADERS: lambda client: extension_headers(client),
     Case.EXTENSION_CALLBACK: lambda client: extension_callback(client),
     Case.EXTENSION_MANAGER: lambda client: extension_manager(client),
@@ -4363,6 +4453,8 @@ A second Ctrl-C forces exit. Restart from the beginning.
                         help='Manganese executable or direct host launcher')
     target.add_argument('--hydrogen', type=Path, action='append', metavar='FILE',
                         help='verified Hydrogen r2 launcher for ' + ', '.join(CONTROL_CASES))
+    parser.add_argument('--window', type=Path, metavar='TOOLS',
+                        help='run named cases, TodoMVC or Loupe in a Tinyland window')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--loupe', type=Path, metavar='DIR', help='exercise the generated Loupe reader and Wasm module')
     mode.add_argument('--todos', type=Path, metavar='DIR', help='exercise the pinned TinySpeedo applications in the live DOM')
@@ -4401,6 +4493,9 @@ A second Ctrl-C forces exit. Restart from the beginning.
     selected = args.browser or args.hydrogen
     if len(selected) != 1:
         parser.error('supply one browser executable')
+    if args.window and (args.hydrogen or args.tinyland or args.limits is not renderer_pool.Limits.DELEGATED
+                        or any(value for key, value in vars(args).items() if key.startswith('background_'))):
+        parser.error('--window requires a native --browser and --limits delegated with a case, --all-cases, --todos or --loupe')
     if args.all_cases and (args.hydrogen or args.limits is not renderer_pool.Limits.DELEGATED):
         parser.error('--all-cases requires --browser and --limits delegated')
     if args.tinyland and (args.hydrogen or args.limits is not renderer_pool.Limits.DELEGATED):
@@ -4440,11 +4535,12 @@ A second Ctrl-C forces exit. Restart from the beginning.
             journey = CONTROL_CASES[args.case]
             capture.replay(browser, Path(profile), '', [args.case.value], lambda client, _: journey(client))
         return
+    native: Native = Window(browser, args.window.resolve(strict=True)) if args.window else browser
     if args.all_cases:
         for case in Case:
             print('running', case.value, flush=True)
             with renderer_pool.delegated():
-                run(browser, case)
+                run(native, case)
         print('passed', len(Case), 'browser cases', flush=True)
         return
     with renderer_pool.budget(args.limits):
@@ -4484,13 +4580,13 @@ A second Ctrl-C forces exit. Restart from the beginning.
         if args.tinyland:
             desktop(browser, args.tinyland[0].resolve(strict=True), args.tinyland[1])
         elif args.loupe:
-            with connected(browser) as client:
+            with connected(native) as client:
                 loupe_reader(client, args.loupe)
         elif args.todos:
-            with connected(browser) as client:
+            with connected(native) as client:
                 todo_applications(client, args.todos)
         else:
-            run(browser, args.case)
+            run(native, args.case)
 
 
 def peer_command(runtime: Path, command: bytes) -> None:
@@ -4589,12 +4685,12 @@ def desktop_endpoint(process: subprocess.Popen[bytes], fd: int) -> str:
 
 @contextmanager
 def window_process(
-    browser: Path, tools: Path, *options: str,
+    browser: Path, tools: Path, *options: str, environment: dict[str, str] | None = None,
 ) -> Iterator[tuple[subprocess.Popen[bytes], int, Path, Path]]:
     with tempfile.TemporaryDirectory(dir=Path.home() / '.s') as name, tempfile.TemporaryDirectory() as directory:
         runtime, output = Path(name), Path(directory)
         xkb = os.environ.get('TINYLAND_XKB_ROOT', '/usr/share/X11/xkb')
-        environment = {**os.environ, 'XDG_RUNTIME_DIR': name, 'XKB_CONFIG_ROOT': xkb,
+        environment = {**(os.environ if environment is None else environment), 'XDG_RUNTIME_DIR': name, 'XKB_CONFIG_ROOT': xkb,
                        'TINYLAND_XKB_ROOT': xkb, 'MANGANESE_PEER_DESKTOP': '1'}
         command = [tools / 'remote-host', output, tools / 'tinyland', '--remote', '--width', '800', '--height', '600',
                    '--socket', 'wayland-test', '--', browser, '--wayland', *options, 'about:blank']
@@ -4916,7 +5012,14 @@ def desktop(browser: Path, tools: Path, source: Path) -> None:
         print('Tinyland closed ten active pages during repaint', flush=True)
         desktop_tabs(client, runtime, output)
         desktop_address(client, runtime, output)
-        todo_applications(client, source, (runtime, output))
+        pending_frame(client, (runtime, output))
+        child_budget(client, (runtime, output))
+        displayed = todo_applications(client, source, (runtime, output))
+    with connected(browser) as client:
+        headless = todo_applications(client, source)
+    if displayed != headless:
+        raise ValueError(f'TodoMVC frame mismatch: Tinyland {displayed!r}, headless {headless!r}')
+    print('Tinyland and headless TodoMVC frames matched', len(displayed) * 3, flush=True)
 
 
 # Public extension ID input from extensions 7e3cbdc, extension-suite/src/manifest.ts.
@@ -4948,7 +5051,7 @@ def check_extensions(client: capture.Cdp, expected: dict[Path, str]) -> None:
         raise ValueError(f'wrong unpacked extension inventory: {observed!r}')
 
 
-def extension_options(browser: Path | capture.Cdp) -> None:
+def extension_options(browser: Native | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Tea orders', 'version': '1', 'options_page': 'options.html',
         'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['link.js'], 'run_at': 'document_start'}],
@@ -4995,7 +5098,7 @@ def extension_options(browser: Path | capture.Cdp) -> None:
             print('extension options URL and origin, script policy, local stylesheet, runtime and trusted input', flush=True)
 
 
-def extension_popup(browser: Path | capture.Cdp) -> None:
+def extension_popup(browser: Native | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Tea picker', 'version': '1',
         'action': {'default_title': 'Choose', 'default_popup': 'popup.html'},
@@ -5070,7 +5173,7 @@ def extension_popup(browser: Path | capture.Cdp) -> None:
                 raise ValueError('new tab was not selected')
             second, shell = trigger(owner['targetId'])
             child = client.send('Target.attachToTarget', {'targetId': second['targetId'], 'flatten': True})['sessionId']
-            if isinstance(browser, Path):
+            if isinstance(browser, Native):
                 try:
                     client.send('Extensions.triggerAction', {'id': identity, 'targetId': owner['targetId']})
                 except CdpError as error:
@@ -5111,7 +5214,7 @@ def open_popup(client: capture.Cdp, identity: str, url: str, title: str | None =
     return target, session
 
 
-def worker_settings(browser: Path | capture.Cdp) -> None:
+def worker_settings(browser: Native | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Reading list', 'version': '1', 'options_page': 'library.html',
         'background': {'type': 'module', 'service_worker': 'bookmarks.js'},
@@ -5147,11 +5250,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             (root / 'manifest.json').write_text(json.dumps(options), encoding='utf-8')
             (root / 'library.html').write_text('<title>Reading list</title>', encoding='utf-8')
             (root / 'bookmarks.js').write_text(script, encoding='utf-8')
-        instances = connected(browser, extensions=tuple(roots)) if isinstance(browser, Path) else nullcontext(browser)
+        instances = connected(browser, extensions=tuple(roots)) if isinstance(browser, Native) else nullcontext(browser)
         with instances as client:
             for root in roots:
                 identity = extension_path_id(root)
-                if not isinstance(browser, Path):
+                if not isinstance(browser, Native):
                     installed = client.send('Extensions.loadUnpacked', {'path': str(root.resolve())})
                     if installed['id'] != identity:
                         raise ValueError('unexpected reading list installation')
@@ -5225,7 +5328,7 @@ def extension_world_limit(client: capture.Cdp, page: str, *, injected: bool) -> 
         raise ValueError('an extension and inspector shared a world or lost a named slot')
 
 
-def extension_scripting(browser: Path | capture.Cdp, *, direct: bool = False) -> None:
+def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) -> None:
     worker = """chrome.runtime.onMessage.addListener((request, sender, respond) => {
         const tabId = request.tabId ?? sender.tab?.id;
         async function apply() {
@@ -5243,6 +5346,16 @@ def extension_scripting(browser: Path | capture.Cdp, *, direct: bool = False) ->
             const [after] = await chrome.scripting.executeScript({
                 target, world: 'ISOLATED', func: suffix => [orders, document.title + suffix, chrome.runtime.id], args: ['"tea']
             });
+            const [settled] = await chrome.scripting.executeScript({
+                target, func: async () => {
+                    await new Promise(done => setTimeout(done, 20));
+                    return {count: orders, title: document.title, items: [{name: 'tea', quantity: orders}], extra: []};
+                }
+            });
+            if (settled.frameId !== 0 || settled.result.count !== after.result[0] ||
+                settled.result.title !== 'Order ' + after.result[0] || settled.result.items[0].name !== 'tea' ||
+                settled.result.items[0].quantity !== after.result[0] || settled.result.extra.length !== 0)
+                throw new Error('wrong asynchronous result');
             try {
                 await chrome.scripting.executeScript({target, files: ['missing.js']});
                 return 'missing file accepted';
@@ -5283,7 +5396,7 @@ def extension_scripting(browser: Path | capture.Cdp, *, direct: bool = False) ->
             permissions = ['activeTab', 'scripting'] if grant else ['scripting']
             (root / 'manifest.json').write_text(json.dumps({**manifest, 'permissions': permissions}), encoding='utf-8')
             with unpacked(browser, root) as client, capture.visit(client, url) as page:
-                if grant and isinstance(browser, Path):
+                if grant and isinstance(browser, Native):
                     (root / 'order.js').write_text("document.title = 'late source'", encoding='utf-8')
                 target, session = open_popup(client, identity, url, 'Started')
                 result = client.send('Runtime.evaluate', {
@@ -5295,9 +5408,9 @@ def extension_scripting(browser: Path | capture.Cdp, *, direct: bool = False) ->
                     raise ValueError(f'unexpected scripting result with {permissions}: {result!r}')
                 if text(client, page, 'orders + "/" + document.title') != ('44/Order 2' if grant else '44/Cart'):
                     raise ValueError('script changed the wrong world or failed to update the shared document')
-                if isinstance(browser, Path):
+                if isinstance(browser, Native):
                     extension_world_limit(client, page, injected=grant)
-                if grant and isinstance(browser, Path):
+                if grant and isinstance(browser, Native):
                     if text(client, page, "document.body.append(document.createElement('iframe')); String(document.querySelectorAll('iframe').length)") != '1':
                         raise ValueError('missing frame for allFrames control')
                     result = client.send('Runtime.evaluate', {
@@ -5314,7 +5427,7 @@ def extension_scripting(browser: Path | capture.Cdp, *, direct: bool = False) ->
     print('worker scripting required activeTab, reused a private global and shared only the DOM', flush=True)
 
 
-def extension_sender(browser: Path | capture.Cdp) -> None:
+def extension_sender(browser: Native | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1', 'options_page': 'options.html',
         'action': {'default_popup': 'popup.html'},
@@ -5392,7 +5505,73 @@ def tab_request(client: capture.Cdp, page: str, key: str | int = 'sender') -> ob
     return json.loads(reply)
 
 
-def extension_offscreen(browser: Path | capture.Cdp) -> None:
+def extension_assets(browser: Native | capture.Cdp) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Save image', 'version': '1',
+        'action': {'default_popup': 'popup.html'},
+        'background': {'service_worker': 'worker.js', 'type': 'module'},
+    }
+    worker = """chrome.runtime.onMessage.addListener((url, sender, respond) => {
+    async function read() {
+        const bundle = await fetch(chrome.runtime.getURL('inject/receipt/loader.js'));
+        const source = await bundle.text();
+        try {
+            const image = await fetch(url, {credentials:'omit', signal:AbortSignal.timeout(4000)});
+            const bytes = new Uint8Array(await image.arrayBuffer());
+            return [source, image.status, image.headers.get('Content-Type').split(';')[0], btoa(String.fromCharCode(...bytes))];
+        } catch (error) {
+            return [source, 'denied'];
+        }
+    }
+    read().then(respond, error => respond(String(error)));
+    return true;
+});"""
+    html = b'<!doctype html><title>Order</title><link rel=icon href=data:,>'
+    png = striped_png(indexed=True)
+    path = '/tile.png?order=1'
+    assets = {'/menu': ('text/html', html), path: ('image/png', png)}
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        identity = extension_path_id(root)
+        (root / 'worker.js').write_text(worker, encoding='utf-8')
+        (root / 'popup.html').write_text('<!doctype html><title>Save</title>', encoding='utf-8')
+        loader = root / 'inject/receipt/loader.js'
+        loader.parent.mkdir(parents=True)
+        for grant in (False, True):
+            permissions = ['activeTab', 'scripting'] if grant else ['scripting']
+            (root / 'manifest.json').write_text(json.dumps({**manifest, 'permissions': permissions}), encoding='utf-8')
+            loader.write_text('const receipt = 21;', encoding='utf-8')
+            observed: SimpleQueue[tuple[str, dict[str, str]]] = SimpleQueue()
+            with application('', assets=assets, observed=observed) as (url, requests, _, _), unpacked(browser, root) as client:
+                with capture.visit(client, url) as page:
+                    if text(client, page, "document.cookie = 'private=value'; document.cookie") != 'private=value':
+                        raise ValueError('missing cookie control')
+                    if isinstance(browser, Native):
+                        loader.write_text('throw Error("replaced")', encoding='utf-8')
+                    target, popup = open_popup(client, identity, url, 'Save')
+                    address = url.removesuffix('/menu') + path + '#part'
+                    result = client.send('Runtime.evaluate', {
+                        'expression': f'chrome.runtime.sendMessage({json.dumps(address)})',
+                        'returnByValue': True, 'awaitPromise': True,
+                    }, session=popup, timeout=10)
+                    expected = [200, 'image/png', base64.b64encode(png).decode()] if grant else ['denied']
+                    if result['result'].get('value') != ['const receipt = 21;', *expected]:
+                        raise ValueError(f'worker fetch with grant={grant} returned {result!r}')
+                    expect_paths(requests, '/menu')
+                    observed.get(timeout=5)
+                    if grant:
+                        name, headers = observed.get(timeout=5)
+                        if name != path or 'cookie' in headers:
+                            raise ValueError(f'wrong path or credentials for {name}')
+                    elif isinstance(browser, Native) and not observed.empty():
+                        raise ValueError('an ungranted request reached the server')
+                    client.send('Target.closeTarget', {'targetId': target})
+                    if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
+                        raise ValueError('wrong asset popup detached')
+    print('installed worker read a bundle and exact PNG, required activeTab and omitted page cookies', flush=True)
+
+
+def extension_offscreen(browser: Native | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
         'options_page': 'dashboard.html', 'permissions': ['offscreen'],
@@ -5477,7 +5656,7 @@ chrome.runtime.onMessage.addListener((item, sender, reply) => {
     print('offscreen document created a blob, exchanged nested messages and reopened without a tab', flush=True)
 
 
-def extension_broadcast(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_broadcast(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -5542,7 +5721,7 @@ if (runtime.onMessage.hasListener(order)) document.title = 'Ready';
     print('worker reached its packaged page, handled a nested message and rejected after close', flush=True)
 
 
-def extension_external(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_external(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -5600,7 +5779,7 @@ document.addEventListener('order', async () => {{
                     raise ValueError('runtime visible to unmatched origin')
 
 
-def extension_rules(browser: Path | capture.Cdp) -> None:
+def extension_rules(browser: Native | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1', 'options_page': 'options.html',
         'permissions': ['declarativeNetRequestWithHostAccess'], 'host_permissions': ['http://127.0.0.1/*'],
@@ -5652,7 +5831,7 @@ def extension_rules(browser: Path | capture.Cdp) -> None:
                 raise ValueError(f'rule reached a different site: {sent}')
 
 
-def extension_headers(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_headers(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -5729,7 +5908,7 @@ document.addEventListener('order', async () => {
                     raise ValueError(f'wrong server receipt for {path}')
 
 
-def extension_callback(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_callback(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -5785,7 +5964,7 @@ document.addEventListener('order', async () => {
     print('concurrent promise and callback replies, lastError cleared after the callback', flush=True)
 
 
-def extension_manager(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_manager(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -5865,7 +6044,7 @@ runtime.onMessage.addListener((key, sender, respond) => {
     print('worker opened one dashboard, selected it again and rejected unknown tab and window IDs', flush=True)
 
 
-def extension_lookup(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_lookup(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -5928,7 +6107,7 @@ chrome.runtime.onMessage.addListener((key, sender, respond) => {
     print('worker looked up active and background tabs, rejected stale IDs and filtered tab details', flush=True)
 
 
-def extension_badge(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_badge(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -6013,7 +6192,7 @@ runtime.onMessage.addListener((request, sender, respond) => {
     print('worker title, badge text and color stayed scoped to their tab, missing target rejected', flush=True)
 
 
-def extension_ports(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_ports(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -6116,7 +6295,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     print('two named ports delivered distinct replies, document teardown and worker disconnect', flush=True)
 
 
-def extension_tabs(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_tabs(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -6192,7 +6371,7 @@ chrome.runtime.onMessage.addListener((request, sender, respond) => {
     print('worker saw loading, complete and removal for the sending tab without disclosing URLs', flush=True)
 
 
-def extension_worker(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+def extension_worker(browser: Native | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
         'manifest_version': 3, 'name': 'Orders', 'version': '1',
@@ -6240,7 +6419,7 @@ chrome.runtime.onMessage.addListener((request, sender, respond) => {
             print('two isolated clients, four delayed replies from one', 'service worker' if service else 'background page', flush=True)
 
 
-def extension_action(browser: Path | capture.Cdp) -> None:
+def extension_action(browser: Native | capture.Cdp) -> None:
     menu = b'<!doctype html><title>Checkout</title><link rel=icon href=data:,>'
     source = """const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         document.querySelector('button').onclick = () => { void chrome.runtime.openOptionsPage() };
@@ -6281,7 +6460,7 @@ def extension_action(browser: Path | capture.Cdp) -> None:
     print('action queried the owning tab, filtered URL and title by activeTab, and opened the declared options page', flush=True)
 
 
-def extension_storage(browser: Path | capture.Cdp) -> None:
+def extension_storage(browser: Native | capture.Cdp) -> None:
     manifest = {'manifest_version': 3, 'name': 'Language preferences', 'version': '1', 'options_page': 'settings.html'}
     html = '<!doctype html><title>Settings</title><script type=module src="main.js"></script>'
     module = """import {read} from './chunks/read.js';
@@ -6301,9 +6480,9 @@ def extension_storage(browser: Path | capture.Cdp) -> None:
             options = manifest if root == roots[-1] else dict(manifest, permissions=['storage'])
             (root / 'manifest.json').write_text(json.dumps(options), encoding='utf-8')
             (root / 'settings.html').write_text(html if root != roots[-1] else '<title>No permission</title>', encoding='utf-8')
-        instances = connected(browser, extensions=tuple(roots)) if isinstance(browser, Path) else nullcontext(browser)
+        instances = connected(browser, extensions=tuple(roots)) if isinstance(browser, Native) else nullcontext(browser)
         with instances as client:
-            if not isinstance(browser, Path):
+            if not isinstance(browser, Native):
                 for root in roots:
                     installed = client.send('Extensions.loadUnpacked', {'path': str(root.resolve())})
                     if installed['id'] != extension_path_id(root):
@@ -6364,7 +6543,7 @@ def extension_storage(browser: Path | capture.Cdp) -> None:
             print('extension module imports, storage isolation, defaults, values and permission checked', flush=True)
 
 
-def extension_key(browser: Path | capture.Cdp) -> None:
+def extension_key(browser: Native | capture.Cdp) -> None:
     script = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start', 'js': ['start.js']}
     manifest = {'manifest_version': 3, 'name': 'Orders', 'version': '1', 'content_scripts': [script], 'key': SUITE_KEY}
     html = b"""<!doctype html><link rel=icon href=data:,><title>Order</title>
@@ -6387,7 +6566,7 @@ def extension_key(browser: Path | capture.Cdp) -> None:
             print('unpacked extension with the suite public key', identifier, flush=True)
 
 
-def extension_install(browser: Path | capture.Cdp) -> None:
+def extension_install(browser: Native | capture.Cdp) -> None:
     script = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start', 'js': ['labels.js']}
     manifest = {'manifest_version': 3, 'name': 'Order labels', 'version': '1', 'content_scripts': [script]}
     source = """document.addEventListener('labels', () => {
@@ -6403,7 +6582,7 @@ def extension_install(browser: Path | capture.Cdp) -> None:
         path = root / 'labels.js'
         path.write_text(source, encoding='utf-8')
         identifier = extension_path_id(root)
-        if isinstance(browser, Path):
+        if isinstance(browser, Native):
             with connected(browser, Path(os.path.relpath(profile))) as client:
                 check_extensions(client, {})
                 reply = client.send('Extensions.loadUnpacked', {'path': str(root)})
@@ -6421,12 +6600,12 @@ def extension_install(browser: Path | capture.Cdp) -> None:
                     pass
                 else:
                     raise ValueError('a lossy profile path activated a staged package')
-        session = connected(browser, profile) if isinstance(browser, Path) else nullcontext(browser)
+        session = connected(browser, profile) if isinstance(browser, Native) else nullcontext(browser)
         with session as client, capture.visit(client, url) as page:
             check_extensions(client, {})
             if text(client, page, 'document.title') != 'Order':
                 raise ValueError('profile content script ran before activation')
-            if isinstance(browser, Path):
+            if isinstance(browser, Native):
                 for invalid in (profile, profile / 'other', profile / 'other' / '..' / 'extension'):
                     try:
                         client.send('Extensions.loadUnpacked', {'path': str(invalid)})
@@ -6449,7 +6628,7 @@ def extension_install(browser: Path | capture.Cdp) -> None:
             print('CDP extension activation, stable inventory and one injection on the next document', flush=True)
 
 
-def extension_budget(browser: Path) -> None:
+def extension_budget(browser: Native) -> None:
     match = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start'}
     script = {**match, 'js': ['start.js']}
     manifest = {'manifest_version': 3, 'name': 'Orders', 'version': '1', 'content_scripts': [script]}
@@ -6462,7 +6641,8 @@ def extension_budget(browser: Path) -> None:
 
         def reject(name: str, raw: str, paths: str = str(first)) -> None:
             config.write_text(raw, encoding='utf-8')
-            result = subprocess.run([browser, '--headless', '--remote-debugging-port=0', f'--load-extension={paths}'],
+            binary = browser.binary if isinstance(browser, Window) else browser
+            result = subprocess.run([binary, '--headless', '--remote-debugging-port=0', f'--load-extension={paths}'],
                                     capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
             if result.returncode != 1 or b'manganese: ' not in result.stderr or b'DevTools listening' in result.stderr:
                 raise ValueError(f'expected a startup rejection for {name}, got {result.returncode}: {result.stderr[:200]!r}')
@@ -6502,9 +6682,8 @@ def extension_budget(browser: Path) -> None:
         reject('downloads without offscreen', json.dumps({**manifest, 'permissions': ['downloads']}))
         withheld = ['clipboardWrite', 'notifications', 'cookies']
         config.write_text(json.dumps({**json.loads(options), 'permissions': withheld}))
-        command = [browser, '--headless', '--remote-debugging-port=0', f'--load-extension={first}', 'about:blank']
-        with browser_process(command) as (process, fd):
-            client = capture.Cdp(local.endpoint(process, fd))
+        with native_process(browser, '--remote-debugging-port=0', f'--load-extension={first}') as (process, fd):
+            client = capture.Cdp(native_endpoint(browser, process, fd))
             try:
                 identifier = extension_path_id(first)
                 with capture.visit(client, f'chrome-extension://{identifier}/prefs.html') as page:
@@ -6566,8 +6745,8 @@ def extension_budget(browser: Path) -> None:
 
 
 @contextmanager
-def unpacked(browser: Path | capture.Cdp, root: Path) -> Iterator[capture.Cdp]:
-    if isinstance(browser, Path):
+def unpacked(browser: Native | capture.Cdp, root: Path) -> Iterator[capture.Cdp]:
+    if isinstance(browser, Native):
         with connected(browser, extensions=(root,)) as client:
             yield client
     else:
@@ -6577,7 +6756,21 @@ def unpacked(browser: Path | capture.Cdp, root: Path) -> Iterator[capture.Cdp]:
         yield browser
 
 
-def extension_runtime(browser: Path | capture.Cdp) -> None:
+@contextmanager
+def installed_session(
+    browser: Path | capture.Cdp, root: Path, tools: Path | None,
+) -> Iterator[tuple[capture.Cdp, tuple[Path, Path] | None]]:
+    if tools is None:
+        with unpacked(browser, root) as client:
+            yield client, None
+        return
+    if not isinstance(browser, Path):
+        raise ValueError('Tinyland requires the native executable')
+    with desktop_session(browser, tools.resolve(strict=True), f'--load-extension={root}') as (client, runtime, output):
+        yield client, (runtime, output)
+
+
+def extension_runtime(browser: Native | capture.Cdp) -> None:
     display = 'Notes "at noon" \u2028 tea'
     spec = {'matches': ['http://127.0.0.1/*'], 'run_at': 'document_start'}
     manifest = {
@@ -6626,7 +6819,7 @@ def extension_runtime(browser: Path | capture.Cdp) -> None:
             print('isolated extension ID, two script groups, fresh manifest copies and extension URLs', flush=True)
 
 
-def extension_labels(browser: Path | capture.Cdp) -> None:
+def extension_labels(browser: Native | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Order labels', 'version': '1.0',
         'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['label.js'], 'run_at': 'document_start'}],
@@ -6673,7 +6866,7 @@ def extension_labels(browser: Path | capture.Cdp) -> None:
             print('isolated labels before the first page script, trusted click and redirect exclusion', flush=True)
 
 
-def run(browser: Path, case: Case) -> None:
+def run(browser: Native, case: Case) -> None:
     if case is Case.EXTENSION_OPTIONS:
         extension_options(browser)
         return
@@ -6697,6 +6890,9 @@ def run(browser: Path, case: Case) -> None:
         return
     if case is Case.EXTENSION_RULES:
         extension_rules(browser)
+        return
+    if case is Case.EXTENSION_ASSETS:
+        extension_assets(browser)
         return
     if case is Case.EXTENSION_OFFSCREEN:
         extension_offscreen(browser)
@@ -6754,7 +6950,11 @@ def run(browser: Path, case: Case) -> None:
             expected, required = local.fixtures(Path(directory))
             names = sorted(expected)
             with capture.serve(Path(directory)) as origin:
-                rows = local.repeated('Manganese', local.native(browser, origin, names), local.native(browser, origin, names))
+                def read() -> dict[str, str | None]:
+                    with connected(browser) as client:
+                        return capture.read_pages(client, 'Manganese', origin, names, local.read)
+
+                rows = local.repeated('Manganese', read(), read())
             local.report(expected, required, {'manganese': rows})
         return
     with connected(browser) as client:

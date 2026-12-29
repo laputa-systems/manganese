@@ -64,9 +64,22 @@ unsafe extern "C" {
     unsafe fn lb_capture(page: *mut c_void, width: u32, height: u32, output: *mut u8,
         capacity: usize, written: &mut usize) -> c_int;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_present(page: *mut c_void, width: u32, height: u32, layer: *mut Placement,
+        output: *mut u8, capacity: usize) -> c_int;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_render_layer(page: *mut c_void, width: u32, height: u32, whole: bool,
         layer: &mut Placement, output: *mut u8, capacity: usize) -> c_int;
     unsafe fn lb_close(page: *mut c_void);
+}
+
+#[cfg(feature = "pixels")]
+#[derive(Clone, Copy, PartialEq)]
+enum Paint {
+    Viewport,
+    #[cfg(feature = "local-page")]
+    Document,
+    #[cfg(feature = "embedded")]
+    Window,
 }
 
 #[cfg(feature = "embedded")]
@@ -105,7 +118,7 @@ impl Drop for Host {
 
 impl Host {
     #[cfg(feature = "pixels")]
-    fn pixels(&mut self, id: std::num::NonZeroU64, width: u32, height: u32, whole: bool) -> Result<(FromPage, Vec<u8>), Failure> {
+    fn pixels(&mut self, id: std::num::NonZeroU64, width: u32, height: u32, paint: Paint) -> Result<(FromPage, Vec<u8>), Failure> {
         let frame = FromPage::Frame { id, width, height };
         let mut rgba = buffer(&frame)?;
         #[cfg(feature = "embedded")]
@@ -113,7 +126,13 @@ impl Host {
             let mut layer = Placement { width: viewport.width(), height: viewport.height(), left: 0, top: 0, visible: 0 };
             // SAFETY: this page owns the live document. The facade checks the full buffer
             // extent before replay and borrows both outputs exclusively until it returns.
-            let status = unsafe { lb_render_layer(self.page, width, height, whole, &mut layer, rgba.as_mut_ptr(), rgba.len()) };
+            let status = unsafe {
+                match paint {
+                    Paint::Window => lb_present(self.page, width, height, &mut layer, rgba.as_mut_ptr(), rgba.len()),
+                    _ => lb_render_layer(self.page, width, height, paint == Paint::Document,
+                                         &mut layer, rgba.as_mut_ptr(), rgba.len()),
+                }
+            };
             check(status, 0, rgba.len())?;
             return match layer.visible {
                 0 => {
@@ -128,17 +147,19 @@ impl Host {
             };
         }
         let mut written = 0;
-        let status = if whole {
-            #[cfg(feature = "local-page")]
-            // SAFETY: dispatch owns the open document and the two exclusive outputs.
-            // The buffer covers the checked full content dimensions.
-            unsafe { lb_capture(self.page, width, height, rgba.as_mut_ptr(), rgba.len(), &mut written) }
-            #[cfg(not(feature = "local-page"))]
-            return Err(Failure::Unsupported);
-        } else {
-            // SAFETY: dispatch owns the open document and the two exclusive outputs.
-            // The buffer covers the checked viewport.
-            unsafe { lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written) }
+        // SAFETY: dispatch owns the open document and the exclusive buffer for
+        // the checked frame size. A null layer requests a single opaque viewport.
+        let status = unsafe {
+            match paint {
+                Paint::Viewport => lb_render(self.page, rgba.as_mut_ptr(), rgba.len(), &mut written),
+                #[cfg(feature = "local-page")]
+                Paint::Document => lb_capture(self.page, width, height, rgba.as_mut_ptr(), rgba.len(), &mut written),
+                #[cfg(feature = "embedded")]
+                Paint::Window => {
+                    written = rgba.len();
+                    lb_present(self.page, width, height, std::ptr::null_mut(), rgba.as_mut_ptr(), rgba.len())
+                }
+            }
         };
         compose(status, written, &mut rgba)?;
         Ok((frame, rgba))
@@ -229,9 +250,7 @@ impl Host {
             #[cfg(feature = "embedded")]
             (ToPage::EvaluateExtension { id, slot, .. }, Some(bytes)) => {
                 let source = Self::script_source(&bytes)?;
-                self.inspect(id, inspection::Inspection::Immediate {
-                    source: &source, by_value: true, world: inspection::World::Extension(slot),
-                })
+                self.inspect(id, inspection::Inspection::Extension(slot, &source))
             }
             #[cfg(feature = "embedded")]
             (ToPage::CreateWorld { id, slot }, None) => self.create_world(id, slot),
@@ -314,12 +333,18 @@ impl Host {
                 }
             }
             #[cfg(feature = "pixels")]
-            (ToPage::Render { id, width, height }, None) => {
+            (view @ (ToPage::Render { id, width, height } | ToPage::Present { id, width, height }), None) => {
+                let paint = match view {
+                    ToPage::Render { .. } => Paint::Viewport,
+                    #[cfg(feature = "embedded")]
+                    ToPage::Present { .. } => Paint::Window,
+                    _ => return Err(Failure::Unsupported),
+                };
                 #[cfg(feature = "local-page")]
                 let metrics = self.viewport(width, height)?;
                 #[cfg(not(feature = "local-page"))]
                 if (width, height) != (800, 600) { return Err(Failure::Unsupported); }
-                let (frame, mut rgba) = self.pixels(id, width, height, false)?;
+                let (frame, mut rgba) = self.pixels(id, width, height, paint)?;
                 #[cfg(feature = "local-page")]
                 viewport::gutters(&mut rgba, width, height, metrics);
                 Ok((frame, Some(rgba)))

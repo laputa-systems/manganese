@@ -5,17 +5,13 @@ use rustix::process::{DumpableBehavior, Resource, Rlimit};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-const LIMIT: u64 = 384 << 20;
-const POOL: u64 = 256 << 20;
-const PAGE: u64 = 64 << 20;
+#[path = "charge_limits.rs"]
+mod limits;
+use limits::{PAGE, POOL, SESSION, capped, invalid};
 
 pub(super) struct Budget {
     path: PathBuf,
     growth: u64,
-}
-
-fn invalid() -> io::Error {
-    io::Error::other("expected a Threadripper no-swap leaf up to 384 MiB, optionally with a 256 MiB pool and 64 MiB page")
 }
 
 fn read(path: impl AsRef<Path>) -> io::Result<String> {
@@ -30,33 +26,25 @@ pub(super) fn peak(leaf: &Budget) -> io::Result<u64> {
         io::ErrorKind::InvalidData, format!("{}: {error}", path.display())))
 }
 
-fn capped(path: &Path, limit: u64) -> io::Result<()> {
-    let memory = read(path.join("memory.max"))?;
-    let swap = read(path.join("memory.swap.max"))?;
-    let cap = memory.trim().parse::<u64>().map_err(|_| invalid())?;
-    if cap == 0 || cap > limit || swap.trim() != "0" { return Err(invalid()); }
-    Ok(())
-}
-
 pub(super) fn budget() -> io::Result<Budget> {
     let groups = read("/proc/self/cgroup")?;
-    let name = groups.trim_end().strip_prefix("0::/experimental/agent/").ok_or_else(invalid)?;
-    let mut names = name.split('/');
-    let label = names.next().ok_or_else(invalid)?;
-    let valid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    if !valid(label) { return Err(invalid()); }
-    let path = PathBuf::from("/sys/fs/cgroup/experimental/agent").join(label);
-    let budget = match (names.next(), names.next(), names.next()) {
-        (None, None, None) if !cfg!(feature = "embedded") => Budget { path, growth: LIMIT },
-        (Some("renderers"), Some(page), None) if page.starts_with("page-") && valid(page) => {
-            capped(&path, LIMIT)?;
-            let pool = path.join("renderers");
-            capped(&pool, POOL)?;
-            let path = pool.join(page);
-            if read(path.join("memory.oom.group"))?.trim() != "1" { return Err(invalid()); }
-            Budget { path, growth: PAGE }
+    let entry = groups.strip_suffix('\n').ok_or_else(invalid)?;
+    let budget = if let Some((root, page)) = entry.rsplit_once("/renderers/page-") {
+        let Some((pid, serial)) = page.split_once('-') else { return Err(invalid()); };
+        if pid.parse::<std::num::NonZeroU32>().is_err() || serial.parse::<std::num::NonZeroU64>().is_err() {
+            return Err(invalid());
         }
-        _ => return Err(invalid()),
+        let path = limits::session(root).ok_or_else(invalid)?;
+        capped(&path, SESSION)?;
+        let pool = path.join("renderers");
+        capped(&pool, POOL)?;
+        let path = pool.join(format!("page-{page}"));
+        if read(path.join("memory.oom.group"))?.trim() != "1" { return Err(invalid()); }
+        Budget { path, growth: PAGE }
+    } else {
+        let label = entry.strip_prefix("0::/experimental/agent/").ok_or_else(invalid)?;
+        if cfg!(feature = "embedded") || label.contains('/') { return Err(invalid()); }
+        Budget { path: limits::session(entry).ok_or_else(invalid)?, growth: SESSION }
     };
     capped(&budget.path, budget.growth)?;
     Ok(budget)

@@ -124,7 +124,7 @@ impl Host {
             ToPage::Capture { width, height, content_width: w, content_height: h, .. } => {
                 let m = self.viewport(width, height)?;
                 if (m.content_width, m.content_height) != (w, h) { return Err(Failure::Unsupported); }
-                let (frame, rgba) = self.pixels(id, w, h, true)?;
+                let (frame, rgba) = self.pixels(id, w, h, super::Paint::Document)?;
                 return Ok((frame, Some(rgba)));
             }
             _ => return Err(Failure::Unsupported),

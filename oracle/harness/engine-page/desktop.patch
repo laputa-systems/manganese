@@ -186,27 +186,6 @@
 +        desktop, extensions: loaded.scripts,
          network: crate::network::Session::new(), storage: storage.clone(),
          requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
---- a/crates/manganese/src/browser.rs
-+++ b/crates/manganese/src/browser.rs
-@@ -519,4 +519,11 @@
-         &mut self, width: u32, height: u32, area: Capture, child: Option<(&mut Page, web_protocol::FrameViewport)>,
-     ) -> io::Result<Vec<u8>> {
-+        let (width, height, rgba) = self.pixels(width, height, area, child)?;
-+        crate::png(width, height, &rgba)
-+    }
-+
-+    pub fn pixels(
-+        &mut self, width: u32, height: u32, area: Capture, child: Option<(&mut Page, web_protocol::FrameViewport)>,
-+    ) -> io::Result<(u32, u32, Vec<u8>)> {
-         let request = match area {
-             Capture::Viewport => ToPage::Render { id: self.process.next, width, height },
-@@ -560,5 +567,5 @@
-             }
-         };
--        crate::png(width, height, &pixels)
-+        Ok((width, height, pixels))
-     }
-
 --- a/crates/manganese/src/packet.rs
 +++ b/crates/manganese/src/packet.rs
 @@ -24,5 +24,5 @@

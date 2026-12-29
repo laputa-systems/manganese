@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  167,321,328 byte file with embedded fonts. All 90 browser journeys,
+  167,391,952 byte file with embedded fonts. All 91 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,908,672 charged
-  bytes and at 120,864,768 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 123,604,992 charged
+  bytes and at 122,130,432 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `55b53e45`. The
+  the protocol and facade from Vanadium `b5555c53`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -158,13 +158,15 @@ This is the single plan for this repository: all current and future work, and th
   [Request listeners](../oracle/harness/engine-page/README.md#observing-outgoing-requests)
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
-  [The unchanged extension suite](../oracle/harness/engine-page/README.md#the-installed-suite)
-  passes the right-click, Organizer and settings journeys with
-  CDP and Tinyland. Its worker runs with three permissions withheld.
-  The [offscreen helper](../oracle/harness/engine-page/README.md#offscreen-archives)
-  transfers buffers and saves two exact downloads. Finish the full
-  installed capture. Hydrogen saves both fixtures. The static browser
-  closes the popup without a file.
+  The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
+  passed all 91 journeys in each mode with the same 167,826,024-byte
+  Crabc executable. The musl control matched. Require both modes for
+  applicable application and extension changes, starting with Tinyland.
+  The two modes matched 12 TodoMVC frames. The installed extension
+  suite passed right-click, Organizer, settings and Onefile page
+  capture with both valid and damaged PNG inputs. Three permissions
+  remain withheld. Continue with thread capture and an opt-in
+  Laputa desktop closure. Keep the production pin unchanged.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also
   lays out and reparents 2,048 siblings and reports source errors
@@ -271,13 +273,12 @@ This is the single plan for this repository: all current and future work, and th
   three timeouts and 9,073 deferred scripts. All 93,004 test262 cases
   still passed. A separate [Crabc link](../oracle/harness/engine-js/README.md#crabc-on-x86-64)
   of that interpreter passed the same 93,004 cases on x86-64.
-  The [full Crabc browser](../oracle/harness/engine-page/README.md#full-browser-on-crabc)
-  at Vanadium `32ed6310` passed all 54 journeys. Its page-linked
-  interpreter passed the same 93,004 cases as musl. Both browsers
-  passed all 178 protected web cases and the same 19 of 23 SDK
-  tests, plus four Linux checks. The renderer pool peaked at
-  142,491,648 bytes on Crabc and 122,437,632 on musl. Keep this
-  lane independent of P1 through P3 with musl as the control. Intl,
+  The [full Crabc browser](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
+  passed the protected web contracts, the same 19 of 23 SDK tests
+  and four Linux checks as musl. The renderer pool peaked at
+  141,058,048 bytes on Crabc and 123,604,992 on musl. Both
+  page-linked interpreters passed 93,004 cases. Track the intermittent
+  interval fixture miss alongside the existing SDK failures. Intl,
   Wasm and performance remain open. The independent engine's
   pass ledger stays unchanged.
 
