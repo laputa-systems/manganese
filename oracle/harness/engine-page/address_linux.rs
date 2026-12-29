@@ -2,13 +2,15 @@ use devtools_endpoint::endpoint::DesktopNavigation;
 use input_xkb::Key;
 use url_parser::Url;
 
-use super::{EventPublisher, Tab};
+use super::{EventPublisher, Tab, clipboard::{Clipboard, Paste}};
+use ozone_wayland::Window;
 
 pub(super) struct Address {
     text: String,
     cursor: usize,
     selected: bool,
     rejected: bool,
+    paste: Option<Paste>,
     pub(super) frame: Option<Vec<u8>>,
 }
 
@@ -21,7 +23,65 @@ fn destination(text: &str) -> Option<String> {
 impl Address {
     pub(super) fn new(url: &str) -> Self {
         let text = destination(url).filter(|s| s.bytes().all(|c| (b' '..=b'~').contains(&c))).unwrap_or_default();
-        Self { cursor: text.len(), text, selected: true, rejected: false, frame: None }
+        Self { cursor: text.len(), text, selected: true, rejected: false, paste: None, frame: None }
+    }
+
+    fn insert(&mut self, text: &str) {
+        let retained = if self.selected { 0 } else { self.text.len() };
+        if text.is_empty() || retained.saturating_add(text.len()) > web_protocol::MAX_PATH
+            || !text.bytes().all(|c| (b' '..=b'~').contains(&c))
+        {
+            self.rejected = true;
+            return;
+        }
+        if self.selected {
+            self.cursor = 0;
+            self.text.clear();
+        }
+        self.text.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.selected = false;
+        self.rejected = false;
+    }
+
+    pub(super) fn poll_paste(&mut self) -> bool {
+        let Some(mut paste) = self.paste.take() else { return false; };
+        match paste.poll() {
+            Ok(None) => {
+                self.paste = Some(paste);
+                return false;
+            }
+            Ok(Some(text)) => self.insert(text),
+            Err(_) => self.rejected = true,
+        }
+        true
+    }
+
+    pub(super) fn cancel_paste(&mut self) -> bool {
+        if self.paste.take().is_none() { return false; }
+        self.rejected = true;
+        true
+    }
+
+    pub(super) fn clipboard(&mut self, key: &Key, serial: u32, clipboard: &mut Clipboard, window: &mut Window) {
+        if key.modifiers & !(2 | 16) != 4 { return; }
+        match key.keysyms.as_slice() {
+            [symbol @ (0x43 | 0x63 | 0x58 | 0x78)] if self.selected && !self.text.is_empty() => {
+                if !clipboard.copy(window, serial, &self.text) {
+                    self.rejected = true;
+                } else if matches!(*symbol, 0x58 | 0x78) {
+                    self.text.clear();
+                    self.cursor = 0;
+                    self.selected = false;
+                    self.rejected = false;
+                }
+            }
+            [0x56 | 0x76] => {
+                self.paste = clipboard.paste(window);
+                self.rejected = self.paste.is_none();
+            }
+            _ => {}
+        }
     }
 
     fn edit(&mut self, key: &Key) {
@@ -46,21 +106,7 @@ impl Address {
                 self.text.remove(self.cursor);
             }
             [0xffff] if self.cursor < self.text.len() => { self.text.remove(self.cursor); }
-            _ if !key.text.is_empty() => {
-                let retained = if self.selected { 0 } else { self.text.len() };
-                if key.text.len() > web_protocol::MAX_PATH - retained
-                    || !key.text.bytes().all(|c| (b' '..=b'~').contains(&c))
-                {
-                    self.rejected = true;
-                    return;
-                }
-                if self.selected {
-                    self.cursor = 0;
-                    self.text.clear();
-                }
-                self.text.insert_str(self.cursor, &key.text);
-                self.cursor += key.text.len();
-            }
+            _ if !key.text.is_empty() => return self.insert(&key.text),
             _ => return,
         }
         self.selected = false;
@@ -154,6 +200,46 @@ mod tests {
         for address in ["file:///data", "javascript:1", "http://x@localhost/", "http://localhost:25/", "words"] {
             assert!(destination(address).is_none(), "{address}");
         }
+    }
+
+    #[test]
+    fn cancelling_a_partial_paste_preserves_the_address_and_closes_the_reader() {
+        use std::io::{self, Write};
+
+        let original = "https://example.org/orders";
+        let mut bar = Address::new(original);
+        let (reader, mut writer) = io::pipe().unwrap();
+        bar.paste = Some(Paste::new(reader).unwrap());
+        writer.write_all(b"https://example.org/").unwrap();
+        assert!(!bar.poll_paste());
+        assert!(bar.cancel_paste());
+        assert_eq!(writer.write(b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(!bar.poll_paste());
+        assert!(bar.rejected && bar.selected);
+        assert_eq!(bar.text, original);
+        bar.insert("new");
+        assert!(!bar.rejected && !bar.selected);
+        assert_eq!(bar.text, "new");
+    }
+
+    #[test]
+    fn pasted_text_is_validated_before_it_replaces_a_selection() {
+        let url = "http://localhost/orders";
+        let mut bar = Address::new(url);
+        for invalid in ["", "\n", "a\r\nb", "x\0y", "\u{202e}", &"x".repeat(web_protocol::MAX_PATH + 1)] {
+            bar.insert(invalid);
+            assert!(bar.rejected && bar.selected);
+            assert_eq!(bar.text, url);
+        }
+        bar.insert("test");
+        assert!(!bar.rejected && !bar.selected);
+        bar.cursor = 2;
+        bar.insert("a");
+        assert_eq!(bar.text, "teast");
+        assert_eq!(bar.cursor, 3);
+        bar.insert(&"b".repeat(web_protocol::MAX_PATH));
+        assert!(bar.rejected);
+        assert_eq!(bar.text, "teast");
     }
 
     #[test]

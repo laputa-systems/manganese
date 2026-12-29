@@ -76,11 +76,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  162,986,992 byte file with embedded fonts. All 92 browser journeys,
+  163,019,160 byte file with embedded fonts. All 92 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,270,144 charged
-  bytes and at 106,958,848 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,233,280 charged
+  bytes and at 107,130,880 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -106,7 +106,9 @@ This is the single plan for this repository: all current and future work, and th
   accepts input in one native window under Tinyland. A form and
   four TodoMVC applications check edits and whole-frame output.
   The [address field](../oracle/harness/engine-page/README.md#address-field)
-  navigates from the keyboard. A standalone window with no CDP
+  supports keyboard navigation and plain text copy, cut and paste
+  through Tinyland. Pages and extensions still have no clipboard
+  grant. A standalone window with no CDP
   listener places a local order, quits and recovers the receipt
   after restart. [History shortcuts](../oracle/harness/engine-page/README.md#keyboard-history-navigation)
   follow a second journey back and forward and reload its destination.
@@ -187,7 +189,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 92 journeys in each mode with the same 163,417,000-byte
+  passed all 92 journeys in each mode with the same 163,449,168-byte
   Crabc executable. The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
   checks. Track the earlier interval miss under load. Require both modes for

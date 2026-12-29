@@ -10,7 +10,7 @@
  }
 
 -const WAYLAND: Argument = literal(&["--wayland"], "Show the active page in a Wayland window.");
-+const WAYLAND: Argument = literal(&["--wayland"], "Open a window. Ctrl+L edits the address and Ctrl+Q quits. No debugger unless a port is requested.");
++const WAYLAND: Argument = literal(&["--wayland"], "Open a window. Ctrl+L edits the address with Ctrl+C/X/V. Ctrl+Q quits. No debugger unless a port is requested.");
  const HEADLESS: Argument = literal(&["--headless"], "Render without a window.");
  const INPUT: Argument = literal(&["-"], "Read up to 1 MiB of UTF-8 HTML from stdin.");
 @@ -81,5 +82,5 @@

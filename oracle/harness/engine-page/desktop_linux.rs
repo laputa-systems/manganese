@@ -1,6 +1,9 @@
 #[path = "address_linux.rs"]
 mod address;
+#[path = "clipboard_linux.rs"]
+mod clipboard;
 use address::Address;
+use clipboard::Clipboard;
 use std::fs::File;
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -26,6 +29,7 @@ pub(super) struct Desktop {
     keyboard: Keyboard,
     shortcuts: Vec<u32>,
     address: Option<Address>,
+    clipboard: Clipboard,
     pointer: Option<(f64, f64)>,
     target: Option<String>,
     focus: Focus,
@@ -143,7 +147,8 @@ impl Desktop {
         }
         let window = Window::connect(UnixStream::connect(path)?).map_err(wayland)?;
         Ok(Self {
-            window, keyboard: Keyboard::default(), shortcuts: Vec::new(), address: None, pointer: None, target: None, focus: Focus::Hidden,
+            window, keyboard: Keyboard::default(), shortcuts: Vec::new(), address: None, clipboard: Clipboard::default(),
+            pointer: None, target: None, focus: Focus::Hidden,
             unavailable: false, size: None, dirty: false, sequence: 0, waiting: None, buffers: Vec::new(),
         })
     }
@@ -175,8 +180,15 @@ impl Desktop {
         });
         let mut input = false;
         let mut switched = false;
-        for event in self.window.poll_events().map_err(wayland)? {
+        let batch: Vec<_> = self.window.poll_events().map_err(wayland)?.collect();
+        for event in batch {
             if matches!(event, Event::KeyboardLeave { .. }) { self.shortcuts.clear(); }
+            if matches!(event, Event::KeyboardLeave { .. } | Event::Selection { .. })
+                && let Some(address) = &mut self.address
+            {
+                self.dirty |= address.cancel_paste();
+            }
+            self.clipboard.handle(&event, &mut self.window)?;
             let key = self.keyboard.handle_event(&event)?;
             if let Some(key) = &key {
                 if key.transition == Transition::Pressed && key.modifiers & !(2 | 16) == 4
@@ -189,6 +201,10 @@ impl Desktop {
                     if let Some(address) = &mut self.address {
                         if key.transition == Transition::Pressed {
                             self.shortcuts.push(key.evdev);
+                            address.cancel_paste();
+                            if let Event::Key { serial, .. } = event {
+                                address.clipboard(key, serial, &mut self.clipboard, &mut self.window);
+                            }
                             if address.dismissed(key, tab, publisher) { self.address = None; }
                             self.dirty = true;
                         }
@@ -285,6 +301,7 @@ impl Desktop {
                 input |= page_reply(tab.dispatch_mouse(mouse), tab, requests)?.is_some();
             }
         }
+        if let Some(address) = &mut self.address { self.dirty |= address.poll_paste(); }
         if input && let Some(tab) = current.as_deref_mut() {
             self.dirty = true;
             if page_reply(tab.poll_requests(publisher), tab, requests)?.is_none() { return Ok(true); }

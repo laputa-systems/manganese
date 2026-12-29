@@ -4751,14 +4751,17 @@ def peer_address(runtime: Path, value: str) -> None:
 
 
 def desktop_address(client: capture.Cdp, runtime: Path, output: Path) -> None:
-    def bar(*, rejected: bool = False) -> None:
+    def bar(*, rejected: bool = False, empty: bool = False, match: bytes | None = None) -> bytes:
         border = bytes.fromhex('aa2a30ff' if rejected else '1f2f41ff')
         end = time.monotonic() + 5
         while time.monotonic() < end:
             frame = (output / 'frame.rgba').read_bytes()
             if frame.startswith(border):
-                if any(frame[i] < 100 for y in range(10, 34) for i in range((800 * y + 14) * 4, (800 * y + 256) * 4, 4)):
-                    return
+                overlay = frame[:800 * 44 * 4]
+                # Exclude the insertion caret at column 16 in an empty editor.
+                ink = any(frame[i] < 100 for y in range(10, 34) for i in range((800 * y + 20) * 4, (800 * y + 256) * 4, 4))
+                if ink != empty and (match is None or overlay == match):
+                    return overlay
             time.sleep(.025)
         raise ValueError(f'missing address text or border {border.hex()}, saw {frame[:4].hex()}')
 
@@ -4777,12 +4780,25 @@ def desktop_address(client: capture.Cdp, runtime: Path, output: Path) -> None:
         wait_color(output, bytes.fromhex('657e4dff'))
         original = screenshot_png(client, page)
         peer_ctrl(runtime, 38)
-        bar()
+        selected = bar()
+        peer_ctrl(runtime, 46)
         peer_address(runtime, 'file:///menu')
         peer_key(runtime, 28)
         bar(rejected=True)
         if screenshot_png(client, page) != original:
             raise ValueError('address editor changed the document capture')
+        peer_ctrl(runtime, 30)
+        peer_ctrl(runtime, 47)
+        bar()
+        peer_ctrl(runtime, 30)
+        bar(match=selected)
+        peer_ctrl(runtime, 45)
+        bar(empty=True)
+        peer_ctrl(runtime, 47)
+        bar()
+        peer_ctrl(runtime, 30)
+        bar(match=selected)
+        print('Tinyland copied, cut and pasted the selected address without navigating', flush=True)
         peer_key(runtime, 1)
         presented_png(output, original)
         if text(client, page, "keys.join(',')") or not requests.empty():
@@ -4837,6 +4853,34 @@ def desktop_address(client: capture.Cdp, runtime: Path, output: Path) -> None:
                     or text(client, page, 'location.pathname') != path or not requests.empty()):
                 raise ValueError(f'wrong desktop {name} result: {current!r}')
         print('Tinyland back, forward and reload advanced loaders without adding history entries', flush=True)
+
+        def paste(value: str) -> None:
+            payload = value.encode()
+            peer_command(runtime, struct.pack('<BH', 8, len(payload)) + payload)
+            peer_ctrl(runtime, 47)
+
+        peer_ctrl(runtime, 38)
+        bar()
+        peer_ctrl(runtime, 46)
+        paste(url + '\n')
+        bar(rejected=True)
+        peer_key(runtime, 28)
+        bar(rejected=True)
+        if not requests.empty() or text(client, page, 'location.href') != target:
+            raise ValueError('pasting a multiline address navigated the page')
+        peer_ctrl(runtime, 30)
+        peer_key(runtime, 14)
+        bar(empty=True)
+        paste(url)
+        bar()
+        peer_ctrl(runtime, 30)
+        bar(match=selected)
+        peer_key(runtime, 28)
+        expect_paths(requests, '/menu')
+        wait_color(output, bytes.fromhex('657e4dff'))
+        if text(client, page, "location.href + '|' + document.referrer") != url + '|':
+            raise ValueError('pasted address did not navigate without a referrer')
+        print('Tinyland refused a multiline offer and opened a pasted address from the peer', flush=True)
 
 
 def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:

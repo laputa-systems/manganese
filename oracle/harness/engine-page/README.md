@@ -1529,8 +1529,25 @@ window. Typing replaces the selection. Ctrl+A selects all, and
 the arrows, Home, End, Delete and Backspace edit the text. Enter
 submits through the browser's network policy. Escape cancels.
 The first field accepts printable ASCII and complete web URLs.
-A red border signals rejected input. It has no clipboard, search
-engine or suggestion list.
+A red border signals rejected input. There is no search engine
+or suggestion list.
+
+Ctrl+C copies the selected address. Ctrl+X clears it once
+the selection request is flushed. Ctrl+V reads a plain text offer.
+Require one to 4,096 bytes of printable ASCII in the resulting
+field. Wait for EOF for up to one second without blocking input.
+A new keystroke, a selection change or loss of keyboard focus
+cancels a pending paste. A failed paste keeps the old text and
+blocks Enter until the next edit. No page or extension receives
+clipboard permission.
+
+Build the current [remote host](../../launch/remote-host/src/local_drag.rs)
+with the [Tinyland tools](#tinyland-window). The private peer's command 8
+carries a little-endian 16-bit byte count and UTF-8 text for Tinyland's
+clipboard. Compare the selected field before and after copy, cut and
+paste. Reject an external multiline offer without navigating, then
+paste a different address from the peer and check navigation and
+the empty referrer.
 
 The browser draws the field over a retained frame and consumes
 input while editing. The page and its screenshot cannot see the
@@ -2255,8 +2272,8 @@ including the installed worker restart, the [video transcript](#reading-a-video-
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,452,288 bytes
-during the crawler and 125,263,872 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,325,312 bytes
+during the crawler and 125,194,240 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 Both passed 4/4 Linux checks and 19/23 [managed SDK tests](#managed-sdk-tests).
@@ -3296,14 +3313,14 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 162,986,992 byte static PIE,
-SHA-256 `066a0594e22a75d7b3431ed5c7ed587c31719e8a3519052bacc3f7a49c0b007d`.
+On 2026-12-29 the browser linked a 163,019,160 byte static PIE,
+SHA-256 `9b0322cf19c70e6f5c93aa37dd9e8a7a69e477a02a821fe9c0c44e4b7871c0da`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/939dc8a8f2f738ae00ecb3e6a306530aeb067767/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 163,417,000 bytes, SHA-256
-`df418b186d9021c93572aec7a06f90067485ce700b0a4a8c59925a920e04668e`.
-Both report `e3fb3e9487de`. To repeat the build label, start a
+The Crabc build was 163,449,168 bytes, SHA-256
+`46b901b77913ee1c9f5ccaf70b22b7a49ebfe067181591faf0e0fe72a4675db3`.
+Both report `2ff9dd98eefe`. To repeat the build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
 The page-linked shells matched the [first portable pair](#portable-donor-inputs)
@@ -3323,10 +3340,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,268 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,270,144 bytes charged and the whole trial at
-  151,437,312. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 106,958,848 renderer bytes.
+  page used 88,132 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,233,280 bytes charged and the whole trial at
+  148,127,744. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,130,880 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3345,7 +3362,7 @@ That grade excludes browser integration.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 131,528 KiB under
+  page or network worker. Network virtual size was 131,548 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

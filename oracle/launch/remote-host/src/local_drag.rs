@@ -42,6 +42,14 @@ impl Peer {
                         HostMessage::Key { source: 1, code: u16::from_le_bytes(code), pressed: command[0] == 5 }
                     }
                     7 => HostMessage::Wheel { source: 1, horizontal: 0, vertical: -1 },
+                    8 => {
+                        let mut length = [0; 2];
+                        client.read_exact(&mut length)?;
+                        let mut bytes = vec![0; usize::from(u16::from_le_bytes(length))];
+                        client.read_exact(&mut bytes)?;
+                        let text = String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        HostMessage::Clipboard { source: 1, text }
+                    }
                     _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid local drag command")),
                 };
                 write_host(output, &message)?;
