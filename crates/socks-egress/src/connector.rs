@@ -63,6 +63,11 @@ impl<S> Tunnel<S> {
     pub fn get_ref(&self) -> &S {
         &self.stream
     }
+
+    /// Transfer the connected stream to a worker after the complete SOCKS reply.
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Tunnel<S> {

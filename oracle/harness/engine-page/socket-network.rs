@@ -69,8 +69,10 @@ async fn open(document: Document, reference: String) -> io::Result<Async<Worker>
         Some(Host::Domain("localhost")) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         _ => return Err(io::ErrorKind::PermissionDenied.into()),
     };
-    let socket = Async::<TcpStream>::connect(std::net::SocketAddr::new(address, parsed.destination().port())).await?;
-    let worker = Async::new(Worker::spawn(Role::Socket(socket.into_inner()?))?)?;
+    let socket = super::dial(&parsed, async {
+        Async::<TcpStream>::connect(std::net::SocketAddr::new(address, parsed.destination().port())).await?.into_inner()
+    }).await?;
+    let worker = Async::new(Worker::spawn(Role::Socket(socket))?)?;
     let cookie = document.session.header(&url)?;
     wire::open_socket(worker.get_ref(), url.as_str(), &cookie, &document.agent)?;
     if worker.read_with(|fd| read_event(fd)).await? != SocketEvent::Opened { return Err(invalid()); }

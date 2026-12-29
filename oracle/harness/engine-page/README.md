@@ -2075,7 +2075,7 @@ Two fresh replays matched byte for byte on both runtimes. Vanadium
 maps temporary C++ assertion paths to stable names. The pinned
 dependency build still embeds some fixed checkout paths. The repeat
 used the same tool and dependency directories on Threadripper.
-Both it and the [musl control](#static-results) passed 91 browser
+That build and its musl control passed 91 browser
 journeys first in a Tinyland window and then headless. Many window
 checks still drive the page through CDP. The desktop checks also
 placed an order without a debugging socket, quit, recovered the
@@ -2123,6 +2123,43 @@ and 4/4 Linux consumer checks. On an earlier Crabc run the interval
 fixture reached its expected deadline without recording a layout
 shift. Three focused runs per runtime and the full capture replay
 passed that case. Keep tracking the intermittent miss.
+
+### Appliance networking
+
+Use the same executable in a guest with a separate private profile.
+
+```sh
+manganese --headless --appliance --remote-debugging-port=9221 --user-data-dir=/profile/manganese
+```
+
+Use `--wayland` for a window. This mode requires an absolute profile
+path and a loopback DevTools listener on port 9221. It rejects startup
+extensions and identity overrides. The browser selects one network
+route before accepting clients. HTTP, TLS and supported WebSockets
+open SOCKS5 tunnels to the requested name or address through
+127.0.0.1:1080, including loopback destinations. Only the direct
+route resolves the name locally. The guest relay forwards requests
+to bctl's host destination policy. The usual network workers still
+own protocol processing after CONNECT. Keep the VM network boundary
+and destination checks even when the browser enforces the route.
+
+Run `--case appliance` in the [paired suite](#desktop-and-headless-qualification).
+A local SOCKS peer records each CONNECT for a named site, a redirect,
+a worker, its Fetch request and a WebSocket exchange. The test
+denies a TLS target and a live HTTP listener, then takes down the
+relay. The listener must see no direct traffic. This fixture redirects
+to loopback. The bctl host alias at 100.96.0.1 still needs a separate
+document address path in the engine.
+
+The 167,888,792-byte Crabc build had SHA-256
+`147b7a03e4b3854bd5631d34728e2fc89fd4376fc974d3fc7fdc8ffb866d7c24`.
+It and the [musl control](#static-results) each passed 92 journeys
+in Tinyland and 92 headless, including the installed extension flows.
+Both passed all 178 protected contracts, both crawler modes, the
+ten-origin check and pressure tests. The Crabc crawler renderer
+pool peaked at 140,877,824 charged bytes and 140,652,544 on repeat.
+Each runtime passed 19/23 managed SDK tests and 4/4 Linux consumer
+checks. The VM and the production appliance remain unqualified.
 
 ### Live objects in the main world
 
@@ -3021,8 +3058,8 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 167,391,384 byte static PIE,
-SHA-256 `58c061a9c0c2b223ddf483b7faf5634bac9b1d219e70a34f691334cf92e30582`.
+On 2026-12-29 the browser linked a 167,454,600 byte static PIE,
+SHA-256 `f9b10351b2c19816ba111857987c3240084d0304d46b2d96646c93697ce5ec87`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/3728003d9651cd4d89a84aa63b51e113a87d7b7b/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
@@ -3030,7 +3067,7 @@ Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 91 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 92 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -3040,10 +3077,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 101,468 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,654,720 bytes charged and the whole trial at
-  163,213,312. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,527,744 renderer bytes.
+  page used 105,220 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 130,367,488 bytes charged and the whole trial at
+  226,443,264. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,691,584 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3062,7 +3099,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,408 KiB under
+  page or network worker. Network virtual size was 135,456 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

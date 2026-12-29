@@ -91,6 +91,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/archives.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/clientport.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/workerassets.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scriptwait.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/appliance.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \
@@ -105,6 +106,7 @@ jaq -se --to toml '
         .dependencies."img-jpeg" = {path: "../../vendor/img/codecs/jpeg"} |
         .dependencies.graviola = (."dev-dependencies"."rustls-graviola" | del(.features)) |
         .dependencies.websocket = {path: "../websocket"} |
+        .dependencies."socks-egress" = {path: "../socks-egress"} |
         .package.build = "../../oracle/harness/engine-page/address_font.rs" |
         ."build-dependencies" = {"glyph-masks": {workspace: true}, "glyph-outlines": {workspace: true}} |
         .dependencies."input-xkb" = {path: "../input-xkb"} |
@@ -116,7 +118,7 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket"]
+            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket","socks-egress"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"

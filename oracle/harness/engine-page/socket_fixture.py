@@ -24,8 +24,30 @@ def frame(handler: BaseHTTPRequestHandler) -> tuple[int, bytes]:
     return header[0], bytes(byte ^ mask[i % 4] for i, byte in enumerate(data))
 
 
-class Peer:
+class Relay:
+    """Terminate the appliance SOCKS5 handshake before the loopback HTTP fixture."""
+
     def __init__(self) -> None:
+        self.destinations: list[tuple[str, int]] = []
+
+    def accept(self, request: BaseHTTPRequestHandler) -> bool:
+        if request.rfile.read(3) != b'\x05\x01\x00':
+            return False
+        request.wfile.write(b'\x05\x00')
+        header = request.rfile.read(5)
+        if len(header) != 5 or header[:4] != b'\x05\x01\x00\x03':
+            return False
+        host = request.rfile.read(header[4]).decode('ascii')
+        port = int.from_bytes(request.rfile.read(2), 'big')
+        self.destinations.append((host, port))
+        allowed = (host, port) in [('forms.test', 80), ('127.0.0.1', 8081)]
+        request.wfile.write(bytes([5, 0 if allowed else 2, 0, 1, 127, 0, 0, 1, 0, 0]))
+        return allowed
+
+
+class Peer:
+    def __init__(self, *, origin: str | None = None) -> None:
+        self.origin = origin
         self.accepted = Event()
         self.done: SimpleQueue[Exception | list[tuple[int, bytes]]] = SimpleQueue()
 
@@ -45,7 +67,7 @@ class Peer:
     def exchange(self, handler: BaseHTTPRequestHandler) -> list[tuple[int, bytes]]:
         handler.close_connection = True
         headers = handler.headers
-        origin = f'http://127.0.0.1:{handler.server.server_port}'
+        origin = self.origin or f'http://127.0.0.1:{handler.server.server_port}'
         key = headers.get('Sec-WebSocket-Key', '').encode('ascii')
         if (headers.get('Origin') != origin or headers.get('Cookie') != 'hidden=yes'
                 or headers.get('Connection', '').lower() != 'upgrade'

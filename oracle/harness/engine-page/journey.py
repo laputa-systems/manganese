@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from typing import NamedTuple
+from urllib.parse import urlsplit
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
@@ -108,6 +109,7 @@ class Case(StrEnum):
     REMOTE_PAINT = 'remote-paint'
     REMOTE_INPUT = 'remote-input'
     SILENT = 'silent'
+    APPLIANCE = 'appliance'
     SOCKET = 'socket'
     SOCKET_EXCHANGE = 'socket-exchange'
     DEDICATED = 'dedicated'
@@ -190,6 +192,7 @@ def application(
     redirects: dict[str, str] | None = None, sockets: socket_fixture.Peer | None = None,
     posts: SimpleQueue[tuple[str, dict[str, str], bytes]] | None = None,
     observed: SimpleQueue[tuple[str, dict[str, str]]] | None = None,
+    relay: socket_fixture.Relay | None = None,
 ) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
     release = threading.Event()
@@ -205,6 +208,10 @@ def application(
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
+
+        def handle(self) -> None:
+            if relay is None or relay.accept(self):
+                super().handle()
 
         def do_POST(self) -> None:
             if posts is None or self.path not in ('/order', '/receipt', '/empty', '/upload', '/submit', '/confirm'):
@@ -391,7 +398,7 @@ def application(
             if self.path in ('/next', '/api/promotions'):
                 delivered.set()
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+    with ThreadingHTTPServer(('127.0.0.1', 1080 if relay else 0), Handler) as server:
         server.daemon_threads = False
         thread = threading.Thread(target=server.serve_forever, args=(0.05,))
         thread.start()
@@ -3990,52 +3997,57 @@ def dedicated_worker(client: capture.Cdp) -> None:
             raise ValueError('unexpected worker fetch')
 
 
+def socket_finished(client: capture.Cdp, page: str, expected: list[object]) -> None:
+    script = """new Promise(resolve => {
+        const done = () => resolve(JSON.stringify(window.tape));
+        if (channel.readyState === WebSocket.CLOSED) done();
+        else channel.addEventListener('close', done, {once: true});
+    })"""
+    result = client.send('Runtime.evaluate', {'expression': script, 'returnByValue': True, 'awaitPromise': True},
+                         session=page, timeout=6)
+    value = result.get('result', {}).get('value')
+    if 'exceptionDetails' in result or not isinstance(value, str) or json.loads(value) != expected:
+        raise ValueError(f'wrong socket events: {result!r}')
+
+
+def socket_echo(client: capture.Cdp, page: str, peer: socket_fixture.Peer) -> None:
+    started = text(client, page, """
+        window.tape = [];
+        window.channel = new WebSocket('ws://' + location.host + '/room?table=1');
+        channel.binaryType = 'arraybuffer';
+        channel.onopen = () => {
+            tape.push('open', channel.readyState);
+            channel.send('prêts');
+            channel.send(new Uint8Array([0, 254, 255]));
+            tape.push(channel.bufferedAmount);
+        };
+        channel.onmessage = e => {
+            if (typeof e.data === 'string') tape.push(e.data);
+            else {
+                tape.push(Array.from(new Uint8Array(e.data)));
+                channel.close(3000, 'bye');
+            }
+        };
+        channel.onclose = e => tape.push('closed', e.code, e.reason, e.wasClean,
+            channel.readyState, channel.bufferedAmount);
+        channel.onerror = () => tape.push('error');
+        JSON.stringify([channel.readyState, document.cookie])
+    """)
+    if json.loads(started) != [0, '']:
+        raise ValueError(f'wrong initial state or exposed HttpOnly cookie: {started}')
+    socket_finished(client, page, ['open', 1, 9, 'prêts', [0, 254, 255], 'closed', 3000, 'bye', True, 3, 0])
+    peer.check([(0x81, 'prêts'.encode()), (0x82, b'\x00\xfe\xff'), (0x8a, b'q'), (0x88, b'\x0b\xb8bye')])
+
+
 def socket_exchange(client: capture.Cdp) -> None:
     peer = socket_fixture.Peer()
-
-    def finished(page: str, expected: list[object]) -> None:
-        script = """new Promise(resolve => {
-            const done = () => resolve(JSON.stringify(window.tape));
-            if (channel.readyState === WebSocket.CLOSED) done();
-            else channel.addEventListener('close', done, {once: true});
-        })"""
-        result = client.send('Runtime.evaluate', {'expression': script, 'returnByValue': True, 'awaitPromise': True},
-                             session=page, timeout=6)
-        value = result.get('result', {}).get('value')
-        if 'exceptionDetails' in result or not isinstance(value, str) or json.loads(value) != expected:
-            raise ValueError(f'wrong socket events: {result!r}')
 
     with application(ANSWER, sockets=peer) as (menu, requests, _, _), application(ANSWER) as (other, second, _, _):
         url = menu.removesuffix('/menu') + '/basket'
         with capture.visit(client, url) as page:
             expect_paths(requests, '/basket')
-            started = text(client, page, """
-                window.tape = [];
-                window.channel = new WebSocket('ws://' + location.host + '/room?table=1');
-                channel.binaryType = 'arraybuffer';
-                channel.onopen = () => {
-                    tape.push('open', channel.readyState);
-                    channel.send('prêts');
-                    channel.send(new Uint8Array([0, 254, 255]));
-                    tape.push(channel.bufferedAmount);
-                };
-                channel.onmessage = e => {
-                    if (typeof e.data === 'string') tape.push(e.data);
-                    else {
-                        tape.push(Array.from(new Uint8Array(e.data)));
-                        channel.close(3000, 'bye');
-                    }
-                };
-                channel.onclose = e => tape.push('closed', e.code, e.reason, e.wasClean,
-                    channel.readyState, channel.bufferedAmount);
-                channel.onerror = () => tape.push('error');
-                JSON.stringify([channel.readyState, document.cookie])
-            """)
-            if json.loads(started) != [0, '']:
-                raise ValueError(f'wrong initial state or exposed HttpOnly cookie: {started}')
-            finished(page, ['open', 1, 9, 'prêts', [0, 254, 255], 'closed', 3000, 'bye', True, 3, 0])
+            socket_echo(client, page, peer)
             expect_paths(requests, '/room?table=1')
-            peer.check([(0x81, 'prêts'.encode()), (0x82, b'\x00\xfe\xff'), (0x8a, b'q'), (0x88, b'\x0b\xb8bye')])
 
             for path, count, size in (('/limit', 16, 4096), ('/overflow', 17, 1), ('/overflow', 1, 4097)):
                 text(client, page, f"""
@@ -4051,11 +4063,11 @@ def socket_exchange(client: capture.Cdp) -> None:
                     'scheduled'
                 """)
                 if path == '/limit':
-                    finished(page, ['open', 'closed', 1014, True])
+                    socket_finished(client, page, ['open', 'closed', 1014, True])
                     peer.check([(0x81, b'x' * size), *((0x81, str(i).encode()) for i in range(1, count)),
                                 (0x88, b'\x03\xf6')])
                 else:
-                    finished(page, ['open', 'error', 'closed', 1006, False])
+                    socket_finished(client, page, ['open', 'error', 'closed', 1006, False])
                     peer.check([])
                 expect_paths(requests, path)
 
@@ -4072,11 +4084,11 @@ def socket_exchange(client: capture.Cdp) -> None:
 
             root = menu.removesuffix('/menu')
             attempt(root + '/denied')
-            finished(page, ['error', 'closed', 1006, False])
+            socket_finished(client, page, ['error', 'closed', 1006, False])
             expect_paths(requests, '/denied')
             peer.check([])
             attempt(other.removesuffix('/menu') + '/denied')
-            finished(page, ['error', 'closed', 1006, False])
+            socket_finished(client, page, ['error', 'closed', 1006, False])
             if not second.empty() or not requests.empty():
                 raise ValueError('off-origin socket escaped confinement')
             attempt(root + '/pending')
@@ -4084,7 +4096,7 @@ def socket_exchange(client: capture.Cdp) -> None:
                 raise ValueError('no pending handshake')
             if text(client, page, 'channel.close(); String(channel.readyState)') != '2':
                 raise ValueError('close during the handshake did not enter CLOSING')
-            finished(page, ['error', 'closed', 1006, False])
+            socket_finished(client, page, ['error', 'closed', 1006, False])
             expect_paths(requests, '/pending')
             peer.check([])
             peer.accepted.clear()
@@ -6866,7 +6878,65 @@ def extension_labels(browser: Native | capture.Cdp) -> None:
             print('isolated labels before the first page script, trusted click and redirect exclusion', flush=True)
 
 
+def appliance(browser: Native) -> None:
+    def blocked(client: capture.Cdp, url: str, reason: str) -> None:
+        try:
+            with capture.visit(client, url):
+                raise ValueError(f'appliance reached {url} without relay permission')
+        except capture.NavigationError as error:
+            if error.reason != reason or error.cleanup_failed:
+                raise
+
+    def evaluate(client: capture.Cdp, page: str, expression: str, expected: str) -> None:
+        result = client.send('Runtime.evaluate', {
+            'expression': expression, 'returnByValue': True, 'awaitPromise': True,
+        }, session=page, timeout=12)
+        if 'exceptionDetails' in result or result['result'].get('value') != expected:
+            raise ValueError(f'unexpected appliance response: {result}')
+
+    def proxied(client: capture.Cdp, address: str) -> None:
+        worker = b"fetch('/data').then(r => r.text()).then(value => postMessage(value));"
+        assets = {'/agent.js': ('text/javascript', worker), '/data': ('text/plain', b'relay')}
+        peer = socket_fixture.Peer(origin='http://127.0.0.1:8081')
+        target = 'http://127.0.0.1:8081/basket'
+        relay = socket_fixture.Relay()
+        with application('', redirects={'/go': target}, assets=assets, sockets=peer, relay=relay) as (_, requests, _, _):
+            with capture.visit(client, 'http://forms.test/go') as page:
+                evaluate(client, page, "location.href", target)
+                evaluate(client, page, """new Promise(resolve => {
+                    const worker = new Worker('/agent.js');
+                    worker.onmessage = e => resolve(e.data);
+                    worker.onerror = () => resolve('worker failed');
+                })""", 'relay')
+                socket_echo(client, page, peer)
+                expect_paths(requests, '/go', '/basket', '/agent.js', '/data', '/room?table=1')
+            blocked(client, 'https://blocked.test/', 'net::ERR_SOCKS_CONNECTION_FAILED')
+            blocked(client, address, 'net::ERR_SOCKS_CONNECTION_FAILED')
+        expected = [('forms.test', 80), *[('127.0.0.1', 8081)] * 4, ('blocked.test', 443), ('127.0.0.1', urlsplit(address).port)]
+        if relay.destinations != expected:
+            raise ValueError(f'unexpected guest CONNECTs: {relay.destinations}')
+
+    with tempfile.TemporaryDirectory() as directory, application('') as (trap, direct, _, _):
+        options = ['--appliance', '--remote-debugging-port=9221', f'--user-data-dir={directory}/profile']
+        with native_process(browser, *options) as (process, fd):
+            client = capture.Cdp(native_endpoint(browser, process, fd))
+            try:
+                proxied(client, trap)
+                blocked(client, trap, 'net::ERR_PROXY_CONNECTION_FAILED')
+                client.send('Browser.close')
+                if process.wait(timeout=10):
+                    raise RuntimeError('appliance browser failed to close')
+            finally:
+                client.close()
+        if not direct.empty():
+            raise ValueError('appliance contacted the origin directly')
+        print('SOCKS5 name, redirect, worker, fetch and socket, no direct fallback after denial or shutdown', flush=True)
+
+
 def run(browser: Native, case: Case) -> None:
+    if case is Case.APPLIANCE:
+        appliance(browser)
+        return
     if case is Case.EXTENSION_OPTIONS:
         extension_options(browser)
         return
