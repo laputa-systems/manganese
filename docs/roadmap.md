@@ -5,7 +5,20 @@ This is the single plan for this repository: all current and future work, and th
 ## Status
 
 - **Handoff, 2026-12-29.** Paused at the owner's request.
-  Resume **A1 and P1 at persistent cookies**. Work only on Threadripper.
+  **First on resume: harvest the dirty lanes.** Forty lanes under
+  `.work/wt/` carry uncommitted patch-stack snapshots (bulk-staged
+  2026-12-28/29, never committed; about 21 GiB). Their diverging
+  file versions exist nowhere in `main` history: 208 distinct blobs
+  across 800 lane-paths, 78 on other `native/*` branch tips and the
+  other 130 on no ref at all. Before any step below, export every
+  dirty lane's staged diff, plus unstaged diffs and untracked files
+  where present, to patch archives outside the lanes; then reset
+  each lane and retire it to reclaim the space. `engine-repeat` is
+  the exception that needs no export: its staged set already
+  matches `main` byte-for-byte. Never discard lane dirt without
+  exporting it first.
+  Resume **A1 and P1 at persistent cookies** after the lanes are
+  reclaimed. Work only on Threadripper.
   Run builds and qualification inside `agent-admit` and `cpu-slot`.
   The last paired baseline is [Manganese `2a65c175`](https://github.com/laputa-systems/manganese/commit/2a65c1750e127b0c49139a3545e631fb6fb35fee)
   with [Vanadium `3d90456e`](https://github.com/laputa-systems/vanadium/commit/3d90456efb029a6797590586ec12d0733c253003).
