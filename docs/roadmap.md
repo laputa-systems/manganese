@@ -17,7 +17,7 @@ This is the single plan for this repository: all current and future work, and th
   passed through both components and the real SDK across a restart
   in both modes on Linux. The [portable donor rebuild](../oracle/harness/engine-page/README.md#portable-donor-inputs)
   removed the AVX-512 startup fault. Both versions ran in Reactor.
-  The [opt-in image and launcher](https://github.com/joshuarli/bctl/commit/4f1d0a988168a61cb156b5c10f32b11cf8272d42)
+  The [opt-in image and launcher](https://github.com/joshuarli/bctl/commit/346b45bdbe78505d3162f2a65d00e5f093471635)
   keep the Hydrogen disk separate. The browser matches Laputa's
   desktop package byte for byte. It printed its version in Reactor.
   The earlier Crabc guest started the browser, which stopped before
@@ -231,11 +231,14 @@ This is the single plan for this repository: all current and future work, and th
   click dismissal, expiry and input returning to the page. An approved
   subtitle copy now reaches another Wayland client. Headless mode
   refuses the write. Cookie access remains withheld.
-  The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/773e02e6cb1204a702708a3433e5cb04f98d6399/docs/TINYLAND.md#opt-in-crabc-browser)
-  now packages the [93-journey Crabc build](https://github.com/laputa-systems/manganese/commit/986244abe0f339826c4ba55dba40d6307265c1f0)
-  beside Ghostty. Two builds produced the same package. Two QEMU
-  boots drove a form and verified the saved order after restarting
-  the browser. The separate profile omits Chromium.
+  The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/b91cafc0c75ebb9a0dd9b7c9ac480e6595dfa4c6/docs/TINYLAND.md#opt-in-crabc-browser)
+  now packages the [95-journey Crabc build](https://github.com/laputa-systems/manganese/commit/59bdcd5b5387dad1fbdc9d3972e8960ba2a46443)
+  beside Ghostty. Two builds and QEMU boots matched the package
+  and all four screenshots. The window submitted an order, opened
+  the receipt from script and showed the download confirmation.
+  Escape left the file absent. Ctrl+Shift+S on a second offer saved
+  the exact receipt. Restarting the browser restored the order. The
+  separate profile omits Chromium.
   Keep this opt-in until a durable artifact source, installation and
   platform qualification. Continue with installed extension workflows
   and appliance convergence. Keep the production pin unchanged.

@@ -2410,17 +2410,24 @@ a profile or announcing CDP. [pool.py](pool.py) exercises a nested
 session and independently rejects both excessive limits and swap
 on either group.
 
-The [opt-in Laputa profile](https://github.com/laputa-systems/laputa/blob/773e02e6cb1204a702708a3433e5cb04f98d6399/docs/TINYLAND.md#opt-in-crabc-browser)
-and [bctl's x86-64 image](https://github.com/joshuarli/bctl/commit/4f1d0a988168a61cb156b5c10f32b11cf8272d42)
-pin the same [Crabc executable](https://github.com/laputa-systems/manganese/blob/986244abe0f339826c4ba55dba40d6307265c1f0/oracle/harness/engine-page/README.md#static-results).
-This is the 93-journey pair before the WebP changes. Laputa installs
-the browser beside Ghostty. Its package manager checks the source
-and the extracted browser separately. The desktop
-proof uses QEMU input to open the browser with Super+B, enter an
-address, submit an order, quit and recover the saved order in a new
-browser. It checks both frames, the terminal and the empty browser
-cgroup between launches. This uses a local package source in a
-disposable x86-64 guest. The Workstation default remains unchanged.
+The [opt-in Laputa profile](https://github.com/laputa-systems/laputa/blob/b91cafc0c75ebb9a0dd9b7c9ac480e6595dfa4c6/docs/TINYLAND.md#opt-in-crabc-browser)
+and [bctl's x86-64 image](https://github.com/joshuarli/bctl/commit/346b45bdbe78505d3162f2a65d00e5f093471635)
+pin the same [Crabc executable](https://github.com/laputa-systems/manganese/blob/59bdcd5b5387dad1fbdc9d3972e8960ba2a46443/oracle/harness/engine-page/README.md#static-results).
+The 95-journey build embeds host revision `09bdf5052a43`.
+Use that checkout and overlay this directory from `59bdcd5b`.
+Check the 164,294,840-byte executable against SHA-256
+`ff3c0035deeda2017b1e9d8dc3b3020e02a7d210c1b10082a2f838084bc4deef`.
+
+Laputa builds a local package and checks the extracted browser
+beside Ghostty. The QEMU proof opens the window with Super+B and
+submits an order. Require the new document to report the referrer
+and order. Enter requests a download. Check the visible filename
+and shortcut lines before using Escape, then request the file
+again. Require its absence before Ctrl+Shift+S and its exact
+contents afterward. Quit, wait for an empty browser cgroup and
+recover the order in a new browser. The terminal must survive.
+This uses a disposable x86-64 guest. The Workstation default
+remains unchanged.
 
 ### Appliance networking
 
