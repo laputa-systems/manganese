@@ -6910,9 +6910,17 @@ def appliance(browser: Native) -> None:
                 })""", 'relay')
                 socket_echo(client, page, peer)
                 expect_paths(requests, '/go', '/basket', '/agent.js', '/data', '/room?table=1')
+            alias = 'http://100.96.0.1:8080/basket'
+            with capture.visit(client, alias) as page:
+                evaluate(client, page, "!isSecureContext && location.href", alias)
+                evaluate(client, page, "fetch('/data').then(r => r.text())", 'relay')
+                expect_paths(requests, '/basket', '/data')
             blocked(client, 'https://blocked.test/', 'net::ERR_SOCKS_CONNECTION_FAILED')
             blocked(client, address, 'net::ERR_SOCKS_CONNECTION_FAILED')
-        expected = [('forms.test', 80), *[('127.0.0.1', 8081)] * 4, ('blocked.test', 443), ('127.0.0.1', urlsplit(address).port)]
+        expected = [
+            ('forms.test', 80), *[('127.0.0.1', 8081)] * 4, *[('100.96.0.1', 8080)] * 2,
+            ('blocked.test', 443), ('127.0.0.1', urlsplit(address).port),
+        ]
         if relay.destinations != expected:
             raise ValueError(f'unexpected guest CONNECTs: {relay.destinations}')
 

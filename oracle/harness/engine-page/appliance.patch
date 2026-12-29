@@ -133,7 +133,7 @@
              let loaded = extensions::load(extensions.as_deref(), profile.as_deref())?;
 --- a/crates/manganese/src/network.rs
 +++ b/crates/manganese/src/network.rs
-@@ -118,5 +118,29 @@
+@@ -118,5 +118,33 @@
  }
 
 +pub(crate) enum Egress { Direct, Appliance }
@@ -142,6 +142,10 @@
 +
 +pub(crate) fn configure(route: Egress) -> io::Result<()> {
 +    EGRESS.set(route).map_err(|_| io::Error::other("egress already configured"))
++}
++
++pub(crate) fn uses_guest_relay() -> bool {
++    matches!(EGRESS.get(), Some(Egress::Appliance))
 +}
 +
 +async fn dial(url: &RequestUrl, direct: impl Future<Output = io::Result<TcpStream>>) -> io::Result<TcpStream> {
@@ -163,3 +167,13 @@
 +async fn direct_connect(url: &RequestUrl, deadline: Instant, closed: &impl Fn() -> bool) -> io::Result<TcpStream> {
      let endpoints = endpoints(url).await?;
      let mut failure = io::ErrorKind::NotFound;
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -252,4 +252,7 @@
+         let message = match process.target.as_mut().and_then(|target| target.referrer.take()) {
+             Some(referrer) => ToPage::SetAddressWithReferrer { id: process.next, bytes, referrer },
++            None if address.starts_with("http://") && crate::network::uses_guest_relay() => {
++                ToPage::SetRelayedAddress { id: process.next, bytes }
++            }
+             None => ToPage::SetAddress { id: process.next, bytes },
+         };

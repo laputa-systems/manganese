@@ -40,7 +40,7 @@ class Relay:
         host = request.rfile.read(header[4]).decode('ascii')
         port = int.from_bytes(request.rfile.read(2), 'big')
         self.destinations.append((host, port))
-        allowed = (host, port) in [('forms.test', 80), ('127.0.0.1', 8081)]
+        allowed = (host, port) in [('forms.test', 80), ('127.0.0.1', 8081), ('100.96.0.1', 8080)]
         request.wfile.write(bytes([5, 0 if allowed else 2, 0, 1, 127, 0, 0, 1, 0, 0]))
         return allowed
 

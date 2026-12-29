@@ -2147,19 +2147,56 @@ Run `--case appliance` in the [paired suite](#desktop-and-headless-qualification
 A local SOCKS peer records each CONNECT for a named site, a redirect,
 a worker, its Fetch request and a WebSocket exchange. The test
 denies a TLS target and a live HTTP listener, then takes down the
-relay. The listener must see no direct traffic. This fixture redirects
-to loopback. The bctl host alias at 100.96.0.1 still needs a separate
-document address path in the engine.
+relay. The listener must see no direct traffic. The test also
+visits the host alias at 100.96.0.1 and reads a same-origin response.
+The browser uses Vanadium's `SetRelayedAddress` only on the guest
+route, for HTTP documents without a referrer. This preserves the
+original URL and insecure context. Frames and navigations with a
+referrer still have their own, more restrictive address checks.
 
-The 167,888,792-byte Crabc build had SHA-256
-`147b7a03e4b3854bd5631d34728e2fc89fd4376fc974d3fc7fdc8ffb866d7c24`.
+With Vanadium `be36ed91` and host build label `14c384d3b91d`,
+the 167,889,328-byte Crabc build had SHA-256
+`006f862e57729d02ccab35667d862a9e6c1afae407c05d0a275878d4f45ab0d6`.
 It and the [musl control](#static-results) each passed 92 journeys
 in Tinyland and 92 headless, including the installed extension flows.
 Both passed all 178 protected contracts, both crawler modes, the
 ten-origin check and pressure tests. The Crabc crawler renderer
-pool peaked at 140,877,824 charged bytes and 140,652,544 on repeat.
+pool peaked at 140,169,216 charged bytes and 140,980,224 on repeat.
 Each runtime passed 19/23 managed SDK tests and 4/4 Linux consumer
 checks. The VM and the production appliance remain unqualified.
+
+### bctl guest and host
+
+Use the Linux fixture from bctl's `integrate/manganese-native` branch.
+Set `BCTL` to the checkout, `BCTL_GUEST` to the image's bctl-guest
+executable, `CLIENT` to the absolute integration test path printed by
+`cargo test --release --locked -p bctl --test manganese --no-run`
+and `MANGANESE` to the absolute browser path. Export both executables
+in the environment. Use the same Tinyland and XKB inputs as the
+paired product test. Run from Manganese on Threadripper, once with
+`--window "$tools"` and once without that pair.
+
+```sh
+export BCTL_GUEST MANGANESE
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 --wait 2h -- \
+    unshare -Urn python3 -B oracle/harness/engine-page/bctl.py \
+    "$BCTL/tests/runtime-nanos/manganese-entry.sh" "$CLIENT" --window "$tools"
+```
+
+Both Crabc and musl passed in both modes. The test checks positive
+and negative browser and sandbox reports, starts a real Shadowdriver
+session, reads a stored receipt across two launches and waits for an
+empty renderer pool. bctl's host policy allows only the fixture's
+guest alias among private addresses. The same server addressed by
+loopback must be denied. The fixture replaces the guest vsock hop
+with a Unix socket pair and leaves the actual guest command, browser
+and host policy in the path. VM readiness is a separate test.
+
+Reactor tree `dafaf628` booted the preceding `14c384d3` candidate,
+then the browser exited with SIGILL. Even `--version` stopped on both
+runtimes at an AVX-512 store in the LibGC descriptor constructor.
+The static build had reused C++ objects built for Threadripper.
+Exercise portable inputs in the guest before advancing either pin.
 
 ### Live objects in the main world
 
@@ -2306,7 +2343,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `3728003d` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `be36ed91` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -3058,9 +3095,9 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 167,454,600 byte static PIE,
-SHA-256 `f9b10351b2c19816ba111857987c3240084d0304d46b2d96646c93697ce5ec87`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/3728003d9651cd4d89a84aa63b51e113a87d7b7b/tools/libweb-probe)
+On 2026-12-29 the browser linked a 167,455,256 byte static PIE,
+SHA-256 `517a13deff27246ca490902021be544ab4be4528feca18e4b80c1e8ccb4c256c`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/be36ed9177287e9d242a1db884122e885c46449d/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
@@ -3077,10 +3114,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 105,220 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 130,367,488 bytes charged and the whole trial at
-  226,443,264. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,691,584 renderer bytes.
+  page used 105,288 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,695,680 bytes charged and the whole trial at
+  163,536,896. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 120,840,192 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3099,7 +3136,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,456 KiB under
+  page or network worker. Network virtual size was 135,464 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3127,7 +3164,7 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,152,998 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 209,108 bytes. Some of the largest inputs follow.
+contributed 209,252 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

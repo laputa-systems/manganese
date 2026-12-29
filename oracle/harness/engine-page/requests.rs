@@ -38,6 +38,8 @@ unsafe extern "C" {
     #[cfg(feature = "embedded")]
     unsafe fn lb_https_address(data: *const u8, length: usize) -> c_int;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_relayed_address(data: *const u8, length: usize) -> c_int;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_address_with_referrer(data: *const u8, length: usize, referrer: Span) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_navigate_fragment(page: *mut c_void, address: *const u8, length: usize) -> c_int;
@@ -157,6 +159,11 @@ impl Host {
             // SAFETY: the initialized top-level document copies the browser URL during this call.
             ToPage::SetAddress { .. } if address.starts_with("https://") => unsafe {
                 lb_https_address(address.as_ptr(), address.len())
+            },
+            #[cfg(feature = "embedded")]
+            // SAFETY: the initialized top-level document copies the validated span before returning.
+            ToPage::SetRelayedAddress { .. } => unsafe {
+                lb_relayed_address(address.as_ptr(), address.len())
             },
             // SAFETY: the host owns the initialized document. The URL is borrowed only for this call.
             ToPage::SetAddress { .. } => unsafe { lb_address(address.as_ptr(), address.len()) },

@@ -13,10 +13,13 @@ This is the single plan for this repository: all current and future work, and th
   covers 96 GN entries and 301 patch records. The experimental
   [appliance browser](../oracle/harness/engine-page/README.md#appliance-networking)
   uses the guest relay and fails closed on denial and relay loss.
-  Connect the real bctl host and preserve the guest alias as an
-  insecure HTTP origin across profile restarts. At bctl `8216b0d77`
-  Reactor reports only the root cgroup. Require working limits before
-  claiming a browser launch inside that guest.
+  The [guest and host test](../oracle/harness/engine-page/README.md#bctl-guest-and-host)
+  passed through both components and the real SDK across a restart
+  on Linux. The x86-64 Reactor image booted but the browser hit an
+  AVX-512 instruction before CDP. Rebuild the entire static donor
+  for the portable baseline and repeat. Reactor at bctl `8216b0d77`
+  reports only the root cgroup. Require working limits before
+  qualifying this backend.
 
 - **[Appliance 3.1](../oracle/launch/contract/shadowdriver/README.md), 2026-12-27.**
   The owner approved switching clause 7.5 after matching manifest 3.
@@ -69,11 +72,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  167,454,600 byte file with embedded fonts. All 92 browser journeys,
+  167,455,256 byte file with embedded fonts. All 92 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 130,367,488 charged
-  bytes and at 122,691,584 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,695,680 charged
+  bytes and at 120,840,192 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -87,7 +90,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `3728003d`. The
+  the protocol and facade from Vanadium `be36ed91`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -171,7 +174,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 92 journeys in each mode with the same 167,888,792-byte
+  passed all 92 journeys in each mode with the same 167,889,328-byte
   Crabc executable. The musl control matched. Require both modes for
   applicable application and extension changes, starting with Tinyland.
   The two modes matched 12 TodoMVC frames. The installed extension
@@ -292,7 +295,7 @@ This is the single plan for this repository: all current and future work, and th
   The [full Crabc browser](../oracle/harness/engine-page/README.md#appliance-networking)
   passed the protected web contracts, the same 19 of 23 SDK tests
   and four Linux checks as musl. The renderer pool peaked at
-  140,877,824 bytes on Crabc and 130,367,488 on musl. Both
+  140,169,216 bytes on Crabc and 122,695,680 on musl. Both
   page-linked interpreters passed 93,004 cases. Track the intermittent
   interval fixture miss alongside the existing SDK failures. Intl,
   Wasm and performance remain open. The independent engine's
