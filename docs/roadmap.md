@@ -17,7 +17,7 @@ This is the single plan for this repository: all current and future work, and th
   passed through both components and the real SDK across a restart
   in both modes on Linux. The [portable donor rebuild](../oracle/harness/engine-page/README.md#portable-donor-inputs)
   removed the AVX-512 startup fault. Both versions ran in Reactor.
-  The [opt-in image and launcher](https://github.com/joshuarli/bctl/commit/346b45bdbe78505d3162f2a65d00e5f093471635)
+  The [opt-in image and launcher](https://github.com/joshuarli/bctl/commit/315253bf93a500b5e48068f3f772312187a56ae0)
   keep the Hydrogen disk separate. The browser matches Laputa's
   desktop package byte for byte. It printed its version in Reactor.
   The earlier Crabc guest started the browser, which stopped before
@@ -77,11 +77,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,871,152 byte file with embedded fonts. All 98 browser journeys,
+  163,871,160 byte file with embedded fonts. All 99 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 109,481,984 charged
-  bytes and at 107,868,160 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,782,144 charged
+  bytes and at 107,548,672 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -200,7 +200,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 98 journeys in each mode with the same 164,305,384-byte
+  passed all 99 journeys in each mode with the same 164,305,392-byte
   Crabc executable. A second replay reproduced both static binaries.
   The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
@@ -231,10 +231,11 @@ This is the single plan for this repository: all current and future work, and th
   click dismissal, expiry and input returning to the page. An approved
   subtitle copy now reaches another Wayland client. Headless mode
   refuses the write. Cookie access remains withheld.
-  The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/b91cafc0c75ebb9a0dd9b7c9ac480e6595dfa4c6/docs/TINYLAND.md#opt-in-crabc-browser)
-  now packages the [95-journey Crabc build](https://github.com/laputa-systems/manganese/commit/59bdcd5b5387dad1fbdc9d3972e8960ba2a46443)
+  The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/b9cc765132d1d780e4791c208af405ebd708c155/docs/TINYLAND.md#opt-in-crabc-browser)
+  packages the [98-journey Crabc build](https://github.com/laputa-systems/manganese/commit/4b9bc66ab79d94d64d379f4dfa46dd59f31ae42b)
   beside Ghostty. Two builds and QEMU boots matched the package
-  and all four screenshots. The window submitted an order, opened
+  and all four screenshots. Both boots captured the stereo cue on
+  the virtual sound card. The window submitted an order, opened
   the receipt from script and showed the download confirmation.
   Escape left the file absent. Ctrl+Shift+S on a second offer saved
   the exact receipt. Restarting the browser restored the order. The
@@ -412,9 +413,11 @@ This is the single plan for this repository: all current and future work, and th
   2,662/3,492 required relations. Five areas were complete and the
   mean was 87.88%. The canary failed. Four pages lost the renderer
   per profile and the server rejected a request for `/dummy.css`.
-  Keep both failures visible. Reproduce the import with an inert
-  DOMParser document, then check the two custom element losses,
-  large select and table spans under the same resource limits.
+  The [detached import fix](../oracle/harness/engine-page/README.md#imports-in-parsed-documents)
+  stopped the request. Two Crabc profiles matched across the 64
+  DOM parsing documents with 1,763/1,845 required cases and no
+  missing resource. Keep the four losses open. Check both custom
+  element documents, large select and table spans under the same limits.
 
   The embedded browser also compares [whole areas](../oracle/harness/engine-page/README.md#whole-web-areas)
   in two fresh profiles. At `f98f2160` it passed 55/55 required cases
@@ -1655,7 +1658,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Runtime | 91 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 418 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the six separate facade objects as their last calls move. |
 
-The last row accounts for 3,108,166 bytes of text. It dominates the
+The last row accounts for 3,108,185 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

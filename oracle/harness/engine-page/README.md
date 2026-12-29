@@ -2381,14 +2381,14 @@ offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
 With Vanadium `3d90456e`, [the new pair](#static-results) each passed
-98 Tinyland and 98 headless journeys, the full paired checks above
+99 Tinyland and 99 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
 [clipboard consent](#copying-subtitles),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 127,528,960 bytes
-during the crawler and 125,779,968 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,784,064 bytes
+during the crawler and 125,837,312 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 On the first Crabc document-download run the renderer disconnected
@@ -2417,17 +2417,19 @@ a profile or announcing CDP. [pool.py](pool.py) exercises a nested
 session and independently rejects both excessive limits and swap
 on either group.
 
-The [opt-in Laputa profile](https://github.com/laputa-systems/laputa/blob/b91cafc0c75ebb9a0dd9b7c9ac480e6595dfa4c6/docs/TINYLAND.md#opt-in-crabc-browser)
-and [bctl's x86-64 image](https://github.com/joshuarli/bctl/commit/346b45bdbe78505d3162f2a65d00e5f093471635)
-pin the same [Crabc executable](https://github.com/laputa-systems/manganese/blob/59bdcd5b5387dad1fbdc9d3972e8960ba2a46443/oracle/harness/engine-page/README.md#static-results).
-The 95-journey build embeds host revision `09bdf5052a43`.
-Use that checkout and overlay this directory from `59bdcd5b`.
-Check the 164,294,840-byte executable against SHA-256
-`ff3c0035deeda2017b1e9d8dc3b3020e02a7d210c1b10082a2f838084bc4deef`.
+The [opt-in Laputa profile](https://github.com/laputa-systems/laputa/blob/b9cc765132d1d780e4791c208af405ebd708c155/docs/TINYLAND.md#opt-in-crabc-browser)
+and [bctl's x86-64 image](https://github.com/joshuarli/bctl/commit/315253bf93a500b5e48068f3f772312187a56ae0)
+pin the same [Crabc executable](https://github.com/laputa-systems/manganese/blob/4b9bc66ab79d94d64d379f4dfa46dd59f31ae42b/oracle/harness/engine-page/README.md#static-results).
+The 98-journey build embeds host revision `7734be989db2`.
+Use that checkout and overlay this directory from `4b9bc66a`.
+Check the 164,305,384-byte executable against SHA-256
+`fd3b587161b43b2b0ad51a18ff2f64375cc3daefe842b40386bd3e4f3c5a05f5`.
 
 Laputa builds a local package and checks the extracted browser
 beside Ghostty. The QEMU proof opens the window with Super+B and
-submits an order. Require the new document to report the referrer
+plays a short stereo cue before submitting the order. Check the captured
+channels and transitions on the guest's VirtIO sound card. The appliance
+requests no audio device. Require the new document to report the referrer
 and order. Enter requests a download. Check the visible filename
 and shortcut lines before using Escape, then request the file
 again. Require its absence before Ctrl+Shift+S and its exact
@@ -3550,15 +3552,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,871,152 byte static PIE,
-SHA-256 `32b6e3fcb871f59f19a60b2c964948699e3f2b32f7e5f3f98906cdd292dcc0f1`.
+On 2026-12-29 the browser linked a 163,871,160 byte static PIE,
+SHA-256 `1bbb76776624831853f51b7fd0e6436920b46a5325a2f5ce6bc449714dc5ea59`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/3d90456efb029a6797590586ec12d0733c253003/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,305,384 bytes, SHA-256
-`fd3b587161b43b2b0ad51a18ff2f64375cc3daefe842b40386bd3e4f3c5a05f5`.
+The Crabc build was 164,305,392 bytes, SHA-256
+`3e2782e7d944f0ebbd3406a4befa6db730d57b8e9c7dad2f4ce6acb09a48adac`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `7734be989db2`. To repeat the
+inventory byte for byte. Both report `2004d4fa6df9`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
@@ -3569,7 +3571,7 @@ That grade excludes browser integration.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 98 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 99 journeys in each mode, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -3579,10 +3581,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,756 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 109,481,984 bytes charged and the whole trial at
-  151,289,856. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,868,160 renderer bytes.
+  page used 88,764 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,782,144 bytes charged and the whole trial at
+  150,786,048. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,548,672 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3607,7 +3609,7 @@ That grade excludes browser integration.
   delegated pool for each trial passed on each libc. The cause
   remains open. Keep the immediate replacement check.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,224 KiB under
+  page or network worker. Network virtual size was 132,228 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3633,7 +3635,7 @@ That grade excludes browser integration.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,401 bytes
+Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,420 bytes
 of text across 19 Ladybird components. Six additional facade objects
 contributed 209,274 bytes. Some of the largest inputs follow.
 
@@ -3641,7 +3643,7 @@ contributed 209,274 bytes. Some of the largest inputs follow.
 |---|---:|---:|
 | LibWeb bindings archive including bundled Rust | 178 | 40,416,983 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 360 | 2,993,412 |
+| LibWeb C++ | 360 | 2,993,431 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
@@ -4032,6 +4034,27 @@ resources. The area summaries on stdout still require agreement.
 With the same executable, `--canary --area dom/collections` returned 55/55
 twice. `--canary --area html/semantics/tabular-data` returned 157/163 twice and
 exited 1 with both losses on `span-limits.html`.
+
+### Imports in parsed documents
+
+The [detached import journey](journey.py) parses a style containing
+`@import` in a separate HTML document. A fetch from the active document
+gives the server an ordering check. The server must see that fetch
+before any stylesheet request. After adoption it must see exactly
+one stylesheet request and the live element must take the imported
+color. Run `journey.py --case detached-import` with the browser and
+memory limits used above.
+
+The [loader change](detached-import.patch) completes the import without
+starting a fetch when its document lacks a browsing context. Adopting
+the style creates a new sheet. Hydrogen r2 passed the journey. The
+previous Crabc build and the pinned direct Ladybird control fetched
+the CSS too early. The new Crabc and musl browsers passed in both
+modes. With the new Crabc build, `--canary --area domparsing` returned
+the same 64 rows twice with no missing resource or lost page. Each
+profile counted 1,763 of 1,845 required cases, 61 completed documents
+and three unsupported documents. The parser example still scored
+10/10. The full run above remains a failed diagnostic.
 
 ### Protected web cases in the browser
 

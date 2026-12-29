@@ -125,6 +125,7 @@ class Case(StrEnum):
     SERVICE_RETRY = 'service-retry'
     SERVICE_MODULE = 'service-module'
     MEDIA = 'media'
+    DETACHED_IMPORT = 'detached-import'
     OFFLINE_AUDIO = 'offline-audio'
     REALTIME_AUDIO = 'realtime-audio'
     DECODE_AUDIO = 'decode-audio'
@@ -1445,6 +1446,42 @@ def timed_services(client: capture.Cdp) -> None:
             if text(client, sibling, "localStorage.getItem('stage')+'|'+document.cookie") != 'frame|stage=frame':
                 raise ValueError('sibling did not see the committed values')
         print('silent timer and animation frame wrote cookies and storage visible to a sibling', flush=True)
+
+
+def detached_import(client: capture.Cdp) -> None:
+    assets = {
+        '/parser': ('text/html', b'<!doctype html><link rel=icon href=data:,><p id=probe>before</p>'),
+        '/barrier': ('text/plain', b'parsed'),
+        '/parsed.css': ('text/css', b'#probe { color: rgb(14, 53, 90) }'),
+    }
+    with application('', assets=assets) as (url, requests, _, _), \
+            capture.visit(client, url.removesuffix('/menu') + '/parser') as page:
+        state = text(client, page, """
+            window.parsed = new DOMParser().parseFromString(
+                '<style>@import url(/parsed.css)</style><script>document.ran = true</script>', 'text/html');
+            [parsed.defaultView === null, parsed.scripts.length, parsed.ran, document.ran].join('|')
+        """)
+        if state != 'true|1||':
+            raise ValueError(f'expected an inert document with a synchronous script node: {state}')
+        response = client.send('Runtime.evaluate', {
+            'expression': "fetch('/barrier').then(response => response.text())",
+            'returnByValue': True, 'awaitPromise': True,
+        }, session=page, timeout=8)
+        if response.get('result', {}).get('value') != 'parsed':
+            raise ValueError(f'failed to reach the parser barrier: {response!r}')
+        expect_paths(requests, '/parser', '/barrier')
+        if not requests.empty():
+            raise ValueError('detached stylesheet initiated a request')
+        if text(client, page, "document.head.appendChild(parsed.querySelector('style')).tagName") != 'STYLE':
+            raise ValueError('failed to adopt the parsed stylesheet')
+        expect_paths(requests, '/parsed.css')
+        deadline = time.monotonic() + 5
+        while text(client, page, "getComputedStyle(document.querySelector('#probe')).color") != 'rgb(14, 53, 90)':
+            if time.monotonic() > deadline:
+                raise ValueError('adopted stylesheet did not style the active document')
+            time.sleep(.02)
+        if not requests.empty():
+            raise ValueError('adopted stylesheet fetched more than once')
 
 
 def live_assets(client: capture.Cdp) -> None:
@@ -4825,6 +4862,7 @@ def connected(browser: Native, profile: Path | None = None, *, extensions: tuple
 
 
 CONTROL_CASES = {
+    Case.DETACHED_IMPORT: detached_import,
     Case.OFFLINE_AUDIO: offline_audio,
     Case.REALTIME_AUDIO: realtime_audio,
     Case.DECODE_AUDIO: decode_audio,

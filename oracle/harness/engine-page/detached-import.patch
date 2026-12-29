@@ -1,0 +1,13 @@
+--- a/Libraries/LibWeb/CSS/StyleSheetImport.cpp
++++ b/Libraries/LibWeb/CSS/StyleSheetImport.cpp
+@@ -151,4 +151,10 @@
+ void StyleSheetImport::fetch()
+ {
++    // A detached document has no loader. Adopting the style in a live
++    // document creates a new sheet that can issue its own requests.
++    if (!m_document->browsing_context()) {
++        set_loading_state(StyleSheetState::LoadingState::Loaded);
++        return;
++    }
+     dbgln_if(CSS_LOADER_DEBUG, "StyleSheetImport: Loading import URL: {}", url());
+     // To fetch an @import, given an @import rule rule:
