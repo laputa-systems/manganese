@@ -65,11 +65,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  167,391,952 byte file with embedded fonts. All 91 browser journeys,
+  167,391,384 byte file with embedded fonts. All 91 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 123,604,992 charged
-  bytes and at 122,130,432 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,654,720 charged
+  bytes and at 122,527,744 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -83,7 +83,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `b5555c53`. The
+  the protocol and facade from Vanadium `3728003d`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -167,14 +167,18 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 91 journeys in each mode with the same 167,826,024-byte
+  passed all 91 journeys in each mode with the same 167,825,448-byte
   Crabc executable. The musl control matched. Require both modes for
   applicable application and extension changes, starting with Tinyland.
   The two modes matched 12 TodoMVC frames. The installed extension
   suite passed right-click, Organizer, settings and Onefile page
   capture with both valid and damaged PNG inputs. Three permissions
-  remain withheld. Continue with thread capture and an opt-in
-  Laputa desktop closure. Keep the production pin unchanged.
+  remain withheld. The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/5916ae736d92dedef9c49db241f9f7e3bd6c70b8/docs/TINYLAND.md#opt-in-crabc-browser)
+  packaged the identical Crabc bytes from `99399498` beside Ghostty.
+  QEMU drove a form and verified persistence after a browser restart.
+  Keep this opt-in until a durable artifact source, installation and
+  platform qualification. Continue with thread capture and appliance
+  convergence. Keep the production pin unchanged.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also
   lays out and reparents 2,048 siblings and reports source errors

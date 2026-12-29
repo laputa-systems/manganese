@@ -2067,8 +2067,14 @@ for binary in manganese-crabc manganese; do
 done
 ```
 
-On 2026-12-29 the x86-64 Crabc executable weighed 167,826,024 bytes
-with SHA-256 `29a4b496e67d01b9f5e07718dae49879a2a0551aaa0e0d175cde586412d643b2`.
+At [99399498](https://github.com/laputa-systems/manganese/commit/993994986c0646b46dcecd73ee449390d5b03f18),
+the [Crabc replay](#full-browser-on-crabc) produced a 167,825,448-byte
+x86-64 browser with SHA-256
+`8f7efa5bad4a171674c7049a573e71262ffb6cca2e117eb5945480ddeeafec9b`.
+Two fresh replays matched byte for byte on both runtimes. Vanadium
+maps temporary C++ assertion paths to stable names. The pinned
+dependency build still embeds some fixed checkout paths. The repeat
+used the same tool and dependency directories on Threadripper.
 Both it and the [musl control](#static-results) passed 91 browser
 journeys first in a Tinyland window and then headless. Many window
 checks still drive the page through CDP. The desktop checks also
@@ -2097,11 +2103,21 @@ a profile or announcing CDP. [pool.py](pool.py) exercises a nested
 session and independently rejects both excessive limits and swap
 on either group.
 
+The [opt-in Laputa profile](https://github.com/laputa-systems/laputa/blob/5916ae736d92dedef9c49db241f9f7e3bd6c70b8/docs/TINYLAND.md#opt-in-crabc-browser)
+installs these exact Crabc bytes beside Ghostty. Laputa checks the
+package source and the extracted browser separately. The desktop
+proof uses QEMU input to open the browser with Super+B, enter an
+address, submit an order, quit and recover the saved order in a new
+browser. It checks both frames, the terminal and the empty browser
+cgroup between launches. This uses a local package source in a
+disposable x86-64 guest. The Workstation default remains unchanged.
+
 The separate crawls passed twice. Renderer charges peaked at
-141,058,048 and 141,844,480 bytes on Crabc. Both browsers passed
+140,673,024 and 140,812,288 bytes on Crabc. Both browsers passed
 178 protected contracts, all 16 CSS box pairs and the 134 scripted
 assertions in the sample. Both met nine of twelve CSS relations.
-The paired interpreters passed all 93,004 admitted Test262 cases.
+The paired interpreters were byte-identical to the pair that passed
+all 93,004 admitted Test262 cases.
 Both browsers passed 19/23 [managed SDK tests](#managed-sdk-tests)
 and 4/4 Linux consumer checks. On an earlier Crabc run the interval
 fixture reached its expected deadline without recording a layout
@@ -2253,7 +2269,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `b5555c53` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `3728003d` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -3005,9 +3021,9 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 167,391,952 byte static PIE,
-SHA-256 `84971a36b6961d6babe4ffc2f64f008963a9b856c0eb4ab4fc045f50cd4e0f9b`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/b5555c53a4f8339dfa888528d451310654369ada/tools/libweb-probe)
+On 2026-12-29 the browser linked a 167,391,384 byte static PIE,
+SHA-256 `58c061a9c0c2b223ddf483b7faf5634bac9b1d219e70a34f691334cf92e30582`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/3728003d9651cd4d89a84aa63b51e113a87d7b7b/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
@@ -3024,10 +3040,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 105,136 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 123,604,992 bytes charged and the whole trial at
-  164,478,976. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,130,432 renderer bytes.
+  page used 101,468 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,654,720 bytes charged and the whole trial at
+  163,213,312. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,527,744 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3046,7 +3062,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,412 KiB under
+  page or network worker. Network virtual size was 135,408 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
