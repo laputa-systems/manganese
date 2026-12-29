@@ -77,11 +77,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,852,904 byte file with embedded fonts. All 96 browser journeys,
+  163,907,512 byte file with embedded fonts. All 97 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,556,864 charged
-  bytes and at 107,859,968 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,868,160 charged
+  bytes and at 107,843,584 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -200,7 +200,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 96 journeys in each mode with the same 164,282,912-byte
+  passed all 97 journeys in each mode with the same 164,337,776-byte
   Crabc executable. A second replay reproduced both static binaries.
   The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
@@ -249,7 +249,9 @@ This is the single plan for this repository: all current and future work, and th
   [Offline Web Audio](../oracle/harness/engine-page/README.md#offline-web-audio)
   now runs the donor's graph on the page thread. The browser matched
   Hydrogen and the direct host on gain, suspension and script
-  processing. Playback and full session history remain open. The
+  processing. [Audio decoding](../oracle/harness/engine-page/README.md#decoding-audio-buffers)
+  handles five WAVE encodings and resamples to the context rate.
+  Playback and full session history remain open. The
   [style thread setting](../oracle/harness/engine-page/README.md#renderer-thread-count)
   keeps the renderer on one thread even with three or more CPUs.
   The Unicode journey passed at one, two, three, four and eight CPUs.

@@ -1,0 +1,176 @@
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_audio/base_audio_context.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_audio/base_audio_context.rs
+@@ -16,13 +16,11 @@
+ use std::sync::Arc;
+
+ use ak::Utf16String;
+-use libjs_rust::api::CellRoot;
+ use libjs_rust::api::DeferGc;
+ use libjs_rust::api::{ArrayBuffer, EmbedderClass, EmbedderValue, RecordedCell, detach_array_buffer};
+ use libjs_rust::api::{
+     EmbedderCell, ErrorKind, ErrorType, Gc, GcRefCell, GcWeak, Realm, ThrowCompletionOr, Trace, Value, Visitor, Vm,
+ };
+-use libmediaclient_rust::client::{Client, DecodedAudioData};
+ use libweb_webaudio::control_message::ControlMessage;
+ use libweb_webaudio::control_message_queue::ControlMessageQueue;
+ use libweb_webaudio::rendering::audio_worklet_pipe::{AudioWorkletPipe, WorkletPipeState};
+@@ -765,6 +763,9 @@
+     }
+ }
+
++#[path = "local-audio.rs"]
++mod local_audio;
++
+ #[derive(Trace)]
+ struct DecodingOperation {
+     context: AnyBaseAudioContext,
+@@ -772,7 +773,7 @@
+     success_callback: Option<CallbackFunction>,
+     error_callback: Option<CallbackFunction>,
+     #[gc(untraced)]
+-    decoded: RefCell<Option<DecodedAudioData>>,
++    encoded: RefCell<Vec<u8>>,
+ }
+
+ static DECODING_OPERATION_CLASS: EmbedderClass<DecodingOperation> = EmbedderClass::new("WebAudioDecodingOperation");
+@@ -828,14 +829,16 @@
+             return Ok(promise.load(cx));
+         }
+         let mut bytes = Vec::new();
+-        bytes.try_reserve_exact(audio_data.byte_length()).map_err(|_| {
+-            Exception::from(
+-                vm.throw_completion::<()>(ErrorKind::InternalError, ErrorType::OutOfMemory, &[])
+-                    .unwrap_err(),
+-            )
+-        })?;
+-        bytes.resize(audio_data.byte_length(), 0);
+-        audio_data.copy_to(0, &mut bytes);
++        if audio_data.byte_length() <= local_audio::MAX_BYTES {
++            bytes.try_reserve_exact(audio_data.byte_length()).map_err(|_| {
++                Exception::from(
++                    vm.throw_completion::<()>(ErrorKind::InternalError, ErrorType::OutOfMemory, &[])
++                        .unwrap_err(),
++                )
++            })?;
++            bytes.resize(audio_data.byte_length(), 0);
++            audio_data.copy_to(0, &mut bytes);
++        }
+         detach_array_buffer(vm, audio_data, None)?;
+
+         // FIXME: When decodeAudioData is called, the following steps MUST be performed on the control thread:
+@@ -855,33 +858,12 @@
+             promise,
+             success_callback: success_callback.flatten(),
+             error_callback: error_callback.flatten(),
+-            decoded: RefCell::new(None),
++            encoded: RefCell::new(bytes),
+         });
+-        self.queue_a_decoding_operation(vm, operation, &bytes);
++        self.queue_a_media_element_task(vm, operation, decode_audio);
+         Ok(promise.load(cx))
+     }
+
+-    // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-decodeaudiodata
+-    fn queue_a_decoding_operation(&self, vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>, audio_data: &[u8]) {
+-        // NB: The decoding thread is in the media server, which answers on this thread. Promise settlement and callbacks
+-        //     are posted to the media element task source below.
+-        if audio_data.is_empty() {
+-            queue_decode_error(vm, operation);
+-            return;
+-        }
+-
+-        let Ok(media_client) = Client::acquire() else {
+-            audio_context_decoded(operation, None);
+-            return;
+-        };
+-        // The answer arrives outside any task, so the context and callbacks are rooted until it does.
+-        let operation = CellRoot::new(operation);
+-        media_client.decode_audio_data(
+-            audio_data,
+-            self.sample_rate_value() as u32,
+-            Box::new(move |result| audio_context_decoded(operation.cell(), result.ok())),
+-        );
+-    }
+ }
+
+ fn queue_decode_error(vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>) {
+@@ -911,62 +893,25 @@
+         });
+ }
+
+-fn audio_context_decoded(operation: Gc<EmbedderCell<DecodingOperation>>, decoded: Option<DecodedAudioData>) {
+-    let vm = Vm::of_this_thread();
+-    let Some(decoded) = decoded else {
++fn decode_audio(vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>) {
++    let bytes = operation.encoded.take();
++    let Some(buffer) = local_audio::decode(vm, bytes, operation.context.sample_rate_value()) else {
+         queue_decode_error(vm, operation);
+         return;
+     };
+-    let channel_count = decoded.channel_count;
+-    let frame_count = decoded.frame_count;
+-    let sample_rate = decoded.sample_rate;
+-    if frame_count > u64::from(u32::MAX) {
+-        queue_decode_error(vm, operation);
+-        return;
+-    }
+-    *operation.decoded.borrow_mut() = Some(decoded);
+-    operation.context.queue_a_media_element_task(
+-        vm,
+-        (operation, channel_count, frame_count, sample_rate),
+-        |vm, (operation, channel_count, frame_count, sample_rate)| {
+-            let buffer = AudioBuffer::create(vm, channel_count, frame_count as u32, sample_rate as f32);
+-            let Ok(buffer) = buffer else {
+-                queue_decode_error(vm, operation);
+-                return;
+-            };
+-            let decoded = operation.decoded.borrow_mut().take().unwrap();
+-            for channel in 0..channel_count {
+-                let (channel_data, length) = buffer
+-                    .channel_data(channel)
+-                    .unwrap_or_else(|_| panic!("the decoded channel exists"));
+-                let byte_length = frame_count as usize * size_of::<f32>();
+-                assert!(byte_length <= length);
+-
+-                // SAFETY: The new buffer's channel has no views yet.
+-                let destination = unsafe { ak::slice_from_raw_parts_mut(channel_data, length) };
+-                if decoded
+-                    .copy_channel_to(channel, &mut destination[..byte_length])
+-                    .is_err()
+-                {
+-                    queue_decode_error(vm, operation);
+-                    return;
+-                }
++    let realm = operation.promise.realm();
++    with_temporary_execution_context_and_callbacks(realm, || {
++        operation.promise.resolve(vm, buffer);
++        {
++            let mut pending = operation.context.pending_promises.borrow_mut(vm);
++            if let Some(index) = pending.iter().position(|promise| *promise == operation.promise) {
++                pending.remove(index);
+             }
+-            let realm = operation.promise.realm();
+-            with_temporary_execution_context_and_callbacks(realm, || {
+-                operation.promise.resolve(vm, buffer);
+-                {
+-                    let mut pending = operation.context.pending_promises.borrow_mut(vm);
+-                    if let Some(index) = pending.iter().position(|promise| *promise == operation.promise) {
+-                        pending.remove(index);
+-                    }
+-                }
+-                if let Some(callback) = &operation.success_callback {
+-                    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (buffer,)) {
+-                        report_the_exception(vm, error.value(), realm);
+-                    }
+-                }
+-            });
+-        },
+-    );
++        }
++        if let Some(callback) = &operation.success_callback {
++            if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (buffer,)) {
++                report_the_exception(vm, error.value(), realm);
++            }
++        }
++    });
+ }

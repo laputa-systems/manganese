@@ -1,7 +1,5 @@
 // Copyright 2012 The Chromium Authors. See LICENSE.chromium.
 
-use crate::DspError;
-
 const PHASES: usize = 32;
 
 /// One channel of Chromium's streaming Blackman-windowed sinc resampler.
@@ -20,14 +18,9 @@ pub struct SincResampler {
 }
 
 impl SincResampler {
-    /// The ratio is input frames per output frame, within 1/384 to 384.
-    /// Requests of 48–95 frames select 32 taps. Larger requests select 64.
-    ///
-    /// # Errors
-    /// Rejects ratios outside this range and request sizes outside 48–65536 frames.
-    pub fn new(ratio: f64, request: usize) -> Result<Self, DspError> {
+    pub(super) fn try_create(ratio: f64, request: usize) -> Option<Self> {
         if !(1.0 / 384.0..=384.0).contains(&ratio) || !(48..=65536).contains(&request) {
-            return Err(DspError::ResampleConfiguration);
+            return None;
         }
         let taps = if request < 96 { 32 } else { 64 };
         let scale = 1.0_f64.min(1.0 / ratio) * if taps == 64 { 0.92 } else { 0.90 };
@@ -45,7 +38,7 @@ impl SincResampler {
                 kernel.push((f64::from(window) * sinc) as f32);
             }
         }
-        Ok(Self {
+        Some(Self {
             ratio, request, taps, kernel,
             input: vec![0.0; request + taps],
             position: 0.0,

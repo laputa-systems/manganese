@@ -126,6 +126,7 @@ class Case(StrEnum):
     SERVICE_MODULE = 'service-module'
     MEDIA = 'media'
     OFFLINE_AUDIO = 'offline-audio'
+    DECODE_AUDIO = 'decode-audio'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
     NAVIGATION = 'navigation'
@@ -1075,6 +1076,134 @@ def offline_audio(client: capture.Cdp) -> None:
                 raise ValueError(f'offline audio rendering: {report}')
             time.sleep(.025)
         print('offline audio paused twice, rendered 523 stereo frames and processed four script blocks', flush=True)
+
+
+def decode_audio(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        text(client, page, """
+            window.decodeReport = 'decoding';
+            (async () => {
+                const context = new OfflineAudioContext(2, 17, 16000);
+                function wave(rate, channels, frames, bits, format, sample) {
+                    const stride = channels * bits / 8;
+                    const data = new ArrayBuffer(54 + frames * stride);
+                    const view = new DataView(data);
+                    const u16 = (offset, value) => view.setUint16(offset, value, true);
+                    const u32 = (offset, value) => view.setUint32(offset, value, true);
+                    const tag = (offset, text) => new Uint8Array(data, offset, 4).set(
+                        Array.from(text, c => c.charCodeAt(0)));
+                    tag(0, 'RIFF');
+                    u32(4, data.byteLength - 8);
+                    tag(8, 'WAVE');
+                    tag(12, 'JUNK');
+                    u32(16, 1);
+                    tag(22, 'fmt ');
+                    u32(26, 16);
+                    u16(30, format);
+                    u16(32, channels);
+                    u32(34, rate);
+                    u32(38, rate * stride);
+                    u16(42, stride);
+                    u16(44, bits);
+                    tag(46, 'data');
+                    u32(50, frames * stride);
+                    for (let i = 0; i < frames; ++i) {
+                        for (let c = 0; c < channels; ++c) {
+                            const value = sample(i, c);
+                            const pos = 54 + i * stride + c * bits / 8;
+                            if (format === 3) view.setFloat32(pos, value, true);
+                            else if (bits === 8) view.setUint8(pos, 128 + value * 128);
+                            else {
+                                const signed = value * 2 ** (bits - 1);
+                                for (let j = 0; j < bits / 8; ++j)
+                                    view.setUint8(pos + j, signed >> (8 * j));
+                            }
+                        }
+                    }
+                    return data;
+                }
+                async function reject(input, name, decoder = context) {
+                    const size = input.byteLength;
+                    let synchronous = true;
+                    let calls = 0;
+                    let reason;
+                    const outcome = decoder.decodeAudioData(input, () => ++calls, error => {
+                        ++calls;
+                        reason = synchronous && name === 'EncodingError' ? null : error;
+                    }).then(() => null, error => error);
+                    synchronous = false;
+                    const error = await outcome;
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                    if (!error || error.name !== name || reason !== error || calls !== 1 || input.byteLength)
+                        throw Error('for ' + size + ' bytes expected ' + name + ', got ' + error + '/' + reason + '/' + calls);
+                }
+                const sample = (i, c) => ((i + 3 * c) % 8 - 4) / 4;
+                for (const [bits, format] of [[16, 1], [8, 1], [24, 1], [32, 1], [32, 3]]) {
+                    const bytes = wave(16000, 2, 17, bits, format, sample);
+                    function expected(i, c) {
+                        const value = sample(i, c);
+                        const scale = 2 ** (bits - 1);
+                        return bits <= 16 && value > 0 ? Math.fround(value * scale / (scale - 1)) : value;
+                    }
+                    let callback, calls = 0, synchronous = true;
+                    const done = context.decodeAudioData(bytes, buffer => {
+                        ++calls;
+                        if (!synchronous) callback = buffer;
+                    });
+                    synchronous = false;
+                    if (bytes.byteLength) throw Error('input retained');
+                    const buffer = await done.catch(e => { throw Error(bits + '/' + format + '/' + e); });
+                    if (callback !== buffer || calls !== 1 || buffer.length !== 17 ||
+                        buffer.sampleRate !== 16000 || buffer.numberOfChannels !== 2)
+                        throw Error('metadata or callback ' + bits + '/' + format);
+                    for (let c = 0; c < 2; ++c) {
+                        if (buffer.getChannelData(c).some((v, i) => v !== expected(i, c)))
+                            throw Error('sample mismatch ' + bits + '/' + format + '/' + c + '/' +
+                                Array.from(buffer.getChannelData(c)));
+                    }
+                    if (bits === 16) {
+                        await reject(bytes, 'DataCloneError');
+                        const source = context.createBufferSource();
+                        source.buffer = buffer;
+                        source.connect(context.destination);
+                        source.start();
+                        const output = await context.startRendering();
+                        if (output.getChannelData(1).some((v, i) => v !== expected(i, 1)))
+                            throw Error('rendered samples');
+                    }
+                }
+                await reject(new ArrayBuffer(0), 'EncodingError');
+                await reject(wave(16000, 1, 4, 16, 1, sample).slice(0, 31), 'EncodingError');
+                for (const rate of [8000, 32000]) {
+                    const input = wave(rate, 1, 1024, 16, 1, () => .5);
+                    const result = await context.decodeAudioData(input);
+                    const samples = result.getChannelData(0);
+                    if (result.sampleRate !== 16000 || result.numberOfChannels !== 1 ||
+                        samples.length !== 1024 * 16000 / rate ||
+                        samples.slice(96, -96).some(value => !(Math.abs(value - .5) < .001)))
+                        throw Error('resampling ' + rate + '/' + samples.length);
+                }
+                const wrongStride = wave(16000, 1, 4, 16, 1, sample);
+                new DataView(wrongStride).setUint16(42, 3, true);
+                await reject(wrongStride, 'EncodingError');
+                const large = new Uint8Array(16 * 1024 * 1024 + 1);
+                large.set(new Uint8Array(wave(16000, 1, 17, 16, 1, sample)));
+                await reject(large.buffer, 'EncodingError');
+                const highRate = new OfflineAudioContext(1, 1, 192000);
+                await reject(wave(8000, 1, 180000, 8, 1, sample), 'EncodingError', highRate);
+                decodeReport = 'complete';
+            })().catch(error => decodeReport = String(error));
+            'started'
+        """)
+        deadline = time.monotonic() + 5
+        while True:
+            report = text(client, page, 'decodeReport')
+            if report == 'complete':
+                break
+            if report != 'decoding' or time.monotonic() >= deadline:
+                raise ValueError(f'decodeAudioData: {report}')
+            time.sleep(.025)
+        print('decoded five WAVE encodings, rendered stereo PCM and resampled mono in both directions', flush=True)
 
 
 def media_elements(client: capture.Cdp) -> None:
@@ -4640,6 +4769,7 @@ def connected(browser: Native, profile: Path | None = None, *, extensions: tuple
 
 CONTROL_CASES = {
     Case.OFFLINE_AUDIO: offline_audio,
+    Case.DECODE_AUDIO: decode_audio,
     Case.JPEG_IMAGE: lambda client: painted_resource(client, Case.JPEG_IMAGE),
     Case.WEBP: webp,
     Case.PROMISES: promises,

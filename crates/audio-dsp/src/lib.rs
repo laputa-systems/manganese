@@ -27,6 +27,17 @@ pub use fft::RealFft;
 #[doc(inline)]
 pub use resample::SincResampler;
 
+impl SincResampler {
+    /// The ratio is input frames per output frame, within 1/384 to 384.
+    /// Requests of 48–95 frames select 32 taps. Larger requests select 64.
+    ///
+    /// # Errors
+    /// Rejects ratios outside this range and request sizes outside 48–65536 frames.
+    pub fn new(ratio: f64, request: usize) -> Result<Self, DspError> {
+        Self::try_create(ratio, request).ok_or(DspError::ResampleConfiguration)
+    }
+}
+
 /// A DSP configuration or buffer validation failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DspError {

@@ -2381,14 +2381,14 @@ offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
 With Vanadium `2ac413aa`, [the new pair](#static-results) each passed
-96 Tinyland and 96 headless journeys, the full paired checks above
+97 Tinyland and 97 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
 [clipboard consent](#copying-subtitles),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,972,480 bytes
-during the crawler and 125,882,368 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,988,864 bytes
+during the crawler and 125,968,384 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 On the first Crabc document-download run the renderer disconnected
@@ -3162,6 +3162,33 @@ the page thread. Suspension stops the chain until resume. The graph
 and output stay in checked control-thread cells. This exercises
 `OfflineAudioContext` and leaves device output and live playback open.
 
+### Decoding audio buffers
+
+Use `--case decode-audio`. The [binding](decode-audio.patch) detaches
+the buffer and schedules the operation on the media task source.
+[The decoder](local-audio.rs) uses LibMedia's WAVE reader on a
+complete stream. It needs neither a scan thread nor a media service.
+Input and decoded samples each have a 16 MiB ceiling. The reader
+sets the sample bounds and checks block alignment. Resampling uses
+the existing [Chromium sinc kernel](../../../crates/audio-dsp/src/resample.rs)
+and the [same license](../../../crates/audio-dsp/LICENSE.chromium).
+The kernel compiles directly into the binding without the FFT
+library. The audio DSP crate retains its public error type.
+
+Check the callbacks and promises, reuse of a detached input, an
+empty buffer, a short header, an incorrect frame size and both
+limits. Compare stereo channels for unsigned 8-bit, signed 16-,
+24- and 32-bit integers and 32-bit float. The fixture has a padded
+metadata chunk. It plays the 16-bit result into an offline graph
+and checks the output. Test upsampling and downsampling separately.
+
+The direct host and the prior embedded build rejected the first
+valid WAVE. Hydrogen r2 agrees on the valid inputs and resampling.
+It accepts a 16-bit mono header that claims three bytes per frame.
+Keep the donor's error on this inconsistent header. The test reaches
+the size controls only on the embedded candidate. Compressed audio,
+live output and media element playback need separate checks.
+
 ### Same-document history
 
 Use `--case fragments` to drive `Page.navigate` on the current
@@ -3492,18 +3519,18 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,852,904 byte static PIE,
-SHA-256 `d56fd5a0dc3e7d5ac4d2db5f4d25e92c4b4b6b14774d6c214b7bae950060a946`.
+On 2026-12-29 the browser linked a 163,907,512 byte static PIE,
+SHA-256 `e24a3064444abf33fba8316e1035e340c04efc854bfc669d4cd2b7df0885c197`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2ac413aadaa33ee5b98b9a0f005803302c49da28/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,282,912 bytes, SHA-256
-`5f644d5f05be0a6bf78f7f32e528531c7c493a0315d4bf1e05dfc694c92fcce5`.
+The Crabc build was 164,337,776 bytes, SHA-256
+`c1fa95c7e6420472c9915772c00b9d084e2b42d33301b0e02c0c6a6a37fd6f1b`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `b52f0c89ea19`. To repeat the
+inventory byte for byte. Both report `dc9d1c55f368`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
-`oracle/harness/engine-page` there. Both links read HEAD.
+`oracle/harness/engine-page` and `crates/audio-dsp` there. Both links read HEAD.
 The page-linked shells matched the [first portable pair](#portable-donor-inputs)
 byte for byte. Each passed all 93,004 admitted cases with the
 [page environment](../engine-js/README.md#crabc-on-x86-64).
@@ -3511,7 +3538,7 @@ That grade excludes browser integration.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 96 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 97 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -3521,10 +3548,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,760 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,556,864 bytes charged and the whole trial at
-  149,315,584. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,859,968 renderer bytes.
+  page used 88,764 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,868,160 bytes charged and the whole trial at
+  149,544,960. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,843,584 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3549,7 +3576,7 @@ That grade excludes browser integration.
   delegated pool for each trial passed on each libc. The cause
   remains open. Keep the immediate replacement check.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,212 KiB under
+  page or network worker. Network virtual size was 132,252 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3581,7 +3608,7 @@ contributed 209,274 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 40,402,757 |
+| LibWeb bindings archive including bundled Rust | 178 | 40,418,229 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 360 | 2,993,411 |
 | OpenSSL crypto | 858 | 3,461,957 |

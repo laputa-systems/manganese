@@ -152,6 +152,10 @@ if [ "$variant" = static ]; then
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/offline-audio.patch"
     sha256sum "$patches/offline-audio.patch"
+    cp "$bindings/web_audio/base_audio_context.rs" "$patches/local-audio.rs" \
+        "$project/crates/audio-dsp/src/resample.rs" "$root/$bindings/web_audio/"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/decode-audio.patch"
+    sha256sum "$patches/decode-audio.patch" "$patches/local-audio.rs" "$project/crates/audio-dsp/src/resample.rs"
     mkdir -p "$root/$bindings/web_locks"
     for file in lock_table.rs lock_manager.rs; do
         cp "$bindings/web_locks/$file" "$root/$bindings/web_locks/$file"
