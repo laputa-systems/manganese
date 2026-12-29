@@ -77,11 +77,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,793,488 byte file with embedded fonts. All 94 browser journeys,
+  163,866,744 byte file with embedded fonts. All 94 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,442,176 charged
-  bytes and at 107,290,624 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,712,512 charged
+  bytes and at 107,413,504 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -108,8 +108,9 @@ This is the single plan for this repository: all current and future work, and th
   four TodoMVC applications check edits and whole-frame output.
   The [address field](../oracle/harness/engine-page/README.md#address-field)
   supports keyboard navigation and plain text copy, cut and paste
-  through Tinyland. Pages and extensions still have no clipboard
-  grant. A standalone window with no CDP
+  through Tinyland. The [extension prompt](../oracle/harness/engine-page/README.md#copying-subtitles)
+  approves one plain text write from an isolated HTTPS script.
+  A standalone window with no CDP
   listener places a local order, quits and recovers the receipt
   after restart. [History shortcuts](../oracle/harness/engine-page/README.md#keyboard-history-navigation)
   follow a second journey back and forward and reload its destination.
@@ -190,11 +191,15 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 94 journeys in each mode with the same 164,223,624-byte
+  passed all 94 journeys in each mode with the same 164,292,656-byte
   Crabc executable. A second replay reproduced both static binaries.
   The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
-  checks. Track the earlier interval miss under load. Require both modes for
+  checks. Track the earlier interval miss under load. One Crabc
+  [pressure replay](../oracle/harness/engine-page/README.md#static-results)
+  lost the replacement renderer after exhausting the aggregate
+  budget. Three full repeats passed. Keep investigating.
+  Require both modes for
   applicable application and extension changes, starting with Tinyland.
   The two modes matched 12 TodoMVC frames. The installed extension
   suite passed right-click, Organizer, settings and Onefile page
@@ -212,8 +217,9 @@ This is the single plan for this repository: all current and future work, and th
   The [browser banner](../oracle/harness/engine-page/README.md#extension-notifications)
   now handles basic notifications from installed workers with the
   permission and a manifest icon. The window checks cover replacement,
-  click dismissal, expiry and input returning to the page. Clipboard
-  writes and cookie access remain withheld.
+  click dismissal, expiry and input returning to the page. An approved
+  subtitle copy now reaches another Wayland client. Headless mode
+  refuses the write. Cookie access remains withheld.
   The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/773e02e6cb1204a702708a3433e5cb04f98d6399/docs/TINYLAND.md#opt-in-crabc-browser)
   now packages the [93-journey Crabc build](https://github.com/laputa-systems/manganese/commit/986244abe0f339826c4ba55dba40d6307265c1f0)
   beside Ghostty. Two builds produced the same package. Two QEMU

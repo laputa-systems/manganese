@@ -1,4 +1,4 @@
-(createPorts, installPage) => (storage, query, options, post, slot) => {
+(createPorts, installPage, clipboardWrite) => (storage, query, options, post, slot) => {
     if (slot === 0 && installPage) installPage(storage, query, options);
     const {parse, stringify} = JSON;
     const pending = new Map();
@@ -6,6 +6,24 @@
     const external = !createPorts;
     const ports = createPorts?.(post, slot);
     if (external) (globalThis.chrome ??= {}).runtime = {};
+    if (clipboardWrite && slot && globalThis.isSecureContext) {
+        const encoder = new TextEncoder();
+        const denied = () => new DOMException('Clipboard write denied', 'NotAllowedError');
+        const clipboard = {
+            async writeText(text) {
+                if (typeof text !== 'string' || !text || text.length > 4096 || encoder.encode(text).length > 4096 ||
+                    /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text) || pending.size >= 16 || serial >= 0xffffffff)
+                    throw denied();
+                const ok = await new Promise((resolve, reject) => {
+                    const id = ++serial;
+                    post(slot, id, text, 21);
+                    pending.set(id, {resolve, reject});
+                });
+                if (ok !== true) throw denied();
+            }
+        };
+        Object.defineProperty(navigator, 'clipboard', {value: clipboard});
+    }
     const messages = new Set();
     const packageId = chrome.runtime.id;
     if (slot === 0 && installPage) chrome.runtime.onMessage = ports.event(messages);

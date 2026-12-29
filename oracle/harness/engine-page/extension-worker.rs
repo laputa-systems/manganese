@@ -235,8 +235,15 @@ impl Document {
     }
 }
 
+pub(crate) struct CopyRequest {
+    pub(crate) slot: WorldSlot,
+    pub(crate) text: String,
+    pub(crate) answer: Sender<bool>,
+}
+
 #[derive(Default)]
 pub(crate) struct Mailbox {
+    pub(crate) copy: Option<CopyRequest>,
     document: Option<Document>,
     routes: Vec<(Option<WorldSlot>, Route, u32)>,
     external: Vec<(String, Route)>,
@@ -332,6 +339,17 @@ impl Mailbox {
                 self.document.as_mut().ok_or_else(invalid)?.reply(serial, json)?;
             }
             Payload::Unanswered | Payload::DocumentReply(_) | Payload::Broadcast(_) => return Err(invalid()),
+            Payload::WriteClipboard(text) => {
+                let slot = slot.ok_or_else(invalid)?;
+                if self.replies.len() >= MAX_QUEUED || serial.get() <= *last { return Err(invalid()); }
+                *last = serial.get();
+                let (answer, result) = channel::bounded(1);
+                if self.copy.is_none() { self.copy = Some(CopyRequest { slot, text, answer }); }
+                self.replies.push(Box::pin(async move {
+                    let copied = result.recv().await.unwrap_or(false);
+                    ExtensionMessage { slot: Some(slot), serial, payload: Payload::Message(copied.to_string()) }
+                }));
+            }
             Payload::Message(json) => {
                 if self.replies.len() >= MAX_QUEUED || json.is_empty() || serial.get() <= *last {
                     return Err(invalid());
@@ -776,7 +794,7 @@ impl<'a> Agent<'a> {
                 let (_, _, reply) = self.pending.swap_remove(index);
                 let _ = reply.try_send(payload);
             }
-            Payload::Connect(_) | Payload::Broadcast(_) | Payload::DocumentReply(_) => return Err(invalid()),
+            Payload::Connect(_) | Payload::Broadcast(_) | Payload::DocumentReply(_) | Payload::WriteClipboard(_) => return Err(invalid()),
             Payload::Post(json) => {
                 let index = self.ports.iter().position(|p| p.0 == serial).ok_or_else(invalid)?;
                 if self.ports[index].1.try_send(json).is_err() {
@@ -885,6 +903,37 @@ mod tests {
         assert_eq!(call.json, "21");
         drop(mailbox);
         assert!(call.reply.try_send(Payload::Message("42".into())).is_err());
+    }
+
+    #[test]
+    fn copy_replies_follow_a_single_document_and_never_replay() {
+        let (sender, worker) = channel::bounded(1);
+        let slot = WorldSlot::new(1).unwrap();
+        let mut page = Mailbox::default();
+        page.bind(Some(slot), &Route(sender));
+        let copy = |number| ExtensionMessage {
+            payload: Payload::WriteClipboard("Tea".into()), ..order(Some(slot), number)
+        };
+        let next = |page: &mut Mailbox| smol::block_on(std::future::poll_fn(|cx| page.poll(cx)));
+        page.submit(copy(1), None).unwrap();
+        assert!(page.submit(copy(1), None).is_err());
+        page.submit(copy(2), None).unwrap();
+        let denied = next(&mut page);
+        assert_eq!((denied.slot, denied.serial.get(), denied.payload.text()), (Some(slot), 2, "false"));
+        let first = page.copy.take().unwrap();
+        assert_eq!((first.slot, first.text.as_str()), (slot, "Tea"));
+        first.answer.try_send(true).unwrap();
+        let accepted = next(&mut page);
+        assert_eq!((accepted.slot, accepted.serial.get(), accepted.payload.text()), (Some(slot), 1, "true"));
+        assert!(page.submit(order(Some(slot), 2), None).is_err());
+        page.submit(copy(3), None).unwrap();
+        drop(page.copy.take());
+        assert_eq!(next(&mut page).payload.text(), "false");
+        page.submit(copy(4), None).unwrap();
+        let pending = page.copy.take().unwrap();
+        assert!(worker.is_empty());
+        drop(page);
+        assert!(pending.answer.is_closed());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use input_xkb::{Key, Keyboard, Transition};
 use ozone_wayland::{Axis, Event, Surface, Window};
 use web_protocol::{KeyboardInput, MouseAction, MouseInput, WheelInput};
 
-use super::{DEFAULT_HEIGHT, DEFAULT_WIDTH, EventPublisher, Tab};
+use super::{DEFAULT_HEIGHT, DEFAULT_WIDTH, EventPublisher, Tab, background::CopyRequest};
 
 #[derive(PartialEq)]
 enum Focus {
@@ -48,6 +48,7 @@ struct Banner {
     title: String,
     message: String,
     expires: Instant,
+    copy: Option<CopyRequest>,
 }
 
 impl Banner {
@@ -70,15 +71,41 @@ impl Banner {
 }
 
 impl super::Browser {
+    pub(super) fn copy_requests(&mut self) {
+        for tab in &mut self.tabs {
+            let Some(request) = tab.mailbox.copy.take() else { continue; };
+            let Some(desktop) = &mut self.desktop else { continue; };
+            if desktop.target.as_deref() != Some(&tab.frame) || desktop.focus != Focus::Visible
+                || desktop.address.is_some() || desktop.unavailable || desktop.copy_pending()
+                || !matches!(desktop.size, Some((w, h)) if w >= 600 && h >= Banner::HEIGHT * 2)
+                || tab.document.is_closed() || !tab.document.url().starts_with("https://") {
+                continue;
+            }
+            let Some(extension) = self.extensions.iter().find(|item| item.allows_copy(&tab.mailbox, request.slot))
+                else { continue; };
+            desktop.banner = Some(Banner {
+                title: format!("Clipboard request from {}", extension.id),
+                message: format!("Ctrl+Shift+C to copy {} bytes    Esc to cancel", request.text.len()),
+                expires: Instant::now() + Duration::from_secs(7),
+                copy: Some(request),
+            });
+            // Accept a shortcut only after the compositor presents the prompt.
+            desktop.focus = Focus::Hidden;
+            desktop.dirty = true;
+        }
+    }
+
     pub(super) fn notify(&mut self, package: &str, notice: web_protocol::BasicNotification, last: &mut u64) -> Option<String> {
         let extension = self.extensions.iter().find(|entry| entry.id == package)?;
         if !extension.notification_icons.contains(&notice.icon_url) { return None; }
         let id = last.checked_add(1)?;
         if let Some(desktop) = &mut self.desktop {
+            if desktop.copy_pending() { return None; }
             desktop.banner = Some(Banner {
                 title: format!("Extension {package}  |  {}", notice.title),
                 message: notice.message,
                 expires: Instant::now() + Duration::from_secs(5),
+                copy: None,
             });
             desktop.dirty = true;
         }
@@ -199,8 +226,40 @@ impl Desktop {
         })
     }
 
+    fn copy_pending(&self) -> bool {
+        self.banner.as_ref().is_some_and(|banner| banner.copy.is_some())
+    }
+
+    fn cancel_copy(&mut self) {
+        if self.copy_pending() {
+            self.banner = None;
+            self.dirty = true;
+        }
+    }
+
+    fn copy_shortcut(&mut self, key: &Key, event: &Event) -> bool {
+        if key.transition != Transition::Pressed || !self.copy_pending() { return false; }
+        let Event::Key { serial, .. } = event else { return false; };
+        let confirm = match (key.modifiers & !(2 | 16), key.keysyms.as_slice()) {
+            (5, [0x43 | 0x63]) => true,
+            (_, [0xff1b]) => false,
+            _ => return false,
+        };
+        self.shortcuts.push(key.evdev);
+        self.dirty = true;
+        if let Some(banner) = self.banner.take()
+            && let Some(request) = banner.copy
+            && confirm && !request.answer.is_closed() && Instant::now() < banner.expires
+        {
+            let copied = self.clipboard.copy(&mut self.window, *serial, &request.text);
+            let _ = request.answer.try_send(copied);
+        }
+        true
+    }
+
     pub(super) fn navigated(&mut self, frame: &str) {
         if self.target.as_deref() == Some(frame) {
+            self.cancel_copy();
             self.address = None;
             self.focus = Focus::Hidden;
             self.dirty = true;
@@ -221,11 +280,13 @@ impl Desktop {
 
     pub(super) fn pump(&mut self, tabs: &mut [Tab], publisher: &EventPublisher,
                        requests: &super::NavigationReceiver) -> io::Result<bool> {
-        if self.banner.as_ref().is_some_and(|banner| Instant::now() >= banner.expires) {
+        if self.banner.as_ref().is_some_and(|banner| Instant::now() >= banner.expires
+            || banner.copy.as_ref().is_some_and(|request| request.answer.is_closed())) {
             self.banner = None;
             self.dirty = true;
         }
         if publisher.sync_foreground(&mut self.target) {
+            self.cancel_copy();
             self.address = None;
             self.focus = Focus::Hidden;
             self.dirty = true;
@@ -237,7 +298,10 @@ impl Desktop {
         let mut switched = false;
         let batch: Vec<_> = self.window.poll_events().map_err(wayland)?.collect();
         for event in batch {
-            if matches!(event, Event::KeyboardLeave { .. }) { self.shortcuts.clear(); }
+            if matches!(event, Event::KeyboardLeave { .. }) {
+                self.cancel_copy();
+                self.shortcuts.clear();
+            }
             if matches!(event, Event::KeyboardLeave { .. } | Event::Selection { .. })
                 && let Some(address) = &mut self.address
             {
@@ -253,6 +317,7 @@ impl Desktop {
                     continue;
                 }
                 if self.focus == Focus::Visible && let Some(tab) = current.as_deref() {
+                    if self.copy_shortcut(key, &event) { continue; }
                     if let Some(address) = &mut self.address {
                         if key.transition == Transition::Pressed {
                             self.shortcuts.push(key.evdev);
@@ -274,6 +339,7 @@ impl Desktop {
                         && matches!(key.keysyms.as_slice(), [0x4c | 0x6c])
                     {
                         self.shortcuts.push(key.evdev);
+                        self.cancel_copy();
                         self.address = Some(Address::new(tab.document.url()));
                         self.dirty = true;
                         continue;
@@ -284,6 +350,7 @@ impl Desktop {
                     if self.focus == Focus::Visible {
                         publisher.tab_command(self.target.as_deref(), command);
                         if publisher.sync_foreground(&mut self.target) {
+                            self.cancel_copy();
                             self.focus = Focus::Hidden;
                             self.dirty = true;
                             switched = true;
@@ -299,6 +366,7 @@ impl Desktop {
             let action = match event {
                 Event::Close => return Ok(false),
                 Event::Configure { width, height } => {
+                    self.cancel_copy();
                     if let Some(address) = &mut self.address { address.frame = None; }
                     self.size = Some(dimensions(width, height)?);
                     self.dirty = true;
@@ -432,7 +500,7 @@ mod tests {
 
     #[test]
     fn notification_text_and_background_stay_inside_the_banner() {
-        let banner = Banner { title: "Extension".into(), message: "Tea π".into(), expires: Instant::now() };
+        let banner = Banner { title: "Extension".into(), message: "Tea π".into(), expires: Instant::now(), copy: None };
         for (w, h) in [(1, 1), (17, 45), (42, 84), (127, 115)] {
             let mut pixels = vec![0; w * h * 4];
             banner.paint(&mut pixels, w, h as u32);

@@ -10,6 +10,7 @@ test "$(uname -n)" = threadripper || { echo 'product.sh requires Threadripper' >
 p=$(dirname "$0")
 browser=$(realpath "$1")
 tools=$(realpath "$2")
+test -x "$tools/selection" || { echo 'build the selection reader in TINYLAND_TOOLS (see README.md)' >&2; exit 1; }
 todos=$(realpath "$3")
 suite=$(realpath "$4")
 loupe=$(realpath "$5")

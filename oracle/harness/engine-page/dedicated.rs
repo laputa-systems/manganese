@@ -277,6 +277,7 @@ pub(super) fn extension_kind(payload: &ExtensionPayload) -> c_int {
         ExtensionPayload::Post(_) => 2,
         ExtensionPayload::Broadcast(_) => 5,
         ExtensionPayload::DocumentReply(_) => 6,
+        ExtensionPayload::WriteClipboard(_) => 21,
         ExtensionPayload::Unanswered => 4,
         ExtensionPayload::Disconnect => 3,
     }
@@ -301,7 +302,7 @@ pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure
         };
         return Ok(Some(FromPage::Notify { id, serial, notification }));
     }
-    if kind >= 16 {
+    if (16..=19).contains(&kind) {
         use web_protocol::OffscreenRequest;
         if slot.is_some() || tab != 0 { return Err(Failure::Internal); }
         let request = match kind {
@@ -317,7 +318,7 @@ pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure
         };
         return Ok(Some(FromPage::Offscreen { id, serial, request }));
     }
-    if kind >= 12 {
+    if (12..=15).contains(&kind) {
         use web_protocol::ExtensionTabs;
         if slot.is_some() { return Err(Failure::Internal); }
         let request = match (kind, NonZeroU32::new(tab)) {
@@ -363,6 +364,7 @@ pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure
         2 if !text.is_empty() => ExtensionPayload::Post(text.to_owned()),
         5 if !text.is_empty() && slot.is_none() => ExtensionPayload::Broadcast(text.to_owned()),
         6 if slot.is_none() => ExtensionPayload::DocumentReply(text.to_owned()),
+        21 if slot.is_some() && !text.is_empty() => ExtensionPayload::WriteClipboard(text.to_owned()),
         4 if text.is_empty() && slot.is_none() => ExtensionPayload::Unanswered,
         3 if text.is_empty() => ExtensionPayload::Disconnect,
         _ => return Err(Failure::Internal),

@@ -1321,6 +1321,8 @@ the XKB data from the [client setup](../../launch/contract/shadowdriver/README.m
 if the host does not supply it under `/usr/share/X11/xkb`. Point
 `TINYLAND_XKB_ROOT` at the directory containing `rules` and `symbols`.
 The launcher builds Tinyland at `4796621b` and the remote host.
+Build the [selection reader](../../../crates/ozone-wayland/examples/selection.rs)
+for the installed extension tests in the same private directory.
 
 ```sh
 tools=$(agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- sh -ec '
@@ -1328,6 +1330,11 @@ tools=$(agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- sh -e
     cd oracle/launch
     python3 -B -c "import launch; print(launch.ensure_compositor().parent)"
 ')
+agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 3 -- sh -ec '
+    export CARGO_TARGET_DIR="$TMPDIR/peer-target" RUSTC_WRAPPER=kache CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
+    cargo build --locked --offline --release --target x86_64-unknown-linux-musl -p ozone-wayland --example selection
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/examples/selection" "$1/selection"
+' sh "$tools"
 run_page_trial "$p/journey.py" --limits delegated --browser "$browser" \
     --tinyland "$tools" "$VANADIUM/.work/src/js-benchmarks/TinySpeedo"
 ```
@@ -1540,8 +1547,9 @@ Require one to 4,096 bytes of printable ASCII in the resulting
 field. Wait for EOF for up to one second without blocking input.
 A new keystroke, a selection change or loss of keyboard focus
 cancels a pending paste. A failed paste keeps the old text and
-blocks Enter until the next edit. No page or extension receives
-clipboard permission.
+blocks Enter until the next edit. The address editor has no
+scripting interface. The separate [extension prompt](#copying-subtitles)
+only permits writes.
 
 Build the current [remote host](../../launch/remote-host/src/local_drag.rs)
 with the [Tinyland tools](#tinyland-window). The private peer's command 8
@@ -2120,8 +2128,9 @@ path and a different host against a local HTTP server. Hydrogen
 agreed. The direct host left the headers unchanged.
 
 The manifest records requested permissions. The browser reports
-withheld permissions on stderr after endpoint discovery. Clipboard
-writes and cookie access remain withheld. Only a worker with
+withheld permissions on stderr after endpoint discovery. Cookie
+access remains withheld. Isolated scripts need [consent for each
+copy](#copying-subtitles). Only a worker with
 [packaged icons](#extension-notifications) can use its notification
 grant. Unknown permissions and duplicate grants fail installation. `--case extension-budget`
 checks the distinction along with unsupported policies and icons.
@@ -2217,6 +2226,29 @@ icon is checked but not painted. Headless mode validates and
 acknowledges the request without opening a window. No system
 notification service is involved.
 
+### Copying subtitles
+
+The transcript journey returns to the video and asks the installed
+worker to copy the SRT text. The reference browser reports the
+same success label. In Tinyland dismiss an initial request with
+Escape and verify that the previous selection is intact. Then
+approve the actual copy with Ctrl+Shift+C. A second
+Wayland client reads the selection through a pipe. Compare every
+byte, including the timestamps, UTF-8 and final newline.
+
+A package needs both `scripting` and `clipboardWrite`. Its isolated
+script can request a plain text write on an HTTPS page. The
+browser checks the world against that installation and accepts
+only the foreground document. A single prompt shows the extension
+ID and byte count. The keyboard shortcut requires a presented
+frame. An unanswered request expires after seven seconds. Closing
+the document drops its reply channel. Headless mode refuses the
+write. No clipboard read is granted.
+
+The text must fit in a single 4,096-byte pipe write. Only tab, CR
+and LF may appear as control characters. The browser owns the
+selection and the script receives no Wayland object.
+
 ### Saving a Hacker News thread
 
 Run [downloads.py](downloads.py) with `--thread "$suite"` and the
@@ -2299,14 +2331,15 @@ right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
-With Vanadium `15f17acb`, [the new pair](#static-results) each passed
+With Vanadium `5f0a3a2b`, [the new pair](#static-results) each passed
 94 Tinyland and 94 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
+[clipboard consent](#copying-subtitles),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,485,056 bytes
-during the crawler and 125,386,752 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,759,488 bytes
+during the crawler and 125,743,104 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 Both passed 4/4 Linux checks and 19/23 [managed SDK tests](#managed-sdk-tests).
@@ -2565,7 +2598,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `15f17acb` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `5f0a3a2b` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -3364,15 +3397,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,793,488 byte static PIE,
-SHA-256 `bb3082ba40db98111534973d538f831cc41b903b76593b4f6544b965b062e36c`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/15f17acb2ecf098d40fda1ac37e49f8607e49a6b/tools/libweb-probe)
+On 2026-12-29 the browser linked a 163,866,744 byte static PIE,
+SHA-256 `6725340ecbc9bf734f6d1caaf504567602ef615b668eb7fa32b65e142c1e81b6`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/5f0a3a2b47dca96a98a0ee1cb9ada622d7beb0e7/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,223,624 bytes, SHA-256
-`17267b5398747680bb7bd3dbcf1dcfbbbbde86f2a93ea86c9b199e0e6a0ebf59`.
+The Crabc build was 164,292,656 bytes, SHA-256
+`52cd85f03d2404d9d7c2ad08e2a6196ea222f176c35f876ab2e6debd93d15bf4`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `064ad6a57d41`. To repeat the
+inventory byte for byte. Both report `7337fbfaddcd`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
@@ -3393,10 +3426,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,436 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,442,176 bytes charged and the whole trial at
-  150,900,736. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,290,624 renderer bytes.
+  page used 88,588 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,712,512 bytes charged and the whole trial at
+  150,282,240. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,413,504 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3414,8 +3447,14 @@ That grade excludes browser integration.
   replacement. The aggregate check uses a fresh renderer pool inside
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
+  One Crabc repeat at Vanadium `5f0a3a2b` failed to open the
+  replacement after the aggregate kill. The browser reported EOF
+  during navigation and CDP rejected the viewport request. Three
+  complete reruns passed. Running `aggregate` ten times with a new
+  delegated pool for each trial passed on each libc. The cause
+  remains open. Keep the immediate replacement check.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,172 KiB under
+  page or network worker. Network virtual size was 132,200 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3447,7 +3486,7 @@ contributed 208,250 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 40,400,720 |
+| LibWeb bindings archive including bundled Rust | 178 | 40,399,143 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 360 | 2,993,411 |
 | OpenSSL crypto | 858 | 3,461,957 |

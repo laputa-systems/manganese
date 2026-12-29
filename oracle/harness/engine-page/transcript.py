@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from journey import (
-    capture, enqueue, installed_session, peer_click, prepare_loopback, presented_png,
+    capture, enqueue, installed_session, peer_click, peer_command, peer_ctrl, peer_key, prepare_loopback, presented_png,
     renderer_pool, screenshot_png, text, wait_for_navigation, worker_session,
 )
 from right_click import package, suite_parser, wait_for
@@ -122,16 +122,76 @@ def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, *,
         print('notification grant, bad requests, installed error and replacement passed', flush=True)
 
 
+def video(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None) -> None:
+    client.send('Fetch.enable', {'patterns': [{'urlPattern': VIDEO}]}, session=page)
+    client.events.clear()
+    navigation = enqueue(client, page, 'Page.navigate', {'url': VIDEO})
+    respond(client, VIDEO, 'text/html; charset=utf-8', DOCUMENT, page)
+    wait_for_navigation(client, page, navigation)
+    wait_for(client, page, 'document.title', 'Workshop - YouTube')
+    if desktop is not None:
+        presented_png(desktop[1], screenshot_png(client, page))
+
+
+def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, tools: Path | None) -> None:
+    video(client, page, desktop)
+    _, worker = worker_session(client, IDENTITY)
+    marker = b'original selection'
+    if desktop:
+        peer_command(desktop[0], b'\x08' + len(marker).to_bytes(2, 'little') + marker)
+        underlying = screenshot_png(client, page)
+    text(client, worker, """globalThis.writeState = 'pending';
+        (async () => {
+          const tab = (await chrome.tabs.query({})).find(tab => tab.active);
+          const [answer] = await chrome.scripting.executeScript({
+            target:{tabId: tab.id},
+            func:async () => {
+              if (location.href !== %s) return 'wrong page';
+              if (navigator.clipboard.readText) return 'unexpected read';
+              for (const value of ['', 'x'.repeat(4097), 'a\\0b']) {
+                try { await navigator.clipboard.writeText(value); }
+                catch (e) { if (e.name === 'NotAllowedError') continue; throw e; }
+                return 'unexpected write';
+              }
+              try { await navigator.clipboard.writeText('Cancel this request'); }
+              catch (e) { return e.name; }
+              return 'unexpected success';
+            }
+          });
+          return answer.result;
+        })().then(value=>writeState=value,error=>writeState=String(error)); 'ready'""" % json.dumps(VIDEO))
+    if desktop:
+        runtime, output = desktop
+        prompt = banner(output)
+        if screenshot_png(client, page) != underlying or banner(output) != prompt:
+            raise ValueError('copy prompt changed the page capture or disappeared')
+        peer_key(runtime, 1)
+    wait_for(client, worker, 'String(writeState)', 'NotAllowedError')
+    if text(client, page, "String(Object.hasOwn(navigator,'clipboard'))") != 'false':
+        raise ValueError('the isolated clipboard escaped into the page')
+    if desktop is None:
+        print('headless clipboard refusal passed', flush=True)
+        return
+    if tools is None:
+        raise ValueError('expected Tinyland tools')
+    if subprocess.check_output([tools / 'selection', runtime], timeout=6) != marker:
+        raise ValueError('cancelling copy changed the clipboard')
+    presented_png(output, screenshot_png(client, page))
+    text(client, page, f"""window.copied = 'pending';
+        chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})
+          .then(value=>copied=JSON.stringify(value),error=>copied=String(error)); 'ready'""")
+    banner(output, previous=prompt)
+    peer_ctrl(runtime, 46, shift=True)
+    wait_for(client, page, 'copied', '{"label":"SRT subtitles copied!"}')
+    selection = subprocess.check_output([tools / 'selection', runtime], timeout=6)
+    if selection != SUBTITLES.encode():
+        raise ValueError(f'clipboard did not contain exact SRT bytes: {selection!r}')
+    print('cancelled an isolated write, then copied exact SRT bytes to a second Wayland client', flush=True)
+
+
 def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> None:
     with installed_session(browser, root, tools) as (client, desktop), capture.visit(client, 'data:text/html,blank') as page:
-        client.send('Fetch.enable', {'patterns': [{'urlPattern': VIDEO}]}, session=page)
-        client.events.clear()
-        navigation = enqueue(client, page, 'Page.navigate', {'url': VIDEO})
-        respond(client, VIDEO, 'text/html; charset=utf-8', DOCUMENT, page)
-        wait_for_navigation(client, page, navigation)
-        wait_for(client, page, 'document.title', 'Workshop - YouTube')
-        if desktop is not None:
-            presented_png(desktop[1], screenshot_png(client, page))
+        video(client, page, desktop)
         for message, expected in [
             ({'action': 'getTranscript', 'tabId': 2147483647}, {'error': 'External requests can only access the sending tab.'}),
             ({'action': 'getTranscript'}, {'transcript': MARKDOWN}),
@@ -143,6 +203,14 @@ def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> Non
                 raise ValueError(f'unexpected result for {message!r}: {result!r}')
         print('installed worker refused the wrong tab and returned exact Markdown and SRT captions', flush=True)
         notify(client, page, desktop, native=isinstance(browser, Path))
+        if isinstance(browser, Path):
+            copy_subtitles(client, page, desktop, tools)
+        else:
+            video(client, page, desktop)
+            result = client.evaluate(page, f"chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})", timeout=16)
+            if result != {'label': 'SRT subtitles copied!'}:
+                raise ValueError(f'unexpected copy result: {result!r}')
+            print('installed worker acknowledged subtitle copy', flush=True)
 
 
 def main() -> None:

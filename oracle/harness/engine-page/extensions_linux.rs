@@ -35,6 +35,7 @@ pub(crate) struct Injection {
     pub(crate) offscreen: Option<String>,
     pub(crate) downloads: bool,
     pub(crate) notification_icons: Vec<String>,
+    clipboard_write: bool,
     groups: Vec<ContentScript>,
     external: Vec<Url>,
     request_hosts: Vec<Url>,
@@ -133,6 +134,10 @@ struct ContentScript {
 }
 
 impl Injection {
+    pub(crate) fn allows_copy(&self, mailbox: &Mailbox, slot: WorldSlot) -> bool {
+        self.clipboard_write && self.route.as_ref().is_some_and(|route| mailbox.world(route) == Some(slot))
+    }
+
     pub(crate) fn script<'a>(&'a self, script: &'a web_protocol::ExtensionScript) -> Option<(&'a Route, &'a str, &'a str)> {
         if !self.scripting { return None; }
         let source = match script {
@@ -534,6 +539,8 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         if (scripting || offscreen) && (background.is_none() || pages.is_empty()) { return Err(invalid()); }
         let id = extension_id(key.as_deref().unwrap_or(identity));
         if inventory.iter().any(|item| item.id == id) { return Err(invalid()); }
+        let clipboard_write = scripting && withheld.iter().any(|permission| permission == "clipboardWrite");
+        if clipboard_write { withheld.retain(|permission| permission != "clipboardWrite"); }
         if background.is_some() && !notification_icons.is_empty()
             && let Some(index) = withheld.iter().position(|permission| permission == "notifications")
         {
@@ -602,6 +609,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     source.push_str(")(");
                     if storage { source.push_str(include_str!("extension-storage.js")); }
                     source.push(')');
+                    if clipboard_write { source.push_str(",true"); }
                 }
                 if route.is_some() { source.push(')'); }
             }
@@ -620,7 +628,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             id: id.clone(), enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
-        scripts.push(Injection { id, withheld, offscreen, downloads, notification_icons, groups, external, request_hosts, rule, runtime, package, route, scripting });
+        scripts.push(Injection { id, withheld, offscreen, downloads, notification_icons, clipboard_write, groups, external, request_hosts, rule, runtime, package, route, scripting });
     }
     Ok(Loaded { inventory, scripts, workers })
 }
@@ -670,7 +678,7 @@ mod tests {
             world,
         };
         let injection = Injection {
-            id: "orders".into(), withheld: Vec::new(), offscreen: None, downloads: false, notification_icons: Vec::new(), external: Vec::new(), request_hosts: Vec::new(), rule: None,
+            id: "orders".into(), withheld: Vec::new(), offscreen: None, downloads: false, notification_icons: Vec::new(), clipboard_write: false, external: Vec::new(), request_hosts: Vec::new(), rule: None,
             groups: vec![group(None, "ordinary"), group(world, "1"), group(world, "2")],
             runtime: Some("init".into()), package: None, route: None, scripting: false,
         };
@@ -743,6 +751,39 @@ mod tests {
             assert!(other.notification_icons.is_empty());
             assert_eq!(other.withheld, ["notifications"]);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_requires_the_scripting_grant_and_the_installations_own_world() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("clipboard-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("popup.html"), "orders").unwrap();
+        fs::write(root.join("worker.js"), "export {};").unwrap();
+        let install = |permissions: &str| {
+            fs::write(root.join("manifest.json"), format!(r#"{{
+                "manifest_version":3,"name":"Orders","version":"1",
+                "action":{{"default_popup":"popup.html"}},"permissions":[{permissions}],
+                "background":{{"service_worker":"worker.js","type":"module"}}
+            }}"#)).unwrap();
+            read_extensions(std::iter::once(root.as_path()), true).unwrap().scripts.remove(0)
+        };
+        let granted = install(r#""scripting","clipboardWrite""#);
+        let other = install(r#""scripting","clipboardWrite""#);
+        let denied = install(r#""scripting""#);
+        let no_scripts = install(r#""clipboardWrite""#);
+        let slot = WorldSlot::new(1).unwrap();
+        let another = WorldSlot::new(2).unwrap();
+        let mut mailbox = Mailbox::default();
+        mailbox.bind(Some(slot), granted.route.as_ref().unwrap());
+        mailbox.bind(Some(another), denied.route.as_ref().unwrap());
+        assert!(granted.withheld.is_empty() && granted.allows_copy(&mailbox, slot));
+        assert!(!granted.allows_copy(&mailbox, another));
+        assert!(!other.allows_copy(&mailbox, slot));
+        assert!(!denied.allows_copy(&mailbox, another));
+        assert_eq!(no_scripts.withheld, ["clipboardWrite"]);
         fs::remove_dir_all(root).unwrap();
     }
 
