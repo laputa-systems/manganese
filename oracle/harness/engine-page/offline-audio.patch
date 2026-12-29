@@ -1,0 +1,230 @@
+--- a/Libraries/LibWeb/WebAudio/Rust/src/control_thread.rs
++++ b/Libraries/LibWeb/WebAudio/Rust/src/control_thread.rs
+@@ -62,7 +62,7 @@
+         }
+     }
+
+-    fn value(&self) -> &RefCell<T> {
++    pub(crate) fn value(&self) -> &RefCell<T> {
+         assert_eq!(
+             thread::current().id(),
+             self.thread,
+--- a/Libraries/LibWeb/WebAudio/Rust/src/rendering/offline_audio_renderer.rs
++++ b/Libraries/LibWeb/WebAudio/Rust/src/rendering/offline_audio_renderer.rs
+@@ -7,11 +7,10 @@
+
+ #![allow(clippy::needless_range_loop, clippy::manual_memcpy)]
+
+-use std::cell::UnsafeCell;
+ use std::collections::HashSet;
+ use std::rc::Rc;
+ use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::{Arc, Condvar, Mutex};
++use std::sync::Arc;
+
+ use super::render_graph::RenderGraph;
+ use super::render_node::RenderContext;
+@@ -28,17 +27,14 @@
+ struct SuspensionState {
+     suspend_frames: HashSet<u64>,
+
+-    // The next render quantum boundary at which the rendering thread will look for a scheduled suspension. It is
+-    // published under the same lock that guards the suspension set, so a suspension can never be registered for a
+-    // boundary the rendering thread has already checked.
++    started: bool,
+     next_suspend_check_frame: u64,
+     suspended: bool,
+     shutting_down: bool,
+ }
+
+-// Renders an OfflineAudioContext's graph on a dedicated rendering thread, which is created when rendering starts and
+-// exits once the last render quantum has been processed. Progress is reported back to the control thread by posting
+-// events to the main thread's event loop.
++// Each deferred invocation renders one quantum on the confined page thread.
++// Script processing callbacks queued during that quantum run before the next.
+ // https://webaudio.github.io/web-audio-api/#OfflineAudioContext
+ pub struct OfflineAudioRenderer {
+     control_message_queue: Arc<ControlMessageQueue>,
+@@ -49,17 +45,12 @@
+     quantum_size: usize,
+     control_thread: ControlThread,
+     client: ControlThreadCell<Option<Rc<dyn OfflineAudioRendererClient>>>,
+-    thread: UnsafeCell<Option<std::thread::Thread>>,
+-    graph: UnsafeCell<RenderGraph>,
+-    rendered_channels: UnsafeCell<Vec<Vec<f32>>>,
++    graph: ControlThreadCell<RenderGraph>,
++    rendered_channels: ControlThreadCell<Vec<Vec<f32>>>,
+     frames_rendered: AtomicU64,
+-    suspend_mutex: Mutex<SuspensionState>,
+-    resume_signal: Condvar,
++    suspension: ControlThreadCell<SuspensionState>,
+ }
+
+-// SAFETY: One render thread owns graph/sample mutations, and suspension/progress use the original synchronization.
+-unsafe impl Send for OfflineAudioRenderer {}
+-unsafe impl Sync for OfflineAudioRenderer {}
+ enum Notification {
+     Complete,
+     Suspended(f64),
+@@ -89,12 +80,10 @@
+             quantum_size,
+             control_thread: ControlThread::current(),
+             client: ControlThreadCell::new(None),
+-            thread: UnsafeCell::new(None),
+-            graph: UnsafeCell::new(RenderGraph::default()),
+-            rendered_channels: UnsafeCell::new(rendered_channels),
++            graph: ControlThreadCell::new(RenderGraph::default()),
++            rendered_channels: ControlThreadCell::new(rendered_channels),
+             frames_rendered: AtomicU64::new(0),
+-            suspend_mutex: Mutex::new(SuspensionState::default()),
+-            resume_signal: Condvar::new(),
++            suspension: ControlThreadCell::new(SuspensionState::default()),
+         })
+     }
+
+@@ -105,32 +94,24 @@
+     }
+
+     pub fn start_rendering(self: &Arc<Self>) {
+-        assert!(unsafe { &*self.thread.get() }.is_none());
+-        unsafe { &mut *self.graph.get() }.set_destination(self.destination_node_id);
++        let mut state = self.suspension.value().borrow_mut();
++        assert!(!state.started);
++        state.started = true;
++        self.graph.value().borrow_mut().set_destination(self.destination_node_id);
++        self.schedule_quantum();
++    }
++
++    fn schedule_quantum(self: &Arc<Self>) {
+         let renderer = Arc::clone(self);
+-        let thread = std::thread::Builder::new()
+-            .name("OfflineAudioRenderer".into())
+-            .spawn(move || {
+-                renderer.render_thread_main();
+-            })
+-            .unwrap();
+-        unsafe {
+-            *self.thread.get() = Some(thread.thread().clone());
+-        }
+-        drop(thread);
++        self.control_thread.post(move || renderer.render_quantum());
+     }
+
+-    /// Ends rendering without completing it, unblocking the rendering thread if it is waiting in a suspension.
+     pub fn stop(&self) {
+-        let mut state = self.suspend_mutex.lock().unwrap();
+-        state.shutting_down = true;
+-        self.resume_signal.notify_all();
++        self.suspension.value().borrow_mut().shutting_down = true;
+     }
+
+-    /// Registers a suspension at the given render quantum boundary. Returns false if the rendering thread already
+-    /// looked for suspensions at that boundary.
+     pub fn request_suspend(&self, frame: u64) -> bool {
+-        let mut state = self.suspend_mutex.lock().unwrap();
++        let mut state = self.suspension.value().borrow_mut();
+         if frame < state.next_suspend_check_frame {
+             return false;
+         }
+@@ -138,10 +119,12 @@
+         true
+     }
+
+-    pub fn resume(&self) {
+-        let mut state = self.suspend_mutex.lock().unwrap();
+-        state.suspended = false;
+-        self.resume_signal.notify_all();
++    pub fn resume(self: &Arc<Self>) {
++        let mut state = self.suspension.value().borrow_mut();
++        if state.suspended && !state.shutting_down {
++            state.suspended = false;
++            self.schedule_quantum();
++        }
+     }
+
+     pub fn frames_rendered(&self) -> u64 {
+@@ -156,8 +139,7 @@
+             };
+             match notification {
+                 Notification::Complete => {
+-                    // SAFETY: The rendering thread posts the completion after its last write.
+-                    client.rendering_completed(unsafe { &*renderer.rendered_channels.get() });
++                    client.rendering_completed(&renderer.rendered_channels.value().borrow());
+                 }
+                 Notification::Suspended(time) => client.rendering_suspended(time),
+                 Notification::SourcesEnded(nodes) => client.sources_ended(&nodes),
+@@ -165,12 +147,12 @@
+         });
+     }
+
+-    fn render_thread_main(self: &Arc<Self>) {
+-        let mut current_frame = 0_u64;
+-        while current_frame < self.length as u64 {
++    fn render_quantum(self: &Arc<Self>) {
++        let mut current_frame = self.frames_rendered();
++        if current_frame < self.length as u64 {
+             // Suspend rendering if a suspension was scheduled at this render quantum boundary.
+             {
+-                let mut state = self.suspend_mutex.lock().unwrap();
++                let mut state = self.suspension.value().borrow_mut();
+                 if state.shutting_down {
+                     return;
+                 }
+@@ -179,21 +161,16 @@
+                     state.suspended = true;
+                     let suspend_time = current_frame as f64 / f64::from(self.sample_rate);
+                     self.post_to_control_thread(Notification::Suspended(suspend_time));
+-                    while state.suspended && !state.shutting_down {
+-                        state = self.resume_signal.wait(state).unwrap();
+-                    }
+-                    if state.shutting_down {
+-                        return;
+-                    }
++                    return;
+                 }
+             }
+-            let graph = unsafe { &mut *self.graph.get() };
++            let mut graph = self.graph.value().borrow_mut();
+             graph.apply_control_messages(self.control_message_queue.drain());
+             let context = RenderContext {
+                 sample_rate: f64::from(self.sample_rate),
+                 quantum_size: self.quantum_size,
+                 quantum_start_frame: current_frame,
+-                may_wait_for_control_thread: true,
++                may_wait_for_control_thread: false,
+             };
+             graph.render_quantum(&context);
+
+@@ -201,7 +178,7 @@
+             if let Some(destination_node) = graph.destination() {
+                 let destination_output = unsafe { &*destination_node.data().output(0) };
+                 let frames_to_copy = self.quantum_size.min(self.length - current_frame as usize);
+-                let rendered_channels = unsafe { &mut *self.rendered_channels.get() };
++                let mut rendered_channels = self.rendered_channels.value().borrow_mut();
+                 for channel_index in 0..self.number_of_channels {
+                     if channel_index >= destination_output.channel_count() {
+                         break;
+@@ -219,6 +196,10 @@
+                 self.post_to_control_thread(Notification::SourcesEnded(ended_nodes));
+             }
+         }
+-        self.post_to_control_thread(Notification::Complete);
++        if current_frame < self.length as u64 {
++            self.schedule_quantum();
++        } else {
++            self.post_to_control_thread(Notification::Complete);
++        }
+     }
+ }
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_audio/script_processor_node.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_audio/script_processor_node.rs
+@@ -133,7 +133,8 @@
+             input_channel_count: number_of_input_channels as usize,
+             output_channel_count: number_of_output_channels as usize,
+             block_count: block_count_for_context(context, buffer_size as usize),
+-            waits_for_processing: matches!(context, AnyBaseAudioContext::OfflineAudioContext(_)),
++            // Offline rendering and the processing callback share one event loop.
++            waits_for_processing: false,
+         };
+         let pipe = ScriptProcessorPipe::new(pipe_config);
+         pipe.set_client(Some(Rc::new(PipeClient {

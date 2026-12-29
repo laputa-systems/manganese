@@ -145,6 +145,13 @@ if [ "$variant" = static ]; then
     mkdir -p "$root/Build/release"
     jaq -e 'map(.command |= (split(" -march=native ") | join(" -march=x86-64-v2 ")))' \
         Build/release/compile_commands.json >"$root/Build/release/compile_commands.json"
+    audio=Libraries/LibWeb/WebAudio/Rust/src
+    mkdir -p "$root/$audio/rendering" "$root/$bindings/web_audio"
+    for file in "$audio/control_thread.rs" "$audio/rendering/offline_audio_renderer.rs" "$bindings/web_audio/script_processor_node.rs"; do
+        cp "$file" "$root/$file"
+    done
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/offline-audio.patch"
+    sha256sum "$patches/offline-audio.patch"
     mkdir -p "$root/$bindings/web_locks"
     for file in lock_table.rs lock_manager.rs; do
         cp "$bindings/web_locks/$file" "$root/$bindings/web_locks/$file"

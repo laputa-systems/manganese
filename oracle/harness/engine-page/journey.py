@@ -125,6 +125,7 @@ class Case(StrEnum):
     SERVICE_RETRY = 'service-retry'
     SERVICE_MODULE = 'service-module'
     MEDIA = 'media'
+    OFFLINE_AUDIO = 'offline-audio'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
     NAVIGATION = 'navigation'
@@ -1006,6 +1007,74 @@ def shallow_tree(client: capture.Cdp) -> None:
         if moved != '1|2048|4096':
             raise ValueError(f'wide sibling reparenting: {moved}')
         print('shallow layout', inserted, moved, flush=True)
+
+
+def offline_audio(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        text(client, page, """
+            window.audioReport = 'rendering';
+            (async () => {
+                const context = new OfflineAudioContext(2, 523, 8192);
+                const input = context.createBuffer(2, context.length, context.sampleRate);
+                const left = input.getChannelData(0);
+                const right = input.getChannelData(1);
+                for (let i = 0; i < input.length; ++i) {
+                    left[i] = (i % 7 - 3) / 4;
+                    right[i] = (i % 5 - 2) / 4;
+                }
+                const source = context.createBufferSource();
+                source.buffer = input;
+                const gain = context.createGain();
+                gain.gain.value = 0.5;
+                source.connect(gain).connect(context.destination);
+                source.start();
+                const pauses = [256, 384].map(frame => context.suspend(frame / context.sampleRate));
+                const completion = new Promise(resolve => context.oncomplete = e => resolve(e.renderedBuffer));
+                const duplicate = context.suspend(256 / context.sampleRate).then(() => 'accepted', e => e.name);
+                const rendering = context.startRendering();
+                if (await duplicate !== 'InvalidStateError') throw Error('duplicate suspension');
+                for (const pause of pauses) {
+                    await pause;
+                    if (context.state !== 'suspended') throw Error('missed suspension');
+                    audioReport += '|' + context.currentTime * context.sampleRate;
+                    await context.resume();
+                }
+                const output = await rendering;
+                if (output !== await completion || context.state !== 'closed' ||
+                    output.length !== 523 || output.numberOfChannels !== 2 || output.sampleRate !== 8192)
+                    throw Error('incorrect completion');
+                for (let channel = 0; channel < 2; ++channel) {
+                    const samples = output.getChannelData(channel);
+                    const period = channel === 0 ? 7 : 5;
+                    for (let i = 0; i < output.length; ++i) {
+                        if (samples[i] !== (i % period - (period - 1) / 2) / 8)
+                            throw Error('wrong gain at ' + channel + ':' + i);
+                    }
+                }
+                const processing = new OfflineAudioContext(1, 1024, 8192);
+                const processor = processing.createScriptProcessor(256, 1, 1);
+                let blocks = 0;
+                processor.onaudioprocess = event => event.outputBuffer.getChannelData(0).fill(++blocks / 8);
+                processor.connect(processing.destination);
+                const result = await processing.startRendering();
+                const channel = result.getChannelData(0);
+                const levels = [0, 0, 0.125, 0.25];
+                if (blocks !== 4 || channel.length !== 1024 ||
+                    channel.some((value, index) => value !== levels[index >> 8]))
+                    throw Error('script processing failed after ' + blocks + ' blocks');
+                audioReport += '|complete';
+            })().catch(error => audioReport = String(error));
+            'started'
+        """)
+        deadline = time.monotonic() + 5
+        while True:
+            report = text(client, page, 'audioReport')
+            if report == 'rendering|256|384|complete':
+                break
+            if not report.startswith('rendering') or time.monotonic() >= deadline:
+                raise ValueError(f'offline audio rendering: {report}')
+            time.sleep(.025)
+        print('offline audio paused twice, rendered 523 stereo frames and processed four script blocks', flush=True)
 
 
 def media_elements(client: capture.Cdp) -> None:
@@ -4570,6 +4639,7 @@ def connected(browser: Native, profile: Path | None = None, *, extensions: tuple
 
 
 CONTROL_CASES = {
+    Case.OFFLINE_AUDIO: offline_audio,
     Case.JPEG_IMAGE: lambda client: painted_resource(client, Case.JPEG_IMAGE),
     Case.WEBP: webp,
     Case.PROMISES: promises,

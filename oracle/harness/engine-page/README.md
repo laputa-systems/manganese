@@ -2374,14 +2374,14 @@ offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
 With Vanadium `2ac413aa`, [the new pair](#static-results) each passed
-95 Tinyland and 95 headless journeys, the full paired checks above
+96 Tinyland and 96 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
 [clipboard consent](#copying-subtitles),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
 in both modes. The Crabc renderer pool peaked at 125,972,480 bytes
-during the crawler and 125,845,504 in a repeat. Both binaries passed
+during the crawler and 125,882,368 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 On the first Crabc document-download run the renderer disconnected
@@ -3136,6 +3136,25 @@ now sets the entry URL and origin and initializes navigation history
 before preloads. The page has one current entry at index zero. The
 opaque document still has none.
 
+### Offline Web Audio
+
+Run `--case offline-audio` in [both modes](#tinyland-window). Repeat
+it on Hydrogen and the [direct host](../engine-host/README.md).
+All three rendered the same 523 stereo frames through a buffer
+source and gain node, including the partial final block. Check every
+sample, two exact suspension positions, rejection of a duplicate
+suspension, and the identity of the completion event's buffer and
+the resolved buffer. A second graph checks all four processing
+callbacks and the two-block delay before their samples reach output.
+
+The direct host uses a rendering thread. Starting one in the
+confined page ended the renderer. The [offline renderer](offline-audio.patch)
+now processes one render quantum per event loop turn. A queued
+script callback can run before the next quantum without waiting on
+the page thread. Suspension stops the chain until resume. The graph
+and output stay in checked control-thread cells. This exercises
+`OfflineAudioContext` and leaves device output and live playback open.
+
 ### Same-document history
 
 Use `--case fragments` to drive `Page.navigate` on the current
@@ -3466,15 +3485,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,864,704 byte static PIE,
-SHA-256 `03d1d41788b3b9e54a2d7e3ff3cc9cd45f46f01900d055eea24e97a5bb672930`.
+On 2026-12-29 the browser linked a 163,852,904 byte static PIE,
+SHA-256 `d56fd5a0dc3e7d5ac4d2db5f4d25e92c4b4b6b14774d6c214b7bae950060a946`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2ac413aadaa33ee5b98b9a0f005803302c49da28/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,294,840 bytes, SHA-256
-`ff3c0035deeda2017b1e9d8dc3b3020e02a7d210c1b10082a2f838084bc4deef`.
+The Crabc build was 164,282,912 bytes, SHA-256
+`5f644d5f05be0a6bf78f7f32e528531c7c493a0315d4bf1e05dfc694c92fcce5`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `09bdf5052a43`. To repeat the
+inventory byte for byte. Both report `b52f0c89ea19`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
@@ -3485,7 +3504,7 @@ That grade excludes browser integration.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 95 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 96 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -3495,10 +3514,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,756 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,741,184 bytes charged and the whole trial at
-  150,618,112. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,671,552 renderer bytes.
+  page used 88,760 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,556,864 bytes charged and the whole trial at
+  149,315,584. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,859,968 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3523,7 +3542,7 @@ That grade excludes browser integration.
   delegated pool for each trial passed on each libc. The cause
   remains open. Keep the immediate replacement check.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,204 KiB under
+  page or network worker. Network virtual size was 132,212 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3555,7 +3574,7 @@ contributed 209,274 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 40,399,143 |
+| LibWeb bindings archive including bundled Rust | 178 | 40,402,757 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 360 | 2,993,411 |
 | OpenSSL crypto | 858 | 3,461,957 |
