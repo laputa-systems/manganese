@@ -141,6 +141,13 @@ if [ "$variant" != requests ]; then
     sha256sum "$source" "$navigation" "$services" "$patches/record.patch" "$patches/services.patch" "$patches/queue.patch" "$patches/decommit.patch"
 fi
 if [ "$variant" = static ]; then
+    mkdir -p "$root/$bindings/web_locks"
+    for file in lock_table.rs lock_manager.rs; do
+        cp "$bindings/web_locks/$file" "$root/$bindings/web_locks/$file"
+    done
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/locks-binding.patch"
+    cat "$probe/web-locks.rs" >>"$root/$bindings/web_locks/lock_table.rs"
+    sha256sum "$probe/web-locks.rs" "$patches/locks-binding.patch"
     keys=Libraries/LibWeb/Rust/src/html/key_input.rs
     mkdir -p "$root/${keys%/*}"
     cat "$keys" "$probe/keyboard.rs" >"$root/$keys"

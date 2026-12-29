@@ -1,6 +1,7 @@
 """Exercise the pinned Allow Right-Click component through the suite popup."""
 
 import argparse
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -10,11 +11,17 @@ import tempfile
 import time
 
 from journey import (
-    SUITE_KEY, application, capture, connected, desktop_session, expect_paths, open_popup,
+    SUITE_KEY, application, capture, connected, desktop_session, expect_paths, extension_target, open_popup,
     peer_key, prepare_loopback, presented_png, renderer_pool, screenshot_png, text,
 )
 from settings import ASSETS, IDENTITY, POPUP, press
 
+DASHBOARD = {
+    'features/chatgpt/dashboard.css': '9269039b50dd060111339915bf7d831d02488884b8a3097e12d6bd4a5483eb4c',
+    'features/chatgpt/dashboard.html': '8959e1ea3bf1e689f020ff4fd56c656c63c47b237898e721f71a1309085417a0',
+    'features/chatgpt/dashboard.js': '1777e45f319e9ae83cc994354cf9a73a062de98b6a2925f24a9371d90a482863',
+}
+OPENER = '4dc483ae0d0ca2ba2392f7f2f79dc0bf37e70a48d41ac75fbcd45ffb020e8e8c'
 INJECT = {
     'inject/allow-right-click/core.js': 'de5098c4b013e126573c3bf2585149a00a0f66b08a28938dd9d94274a9dd19de',
     'inject/allow-right-click/mouse.js': '9382ddb4368e42b604c673c931607fbb9bf1060f8e2e4b2258d331297864dc0c',
@@ -56,10 +63,13 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
 """
 
 
-def package(suite: Path, root: Path, full: bool) -> None:
+def package(suite: Path, root: Path, full: bool, organizer: bool) -> None:
     if full:
         shutil.copytree(suite, root, ignore=shutil.ignore_patterns('_metadata'))
-    for name, checksum in (ASSETS | POPUP | INJECT).items():
+    assets = ASSETS | POPUP | INJECT
+    if organizer:
+        assets.update(DASHBOARD)
+    for name, checksum in assets.items():
         data = (suite / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != checksum:
             raise ValueError(f'expected production asset {name} at extensions 7e3cbdc')
@@ -71,10 +81,20 @@ def package(suite: Path, root: Path, full: bool) -> None:
     source = (suite.parent.parent / 'extension-allow-right-click/src/background.ts').read_bytes()
     if hashlib.sha256(source).hexdigest() != SOURCE:
         raise ValueError('expected Allow Right-Click at extensions 7e3cbdc')
-    transform = """import {stripTypeScriptTypes} from 'node:module';
-import {readFileSync} from 'node:fs';
-process.stdout.write(stripTypeScriptTypes(readFileSync(0, 'utf8')));"""
-    module = subprocess.run(['node', '--input-type=module', '-e', transform], input=source,
+    if organizer:
+        opener = (suite.parent.parent / 'extension-chatgpt/src/background.ts').read_bytes()
+        if hashlib.sha256(opener).hexdigest() != OPENER:
+            raise ValueError('expected ChatGPT Organizer at extensions 7e3cbdc')
+        start = opener.index(b'export const chatgptDashboardPath')
+        end = opener.index(b'export function isChatgptMessage')
+        source += b'\n' + opener[start:end] + b"""
+chrome.runtime.onMessage.addListener((request, sender, reply) => {
+    if (request.kind !== 'chatgpt/open-dashboard') return false;
+    openChatgptDashboard().then(() => reply({ok: true}), error => reply({error: String(error)}));
+    return true;
+});
+"""
+    module = subprocess.run(['node', Path(__file__).with_name('strip-types.mjs')], input=source,
                             stdout=subprocess.PIPE, check=True, timeout=15).stdout
     (root / 'worker.js').write_bytes(module + ENTRY.encode())
     manifest = {
@@ -82,11 +102,13 @@ process.stdout.write(stripTypeScriptTypes(readFileSync(0, 'utf8')));"""
         'action': {'default_popup': 'popup.html', 'default_title': 'Browser Extensions'},
         'permissions': ['activeTab', 'scripting'], 'background': {'service_worker': 'worker.js', 'type': 'module'},
     }
+    if organizer:
+        manifest['permissions'].append('storage')
     (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
 
 
-def wait_for(client: capture.Cdp, session: str, expression: str, expected: str) -> None:
-    deadline = time.monotonic() + 8
+def wait_for(client: capture.Cdp, session: str, expression: str, expected: str, timeout: int = 8) -> None:
+    deadline = time.monotonic() + timeout
     while (state := text(client, session, expression)) != expected:
         if time.monotonic() >= deadline:
             raise ValueError(f'expected {expected!r}, got {state!r} from {expression!r}')
@@ -122,12 +144,56 @@ def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None) -> N
         expect_paths(requests, '/menu')
 
 
+def exercise_organizer(client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, full: bool) -> None:
+    address = f'chrome-extension://{IDENTITY}/features/chatgpt/dashboard.html'
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
+    with application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _), capture.visit(client, url) as first:
+        def activate() -> str:
+            _, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
+            wait_for(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''", 'Not active')
+            if desktop is not None:
+                presented_png(desktop[1], screenshot_png(client, popup))
+            press(client, popup, 'chatgpt-dashboard', desktop)
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
+                raise ValueError('wrong popup detached')
+            return extension_target(client, address, 'ChatGPT Organizer')
+
+        target = activate()
+        page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+        state = "document.querySelector('.status')?.textContent ?? ''"
+        try:
+            if full:
+                wait_for(client, page, state, "Couldn't reach ChatGPT. Check your connection, then reload the page.", timeout=65)
+            else:
+                wait_for(client, page, state, 'The message port closed before a response was received.')
+            if text(client, page, "document.styleSheets.length + '|' + (typeof navigator.locks?.request)") != '1|function':
+                raise ValueError('expected the installed stylesheet and the Web Locks API')
+            if desktop is not None:
+                presented_png(desktop[1], screenshot_png(client, page))
+            client.send('Page.bringToFront', session=first)
+            if activate() != target:
+                raise ValueError('the second action did not select the existing dashboard')
+            if desktop is not None:
+                presented_png(desktop[1], screenshot_png(client, page))
+            print('Organizer', text(client, page, state), 'same target on second activation', flush=True)
+        finally:
+            if not client.send('Target.closeTarget', {'targetId': target})['success']:
+                raise ValueError('dashboard did not close')
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != page:
+                raise ValueError('wrong dashboard detached')
+        expect_paths(requests, '/menu')
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog='Example: %(prog)s --browser ./manganese --suite ./dist/extension-suite --organizer',
+    )
     target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument('--browser', type=Path)
-    target.add_argument('--hydrogen', type=Path)
+    target.add_argument('--browser', type=Path, help='combined static Manganese executable')
+    target.add_argument('--hydrogen', type=Path, help='pinned Hydrogen r2 executable')
     parser.add_argument('--suite', type=Path, required=True, help='production dist/extension-suite from extensions 7e3cbdc')
+    parser.add_argument('--organizer', action='store_true', help='open the installed ChatGPT Organizer twice offline')
     parser.add_argument('--full', action='store_true', help='install the complete suite instead of just Allow Right-Click')
     parser.add_argument('--tinyland', type=Path, help='drive the browser through native Wayland input')
     args = parser.parse_args()
@@ -138,8 +204,9 @@ def main() -> None:
         profile = Path(directory) / 'profile'
         profile.mkdir(mode=0o700)
         root = Path(directory).resolve() / 'extension-files'
-        package(args.suite.resolve(strict=True), root, args.full)
-        print('full suite' if args.full else 'Allow Right-Click component', flush=True)
+        package(args.suite.resolve(strict=True), root, args.full, args.organizer)
+        check = partial(exercise_organizer, full=args.full) if args.organizer else exercise
+        print('full suite' if args.full else 'component', 'Organizer' if args.organizer else 'Allow Right-Click', flush=True)
         if args.hydrogen:
             print('Hydrogen r2', capture.verify_browser(args.hydrogen), flush=True)
 
@@ -147,17 +214,17 @@ def main() -> None:
                 installed = client.send('Extensions.loadUnpacked', {'path': str(root)})
                 if installed['id'] != IDENTITY:
                     raise ValueError('unexpected extension ID')
-                exercise(client)
-            capture.replay(args.hydrogen, profile, '', ['right-click'], run)
+                check(client)
+            capture.replay(args.hydrogen, profile, '', ['organizer' if args.organizer else 'right-click'], run)
         elif args.tinyland:
             with renderer_pool.delegated(), desktop_session(
                 args.browser, args.tinyland.resolve(strict=True), f'--user-data-dir={profile}', f'--load-extension={root}',
             ) as (client, runtime, output):
-                exercise(client, (runtime, output))
+                check(client, (runtime, output))
         else:
             with renderer_pool.delegated(), connected(args.browser, profile, extensions=(root,)) as client:
-                exercise(client)
+                check(client)
 
 
 if __name__ == '__main__':
-    main()
+    capture.run_interruptible(main, force_on_second=True)

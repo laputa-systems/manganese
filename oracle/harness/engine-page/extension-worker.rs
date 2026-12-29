@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::Pin;
+use std::rc::{Rc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -28,12 +29,13 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 struct Call {
     tab: Option<NonZeroU32>,
     json: String,
-    reply: Sender<String>,
+    reply: Sender<Payload>,
 }
 
 enum Delivery {
     Connect { tab: Option<NonZeroU32>, name: String, port: Sender<String> },
     Port { port: Sender<String>, data: Option<String> },
+    Answer { serial: NonZeroU32, json: String },
     Message(Call),
     Tab { tab: NonZeroU32, window: NonZeroU32, event: TabEvent },
     Reset,
@@ -78,8 +80,75 @@ impl Drop for Port {
     }
 }
 
+struct PageCall {
+    json: String,
+    reply: Sender<String>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Documents(Rc<RefCell<Vec<Weak<Sender<PageCall>>>>>);
+
+type Answer = Pin<Box<dyn Future<Output = (NonZeroU32, String)>>>;
+
+impl Documents {
+    pub(crate) fn register(&self, page: &mut Mailbox) -> Option<()> {
+        let mut live = self.0.borrow_mut();
+        live.retain(|sender| sender.upgrade().is_some());
+        if live.len() >= MAX_QUEUED || page.document.is_some() { return None; }
+        let (sender, calls) = channel::bounded(MAX_QUEUED);
+        let sender = Rc::new(sender);
+        live.push(Rc::downgrade(&sender));
+        page.document = Some(Document { _owner: sender, calls: Box::pin(calls), sequence: 0, waiting: Vec::new() });
+        Some(())
+    }
+
+    fn broadcast(&self, number: NonZeroU32, json: String) -> Answer {
+        let (reply, value) = channel::bounded(1);
+        for document in self.0.borrow().iter().filter_map(Weak::upgrade) {
+            let _ = document.try_send(PageCall { json: json.clone(), reply: reply.clone() });
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        Box::pin(async move {
+            let text = or(async { value.recv().await.unwrap_or_default() },
+                async { Timer::at(deadline).await; String::new() }).await;
+            (number, text)
+        })
+    }
+}
+
+struct Document {
+    _owner: Rc<Sender<PageCall>>,
+    calls: Pin<Box<Receiver<PageCall>>>,
+    sequence: u32,
+    waiting: Vec<(NonZeroU32, Sender<String>)>,
+}
+
+impl Document {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<ExtensionMessage> {
+        self.waiting.retain(|(_, reply)| !reply.is_closed());
+        while let Poll::Ready(Some(call)) = self.calls.as_mut().poll_next(cx) {
+            if self.waiting.len() >= MAX_QUEUED || call.reply.is_closed() { continue; }
+            let Some(next) = self.sequence.checked_add(1).and_then(NonZeroU32::new) else { continue };
+            self.sequence = next.get();
+            self.waiting.push((next, call.reply));
+            return Poll::Ready(ExtensionMessage { slot: None, serial: next, payload: Payload::Broadcast(call.json) });
+        }
+        Poll::Pending
+    }
+
+    fn reply(&mut self, serial: NonZeroU32, json: String) -> io::Result<()> {
+        if serial.get() > self.sequence { return Err(invalid()); }
+        if let Some(index) = self.waiting.iter().position(|(id, _)| *id == serial) {
+            let (_, sender) = self.waiting.swap_remove(index);
+            if !json.is_empty() { let _ = sender.try_send(json); }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Mailbox {
+    document: Option<Document>,
     routes: Vec<(Option<WorldSlot>, Route, u32)>,
     ports: Vec<Port>,
     replies: Vec<Pin<Box<dyn Future<Output = ExtensionMessage>>>>,
@@ -99,6 +168,10 @@ impl Mailbox {
         let (_, route, last) = self.routes.iter_mut().find(|entry| entry.0 == slot)
             .ok_or(io::ErrorKind::PermissionDenied)?;
         match payload {
+            Payload::DocumentReply(json) if slot.is_none() => {
+                self.document.as_mut().ok_or_else(invalid)?.reply(serial, json)?;
+            }
+            Payload::Unanswered | Payload::DocumentReply(_) | Payload::Broadcast(_) => return Err(invalid()),
             Payload::Message(json) => {
                 if self.replies.len() >= MAX_QUEUED || json.is_empty() || serial.get() <= *last {
                     return Err(invalid());
@@ -108,8 +181,8 @@ impl Mailbox {
                 // A full queue closes just this response channel.
                 let _ = route.0.try_send(Delivery::Message(Call { tab, json, reply }));
                 self.replies.push(Box::pin(async move {
-                    let json = result.recv().await.unwrap_or_default();
-                    ExtensionMessage { slot, serial, payload: Payload::Message(json) }
+                    let payload = result.recv().await.unwrap_or_else(|_| Payload::Message(String::new()));
+                    ExtensionMessage { slot, serial, payload }
                 }));
             }
             Payload::Connect(name) => {
@@ -136,6 +209,9 @@ impl Mailbox {
     }
 
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<ExtensionMessage> {
+        if let Some(document) = &mut self.document && let Poll::Ready(call) = document.poll(cx) {
+            return Poll::Ready(call);
+        }
         for (index, result) in self.replies.iter_mut().enumerate() {
             if let Poll::Ready(message) = result.as_mut().poll(cx) {
                 drop(self.replies.swap_remove(index));
@@ -193,10 +269,12 @@ pub(crate) struct Background {
     body: Vec<u8>,
     calls: Receiver<Delivery>,
     settings: Option<StorageKey>,
+    documents: Documents,
 }
 
 impl Background {
-    pub(crate) fn module(extension: &str, path: &str, mut preload: String, source: &str, settings: Option<StorageKey>) -> io::Result<(Route, Self)> {
+    pub(crate) fn module(extension: &str, path: &str, mut preload: String, source: &str,
+        settings: Option<StorageKey>, documents: Documents) -> io::Result<(Route, Self)> {
         let preload_bytes = preload.len().try_into().map_err(|_| invalid())?;
         if source.is_empty() || preload.len() + source.len() > web_protocol::MAX_SCRIPT {
             return Err(invalid());
@@ -204,7 +282,7 @@ impl Background {
         preload.push_str(source);
         let (sender, calls) = channel::bounded(MAX_QUEUED);
         let address = format!("chrome-extension://{extension}/{path}");
-        Ok((Route(sender), Self { extension: extension.to_owned(), address, preload_bytes, body: preload.into_bytes(), calls, settings }))
+        Ok((Route(sender), Self { extension: extension.to_owned(), address, preload_bytes, body: preload.into_bytes(), calls, settings, documents }))
     }
 
     async fn serve(self, storage: &RefCell<Storage>, scripts: &Sender<ScriptCall>, events: &EventPublisher) -> io::Result<()> {
@@ -233,17 +311,32 @@ impl Background {
         ).await?;
         worker.send(first).await?;
         let mut last_request = 0;
+        let mut answers: Vec<Answer> = Vec::new();
         loop {
             if Instant::now() >= worker.deadline {
                 return if worker.pending.is_empty() { Ok(()) } else { Err(io::ErrorKind::TimedOut.into()) };
             }
             let next = worker.next;
             let message = worker.turn(ToPage::TakeRequest { id: next }, None).await?;
-            if let FromPage::InjectScript { serial, .. } | FromPage::TabAction { serial, .. } = &message {
+            if let FromPage::InjectScript { serial, .. } | FromPage::TabAction { serial, .. }
+                | FromPage::ManageTabs { serial, .. }
+                | FromPage::ExtensionMessage { message: ExtensionMessage { serial, payload: Payload::Broadcast(_), .. }, .. } = &message
+            {
                 if serial.get() <= last_request { return Err(invalid()); }
                 last_request = serial.get();
             }
             let wake = match message {
+                FromPage::ManageTabs { serial, request, .. } => {
+                    use web_protocol::{ExtensionTabs, MAX_WORKER_MESSAGE};
+                    let json = match request {
+                        ExtensionTabs::Query => events.list_tabs(&self.extension, MAX_WORKER_MESSAGE),
+                        ExtensionTabs::OpenPage(url) => events.open_package_tab(&self.extension, &url),
+                        ExtensionTabs::Activate(tab) => events.activate_tab(&self.extension, tab, MAX_WORKER_MESSAGE),
+                        ExtensionTabs::FocusWindow(window) => events.focus_window(&self.extension, window),
+                    }.unwrap_or_default();
+                    worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
+                    continue;
+                }
                 FromPage::TabAction { serial, tab, action: request, .. } => {
                     let json = action(events, &self.extension, tab, request).unwrap_or_default();
                     worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
@@ -261,6 +354,11 @@ impl Background {
                     worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
                     continue;
                 }
+                FromPage::ExtensionMessage { message: ExtensionMessage { slot: None, serial, payload: Payload::Broadcast(json) }, .. } => {
+                    if answers.len() >= MAX_QUEUED { return Err(invalid()); }
+                    answers.push(self.documents.broadcast(serial, json));
+                    continue;
+                }
                 FromPage::ExtensionMessage { message, .. } => {
                     worker.complete(message).await?;
                     continue;
@@ -272,7 +370,16 @@ impl Background {
                 _ => return Err(invalid()),
             };
             let timer = async { Timer::at(wake.min(worker.deadline)).await; None };
-            if let Some(call) = or(timer, async { self.calls.recv().await.ok() }).await {
+            let answer = std::future::poll_fn(|cx| {
+                for (index, future) in answers.iter_mut().enumerate() {
+                    if let Poll::Ready((serial, json)) = future.as_mut().poll(cx) {
+                        drop(answers.swap_remove(index));
+                        return Poll::Ready(Some(Delivery::Answer { serial, json }));
+                    }
+                }
+                Poll::Pending
+            });
+            if let Some(call) = or(answer, or(timer, async { self.calls.recv().await.ok() })).await {
                 match call {
                     Delivery::Reset => return Ok(()),
                     Delivery::Message(ref msg) if worker.pending.len() >= MAX_QUEUED || msg.reply.is_closed() => {}
@@ -299,7 +406,7 @@ struct Agent<'a> {
     next: NonZeroU64,
     sequence: u32,
     ports: Vec<(NonZeroU32, Sender<String>)>,
-    pending: Vec<(NonZeroU32, Instant, Sender<String>)>,
+    pending: Vec<(NonZeroU32, Instant, Sender<Payload>)>,
     deadline: Instant,
 }
 
@@ -371,6 +478,9 @@ impl<'a> Agent<'a> {
                 if data.is_none() { self.ports.swap_remove(index); }
                 self.dispatch(serial, None, data.map_or(Payload::Disconnect, Payload::Post)).await?;
             }
+            Delivery::Answer { serial, json } => {
+                self.turn(ToPage::ExtensionResult { id: self.next, serial, json }, None).await?;
+            }
             Delivery::Tab { tab, window, event } => {
                 let reply = self.turn(ToPage::ExtensionTab { id: self.next, tab, window, event }, None).await?;
                 if !matches!(reply, FromPage::Completed { .. }) { return Err(invalid()); }
@@ -385,12 +495,12 @@ impl<'a> Agent<'a> {
         let ExtensionMessage { slot, serial, payload } = message;
         if slot.is_some() { return Err(invalid()); }
         match payload {
-            Payload::Message(json) => {
+            Payload::Message(_) | Payload::Unanswered => {
                 let index = self.pending.iter().position(|p| p.0 == serial).ok_or_else(invalid)?;
                 let (_, _, reply) = self.pending.swap_remove(index);
-                let _ = reply.try_send(json);
+                let _ = reply.try_send(payload);
             }
-            Payload::Connect(_) => return Err(invalid()),
+            Payload::Connect(_) | Payload::Broadcast(_) | Payload::DocumentReply(_) => return Err(invalid()),
             Payload::Post(json) => {
                 let index = self.ports.iter().position(|p| p.0 == serial).ok_or_else(invalid)?;
                 if self.ports[index].1.try_send(json).is_err() {
@@ -438,11 +548,11 @@ mod tests {
         assert_eq!(first.tab, NonZeroU32::new(7));
         assert_eq!(second.tab, first.tab);
         drop(a);
-        assert!(stale.reply.try_send("0".into()).is_err());
-        second.reply.try_send("35".into()).unwrap();
+        assert!(stale.reply.try_send(Payload::Message("0".into())).is_err());
+        second.reply.try_send(Payload::Message("35".into())).unwrap();
         let reply = smol::block_on(std::future::poll_fn(|cx| b.poll(cx)));
         assert_eq!((reply.slot, reply.serial.get(), reply.payload.text()), (slot, 2, "35"));
-        first.reply.try_send("21".into()).unwrap();
+        first.reply.try_send(Payload::Message("21".into())).unwrap();
         assert_eq!(smol::block_on(std::future::poll_fn(|cx| b.poll(cx))), message);
     }
 
@@ -529,6 +639,68 @@ mod tests {
     }
 
     #[test]
+    fn worker_delivery_is_private_accepts_one_answer_and_expires_at_document_teardown() {
+        let documents = Documents::default();
+        let (tx, _rx) = channel::bounded(1);
+        let open = || {
+            let mut page = Mailbox::default();
+            page.bind(None, &Route(tx.clone()));
+            documents.register(&mut page).unwrap();
+            page
+        };
+        let mut first = open();
+        let mut second = open();
+        let serial = NonZeroU32::MAX;
+        let send = documents.broadcast(serial, "7".into());
+        let read = |page: &mut Mailbox| smol::block_on(std::future::poll_fn(|cx| page.poll(cx)));
+        let request = read(&mut first);
+        assert_eq!(request.payload, Payload::Broadcast("7".into()));
+        assert_eq!(request.serial, NonZeroU32::MIN);
+        assert_eq!(read(&mut second), request);
+        let answer = |value: &str| ExtensionMessage { payload: Payload::DocumentReply(value.into()), ..request.clone() };
+        let mut stranger = Mailbox::default();
+        stranger.bind(None, &Route(tx));
+        assert!(stranger.submit(answer("42"), None).is_err());
+        let mut forged = answer("99");
+        forged.serial = serial;
+        assert!(second.submit(forged, None).is_err());
+        second.submit(answer("21"), None).unwrap();
+        first.submit(answer("49"), None).unwrap();
+        assert_eq!(smol::block_on(send), (serial, "21".into()));
+        let closing = documents.broadcast(serial, "0".into());
+        assert_eq!(read(&mut first).serial.get(), 2);
+        drop(first);
+        drop(second);
+        assert_eq!(smol::block_on(smol::future::poll_once(closing)), Some((serial, String::new())));
+        assert_eq!(smol::block_on(documents.broadcast(serial, "7".into())), (serial, String::new()));
+    }
+
+    #[test]
+    fn document_limit_recovers_slots_on_close() {
+        let documents = Documents::default();
+        let mut pages: Vec<_> = (0..MAX_QUEUED).map(|_| Mailbox::default()).collect();
+        for page in &mut pages { documents.register(page).unwrap(); }
+        let mut extra = Mailbox::default();
+        assert!(documents.register(&mut extra).is_none());
+        pages.pop();
+        documents.register(&mut extra).unwrap();
+        assert!(documents.register(&mut extra).is_none());
+    }
+
+    #[test]
+    fn only_the_worker_can_decline_a_reply_on_a_live_request() {
+        let (tx, rx) = channel::bounded(1);
+        let mut page = Mailbox::default();
+        page.bind(None, &Route(tx));
+        let ignored = ExtensionMessage { payload: Payload::Unanswered, ..order(None, 1) };
+        assert!(page.submit(ignored.clone(), None).is_err());
+        page.submit(order(None, 1), None).unwrap();
+        let Delivery::Message(call) = rx.try_recv().unwrap() else { panic!() };
+        call.reply.try_send(Payload::Unanswered).unwrap();
+        assert_eq!(smol::block_on(std::future::poll_fn(|cx| page.poll(cx))), ignored);
+    }
+
+    #[test]
     fn a_full_worker_queue_closes_only_the_unaccepted_request() {
         let (tx, rx) = channel::bounded(1);
         let mut page = Mailbox::default();
@@ -536,9 +708,9 @@ mod tests {
         page.submit(order(None, 1), None).unwrap();
         page.submit(order(None, 2), None).unwrap();
         let reply = smol::block_on(std::future::poll_fn(|cx| page.poll(cx)));
-        assert_eq!((reply.serial.get(), reply.payload.text()), (2, ""));
+        assert_eq!((reply.serial.get(), reply.payload), (2, Payload::Message(String::new())));
         let Delivery::Message(call) = rx.try_recv().unwrap() else { panic!() };
-        call.reply.try_send("21".into()).unwrap();
+        call.reply.try_send(Payload::Message("21".into())).unwrap();
         assert_eq!(smol::block_on(std::future::poll_fn(|cx| page.poll(cx))), order(None, 1));
     }
 }

@@ -246,6 +246,9 @@ pub(super) fn extension_kind(payload: &ExtensionPayload) -> c_int {
         ExtensionPayload::Message(_) => 0,
         ExtensionPayload::Connect(_) => 1,
         ExtensionPayload::Post(_) => 2,
+        ExtensionPayload::Broadcast(_) => 5,
+        ExtensionPayload::DocumentReply(_) => 6,
+        ExtensionPayload::Unanswered => 4,
         ExtensionPayload::Disconnect => 3,
     }
 }
@@ -258,6 +261,18 @@ pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure
     let Some(serial) = NonZeroU32::new(serial) else { return Ok(None) };
     let slot = if slot == 0 { None } else { Some(web_protocol::WorldSlot::new(slot).map_err(|_| Failure::Internal)?) };
     let text = std::str::from_utf8(data.get(..size).ok_or(Failure::Internal)?).map_err(|_| Failure::Internal)?;
+    if kind >= 12 {
+        use web_protocol::ExtensionTabs;
+        if slot.is_some() { return Err(Failure::Internal); }
+        let request = match (kind, NonZeroU32::new(tab)) {
+            (12, None) if text.is_empty() => ExtensionTabs::Query,
+            (13, None) if !text.is_empty() => ExtensionTabs::OpenPage(text.to_owned()),
+            (14, Some(number)) if text.is_empty() => ExtensionTabs::Activate(number),
+            (15, Some(number)) if text.is_empty() => ExtensionTabs::FocusWindow(number),
+            _ => return Err(Failure::Internal),
+        };
+        return Ok(Some(FromPage::ManageTabs { id, serial, request }));
+    }
     if let Some(tab) = NonZeroU32::new(tab) {
         if slot.is_some() { return Err(Failure::Internal); }
         if kind >= 5 {
@@ -290,6 +305,9 @@ pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure
         0 => ExtensionPayload::Message(text.to_owned()),
         1 => ExtensionPayload::Connect(text.to_owned()),
         2 if !text.is_empty() => ExtensionPayload::Post(text.to_owned()),
+        5 if !text.is_empty() && slot.is_none() => ExtensionPayload::Broadcast(text.to_owned()),
+        6 if slot.is_none() => ExtensionPayload::DocumentReply(text.to_owned()),
+        4 if text.is_empty() && slot.is_none() => ExtensionPayload::Unanswered,
         3 if text.is_empty() => ExtensionPayload::Disconnect,
         _ => return Err(Failure::Internal),
     };

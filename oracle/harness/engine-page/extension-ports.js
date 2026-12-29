@@ -55,5 +55,33 @@
             }
         }
     }
-    return {open, receive, event, full: () => ports.size >= 16};
+    function deliver(messages, json, sender, respond) {
+        let open = true;
+        function finish(text) {
+            if (!open) return;
+            open = false;
+            try { respond(text); }
+            catch { respond(''); }
+        }
+        function reply(value) {
+            try { finish(stringify(value) ?? 'null'); }
+            catch { finish(''); }
+        }
+        let deferred = false;
+        for (const callback of [...messages]) {
+            try {
+                const result = callback(parse(json), sender(), reply);
+                if (result === true) deferred = true;
+                if (result instanceof Promise) {
+                    deferred = true;
+                    result.then(reply, () => finish(''));
+                }
+            } catch {}
+        }
+        if (open && !deferred) {
+            open = false;
+            respond(undefined);
+        }
+    }
+    return {open, receive, event, deliver, full: () => ports.size >= 16};
 }

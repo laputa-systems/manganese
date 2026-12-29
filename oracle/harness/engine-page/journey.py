@@ -52,6 +52,7 @@ class Case(StrEnum):
     PROMISES = 'promises'
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
+    WEB_LOCKS = 'web-locks'
     TURNS = 'turns'
     GEOMETRY = 'geometry'
     MARGINS = 'margins'
@@ -75,6 +76,9 @@ class Case(StrEnum):
     WORKER_SETTINGS = 'worker-settings'
     EXTENSION_SCRIPTING = 'extension-scripting'
     EXTENSION_SENDER = 'extension-sender'
+    EXTENSION_BROADCAST = 'extension-broadcast'
+    EXTENSION_CALLBACK = 'extension-callback'
+    EXTENSION_MANAGER = 'extension-manager'
     EXTENSION_LOOKUP = 'extension-lookup'
     EXTENSION_BADGE = 'extension-badge'
     EXTENSION_PORTS = 'extension-ports'
@@ -2545,6 +2549,96 @@ def remote_paint(client: capture.Cdp) -> None:
             print('remote child matched the clipped, occluded local tile', reference, flush=True)
 
 
+def web_locks(client: capture.Cdp) -> None:
+    def wait(page: str, expected: str) -> None:
+        deadline = time.monotonic() + 5
+        while (state := text(client, page, 'globalThis.result')) != expected:
+            if time.monotonic() >= deadline:
+                raise ValueError(f'Web Locks expected {expected!r}, got {state!r}')
+            time.sleep(.025)
+
+    hold = """globalThis.result = 'asking';
+        navigator.locks.request('edit', lock => new Promise(finish => {
+            globalThis.result = lock.name + '/' + lock.mode;
+            globalThis.finish = finish;
+        })).then(value => { globalThis.result = value; });
+        'requested'"""
+    check = """globalThis.result = 'checking';
+        navigator.locks.request('edit', {ifAvailable: true}, lock => {
+            globalThis.result = lock ? lock.name : 'busy';
+        });
+        'checked'"""
+    snapshot = """globalThis.result = 'querying';
+        navigator.locks.query().then(s => {
+            const label = list => list.map(lock => lock.name + '/' + lock.mode).join(',');
+            globalThis.result = label(s.held) + '|' + label(s.pending);
+        });
+        'queried'"""
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
+    assets = {'/menu': ('text/html', menu)}
+    with application('', assets=assets) as (url, _, _, _), application('', assets=assets) as (other, _, _, _):
+        with capture.visit(client, url) as waiter, capture.visit(client, other) as independent:
+            with capture.visit(client, url) as owner:
+                text(client, owner, hold)
+                wait(owner, 'edit/exclusive')
+                text(client, waiter, check)
+                wait(waiter, 'busy')
+                text(client, independent, check)
+                wait(independent, 'edit')
+                text(client, waiter, hold)
+                text(client, owner, snapshot)
+                wait(owner, 'edit/exclusive|edit/exclusive')
+            wait(waiter, 'edit/exclusive')
+            text(client, waiter, "finish('saved'); 'finishing'")
+            wait(waiter, 'saved')
+            text(client, waiter, snapshot)
+            wait(waiter, '|')
+            print('Web Locks same-origin exclusion, independent origin, queue, close and release', flush=True)
+
+        readers = """globalThis.result = 'reading';
+            navigator.locks.request('茶', {mode:'shared'}, lock => new Promise(finish => {
+                globalThis.result = lock.name + '/' + lock.mode;
+                globalThis.finish = finish;
+            })).catch(error => { globalThis.result = error.name; });
+            'read'"""
+        writing = """globalThis.cancel = new AbortController();
+            globalThis.result = 'waiting';
+            navigator.locks.request('茶', {signal: cancel.signal}, () => {
+                globalThis.result = 'unexpected grant';
+            }).catch(error => { globalThis.result = error.name; });
+            'queued'"""
+        with capture.visit(client, url) as first, capture.visit(client, url) as second, capture.visit(client, url) as writer:
+            for page in first, second:
+                text(client, page, readers)
+                wait(page, '茶/shared')
+            text(client, writer, writing)
+            text(client, writer, """globalThis.queue = '';
+                navigator.locks.query().then(s => {
+                    const owners = new Set([...s.held, ...s.pending].map(lock => lock.clientId));
+                    globalThis.queue = [s.held.length, s.pending[0]?.mode, owners.size].join('/');
+                });
+                'query'""")
+            deadline = time.monotonic() + 5
+            while not (queue := text(client, writer, 'globalThis.queue')):
+                if time.monotonic() >= deadline:
+                    raise ValueError('lock query did not complete')
+                time.sleep(.025)
+            if queue != '2/exclusive/3':
+                raise ValueError(f'expected distinct clients and a queued writer, got {queue!r}')
+            text(client, writer, "cancel.abort(); 'canceled'")
+            wait(writer, 'AbortError')
+            text(client, writer, """globalThis.result = 'stealing';
+                navigator.locks.request('茶', {steal:true}, lock => lock.mode)
+                    .then(value => { globalThis.result = value; });
+                'requested'""")
+            wait(writer, 'exclusive')
+            for page in first, second:
+                wait(page, 'AbortError')
+            text(client, writer, snapshot)
+            wait(writer, '|')
+            print('Web Locks shared readers, queued writer abort, client identities and exclusive steal', flush=True)
+
+
 def remote_frame(client: capture.Cdp) -> None:
     child = ('text/html', b"""<!doctype html><title>Order</title>
         <body style="margin:0;background:#0080ff"><script>
@@ -4001,6 +4095,9 @@ CONTROL_CASES = {
     Case.WORKER_SETTINGS: lambda client: worker_settings(client),
     Case.EXTENSION_SCRIPTING: lambda client: extension_scripting(client),
     Case.EXTENSION_SENDER: lambda client: extension_sender(client),
+    Case.EXTENSION_BROADCAST: lambda client: extension_broadcast(client),
+    Case.EXTENSION_CALLBACK: lambda client: extension_callback(client),
+    Case.EXTENSION_MANAGER: lambda client: extension_manager(client),
     Case.EXTENSION_LOOKUP: lambda client: extension_lookup(client),
     Case.EXTENSION_BADGE: lambda client: extension_badge(client),
     Case.EXTENSION_PORTS: lambda client: extension_ports(client),
@@ -4015,6 +4112,7 @@ CONTROL_CASES = {
     Case.OBJECT_HANDLES: object_handles,
     Case.CHILD_TREE: child_tree,
     Case.CHILD_NETWORK: child_network,
+    Case.WEB_LOCKS: web_locks,
     Case.REMOTE_FRAME: remote_frame,
     Case.REMOTE_PAINT: remote_paint,
     Case.REMOTE_INPUT: remote_input,
@@ -4060,6 +4158,12 @@ A second Ctrl-C forces exit. Restart from the beginning.
                       help='drive the Wayland window and TodoMVC apps with Tinyland and remote-host')
     mode.add_argument('--background-scripting', action='store_true',
                       help='direct Ladybird scripting control with a background page and host permission')
+    mode.add_argument('--background-broadcast', action='store_true',
+                      help='direct Ladybird control for delivery to a live package page with a background page')
+    mode.add_argument('--background-callback', action='store_true',
+                      help='direct Ladybird control for mixed promise and callback messaging with a background page')
+    mode.add_argument('--background-manager', action='store_true',
+                      help='direct Ladybird control for opening and focusing an extension tab with a background page')
     mode.add_argument('--background-lookup', action='store_true',
                       help='direct Ladybird control for worker tab lookup with a background page')
     mode.add_argument('--background-badge', action='store_true',
@@ -4085,6 +4189,12 @@ A second Ctrl-C forces exit. Restart from the beginning.
         parser.error('--tinyland requires --browser and --limits delegated')
     if args.background_scripting and args.hydrogen:
         parser.error('--background-scripting requires --browser')
+    if args.background_broadcast and args.hydrogen:
+        parser.error('--background-broadcast requires --browser')
+    if args.background_callback and args.hydrogen:
+        parser.error('--background-callback requires --browser')
+    if args.background_manager and args.hydrogen:
+        parser.error('--background-manager requires --browser')
     if args.background_lookup and args.hydrogen:
         parser.error('--background-lookup requires --browser')
     if args.background_badge and args.hydrogen:
@@ -4118,6 +4228,15 @@ A second Ctrl-C forces exit. Restart from the beginning.
     with renderer_pool.budget(args.limits):
         if args.background_scripting:
             extension_scripting(browser, direct=True)
+            return
+        if args.background_broadcast:
+            extension_broadcast(browser, service=False)
+            return
+        if args.background_callback:
+            extension_callback(browser, service=False)
+            return
+        if args.background_manager:
+            extension_manager(browser, service=False)
             return
         if args.background_lookup:
             extension_lookup(browser, service=False)
@@ -5022,6 +5141,219 @@ def extension_sender(browser: Path | capture.Cdp) -> None:
     print('worker received the browser tab number and frame for content and options, neither for popup', flush=True)
 
 
+def tab_request(client: capture.Cdp, page: str, key: str | int = 'sender') -> object:
+    text(client, page, f"""delete document.documentElement.dataset.reply;
+        document.documentElement.dataset.request = {json.dumps(str(key))};
+        document.dispatchEvent(new Event('order')); ''""")
+    deadline = time.monotonic() + 5
+    while not (reply := text(client, page, "document.documentElement.dataset.reply || ''")):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'missing tab worker response for {key}')
+        time.sleep(.025)
+    return json.loads(reply)
+
+
+def extension_broadcast(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'options_page': 'dashboard.html',
+        'background': {'type': 'module', **entry},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    worker = """
+chrome.runtime.onMessage.addListener((key, sender, reply) => {
+    if (key === 'price') { reply(7); return; }
+    (async () => {
+        if (key === 'open') {
+            const url = chrome.runtime.getURL('dashboard.html');
+            await chrome.tabs.create({url, active: true});
+            return url;
+        }
+        return await chrome.runtime.sendMessage({qty: 3});
+    })().then(reply, () => reply('unavailable'));
+    return true;
+});
+"""
+    dashboard = """
+const {runtime} = chrome;
+function order(item, sender, reply) {
+    if (sender.id !== runtime.id || sender.tab || !item.qty) return;
+    runtime.sendMessage('price').then(price => { reply(price * item.qty); reply(999); });
+    return true;
+}
+runtime.onMessage.addListener(order);
+if (runtime.onMessage.hasListener(order)) document.title = 'Ready';
+"""
+    content = """document.addEventListener('order', async () => {
+    const node = document.documentElement;
+    node.dataset.reply = JSON.stringify(await chrome.runtime.sendMessage(node.dataset.request));
+});"""
+    menu = b'<!doctype html><link rel="icon" href="data:,"><title>Orders</title>'
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'orders.js').write_text(worker)
+        (root / 'dashboard.html').write_text('<!doctype html><title>Orders</title><script src="dashboard.js"></script>')
+        (root / 'dashboard.js').write_text(dashboard)
+        (root / 'load.js').write_text(content)
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            address = tab_request(client, page, 'open')
+            if not isinstance(address, str) or not address.endswith('/dashboard.html'):
+                raise ValueError(f'failed to open listener: {address!r}')
+            target = extension_target(client, address, 'Ready' if service else None)
+            session = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+            if text(client, session, 'document.title') != 'Ready':
+                raise ValueError('listener unavailable')
+            result = tab_request(client, page, 'quote')
+            if result != 21:
+                raise ValueError(f'expected first dashboard response, got {result!r}')
+            client.send('Target.closeTarget', {'targetId': target})
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != session:
+                raise ValueError('unexpected listener session detached')
+            closed = tab_request(client, page, 'quote')
+            if closed != 'unavailable':
+                raise ValueError(f'expected rejection without a recipient, got {closed!r}')
+            expect_paths(requests, '/menu')
+    print('worker reached its packaged page, handled a nested message and rejected after close', flush=True)
+
+
+def extension_callback(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'background': {'type': 'module', **entry},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    worker = """
+chrome.runtime.onMessage.addListener((request, sender, reply) => {
+    if (request === 'ignored') return;
+    setTimeout(() => reply(request * 7), request === 3 ? 50 : 5);
+    return true;
+});
+"""
+    content = """
+document.addEventListener('order', async () => {
+    const node = document.documentElement;
+    const {runtime} = chrome;
+    function call(key) {
+        return new Promise(resolve => {
+            let returned = false;
+            const value = runtime.sendMessage(key, function (answer) {
+                const error = runtime.lastError?.message;
+                const args = arguments.length;
+                queueMicrotask(() => {
+                    const microtask = runtime.lastError?.message;
+                    setTimeout(() => resolve({returned, answer, args, error, microtask, leaked: !!runtime.lastError}), 0);
+                });
+            });
+            returned = value === undefined;
+        });
+    }
+    try {
+        const replies = await Promise.all([call(3), runtime.sendMessage(5), call('ignored'),
+            runtime.sendMessage('ignored').then(value => typeof value, error => error.message)]);
+        node.dataset.reply = JSON.stringify(replies);
+    } catch (error) { node.dataset.reply = JSON.stringify(String(error)); }
+});
+"""
+    menu = b'<!doctype html><link rel="icon" href="data:,"><title>Orders</title>'
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'orders.js').write_text(worker)
+        (root / 'load.js').write_text(content)
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            replies = tab_request(client, page, 'quote')
+            if replies != [{'returned': True, 'answer': 21, 'args': 1, 'leaked': False}, 35,
+                           {'returned': True, 'args': 0, 'leaked': False,
+                            'error': 'The message port closed before a response was received.',
+                            'microtask': 'The message port closed before a response was received.'}, 'undefined']:
+                raise ValueError(f'unexpected extension callbacks: {replies!r}')
+            expect_paths(requests, '/menu')
+    print('concurrent promise and callback replies, lastError cleared after the callback', flush=True)
+
+
+def extension_manager(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'options_page': 'dashboard.html',
+        'background': {'type': 'module', **entry},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    if not service:
+        manifest['permissions'] = ['tabs']
+    background = """
+const {tabs, windows, runtime} = chrome;
+const url = runtime.getURL('dashboard.html');
+runtime.onMessage.addListener((key, sender, respond) => {
+    (async () => {
+        if (key === 'invalid') {
+            const results = await Promise.allSettled([
+                tabs.update(2147483647, {active: true}), windows.update(2147483647, {focused: true})
+            ]);
+            return results.map(r => r.status);
+        }
+        const list = await tabs.query({});
+        const mine = list.find(t => t.id === sender.tab.id);
+        if (!mine) throw new Error('missing sender tab');
+        if (runtime.getManifest().permissions?.includes('tabs')) {
+            if (!mine.url || mine.title !== 'Orders') throw new Error('missing permitted tab details');
+        } else if (mine.url || mine.title) throw new Error('expected a restricted sender tab');
+        const existing = list.find(t => t.url === url);
+        if (existing) {
+            const target = await tabs.update(existing.id, {active: true});
+            const active = await windows.update(existing.windowId, {focused: true});
+            return [target.id, target.active, active.id === existing.windowId, active.focused];
+        }
+        const tab = await tabs.create({url, active: true});
+        return [tab.id, tab.active, url];
+    })().then(respond, e => respond(String(e)));
+    return true;
+});
+"""
+    content = """document.addEventListener('order', async () => {
+    const node = document.documentElement;
+    node.dataset.reply = JSON.stringify(await chrome.runtime.sendMessage(node.dataset.request));
+});"""
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
+
+    assets = {path: ('text/html', menu) for path in ('/menu', '/menu?next')}
+    with tempfile.TemporaryDirectory() as directory, application('', assets=assets) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'dashboard.html').write_text('<!doctype html><title>Dashboard</title>')
+        (root / 'orders.js').write_text(background)
+        (root / 'load.js').write_text(content)
+        with unpacked(browser, root) as client, capture.visit(client, url) as first:
+            created = tab_request(client, first, 'open')
+            if not isinstance(created, list) or len(created) != 3 or created[0] < 1 or created[1] is not True:
+                raise ValueError(f'failed to open dashboard: {created!r}')
+            address = created[2]
+            if service and address != f'chrome-extension://{extension_path_id(root)}/dashboard.html':
+                raise ValueError(f'wrong packaged address: {address!r}')
+            if not service and not (address.startswith('moz-extension://') and address.endswith('/dashboard.html')):
+                raise ValueError(f'wrong direct host address: {address!r}')
+            target = extension_target(client, address, 'Dashboard' if service else None)
+            session = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+            if text(client, session, 'document.title') != 'Dashboard':
+                raise ValueError('unexpected dashboard document')
+            with capture.visit(client, url + '?next') as second:
+                selected = tab_request(client, second, 'open')
+                if selected != [created[0], True, True, True] or extension_target(client, address) != target:
+                    raise ValueError(f'failed to reuse dashboard: {selected!r}')
+                rejected = tab_request(client, second, 'invalid')
+                if rejected != ['rejected', 'rejected']:
+                    raise ValueError(f'selection of unknown tab or window: {rejected!r}')
+            if client.send('Target.closeTarget', {'targetId': target}) != {'success': True}:
+                raise ValueError('failed to close the dashboard')
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != session:
+                raise ValueError('unexpected dashboard session detached')
+            expect_paths(requests, '/menu', '/menu?next')
+    print('worker opened one dashboard, selected it again and rejected unknown tab and window IDs', flush=True)
+
+
 def extension_lookup(browser: Path | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
@@ -5047,17 +5379,6 @@ chrome.runtime.onMessage.addListener((key, sender, respond) => {
 });"""
     menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
 
-    def lookup(page: str, key: str | int = 'sender') -> object:
-        text(client, page, f"""delete document.documentElement.dataset.reply;
-            document.documentElement.dataset.request = {json.dumps(str(key))};
-            document.dispatchEvent(new Event('order')); ''""")
-        deadline = time.monotonic() + 5
-        while not (reply := text(client, page, "document.documentElement.dataset.reply || ''")):
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f'missing tab lookup response for {key}')
-            time.sleep(.025)
-        return json.loads(reply)
-
     assets = {path: ('text/html', menu) for path in ('/menu', '/menu?next')}
     with tempfile.TemporaryDirectory() as directory, application('', assets=assets) as (url, requests, _, _):
         root = Path(directory).resolve()
@@ -5066,31 +5387,31 @@ chrome.runtime.onMessage.addListener((key, sender, respond) => {
         (root / 'orders.js').write_text(background)
         (root / 'load.js').write_text(content)
         with unpacked(browser, root) as client, capture.visit(client, url) as first:
-            tab = lookup(first)
+            tab = tab_request(client, first)
             if (not isinstance(tab, dict) or set(tab) != {'id', 'matches', 'window', 'active', 'index', 'pinned'}
                     or not tab['matches'] or not tab['active'] or tab['pinned']
                     or tab['window'] < 1 or tab['id'] < 1 or tab['index'] < 0):
                 raise ValueError(f'unexpected result before grant: {tab!r}')
             with capture.visit(client, url + '?next') as second:
-                other = lookup(second)
+                other = tab_request(client, second)
                 if (not isinstance(other, dict) or other['id'] == tab['id'] or
                         other != {**tab, 'id': other['id'], 'index': tab['index'] + 1}):
                     raise ValueError(f'unexpected second tab: {tab!r}, {other!r}')
-                peer = lookup(second, tab['id'])
+                peer = tab_request(client, second, tab['id'])
                 if peer != {**tab, 'active': False, 'matches': False}:
                     raise ValueError(f'incorrect background tab: {peer!r}')
-            if lookup(first, other['id']) != 'rejected' or lookup(first, 2147483647) != 'rejected':
+            if tab_request(client, first, other['id']) != 'rejected' or tab_request(client, first, 2147483647) != 'rejected':
                 raise ValueError('lookup of a closed or unknown tab succeeded')
             if service:
                 target, popup = open_popup(client, extension_path_id(root), url)
-                granted = lookup(first)
+                granted = tab_request(client, first)
                 if granted != {**tab, 'url': url, 'title': 'Orders'}:
                     raise ValueError(f'unexpected result after grant: {granted!r}')
                 if not client.send('Target.closeTarget', {'targetId': target})['success']:
                     raise ValueError('lookup popup stayed open')
                 if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
                     raise ValueError('wrong lookup popup detached')
-                if lookup(first) != granted:
+                if tab_request(client, first) != granted:
                     raise ValueError('closing the popup revoked activeTab')
             expect_paths(requests, '/menu', '/menu?next')
     print('worker looked up active and background tabs, rejected stale IDs and filtered tab details', flush=True)
@@ -5827,6 +6148,15 @@ def run(browser: Path, case: Case) -> None:
         return
     if case is Case.EXTENSION_SENDER:
         extension_sender(browser)
+        return
+    if case is Case.EXTENSION_BROADCAST:
+        extension_broadcast(browser)
+        return
+    if case is Case.EXTENSION_CALLBACK:
+        extension_callback(browser)
+        return
+    if case is Case.EXTENSION_MANAGER:
+        extension_manager(browser)
         return
     if case is Case.EXTENSION_LOOKUP:
         extension_lookup(browser)

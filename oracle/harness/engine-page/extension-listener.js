@@ -8,8 +8,9 @@
         if (pending.size >= 16 || next >= 0xffffffff) throw new Error('Too many worker requests');
         return new Promise((resolve, reject) => {
             const serial = ++next;
-            post(0, serial, text, tab, kind);
-            pending.set(serial, {resolve, reject});
+            if (tab === undefined) post(0, serial, text, kind);
+            else post(0, serial, text, tab, kind);
+            pending.set(serial, {resolve, reject, kind});
         });
     }
     if (installScripting) installScripting(request);
@@ -17,7 +18,7 @@
     if (installStorage) installStorage(storage);
     const {parse, stringify} = JSON;
     const id = chrome.runtime.id;
-    const {open: connect, receive, event} = createPorts(post, 0);
+    const {open: connect, receive, event, deliver} = createPorts(post, 0);
     const connections = new Set();
     chrome.runtime.onConnect = event(connections);
     function sender(tab) {
@@ -26,13 +27,48 @@
     const messages = new Set();
     const updated = new Set();
     const removed = new Set();
+    chrome.runtime.sendMessage = async function (message) {
+        if (arguments.length !== 1) throw new TypeError('Expected one internal message');
+        const json = stringify(message);
+        if (!json) throw new TypeError('Expected a JSON message');
+        return request(undefined, 5, json);
+    };
     chrome.runtime.onMessage = event(messages);
+    function target(number) {
+        return Number.isInteger(number) && number > 0 && number <= 0x7fffffff;
+    }
+    chrome.windows = {
+        async update(windowId, properties) {
+            if (arguments.length !== 2 || !target(windowId) || properties?.focused !== true ||
+                Object.keys(properties).length !== 1)
+                throw new TypeError('Expected a window ID and focused: true');
+            return request(windowId, 15, '');
+        }
+    };
     chrome.tabs = {
         onUpdated: event(updated), onRemoved: event(removed),
         async get(tab) {
-            if (arguments.length !== 1 || !Number.isInteger(tab) || tab <= 0 || tab > 0x7fffffff)
+            if (arguments.length !== 1 || !target(tab))
                 throw new TypeError('Expected one tab ID');
             return request(tab, 11, '');
+        },
+        async query(info) {
+            if (arguments.length !== 1 || !info || typeof info !== 'object' ||
+                Array.isArray(info) || Object.keys(info).length)
+                throw new TypeError('Expected an empty tab query');
+            return request(undefined, 12, '');
+        },
+        async create(properties) {
+            const url = properties?.url;
+            if (arguments.length !== 1 || typeof url !== 'string' || !url.startsWith('chrome-extension://' + id + '/') ||
+                properties.active !== true || Object.keys(properties).length !== 2 || /[\x00-\x1f\x7f-\x9f]/.test(url))
+                throw new TypeError('Expected an active tab with an installed page URL');
+            return request(undefined, 13, url);
+        },
+        async update(tab, properties) {
+            if (arguments.length !== 2 || !target(tab) || properties?.active !== true || Object.keys(properties).length !== 1)
+                throw new TypeError('Expected a tab ID and active: true');
+            return request(tab, 14, '');
         }
     };
     return (serial, json, tab, result, status, windowId) => {
@@ -62,35 +98,17 @@
             const item = pending.get(serial);
             if (!item) return;
             pending.delete(serial);
-            if (!json) item.reject(new Error('Operation not permitted for this tab'));
+            if (!json) item.reject(new Error(item.kind === 5 ?
+                'Could not establish connection. Receiving end does not exist.' : 'Operation not permitted for this tab'));
             else {
                 try { item.resolve(parse(json)); }
                 catch (error) { item.reject(error); }
             }
             return;
         }
-        let open = true;
-        function finish(text) {
-            if (!open) return;
-            open = false;
-            try { post(0, serial, text); }
-            catch { post(0, serial, ''); }
-        }
-        function reply(value) {
-            try { finish(stringify(value) ?? 'null'); }
-            catch { finish(''); }
-        }
-        let deferred = false;
-        for (const callback of [...messages]) {
-            try {
-                const result = callback(parse(json), sender(tab), reply);
-                if (result === true) deferred = true;
-                if (result instanceof Promise) {
-                    deferred = true;
-                    result.then(reply, () => finish(''));
-                }
-            } catch {}
-        }
-        if (!deferred) finish('');
+        deliver(messages, json, () => sender(tab), value => {
+            if (value === undefined) post(0, serial, '', 4);
+            else post(0, serial, value);
+        });
     };
 }

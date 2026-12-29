@@ -1,0 +1,92 @@
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_locks/lock_table.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_locks/lock_table.rs
+@@ -86,4 +86,5 @@
+     Enqueued,
+     NotGrantable,
++    Refused,
+     /// The agent of the request ended, so the table does not take its requests any more.
+     AgentEnded,
+@@ -281,4 +282,7 @@
+ /// Steps 3.1 to 3.6 of requesting a lock, https://w3c.github.io/web-locks/#request-a-lock, by the agent of the request.
+ pub(crate) fn request_lock(key: &LockManagerKey, request: Entry, if_available: bool, steal: bool) -> RequestOutcome {
++    if let Some(client) = host::client() {
++        return host_request(client, &request, if_available, steal);
++    }
+     let mut table = lock();
+     let agent = request.agent;
+@@ -347,4 +351,7 @@
+ /// Steps 2 to 7 of releasing the lock, https://w3c.github.io/web-locks/#release-the-lock, by the agent of the lock.
+ pub(crate) fn release_lock(key: &LockManagerKey, name: &Utf16String, id: EntryId, agent: AgentId) {
++    if let Some(client) = host::client() {
++        return host_release(client, id);
++    }
+     let mut table = lock();
+
+@@ -365,4 +372,7 @@
+ /// Releases the lock that the request with the id turned into, for an agent that has let go of the request.
+ pub(crate) fn release_lock_with_id(id: EntryId, agent: AgentId) {
++    if let Some(client) = host::client() {
++        return host_release(client, id);
++    }
+     let mut table = lock();
+     let held_lock = table.managers.iter().find_map(|(key, manager)| {
+@@ -385,4 +395,7 @@
+ /// request. Returns whether the request was still in its queue.
+ pub(crate) fn abort_request(key: &LockManagerKey, name: &Utf16String, id: EntryId, agent: AgentId) -> bool {
++    if let Some(client) = host::client() {
++        return u32::try_from(id).ok().and_then(|number| client.web_lock(Operation::LockAbort, number, None, None)) == Some(true);
++    }
+     let mut table = lock();
+
+@@ -411,8 +424,11 @@
+ /// Steps 2 to 5 of snapshotting the lock state, https://w3c.github.io/web-locks/#snapshot-the-lock-state, which return
+ /// held and pending.
+-pub(crate) fn snapshot_lock_state(key: &LockManagerKey) -> (Vec<LockInfo>, Vec<LockInfo>) {
++pub(crate) fn snapshot_lock_state(key: &LockManagerKey) -> Option<(Vec<LockInfo>, Vec<LockInfo>)> {
++    if let Some(client) = host::client() {
++        return host_snapshot(client);
++    }
+     let table = lock();
+     let Some(manager) = table.managers.get(key) else {
+-        return (Vec::new(), Vec::new());
++        return Some((Vec::new(), Vec::new()));
+     };
+
+@@ -433,5 +449,5 @@
+     let held = manager.held_lock_set.iter().map(Entry::info).collect();
+
+-    (held, pending)
++    Some((held, pending))
+ }
+
+@@ -439,4 +455,8 @@
+ /// by that agent.
+ pub(crate) fn terminate_remaining_locks_and_requests_of_client(agent: AgentId, client_id: &Utf16String) {
++    if let Some(client) = host::client() {
++        let _ = client.web_lock(Operation::LockRetire, 0, None, Some(client_id));
++        return;
++    }
+     lock().terminate_remaining_locks_and_requests(
+         |entry| entry.agent == agent && entry.client_id == *client_id,
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_locks/lock_manager.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_locks/lock_manager.rs
+@@ -336,4 +336,9 @@
+                 match lock_table::request_lock(&request.manager_key, request.entry(), if_available, steal) {
+                     RequestOutcome::Enqueued => {}
++                    RequestOutcome::Refused => {
++                        take_request(vm, request.id);
++                        request.promise.reject_with_exception(vm, Exception::Dom("AbortError", Utf16String::from_utf8("Lock request refused")));
++                        return;
++                    }
+                     // 5. Otherwise, run these steps:
+                     //    1. If ifAvailable is true and request is not grantable, then enqueue the following steps on
+@@ -465,5 +470,8 @@
+
+         // 2. to 5.
+-        let (held, pending) = lock_table::snapshot_lock_state(manager);
++        let Some((held, pending)) = lock_table::snapshot_lock_state(manager) else {
++            promise.reject_with_exception(vm, Exception::Dom("AbortError", Utf16String::from_utf8("Lock query refused")));
++            return;
++        };
+
+         // 6. Resolve promise with «[ "held" → held, "pending" → pending ]».

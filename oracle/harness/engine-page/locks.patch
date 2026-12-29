@@ -1,0 +1,101 @@
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -9,4 +9,6 @@
+ mod network;
+ mod packet;
++#[path = "../../../oracle/harness/engine-page/web-locks.rs"]
++mod web_locks;
+ #[path = "../../../oracle/harness/engine-page/charged.rs"]
+ mod charged;
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -22,4 +22,5 @@
+
+ pub struct Target {
++    pub(crate) locks: crate::web_locks::Client,
+     pub browser: Rc<NavigationReceiver>,
+     pub storage: Rc<RefCell<crate::storage::Storage>>,
+@@ -216,4 +217,5 @@
+         // A child with no base has no cookie, storage or parser network authority.
+         let isolated = Target {
++            locks: crate::web_locks::Client::new(owner.storage.borrow().locks.clone()),
+             browser: owner.browser.clone(), storage: owner.storage.clone(), events: owner.events.clone(),
+             tab: owner.tab.clone(), loading: None, document: Document::Local,
+@@ -351,4 +353,15 @@
+     }
+
++    pub(crate) fn poll_lock(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<web_protocol::LockNotice>> {
++        match &mut self.process.target {
++            Some(target) => target.locks.poll(cx),
++            None => std::task::Poll::Pending,
++        }
++    }
++
++    pub(crate) fn lock_notice(&mut self, notice: web_protocol::LockNotice) -> io::Result<()> {
++        self.deliver(ToPage::WebLock { id: self.process.next, notice })
++    }
++
+     pub fn extension_reply(&mut self, message: web_protocol::ExtensionMessage) -> io::Result<()> {
+         self.deliver(ToPage::ExtensionMessage { id: self.process.next, message })
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -221,4 +221,5 @@
+         let reply = match (message, client) {
+             (_, Some(Page(target))) if target.closed() => return Err(io::ErrorKind::ConnectionAborted.into()),
++            (FromPage::WebLock { command, .. }, Some(Page(target))) => target.locks.handle(&target.document, *command, text),
+             (FromPage::QueryActiveTab { .. }, Some(Page(target)))
+                 if let crate::browser::Document::Extension(package) = &target.document =>
+@@ -306,5 +307,5 @@
+         let is_storage = matches!(reply, FromPage::LocalStorage { .. }
+             | FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. }
+-            | FromPage::QueryActiveTab { .. } | FromPage::OpenExtensionOptions { .. });
++            | FromPage::QueryActiveTab { .. } | FromPage::OpenExtensionOptions { .. } | FromPage::WebLock { .. });
+         if is_storage || matches!(reply, FromPage::ReadCookie { .. } | FromPage::WriteCookie { .. }) {
+             let (response, data) = if is_storage {
+--- a/crates/manganese/src/storage.rs
++++ b/crates/manganese/src/storage.rs
+@@ -111,4 +111,5 @@
+
+ pub struct Storage {
++    pub(crate) locks: crate::web_locks::Managers,
+     profile: Option<Profile>,
+     areas: HashMap<StorageKey, Area>,
+@@ -121,5 +122,5 @@
+         let profile = path.map(Profile::open).transpose()
+             .map_err(|e| io::Error::new(e.kind(), OpenProfile(e)))?;
+-        Ok(Self { profile, areas: HashMap::new(), units: 0, keys: 0 })
++        Ok(Self { profile, areas: HashMap::new(), units: 0, keys: 0, locks: Default::default() })
+     }
+
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -206,4 +206,5 @@
+
+ enum Action {
++    Lock(web_protocol::LockNotice),
+     Extension(web_protocol::ExtensionMessage),
+     Frame(io::Result<crate::network::Load>),
+@@ -231,4 +232,7 @@
+             return Poll::Ready(Some(Action::Wake));
+         }
++        if let Poll::Ready(Some(notice)) = self.page.poll_lock(cx) {
++            return Poll::Ready(Some(Action::Lock(notice)));
++        }
+         if let Poll::Ready(command) = self.commands.as_mut().poll_next(cx) {
+             return Poll::Ready(command.map(Action::Inspect));
+@@ -246,4 +250,9 @@
+         match action {
+             Action::Frame(result) => self.commit_child(events, result),
++            Action::Lock(notice) => {
++                self.sync_identity(events, None)?;
++                self.page.lock_notice(notice)?;
++                self.poll_requests(events)
++            }
+             Action::Extension(reply) => {
+                 self.page.extension_reply(reply)?;
+@@ -382,4 +391,5 @@
+         };
+         let mut target = crate::browser::Target {
++            locks: crate::web_locks::Client::new(self.storage.borrow().locks.clone()),
+             tab: command.target_lifetime(), browser: self.requests.clone(), loading: Some(loading), referrer: None,
+             document: crate::browser::Document::Local,

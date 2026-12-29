@@ -5,7 +5,7 @@ use std::io;
 use std::num::NonZeroU32;
 
 use web_protocol::{CookieFailure, Destination, FromPage, MAX_COOKIE, MAX_REFERENCE, MAX_STORAGE_BYTES,
-    StorageRequest, StorageResult, ToPage, Utf16};
+    LockCommand, LockMode, StorageRequest, StorageResult, ToPage, Utf16};
 use super::packet;
 
 #[cfg(feature = "embedded")]
@@ -34,6 +34,11 @@ enum Operation {
     ExtensionSet,
     QueryActiveTab,
     OpenExtensionOptions,
+    Acquire(LockMode),
+    LockAbort,
+    LockRelease,
+    LockRetire,
+    LockQuery,
 }
 
 impl TryFrom<u32> for Operation {
@@ -53,6 +58,41 @@ impl TryFrom<u32> for Operation {
             9 => Ok(Self::ExtensionSet),
             10 => Ok(Self::QueryActiveTab),
             11 => Ok(Self::OpenExtensionOptions),
+            12 => Ok(Self::Acquire(LockMode::Exclusive)),
+            13 => Ok(Self::Acquire(LockMode::Shared)),
+            14 => Ok(Self::Acquire(LockMode::TryExclusive)),
+            15 => Ok(Self::Acquire(LockMode::TryShared)),
+            16 => Ok(Self::Acquire(LockMode::Steal)),
+            17 => Ok(Self::LockAbort),
+            18 => Ok(Self::LockRelease),
+            19 => Ok(Self::LockRetire),
+            20 => Ok(Self::LockQuery),
+            _ => Err(Error::Internal),
+        }
+    }
+}
+
+impl Operation {
+    fn lock(self, index: u32, name: &[u16], label: &[u16]) -> Result<(LockCommand, Option<Vec<u8>>), Error> {
+        let number = || NonZeroU32::new(index).ok_or(Error::Internal);
+        let encode = |text| Utf16::Storage.encode(text).map_err(|_| Error::Limit);
+        let empty = name.is_empty() && label.is_empty();
+        match self {
+            Self::Acquire(mode) => {
+                let mut bytes = encode(name)?;
+                let name_bytes = bytes.len() as u32;
+                let client = encode(label)?;
+                let client_bytes = client.len() as u32;
+                bytes.extend_from_slice(&client);
+                Ok((LockCommand::Acquire { number: number()?, mode, name_bytes, client_bytes }, Some(bytes)))
+            }
+            Self::LockAbort if empty => Ok((LockCommand::Abort(number()?), None)),
+            Self::LockRelease if empty => Ok((LockCommand::Release(number()?), None)),
+            Self::LockRetire if index == 0 && name.is_empty() => {
+                let bytes = encode(label)?;
+                Ok((LockCommand::Retire { client_bytes: bytes.len() as u32 }, Some(bytes)))
+            }
+            Self::LockQuery if index == 0 && empty => Ok((LockCommand::Query, None)),
             _ => Err(Error::Internal),
         }
     }
@@ -232,6 +272,12 @@ unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> 
                 turn.storage(request, Some(&bytes), emit)
             }
             Operation::Clear => turn.storage(StorageRequest::Clear, None, emit),
+            Operation::Acquire(_) | Operation::LockAbort | Operation::LockRelease |
+            Operation::LockRetire | Operation::LockQuery => {
+                let (command, data) = operation.lock(input.index, key, value)?;
+                let message = FromPage::WebLock { id: turn.parent.id(), serial: turn.storage, command };
+                turn.storage_exchange(message, data.as_deref(), emit)
+            }
             Operation::QueryActiveTab | Operation::OpenExtensionOptions => {
                 if input.index != 0 || !key.is_empty() || !value.is_empty() { return Err(Error::Internal); }
                 let id = turn.parent.id();

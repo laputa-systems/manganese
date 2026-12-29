@@ -1,0 +1,169 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -311,4 +311,5 @@
+ /// One unpacked extension accepted by the browser at launch.
+ pub struct ExtensionInfo {
++    pub pages: Vec<String>,
+     pub observer: Option<Box<dyn TabObserver>>,
+     pub enabled: bool,
+@@ -586,4 +587,12 @@
+     }
+
++    fn enabled_package(&self, extension: &str) -> Option<&ExtensionInfo> {
++        self.extensions.iter().find(|info| info.enabled && info.id == extension)
++    }
++
++    pub(crate) fn packaged_page(&self, extension: &str, url: &str) -> bool {
++        self.enabled_package(extension).is_some_and(|info| info.pages.iter().any(|page| page == url))
++    }
++
+     pub(crate) fn lookup_tab(&self, extension: &str, tab: std::num::NonZeroU32) -> Option<String> {
+         let page = self.targets.iter().find(|t| t.extension_tab().ok().flatten() == Some(tab))?;
+@@ -591,11 +600,49 @@
+     }
+
+-    fn extension_details(&self, extension: &str, page: &Target) -> Option<String> {
+-        if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
+-        let StripPosition { index, active } = TabInfo::new(page, &self.targets)?.strip?;
++    pub(crate) fn list_tabs(&self, extension: &str, limit: usize) -> Option<String> {
++        let info = self.enabled_package(extension)?;
++        let mut list = String::from("[");
++        for page in self.targets.iter().filter(|t| t.tab_id.is_some() && t.popup_for.is_none()) {
++            let position = TabInfo::new(page, &self.targets)?.strip?;
++            if list.len() > 1 { list.push(','); }
++            list.push_str(&Self::tab_json(info, page, position)?);
++            if list.len() >= limit { return None; }
++        }
++        list.push(']');
++        (list.len() <= limit).then_some(list)
++    }
++
++    pub(crate) fn activate_tab(&mut self, extension: &str, tab: std::num::NonZeroU32, limit: usize) -> Option<String> {
++        let info = self.enabled_package(extension)?;
++        let page = self.targets.iter().find(|t| t.extension_tab().ok().flatten() == Some(tab))?;
++        let mut position = TabInfo::new(page, &self.targets)?.strip?;
++        position.active = true;
++        let reply = Self::tab_json(info, page, position)?;
++        if reply.len() > limit { return None; }
++        let id = page.id.clone();
++        let window = self.active_window;
++        self.activate(&id);
++        self.active_window = window;
++        Some(reply)
++    }
++
++    pub(crate) fn focus_window(&mut self, extension: &str, window: std::num::NonZeroU32) -> Option<String> {
++        self.enabled_package(extension)?;
++        let window = i32::try_from(window.get()).ok()?;
++        tab_strip(&self.targets, window).next()?;
++        self.active_window = window;
++        Some(format!(r#"{{"id":{window},"focused":true}}"#))
++    }
++
++    pub(crate) fn extension_details(&self, extension: &str, page: &Target) -> Option<String> {
++        Self::tab_json(self.enabled_package(extension)?, page, TabInfo::new(page, &self.targets)?.strip?)
++    }
++
++    fn tab_json(info: &ExtensionInfo, page: &Target, position: StripPosition) -> Option<String> {
++        let StripPosition { index, active } = position;
+         let id = page.extension_tab().ok()??;
+         let window = page.window_id;
+         let mut tab = format!(r#"{{"id":{id},"active":{active},"index":{index},"windowId":{window},"pinned":false"#);
+-        if page.active_grants.contains(extension) {
++        if page.active_grants.contains(&info.id) || info.pages.contains(&page.url) {
+             tab.push_str(",\"url\":");
+             crate::json::protocol_string(&page.url, &mut tab);
+@@ -886,4 +933,5 @@
+     fn with_actions() -> Registry {
+         launch().with_extensions(["orders", "notes"].map(|id| ExtensionInfo {
++            pages: vec![format!("chrome-extension://{id}/popup.html")],
+             observer: None, action_title: None,
+             id: id.into(), name: id.into(), path: format!("/{id}").into(), version: "1".into(), enabled: true,
+@@ -892,4 +940,35 @@
+     }
+
++    #[test]
++    fn worker_tab_lists_keep_grants_private_and_selection_distinct_from_window_focus() {
++        let mut registry = with_actions();
++        let owner = registry.create("chrome-extension://orders/popup.html");
++        let number = owner.extension_tab().unwrap().unwrap();
++        let window = std::num::NonZeroU32::new(owner.window_id as u32).unwrap();
++        let peer = registry.create("https://a.test/");
++        let other = registry.create_window("https://b.test/").unwrap();
++        assert!(registry.packaged_page("orders", &owner.url));
++        assert!(!registry.packaged_page("notes", &owner.url));
++        assert!(!registry.packaged_page("orders", "chrome-extension://orders/missing.html"));
++        let listed = registry.list_tabs("orders", 4096).unwrap();
++        assert!(listed.contains(&owner.url));
++        assert!(!listed.contains(&peer.url));
++        assert!(!registry.list_tabs("notes", 4096).unwrap().contains(&owner.url));
++        assert!(registry.list_tabs("absent", 4096).is_none());
++        assert!(registry.list_tabs("orders", listed.len() - 1).is_none());
++        assert_eq!(registry.list_tabs("orders", listed.len()), Some(listed));
++        assert!(registry.activate_tab("orders", number, 1).is_none());
++        assert_eq!(registry.selected_page(owner.window_id).unwrap().id, peer.id);
++        assert!(registry.activate_tab("orders", number, 4096).unwrap().contains(r#""active":true"#));
++        assert_eq!(registry.selected_page(owner.window_id).unwrap().id, owner.id);
++        assert_eq!(registry.active_window(), other.window_id);
++        assert!(registry.focus_window("absent", window).is_none());
++        assert_eq!(registry.active_window(), other.window_id);
++        registry.focus_window("orders", window).unwrap();
++        assert_eq!(registry.active_window(), owner.window_id);
++        assert!(registry.close(&owner.id));
++        assert!(registry.activate_tab("orders", number, 4096).is_none());
++    }
++
+     #[test]
+     fn badges_follow_the_document_and_are_private_to_the_installed_action() {
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -542,9 +542,18 @@
+         let current = registry.targets().iter().find(|t| t.url == address).map(|t| t.id.clone());
+         if let Some(id) = current { return registry.activate(&id); }
+-        let target = registry.create(&address);
+-        if self.admit_target(&mut registry, &target).is_err() { return false; }
++        self.open_package_tab(registry, extension, &address).is_some()
++    }
++
++    pub(crate) fn open_package_tab(&self, mut registry: MutexGuard<'_, Registry>, extension: &str, address: &str) -> Option<String> {
++        if !registry.packaged_page(extension, address) { return None; }
++        let target = registry.create(address);
++        let Some(reply) = registry.extension_details(extension, &target) else {
++            registry.close(&target.id);
++            return None;
++        };
++        self.admit_target(&mut registry, &target).ok()?;
+         drop(registry);
+         self.auto_created(&target);
+-        true
++        Some(reply)
+     }
+
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -641,4 +641,25 @@
+     }
+
++    /// Return a complete filtered list, or reject rather than truncate a worker reply.
++    pub fn list_tabs(&self, extension: &str, limit: usize) -> Option<String> {
++        self.0.upgrade()?.registry().list_tabs(extension, limit)
++    }
++
++    /// Only documents in the caller's immutable package inventory can open here.
++    pub fn open_package_tab(&self, extension: &str, address: &str) -> Option<String> {
++        let handler = self.0.upgrade()?;
++        handler.open_package_tab(handler.registry(), extension, address)
++    }
++
++    /// Select a live tab in its own window without transferring window focus.
++    pub fn activate_tab(&self, extension: &str, tab: std::num::NonZeroU32, limit: usize) -> Option<String> {
++        self.0.upgrade()?.registry().activate_tab(extension, tab, limit)
++    }
++
++    /// Focus a window containing a live tab.
++    pub fn focus_window(&self, extension: &str, window: std::num::NonZeroU32) -> Option<String> {
++        self.0.upgrade()?.registry().focus_window(extension, window)
++    }
++
+     /// Look up an open tab, including URL and title only for the caller's active grant.
+     pub fn lookup_tab(&self, extension: &str, tab: std::num::NonZeroU32) -> Option<String> {

@@ -1709,6 +1709,94 @@ fields until the action. Direct Ladybird's `--background-lookup`
 returned the URL and title on the first lookup without a grant.
 Keep the stricter result.
 
+### Opening an installed dashboard
+
+A module worker can list tabs with `tabs.query({})`, open a tab
+with `tabs.create({url, active: true})`, select it with
+`tabs.update(id, {active: true})` and focus its window with
+`windows.update(id, {focused: true})`. Only exact addresses in
+that package's document inventory may open here. The inventory
+also lets the worker recognize its own pages in the tab list.
+Ordinary pages still require a grant for URL and title. Selection
+does not itself move window focus. Reject incomplete results over
+the worker message limit.
+
+Run `--case extension-manager` to open a dashboard, then request
+it from another tab. Require the same target ID, a live document,
+activation, focus and rejection of unknown tabs and windows.
+Hydrogen r2 passed. Direct Ladybird with `--background-manager`
+exposed sender details before a grant. With explicit tabs access
+it opened a moz-extension document but rejected window focus.
+
+### Runtime callbacks
+
+The internal message API accepts an optional callback. When a
+listener does not answer, Hydrogen resolves a promise to undefined
+or invokes the callback with no arguments and a temporary
+`runtime.lastError`. The first microtask can still see that error.
+The next task must not. A broken channel or full worker queue is
+a delivery failure even for a promise.
+
+Use `--case extension-callback` to overlap a callback and a promise,
+exercise an unanswered request through both forms and verify
+the error lifetime. Direct Ladybird's `--background-callback`
+passed one undefined argument without an error.
+
+### Worker messages to package pages
+
+A worker can call `runtime.sendMessage` to reach its own package
+documents. The browser copies the request to listening documents
+and takes the first response. The worker remains available for a
+nested question while it waits. Each document can answer only its
+own pending deliveries. Closing the last recipient immediately
+drops even queued replies. A missing recipient rejects the call.
+
+Run the `extension-broadcast` journey for a worker asking a package
+page for a price. The page itself asks the same worker before
+replying. The Hydrogen and direct host controls exercise that
+round trip too.
+
+### ChatGPT Organizer
+
+Run [the component harness](right_click.py) with `--organizer`
+and the production suite from extensions `7e3cbdc`. Use the same
+`--suite`, browser and optional Tinyland arguments as for Allow
+Right-Click. The component includes the production popup, its
+right-click status handler, the original dashboard opener and
+the dashboard's production HTML, CSS and JavaScript. Package
+installation snapshots the `features` tree with the same file
+count, byte budget and symlink policy as other assets. Neither
+the renderer nor the worker can add a path after installation.
+
+Both activations start from a local page and press the popup's
+Open organizer button. Require one dashboard, its stylesheet,
+Web Locks and the same target after reopening. In the component
+the session request has no listener. The dashboard must report a
+closed message port. In the isolated Hydrogen run with `--full`
+the suite's own handler reports that it could not reach ChatGPT.
+These are offline checks. They do not cover account data or any
+changes to chats.
+
+### Web Locks
+
+Use `journey.py --case web-locks` with the static browser, Hydrogen
+or direct Ladybird. The earlier static browser granted two exclusive
+locks on the same resource in separate same-origin tabs. Both
+controls returned null for the second conditional acquisition.
+
+[The browser](web-locks.rs) arbitrates locks across top-level
+documents in the same profile. It derives the origin from the
+committed document and scopes each request number to one renderer.
+When a renderer closes, its locks and pending requests leave
+the queue together. Shared requests respect earlier writers.
+The journey checks exclusion, different ports, queued takeover
+on close, explicit release, distinct clients, abort and steal.
+
+The experimental table accepts at most 512 entries across the
+profile and reserves space for up to two notices per admitted
+request in each renderer's 128-notice channel. Worker and remote
+frame access remain outside this test.
+
 ### Live objects in the main world
 
 [`Runtime.evaluate` and `Runtime.callFunctionOn`](handles.rs) can
@@ -1854,7 +1942,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `a8ddd10b` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `fe4abf06` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2606,16 +2694,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,892,592 byte static PIE,
-SHA-256 `a39fa0eb6965b867313ead03fcf1e1f1bca030e737f33fd8709a78aabbcf5e57`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/a8ddd10b1e9e491836bece58dc016002b1498c14/tools/libweb-probe)
+On 2026-12-28 the browser linked a 166,778,632 byte static PIE,
+SHA-256 `0e4fee4c0c5356a434a77bd95b89c33f1ffa38b60671f7736726a1821c17e8b0`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/fe4abf0663f9ede38933e2bc10c71b323c7b5a47/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 79 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 83 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2625,10 +2713,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 100,316 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,974,208 bytes charged and the whole trial at
-  162,967,552. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,249,216 renderer bytes.
+  page used 100,192 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,261,504 bytes charged and the whole trial at
+  169,291,776. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,302,464 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2647,7 +2735,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,032 KiB under
+  page or network worker. Network virtual size was 135,072 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2675,11 +2763,11 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,157,560 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 199,167 bytes. Some of the largest inputs follow.
+contributed 199,407 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,295,022 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,268,015 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,321,721 |
 | OpenSSL crypto | 858 | 3,461,957 |

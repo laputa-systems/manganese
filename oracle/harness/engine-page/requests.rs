@@ -21,6 +21,8 @@ unsafe extern "C" {
     #[cfg(feature = "embedded")]
     unsafe fn lb_take_popup_close(page: *mut c_void) -> bool;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_web_lock_notice(page: *mut c_void, number: u32, stolen: bool) -> bool;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_extension_reply(page: *mut c_void, slot: u8, serial: u32, text: Span, kind: c_int) -> bool;
     unsafe fn lb_identity(agent: Span, platform: Span, languages: *const Span, count: usize) -> c_int;
     #[cfg(feature = "embedded")]
@@ -210,6 +212,16 @@ impl Host {
             #[cfg(feature = "embedded")]
             (ToPage::RemoteFrame { event, .. }, None) => {
                 super::super::frame::deliver(event)?;
+                FromPage::Completed { id }
+            }
+            #[cfg(feature = "embedded")]
+            (ToPage::WebLock { notice, .. }, None) => {
+                let (number, stolen) = match notice {
+                    web_protocol::LockNotice::Grant(number) => (number, false),
+                    web_protocol::LockNotice::Stolen(number) => (number, true),
+                };
+                // SAFETY: the renderer owns the open page and dispatch is synchronous.
+                if !unsafe { lb_web_lock_notice(self.page, number.get(), stolen) } { return Err(Failure::Internal); }
                 FromPage::Completed { id }
             }
             #[cfg(feature = "embedded")]

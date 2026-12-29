@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  166,892,592 byte file with embedded fonts. All 79 browser journeys,
+  166,778,632 byte file with embedded fonts. All 83 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,974,208 charged
-  bytes and at 122,249,216 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,261,504 charged
+  bytes and at 122,302,464 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `a8ddd10b`. The
+  the protocol and facade from Vanadium `fe4abf06`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -127,6 +127,18 @@ This is the single plan for this repository: all current and future work, and th
   The browser supplies sender identity and gates tab details on the
   activeTab grant. Hydrogen withheld ungranted URL and title fields
   that direct Ladybird exposed.
+  Workers can [open and reuse an installed tab](../oracle/harness/engine-page/README.md#opening-an-installed-dashboard)
+  through the browser. A local dashboard checks the tab and window
+  commands used by the organizer.
+  [Runtime callbacks](../oracle/harness/engine-page/README.md#runtime-callbacks)
+  distinguish an ignored message from a failed channel and scope
+  the error to the calling world.
+  [Worker messages](../oracle/harness/engine-page/README.md#worker-messages-to-package-pages)
+  reach installed documents and allow a nested request before the reply.
+  [ChatGPT Organizer](../oracle/harness/engine-page/README.md#chatgpt-organizer)
+  exercises the original dashboard and a second activation offline.
+  [Web Locks](../oracle/harness/engine-page/README.md#web-locks)
+  now coordinate top-level documents across renderer processes.
   Keep the complete installed suite open.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also

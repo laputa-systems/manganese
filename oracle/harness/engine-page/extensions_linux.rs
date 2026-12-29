@@ -1,7 +1,7 @@
 //! Browser-side unpacked MV3 content scripts and extension documents. The renderer receives source and a
 //! document-local world slot. It never sees a directory or a file descriptor.
 
-use crate::network::dedicated::background::{Background, Mailbox, Route};
+use crate::network::dedicated::background::{Background, Documents, Mailbox, Route};
 use base64::Engine as _;
 use devtools_endpoint::{cbor::{Token, Tokenizer}, json_parser::to_cbor, registry::ExtensionInfo};
 use graviola::hashing::{Hash, Sha256};
@@ -37,6 +37,7 @@ pub(crate) struct Injection {
 pub(crate) struct ExtensionPackage {
     pub(crate) id: String,
     pub(crate) storage: Option<profile_local_storage::StorageKey>,
+    listeners: Documents,
     pages: std::collections::HashMap<String, Vec<u8>>,
     assets: std::collections::HashMap<String, Vec<u8>>,
 }
@@ -48,13 +49,18 @@ impl ExtensionPackage {
         // neither a URL nor a renderer message can name a filesystem object.
         let filename = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
         let mut documents = std::collections::HashMap::new();
+        let mut document = |root: &File, prefix: &str, file: &str, budget: &mut usize| -> io::Result<()> {
+            let url = format!("chrome-extension://{id}{prefix}/{file}");
+            if let std::collections::hash_map::Entry::Vacant(slot) = documents.entry(url) {
+                let html = read(root, file, (*budget).min(web_protocol::MAX_HTML))?.into_bytes();
+                *budget -= html.len();
+                slot.insert(html);
+            }
+            Ok(())
+        };
         for name in pages {
             if !filename(name) || !name.ends_with(".html") { return Err(invalid()); }
-            let url = format!("chrome-extension://{id}/{name}");
-            if documents.contains_key(&url) { continue; }
-            let html = read(dir, name, (*budget).min(web_protocol::MAX_HTML))?.into_bytes();
-            *budget -= html.len();
-            documents.insert(url, html);
+            document(dir, "", name, budget)?;
         }
         let mut assets = std::collections::HashMap::new();
         let mut remaining = 512;
@@ -66,22 +72,27 @@ impl ExtensionPackage {
                 let entry = entry?;
                 let Ok(file) = entry.file_name().to_str() else { continue; };
                 if !filename(file) || matches!(file, "." | "..") { continue; }
-                let subtree = scripting && (prefix == "/inject" || prefix.starts_with("/inject/"));
-                if (prefix.is_empty() && (file == "chunks" || (scripting && file == "inject")))
-                    || (subtree && entry.file_type() == rustix::fs::FileType::Directory)
+                let injection = prefix == "/inject" || prefix.starts_with("/inject/");
+                let feature = prefix == "/features" || prefix.starts_with("/features/");
+                if (prefix.is_empty() && (matches!(file, "chunks" | "features") || (scripting && file == "inject")))
+                    || ((injection || feature) && entry.file_type() == rustix::fs::FileType::Directory)
                 {
                     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
                     let child = openat2(&root, file, flags, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS)?;
                     queue.push((File::from(child), format!("{prefix}/{file}")));
                     continue;
                 }
-                if !(file.ends_with(".js") || (!subtree && file.ends_with(".css"))) { continue; }
+                if feature && file.ends_with(".html") {
+                    document(&root, &prefix, file, budget)?;
+                    continue;
+                }
+                if !(file.ends_with(".js") || (!injection && file.ends_with(".css"))) { continue; }
                 let body = read(&root, file, *budget)?.into_bytes();
                 *budget -= body.len();
                 if assets.insert(format!("{prefix}/{file}"), body).is_some() { return Err(invalid()); }
             }
         }
-        Ok(Self { id: id.to_owned(), pages: documents, assets, storage })
+        Ok(Self { id: id.to_owned(), pages: documents, assets, storage, listeners: Documents::default() })
     }
 
     pub(crate) fn resource(&self, path: &str, destination: web_protocol::Destination)
@@ -125,7 +136,10 @@ impl Injection {
     pub(crate) fn document(&self, address: &str, mailbox: &mut Mailbox) -> Option<(Rc<ExtensionPackage>, Vec<u8>, String)> {
         let package = self.package.as_ref()?;
         let html = package.pages.get(address)?;
-        if let Some(route) = &self.route { mailbox.bind(None, route); }
+        if let Some(route) = &self.route {
+            package.listeners.register(mailbox)?;
+            mailbox.bind(None, route);
+        }
         Some((Rc::clone(package), html.clone(), self.runtime.clone()?))
     }
 
@@ -413,7 +427,8 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             preload.push(')');
             let source = read(&dir, &path, package_bytes.min(MAX_SCRIPT))?;
             package_bytes = package_bytes.checked_sub(preload.len() + source.len()).ok_or_else(invalid)?;
-            let (route, worker) = Background::module(&id, &path, preload, &source, settings)?;
+            let documents = package.as_ref().map(|package| package.listeners.clone()).unwrap_or_default();
+            let (route, worker) = Background::module(&id, &path, preload, &source, settings, documents)?;
             workers.push(worker);
             Some(route)
         } else { None };
@@ -444,6 +459,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             None
         };
         inventory.push(ExtensionInfo {
+            pages: package.iter().flat_map(|package| package.pages.keys().cloned()).collect(),
             observer: route.clone().map(|route| Box::new(route) as Box<dyn devtools_endpoint::registry::TabObserver>),
             action_title,
             popup: popup.map(|page| format!("chrome-extension://{id}/{page}")),
@@ -505,11 +521,43 @@ mod tests {
     }
 
     #[test]
+    fn installed_feature_snapshot_keeps_documents_separate_from_assets() {
+        use std::fs;
+        use web_protocol::Destination::{ClassicScript, Style};
+        let root = std::env::temp_dir().join(format!("package-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let feature = root.join("features/orders");
+        fs::create_dir_all(&feature).unwrap();
+        fs::write(root.join("popup.html"), "open").unwrap();
+        fs::write(root.join("secret.html"), "other").unwrap();
+        fs::write(feature.join("dashboard.html"), "tea").unwrap();
+        fs::write(feature.join("dashboard.js"), "script").unwrap();
+        fs::write(feature.join("dashboard.css"), "css").unwrap();
+        let directory = File::open(&root).unwrap();
+        let id = "a".repeat(32);
+        let read = |bytes: &mut usize| ExtensionPackage::read(&directory, &id, &["popup.html"], bytes, false, None);
+        assert!(read(&mut 15).is_err());
+        let mut bytes = 16;
+        let package = read(&mut bytes).unwrap();
+        assert_eq!(bytes, 0);
+        fs::write(feature.join("dashboard.html"), "changed").unwrap();
+        std::os::unix::fs::symlink("../../secret.html", feature.join("link.html")).unwrap();
+        assert!(read(&mut 100).is_err());
+        fs::remove_dir_all(&root).unwrap();
+        let path = "/features/orders/dashboard";
+        assert_eq!(package.pages.len(), 2);
+        assert_eq!(package.pages[&format!("chrome-extension://{id}{path}.html")], b"tea");
+        assert_eq!(package.resource(&format!("{path}.js"), ClassicScript).unwrap().body, b"script");
+        assert_eq!(package.resource(&format!("{path}.css"), Style).unwrap().body, b"css");
+        assert!(package.resource(&format!("{path}.html"), ClassicScript).is_err());
+    }
+
+    #[test]
     fn packaged_resources_require_the_declared_type_and_exact_name() {
         use web_protocol::Destination::{ChildDocument, ClassicScript, Image, Style};
         let page = ExtensionPackage {
             id: "a".repeat(32), storage: None,
-            pages: Default::default(),
+            pages: Default::default(), listeners: Documents::default(),
             assets: [("/options.js".into(), vec![1]), ("/options.css".into(), vec![2]),
                 ("/inject/controls.js".into(), vec![3])].into(),
         };
