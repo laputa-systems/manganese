@@ -1,6 +1,30 @@
 use driver
 
+enum Step { Start, Progress, Complete }
+type Download = {guid: Str, step: Step}
+type StartParams = {guid: Str, suggestedFilename: Str}
+type ProgressParams = {guid: Str, state: Str}
 type Event = {method: Str, params: Any}
+
+pure download(event: Event) -> Result[Download] {
+  match event.method {
+    "Browser.downloadWillBegin" => {
+      let start = event.params.require(StartParams)?
+      fail "unexpected filename" unless start.suggestedFilename == "client-download.txt"
+      {guid: start.guid, step: .Start}
+    }
+    "Browser.downloadProgress" => {
+      let progress = event.params.require(ProgressParams)?
+      let step: Step = match progress.state {
+        "inProgress" => .Progress
+        "completed" => .Complete
+        else => { fail f"unexpected progress {progress.state}" }
+      }
+      {guid: progress.guid, step}
+    }
+    else => { fail f"unexpected SDK event {event.method}" }
+  }
+}
 
 proc click(client: ProcessHandle, id: Str) {
   let point = driver.request(client, "evaluate", "(()=>{const r=document.getElementById('" + id + "').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()")?
@@ -36,17 +60,19 @@ proc receive(client: ProcessHandle) -> Result[Str] {
   for _ in range(100) {
     let events = driver.request(client, "events", null)?.require(List[Event])?
     for event in events {
-      if event.method not in ["Browser.downloadWillBegin", "Browser.downloadProgress"] { continue }
-      let id = json.get(event.params, ["guid"])?.require(Str)?
-      fail "unmatched download" if id == "" or (guid != "" and id != guid)
-      guid = id
-      if event.method == "Browser.downloadWillBegin" {
-        fail "unexpected download" if began or json.get(event.params, ["suggestedFilename"])? != "client-download.txt"
-        began = true
-      } else {
-        let state = json.get(event.params, ["state"])?.require(Str)?
-        fail "unexpected progress" if completed or state not in ["inProgress", "completed"]
-        completed = state == "completed"
+      let update = download(event)?
+      fail "unmatched download" if update.guid == "" or (guid != "" and update.guid != guid)
+      guid = update.guid
+      match update.step {
+        Start => {
+          fail "duplicate download" if began
+          began = true
+        }
+        Progress => fail "progress after completion" if completed
+        Complete => {
+          fail "duplicate completion" if completed
+          completed = true
+        }
       }
     }
     if began and completed {

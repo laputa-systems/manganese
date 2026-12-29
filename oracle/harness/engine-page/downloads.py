@@ -1,5 +1,6 @@
 """Exercise page and extension blob downloads in a private browser home."""
 import argparse
+from enum import StrEnum
 from functools import partial
 import hashlib
 import json
@@ -25,14 +26,23 @@ a.download='{name}';a.click();window.download=a.href;{after}
 ">Download</button>"""
 
 
-def download_start(client: capture.Cdp) -> dict:
+class DownloadEvent(StrEnum):
+    START = 'Browser.downloadWillBegin'
+    PROGRESS = 'Browser.downloadProgress'
+
+
+def download_start(client: capture.Cdp) -> dict[str, object]:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         event = client.next_message(deadline)
-        if event.get('method') == 'Browser.downloadProgress':
-            raise ValueError(f'progress before download start: {event}')
-        if event.get('method') == 'Browser.downloadWillBegin':
-            return event['params']
+        match event.get('method'):
+            case DownloadEvent.PROGRESS:
+                raise ValueError(f'progress before download start: {event}')
+            case DownloadEvent.START:
+                params = event.get('params')
+                if not isinstance(params, dict):
+                    raise ValueError(event)
+                return params
     raise TimeoutError('missing download start')
 
 
@@ -64,7 +74,7 @@ def exercise(client: capture.Cdp) -> None:
                 raise ValueError(begin)
             seen.add(guid)
             for _ in range(16):
-                progress = client.wait_event('Browser.downloadProgress', timeout=5)
+                progress = client.wait_event(DownloadEvent.PROGRESS, timeout=5)
                 if progress['guid'] != guid:
                     raise ValueError(progress)
                 if progress['state'] != 'inProgress':
@@ -211,11 +221,11 @@ chrome.runtime.onMessage.addListener(({key}, sender, reply) => {
                     raise ValueError(result)
                 ids.add(serial)
                 if isinstance(browser, Native):
-                    begin = client.wait_event('Browser.downloadWillBegin', timeout=5)
+                    begin = client.wait_event(DownloadEvent.START, timeout=5)
                     if begin['url'] != address or begin['suggestedFilename'] != 'order.html':
                         raise ValueError(begin)
                     for _ in range(16):
-                        progress = client.wait_event('Browser.downloadProgress', timeout=5)
+                        progress = client.wait_event(DownloadEvent.PROGRESS, timeout=5)
                         if progress['guid'] != begin['guid']:
                             raise ValueError(progress)
                         if progress['state'] != 'inProgress':
@@ -238,9 +248,9 @@ chrome.runtime.onMessage.addListener(({key}, sender, reply) => {
                 client.send('Browser.setDownloadBehavior', {'behavior': 'deny', 'eventsEnabled': True})
                 if tab_request(client, page, 'blocked') != 'Error: Download refused':
                     raise ValueError('policy did not deny the archive')
-                begin = client.wait_event('Browser.downloadWillBegin', timeout=5)
+                begin = client.wait_event(DownloadEvent.START, timeout=5)
                 for expected in ['inProgress', 'canceled']:
-                    progress = client.wait_event('Browser.downloadProgress', timeout=5)
+                    progress = client.wait_event(DownloadEvent.PROGRESS, timeout=5)
                     if progress['guid'] != begin['guid'] or progress['state'] != expected or progress['receivedBytes']:
                         raise ValueError(progress)
             else:
