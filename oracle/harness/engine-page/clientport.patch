@@ -1,0 +1,16 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -383,4 +383,13 @@
+     }
+
++    pub fn deliver_client(&mut self, source: String, body: &[u8]) -> io::Result<()> {
++        let bytes = body.len().try_into().map_err(|_| io::ErrorKind::InvalidData)?;
++        let message = ToPage::DeliverClient { id: self.process.next, source, bytes };
++        match self.process.call(message, Some(body))?.0 {
++            FromPage::Completed { .. } => Ok(()),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
+     pub fn extension_blob(&mut self, address: String) -> io::Result<Vec<u8>> {
+         let (reply, body) = self.process.call(ToPage::ReadExtensionBlob { id: self.process.next, address }, None)?;

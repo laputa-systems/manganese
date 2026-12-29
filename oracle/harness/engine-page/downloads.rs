@@ -6,7 +6,7 @@ use std::sync::Arc;
 use devtools_endpoint::endpoint::{DOWNLOAD_DIRECTORY, DownloadBehavior, DownloadCancellation, EventPublisher};
 use devtools_endpoint::json::protocol_string;
 use devtools_endpoint::registry::{IdSource, RandomIds};
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, openat, openat2, renameat, unlinkat};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, openat, openat2, renameat, renameat_with, RenameFlags, unlinkat};
 use url_parser::Url;
 
 pub(crate) struct Offer {
@@ -32,13 +32,27 @@ pub(crate) struct Batch {
     bytes: usize,
 }
 
+enum Conflict {
+    Replace,
+    Uniquify,
+}
+
+pub(crate) fn archive(events: &EventPublisher, frame: &str, address: String, filename: String, contents: Vec<u8>) -> io::Result<Option<String>> {
+    let offer = Offer { address, filename, contents };
+    Batch::default().transfer(events, frame, offer, Conflict::Uniquify)
+}
+
 impl Batch {
     pub(crate) fn deliver(&mut self, events: &EventPublisher, frame: &str, offer: Offer) -> io::Result<()> {
+        self.transfer(events, frame, offer, Conflict::Replace).map(|_| ())
+    }
+
+    fn transfer(&mut self, events: &EventPublisher, frame: &str, offer: Offer, conflict: Conflict) -> io::Result<Option<String>> {
         self.count += 1;
         self.bytes += offer.contents.len();
         if self.count > 8 || self.bytes > web_protocol::MAX_RESOURCE { return Err(io::ErrorKind::InvalidData.into()); }
         let policy = events.download_behavior();
-        if policy == DownloadBehavior::Default { return Ok(()); }
+        if policy == DownloadBehavior::Default { return Ok(None); }
         let guid = RandomIds.browser_id();
         let cancellation = Arc::new(DownloadCancellation::default());
         events.start_download(&guid, cancellation.clone());
@@ -54,14 +68,16 @@ impl Batch {
         let progress = |state: &str, received: usize, path: &str| events.publish_download(&format!(
             r#"{{"method":"Browser.downloadProgress","params":{{"guid":"{guid}","totalBytes":{total},"receivedBytes":{received},"state":"{state}"{path}}}}}"#));
         progress("inProgress", 0, "");
-        if let Some(name) = destination && publish(Path::new(DOWNLOAD_DIRECTORY), &guid, name, &offer.contents, &cancellation).is_ok() {
+        let saved = destination.and_then(|name|
+            publish(Path::new(DOWNLOAD_DIRECTORY), &guid, name, &offer.contents, &cancellation, conflict).ok());
+        if let Some(name) = &saved {
             let path = quoted(&format!("{DOWNLOAD_DIRECTORY}/{name}"));
             progress("completed", total, &format!(r#","filePath":{path}"#));
         } else {
             progress("canceled", 0, "");
         }
         events.end_download(&guid);
-        Ok(())
+        Ok(saved)
     }
 }
 
@@ -71,7 +87,7 @@ fn quoted(text: &str) -> String {
     value
 }
 
-fn publish(directory: &Path, guid: &str, name: &str, body: &[u8], cancellation: &DownloadCancellation) -> io::Result<()> {
+fn publish(directory: &Path, guid: &str, name: &str, body: &[u8], cancellation: &DownloadCancellation, conflict: Conflict) -> io::Result<String> {
     if name.starts_with('.') || Path::new(name).file_name().is_none_or(|part| part != name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -79,19 +95,33 @@ fn publish(directory: &Path, guid: &str, name: &str, body: &[u8], cancellation: 
     let temporary = format!(".{guid}.part");
     let mut file = File::from(openat(&directory, temporary.as_str(),
         OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY, Mode::RUSR | Mode::WUSR)?);
+    let mut selected = name.to_owned();
     let save = || -> io::Result<()> {
         for part in body.chunks(65536) {
             if cancellation.is_canceled() { return Err(io::ErrorKind::Interrupted.into()); }
             file.write_all(part)?;
         }
         drop(file);
-        cancellation.publish(|| Ok(renameat(&directory, temporary.as_str(), &directory, name)?))
+        if matches!(conflict, Conflict::Replace) {
+            return cancellation.publish(|| Ok(renameat(&directory, temporary.as_str(), &directory, name)?));
+        }
+        let (stem, suffix) = name.rfind('.').map_or((name, ""), |dot| name.split_at(dot));
+        for attempt in 0..=100 {
+            if attempt > 0 { selected = format!("{stem} ({attempt}){suffix}"); }
+            let result = cancellation.publish(|| Ok(renameat_with(&directory, temporary.as_str(),
+                &directory, selected.as_str(), RenameFlags::NOREPLACE)?));
+            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists) {
+                return result;
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
     };
     save().inspect_err(|_| {
         if let Err(cleanup) = unlinkat(&directory, temporary.as_str(), AtFlags::empty()) {
             eprintln!("manganese: removing partial download also failed: {cleanup}");
         }
-    })
+    })?;
+    Ok(selected)
 }
 
 #[cfg(test)]
@@ -112,6 +142,26 @@ mod tests {
     }
 
     #[test]
+    fn archives_preserve_collisions_and_keep_the_last_extension() {
+        let root = std::env::temp_dir().join(format!("archives-{}", RandomIds.browser_id()));
+        fs::create_dir(&root).unwrap();
+        let save = |name, bytes: &[u8], cancel: &DownloadCancellation| publish(&root, "archive", name, bytes, cancel, Conflict::Uniquify);
+        let original = "票.2026.html";
+        assert_eq!(save(original, b"0", &DownloadCancellation::default()).unwrap(), original);
+        symlink(root.join(original), root.join("票.2026 (1).html")).unwrap();
+        let second = save(original, b"1", &DownloadCancellation::default()).unwrap();
+        assert_eq!(second, "票.2026 (2).html");
+        assert_eq!(fs::read(root.join(second)).unwrap(), b"1");
+        assert!(root.join("票.2026 (1).html").is_symlink());
+        assert_eq!(fs::read(root.join(original)).unwrap(), b"0");
+        let canceled = DownloadCancellation::default();
+        canceled.cancel();
+        assert_eq!(save(original, b"", &canceled).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn cancel_removes_only_the_partial_and_publication_never_follows_links() {
         let root = std::env::temp_dir().join(format!("download-{}", RandomIds.browser_id()));
         fs::create_dir(&root).unwrap();
@@ -122,25 +172,25 @@ mod tests {
         let canceled = DownloadCancellation::default();
         canceled.cancel();
         for bytes in [b"".as_slice(), b"stopped"] {
-            assert_eq!(publish(&root, "test", "file", bytes, &canceled).unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(publish(&root, "test", "file", bytes, &canceled, Conflict::Replace).unwrap_err().kind(), io::ErrorKind::Interrupted);
             assert!(name.is_symlink());
             assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         }
         fs::create_dir(root.join("occupied")).unwrap();
-        let error = publish(&root, "test", "occupied", b"new", &DownloadCancellation::default()).unwrap_err();
+        let error = publish(&root, "test", "occupied", b"new", &DownloadCancellation::default(), Conflict::Replace).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
         assert!(root.join("occupied").is_dir());
         assert!(!root.join(".test.part").exists());
         fs::remove_dir(root.join("occupied")).unwrap();
-        publish(&root, "test", "file", b"new", &DownloadCancellation::default()).unwrap();
+        publish(&root, "test", "file", b"new", &DownloadCancellation::default(), Conflict::Replace).unwrap();
         assert_eq!(fs::read(&name).unwrap(), b"new");
         assert_eq!(fs::read(&original).unwrap(), b"prior");
         for name in ["", ".", "..", ".test.part", "subdir/file", "../file", "/file"] {
-            let attempt = publish(&root, "test", name, b"changed", &DownloadCancellation::default());
+            let attempt = publish(&root, "test", name, b"changed", &DownloadCancellation::default(), Conflict::Replace);
             assert_eq!(attempt.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
         symlink(&root, root.join("alias")).unwrap();
-        assert!(publish(&root.join("alias"), "test", "file", b"changed", &DownloadCancellation::default()).is_err());
+        assert!(publish(&root.join("alias"), "test", "file", b"changed", &DownloadCancellation::default(), Conflict::Replace).is_err());
         assert_eq!(fs::read(&name).unwrap(), b"new");
         fs::remove_dir_all(root).unwrap();
     }

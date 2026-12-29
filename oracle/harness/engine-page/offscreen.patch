@@ -1,0 +1,89 @@
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -4,4 +4,6 @@
+ #[path = "../../../oracle/harness/engine-page/frame-host.rs"]
+ mod frame_host;
++#[path = "../../../oracle/harness/engine-page/offscreen.rs"]
++mod offscreen;
+ pub(crate) use inspector::WorkerEvaluation;
+
+@@ -314,10 +316,10 @@
+ enum Event {
+     Page(Option<PageCommand>),
+-    Script(background::ScriptCall),
++    Host(background::HostCall),
+     Renderer(usize, Option<Action>),
+     Checkpoint,
+ }
+
+-async fn next(requests: &NavigationReceiver, tabs: &mut [Tab], scripts: &Receiver<background::ScriptCall>, interval: Duration) -> Event {
++async fn next(requests: &NavigationReceiver, tabs: &mut [Tab], scripts: &Receiver<background::HostCall>, interval: Duration) -> Event {
+     let check = Instant::now() + interval;
+     let deadline = tabs.iter().filter_map(Tab::wake).fold(check, Instant::min);
+@@ -339,5 +341,5 @@
+     let script = async {
+         match scripts.recv().await {
+-            Ok(call) => Event::Script(call),
++            Ok(call) => Event::Host(call),
+             Err(_) => Event::Page(None),
+         }
+@@ -547,15 +549,14 @@
+     }
+
+-    fn inject(&mut self, call: &background::ScriptCall) -> Option<String> {
+-        if call.reply.is_closed() { return None; }
+-        let frame = self.events.script_target(&call.extension, call.tab)?;
+-        let extension = self.extensions.iter().find(|item| item.id == call.extension)?;
++    fn inject(&mut self, id: &str, target: std::num::NonZeroU32, script: &web_protocol::ExtensionScript) -> Option<String> {
++        let frame = self.events.script_target(id, target)?;
++        let extension = self.extensions.iter().find(|item| item.id == id)?;
+         let tab = self.tabs.iter_mut().find(|tab| tab.frame == frame && !tab.document.is_closed())?;
+-        let result = tab.run_script(extension, &call.script, &self.events);
++        let result = tab.run_script(extension, script, &self.events);
+         if let Some(desktop) = &mut self.desktop { desktop.changed(&frame); }
+         result
+     }
+
+-    async fn run(mut self, endpoint: Option<&Endpoint>, scripts: Receiver<background::ScriptCall>) -> io::Result<()> {
++    async fn run(mut self, endpoint: Option<&Endpoint>, scripts: Receiver<background::HostCall>) -> io::Result<()> {
+         if let Some(endpoint) = endpoint { endpoint.navigate_initial_pages()?; }
+         let Some(PageCommand::Navigate(initial)) = self.requests.recv().await else {
+@@ -574,6 +575,8 @@
+             }
+         }
++        let mut documents = offscreen::Documents::default();
+         loop {
+             interrupt::checkpoint()?;
++            documents.pump();
+             self.events.dismiss_background_popups();
+             if let Some(desktop) = &mut self.desktop
+@@ -582,7 +585,11 @@
+             }
+             match next(&self.requests, &mut self.tabs, &scripts, interval).await {
+-                Event::Script(call) => {
+-                    let json = self.inject(&call).unwrap_or_default();
+-                    let _ = call.reply.try_send(json);
++                Event::Host(call) => {
++                    if call.reply.is_closed() { continue; }
++                    let result = match call.action {
++                        background::HostAction::Inject { tab, script } => self.inject(&call.extension, tab, &script),
++                        background::HostAction::Offscreen(request) => documents.handle(&self, &call.extension, request),
++                    };
++                    let _ = call.reply.try_send(result.unwrap_or_default());
+                 }
+                 Event::Page(None) => return Ok(()),
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -646,4 +646,12 @@
+     }
+
++    /// A hidden extension document has a lifetime but no tab, target or active-tab grant.
++    /// Its owner keeps the sender until it closes the document.
++    pub fn hidden_document(&self, extension: &str, address: &str) -> Option<(Sender<()>, TargetLifetime)> {
++        if !self.0.upgrade()?.registry().packaged_page(extension, address) { return None; }
++        let (owner, lifetime) = smol::channel::bounded(1);
++        Some((owner, TargetLifetime::new(lifetime)))
++    }
++
+     /// Only documents in the caller's immutable package inventory can open here.
+     pub fn open_package_tab(&self, extension: &str, address: &str) -> Option<String> {

@@ -82,6 +82,7 @@ class Case(StrEnum):
     EXTENSION_BROADCAST = 'extension-broadcast'
     EXTENSION_EXTERNAL = 'extension-external'
     EXTENSION_RULES = 'extension-rules'
+    EXTENSION_OFFSCREEN = 'extension-offscreen'
     EXTENSION_HEADERS = 'extension-headers'
     EXTENSION_CALLBACK = 'extension-callback'
     EXTENSION_MANAGER = 'extension-manager'
@@ -4304,6 +4305,7 @@ CONTROL_CASES = {
     Case.EXTENSION_BROADCAST: lambda client: extension_broadcast(client),
     Case.EXTENSION_EXTERNAL: lambda client: extension_external(client),
     Case.EXTENSION_RULES: lambda client: extension_rules(client),
+    Case.EXTENSION_OFFSCREEN: lambda client: extension_offscreen(client),
     Case.EXTENSION_HEADERS: lambda client: extension_headers(client),
     Case.EXTENSION_CALLBACK: lambda client: extension_callback(client),
     Case.EXTENSION_MANAGER: lambda client: extension_manager(client),
@@ -5390,6 +5392,91 @@ def tab_request(client: capture.Cdp, page: str, key: str | int = 'sender') -> ob
     return json.loads(reply)
 
 
+def extension_offscreen(browser: Path | capture.Cdp) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'options_page': 'dashboard.html', 'permissions': ['offscreen'],
+        'background': {'type': 'module', 'service_worker': 'orders.js'},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    worker = """
+const path = 'features/orders/helper.html';
+const helper = chrome.runtime.getURL(path);
+const contexts = url => chrome.runtime.getContexts({contextTypes: ['OFFSCREEN_DOCUMENT'], documentUrls: [url]});
+const create = url => chrome.offscreen.createDocument({url, reasons:['BLOBS'], justification:'Prepare a receipt.'});
+async function denied(operation) {
+    try { await operation(); return false; } catch { return true; }
+}
+async function run(key) {
+    if (key === 'price') return 7;
+    if (key === 'open') {
+        const before = (await chrome.tabs.query({})).map(tab => tab.id).join();
+        if ((await contexts(helper)).length) throw Error('already open');
+        await create(path);
+        const [entry] = await contexts(helper);
+        const result = await chrome.runtime.sendMessage({qty:3});
+        return [typeof entry.contextId, entry.contextType, entry.documentUrl === helper,
+            entry.documentOrigin === new URL(helper).origin, entry.tabId, entry.incognito,
+            (await contexts(chrome.runtime.getURL('wrong.html'))).length,
+            before === (await chrome.tabs.query({})).map(tab => tab.id).join(), result,
+            await denied(() => create(path)), (await contexts(helper))[0].contextId === entry.contextId];
+    }
+    if (key === 'close') {
+        await chrome.offscreen.closeDocument();
+        return [(await contexts(helper)).length, await denied(() => chrome.offscreen.closeDocument()),
+            await denied(() => chrome.runtime.sendMessage({qty:1}))];
+    }
+    if (key === 'foreign') return await denied(() => create('https://example.invalid/'));
+    throw Error('unknown command');
+}
+chrome.runtime.onMessage.addListener((key, sender, reply) => {
+    run(key).then(reply, error => reply('failed: ' + String(error)));
+    return true;
+});
+"""
+    script = """
+const node = document.documentElement;
+const label = new Blob(['tea π'], {type:'text/plain'});
+const address = URL.createObjectURL(label);
+chrome.runtime.onMessage.addListener((item, sender, reply) => {
+    if (sender.id !== chrome.runtime.id || !item.qty) return;
+    chrome.runtime.sendMessage('price').then(price => {
+        reply([price * item.qty, document.title, !!node, address.startsWith('blob:'), typeof chrome.tabs]);
+        URL.revokeObjectURL(address);
+    });
+    return true;
+});
+"""
+    content = """document.addEventListener('order', async () => {
+    const node = document.documentElement;
+    node.dataset.reply = JSON.stringify(await chrome.runtime.sendMessage(node.dataset.request));
+});"""
+    menu = b'<!doctype html><link rel="icon" href="data:,"><title>Orders</title>'
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'orders.js').write_text(worker)
+        (root / 'dashboard.html').write_text('<!doctype html><title>Orders</title>')
+        (root / 'load.js').write_text(content)
+        helpers = root / 'features/orders'
+        helpers.mkdir(parents=True)
+        (helpers / 'helper.html').write_text('<!doctype html><title>Receipt</title><script type="module" src="./helper.js"></script>')
+        (helpers / 'helper.js').write_text(script)
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            if tab_request(client, page, 'foreign') is not True:
+                raise ValueError('accepted an external offscreen page')
+            for _ in range(2):
+                state = tab_request(client, page, 'open')
+                if state != ['string', 'OFFSCREEN_DOCUMENT', True, True, -1, False, 0, True,
+                             [21, 'Receipt', True, True, 'undefined'], True, True]:
+                    raise ValueError(f'unexpected offscreen context: {state!r}')
+                closed = tab_request(client, page, 'close')
+                if closed != [0, True, True]:
+                    raise ValueError(f'live recipient after closing offscreen document: {closed!r}')
+            expect_paths(requests, '/menu')
+    print('offscreen document created a blob, exchanged nested messages and reopened without a tab', flush=True)
+
+
 def extension_broadcast(browser: Path | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
@@ -6411,7 +6498,9 @@ def extension_budget(browser: Path) -> None:
         (first / 'link.js').unlink()
         for name in ('/prefs.html', 'prefs.html?query', 'start.js'):
             reject('invalid options page', json.dumps({**manifest, 'options_page': name}))
-        withheld = ['downloads', 'offscreen', 'clipboardWrite', 'notifications', 'cookies']
+        reject('offscreen without a worker', json.dumps({**manifest, 'permissions': ['offscreen']}))
+        reject('downloads without offscreen', json.dumps({**manifest, 'permissions': ['downloads']}))
+        withheld = ['clipboardWrite', 'notifications', 'cookies']
         config.write_text(json.dumps({**json.loads(options), 'permissions': withheld}))
         command = [browser, '--headless', '--remote-debugging-port=0', f'--load-extension={first}', 'about:blank']
         with browser_process(command) as (process, fd):
@@ -6608,6 +6697,9 @@ def run(browser: Path, case: Case) -> None:
         return
     if case is Case.EXTENSION_RULES:
         extension_rules(browser)
+        return
+    if case is Case.EXTENSION_OFFSCREEN:
+        extension_offscreen(browser)
         return
     if case is Case.EXTENSION_HEADERS:
         extension_headers(browser)

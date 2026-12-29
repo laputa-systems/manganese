@@ -14,6 +14,7 @@ use super::Span;
 use crate::{child, packet};
 
 type Receive = unsafe extern "C" fn(*mut c_void, *mut c_void, Span, Span, *const c_void, NonNull<c_void>, Span) -> bool;
+type ReceiveClient = unsafe extern "C" fn(*mut c_void, Span, Span, NonNull<c_void>, Span) -> bool;
 type Launch = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, *const u8, usize, bool) -> bool;
 
 #[repr(C)]
@@ -47,6 +48,11 @@ unsafe extern "C" {
         settings: *mut c_void, global: *mut c_void, id: Span, url: Span, origin: *const c_void,
         channel: NonNull<c_void>, data: Span,
     ) -> bool;
+    unsafe fn lb_set_offscreen_client(document: Span, address: Span) -> bool;
+    unsafe fn lb_client_message(page: *mut c_void, source: Span, channel: NonNull<c_void>, data: Span, receive: ReceiveClient) -> bool;
+    unsafe fn lb_receive_client(settings: *mut c_void, source: Span, origin: Span, channel: NonNull<c_void>, data: Span) -> bool;
+    unsafe fn lb_take_port_reply(channel: NonNull<c_void>, out: Output) -> usize;
+    unsafe fn lb_deliver_port_reply(channel: NonNull<c_void>, data: Span) -> bool;
     unsafe fn lb_prepare_worker_parser() -> bool;
     unsafe fn lb_initialize_dedicated() -> c_int;
     unsafe fn lb_run_dedicated(address: Span, name: Span, environment: Span, source: Span, module: bool) -> *mut c_void;
@@ -57,33 +63,34 @@ fn span(data: &[u8]) -> Span { Span { data: data.as_ptr(), size: data.len() } }
 
 struct Port {
     relay: NonNull<c_void>,
-    channel: NonNull<c_void>,
+    channel: Channel,
 }
 
-impl Drop for Port {
+struct Channel(NonNull<c_void>);
+
+impl Drop for Channel {
     fn drop(&mut self) {
         // SAFETY: this is the sole owner, released on the creating thread.
-        unsafe { lb_channel_drop(self.channel); }
+        unsafe { lb_channel_drop(self.0); }
     }
 }
 
 impl Port {
     fn new(relay: NonNull<c_void>) -> Self {
-        Self { relay, channel: lb_channel_new() }
+        Self { relay, channel: Channel(lb_channel_new()) }
     }
 
-    fn message(&mut self) -> Result<Option<Vec<u8>>, Failure> {
-        let mut bytes = [0; MAX_WORKER_MESSAGE];
+    fn message(&mut self, bytes: &mut [u8]) -> Result<Option<Vec<u8>>, Failure> {
         let out = Output { data: bytes.as_mut_ptr(), size: bytes.len() };
         // SAFETY: this thread owns the rooted relay. The output is borrowed only during the call.
-        let n = unsafe { lb_port_take(self.relay.as_ptr(), self.channel, out) };
+        let n = unsafe { lb_port_take(self.relay.as_ptr(), self.channel.0, out) };
         if n == 0 { return Ok(None); }
         Ok(Some(bytes.get(..n).ok_or(Failure::Unsupported)?.to_vec()))
     }
 
     fn deliver(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         // SAFETY: the port is rooted and the decoder consumes its input before returning.
-        if !unsafe { lb_port_deliver(self.relay.as_ptr(), self.channel, span(bytes)) } {
+        if !unsafe { lb_port_deliver(self.relay.as_ptr(), self.channel.0, span(bytes)) } {
             return Err(Failure::Internal);
         }
         Ok(())
@@ -94,6 +101,7 @@ impl Port {
 struct Owner {
     last: u64,
     port: Option<Port>,
+    client: Option<Channel>,
     service: bool,
     start: Option<WorkerAction>,
     retiring: Option<NonZeroU64>,
@@ -196,15 +204,34 @@ unsafe fn open(port: *mut c_void, path: Span, kind: WorkerKind, environment: Spa
     })
 }
 
+pub(super) fn deliver_client(page: *mut c_void, source: &str, data: &[u8]) -> Result<(), Failure> {
+    let channel = OWNER.with_borrow_mut(|owner| owner.client.get_or_insert_with(|| Channel(lb_channel_new())).0);
+    // SAFETY: the open document owns this channel. The callback borrows the record and settings only during dispatch.
+    if !unsafe { lb_client_message(page, span(source.as_bytes()), channel, span(data), lb_receive_client) } {
+        return Err(Failure::Internal);
+    }
+    Ok(())
+}
+
 pub(super) fn take(id: NonZeroU64) -> Result<Option<FromPage>, Failure> {
     OWNER.with_borrow_mut(|owner| {
+        if let Some(channel) = &owner.client {
+            let mut bytes = [0; MAX_WORKER_MESSAGE];
+            let out = Output { data: bytes.as_mut_ptr(), size: bytes.len() };
+            // SAFETY: the document retains the live endpoint and exclusively lends the output buffer.
+            let len = unsafe { lb_take_port_reply(channel.0, out) };
+            if len != 0 {
+                let action = WorkerAction::Message(bytes.get(..len).ok_or(Failure::Unsupported)?.to_vec());
+                return Ok(Some(FromPage::Worker { id, serial: NonZeroU64::MIN, action }));
+            }
+        }
         if let Some(serial) = owner.retiring.take() {
             return Ok(Some(FromPage::Worker { id, serial, action: WorkerAction::Terminate }));
         }
         let action = if let Some(start) = owner.start.take() {
             start
         } else if let Some(port) = &mut owner.port {
-            match port.message() {
+            match port.message(&mut [0; MAX_WORKER_MESSAGE]) {
                 Ok(Some(bytes)) => WorkerAction::Message(bytes),
                 Ok(None) => return Ok(None),
                 Err(Failure::Unsupported) => {
@@ -263,6 +290,22 @@ pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure
     let Some(serial) = NonZeroU32::new(serial) else { return Ok(None) };
     let slot = if slot == 0 { None } else { Some(web_protocol::WorldSlot::new(slot).map_err(|_| Failure::Internal)?) };
     let text = std::str::from_utf8(data.get(..size).ok_or(Failure::Internal)?).map_err(|_| Failure::Internal)?;
+    if kind >= 16 {
+        use web_protocol::OffscreenRequest;
+        if slot.is_some() || tab != 0 { return Err(Failure::Internal); }
+        let request = match kind {
+            16 if text.is_empty() => OffscreenRequest::Contexts,
+            17 if !text.is_empty() => OffscreenRequest::Create(text.to_owned()),
+            18 if text.is_empty() => OffscreenRequest::Close,
+            19 => {
+                let (filename, address) = text.split_once('\n').ok_or(Failure::Internal)?;
+                let filename = filename.to_owned().try_into().map_err(|_| Failure::Internal)?;
+                OffscreenRequest::Download { address: address.into(), filename }
+            }
+            _ => return Err(Failure::Internal),
+        };
+        return Ok(Some(FromPage::Offscreen { id, serial, request }));
+    }
     if kind >= 12 {
         use web_protocol::ExtensionTabs;
         if slot.is_some() { return Err(Failure::Internal); }
@@ -358,6 +401,8 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
     } else { None };
     let raw = match event {
         WorkerEvent::RunExtension { address, preload_bytes, .. } if service => {
+            // SAFETY: empty spans select the extension scope without exposing a client during startup.
+            if !unsafe { lb_set_offscreen_client(span(&[]), span(&[])) } { return Err(invalid()); }
             let (preload, module) = body.split_at_checked(*preload_bytes as usize).ok_or_else(invalid)?;
             // SAFETY: the browser-supplied spans live throughout bootstrap. The service scope roots its relay.
             unsafe { lb_run_extension(span(address.as_bytes()), span(preload), span(module)) }
@@ -385,12 +430,14 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
     drop(body);
     packet::reply(&channel, &FromPage::Completed { id }, None)?;
     let mut last = id;
+    let mut transfer = Vec::new();
     loop {
         let (command, data) = packet::request(&channel)?;
         let id = command.id();
         if id <= last { return Err(invalid()); }
         last = id;
-        if extension && !matches!(command, ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::SentHeaders { .. } | ToPage::DispatchExternal { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }) {
+        if extension && !matches!(command, ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::SentHeaders { .. } | ToPage::DispatchExternal { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }
+            | ToPage::SetOffscreenClient { .. } | ToPage::Worker { event: WorkerEvent::Message(_), .. }) {
             return Err(invalid());
         }
         let _turn = extension.then(|| super::live::services::Turn::begin(&command)).transpose()?;
@@ -427,9 +474,12 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
                 } else { None };
                 if let Some(state) = state {
                     FromPage::Worker { id, serial, action: WorkerAction::Registration(state) }
+                } else if extension && !transfer.is_empty() && let Some(bytes) = port.message(&mut transfer).map_err(|_| invalid())? {
+                    packet::reply(&channel, &FromPage::ClientPost { id, bytes: bytes.len() as u32 }, Some(&bytes))?;
+                    continue;
                 } else if extension && let Some(message) = take_extension(id).map_err(|_| invalid())? {
                     message
-                } else if let Some(bytes) = port.message().map_err(|_| invalid())? {
+                } else if !extension && let Some(bytes) = port.message(&mut [0; MAX_WORKER_MESSAGE]).map_err(|_| invalid())? {
                     FromPage::Worker { id, serial, action: WorkerAction::Message(bytes) }
                 } else if closed {
                     FromPage::Worker { id, serial, action: WorkerAction::Terminate }
@@ -440,6 +490,19 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
                 } else {
                     FromPage::Idle { id }
                 }
+            }
+            ToPage::SetOffscreenClient { client, .. } if extension => {
+                port.channel = Channel(lb_channel_new());
+                let (name, url) = if let Some(client) = &client {
+                    transfer = vec![0; web_protocol::MAX_RESOURCE];
+                    (client.document.as_str().as_bytes(), client.url.as_bytes())
+                } else {
+                    transfer = Vec::new();
+                    (&[][..], &[][..])
+                };
+                // SAFETY: LibWeb copies both fields before this turn ends.
+                if !unsafe { lb_set_offscreen_client(span(name), span(url)) } { return Err(invalid()); }
+                FromPage::Completed { id }
             }
             ToPage::ExtensionTab { tab, window, event, .. } if extension => {
                 // SAFETY: the live service receives only validated identifiers and an lb_tab_event.
@@ -472,9 +535,12 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
                 FromPage::Completed { id }
             }
             ToPage::Worker { serial: peer, event: WorkerEvent::Message(data), .. } if peer == serial => {
-                if service {
+                if extension {
+                    // SAFETY: the worker lends its live port and the reply for this turn only.
+                    if !unsafe { lb_deliver_port_reply(port.channel.0, span(&data)) } { return Err(invalid()); }
+                } else if service {
                     // SAFETY: the synchronous message handler borrows the channel and data only for this turn.
-                    if !unsafe { lb_service_message(port.channel, span(&data), lb_receive_service) } { return Err(invalid()); }
+                    if !unsafe { lb_service_message(port.channel.0, span(&data), lb_receive_service) } { return Err(invalid()); }
                 } else {
                     port.deliver(&data).map_err(|_| invalid())?;
                 }

@@ -12,6 +12,7 @@ pub(crate) mod browser_relay {
     const TRANSFER: u8 = 1;
     const PORT_MESSAGE: u8 = 2;
     const CLOSE: u8 = 3;
+    const TRANSFER_SECOND: u8 = 4;
 
     pub(crate) enum Channel {
         Unused,
@@ -24,8 +25,7 @@ pub(crate) mod browser_relay {
             *self = Self::Open { end, pending: VecDeque::new() };
         }
 
-        fn take(&mut self, port: &InterfaceCell, out: &mut [u8]) -> Result<usize, ()> {
-            let vm = port.vm();
+        fn take_peer(&mut self, vm: &Vm, out: &mut [u8]) -> Result<usize, ()> {
             if let Self::Open { end, pending } = self {
                 if pending.is_empty() {
                     let (queue, peer) = end.read();
@@ -42,6 +42,13 @@ pub(crate) mod browser_relay {
                     return encode(vm, record, PORT_MESSAGE, out);
                 }
             }
+            Ok(0)
+        }
+
+        fn take(&mut self, port: &InterfaceCell, out: &mut [u8]) -> Result<usize, ()> {
+            let vm = port.vm();
+            let peer = self.take_peer(vm, out)?;
+            if peer != 0 { return Ok(peer); }
             let relay = port.object::<MessagePort>();
             let record = {
                 let mut queue = relay.port_message_queue.borrow_mut(vm);
@@ -52,11 +59,18 @@ pub(crate) mod browser_relay {
             let mut kind = MESSAGE;
             {
                 let mut holders = record.data_holders.borrow_mut();
-                if let [holder] = holders.as_mut_slice() && !holder.channel_ends.is_empty() {
-                    if !matches!(self, Self::Unused) { return Err(()); }
+                let transfer = match holders.as_mut_slice() {
+                    [holder] if !holder.channel_ends.is_empty() => Some((holder, TRANSFER)),
+                    [first, holder] if first.channel_ends.is_empty() && !holder.channel_ends.is_empty() => {
+                        Some((holder, TRANSFER_SECOND))
+                    }
+                    _ => None,
+                };
+                if let Some((holder, tag)) = transfer {
+                    if matches!(self, Self::Open { .. }) { return Err(()); }
                     let Some(CarriedChannelEnd::Held(end)) = holder.channel_ends.pop_front() else { return Err(()); };
                     self.open(end);
-                    kind = TRANSFER;
+                    kind = tag;
                 }
             }
             encode(vm, record, kind, out)
@@ -73,9 +87,12 @@ pub(crate) mod browser_relay {
             if decoder.remaining_bytes() != 0 || !local_record(record) { return Err(()); }
             match kind {
                 MESSAGE => {}
-                TRANSFER if matches!(self, Self::Unused) => {
+                TRANSFER | TRANSFER_SECOND if !matches!(self, Self::Open { .. }) => {
                     let mut holders = record.data_holders.borrow_mut();
-                    let [holder] = holders.as_mut_slice() else { return Err(()); };
+                    let holder = match (kind, holders.as_mut_slice()) {
+                        (TRANSFER, [holder]) | (TRANSFER_SECOND, [_, holder]) => holder,
+                        _ => return Err(()),
+                    };
                     let (end, peer) = PortChannelEnd::create_pair();
                     holder.channel_ends.push_back(CarriedChannelEnd::Held(peer));
                     self.open(end);
@@ -102,13 +119,23 @@ pub(crate) mod browser_relay {
 
     unsafe extern "C" {
         unsafe fn lb_service_channel(id: u64) -> *const InterfaceCell;
+        unsafe fn lb_worker_relay() -> *const InterfaceCell;
     }
 
     pub(crate) fn post_to_service(vm: &Vm, id: u64, record: TransferRecordRef) {
         // SAFETY: this runs on the document thread and cannot start a script.
         let relay = unsafe { lb_service_channel(id) };
         // SAFETY: the page roots the returned interface in this VM until deregistration.
-        if let Some(port) = unsafe { relay.as_ref() } {
+        enqueue(vm, unsafe { relay.as_ref() }, record);
+    }
+
+    pub(crate) fn post_to_client(vm: &Vm, record: TransferRecordRef) {
+        // SAFETY: this runs on the worker thread. The active global roots its port for the worker lifetime.
+        enqueue(vm, unsafe { lb_worker_relay().as_ref() }, record);
+    }
+
+    fn enqueue(vm: &Vm, relay: Option<&InterfaceCell>, record: TransferRecordRef) {
+        if let Some(port) = relay {
             let port = port.object::<MessagePort>();
             let mut queue = port.port_message_queue.borrow_mut(vm);
             // Retain the first excess record so take() rejects the whole burst.
@@ -161,6 +188,20 @@ pub(crate) mod browser_relay {
         let out = out.into_slice();
         if out.is_empty() { return usize::MAX; }
         channel.take(port, out).unwrap_or(usize::MAX)
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn lb_take_port_reply(channel: &mut Channel, out: ak::SpanMut<'_, u8>) -> usize {
+        let out = out.into_slice();
+        if out.is_empty() { return usize::MAX; }
+        channel.take_peer(Vm::of_this_thread(), out).unwrap_or(usize::MAX)
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn lb_deliver_port_reply(channel: &mut Channel, data: ak::Span<'_, u8>) -> bool {
+        let bytes = data.as_slice();
+        matches!(bytes.first(), Some(&PORT_MESSAGE) | Some(&CLOSE))
+            && matches!(channel.receive(Vm::of_this_thread(), bytes), Ok(None))
     }
 
     #[unsafe(no_mangle)]

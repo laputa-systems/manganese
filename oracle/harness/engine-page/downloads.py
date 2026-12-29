@@ -1,11 +1,14 @@
-"""Exercise the Shadowdriver blob download through trusted input and the browser CDP session."""
+"""Exercise page and extension blob downloads in a private browser home."""
 import argparse
+from functools import partial
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from journey import application, capture, click, connected, prepare_loopback, renderer_pool, text
+from journey import application, capture, click, connected, expect_paths, prepare_loopback, renderer_pool, tab_request, text, unpacked
 
 
 DIRECTORY = Path('/home/browser/Downloads')
@@ -66,6 +69,181 @@ def exercise(client: capture.Cdp) -> None:
             print(policy, expected, sorted(files), flush=True)
 
 
+ONEFILE = {
+    'features/onefile/offscreen.html': 'beb5dec980c83079d28ffb6736fb2cfd7f507958f248096594fc17f4b68557d0',
+    'features/onefile/offscreen.js': '0db5b0b70e08a85b48aebd75675bacc97e9de70c71cb33b94553e4469d0fb2af',
+}
+ONEFILE_WORKER = """
+const path = 'features/onefile/offscreen.html';
+let live;
+let released;
+async function prepare(key) {
+    if (key === 'revoked') return {url:released, release() {}};
+    const windows = await clients.matchAll({type:'window', includeUncontrolled:true});
+    const target = windows.find(client => client.url === chrome.runtime.getURL(path));
+    if (!target || !(target instanceof WindowClient) || target.type !== 'window' ||
+        target.focused || (await clients.get(target.id))?.url !== target.url ||
+        (await clients.matchAll({type:'worker', includeUncontrolled:true})).some(item => item.id === target.id))
+        throw Error('wrong offscreen client');
+    if (live && live.id !== target.id) throw Error('lost client');
+    live = target;
+    const view = new Uint8Array(150000);
+    for (let i = 0; i < view.length; ++i) view[i] = i + key.length;
+    const bytes = view.buffer;
+    const channel = new MessageChannel();
+    const url = await new Promise((resolve, reject) => {
+        channel.port1.onmessage = event => resolve(event.data);
+        channel.port1.onmessageerror = () => reject(Error('port error'));
+        target.postMessage({kind:'onefile/blob-url', type:'text/html', bytes}, [bytes, channel.port2]);
+        if (bytes.byteLength !== 0) reject(Error('buffer not detached'));
+    });
+    return {url, release() {
+        released = url;
+        channel.port1.postMessage('onefile/release-blob');
+        channel.port1.close();
+    }};
+}
+async function retired() {
+    await chrome.offscreen.closeDocument();
+    return await clients.get(live.id) === undefined;
+}
+"""
+
+
+def extension(browser: Path | capture.Cdp, *, onefile: Path | None) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Receipts', 'version': '1',
+        'options_page': 'options.html' if onefile else 'helper.html', 'permissions': ['offscreen', 'downloads'],
+        'background': {'type': 'module', 'service_worker': 'receipts.js'},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    worker = ONEFILE_WORKER if onefile else """
+const path = 'helper.html';
+async function prepare(key) {
+    const url = await chrome.runtime.sendMessage({key});
+    return {url, release() {}};
+}
+"""
+    worker += """
+async function save(key) {
+    if (key === 'retired') return retired();
+    if (typeof key === 'string' && key.startsWith('check:')) {
+        for (let i = 0; i < 80; ++i) {
+            const [item] = await chrome.downloads.search({id:Number(key.slice(6))});
+            if (item && item.state !== 'in_progress') return [item.state, item.filename, item.fileSize, item.error];
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        throw Error('no terminal download state');
+    }
+    if (key === 'first') await chrome.offscreen.createDocument({
+        url:path, reasons:['BLOBS'], justification:'Prepare a receipt.'
+    });
+    const {url, release} = await prepare(key);
+    try {
+        const id = await chrome.downloads.download({url, filename:'order.html', conflictAction:'uniquify', saveAs:false});
+        return [id, url];
+    } finally {
+        release();
+    }
+}
+chrome.runtime.onMessage.addListener((key, sender, reply) => {
+    save(key).then(reply, error => reply(String(error)));
+    return true;
+});
+"""
+    script = """
+chrome.runtime.onMessage.addListener(({key}, sender, reply) => {
+    if (typeof key !== 'string') return;
+    const bytes = new Uint8Array(150000);
+    for (let i = 0; i < bytes.length; ++i) bytes[i] = i + key.length;
+    const url = URL.createObjectURL(new Blob([bytes], {type:'text/html'}));
+    if (key === 'revoked') URL.revokeObjectURL(url);
+    reply(url);
+});
+"""
+    content = """document.addEventListener('order', async () => {
+    const node = document.documentElement;
+    node.dataset.reply = JSON.stringify(await chrome.runtime.sendMessage(node.dataset.request));
+});"""
+    menu = b'<!doctype html><link rel="icon" href="data:,"><title>Orders</title>'
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'receipts.js').write_text(worker)
+        (root / 'load.js').write_text(content)
+        if onefile:
+            (root / 'options.html').write_text('<!doctype html><title>Receipts</title>', encoding='utf-8')
+            for path, digest in ONEFILE.items():
+                asset = (onefile / path).read_bytes()
+                if hashlib.sha256(asset).hexdigest() != digest:
+                    raise ValueError(f'expected installed {path} at extensions 7e3cbdc')
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes(asset)
+        else:
+            (root / 'helper.html').write_text('<!doctype html><script type="module" src="helper.js"></script>')
+            (root / 'helper.js').write_text(script)
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            if isinstance(browser, Path):
+                client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'eventsEnabled': True, 'downloadPath': str(DIRECTORY)})
+            ids = set()
+            files = {}
+            for key, name in [('first', 'order.html'), ('second', 'order (1).html')]:
+                result = tab_request(client, page, key)
+                if not isinstance(result, list) or len(result) != 2:
+                    raise ValueError(f'no extension download: {result!r}')
+                serial, address = result
+                if type(serial) is not int or serial <= 0 or serial in ids or not address.startswith('blob:chrome-extension://'):
+                    raise ValueError(result)
+                ids.add(serial)
+                if isinstance(browser, Path):
+                    begin = client.wait_event('Browser.downloadWillBegin', timeout=5)
+                    if begin['url'] != address or begin['suggestedFilename'] != 'order.html':
+                        raise ValueError(begin)
+                    for _ in range(16):
+                        progress = client.wait_event('Browser.downloadProgress', timeout=5)
+                        if progress['guid'] != begin['guid']:
+                            raise ValueError(progress)
+                        if progress['state'] != 'inProgress':
+                            break
+                    if progress['state'] != 'completed' or progress['receivedBytes'] != 150000:
+                        raise ValueError(progress)
+                    if progress.get('filePath') != str(DIRECTORY / name):
+                        raise ValueError(progress)
+                else:
+                    state = tab_request(client, page, f'check:{serial}')
+                    if state != ['complete', str(DIRECTORY / name), 150000, None]:
+                        raise ValueError(state)
+                files[name] = bytes((i + len(key)) % 256 for i in range(150000))
+                if {path.name: path.read_bytes() for path in DIRECTORY.iterdir()} != files:
+                    raise ValueError(f'wrong published archive for {key}')
+            revoked = tab_request(client, page, 'revoked')
+            if isinstance(browser, Path):
+                if revoked != 'Error: Download refused':
+                    raise ValueError(f'unexpected revoked blob result: {revoked!r}')
+                client.send('Browser.setDownloadBehavior', {'behavior': 'deny', 'eventsEnabled': True})
+                if tab_request(client, page, 'blocked') != 'Error: Download refused':
+                    raise ValueError('policy did not deny the archive')
+                begin = client.wait_event('Browser.downloadWillBegin', timeout=5)
+                for expected in ['inProgress', 'canceled']:
+                    progress = client.wait_event('Browser.downloadProgress', timeout=5)
+                    if progress['guid'] != begin['guid'] or progress['state'] != expected or progress['receivedBytes']:
+                        raise ValueError(progress)
+            else:
+                if not isinstance(revoked, list) or len(revoked) != 2 or revoked[0] in ids:
+                    raise ValueError(f'no revoked download state: {revoked!r}')
+                state = tab_request(client, page, f'check:{revoked[0]}')
+                if not isinstance(state, list) or state[0] != 'interrupted' or not state[3]:
+                    raise ValueError(f'revoked blob result: {state!r}')
+            if {path.name: path.read_bytes() for path in DIRECTORY.iterdir()} != files:
+                raise ValueError('files changed after revocation')
+            if onefile:
+                if tab_request(client, page, 'retired') is not True:
+                    raise ValueError('closed client remains addressable')
+                print('Onefile received transferred buffers and ports, released its URL and retired its client ID', flush=True)
+            expect_paths(requests, '/menu')
+    print('two offscreen archives with unique names and 150000 exact bytes each, revoked URL rejected', flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -74,7 +252,11 @@ def main() -> None:
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--browser', type=Path, help='combined static Manganese executable')
     target.add_argument('--hydrogen', type=Path, help='pinned Hydrogen r2 executable')
-    parser.add_argument('--sdk', type=Path, help='run the XSH file journey with this client image directory')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--capture', type=Path, help='use the unchanged production extension suite from this directory')
+    mode.add_argument('--onefile', type=Path, help='use the installed suite offscreen helper from this directory')
+    mode.add_argument('--extension', action='store_true', help='archive two blobs from an offscreen extension document')
+    mode.add_argument('--sdk', type=Path, help='run the XSH file journey with this client image directory')
     renderer_pool.add_limits(parser)
     parser.add_argument('--private-home', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -92,10 +274,25 @@ def main() -> None:
         from uploads import sdk_files
         sdk_files(args.hydrogen or args.browser, bool(args.hydrogen), args.sdk.resolve(strict=True), DIRECTORY)
         return
+    if args.capture:
+        from onefile import exercise as save_page
+        action = partial(save_page, suite=args.capture, directory=DIRECTORY, helper=ONEFILE)
+    elif args.extension or args.onefile:
+        action = partial(extension, onefile=args.onefile)
+    else:
+        action = exercise
     if args.hydrogen:
         print('Hydrogen r2', capture.verify_browser(args.hydrogen), flush=True)
         with tempfile.TemporaryDirectory() as profile:
-            capture.replay(args.hydrogen, Path(profile), '', ['blob'], lambda client, _: exercise(client))
+            if action is not exercise:
+                default = Path(profile) / 'Default'
+                default.mkdir()
+                (default / 'Preferences').write_text(json.dumps({
+                    'download': {'default_directory': str(DIRECTORY), 'prompt_for_download': False},
+                }))
+            capture.replay(args.hydrogen, Path(profile), '', ['blob'], lambda client, _: action(client))
+    elif action is not exercise:
+        action(args.browser)
     else:
         with connected(args.browser) as client:
             exercise(client)

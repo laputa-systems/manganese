@@ -19,6 +19,9 @@ unsafe extern "C" {
     unsafe fn lb_open_with_scripts(html: *const u8, length: usize, scripts: *const Preload, count: usize) -> *mut c_void;
     unsafe fn lb_execute(page: *mut c_void, script: Span) -> c_int;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_read_extension_blob(page: *mut c_void, address: Span, sink: *mut c_void,
+        copy: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool) -> bool;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_take_download(page: *mut c_void, sink: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, Span, Span, Span)) -> bool;
     #[cfg(feature = "embedded")]
     unsafe fn lb_take_popup_close(page: *mut c_void) -> bool;
@@ -74,6 +77,25 @@ pub(crate) fn set_identity(identity: &Identity) -> Result<(), Failure> {
     };
     if status != 0 { return Err(Failure::Unsupported); }
     Ok(())
+}
+
+#[cfg(feature = "embedded")]
+fn extension_blob(page: *mut c_void, id: NonZeroU64, address: &str) -> Result<Reply, Failure> {
+    unsafe extern "C" fn copy(output: *mut c_void, data: *const u8, len: usize) -> bool {
+        // SAFETY: extension_blob supplies an exclusive output vector during this call.
+        let bytes = unsafe { &mut *output.cast::<Vec<u8>>() };
+        if len == 0 { return true; }
+        if data.is_null() || len > web_protocol::MAX_RESOURCE || bytes.try_reserve_exact(len).is_err() {
+            return false;
+        }
+        // SAFETY: LibWeb holds the local blob for this bounded synchronous callback.
+        bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+        true
+    }
+    let mut body = Vec::new();
+    // SAFETY: the open page borrows the URL and exclusive output only for this call.
+    if !unsafe { lb_read_extension_blob(page, span(address), std::ptr::from_mut(&mut body).cast(), copy) } { return Err(Failure::Resource); }
+    Ok((FromPage::ExtensionBlob { id, bytes: body.len() as u32 }, Some(body)))
 }
 
 #[cfg(feature = "embedded")]
@@ -262,6 +284,13 @@ impl Host {
                 let data = super::encode_text(&text[..written])?;
                 return Ok((FromPage::Title { id, bytes: data.len() as u32 }, Some(data)));
             }
+            #[cfg(feature = "embedded")]
+            (ToPage::DeliverClient { source, .. }, Some(body)) => {
+                super::super::dedicated::deliver_client(self.page, &source, &body)?;
+                FromPage::Completed { id }
+            }
+            #[cfg(feature = "embedded")]
+            (ToPage::ReadExtensionBlob { address, .. }, None) => return extension_blob(self.page, id, &address),
             #[cfg(feature = "embedded")]
             (ToPage::Socket { serial, event, .. }, None) => {
                 super::socket::deliver(serial, event)?;

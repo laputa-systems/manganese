@@ -39,6 +39,7 @@ struct Call {
 }
 
 enum Delivery {
+    ClientReply(Vec<u8>),
     Connect { tab: Option<NonZeroU32>, name: String, port: Sender<String> },
     Port { port: Sender<String>, data: Option<String> },
     Answer { serial: NonZeroU32, json: String },
@@ -93,13 +94,70 @@ struct PageCall {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Documents(Rc<RefCell<Vec<Weak<Sender<PageCall>>>>>);
+pub(crate) struct Documents {
+    pages: Rc<RefCell<Vec<Weak<Sender<PageCall>>>>>,
+    window: Rc<RefCell<Weak<ClientWindow>>>,
+}
+
+pub(crate) struct ClientWindow {
+    pub(crate) client: web_protocol::OffscreenClient,
+    outgoing: Sender<ClientPost>,
+}
+
+impl ClientWindow {
+    fn post(&self, source: &str, bytes: Vec<u8>, replies: &Sender<ClientReply>) -> io::Result<()> {
+        if bytes.len() > web_protocol::MAX_WORKER_MESSAGE && !self.outgoing.is_empty() {
+            return Err(invalid());
+        }
+        let post = ClientPost { source: source.to_owned(), bytes, replies: replies.clone() };
+        self.outgoing.try_send(post).map_err(|_| invalid())
+    }
+}
+
+pub(crate) struct ClientPost {
+    source: String,
+    bytes: Vec<u8>,
+    replies: Sender<ClientReply>,
+}
+
+type ClientReply = (Weak<ClientWindow>, Vec<u8>);
+
+pub(crate) struct ClientReplies(Sender<ClientReply>);
+
+async fn client_reply(incoming: &Receiver<ClientReply>) -> Option<Delivery> {
+    while let Ok((source, data)) = incoming.recv().await {
+        if source.upgrade().is_some() { return Some(Delivery::ClientReply(data)); }
+    }
+    None
+}
+
+impl ClientPost {
+    pub(crate) fn dispatch(self, page: &mut crate::browser::Page) -> io::Result<ClientReplies> {
+        page.deliver_client(self.source, &self.bytes)?;
+        Ok(ClientReplies(self.replies))
+    }
+}
+
+impl ClientReplies {
+    pub(crate) fn reply(&self, window: &Rc<ClientWindow>, data: Vec<u8>) -> io::Result<()> {
+        let reply = (Rc::downgrade(window), data);
+        self.0.try_send(reply).map_err(|_| invalid())
+    }
+}
 
 type Answer = Pin<Box<dyn Future<Output = (NonZeroU32, String)>>>;
 
 impl Documents {
+    pub(crate) fn expose(&self, client: web_protocol::OffscreenClient) -> (Rc<ClientWindow>, Receiver<ClientPost>) {
+        // One structured clone plus the port's release message and close.
+        let (outgoing, inbox) = channel::bounded(3);
+        let window = Rc::new(ClientWindow { client, outgoing });
+        *self.window.borrow_mut() = Rc::downgrade(&window);
+        (window, inbox)
+    }
+
     pub(crate) fn register(&self, page: &mut Mailbox) -> Option<()> {
-        let mut live = self.0.borrow_mut();
+        let mut live = self.pages.borrow_mut();
         live.retain(|sender| sender.upgrade().is_some());
         if live.len() >= MAX_QUEUED || page.document.is_some() { return None; }
         let (sender, calls) = channel::bounded(MAX_QUEUED);
@@ -111,7 +169,7 @@ impl Documents {
 
     fn broadcast(&self, number: NonZeroU32, json: String) -> Answer {
         let (reply, value) = channel::bounded(1);
-        for document in self.0.borrow().iter().filter_map(Weak::upgrade) {
+        for document in self.pages.borrow().iter().filter_map(Weak::upgrade) {
             let _ = document.try_send(PageCall { json: json.clone(), reply: reply.clone() });
         }
         let deadline = Instant::now() + TIMEOUT;
@@ -327,10 +385,14 @@ fn action(events: &EventPublisher, package: &str, tab: NonZeroU32, request: Exte
     Some("null".into())
 }
 
-pub(crate) struct ScriptCall {
+pub(crate) enum HostAction {
+    Inject { tab: NonZeroU32, script: ExtensionScript },
+    Offscreen(web_protocol::OffscreenRequest),
+}
+
+pub(crate) struct HostCall {
     pub extension: String,
-    pub tab: NonZeroU32,
-    pub script: ExtensionScript,
+    pub action: HostAction,
     pub reply: Sender<String>,
 }
 
@@ -357,7 +419,7 @@ impl Background {
         Ok((Route(sender), Self { extension: extension.to_owned(), address, preload_bytes, body: preload.into_bytes(), calls, settings, documents }))
     }
 
-    async fn serve(self, storage: &RefCell<Storage>, scripts: &Sender<ScriptCall>, events: &EventPublisher) -> io::Result<()> {
+    async fn serve(self, storage: &RefCell<Storage>, scripts: &Sender<HostCall>, events: &EventPublisher) -> io::Result<()> {
         let area = self.settings.as_ref().map(|key| ExtensionArea { key, storage });
         while let Ok(first) = self.calls.recv().await {
             match &first {
@@ -373,7 +435,18 @@ impl Background {
         std::future::pending().await
     }
 
-    async fn run(&self, first: Delivery, area: Option<ExtensionArea<'_>>, scripts: &Sender<ScriptCall>, events: &EventPublisher) -> io::Result<()> {
+    async fn sync_client(&self, worker: &mut Agent<'_>, window: &mut Weak<ClientWindow>) -> io::Result<()> {
+        let current = self.documents.window.borrow().upgrade();
+        let next = current.as_ref().map(Rc::downgrade).unwrap_or_default();
+        if !next.ptr_eq(window) {
+            let client = current.map(|live| live.client.clone());
+            worker.turn(ToPage::SetOffscreenClient { id: worker.next, client }, None).await?;
+            *window = next;
+        }
+        Ok(())
+    }
+
+    async fn run(&self, first: Delivery, area: Option<ExtensionArea<'_>>, scripts: &Sender<HostCall>, events: &EventPublisher) -> io::Result<()> {
         let event = WorkerEvent::RunExtension {
             address: self.address.clone(), preload_bytes: self.preload_bytes, bytes: self.body.len() as u32,
         };
@@ -381,6 +454,9 @@ impl Background {
             Agent::start(event, &self.body, area),
             async { Timer::after(TIMEOUT).await; Err(io::ErrorKind::TimedOut.into()) },
         ).await?;
+        let (replies, incoming) = channel::bounded(MAX_QUEUED);
+        let mut window = Weak::new();
+        self.sync_client(&mut worker, &mut window).await?;
         worker.send(first).await?;
         let mut last_request = 0;
         let mut answers: Vec<Answer> = Vec::new();
@@ -388,10 +464,19 @@ impl Background {
             if Instant::now() >= worker.deadline {
                 return if worker.pending.is_empty() { Ok(()) } else { Err(io::ErrorKind::TimedOut.into()) };
             }
+            self.sync_client(&mut worker, &mut window).await?;
             let next = worker.next;
-            let message = worker.turn(ToPage::TakeRequest { id: next }, None).await?;
+            let (message, attachment) = worker.exchange(ToPage::TakeRequest { id: next }, None).await?;
+            if let FromPage::ClientPost { .. } = message {
+                let bytes = attachment.ok_or_else(invalid)?;
+                if let Some(destination) = window.upgrade() {
+                    destination.post(&self.address, bytes, &replies)?;
+                }
+                continue;
+            }
+            if attachment.is_some() { return Err(invalid()); }
             if let FromPage::InjectScript { serial, .. } | FromPage::TabAction { serial, .. }
-                | FromPage::ManageTabs { serial, .. }
+                | FromPage::ManageTabs { serial, .. } | FromPage::Offscreen { serial, .. }
                 | FromPage::ExtensionMessage { message: ExtensionMessage { serial, payload: Payload::Broadcast(_), .. }, .. } = &message
             {
                 if serial.get() <= last_request { return Err(invalid()); }
@@ -414,15 +499,21 @@ impl Background {
                     worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
                     continue;
                 }
-                FromPage::InjectScript { serial, tab, script, .. } => {
+                FromPage::InjectScript { serial, .. } | FromPage::Offscreen { serial, .. } => {
+                    let action = match message {
+                        FromPage::InjectScript { tab, script, .. } => HostAction::Inject { tab, script },
+                        FromPage::Offscreen { request, .. } => HostAction::Offscreen(request),
+                        _ => return Err(invalid()),
+                    };
                     let (reply, result) = channel::bounded(1);
-                    let request = ScriptCall { extension: self.extension.clone(), tab, script, reply };
+                    let request = HostCall { extension: self.extension.clone(), action, reply };
                     let json = if scripts.try_send(request).is_ok() {
                         or(async { result.recv().await.unwrap_or_default() }, async {
                             Timer::at(worker.deadline).await;
                             String::new()
                         }).await
                     } else { String::new() };
+                    self.sync_client(&mut worker, &mut window).await?;
                     worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
                     continue;
                 }
@@ -451,7 +542,8 @@ impl Background {
                 }
                 Poll::Pending
             });
-            if let Some(call) = or(answer, or(timer, async { self.calls.recv().await.ok() })).await {
+            let call = or(client_reply(&incoming), async { self.calls.recv().await.ok() });
+            if let Some(call) = or(answer, or(timer, call)).await {
                 match call {
                     Delivery::Reset => return Ok(()),
                     Delivery::Message(ref msg) if worker.pending.len() >= MAX_QUEUED || msg.reply.is_closed() => {}
@@ -462,7 +554,7 @@ impl Background {
     }
 }
 
-pub(crate) async fn serve(workers: Vec<Background>, storage: &RefCell<Storage>, scripts: &Sender<ScriptCall>, events: &EventPublisher) -> io::Result<()> {
+pub(crate) async fn serve(workers: Vec<Background>, storage: &RefCell<Storage>, scripts: &Sender<HostCall>, events: &EventPublisher) -> io::Result<()> {
     let mut tasks: Vec<_> = workers.into_iter().map(|worker| Box::pin(worker.serve(storage, scripts, events))).collect();
     std::future::poll_fn(|cx| {
         for task in &mut tasks {
@@ -508,14 +600,20 @@ impl<'a> Agent<'a> {
     }
 
     async fn turn(&mut self, command: ToPage, body: Option<&[u8]>) -> io::Result<FromPage> {
+        let (reply, attachment) = self.exchange(command, body).await?;
+        if attachment.is_some() { return Err(invalid()); }
+        Ok(reply)
+    }
+
+    async fn exchange(&mut self, command: ToPage, body: Option<&[u8]>) -> io::Result<(FromPage, Option<Vec<u8>>)> {
         self.next = self.next.checked_add(1).ok_or_else(invalid)?;
         let mut turn = Turn::send(self.process.get_ref(), command, body)?;
         let mut storage = StorageTurn::new();
         let (reply, attachment) = std::future::poll_fn(|cx| {
             turn.poll_reply(&self.process, cx, self.area.map(|area| (&mut storage, area)))
         }).await?;
-        if attachment.is_some() || matches!(reply, FromPage::Failed { .. }) { return Err(invalid()); }
-        Ok(reply)
+        if matches!(reply, FromPage::Failed { .. }) { return Err(invalid()); }
+        Ok((reply, attachment))
     }
 
     fn serial(&mut self) -> io::Result<NonZeroU32> {
@@ -531,6 +629,10 @@ impl<'a> Agent<'a> {
 
     async fn send(&mut self, delivery: Delivery) -> io::Result<()> {
         match delivery {
+            Delivery::ClientReply(data) => {
+                let event = WorkerEvent::Message(data);
+                self.turn(ToPage::Worker { id: self.next, serial: NonZeroU64::MIN, event }, None).await?;
+            }
             Delivery::Message(call) => {
                 let serial = self.serial()?;
                 let timeout = Instant::now() + TIMEOUT;
@@ -606,6 +708,42 @@ mod tests {
 
     fn order(slot: Option<WorldSlot>, number: u32) -> ExtensionMessage {
         ExtensionMessage { slot, serial: NonZeroU32::new(number).unwrap(), payload: Payload::Message("21".into()) }
+    }
+
+    #[test]
+    fn offscreen_transfer_bounds_and_replies_follow_the_original_window_and_worker() {
+        let documents = Documents::default();
+        let client = web_protocol::OffscreenClient {
+            document: "6a43c0d3-ae9f-4f95-a81a-eef6024be6d3".to_owned().try_into().unwrap(),
+            url: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/helper.html".into(),
+        };
+        let (window, inbox) = documents.expose(client.clone());
+        let (worker, replies) = channel::bounded(1);
+        let source = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/send.js";
+        let archive = vec![7; web_protocol::MAX_WORKER_MESSAGE + 1];
+        window.post(source, archive.clone(), &worker).unwrap();
+        assert!(window.post(source, archive.clone(), &worker).is_err());
+        window.post(source, vec![2], &worker).unwrap();
+        window.post(source, vec![3], &worker).unwrap();
+        assert!(window.post(source, vec![4], &worker).is_err());
+        let first = inbox.try_recv().unwrap();
+        assert_eq!(first.bytes, archive);
+        assert_eq!(first.source, source);
+        assert_eq!(inbox.try_recv().unwrap().bytes, [2]);
+        assert_eq!(inbox.try_recv().unwrap().bytes, [3]);
+        let port = ClientReplies(first.replies);
+        port.reply(&window, vec![5]).unwrap();
+        assert!(port.reply(&window, vec![6]).is_err());
+        drop(window);
+        assert!(inbox.is_closed());
+        assert!(documents.window.borrow().upgrade().is_none());
+        let (successor, _) = documents.expose(client);
+        assert!(smol::block_on(smol::future::poll_once(client_reply(&replies))).is_none());
+        port.reply(&successor, vec![6]).unwrap();
+        let reply = smol::block_on(client_reply(&replies));
+        assert!(matches!(reply, Some(Delivery::ClientReply(data)) if data == [6]));
+        drop(replies);
+        assert!(port.reply(&successor, vec![7]).is_err());
     }
 
     #[test]

@@ -1,0 +1,77 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibWeb/Bindings/Rust/src/service_worker/clients.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/service_worker/clients.rs
+@@ -97,4 +97,9 @@
+     ) -> StoredPromise {
+         let promise = StoredPromise::create(vm, self.realm);
++        let is_get = kind == ServiceWorkerRequestKind::ClientsGet;
++        if let Some(clients) = extension_windows(is_get, client_id, &options) {
++            settle_clients(vm, promise, is_get, clients);
++            return promise;
++        }
+         let callback = add_pending_request(vm, promise, kind);
+         // SAFETY: The realm is live, and the id is lent for the call.
+@@ -279,5 +284,8 @@
+ ) {
+     let is_get = request.kind() == ServiceWorkerRequestKind::ClientsGet;
+-    let promise = request.promise;
++    settle_clients(vm, request.promise, is_get, clients);
++}
++
++fn settle_clients(vm: &Vm, promise: StoredPromise, is_get: bool, clients: Vec<ServiceWorkerClientSnapshot>) {
+     let matched = MATCHED_CLIENTS_CLASS.allocate(vm, |_| MatchedClients {
+         promise,
+--- a/Libraries/LibWeb/Bindings/Rust/src/service_worker/client.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/service_worker/client.rs
+@@ -216,4 +216,12 @@
+         // NB: The Hub finds the target client, and its process adds the task to the client message queue.
+         let id = String::from_utf16_lossy(&self.id.to_utf16());
++        if let Some(live) = crate::service_worker::clients::extension_recipient(&id) {
++            if live {
++                crate::html::message_port::browser_relay::post_to_client(cx.vm(), serialize_with_transfer_result);
++            } else {
++                TransferRecord::discard(serialize_with_transfer_result);
++            }
++            return Ok(());
++        }
+         // SAFETY: The realm is live, the id is lent for the call, and LibWeb takes the record over.
+         unsafe {
+--- a/Libraries/LibWeb/Bindings/Rust/src/service_worker/service_worker_container.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/service_worker/service_worker_container.rs
+@@ -914,4 +914,12 @@
+ // https://w3c.github.io/ServiceWorker/#client-postmessage-options
+ fn dispatch_client_message(vm: &Vm, realm: Gc<Realm>, message: ClientMessage) {
++    let record = TransferRecord::from_cpp(vm, message.serialize_with_transfer_result.record());
++    dispatch_client_record(vm, realm, &message.source, &message.origin, record);
++}
++
++fn dispatch_client_record(
++    vm: &Vm, realm: Gc<Realm>, sender: &ServiceWorkerDescriptor, origin: &str,
++    serialize_with_transfer_result: crate::html::structured_serialize::transfer_record::TransferRecordRef,
++) {
+     // 4.4. Let destination be the ServiceWorkerContainer object whose associated service worker client is
+     //      targetClient.
+@@ -921,5 +929,5 @@
+     // 4.5.2. Let source be the result of getting the service worker object that represents contextObject's relevant
+     //        global object's service worker in targetClient.
+-    let source = get_the_service_worker_object(vm, realm, &message.source);
++    let source = get_the_service_worker_object(vm, realm, sender);
+
+     // 4.5.3. Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, destination's
+@@ -930,6 +938,4 @@
+         // NB: The execution context must not stay on the stack while the event is dispatched, so that a microtask
+         //     checkpoint can be performed after each listener.
+-        let serialize_with_transfer_result =
+-            TransferRecord::from_cpp(vm, message.serialize_with_transfer_result.record());
+         let deserialize_record = with_temporary_execution_context(realm, || {
+             structured_deserialize_with_transfer(cx, serialize_with_transfer_result)
+@@ -937,5 +943,5 @@
+         TransferRecord::discard(serialize_with_transfer_result);
+         let mut event_init = MessageEventInit::new(vm);
+-        event_init.origin = UsvString::from_utf8(&message.origin);
++        event_init.origin = UsvString::from_utf8(origin);
+         event_init.source = Some(MessageEventSource::ServiceWorker(source));
+         let Ok(deserialize_record) = deserialize_record else {

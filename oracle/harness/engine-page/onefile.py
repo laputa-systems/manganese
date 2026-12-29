@@ -1,0 +1,85 @@
+"""Save a loopback document with the unchanged production Onefile worker and popup."""
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import time
+import zipfile
+
+from journey import application, capture, open_popup, text, unpacked
+from right_click import package, wait_for
+from settings import IDENTITY, press
+
+
+PIXEL = base64.b64decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==')
+# installed-capture.spec.ts checks byte preservation. Its IDAT has a bad checksum.
+INSTALLED_PNG = bytes.fromhex(
+    '89504e470d0a1a0a0000000d49484452'
+    '000000010000000108060000001f15c4'
+    '890000000d49444154789c63601805a3'
+    '60188c0200000f0001f67553be000000'
+    '0049454e44ae426082'
+)
+PAGE = '<!doctype html><html><head><title>Installed capture</title></head><body><p>捕获 fixture</p><img src="/image.png"></body></html>'
+
+
+def validate(file: Path, url: str, png: bytes) -> None:
+    if not file.name.endswith('.u.zip.html'):
+        raise ValueError(f'unexpected archive name {file.name!r}')
+    data = file.read_bytes()
+    for expected in ['<html', '捕获 fixture', '<script id="onefile-loader">']:
+        if expected.encode() not in data:
+            raise ValueError(f'archive lacks {expected!r}')
+    with zipfile.ZipFile(file) as archive:
+        metadata = json.loads(archive.read('metadata.json'))
+        if metadata.get('sourceUrl') != url:
+            raise ValueError('wrong source URL')
+        image, = [entry['name'] for entry in metadata['entries'] if entry['mime'] == 'image/png']
+        if archive.read(image) != png or archive.testzip() is not None:
+            raise ValueError('archive failed integrity checks')
+    print(f'Onefile saved {len(data)} bytes, embedded loader, page text, metadata and the exact PNG', flush=True)
+
+
+def exercise(browser: Path | capture.Cdp, *, suite: Path, directory: Path, helper: dict[str, str]) -> None:
+    for png in (PIXEL, INSTALLED_PNG):
+        save(browser, suite, directory, helper, png)
+
+
+def save(browser: Path | capture.Cdp, suite: Path, directory: Path, helper: dict[str, str], png: bytes) -> None:
+    assets = {'/menu': ('text/html; charset=utf-8', PAGE.encode()), '/image.png': ('image/png', png)}
+    with tempfile.TemporaryDirectory() as tmp, application('', assets=assets) as (url, requests, _, _):
+        root = Path(tmp).resolve() / 'suite'
+        package(suite, root, full=True, organizer=False)
+        for name, digest in (helper | {
+            'inject/onefile/capture.js': '35b3174b9c5a678eb4095d60f64d18b20050765c4ea89c501e07d35ff375d85f',
+            'inject/onefile/loader.js': 'b2dd74a4da628537e39add6a16662e1a9c39bc4ad078a67b0953e964ea6bfc99',
+        }).items():
+            if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+                raise ValueError(f'expected suite asset {name} at extensions 7e3cbdc')
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            if isinstance(browser, Path):
+                client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'eventsEnabled': True, 'downloadPath': str(directory)})
+            wait_for(client, page, "document.title + '/' + document.images[0]?.complete", 'Installed capture/true')
+            if png == PIXEL:
+                wait_for(client, page, "document.title + '/' + document.images[0]?.naturalWidth", 'Installed capture/1')
+            else:
+                print('installed fixture image width', text(client, page, 'String(document.images[0].naturalWidth)'), flush=True)
+            _, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
+            wait_for(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''", 'Not active')
+            if text(client, popup, "String(document.querySelector('[data-onefile-save]').disabled)") != 'false':
+                raise ValueError('Onefile is disabled')
+            press(client, popup, 'onefile-save', None)
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
+                raise ValueError('wrong popup detached')
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                output = list(directory.iterdir())
+                if len(output) == 1 and output[0].name.endswith('.html'):
+                    validate(output[0], url, png)
+                    output[0].unlink()
+                    return
+                time.sleep(.05)
+            raise ValueError(f'no archive, files {[p.name for p in directory.iterdir()]}, requests {requests!r}')

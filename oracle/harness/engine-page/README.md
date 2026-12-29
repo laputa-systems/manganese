@@ -1996,12 +1996,54 @@ path and a different host against a local HTTP server. Hydrogen
 agreed. The direct host left the headers unchanged.
 
 The manifest records requested permissions. The browser reports
-withheld permissions on stderr after endpoint discovery. Downloads,
-offscreen documents, clipboard writes, notifications and cookie
-access remain withheld from this worker. Unknown permissions and
+withheld permissions on stderr after endpoint discovery. Clipboard
+writes, notifications and cookie access remain withheld from
+this worker. Unknown permissions and
 duplicate grants fail installation. `--case extension-budget`
 checks the distinction along with unsupported policies and icons.
 The installed archive workflows remain open.
+
+### Offscreen archives
+
+Run `journey.py --case extension-offscreen`. The installed worker
+can discover, create and close one hidden BLOBS document per
+package. The host verifies the grant and the page in its package
+snapshot. The page runs in a separate renderer without a tab.
+The worker can exchange messages with that page, close it and
+start again.
+
+Use [downloads.py](downloads.py) with the browser and limits from
+[document blob downloads](#document-blob-downloads). Run once
+with `--extension` and once with `--onefile "$suite"`, where
+`$suite` is the distribution from [the installed suite](#the-installed-suite).
+The second test pairs a test worker with the original Onefile
+offscreen document and module. It transfers an ArrayBuffer and
+reply port, releases the blob and checks that the closed client ID
+no longer resolves. The browser supplies the window identity and
+the worker URL. A pending message stays bound to the original
+recipient. The clone can carry up to 16 MiB to that window.
+
+For `downloads.download`, the host checks the extension origin,
+permission, file name and browser download policy. The owning
+document resolves the blob and returns the sealed bytes. The
+browser alone writes the file. The default extension collision
+policy tries the requested name and then up to 100 numbered
+names, each with an atomic no-replace operation. Page downloads
+keep their existing replacement semantics.
+
+Each worker test saves two files with distinct names and checks
+150,000 bytes per file. Hydrogen r2 returns an ID for a revoked
+blob and later reports interruption. The static browser rejects
+the request and also checks denial by browser policy. Neither
+case changes the files. The direct adapter lacks download policy
+control.
+
+Use `--capture "$suite"` separately to exercise the unchanged popup
+and worker. Inspect both the HTML and the ZIP directory, metadata,
+CRC and PNG bytes. The fixture with a damaged image checksum
+tests preservation. The control image must also decode. Hydrogen
+r2 passes both. The browser currently closes the popup without
+saving the first file.
 
 ### Live objects in the main world
 
@@ -2148,7 +2190,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `7508a32f` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `55b53e45` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2900,16 +2942,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 167,201,032 byte static PIE,
-SHA-256 `860e5d89d637c8f01eabd4952621c7fe23a2d044bd1c756c48eac300ca659d43`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/7508a32f77a02496428a4910b68deb9a91d213f3/tools/libweb-probe)
+On 2026-12-28 the browser linked a 167,321,328 byte static PIE,
+SHA-256 `4f59987dac3e9fc8b99c99e58adbce3260f173323af191d8a8c37999cdb2bf20`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/55b53e4563a9c56df41d1f95811251f326bf442b/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 89 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 90 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2919,10 +2961,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 100,588 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,482,688 bytes charged and the whole trial at
-  169,684,992. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 123,035,648 renderer bytes.
+  page used 102,172 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,908,672 bytes charged and the whole trial at
+  163,135,488. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 120,864,768 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2941,7 +2983,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,232 KiB under
+  page or network worker. Network virtual size was 135,368 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2969,11 +3011,11 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,152,998 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 206,100 bytes. Some of the largest inputs follow.
+contributed 208,164 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,316,321 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,334,522 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,318,666 |
 | OpenSSL crypto | 858 | 3,461,957 |

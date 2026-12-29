@@ -221,6 +221,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Rust/src/css/computed_value_views.rs Libraries/LibWeb/Rust/src/css/table_group_builder.rs \
         Libraries/LibWeb/Rust/src/layout/block_formatting_context.rs \
         "$bindings/service_worker/messages.rs" "$bindings/service_worker/service_worker.rs" \
+        "$bindings/service_worker/client.rs" "$bindings/service_worker/clients.rs" "$bindings/service_worker/service_worker_container.rs" \
         Libraries/LibWeb/WebSockets/WebSocket.cpp Libraries/LibWeb/HTML/WorkerAgentParent.cpp \
         Libraries/LibMediaClient/Rust/src/ffi.rs \
         Libraries/LibWeb/FileAPI/BlobURLStore.cpp \
@@ -230,12 +231,14 @@ if [ "$variant" = static ]; then
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in blob-local file-types embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message frame suffix caption margin-trim trim-layout; do
+    for change in blob-local file-types embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message window-clients frame suffix caption margin-trim trim-layout; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     cat "$images/message_port.rs" "$patches/worker-port.rs" >"$root/$images/message_port.rs"
     cat "$patches/service-message.rs" >>"$root/$bindings/service_worker/messages.rs"
-    sha256sum "$patches/worker-port.rs" "$patches/service-message.rs"
+    cat "$patches/offscreen-clients.rs" >>"$root/$bindings/service_worker/clients.rs"
+    cat "$patches/offscreen-receive.rs" >>"$root/$bindings/service_worker/service_worker_container.rs"
+    sha256sum "$patches/worker-port.rs" "$patches/service-message.rs" "$patches/offscreen-clients.rs" "$patches/offscreen-receive.rs"
     if [ -d "$out/inputs" ]; then
         for dir in "$root/AK" "$root/Meta" "$root/Services" "$root"/Libraries/* "$root"/Libraries/LibWeb/*; do
             if [ "$dir" = "$root/Libraries/LibWeb" ]; then continue; fi

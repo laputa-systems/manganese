@@ -32,6 +32,8 @@ fn extension_id(identity: &[u8]) -> String {
 pub(crate) struct Injection {
     pub(crate) id: String,
     pub(crate) withheld: Vec<String>,
+    pub(crate) offscreen: Option<String>,
+    pub(crate) downloads: bool,
     groups: Vec<ContentScript>,
     external: Vec<Url>,
     request_hosts: Vec<Url>,
@@ -45,7 +47,7 @@ pub(crate) struct Injection {
 pub(crate) struct ExtensionPackage {
     pub(crate) id: String,
     pub(crate) storage: Option<profile_local_storage::StorageKey>,
-    listeners: Documents,
+    pub(crate) listeners: Documents,
     pages: std::collections::HashMap<String, Vec<u8>>,
     assets: std::collections::HashMap<String, Vec<u8>>,
 }
@@ -429,6 +431,8 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let mut external = Vec::new();
         let mut request_hosts = Vec::new();
         let mut web_request = false;
+        let mut offscreen = false;
+        let mut downloads = false;
         let mut modify_headers = false;
         let mut ruleset = None;
         let mut popup = None;
@@ -468,7 +472,9 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                             "storage" if !storage => storage = true,
                             "activeTab" if !active_tab => active_tab = true,
                             "scripting" if !scripting => scripting = true,
-                            "downloads" | "offscreen" | "clipboardWrite" | "notifications" | "cookies"
+                            "offscreen" if !offscreen => offscreen = true,
+                            "downloads" if !downloads => downloads = true,
+                            "clipboardWrite" | "notifications" | "cookies"
                                 if !withheld.contains(&permission) => withheld.push(permission),
                             _ => return Err(invalid()),
                         }
@@ -509,7 +515,8 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         if !web_request { request_hosts.clear(); }
         if storage && (pages.is_empty() || !groups.is_empty()) { return Err(invalid()); }
         if active_tab && popup.is_none() { return Err(invalid()); }
-        if scripting && (background.is_none() || pages.is_empty()) { return Err(invalid()); }
+        if downloads && !offscreen { return Err(invalid()); }
+        if (scripting || offscreen) && (background.is_none() || pages.is_empty()) { return Err(invalid()); }
         let id = extension_id(key.as_deref().unwrap_or(identity));
         if inventory.iter().any(|item| item.id == id) { return Err(invalid()); }
         let package = if pages.is_empty() { None } else {
@@ -532,6 +539,8 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                 (scripting, include_str!("extension-scripting.js")),
                 (popup.is_some(), include_str!("extension-badge.js")),
                 (web_request, include_str!("extension-request.js")),
+                (offscreen, include_str!("extension-offscreen.js")),
+                (downloads, include_str!("extension-downloads.js")),
             ] {
                 preload.push(',');
                 preload.push_str(if enabled { install } else { "undefined" });
@@ -543,6 +552,12 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             let (route, worker) = Background::module(&id, &path, preload, &source, settings, documents)?;
             workers.push(worker);
             Some(route)
+        } else { None };
+        let offscreen = if offscreen {
+            let source = format!("{};\n({})({}, () => {{}})", runtime_script(&id, &text),
+                include_str!("extension-send.js"), include_str!("extension-ports.js"));
+            remaining = remaining.checked_sub(source.encode_utf16().count() * 2).ok_or_else(invalid)?;
+            Some(source)
         } else { None };
         let runtime = if package.is_some() || isolated {
             count = count.checked_sub(1).ok_or_else(invalid)?;
@@ -579,7 +594,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             id: id.clone(), enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
-        scripts.push(Injection { id, withheld, groups, external, request_hosts, rule, runtime, package, route, scripting });
+        scripts.push(Injection { id, withheld, offscreen, downloads, groups, external, request_hosts, rule, runtime, package, route, scripting });
     }
     Ok(Loaded { inventory, scripts, workers })
 }
@@ -629,7 +644,7 @@ mod tests {
             world,
         };
         let injection = Injection {
-            id: "orders".into(), withheld: Vec::new(), external: Vec::new(), request_hosts: Vec::new(), rule: None,
+            id: "orders".into(), withheld: Vec::new(), offscreen: None, downloads: false, external: Vec::new(), request_hosts: Vec::new(), rule: None,
             groups: vec![group(None, "ordinary"), group(world, "1"), group(world, "2")],
             runtime: Some("init".into()), package: None, route: None, scripting: false,
         };

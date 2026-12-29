@@ -1,7 +1,7 @@
 // Event objects adapted from LibWeb/WebExtensions/ExtensionAPI.js at Ladybird 1f8ec02e.
 // Copyright (c) 2026-present, the Ladybird developers.
 // SPDX-License-Identifier: BSD-2-Clause. See ../engine-js/LICENSE.ladybird.
-(createPorts, installStorage, installScripting, installAction, installWebRequest) => (storage, _query, _options, post) => {
+(createPorts, installStorage, installScripting, installAction, installWebRequest, installOffscreen, installDownloads) => (storage, _query, _options, post) => {
     const pending = new Map();
     let next = 0;
     function request(tab, kind, text) {
@@ -16,6 +16,8 @@
     if (installScripting) installScripting(request);
     if (installAction) installAction(request);
     if (installStorage) installStorage(storage);
+    installOffscreen?.(request);
+    installDownloads?.(request);
     const sent = installWebRequest?.();
     const {parse, stringify} = JSON;
     const id = chrome.runtime.id;
@@ -116,7 +118,8 @@
             const item = pending.get(serial);
             if (!item) return;
             pending.delete(serial);
-            if (!json) item.reject(new Error(item.kind === 5 ?
+            if (!json && item.kind === 19) item.reject(new Error('Download refused'));
+            else if (!json) item.reject(new Error(item.kind === 5 ?
                 'Could not establish connection. Receiving end does not exist.' : 'Operation not permitted for this tab'));
             else {
                 try { item.resolve(parse(json)); }

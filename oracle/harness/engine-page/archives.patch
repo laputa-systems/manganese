@@ -1,0 +1,15 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -383,4 +383,12 @@
+     }
+
++    pub fn extension_blob(&mut self, address: String) -> io::Result<Vec<u8>> {
++        let (reply, body) = self.process.call(ToPage::ReadExtensionBlob { id: self.process.next, address }, None)?;
++        match (reply, body) {
++            (FromPage::ExtensionBlob { .. }, Some(bytes)) => Ok(bytes),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
+     pub fn extension_reply(&mut self, message: web_protocol::ExtensionMessage) -> io::Result<()> {
+         self.deliver(ToPage::ExtensionMessage { id: self.process.next, message })
