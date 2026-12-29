@@ -57,7 +57,10 @@ def run(entry: journey.Native, client: Path, profile: Path, port: int, restart: 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog='On Threadripper export BCTL_GUEST and MANGANESE, then run '
+        epilog='Ctrl-C requests cleanup. A second signal forces exit. '
+               'Exit codes are 0 for success, 1 for failure, 2 for usage errors and '
+               '128 plus the signal number on interruption (130 for Ctrl-C, 143 for SIGTERM). '
+               'On Threadripper export BCTL_GUEST and MANGANESE, then run '
                'cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 -- '
                'unshare -Urn python3 -B %(prog)s "$BCTL/tests/runtime-nanos/manganese-entry.sh" "$CLIENT"',
     )
