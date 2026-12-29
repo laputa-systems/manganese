@@ -12,11 +12,11 @@ import check_hydrogen
 
 class Hydrogen(unittest.TestCase):
     def test_patch_states(self):
-        self.assertEqual(check_hydrogen.patch_targets('apply'), 'HDW')
-        for state in ('not-applicable', 'superseded'):
-            self.assertEqual(check_hydrogen.patch_targets(state), '-')
-        with self.assertRaisesRegex(ValueError, 'unknown Hydrogen patch state'):
-            check_hydrogen.patch_targets('skipped')
+        self.assertEqual(set(check_hydrogen.PATCH_TARGETS), set(check_hydrogen.PatchState))
+        for state, targets in [('apply', 'HDW'), ('not-applicable', '-'), ('superseded', '-')]:
+            self.assertEqual(check_hydrogen.PATCH_TARGETS[check_hydrogen.PatchState(state)], targets)
+        with self.assertRaises(ValueError):
+            check_hydrogen.PatchState('skipped')
 
     def test_inputs(self):
         command = [sys.executable, '-B', check_hydrogen.__file__]

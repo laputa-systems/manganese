@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from enum import StrEnum
 import hashlib
 from pathlib import Path
 import runpy
@@ -38,12 +39,17 @@ def profiles(root: Path, names: list[str]) -> set[str]:
     return options
 
 
-def patch_targets(state: str) -> str:
-    if state == 'apply':
-        return 'HDW'
-    if state in ('not-applicable', 'superseded'):
-        return '-'
-    raise ValueError(f'unknown Hydrogen patch state {state!r}')
+class PatchState(StrEnum):
+    APPLY = 'apply'
+    NOT_APPLICABLE = 'not-applicable'
+    SUPERSEDED = 'superseded'
+
+
+PATCH_TARGETS = {
+    PatchState.APPLY: 'HDW',
+    PatchState.NOT_APPLICABLE: '-',
+    PatchState.SUPERSEDED: '-',
+}
 
 
 def check(repository: Path, archive: Path, desktop: Path) -> None:
@@ -97,7 +103,7 @@ def check(repository: Path, archive: Path, desktop: Path) -> None:
         raise ValueError('patch dispositions do not cover the inventory exactly once')
     for row in decisions:
         project, name, state = row.split('\t')
-        expected[project, name] = patch_targets(state)
+        expected[project, name] = PATCH_TARGETS[PatchState(state)]
 
     header, *rows = lines('jaq', '--from', 'tsv', '-r', '@tsv', HERE / 'hydrogen.tsv')
     if header.split('\t') != ['input', 'targets', 'disposition', 'topic', 'name']:
