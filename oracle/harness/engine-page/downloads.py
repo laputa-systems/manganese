@@ -29,6 +29,18 @@ a.download='{name}';a.click();window.download=a.href;{after}
 ">Download</button>"""
 
 
+class DownloadBehavior(StrEnum):
+    ALLOW = 'allow'
+    ALLOW_AND_NAME = 'allowAndName'
+    DENY = 'deny'
+
+
+class DownloadState(StrEnum):
+    IN_PROGRESS = 'inProgress'
+    COMPLETED = 'completed'
+    CANCELED = 'canceled'
+
+
 class DownloadEvent(StrEnum):
     START = 'Browser.downloadWillBegin'
     PROGRESS = 'Browser.downloadProgress'
@@ -83,23 +95,25 @@ def attachments(client: capture.Cdp) -> None:
         with capture.visit(client, url) as page:
             frame = client.send('Page.getFrameTree', session=page)['frameTree']['frame']['id']
             client.send('Network.enable', session=page)
-            for policy, path, name in [('allow', 'download', 'headed-proof.txt'),
-                                       ('allowAndName', 'redirect', 'saved copy.txt'),
-                                       ('deny', 'download', 'headed-proof.txt')]:
-                params = {'behavior': policy, 'eventsEnabled': True}
-                if policy != 'deny':
+            for policy, redirect, name in [
+                (DownloadBehavior.ALLOW, False, 'headed-proof.txt'),
+                (DownloadBehavior.ALLOW_AND_NAME, True, 'saved copy.txt'),
+                (DownloadBehavior.DENY, False, 'headed-proof.txt'),
+            ]:
+                params = {'behavior': policy.value, 'eventsEnabled': True}
+                if policy is not DownloadBehavior.DENY:
                     params['downloadPath'] = str(DIRECTORY)
                 client.send('Browser.setDownloadBehavior', params)
                 client.events.clear()
-                if path == 'redirect':
-                    result = client.send('Page.navigate', {'url': base + path}, session=page)
+                if redirect:
+                    result = client.send('Page.navigate', {'url': base + 'redirect'}, session=page)
                     if (result.get('frameId') != frame or result.get('isDownload') is not True
                             or result.get('errorText') != 'net::ERR_ABORTED' or not result.get('loaderId')):
                         raise ValueError(result)
                 elif text(client, page, 'document.getElementById("link").click(); document.title') != 'Active':
                     raise ValueError('unexpected document replacement')
                 begin = client.wait_event(DownloadEvent.START, timeout=5)
-                final = 'saved' if path == 'redirect' else path
+                final = 'saved' if redirect else 'download'
                 response = client.wait_event('Network.responseReceived', session=page, timeout=5)
                 failed = client.wait_event('Network.loadingFailed', session=page, timeout=5)
                 if (response.get('type') != 'Document' or response.get('response', {}).get('url') != base + final
@@ -113,19 +127,21 @@ def attachments(client: capture.Cdp) -> None:
                     progress = client.wait_event(DownloadEvent.PROGRESS, timeout=5)
                     if progress.get('guid') != begin['guid']:
                         raise ValueError(progress)
-                    if progress.get('state') != 'inProgress':
+                    state = DownloadState(progress.get('state'))
+                    if state is not DownloadState.IN_PROGRESS:
                         break
-                if progress.get('state') != ('canceled' if policy == 'deny' else 'completed'):
+                expected_state = DownloadState.CANCELED if policy is DownloadBehavior.DENY else DownloadState.COMPLETED
+                if state is not expected_state:
                     raise ValueError(progress)
-                if policy != 'deny':
-                    destination = DIRECTORY / (begin['guid'] if policy == 'allowAndName' else name)
+                if policy is not DownloadBehavior.DENY:
+                    destination = DIRECTORY / (begin['guid'] if policy is DownloadBehavior.ALLOW_AND_NAME else name)
                     expected = assets['/' + final][1]
                     if destination.read_bytes() != expected or progress.get('receivedBytes') != len(expected):
                         raise ValueError(progress)
                     destination.unlink()
                 if list(DIRECTORY.iterdir()) or text(client, page, 'location.href + "|" + document.title') != url + '|Active':
                     raise ValueError('attachment changed the document or left unexpected files')
-                print('attachment', policy, name, progress['state'], flush=True)
+                print('attachment', policy, name, state, flush=True)
             expect_paths(requests, '/menu', '/download', '/redirect', '/saved', '/download')
 
 
