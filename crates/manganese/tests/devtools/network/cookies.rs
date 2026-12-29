@@ -300,3 +300,44 @@ fn document_cookie_counts_both_operations_and_resets_the_limit_on_each_turn() {
         client.close();
     });
 }
+
+#[test]
+fn profile_cookies_survive_restart_session_cookies_do_not() {
+    let profile = super::storage::Temp::new("cookies");
+    let listener = server();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    with_peer(move || {
+        reply(expect(&listener, "/seed", &[]), concat!(
+            "200 OK\r\nContent-Type: text/html\r\n",
+            "Set-Cookie: keep=qualified; Max-Age=3600; HttpOnly; Path=/\r\n",
+            "Set-Cookie: temp=one; Path=/\r\n",
+            "Set-Cookie: script=visible; Max-Age=3600; Path=/"),
+            "<!doctype html><script>document.cookie='js=one; Max-Age=3600; Path=/';var state='seeded'</script>");
+        let (socket, headers) = request(&listener);
+        assert!(headers.starts_with("GET /check HTTP/1.1\r\n"), "{headers}");
+        let sent: Vec<&str> = headers.lines().filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            .flat_map(|(_, value)| value.trim().split("; ")).collect();
+        for expected in ["keep=qualified", "script=visible", "js=one"] {
+            assert!(sent.contains(&expected), "{headers}");
+        }
+        assert!(!sent.iter().any(|cookie| cookie.starts_with("temp=")), "{headers}");
+        reply(socket, "200 OK\r\nContent-Type: text/html", "<!doctype html><title>checked</title>");
+    }, || {
+        let mut client = profile.open();
+        let tab = &client.initial();
+        navigate(&mut client, tab, &format!("{origin}/seed"));
+        wait_for_state(&mut client, tab, "seeded");
+        let visible = client.eval(tab, "document.cookie");
+        let value = visible["value"].as_str().unwrap_or_default();
+        assert!(value.contains("script=visible") && value.contains("js=one"), "{visible}");
+        assert!(!value.contains("keep=qualified"), "{visible}");
+        client.close();
+
+        let mut client = profile.open();
+        let tab = &client.initial();
+        navigate(&mut client, tab, &format!("{origin}/check"));
+        assert_eq!(client.eval(tab, "document.title")["value"], "checked");
+        client.close();
+    });
+}

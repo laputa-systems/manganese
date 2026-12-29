@@ -153,6 +153,7 @@ impl NavigationFailure {
 }
 
 struct Browser {
+    cookie_fallback: Option<std::path::PathBuf>,
     network: crate::network::Session,
     storage: Rc<RefCell<crate::storage::Storage>>,
     requests: Rc<NavigationReceiver>,
@@ -278,6 +279,9 @@ impl Browser {
             Err(NavigationFailure::Failed(reason)) => return Err(io::Error::other(reason)),
         }
         eprintln!("DevTools listening on {}", endpoint.browser_url());
+        if let Some(path) = &self.cookie_fallback {
+            eprintln!("manganese: cookie persistence unavailable for non-UTF-8 profile path {}; using an ephemeral session", path.display());
+        }
         loop {
             interrupt::checkpoint()?;
             match next(&self.requests, &mut self.tabs).await {
@@ -311,6 +315,11 @@ impl Browser {
 
 pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy) -> io::Result<()> {
     let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
+    let (network, cookies_fallback) = match storage.borrow().cookies_file() {
+        Some(path) if path.to_str().is_some() => (crate::network::Session::open(&path)?, None),
+        Some(path) => (crate::network::Session::new(), Some(path)),
+        None => (crate::network::Session::new(), None),
+    };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut config = launch::embedded_config();
     config.user_agent_policy = user_agent;
@@ -324,26 +333,27 @@ pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_
     let registry = Registry::new(Box::new(RandomIds), None, vec![initial]);
     let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry)?;
     let browser = Browser {
-        network: crate::network::Session::new(), storage: storage.clone(),
+        cookie_fallback: cookies_fallback, network: network.clone(), storage: storage.clone(),
         requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
         nodes: inspector::NodeIds::default(),
     };
     let cookies = endpoint.register_cookie_owner()?;
     let cache = endpoint.register_cache_owner()?;
     let local = endpoint.register_local_storage()?;
-    let network = browser.network.clone();
     let controls = smol::future::or(network.serve(cookies), network.evict(cache));
     let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
     let result = smol::block_on(smol::future::or(browser.run(&endpoint), controls));
+    let cookies_closed = network.close();
     let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))
         .and_then(|cell| cell.into_inner().close());
-    match (result, closed) {
-        (Ok(()), closed) => closed,
-        (Err(error), closed) => {
-            if let Err(secondary) = closed {
-                eprintln!("manganese: failed to close local storage: {secondary}");
-            }
-            Err(error)
+    if let Err(error) = result {
+        if let Err(secondary) = cookies_closed {
+            eprintln!("manganese: failed to close cookies: {secondary}");
         }
+        if let Err(secondary) = closed {
+            eprintln!("manganese: failed to close local storage: {secondary}");
+        }
+        return Err(error);
     }
+    cookies_closed.and(closed)
 }

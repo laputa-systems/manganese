@@ -172,6 +172,46 @@ impl StagedCookieJar {
         self.pending(result)
     }
 
+    /// Selects a top-level document's visible cookies and stages access updates.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or this operation exceeds its journal bound.
+    pub fn document_cookie(&mut self, url: &url_parser::Url) -> Result<PendingCookieOperation<'_, String>, StagedCookieError> {
+        self.begin()?;
+        let result = self.jar.first_party_document_cookie(url);
+        self.pending(result)
+    }
+
+    /// Applies a top-level `document.cookie` assignment and stages its changes.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or this operation exceeds its journal bound.
+    pub fn set_document_cookie(&mut self, url: &url_parser::Url, line: &str) -> Result<PendingCookieOperation<'_, Option<AccessResult>>, StagedCookieError> {
+        self.begin()?;
+        let result = self.jar.set_from_document(url, line);
+        self.pending(result)
+    }
+
+    /// Selects first-party request cookies and stages access updates.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or this operation exceeds its journal bound.
+    pub fn first_party_header(&mut self, url: &url_parser::Url) -> Result<PendingCookieOperation<'_, String>, StagedCookieError> {
+        self.begin()?;
+        let result = self.jar.first_party_header(url);
+        self.pending(result)
+    }
+
+    /// Evicts expired and over-limit cookies, staging every removal.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or eviction exceeds the journal bound.
+    pub fn enforce_limits(&mut self, per_domain: usize, total: usize) -> Result<PendingCookieOperation<'_, ()>, StagedCookieError> {
+        self.begin()?;
+        self.jar.enforce_limits(per_domain, total);
+        self.pending(())
+    }
+
     /// Applies a resource response cookie using the browser-authorized context.
     ///
     /// # Errors

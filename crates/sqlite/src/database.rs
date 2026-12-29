@@ -287,7 +287,11 @@ impl Database {
     }
 
     fn open_internal(&mut self, path: &Path) -> bool {
-        let path = path.to_str().expect("UTF-8 database path");
+        let Some(path) = path.to_str() else {
+            self.connection = Some(Connection::Broken(crate::engine::SQLITE_ERROR));
+            self.errcode = crate::engine::SQLITE_ERROR;
+            return false;
+        };
         match Engine::open_with_deadline(path, self.options.read_only, self.options.enable_triggers,
             self.options.enable_views, self.open_deadline) {
             Ok(engine) => {

@@ -88,17 +88,17 @@ fn commands_follow_the_committed_document_and_notify_only_its_origin() {
     client.close();
 }
 
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 
 impl Temp {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
             .join(format!("profile-{label}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
 
-    fn open(&self) -> Client { Client::open_with(&["--user-data-dir".as_ref(), self.0.as_os_str()]) }
+    pub(super) fn open(&self) -> Client { Client::open_with(&["--user-data-dir".as_ref(), self.0.as_os_str()]) }
 }
 
 impl Drop for Temp {

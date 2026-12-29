@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 base64 = "=0.23.1"
-cookies = { path = "../cookies", default-features = false }
+cookies = { path = "../cookies", default-features = false, features = ["storage"] }
 data-url = "=0.3.2"
 debugger-cookies = { path = "../debugger-cookies" }
 devtools-endpoint = { path = "../devtools-endpoint" }
@@ -20,6 +20,7 @@ img-png = { path = "../../vendor/img/codecs/png", default-features = false }
 js-engine.workspace = true
 libc = "=0.2.191"
 manganese-url = { path = "../url" }
+profile-cookies = { path = "../profile-cookies", default-features = false, features = ["storage"] }
 profile-local-storage = { path = "../profile-local-storage" }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "thread"] }
 sandbox = { path = "../sandbox" }

@@ -1305,7 +1305,8 @@ and arbitrary device scale factors remain open.
 
 Start with `--wayland` for a single [window](desktop_linux.rs)
 without a debugging listener. Use Ctrl+L to enter a URL and Ctrl+Q
-to quit. Add `--user-data-dir=DIR` to persist local storage.
+to quit. Add `--user-data-dir=DIR` to persist local storage and
+cookies.
 Request `--remote-debugging-port=0` explicitly for a loopback CDP
 listener. Both forms share the page registry, renderer limits and
 browser navigation queue. The browser connects to

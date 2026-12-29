@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::{fmt, io};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use devtools_endpoint::local_storage::{
     LocalStorageError, LocalStorageEvent as Event, LocalStorageOperation as Operation,
@@ -22,6 +22,7 @@ const SESSION_AREAS: usize = 1024;
 
 struct Profile {
     database: ProfileStorage,
+    directory: PathBuf,
     _lock: File,
 }
 
@@ -62,7 +63,7 @@ impl Profile {
             }
         }
         let database = ProfileStorage::open(&profile).map_err(io::Error::other)?;
-        Ok(Self { database, _lock: lock })
+        Ok(Self { database, directory: profile, _lock: lock })
     }
 }
 
@@ -118,6 +119,10 @@ impl Storage {
         let profile = path.map(Profile::open).transpose()
             .map_err(|e| io::Error::new(e.kind(), OpenProfile(e)))?;
         Ok(Self { profile, areas: HashMap::new(), units: 0, keys: 0 })
+    }
+
+    pub(crate) fn cookies_file(&self) -> Option<PathBuf> {
+        self.profile.as_ref().map(|profile| profile.directory.join("Default").join("Cookies"))
     }
 
     pub fn close(self) -> io::Result<()> {
