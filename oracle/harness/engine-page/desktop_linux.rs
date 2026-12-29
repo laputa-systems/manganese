@@ -4,6 +4,8 @@ mod address;
 mod clipboard;
 use address::Address;
 use clipboard::Clipboard;
+use crate::downloads::Offer;
+use super::offscreen::ArchiveReply;
 use std::fs::File;
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -53,7 +55,7 @@ struct Banner {
 
 enum Confirmation {
     Copy(CopyRequest),
-    Save { loader: String, offer: crate::downloads::Offer },
+    Save { loader: String, offer: Offer, receipt: Option<ArchiveReply> },
 }
 
 impl Banner {
@@ -80,39 +82,32 @@ impl super::Browser {
         for tab in &mut self.tabs {
             let copy = tab.mailbox.copy.take();
             let download = tab.window_download.take().filter(|_| standalone);
-            if copy.is_none() && download.is_none() { continue; }
             let Some(desktop) = &mut self.desktop else { continue; };
-            let Some((width, height)) = desktop.size else { continue; };
-            if desktop.target.as_deref() != Some(&tab.frame) || desktop.focus != Focus::Visible
-                || desktop.address.is_some() || desktop.unavailable || desktop.awaiting_confirmation()
-                || width < 600 || height < Banner::HEIGHT * 2
-                || tab.document.is_closed() || tab.navigation.is_some() {
-                continue;
-            }
-            let (title, message, action) = if let Some(request) = copy {
+            if desktop.focus != Focus::Visible { continue; }
+            if let Some(request) = copy {
                 if !tab.document.url().starts_with("https://") { continue; }
                 let Some(extension) = self.extensions.iter().find(|item| item.allows_copy(&tab.mailbox, request.slot))
                     else { continue; };
-                (format!("Clipboard request from {}", extension.id),
-                 format!("Ctrl+Shift+C to copy {} bytes    Esc to cancel", request.text.len()),
-                 Confirmation::Copy(request))
-            } else if let Some(offer) = download {
-                let Some(name) = offer.label() else { continue; };
-                (format!("Download {name}"),
-                 "Ctrl+Shift+S to save in Downloads    Esc to cancel".to_owned(),
-                 Confirmation::Save { loader: tab.loader.clone(), offer })
-            } else {
-                continue;
-            };
-            if !address::fits(width as usize, &title) || !address::fits(width as usize, &message) { continue; }
-            desktop.banner = Some(Banner {
-                title, message, confirmation: Some(action),
-                expires: Instant::now() + Duration::from_secs(7),
-            });
-            // Accept a shortcut only after the compositor presents the prompt.
-            desktop.focus = Focus::Hidden;
-            desktop.dirty = true;
+                let title = format!("Clipboard request from {}", extension.id);
+                let message = format!("Ctrl+Shift+C to copy {} bytes    Esc to cancel", request.text.len());
+                let _ = desktop.prompt(tab, title, message, Confirmation::Copy(request));
+            } else if let Some(offer) = download && let Some(name) = offer.label() {
+                let _ = desktop.prompt(tab, format!("Download {name}"),
+                    "Ctrl+Shift+S to save in Downloads    Esc to cancel".into(),
+                    Confirmation::Save { loader: tab.loader.clone(), offer, receipt: None });
+            }
         }
+    }
+
+    pub(super) fn confirm_archive(&mut self, extension: &str, offer: Offer, receipt: ArchiveReply) -> Option<()> {
+        let desktop = self.desktop.as_mut()?;
+        // The popup can close before the compositor presents the owner tab again.
+        let frame = desktop.target.as_deref()?;
+        let tab = self.tabs.iter().find(|tab| tab.frame == frame)?;
+        let title = format!("{extension}    Ctrl+Shift+S to save in Downloads    Esc to cancel");
+        let name = offer.label()?.to_owned();
+        desktop.prompt(tab, title, name,
+            Confirmation::Save { loader: tab.loader.clone(), offer, receipt: Some(receipt) })
     }
 
     pub(super) fn notify(&mut self, package: &str, notice: web_protocol::BasicNotification, last: &mut u64) -> Option<String> {
@@ -247,6 +242,23 @@ impl Desktop {
         })
     }
 
+    fn prompt(&mut self, tab: &Tab, title: String, message: String, action: Confirmation) -> Option<()> {
+        let (width, height) = self.size?;
+        if self.target.as_deref() != Some(&tab.frame) || self.address.is_some() || self.unavailable || self.awaiting_confirmation()
+            || width < 600 || height < Banner::HEIGHT * 2 || tab.document.is_closed() || tab.navigation.is_some()
+            || !address::fits(width as usize, &title) || !address::fits(width as usize, &message) {
+            return None;
+        }
+        self.banner = Some(Banner {
+            title, message, confirmation: Some(action),
+            expires: Instant::now() + Duration::from_secs(7),
+        });
+        // Accept a shortcut only after the compositor presents the prompt.
+        self.focus = Focus::Hidden;
+        self.dirty = true;
+        Some(())
+    }
+
     fn awaiting_confirmation(&self) -> bool {
         self.banner.as_ref().is_some_and(|banner| banner.confirmation.is_some())
     }
@@ -279,11 +291,16 @@ impl Desktop {
                     let copied = self.clipboard.copy(&mut self.window, *serial, &request.text);
                     let _ = request.answer.try_send(copied);
                 }
-                Some(Confirmation::Save { loader, offer }) if tab.loader == loader => {
+                Some(Confirmation::Save { loader, offer, receipt }) if tab.loader == loader
+                    && receipt.as_ref().is_none_or(ArchiveReply::open) =>
+                {
                     let home = std::env::var_os("HOME").map(PathBuf::from);
                     let saved = home.and_then(|home| offer.save(&home).ok());
                     let (title, message) = match saved {
-                        Some(name) => ("Saved in Downloads", name),
+                        Some(name) => {
+                            if let Some(reply) = receipt { reply.complete(); }
+                            ("Saved in Downloads", name)
+                        }
                         None => ("Download failed", "Cannot save the file in Downloads".into()),
                     };
                     self.banner = Some(Banner {
@@ -321,7 +338,8 @@ impl Desktop {
     pub(super) fn pump(&mut self, tabs: &mut [Tab], publisher: &EventPublisher,
                        requests: &super::NavigationReceiver) -> io::Result<bool> {
         if self.banner.as_ref().is_some_and(|banner| Instant::now() >= banner.expires
-            || matches!(&banner.confirmation, Some(Confirmation::Copy(request)) if request.answer.is_closed())) {
+            || matches!(&banner.confirmation, Some(Confirmation::Copy(request)) if request.answer.is_closed())
+            || matches!(&banner.confirmation, Some(Confirmation::Save { receipt: Some(reply), .. }) if !reply.open())) {
             self.banner = None;
             self.dirty = true;
         }

@@ -1962,7 +1962,7 @@ The network tests cover the TLS handshake separately.
 
 Without a CDP listener the [Tinyland window](#tinyland-window)
 can present one offer for its active document. The name must fit
-on screen in full and use at most 48 printable ASCII bytes, with
+on screen in full and use at most 96 printable ASCII bytes, with
 no surrounding spaces. Use Ctrl+Shift+S after the prompt appears
 to save in `$HOME/Downloads`. Escape, leaving the tab and seven
 seconds of inactivity cancel. The browser opens the directory
@@ -2207,7 +2207,17 @@ bytes. The direct adapter lacks download policy control. The
 worker now receives nested results and fulfilled promises from
 injected code. Pending results have a dedicated recipient. Calls
 from the offscreen document stay bound to their owning worker.
-Large page capture remains open.
+
+With Tinyland, repeat both captures without CDP. Open the installed
+popup with Ctrl+Shift+E and click its capture action. The browser
+shows the extension and suggested filename on the selected tab. It
+can queue the request while the popup closes. Only a presented
+prompt accepts Ctrl+Shift+S. Escape must leave Downloads absent.
+On approval verify the same archive contents and integrity checks
+as above. The browser resolves the worker's request after saving.
+Closing the offscreen document, losing the worker reply channel or
+navigating the tab cancels the pending save. Large page capture
+remains open.
 
 ### Reading a video transcript
 
@@ -2365,8 +2375,8 @@ including the installed worker restart, the [video transcript](#reading-a-video-
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,480,960 bytes
-during the crawler and 125,747,200 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,825,024 bytes
+during the crawler and 125,562,880 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 On the first Crabc document-download run the renderer disconnected
@@ -3429,15 +3439,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,850,032 byte static PIE,
-SHA-256 `fdaebb11936d136cb4189691badb66713bb14fac27847caaeb3c225df4f96c00`.
+On 2026-12-29 the browser linked a 163,863,576 byte static PIE,
+SHA-256 `250c1d02ece4987e1a90c9a82e028a3e99870218f070d3d108506f615477be50`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2899570600b6cbe0e68df98ea96b2301423fa691/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,275,944 bytes, SHA-256
-`c1479d671fa4dd20699ccc1f23ecaa9bd8804c7ac130813bf20f1188a9cd6111`.
+The Crabc build was 164,293,584 bytes, SHA-256
+`8e92c07e0e3309ac0d2b1915a225c4cdd8a2df28201ac82b5b16152381e98dda`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `9dd749611104`. To repeat the
+inventory byte for byte. Both report `8f7f7dd4fb47`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
@@ -3458,10 +3468,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,760 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,851,776 bytes charged and the whole trial at
-  150,724,608. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,552,768 renderer bytes.
+  page used 88,776 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,831,296 bytes charged and the whole trial at
+  149,475,328. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,671,552 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3486,7 +3496,7 @@ That grade excludes browser integration.
   delegated pool for each trial passed on each libc. The cause
   remains open. Keep the immediate replacement check.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,200 KiB under
+  page or network worker. Network virtual size was 132,204 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

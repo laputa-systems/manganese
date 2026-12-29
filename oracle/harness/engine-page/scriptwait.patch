@@ -30,8 +30,8 @@
 +                            let _ = call.reply.try_send(result.unwrap_or_default());
 +                        }
 +                        background::HostAction::Offscreen(request) => {
-+                            let result = documents.handle(&self, &call.extension, request);
-+                            let _ = call.reply.try_send(result.unwrap_or_default());
++                            let _ = documents.handle(&mut self, &call.extension, request,
++                                call.reply, endpoint.is_none());
 +                        }
 +                    }
                  }

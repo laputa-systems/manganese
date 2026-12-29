@@ -77,11 +77,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,850,032 byte file with embedded fonts. All 94 browser journeys,
+  163,863,576 byte file with embedded fonts. All 94 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,851,776 charged
-  bytes and at 107,552,768 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,831,296 charged
+  bytes and at 107,671,552 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -196,7 +196,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 94 journeys in each mode with the same 164,275,944-byte
+  passed all 94 journeys in each mode with the same 164,293,584-byte
   Crabc executable. A second replay reproduced both static binaries.
   The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
@@ -208,7 +208,9 @@ This is the single plan for this repository: all current and future work, and th
   applicable application and extension changes, starting with Tinyland.
   The two modes matched 12 TodoMVC frames. The installed extension
   suite passed right-click, Organizer, settings and Onefile page
-  capture with both valid and damaged PNG inputs. After
+  capture with both valid and damaged PNG inputs. The standalone
+  Tinyland window also saved both archives through the installed
+  popup with Ctrl+Shift+S. Escape left Downloads absent. After
   [closing the extension worker](../oracle/harness/engine-page/README.md#the-installed-suite),
   the next popup started a new worker and recovered the right-click
   setting. Its

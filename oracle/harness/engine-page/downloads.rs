@@ -26,9 +26,18 @@ impl Offer {
         Ok(Self { address, filename, contents })
     }
 
+    pub(crate) fn archive(address: String, filename: web_protocol::DownloadName, contents: Vec<u8>) -> io::Result<Self> {
+        if contents.len() > web_protocol::MAX_RESOURCE { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(Self { address, filename: filename.into_string(), contents })
+    }
+
+    pub(crate) fn deliver_archive(self, events: &EventPublisher, frame: &str) -> io::Result<Option<String>> {
+        transfer(events, frame, self, events.download_behavior(), Conflict::Uniquify)
+    }
+
     pub(crate) fn label(&self) -> Option<&str> {
         let name = self.filename.as_str();
-        (!name.is_empty() && name.len() <= 48 && !name.starts_with('.') && !name.contains(['/', '\\'])
+        (!name.is_empty() && name.len() <= 96 && !name.starts_with('.') && !name.contains(['/', '\\'])
             && name.trim() == name && name.bytes().all(|b| b == b' ' || b.is_ascii_graphic()))
             .then_some(name)
     }
@@ -56,11 +65,6 @@ enum Conflict {
     Uniquify,
 }
 
-pub(crate) fn archive(events: &EventPublisher, frame: &str, address: String, filename: String, contents: Vec<u8>) -> io::Result<Option<String>> {
-    let offer = Offer { address, filename, contents };
-    transfer(events, frame, offer, events.download_behavior(), Conflict::Uniquify)
-}
-
 impl Batch {
     pub(crate) fn deliver(&mut self, events: &EventPublisher, frame: &str, offer: Offer, pending: &mut Option<Offer>) -> io::Result<()> {
         self.count += 1;
@@ -76,7 +80,6 @@ impl Batch {
 }
 
 fn transfer(events: &EventPublisher, frame: &str, offer: Offer, policy: DownloadBehavior, conflict: Conflict) -> io::Result<Option<String>> {
-    if offer.contents.len() > web_protocol::MAX_RESOURCE { return Err(io::ErrorKind::InvalidData.into()); }
     if policy == DownloadBehavior::Default { return Ok(None); }
     let guid = RandomIds.browser_id();
     let cancellation = Arc::new(DownloadCancellation::default());
@@ -180,7 +183,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("desktop-{}", RandomIds.browser_id()));
         fs::create_dir(&home).unwrap();
         let mut offer = Offer { address: String::new(), filename: String::new(), contents: b"tea".to_vec() };
-        for name in ["", "../file", ".secret", "a/b", "a\\b", " file", "x ", "a\t", "π", &"m".repeat(49)] {
+        for name in ["", "../file", ".secret", "a/b", "a\\b", " file", "x ", "a\t", "π", &"m".repeat(97)] {
             offer.filename = name.into();
             assert!(offer.label().is_none());
             assert!(offer.save(&home).is_err());

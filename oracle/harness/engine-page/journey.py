@@ -4759,6 +4759,10 @@ def presented_png(output: Path, png: bytes, *, timeout: float = 4) -> None:
         encoded = rows[start + 1:start + stride + 1]
         previous = bytes((a + b) & 255 for a, b in zip(previous, encoded, strict=True))
         pixels.extend(previous)
+    presented_frame(output, pixels, timeout=timeout)
+
+
+def presented_frame(output: Path, pixels: bytes | bytearray, *, timeout: float = 4) -> None:
     end = time.monotonic() + timeout
     while True:
         observed = (output / 'frame.rgba').read_bytes()

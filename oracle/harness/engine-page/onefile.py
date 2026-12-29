@@ -3,14 +3,18 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
 import zipfile
 
-from journey import application, capture, installed_session, open_popup, presented_png, require_incomplete, screenshot_png, text, wait_color
+from journey import (
+    application, banner, capture, installed_session, open_popup, peer_address, peer_click, peer_ctrl, peer_key,
+    presented_frame, presented_png, quit_window, require_incomplete, screenshot_png, text, wait_color, window_process,
+)
 from right_click import package, wait_for
-from settings import IDENTITY, press
+from settings import IDENTITY, button_center, press
 
 
 PIXEL = base64.b64decode(
@@ -43,6 +47,50 @@ def validate(file: Path, url: str, png: bytes) -> None:
     print(f'Onefile saved {len(data)} bytes, embedded loader, page text, metadata and the exact PNG', flush=True)
 
 
+def source_frame(output: Path) -> bytes:
+    # The compositor can present the paragraph even if CDP must reject the damaged image.
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        pixels = (output / 'frame.rgba').read_bytes()
+        if pixels.startswith(b'\xff' * 4) and min(pixels[16 * 3200:36 * 3200:4]) < 100:
+            return pixels
+        time.sleep(.025)
+    raise ValueError('missing Onefile source paragraph')
+
+
+def standalone(
+    browser: Path, tools: Path, root: Path, url: str, png: bytes, page: bytes, popup: bytes, center: tuple[float, float],
+) -> None:
+    for approve in (False, True):
+        with tempfile.TemporaryDirectory() as home, window_process(
+            browser, tools, f'--load-extension={root}', environment={**os.environ, 'HOME': home},
+        ) as (process, fd, runtime, output):
+            downloads = Path(home) / 'Downloads'
+            wait_color(output, bytes.fromhex('ffffffff'))
+            peer_ctrl(runtime, 38)
+            peer_address(runtime, url)
+            peer_key(runtime, 28)
+            presented_frame(output, page)
+            peer_ctrl(runtime, 18, shift=True)
+            presented_png(output, popup)
+            peer_click(runtime, round(center[0]), round(center[1]))
+            prompt = banner(output)
+            if downloads.exists():
+                raise ValueError('created a download before confirmation')
+            if approve:
+                peer_ctrl(runtime, 31, shift=True)
+                banner(output, previous=prompt)
+                archive, = downloads.iterdir()
+                validate(archive, url, png)
+            else:
+                peer_key(runtime, 1)
+                presented_frame(output, page)
+            quit_window(process, fd, runtime)
+            if not approve and downloads.exists():
+                raise ValueError('cancelled archive touched Downloads')
+    print('Onefile cancellation and approved save passed without CDP', flush=True)
+
+
 def exercise(
     browser: Path | capture.Cdp, *, suite: Path, directory: Path, helper: dict[str, str], tools: Path | None,
 ) -> None:
@@ -63,6 +111,7 @@ def save(
         }).items():
             if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
                 raise ValueError(f'expected suite asset {name} at extensions 7e3cbdc')
+        reference = None
         with installed_session(browser, root, tools) as (client, desktop), capture.visit(client, url) as page:
             if isinstance(browser, Path):
                 client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'eventsEnabled': True, 'downloadPath': str(directory)})
@@ -75,12 +124,16 @@ def save(
                 require_incomplete(client, page)
             elif desktop is not None:
                 presented_png(desktop[1], screenshot_png(client, page))
+            if desktop is not None:
+                source = source_frame(desktop[1])
             _, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
             wait_for(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''", 'Not active')
             if text(client, popup, "String(document.querySelector('[data-onefile-save]').disabled)") != 'false':
                 raise ValueError('Onefile is disabled')
             if desktop is not None:
-                presented_png(desktop[1], screenshot_png(client, popup))
+                panel = screenshot_png(client, popup)
+                presented_png(desktop[1], panel)
+                reference = source, panel, button_center(client, popup, 'onefile-save')
             press(client, popup, 'onefile-save', desktop)
             if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
                 raise ValueError('wrong popup detached')
@@ -95,9 +148,12 @@ def save(
                     if png == INSTALLED_PNG and isinstance(browser, Path):
                         require_incomplete(client, page)
                     output[0].unlink()
-                    return
+                    break
                 time.sleep(.05)
-            paths = []
-            while not requests.empty():
-                paths.append(requests.get_nowait()[0])
-            raise ValueError(f'no archive, files {[p.name for p in directory.iterdir()]}, requests {paths!r}')
+            else:
+                paths = []
+                while not requests.empty():
+                    paths.append(requests.get_nowait()[0])
+                raise ValueError(f'no archive, files {[p.name for p in directory.iterdir()]}, requests {paths!r}')
+        if reference is not None and isinstance(browser, Path) and tools is not None:
+            standalone(browser, tools.resolve(strict=True), root, url, png, *reference)
