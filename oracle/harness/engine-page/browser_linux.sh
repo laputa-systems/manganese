@@ -107,6 +107,7 @@ jaq -se --to toml '
     select(length == 3 and .[2].features."local-page" == ["pixels", "requests"]) |
     (.[1] | del(.dependencies."js-engine", .dependencies."font-match", .dependencies."web-font") |
         .dependencies."img-jpeg" = {path: "../../vendor/img/codecs/jpeg"} |
+        .dependencies.webpkit = {path: "../../vendor/img/codecs/webpkit"} |
         .dependencies.graviola = (."dev-dependencies"."rustls-graviola" | del(.features)) |
         .dependencies.websocket = {path: "../websocket"} |
         .dependencies."socks-egress" = {path: "../socks-egress"} |
@@ -121,7 +122,7 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket","socks-egress"]
+            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","webpkit","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket","socks-egress"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"

@@ -12,7 +12,7 @@
              Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
 +            Self::Image => 4 << 20,
          }
-@@ -205,3 +206,31 @@
+@@ -205,3 +206,33 @@
 +fn has_mime(head: &HttpResponseHeaders, expected: &[u8]) -> bool {
 +    head.normalized_header(b"Content-Type").is_some_and(|value| {
 +        let mime = value.split(|&c| c == b';').next().unwrap_or_default();
@@ -20,12 +20,13 @@
 +    })
 +}
 +
-+enum ImageFormat { Png, Jpeg }
++enum ImageFormat { Png, Jpeg, Webp }
 +
 +impl ImageFormat {
 +    fn from_mime(mime: &[u8]) -> Option<Self> {
 +        if mime.eq_ignore_ascii_case(b"image/png") { return Some(Self::Png); }
 +        if mime.eq_ignore_ascii_case(b"image/jpeg") { return Some(Self::Jpeg); }
++        if mime.eq_ignore_ascii_case(b"image/webp") { return Some(Self::Webp); }
 +        None
 +    }
 +
@@ -33,6 +34,7 @@
 +        match self {
 +            Self::Png => body.starts_with(b"\x89PNG\r\n\x1a\n"),
 +            Self::Jpeg => body.starts_with(&[0xff, 0xd8, 0xff]),
++            Self::Webp => body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WEBP"),
 +        }
 +    }
 +}
@@ -214,7 +216,7 @@
 +        Kind::Document | Kind::ChildDocument => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
          Kind::Script | Kind::Xhr => "*/*",
          Kind::Style => "text/css,*/*;q=0.1",
-+        Kind::Image => "image/png, image/jpeg",
++        Kind::Image => "image/png, image/jpeg, image/webp",
      });
 @@ -58,2 +59,4 @@
              Kind::Style => ("same-origin", "no-cors", "style"),

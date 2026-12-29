@@ -1,4 +1,4 @@
-//! Single-frame PNG and JPEG images for the embedded software renderer.
+//! Single-frame PNG, JPEG and WebP images for the embedded software renderer.
 use std::os::fd::IntoRawFd;
 
 use img_png::{ColorType, Decoder, Event};
@@ -13,6 +13,7 @@ pub(super) fn pixel_count(width: u32, height: u32) -> Option<usize> {
 
 fn rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) { return super::jpeg::rgba(bytes); }
+    if bytes.starts_with(b"RIFF") { return super::webp::rgba(bytes); }
     let mut decoder = Decoder::new(16 << 20);
     decoder.push(bytes).ok()?;
     decoder.finish();
@@ -48,7 +49,7 @@ fn rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, out))
 }
 
-/// Decode one PNG or JPEG. Return -1 without changing the outputs on failure.
+/// Decode one PNG, JPEG or WebP. Return -1 without changing the outputs on failure.
 ///
 /// # Safety
 ///

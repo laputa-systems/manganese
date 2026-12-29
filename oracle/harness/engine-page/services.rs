@@ -16,6 +16,10 @@ mod image;
 #[path = "jpeg.rs"]
 mod jpeg;
 
+#[cfg(feature = "embedded")]
+#[path = "webp.rs"]
+mod webp;
+
 // The browser enforces these independently in packet.rs and web_page::MAX_PAGE_BYTES.
 const BYTES: usize = 64 << 20;
 const STORAGE_OPERATIONS: u32 = 16_384;
@@ -112,15 +116,18 @@ struct Request {
 type Text = unsafe extern "C" fn(*mut c_void, *const u16, usize) -> bool;
 type Send = unsafe extern "C" fn(&Request, *mut c_void, Text) -> i32;
 type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool;
+#[cfg(feature = "embedded")]
+type CanvasEncoder = unsafe extern "C" fn(*const u8, u32, u32, u8, *mut c_void, Sink) -> bool;
 type Fetch = unsafe extern "C" fn(u32, *const u8, usize, *mut c_void, Sink) -> Option<NonZeroU32>;
 
 unsafe extern "C" {
     unsafe fn lb_install_services(send: Option<Send>) -> bool;
     unsafe fn lb_install_resources(fetch: Fetch) -> bool;
     #[cfg(feature = "embedded")]
-    unsafe fn lb_install_canvas(
+    unsafe fn lb_install_canvas_codecs(
         blank: extern "C" fn(usize) -> i32,
-        encode: unsafe extern "C" fn(*const u8, u32, u32, u8, *mut c_void, Sink) -> bool,
+        jpeg: CanvasEncoder,
+        webp: CanvasEncoder,
     ) -> bool;
     #[cfg(feature = "embedded")]
     unsafe fn lb_install_image_decoder(
@@ -188,8 +195,8 @@ pub(super) fn install() -> io::Result<()> {
         if !unsafe { lb_install_image_decoder(image::decode) } {
             return Err(io::Error::other("image decoder installation failed"));
         }
-        // SAFETY: Both callbacks outlive LibWeb. No pixel or stream pointer escapes a callback.
-        if !unsafe { lb_install_canvas(image::blank, jpeg::encode) } {
+        // SAFETY: The callbacks outlive LibWeb. No pixel or stream pointer escapes a callback.
+        if !unsafe { lb_install_canvas_codecs(image::blank, jpeg::encode, webp::encode) } {
             return Err(io::Error::other("canvas installation failed"));
         }
     }

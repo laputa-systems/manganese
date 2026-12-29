@@ -17,10 +17,11 @@ This is the single plan for this repository: all current and future work, and th
   passed through both components and the real SDK across a restart
   in both modes on Linux. The [portable donor rebuild](../oracle/harness/engine-page/README.md#portable-donor-inputs)
   removed the AVX-512 startup fault. Both versions ran in Reactor.
-  The [opt-in image and launcher](https://github.com/joshuarli/bctl/commit/32d31a65c06de633148573220eedbb6a5a10ab15)
-  keep the Hydrogen disk separate. The Crabc guest launched the browser
-  but the browser stopped before CDP. Reactor `dafaf628` reports
-  only the root cgroup.
+  The [opt-in image and launcher](https://github.com/joshuarli/bctl/commit/4f1d0a988168a61cb156b5c10f32b11cf8272d42)
+  keep the Hydrogen disk separate. The browser matches Laputa's
+  desktop package byte for byte. It printed its version in Reactor.
+  The earlier Crabc guest started the browser, which stopped before
+  CDP. Reactor `dafaf628` reports only the root cgroup.
   Provide a real bounded session, delegated renderer pool and
   per-page limits in Reactor before repeating the VM restart test.
   Do not bypass the browser's startup check.
@@ -76,11 +77,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,160,424 byte file with embedded fonts. All 93 browser journeys,
+  163,806,424 byte file with embedded fonts. All 94 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,048,960 charged
-  bytes and at 107,257,856 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,474,944 charged
+  bytes and at 107,458,560 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -189,7 +190,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 93 journeys in each mode with the same 163,590,432-byte
+  passed all 94 journeys in each mode with the same 164,232,464-byte
   Crabc executable. A second replay reproduced both static binaries.
   The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
@@ -207,10 +208,12 @@ This is the single plan for this repository: all current and future work, and th
   [transcript check](../oracle/harness/engine-page/README.md#reading-a-video-transcript)
   requires exact Markdown and SRT from the installed worker on a
   declared HTTPS host. It also checks refusal on an unrelated tab.
-  Clipboard writes, notifications and cookies remain withheld. The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/a74be3e485e2ecbcfc2c0b6b67c74f045151dcd2/docs/TINYLAND.md#opt-in-crabc-browser)
-  packaged the portable 163,423,832-byte Crabc build from `812b131a`
-  beside Ghostty. Two QEMU boots drove a form and verified the receipt
-  after a browser restart. The separate profile omits Chromium.
+  Clipboard writes, notifications and cookies remain withheld.
+  The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/773e02e6cb1204a702708a3433e5cb04f98d6399/docs/TINYLAND.md#opt-in-crabc-browser)
+  now packages the [93-journey Crabc build](https://github.com/laputa-systems/manganese/commit/986244abe0f339826c4ba55dba40d6307265c1f0)
+  beside Ghostty. Two builds produced the same package. Two QEMU
+  boots drove a form and verified the saved order after restarting
+  the browser. The separate profile omits Chromium.
   Keep this opt-in until a durable artifact source, installation and
   platform qualification. Continue with installed extension workflows
   and appliance convergence. Keep the production pin unchanged.
@@ -234,10 +237,12 @@ This is the single plan for this repository: all current and future work, and th
   diagnostics before and after that fix. Both LLVM and
   strict Forge passed 33 standalone tests in debug and release.
   Independent source review closed for one page per process at
-  `7bf882a6` with Vanadium `1562265`. [PNG and JPEG files](../oracle/harness/engine-page/README.md#same-origin-png-and-jpeg-files)
-  now load through the browser. Scaled PNG and JPEG images and an
-  indexed CSS background matched reference boxes. The fixed background case in
-  the web sample passed in both profiles. The [local frame checks](../oracle/harness/engine-page/README.md#local-frame-behavior)
+  `7bf882a6` with Vanadium `1562265`. [PNG, JPEG and WebP files](../oracle/harness/engine-page/README.md#same-origin-png-jpeg-and-webp-files)
+  now load through the browser. Scaled images and an indexed CSS
+  background matched reference boxes. Canvas and OffscreenCanvas
+  exported the same lossless WebP. Reloading it preserved transparent,
+  half-opaque and opaque pixels. The fixed background case in the web
+  sample passed in both profiles. The [local frame checks](../oracle/harness/engine-page/README.md#local-frame-behavior)
   cover initial same-origin HTTP and inline documents, clipped
   pixels, trusted input, network events and response bodies.
   The custom elements document added five passes. A form targeting

@@ -66,6 +66,7 @@ class Case(StrEnum):
     IMAGE = 'image'
     PNG = 'png'
     JPEG_IMAGE = 'jpeg-image'
+    WEBP = 'webp'
     CANVAS = 'canvas'
     JPEG = 'jpeg'
     CHILD = 'child'
@@ -327,7 +328,8 @@ def application(
                 content = 'text/html'
                 body = f'<!doctype html><img id=tile src="{image_origin}/stripes.png">'.encode()
             elif self.path in ('/bad', '/wrong-type', '/missing', '/large', '/stripes',
-                               '/png-as-jpeg', '/jpeg-as-png', '/truncated-jpeg'):
+                               '/png-as-jpeg', '/jpeg-as-png', '/truncated-jpeg',
+                               '/png-as-webp', '/webp-as-png', '/truncated-webp'):
                 content = 'text/html'
                 body = (f'<!doctype html><style>body{{margin:0}}img{{display:block}}</style>'
                         f'<img id=tile src="{self.path}.png">').encode()
@@ -339,6 +341,12 @@ def application(
                 content, body = 'image/jpeg', striped_png(indexed=False)
             elif self.path == '/jpeg-as-png.png':
                 content, body = 'image/png', SAMPLE_JPEG.read_bytes()
+            elif self.path == '/png-as-webp.png':
+                content, body = 'image/webp', striped_png(indexed=False)
+            elif self.path == '/webp-as-png.png':
+                content, body = 'image/png', SAMPLE_WEBP.read_bytes()
+            elif self.path == '/truncated-webp.png':
+                content, body = 'image/webp', SAMPLE_WEBP.read_bytes()[:-2]
             elif self.path == '/truncated-jpeg.png':
                 content, body = 'image/jpeg', SAMPLE_JPEG.read_bytes()[:-2]
             elif self.path in ('/bad.png', '/wrong-type.png', '/missing.png', '/large.png', '/stripes.png', '/pattern.png'):
@@ -3125,46 +3133,106 @@ def child_load(client: capture.Cdp) -> None:
 
 
 SAMPLE_JPEG = Path(__file__).resolve().parents[2] / 'probes/capability/fixtures/sample.jpg'
+SAMPLE_WEBP = SAMPLE_JPEG.with_suffix('.webp')
+
+
+def webp(client: capture.Cdp) -> None:
+    painted_resource(client, Case.WEBP)
+    with editing(client) as page:
+        script = """(async()=>{
+          const canvas = document.createElement('canvas');
+          canvas.width=3; canvas.height=1;
+          const offscreen = new OffscreenCanvas(3,1);
+          for (const surface of [canvas,offscreen]) {
+            const ctx = surface.getContext('2d');
+            ctx.fillStyle='#ff0000';ctx.fillRect(0,0,1,1);
+            ctx.fillStyle='#00ff0080';ctx.fillRect(1,0,1,1);
+          }
+          const mime='image/webp';
+          const encoded=canvas.toDataURL('IMAGE/WEBP',1);
+          const serialize=async blob=>{
+            if (!blob || blob.type!==mime) throw Error('expected WebP blob');
+            return 'data:'+blob.type+';base64,'+btoa(String.fromCharCode(...new Uint8Array(await blob.arrayBuffer())));
+          };
+          const html=await serialize(await new Promise(resolve=>canvas.toBlob(resolve,mime,1)));
+          const offscreenFile=await serialize(await offscreen.convertToBlob({type:mime,quality:1}));
+          return JSON.stringify([encoded,html,offscreenFile,canvas.toDataURL(mime),canvas.toDataURL(mime,0.8),
+            canvas.toDataURL(mime,4),canvas.toDataURL(mime,0),canvas.toDataURL('image/webp;invalid')]);
+        })()"""
+        result = client.send('Runtime.evaluate', {'expression': script, 'returnByValue': True, 'awaitPromise': True},
+                             session=page, timeout=10)
+        value = result.get('result', {}).get('value')
+        if 'exceptionDetails' in result or not isinstance(value, str):
+            raise ValueError(f'WebP canvas export failed: {result!r}')
+        exact, html, offscreen, normal, medium, invalid, low, fallback = json.loads(value)
+        if exact != html or exact != offscreen or normal != medium or invalid != normal or normal == low:
+            raise ValueError(f'WebP quality or blob mismatch: {value}')
+        if not fallback.startswith('data:image/png;base64,iVBORw0KGgo'):
+            raise ValueError('unsupported type did not fall back to PNG')
+
+        def unpack(url: str, codec: bytes) -> bytes:
+            prefix, body = url.split(',', 1)
+            data = base64.b64decode(body, validate=True)
+            if (prefix != 'data:image/webp;base64' or data[:4] != b'RIFF' or data[8:12] != b'WEBP'
+                    or int.from_bytes(data[4:8], 'little') + 8 != len(data) or codec not in data[12:]):
+                raise ValueError(f'wrong WebP container: {prefix} {data[:48]!r}')
+            return data
+
+        pixels = unpack(exact, b'VP8L')
+        unpack(normal, b'VP8 ')
+        unpack(low, b'VP8 ')
+    assets = {'/result.webp': ('image/webp', pixels),
+              '/menu': ('text/html', b'<!doctype html><img src=result.webp id=sample>')}
+    with application('', assets=assets) as (url, _, _, _), capture.visit(client, url) as page:
+        decoded = text(client, page, """(()=>{
+          const ctx=document.createElement('canvas').getContext('2d');
+          ctx.drawImage(sample,0,0);
+          return [sample.naturalWidth,sample.naturalHeight,...ctx.getImageData(0,0,3,1).data].join();
+        })()""")
+        if decoded != '3,1,255,0,0,255,0,255,0,128,0,0,0,0':
+            raise ValueError(f'WebP pixel mismatch: {decoded}')
+        print('WebP canvas and offscreen round trip', decoded, flush=True)
 
 
 def painted_resource(client: capture.Cdp, case: Case) -> None:
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        color = 'red'
-        if case is Case.JPEG_IMAGE:
-            (root / 'sample.jpg').write_bytes(SAMPLE_JPEG.read_bytes())
-            element = '<img id=tile src=sample.jpg>'
-            ready = "tile.complete && tile.naturalWidth===2 && tile.naturalHeight===2"
-            color = '#fe0000'
-        elif case is Case.IMAGE:
-            (root / 'red.png').write_bytes(base64.b64decode(
-                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='))
-            element = '<img id=tile src=red.png>'
-            ready = "tile.complete && tile.naturalWidth===1 && tile.naturalHeight===1"
-        else:
-            (root / 'child.html').write_text(
-                "<!doctype html><body><script>document.body.style.background='red';"
-                "window.color=()=>document.body.style.background</script>", encoding='utf-8')
-            element = '<iframe id=tile src=child.html></iframe>'
-            ready = "frames.length===1 && tile.contentWindow.color()==='red'"
-        (root / 'main.html').write_text(
-            '<!doctype html><style>body{background:white;margin:0}#tile{display:block;border:0;'
-            'width:96px;height:96px}</style>' + element, encoding='utf-8')
-        with capture.serve(root) as origin, capture.visit(client, origin + '/main.html') as page:
-            if case is Case.JPEG_IMAGE and text(client, page, '[innerWidth,innerHeight].join()') != '800,600':
-                client.send('Emulation.setDeviceMetricsOverride', {
-                    'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False,
-                }, session=page)
-            if text(client, page, f'String({ready})') != 'true':
-                raise ValueError(f'{case} did not finish loading')
-            painted = screenshot(client, page)
-            text(client, page, "tile.remove();'empty'")
-            blank = screenshot(client, page)
-            text(client, page, f"document.body.innerHTML='<div id=tile style=background:{color}></div>'; 'red'")
-            reference = screenshot(client, page)
-            if painted != reference or painted == blank:
-                raise ValueError(f'{case} failed paint comparison {painted=} {blank=} {reference=}')
-            print(f'{case} loaded and matched the red box {painted}', flush=True)
+    color = 'red'
+    if case in (Case.JPEG_IMAGE, Case.WEBP):
+        image, mime, color = ((SAMPLE_JPEG, 'image/jpeg', '#fe0000') if case is Case.JPEG_IMAGE
+                              else (SAMPLE_WEBP, 'image/webp', '#ff0002'))
+        path = '/' + image.name
+        body = image.read_bytes()
+        element = f'<img id=tile src={path}>'
+        ready = "tile.complete && tile.naturalWidth===2 && tile.naturalHeight===2"
+    elif case is Case.IMAGE:
+        path, mime = '/red.png', 'image/png'
+        body = base64.b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==')
+        element = '<img id=tile src=red.png>'
+        ready = "tile.complete && tile.naturalWidth===1 && tile.naturalHeight===1"
+    else:
+        path, mime = '/child.html', 'text/html'
+        body = (b"<!doctype html><body><script>document.body.style.background='red';"
+                b"window.color=()=>document.body.style.background</script>")
+        element = '<iframe id=tile src=child.html></iframe>'
+        ready = "frames.length===1 && tile.contentWindow.color()==='red'"
+    html = ('<!doctype html><style>body{background:white;margin:0}#tile{display:block;border:0;'
+            'width:96px;height:96px}</style>' + element).encode()
+    assets = {'/menu': ('text/html', html), path: (mime, body)}
+    with application('', assets=assets) as (url, _, _, _), capture.visit(client, url) as page:
+        if case in (Case.JPEG_IMAGE, Case.WEBP) and text(client, page, '[innerWidth,innerHeight].join()') != '800,600':
+            client.send('Emulation.setDeviceMetricsOverride', {
+                'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False,
+            }, session=page)
+        if text(client, page, f'String({ready})') != 'true':
+            raise ValueError(f'{case} did not finish loading')
+        painted = screenshot(client, page)
+        text(client, page, "tile.remove();'empty'")
+        blank = screenshot(client, page)
+        text(client, page, f"document.body.innerHTML='<div id=tile style=background:{color}></div>'; 'red'")
+        reference = screenshot(client, page)
+        if painted != reference or painted == blank:
+            raise ValueError(f'{case} failed paint comparison {painted=} {blank=} {reference=}')
+        print(f'{case} loaded and matched the red box {painted}', flush=True)
 
 
 def canvas_jpeg(client: capture.Cdp) -> None:
@@ -3347,7 +3415,8 @@ def network_png(client: capture.Cdp) -> None:
     ):
         root = menu.removesuffix('/menu')
         for path in ['/bad', '/wrong-type', '/missing', '/large', '/cross', '/gone',
-                     '/png-as-jpeg', '/jpeg-as-png', '/truncated-jpeg', '/stripes', '/pattern']:
+                     '/png-as-jpeg', '/jpeg-as-png', '/truncated-jpeg',
+                     '/png-as-webp', '/webp-as-png', '/truncated-webp', '/stripes', '/pattern']:
             with capture.visit(client, root + path) as page:
                 paths = [path] if path == '/cross' else [path, path + '.png']
                 for expected in paths:
@@ -4430,6 +4499,7 @@ def connected(browser: Native, profile: Path | None = None, *, extensions: tuple
 
 CONTROL_CASES = {
     Case.JPEG_IMAGE: lambda client: painted_resource(client, Case.JPEG_IMAGE),
+    Case.WEBP: webp,
     Case.PROMISES: promises,
     Case.TAB_TARGETS: tab_targets,
     Case.ISOLATED_WORLD: isolated_world,

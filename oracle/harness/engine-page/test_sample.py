@@ -309,6 +309,7 @@ class SampleTests(unittest.TestCase):
              0x1a0          7     1         /lib/libsample.rlib(sample.0.rcgu.o):(.text)
              0x1a8          6     1         /lib/libimg_jpeg-42.rlib(img_jpeg.0.rcgu.o):(.text)
              0x1b0          0     1         /lib/empty.cpp.o:(.text)
+             0x1b0          9     1         /lib/libwebpkit-5a.rlib(webpkit.0.rcgu.o):(.text)
              0x1c0         27     1         /lib/data.cpp.o:(.rodata)
              0x1e0         34     4         /build/Libraries/LibRequests/CMakeFiles/LibRequests.dir/Request.cpp.o:(.text.stop)
 """
@@ -321,14 +322,15 @@ class SampleTests(unittest.TestCase):
         self.assertCountEqual(result.stdout.splitlines(), [
             'input\tobjects\ttext_bytes', 'libweb-probe.a\t2\t28', 'cpp/LibGC\t1\t48',
             'liblibweb_bindings_rust.a\t2\t28', 'liblibgc_rust.a\t1\t15', 'libsample.rlib\t1\t7',
-            'cpp/LibRequests\t1\t34', 'libimg_jpeg.rlib\t1\t6',
+            'cpp/LibRequests\t1\t34', 'libimg_jpeg.rlib\t1\t6', 'libwebpkit.rlib\t1\t9',
         ])
-        for old, new in [('VMA', 'Addr'), ('libimg_jpeg', 'libother'), ('14     4', '0xe    4'), ('Heap.cpp.o:', 'Heap.o:'),
+        for old, new in [('VMA', 'Addr'), ('libimg_jpeg', 'libother'), ('libwebpkit', 'libother'),
+                         ('14     4', '0xe    4'), ('Heap.cpp.o:', 'Heap.o:'),
                          ('libwasm_engine-abc', 'libother-abc'), ('libgc_rust-456', 'libother-456'), ('libjs_rust-123', 'libother-123')]:
             with self.subTest(old=old):
                 self.assertNotEqual(measure(rows.replace(old, new)).returncode, 0)
         for forbidden in ['libwasm_jit-b.0.o', 'libjs_jit-a.0.o', 'libvulkan.a(loader.o)', 'libfontconfig.a(font.o)',
-                          'libjpeg.a(jcapimin.o)', 'libturbojpeg.a(api.o)', 'Libraries/LibGfx/ImageFormats/JPEGWriter.cpp.o',
+                          'libwebp.a(webp_dec.o)', 'libjpeg.a(jcapimin.o)', 'libturbojpeg.a(api.o)', 'Libraries/LibGfx/ImageFormats/JPEGWriter.cpp.o',
                           'libpsl.a(psl.o)', 'libidn2.a(lookup.o)', 'libunistring.a(fold.o)',
                           'libjs_engine-a.rlib(control.o)', 'libfont_match.rlib(control.o)',
                           'Libraries/LibRequests/CMakeFiles/LibRequests.dir/RequestClient.cpp.o',

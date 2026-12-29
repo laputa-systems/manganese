@@ -2273,14 +2273,14 @@ right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
-With Vanadium `dbc52674`, [the new pair](#static-results) each passed
-93 Tinyland and 93 headless journeys, the full paired checks above
+With Vanadium `8d7d66b5`, [the new pair](#static-results) each passed
+94 Tinyland and 94 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,206,528 bytes
-during the crawler and 125,108,224 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,472,768 bytes
+during the crawler and 125,591,552 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 Both passed 4/4 Linux checks and 19/23 [managed SDK tests](#managed-sdk-tests).
@@ -2304,26 +2304,17 @@ a profile or announcing CDP. [pool.py](pool.py) exercises a nested
 session and independently rejects both excessive limits and swap
 on either group.
 
-The [opt-in Laputa profile](https://github.com/laputa-systems/laputa/blob/5916ae736d92dedef9c49db241f9f7e3bd6c70b8/docs/TINYLAND.md#opt-in-crabc-browser)
-installs these exact Crabc bytes beside Ghostty. Laputa checks the
-package source and the extracted browser separately. The desktop
+The [opt-in Laputa profile](https://github.com/laputa-systems/laputa/blob/773e02e6cb1204a702708a3433e5cb04f98d6399/docs/TINYLAND.md#opt-in-crabc-browser)
+and [bctl's x86-64 image](https://github.com/joshuarli/bctl/commit/4f1d0a988168a61cb156b5c10f32b11cf8272d42)
+pin the same [Crabc executable](https://github.com/laputa-systems/manganese/blob/986244abe0f339826c4ba55dba40d6307265c1f0/oracle/harness/engine-page/README.md#static-results).
+This is the 93-journey pair before the WebP changes. Laputa installs
+the browser beside Ghostty. Its package manager checks the source
+and the extracted browser separately. The desktop
 proof uses QEMU input to open the browser with Super+B, enter an
 address, submit an order, quit and recover the saved order in a new
 browser. It checks both frames, the terminal and the empty browser
 cgroup between launches. This uses a local package source in a
 disposable x86-64 guest. The Workstation default remains unchanged.
-
-The separate crawls passed twice. Renderer charges peaked at
-140,673,024 and 140,812,288 bytes on Crabc. Both browsers passed
-178 protected contracts, all 16 CSS box pairs and the 134 scripted
-assertions in the sample. Both met nine of twelve CSS relations.
-The paired interpreters were byte-identical to the pair that passed
-all 93,004 admitted Test262 cases.
-Both browsers passed 19/23 [managed SDK tests](#managed-sdk-tests)
-and 4/4 Linux consumer checks. On an earlier Crabc run the interval
-fixture reached its expected deadline without recording a layout
-shift. Three focused runs per runtime and the full capture replay
-passed that case. Keep tracking the intermittent miss.
 
 ### Appliance networking
 
@@ -2548,7 +2539,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `dbc52674` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `8d7d66b5` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2776,11 +2767,11 @@ Out-of-process children, new navigation in an existing child,
 independent child history and frame-specific DevTools sessions
 remain open.
 
-### Same-origin PNG and JPEG files
+### Same-origin PNG, JPEG and WebP files
 
 The static page uses the document's resource channel for images.
 The browser checks origin, method, path, a successful HTTP status
-and the `image/png` or `image/jpeg` media type. Match the declared
+and a media type of `image/png`, `image/jpeg` or `image/webp`. Match the declared
 format to its signature before forwarding any bytes. A missing or
 mismatched signature fails. Extension workers still accept only
 PNG images. The page receives a sealed binary attachment. Style sheets
@@ -2790,8 +2781,12 @@ frame up to 4 MiB encoded, 8,192 pixels per side and 2,097,152
 pixels total. For noninterlaced PNG it expands palettes and packed
 samples to 8-bit channels. [JPEG](jpeg.rs) accepts single-scan,
 8-bit grayscale, RGB or YCbCr input. Reject APP1 and APP2 before
-decoding, including EXIF orientation and ICC profiles. Animated,
-progressive and color-managed images remain unsupported.
+decoding, including EXIF orientation and ICC profiles.
+[WebP](webp.rs) uses the Rust codec already in the image workspace.
+Check the RIFF length, require a still image without metadata, apply
+the same pixel budget before decode and compare decoded dimensions
+with the header. Animated, progressive and color-managed images
+remain unsupported.
 A local size-sealed file holds the straight RGBA pixels. LibCore needs a writable mapping, so the file stays inside
 the renderer. Files sent across the page socket keep the write seal.
 
@@ -2806,10 +2801,23 @@ Run `--case jpeg-image` to display the [2 by 2 JPEG](../../probes/capability/fix
 in a 96-pixel square. Check intrinsic dimensions, removal from view
 and exact equality with the same document painted in `#fe0000`.
 Hydrogen r2 and the direct host both passed this comparison.
+Run `--case webp` to compare the [WebP fixture](../../probes/capability/fixtures/sample.webp)
+to `#ff0002`. Hydrogen r2 and the direct host both matched. The
+direct host returned PNG for a WebP data URL request. The embedded
+page uses the [canvas binding](jpeg.patch) for data URLs, blobs and
+OffscreenCanvas. All three paths must agree byte for byte at quality
+one. Reload the exported image over HTTP and check exact RGBA values
+for red, half-transparent green and transparent black. Check lossy
+output for zero quality and the default of 0.8, including an
+out-of-range argument. An unsupported type still produces PNG.
+The synchronous encoder converts premultiplied BGRA to straight
+RGBA inside the renderer. The [link check](measure.sh) requires the
+Rust `webpkit` archive and rejects a native `libwebp.a` member.
+
 Run `--case png` for a red and blue image and an indexed background.
 The two captures must match equivalent CSS boxes and survive hiding
-and showing the element. Bad bytes, a short JPEG, both swapped
-media types, an unrelated type, a missing file
+and showing the element. Bad bytes, short JPEG and WebP files,
+swapped media types, an unrelated type, a missing file
 and a PNG over 4 MiB must leave the DOM usable but refuse partial
 screenshots, even after removing the element. The server log must
 show no GET for an image on a second loopback port, then a successful
@@ -3330,15 +3338,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,160,424 byte static PIE,
-SHA-256 `26a7b087566d74cb7808ada2f99583c966a442893a166f5816338400cf140e7f`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/dbc5267478258e5d606b1d71cd0303b213172ec8/tools/libweb-probe)
+On 2026-12-29 the browser linked a 163,806,424 byte static PIE,
+SHA-256 `1677203c6a2059ec645dddedbde719e8419d0a32648fc5c046e8a0b72934295d`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/8d7d66b58729e30d05c7b81962d3810e3a9e845e/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 163,590,432 bytes, SHA-256
-`8d8cef401b4f5b172d919652a669032661d609db80028fa4e2d20427c6dcd2e8`.
+The Crabc build was 164,232,464 bytes, SHA-256
+`436564ed6d38ea30869e652f2cc0a77ff1a3215b641634efa14b0675ffa70128`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `30a2c6da8cdf`. To repeat the
+inventory byte for byte. Both report `7112c0f69a16`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
@@ -3349,7 +3357,7 @@ That grade excludes browser integration.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 93 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 94 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -3359,10 +3367,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,412 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,048,960 bytes charged and the whole trial at
-  149,041,152. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,257,856 renderer bytes.
+  page used 88,512 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,474,944 bytes charged and the whole trial at
+  151,764,992. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,458,560 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3381,7 +3389,7 @@ That grade excludes browser integration.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 131,676 KiB under
+  page or network worker. Network virtual size was 132,188 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3393,7 +3401,7 @@ That grade excludes browser integration.
   now complete. The [child document](#local-frame-behavior) in the custom
   elements test added five passes. A GET form targeting a named child
   added the last two in the directionality test. With
-  [indexed PNG](#same-origin-png-and-jpeg-files) the fixed background image
+  [indexed PNG](#same-origin-png-jpeg-and-webp-files) the fixed background image
   matched its reference. For custom elements, form directionality
   and the CSS image, a process trace on an
   [earlier build](https://github.com/laputa-systems/manganese/tree/adde8d11/oracle/harness/engine-page#static-results)
@@ -3409,11 +3417,11 @@ That grade excludes browser integration.
 
 Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,400 bytes
 of text across 19 Ladybird components. Six additional facade objects
-contributed 207,818 bytes. Some of the largest inputs follow.
+contributed 208,250 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 40,454,668 |
+| LibWeb bindings archive including bundled Rust | 178 | 40,407,061 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 360 | 2,993,411 |
 | OpenSSL crypto | 858 | 3,461,957 |

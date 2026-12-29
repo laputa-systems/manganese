@@ -2,15 +2,121 @@ Copyright (c) 2026-present, the Ladybird developers.
 SPDX-License-Identifier: BSD-2-Clause
 See ../engine-js/LICENSE.ladybird.
 
+--- a/Libraries/LibWeb/Bindings/Rust/src/html/canvas_bitmap.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/html/canvas_bitmap.rs
+@@ -81,12 +81,16 @@
+
+-/// Whether the type is an ASCII case-insensitive match for "image/jpeg".
+-pub(crate) fn type_is_jpeg(r#type: &Utf16String) -> bool {
+-    let jpeg = b"image/jpeg";
++pub(crate) enum CanvasFormat {
++    Png,
++    Jpeg,
++    Webp,
++}
++
++fn matches_mime(r#type: &Utf16String, mime: &[u8]) -> bool {
+     match r#type.as_units() {
+-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.eq_ignore_ascii_case(jpeg),
++        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.eq_ignore_ascii_case(mime),
+         Utf16StringUnits::Utf16(units) => {
+-            units.len() == jpeg.len()
++            units.len() == mime.len()
+                 && units
+                     .iter()
+-                    .zip(jpeg)
++                    .zip(mime)
+                     .all(|(&unit, byte)| u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(byte)))
+@@ -96,10 +100,18 @@
+
+-/// The color space that a serialization of the bitmap as a file of the type reads it in.
++impl CanvasFormat {
++    pub(crate) fn for_type(r#type: &Utf16String) -> Self {
++        if matches_mime(r#type, b"image/jpeg") {
++            Self::Jpeg
++        } else if matches_mime(r#type, b"image/webp") {
++            Self::Webp
++        } else {
++            Self::Png
++        }
++    }
++}
++
+ pub(crate) fn read_in_for_serialization(r#type: &Utf16String) -> ReadIn {
+-    // NB: The color space of a canvas is described by coding-independent code points, which PNG can carry and JPEG
+-    //     cannot. Every type that is not JPEG is serialized as PNG.
+-    if type_is_jpeg(r#type) {
+-        ReadIn::Srgb
+-    } else {
+-        ReadIn::ColorSpaceOfContext
++    match CanvasFormat::for_type(r#type) {
++        CanvasFormat::Png => ReadIn::ColorSpaceOfContext,
++        CanvasFormat::Jpeg | CanvasFormat::Webp => ReadIn::Srgb,
+     }
 --- a/Libraries/LibWeb/Bindings/Rust/src/html/offscreen_canvas.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/html/offscreen_canvas.rs
-@@ -104 +104 @@
+@@ -30,3 +30,3 @@
+ use crate::html::canvas_bitmap::{
+-    CanvasBitmap, ReadIn, bitmap_size_for_dimensions, read_in_for_serialization, type_is_jpeg,
++    CanvasBitmap, CanvasFormat, ReadIn, bitmap_size_for_dimensions, read_in_for_serialization,
+ };
+@@ -57,2 +57,8 @@
+     );
++    fn lb_canvas_webp(
++        frame: *const c_void,
++        quality: u8,
++        receiver: *mut c_void,
++        receive: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
++    ) -> bool;
+     /// The bitmap of the Gfx::DecodedImageFrame encoded as a JPEG file, with the quality if it has one, or as a PNG
+@@ -101,5 +107,3 @@
+     // quality argument had not been given.
+-    let jpeg_quality = quality
+-        .filter(|quality| (0.0..=1.0).contains(quality))
 -        .map(|quality| (quality * 100.0) as i32);
-+        .map_or(92, |quality| (quality * 100.0).round() as i32);
-@@ -123,4 +123,4 @@
-             as_jpeg,
++    let quality = quality.filter(|quality| (0.0..=1.0).contains(quality));
+
+@@ -112,3 +116,7 @@
+     // support the requested type, then it must create the file using the PNG format. [PNG]
+-    let as_jpeg = type_is_jpeg(r#type);
++    unsafe extern "C" fn webp_sink<R, F: FnOnce(&[u8]) -> R>(receiver: *mut c_void, data: *const u8, length: usize) -> bool {
++        // SAFETY: The encoder lends one file to the same synchronous receiver.
++        unsafe { receive::<R, F>(receiver, data, length) };
++        true
++    }
+
+@@ -118,12 +126,18 @@
+     };
++    let sink = (&raw mut receiver).cast();
+     // SAFETY: The frame is lent for the call, and the receiver outlives it.
+-    let encoded = unsafe {
+-        web_canvas_encode_bitmap(
+-            frame.as_raw(),
+-            as_jpeg,
 -            jpeg_quality.is_some(),
 -            jpeg_quality.unwrap_or(0),
-+            as_jpeg,
-+            jpeg_quality,
-             (&raw mut receiver).cast(),
+-            (&raw mut receiver).cast(),
+-            receive::<R, F>,
+-        )
++    let (encoded, mime) = unsafe {
++        match CanvasFormat::for_type(r#type) {
++            CanvasFormat::Webp => {
++                let level = quality.map_or(80, |q| (q * 100.0) as u8);
++                (lb_canvas_webp(frame.as_raw(), level, sink, webp_sink::<R, F>), "image/webp")
++            }
++            CanvasFormat::Jpeg => {
++                let level = quality.map_or(92, |q| (q * 100.0).round() as i32);
++                (web_canvas_encode_bitmap(frame.as_raw(), true, true, level, sink, receive::<R, F>), "image/jpeg")
++            }
++            CanvasFormat::Png => {
++                (web_canvas_encode_bitmap(frame.as_raw(), false, false, 0, sink, receive::<R, F>), "image/png")
++            }
++        }
+     };
+@@ -132,5 +146,3 @@
+     }
+-    receiver
+-        .result
+-        .map(|result| (result, if as_jpeg { "image/jpeg" } else { "image/png" }))
++    receiver.result.map(|result| (result, mime))
+ }
