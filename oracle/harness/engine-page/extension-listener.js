@@ -1,7 +1,7 @@
 // Event objects adapted from LibWeb/WebExtensions/ExtensionAPI.js at Ladybird 1f8ec02e.
 // Copyright (c) 2026-present, the Ladybird developers.
 // SPDX-License-Identifier: BSD-2-Clause. See ../engine-js/LICENSE.ladybird.
-(createPorts, installStorage, installScripting, installAction) => (storage, _query, _options, post) => {
+(createPorts, installStorage, installScripting, installAction, installWebRequest) => (storage, _query, _options, post) => {
     const pending = new Map();
     let next = 0;
     function request(tab, kind, text) {
@@ -16,6 +16,7 @@
     if (installScripting) installScripting(request);
     if (installAction) installAction(request);
     if (installStorage) installStorage(storage);
+    const sent = installWebRequest?.();
     const {parse, stringify} = JSON;
     const id = chrome.runtime.id;
     const {open: connect, receive, event, deliver} = createPorts(post, 0);
@@ -34,6 +35,8 @@
         return request(undefined, 5, json);
     };
     chrome.runtime.onMessage = event(messages);
+    const external = new Set();
+    chrome.runtime.onMessageExternal = event(external);
     function target(number) {
         return Number.isInteger(number) && number > 0 && number <= 0x7fffffff;
     }
@@ -71,7 +74,21 @@
             return request(tab, 14, '');
         }
     };
-    return (serial, json, tab, result, status, windowId) => {
+    function respond(serial, value) {
+        if (value === undefined) post(0, serial, '', 4);
+        else post(0, serial, value);
+    }
+    return (serial, json, tab, result, status, detail) => {
+        if (status === 'sent') {
+            sent(tab, json);
+            return;
+        }
+        if (status === 'external') {
+            const url = detail;
+            const origin = new URL(url).origin;
+            deliver(external, json, () => ({url, origin, tab: {id: tab, url}, frameId: 0}), value => respond(serial, value));
+            return;
+        }
         if (status === 'connect') {
             const port = connect(serial, json, sender(tab));
             if (!connections.size) port.disconnect();
@@ -85,6 +102,7 @@
             return;
         }
         if (status !== undefined) {
+            const windowId = detail;
             const closing = status === 'removed';
             for (const callback of [...(closing ? removed : updated)]) {
                 try {
@@ -106,9 +124,6 @@
             }
             return;
         }
-        deliver(messages, json, () => sender(tab), value => {
-            if (value === undefined) post(0, serial, '', 4);
-            else post(0, serial, value);
-        });
+        deliver(messages, json, () => sender(tab), value => respond(serial, value));
     };
 }

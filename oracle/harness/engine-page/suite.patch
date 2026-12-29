@@ -1,0 +1,238 @@
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -569,4 +569,9 @@
+         let interval = Duration::from_millis(if self.desktop.is_some() { 16 } else { 50 });
+         if let Some(endpoint) = endpoint { eprintln!("DevTools listening on {}", endpoint.browser_url()); }
++        for extension in &self.extensions {
++            if !extension.withheld.is_empty() {
++                eprintln!("manganese: {} withheld permissions: {}", extension.id, extension.withheld.join(", "));
++            }
++        }
+         loop {
+             interrupt::checkpoint()?;
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -209,6 +209,7 @@
+         kind, url: url.as_str().to_owned(), referer, cookie, cache_load, validators: cache::Validators::default(),
+         agent: document.agent.clone(), post: navigation.post.clone(),
++        origin_on_get: navigation.post.is_none() && navigation.sets_origin(document, url),
+     };
+-    if request.post.is_some() {
++    if request.post.is_some() || request.origin_on_get {
+         navigation.sent_headers(url, &parsed, document, site);
+         let (response, transfer) = connection.exchange(&parsed, &request, deadline, closed).await?;
+@@ -468,4 +469,5 @@
+     kind: Kind,
+     post: Option<Post>,
++    origin_on_get: bool,
+     agent: AgentHeaders,
+     cache_load: CacheLoad,
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -130,5 +130,11 @@
+     }
+
++    pub(super) fn sets_origin(&self, document: &super::Document, url: &Url) -> bool {
++        self.kind == Kind::Xhr && self.initiator == Initiator::Script && document.url.origin() == url.origin()
++            && self.observers.as_ref().is_some_and(|list| list.rules.iter().any(|rule| rule.matches(url)))
++    }
++
+     pub(crate) fn referer(&self, document: &super::Document, url: &Url) -> String {
++        if self.sets_origin(document, url) { return format!("{}/", url.origin().ascii_serialization()); }
+         match self.source(document) {
+             None => String::new(),
+@@ -213,4 +219,5 @@
+         -> io::Result<Option<Response>> {
+         let referer = self.referer(base, url);
++        let origin_on_get = self.post.is_none() && self.sets_origin(base, url);
+         let fragment = url.fragment().map_or_else(String::new, |value| format!(r#","urlFragment":{}"#, string(&format!("#{value}"))));
+         let url = &url[..Position::AfterQuery];
+@@ -232,4 +239,5 @@
+             let site = transport::FetchSite::for_request(self.kind, parsed, &referer)?;
+             let mut fields = transport::headers(self.kind, parsed, &base.agent, site);
++            if origin_on_get { fields.push(transport::origin_field(parsed)); }
+             if let Some(post) = &self.post {
+                 transport::post_headers(&mut fields, parsed, post)?;
+@@ -276,4 +284,5 @@
+         if self.kind != Kind::Xhr || self.initiator != Initiator::Script || document.url.origin() != url.origin() { return; }
+         let mut fields = transport::headers(self.kind, parsed, &document.agent, site);
++        if self.post.is_none() && self.sets_origin(document, url) { fields.push(transport::origin_field(parsed)); }
+         let method = if let Some(post) = &self.post {
+             if transport::post_headers(&mut fields, parsed, post).is_err() { return; }
+--- a/crates/manganese/src/network/transport.rs
++++ b/crates/manganese/src/network/transport.rs
+@@ -96,8 +96,16 @@
+ }
+
++fn request_origin(url: &RequestUrl) -> String {
++    let scheme = if url.is_cryptographic() { "https" } else { "http" };
++    format!("{scheme}://{}", url.host_and_optional_port())
++}
++
++pub(super) fn origin_field(url: &RequestUrl) -> (Vec<u8>, Vec<u8>) {
++    (b"Origin".to_vec(), request_origin(url).into_bytes())
++}
++
+ pub(super) fn post_headers(fields: &mut Vec<(Vec<u8>, Vec<u8>)>, url: &RequestUrl, post: &super::Post) -> io::Result<()> {
+     if post.body.len() > web_protocol::MAX_POST { return Err(io::ErrorKind::InvalidInput.into()); }
+-    let scheme = if url.is_cryptographic() { "https" } else { "http" };
+-    fields.push((b"Origin".to_vec(), format!("{scheme}://{}", url.host_and_optional_port()).into_bytes()));
++    fields.push(origin_field(url));
+     if let Some(content) = post.content.media_type() {
+         fields.push((b"Content-Type".to_vec(), content.as_bytes().to_vec()));
+@@ -109,4 +117,12 @@
+     let site = FetchSite::for_request(request.kind, &url, &request.referer)?;
+     let mut headers = headers(request.kind, &url, &request.agent, site);
++    if request.origin_on_get {
++        if request.kind != Kind::Xhr || request.post.is_some() || request.validators.present()
++            || request.referer != format!("{}/", request_origin(&url))
++        {
++            return Err(io::ErrorKind::InvalidInput.into());
++        }
++        headers.push(origin_field(&url));
++    }
+     for (name, value) in request.validators.fields() {
+         if !value.is_empty() { headers.push((name.to_vec(), value.to_vec())); }
+--- a/crates/manganese/src/network/transport/tests.rs
++++ b/crates/manganese/src/network/transport/tests.rs
+@@ -205,5 +205,5 @@
+         let (peer, worker, pid) = fixture();
+         let mut request = Request {
+-            agent: Default::default(), post: None, kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
++            agent: Default::default(), origin_on_get: false, post: None, kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
+             cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+         };
+@@ -286,5 +286,5 @@
+ fn test_request(kind: Kind) -> Request {
+     Request {
+-        agent: Default::default(), post: None, kind, url: "https://verified.https.test/test".into(), referer: String::new(),
++        agent: Default::default(), origin_on_get: false, post: None, kind, url: "https://verified.https.test/test".into(), referer: String::new(),
+         cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+     }
+--- a/crates/manganese/src/network/cache.rs
++++ b/crates/manganese/src/network/cache.rs
+@@ -233,5 +233,5 @@
+
+     fn request() -> Request {
+-        Request { kind: Kind::Xhr, post: None, agent: Default::default(), url: "https://example.test/menu?q=1".into(),
++        Request { kind: Kind::Xhr, origin_on_get: false, post: None, agent: Default::default(), url: "https://example.test/menu?q=1".into(),
+             referer: "https://example.test/".into(), cookie: String::new(),
+             cache_load: CacheLoad::Normal, validators: Validators::default() }
+--- a/crates/manganese/src/network/wire.rs
++++ b/crates/manganese/src/network/wire.rs
+@@ -21,4 +21,5 @@
+ const VERSION: &[u8; 3] = b"MN\x0a";
+ const POST: u8 = REQUEST_TAG | 9;
++const ORIGIN_GET: u8 = REQUEST_TAG | 10;
+
+ #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+@@ -117,4 +118,8 @@
+     for (_, value) in request.validators.fields() { put(&mut data, value)?; }
+     for value in request.agent.overrides() { put(&mut data, value)?; }
++    if request.origin_on_get {
++        if request.kind != Kind::Xhr || request.post.is_some() || request.validators.present() { return Err(invalid()); }
++        return send(socket, turn, ORIGIN_GET, &data);
++    }
+     if let Some(post) = &request.post {
+         if request.kind != Kind::Xhr || request.validators.present() || post.body.len() > web_protocol::MAX_POST {
+@@ -159,5 +164,5 @@
+ fn parse_request(code: u8, data: &[u8]) -> io::Result<Request> {
+     let kind = match code ^ REQUEST_TAG {
+-        9 => Kind::Xhr,
++        9 | 10 => Kind::Xhr,
+         1 => Kind::Document,
+         2 => Kind::Script,
+@@ -193,5 +198,7 @@
+         return Err(invalid());
+     }
+-    Ok(Request { kind, url, referer, cookie, cache_load, validators, agent, post })
++    let origin_on_get = code == ORIGIN_GET;
++    if origin_on_get && validators.present() { return Err(invalid()); }
++    Ok(Request { kind, url, referer, cookie, cache_load, validators, agent, post, origin_on_get })
+ }
+
+@@ -327,4 +334,33 @@
+
+     #[test]
++    fn origin_get_uses_the_verified_same_origin_and_cannot_be_a_navigation() {
++        let (a, b) = sockets();
++        let mut outgoing = Request {
++            kind: Kind::Xhr, agent: Default::default(), cache_load: CacheLoad::Normal, validators: Validators::default(),
++            url: "http://localhost:8201/data".into(), referer: "http://localhost:8201/".into(), cookie: String::new(),
++            origin_on_get: true, post: None,
++        };
++        let receive_info = |request: &Request| {
++            start(&a, Turn::FIRST, request).unwrap();
++            let (turn, code, data) = receive(&b, REQUEST).unwrap();
++            assert_eq!((turn, code), (Turn::FIRST, ORIGIN_GET));
++            let decoded = parse_request(code, &data).unwrap();
++            let url = http1::request_url::RequestUrl::parse(&decoded.url).unwrap();
++            crate::network::transport::prepare(decoded, url)
++        };
++        let info = receive_info(&outgoing).unwrap();
++        assert_eq!(info.method, b"GET");
++        assert!(info.caller_headers.iter().any(|(k, v)| k == b"Origin" && v == b"http://localhost:8201"));
++        outgoing.referer = "http://localhost:8201/menu".into();
++        assert!(receive_info(&outgoing).is_err());
++        outgoing.referer = "http://localhost:8100/".into();
++        assert!(receive_info(&outgoing).is_err());
++        outgoing.referer = String::new();
++        assert!(receive_info(&outgoing).is_err());
++        outgoing.kind = Kind::Document;
++        assert!(start(&a, Turn::FIRST, &outgoing).is_err());
++    }
++
++    #[test]
+     fn post_transfers_bytes_with_a_fixed_media_type_and_cannot_be_a_navigation() {
+         let (a, b) = sockets();
+@@ -332,5 +368,5 @@
+             kind: Kind::Xhr, agent: Default::default(), cache_load: CacheLoad::Normal, validators: Validators::default(),
+             url: "http://localhost:8201/upload".into(), referer: "http://localhost:8201/menu".into(), cookie: String::new(),
+-            post: Some(crate::network::Post { content: web_protocol::PostType::Binary, body: vec![0, 1, 128, 255] }),
++            origin_on_get: false, post: Some(crate::network::Post { content: web_protocol::PostType::Binary, body: vec![0, 1, 128, 255] }),
+         };
+         start(&a, Turn::FIRST, &outgoing).unwrap();
+@@ -360,5 +396,5 @@
+         let (a, b) = sockets();
+         let mut outgoing = Request {
+-            kind: Kind::Xhr, post: None, agent: AgentHeaders::new("Example/1", "fr,en;q=0.9").unwrap(),
++            kind: Kind::Xhr, origin_on_get: false, post: None, agent: AgentHeaders::new("Example/1", "fr,en;q=0.9").unwrap(),
+             cache_load: CacheLoad::Normal, url: "https://example.test/stock".into(),
+             validators: Validators::default(),
+@@ -430,5 +466,5 @@
+         let date = b"Mon, 01 Jan 2024 12:30:00 GMT";
+         let mut outgoing = Request {
+-            kind: Kind::Document, post: None, agent: Default::default(), url: "https://test.invalid/".into(), referer: String::new(),
++            kind: Kind::Document, origin_on_get: false, post: None, agent: Default::default(), url: "https://test.invalid/".into(), referer: String::new(),
+             cookie: String::new(), cache_load: CacheLoad::ValidateCache,
+             validators: Validators::new(b"W/\"a,b\"", date).unwrap(),
+@@ -511,5 +547,5 @@
+         assert_eq!(turn.next(), None);
+         let request_data = Request {
+-            agent: Default::default(), kind: Kind::Xhr, post: None, url: "https://example.test/".into(), referer: String::new(), cookie: String::new(),
++            agent: Default::default(), kind: Kind::Xhr, origin_on_get: false, post: None, url: "https://example.test/".into(), referer: String::new(), cookie: String::new(),
+             cache_load: CacheLoad::Normal, validators: Default::default(),
+         };
+--- a/crates/manganese/src/network/h2.rs
++++ b/crates/manganese/src/network/h2.rs
+@@ -107,5 +107,5 @@
+             kind: Kind::Xhr, url: url.into(), referer: String::new(), cookie: String::new(),
+             agent: Default::default(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+-            post: Some(crate::network::Post { content: web_protocol::PostType::Binary, body: vec![1, 2, 3] }),
++            origin_on_get: false, post: Some(crate::network::Post { content: web_protocol::PostType::Binary, body: vec![1, 2, 3] }),
+         }, RequestUrl::parse(url).unwrap()).unwrap();
+         let (outgoing, priority) = request(&info, Kind::Xhr).unwrap();
+@@ -122,5 +122,5 @@
+         for agent in ["", "Custom/2"] {
+             let info = transport::prepare(Request {
+-                kind: Kind::Document, post: None, url: url.into(), referer: String::new(), cookie: String::new(),
++                kind: Kind::Document, origin_on_get: false, post: None, url: url.into(), referer: String::new(), cookie: String::new(),
+                 cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+                 agent: crate::network::AgentHeaders::new(agent, "fr,en;q=0.9").unwrap(),
+@@ -144,5 +144,5 @@
+         let url = "https://example.test:8443/p%20a?q=1#part";
+         let info = transport::prepare(Request {
+-            kind: Kind::Xhr, post: None, agent: Default::default(), url: url.into(), referer: "https://example.test:8443/document".into(),
++            kind: Kind::Xhr, origin_on_get: false, post: None, agent: Default::default(), url: url.into(), referer: "https://example.test:8443/document".into(),
+             cookie: "a=one; b=two".into(), cache_load: http1::request::CacheLoad::BypassCache, validators: Default::default(),
+         }, RequestUrl::parse(url).unwrap()).unwrap();

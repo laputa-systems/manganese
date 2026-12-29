@@ -12,6 +12,10 @@ use std::rc::Rc;
 use url_parser::Url;
 use web_protocol::{MAX_PRELOADS, MAX_SCRIPT, WorldSlot};
 
+#[path = "request-rules.rs"]
+mod rules;
+pub(crate) use rules::HeaderRule;
+
 pub(crate) struct Loaded {
     pub inventory: Vec<ExtensionInfo>,
     pub scripts: Vec<Injection>,
@@ -27,7 +31,11 @@ fn extension_id(identity: &[u8]) -> String {
 
 pub(crate) struct Injection {
     pub(crate) id: String,
+    pub(crate) withheld: Vec<String>,
     groups: Vec<ContentScript>,
+    external: Vec<Url>,
+    request_hosts: Vec<Url>,
+    rule: Option<HeaderRule>,
     runtime: Option<String>,
     package: Option<Rc<ExtensionPackage>>,
     route: Option<Route>,
@@ -144,6 +152,19 @@ impl Injection {
     }
 
     pub(crate) fn append(&self, url: &Url, batch: &mut Vec<(Option<WorldSlot>, String)>, mailbox: &mut Mailbox) {
+        if let Some(route) = &self.route
+            && self.external.iter().any(|p| p.scheme() == url.scheme() && p.host() == url.host())
+        {
+            mailbox.allow_external(&self.id, route);
+        }
+        if let Some(route) = &self.route
+            && self.request_hosts.iter().any(|p| p.scheme() == url.scheme() && p.host() == url.host())
+        {
+            mailbox.watch_requests(route);
+        }
+        if let Some(rule) = &self.rule {
+            mailbox.add_rule(rule.clone());
+        }
         let mut runtime = self.runtime.as_ref();
         for group in &self.groups {
             if !group.origins.iter().any(|p| p.scheme() == url.scheme() && p.host() == url.host()) {
@@ -173,11 +194,16 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid or unsupported unpacked MV3 extension")
 }
 
-fn read(dir: &File, path: &str, limit: usize) -> io::Result<String> {
+fn package_file(dir: &File, path: &str) -> io::Result<File> {
     if path.split('/').any(|part| matches!(part, "" | "." | "..")) { return Err(invalid()); }
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
     let file = File::from(openat2(dir, path, flags, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS)?);
     if !file.metadata()?.is_file() { return Err(invalid()); }
+    Ok(file)
+}
+
+fn read(dir: &File, path: &str, limit: usize) -> io::Result<String> {
+    let file = package_file(dir, path)?;
     let mut text = String::new();
     file.take(limit as u64 + 1).read_to_string(&mut text)?;
     if text.len() > limit { return Err(invalid()); }
@@ -212,6 +238,15 @@ fn strings(tokens: &mut Tokenizer<'_>) -> io::Result<Vec<String>> {
     tokens.next();
     if list.is_empty() { return Err(invalid()); }
     Ok(list)
+}
+
+fn external_matches(tokens: &mut Tokenizer<'_>) -> io::Result<Vec<Url>> {
+    begin(tokens, Token::MapStart)?;
+    if string(tokens)? != "matches" { return Err(invalid()); }
+    let matches = strings(tokens)?;
+    if tokens.token() != Token::Stop { return Err(invalid()); }
+    tokens.next();
+    matches.iter().map(|s| pattern(s)).collect()
 }
 
 fn pattern(value: &str) -> io::Result<Url> {
@@ -276,12 +311,59 @@ fn module_worker(tokens: &mut Tokenizer<'_>) -> io::Result<String> {
     Ok(path)
 }
 
-fn action_popup(tokens: &mut Tokenizer<'_>) -> io::Result<(String, Option<String>)> {
+fn icons(tokens: &mut Tokenizer<'_>, dir: &File) -> io::Result<()> {
+    begin(tokens, Token::MapStart)?;
+    let mut sizes = std::collections::HashSet::new();
+    while tokens.token() != Token::Stop {
+        let key = string(tokens)?;
+        let size = key.parse::<u32>().map_err(|_| invalid())?;
+        let path = string(tokens)?;
+        if !matches!(size, 16 | 32 | 48 | 128) || key != size.to_string() || !sizes.insert(size)
+            || !path.ends_with(".png") {
+            return Err(invalid());
+        }
+        let mut header = [0; 24];
+        package_file(dir, &path)?.read_exact(&mut header)?;
+        if &header[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+            || header[16..20] != size.to_be_bytes() || header[20..24] != size.to_be_bytes() {
+            return Err(invalid());
+        }
+    }
+    tokens.next();
+    if sizes.is_empty() { return Err(invalid()); }
+    Ok(())
+}
+
+fn extension_policy(tokens: &mut Tokenizer<'_>) -> io::Result<()> {
+    begin(tokens, Token::MapStart)?;
+    // The page process applies the stricter built-in policy to every package document.
+    if string(tokens)? != "extension_pages" || string(tokens)? != "script-src 'self'; object-src 'none'"
+        || tokens.token() != Token::Stop {
+        return Err(invalid());
+    }
+    tokens.next();
+    Ok(())
+}
+
+fn supported_major(value: &str) -> bool {
+    if value.contains('.') || !version(value) { return false; }
+    let product = devtools_endpoint::launch::identity().product;
+    let Some((_, release)) = product.split_once('/') else { return false; };
+    let Some((major, _)) = release.split_once('.') else { return false; };
+    matches!((value.parse::<u16>(), major.parse::<u16>()), (Ok(min), Ok(current)) if min <= current)
+}
+
+fn action_popup(tokens: &mut Tokenizer<'_>, dir: &File) -> io::Result<(String, Option<String>)> {
     begin(tokens, Token::MapStart)?;
     let mut title = None;
     let mut popup = None;
+    let mut icon = false;
     while tokens.token() != Token::Stop {
         match string(tokens)?.as_str() {
+            "default_icon" if !icon => {
+                icons(tokens, dir)?;
+                icon = true;
+            }
             "default_title" if title.is_none() => title = Some(string(tokens)?),
             "default_popup" if popup.is_none() => popup = Some(string(tokens)?),
             _ => return Err(invalid()),
@@ -344,6 +426,11 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let mut key = None;
         let mut options_page = None;
         let mut background = None;
+        let mut external = Vec::new();
+        let mut request_hosts = Vec::new();
+        let mut web_request = false;
+        let mut modify_headers = false;
+        let mut ruleset = None;
         let mut popup = None;
         let mut action_title = None;
         let mut storage = false;
@@ -351,8 +438,17 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let mut permissions = false;
         let mut scripting = false;
         let mut groups = Vec::new();
+        let mut metadata = std::collections::HashSet::new();
+        let mut withheld = Vec::new();
         while tokens.token() != Token::Stop {
-            match string(&mut tokens)?.as_str() {
+            let field = string(&mut tokens)?;
+            match field.as_str() {
+                "short_name" | "description" if metadata.insert(field.clone()) => { string(&mut tokens)?; }
+                "minimum_chrome_version" if metadata.insert(field.clone()) => {
+                    if !supported_major(&string(&mut tokens)?) { return Err(invalid()); }
+                }
+                "icons" if metadata.insert(field.clone()) => icons(&mut tokens, &dir)?,
+                "content_security_policy" if metadata.insert(field.clone()) => extension_policy(&mut tokens)?,
                 "manifest_version" if !mv3 && tokens.token() == Token::Int32(3) => {
                     tokens.next();
                     mv3 = true;
@@ -367,16 +463,25 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     permissions = true;
                     for permission in strings(&mut tokens)? {
                         match permission.as_str() {
+                            "declarativeNetRequestWithHostAccess" if !modify_headers => modify_headers = true,
+                            "webRequest" if !web_request => web_request = true,
                             "storage" if !storage => storage = true,
                             "activeTab" if !active_tab => active_tab = true,
                             "scripting" if !scripting => scripting = true,
+                            "downloads" | "offscreen" | "clipboardWrite" | "notifications" | "cookies"
+                                if !withheld.contains(&permission) => withheld.push(permission),
                             _ => return Err(invalid()),
                         }
                     }
                 }
+                "declarative_net_request" if ruleset.is_none() => ruleset = Some(rules::resource(&mut tokens)?),
+                "host_permissions" if request_hosts.is_empty() => {
+                    request_hosts = strings(&mut tokens)?.iter().map(|s| pattern(s)).collect::<io::Result<_>>()?;
+                }
+                "externally_connectable" if external.is_empty() => external = external_matches(&mut tokens)?,
                 "background" if background.is_none() => background = Some(module_worker(&mut tokens)?),
                 "action" if popup.is_none() => {
-                    let (path, title) = action_popup(&mut tokens)?;
+                    let (path, title) = action_popup(&mut tokens, &dir)?;
                     popup = Some(path);
                     action_title = title;
                 }
@@ -395,7 +500,13 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             }
         }
         let pages: Vec<_> = options_page.iter().chain(&popup).map(String::as_str).collect();
-        if !mv3 || (groups.is_empty() && pages.is_empty()) { return Err(invalid()); }
+        if !mv3 || (groups.is_empty() && pages.is_empty() && external.is_empty()) { return Err(invalid()); }
+        if (!external.is_empty() || web_request) && background.is_none() { return Err(invalid()); }
+        if (web_request || modify_headers) == request_hosts.is_empty() || modify_headers != ruleset.is_some() {
+            return Err(invalid());
+        }
+        let rule = ruleset.map(|path| HeaderRule::read(&dir, &path, &request_hosts)).transpose()?;
+        if !web_request { request_hosts.clear(); }
         if storage && (pages.is_empty() || !groups.is_empty()) { return Err(invalid()); }
         if active_tab && popup.is_none() { return Err(invalid()); }
         if scripting && (background.is_none() || pages.is_empty()) { return Err(invalid()); }
@@ -408,7 +519,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         };
         let isolated = groups.iter().any(|group| group.world.is_some());
         let route = if let Some(path) = background {
-            if !isolated && package.is_none() { return Err(invalid()); }
+            if !isolated && package.is_none() && external.is_empty() { return Err(invalid()); }
             let settings = package.as_ref().and_then(|package| package.storage.clone());
             let mut preload = runtime_script(&id, &text);
             preload.push_str(";\n");
@@ -420,6 +531,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                 (settings.is_some(), include_str!("extension-storage.js")),
                 (scripting, include_str!("extension-scripting.js")),
                 (popup.is_some(), include_str!("extension-badge.js")),
+                (web_request, include_str!("extension-request.js")),
             ] {
                 preload.push(',');
                 preload.push_str(if enabled { install } else { "undefined" });
@@ -467,7 +579,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             id: id.clone(), enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
-        scripts.push(Injection { id, groups, runtime, package, route, scripting });
+        scripts.push(Injection { id, withheld, groups, external, request_hosts, rule, runtime, package, route, scripting });
     }
     Ok(Loaded { inventory, scripts, workers })
 }
@@ -475,6 +587,20 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimum_major_and_policy_match_browser_capabilities() {
+        assert!(supported_major("120"));
+        assert!(supported_major("156"));
+        for input in ["0", "0120", "120.5", "157", "999999"] { assert!(!supported_major(input)); }
+        let policy = |input: &str| {
+            let data = to_cbor(input.as_bytes()).unwrap();
+            extension_policy(&mut Tokenizer::new(&data))
+        };
+        assert!(policy(r#"{"extension_pages":"script-src 'self'; object-src 'none'"}"#).is_ok());
+        assert!(policy(r#"{"extension_pages":"script-src 'self' 'unsafe-eval'"}"#).is_err());
+        assert!(policy(r#"{"extension_pages":"script-src 'self'; object-src 'none'","sandbox":"none"}"#).is_err());
+    }
 
     #[test]
     fn require_one_local_module_worker_entry() {
@@ -503,7 +629,7 @@ mod tests {
             world,
         };
         let injection = Injection {
-            id: "orders".into(),
+            id: "orders".into(), withheld: Vec::new(), external: Vec::new(), request_hosts: Vec::new(), rule: None,
             groups: vec![group(None, "ordinary"), group(world, "1"), group(world, "2")],
             runtime: Some("init".into()), package: None, route: None, scripting: false,
         };

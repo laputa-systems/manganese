@@ -1,0 +1,114 @@
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -193,6 +193,7 @@
+                 return Err(io::ErrorKind::InvalidData.into());
+             }
++            let observers = self.mailbox.observers(|| events.extension_sender(&self.frame, &self.document))?;
+             let transfer = crate::network::subresource(events.clone(), self.frame.clone(), self.loader.clone(),
+-                self.page.network_document().cloned(), method, reference);
++                self.page.network_document().cloned(), method, reference, observers);
+             self.pending.push(Pending { serial, transfer: Box::pin(transfer) });
+         }
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -211,4 +211,5 @@
+     };
+     if request.post.is_some() {
++        navigation.sent_headers(url, &parsed, document, site);
+         let (response, transfer) = connection.exchange(&parsed, &request, deadline, closed).await?;
+         return Ok((response, Source::Network(None, transfer)));
+@@ -218,4 +219,5 @@
+         cache::Lookup::Miss(write) => write,
+     };
++    navigation.sent_headers(url, &parsed, document, site);
+     let (mut response, transfer) = connection.exchange(&parsed, &request, deadline, closed).await?;
+     if response.head.response_code() == 304 && request.validators.present() {
+@@ -230,4 +232,5 @@
+                 let same_credentials = request.cookie == cookies;
+                 request.cookie = cookies;
++                navigation.sent_headers(url, &parsed, document, site);
+                 let (fresh, next) = connection.exchange(&parsed, &request, deadline, closed).await?;
+                 return Ok((fresh, Source::Network(same_credentials.then_some(write), next)));
+@@ -413,5 +416,5 @@
+ pub async fn subresource(
+     events: devtools_endpoint::endpoint::EventPublisher, frame: String, loader: String, base: Option<Document>,
+-    method: ResourceMethod, reference: String,
++    method: ResourceMethod, reference: String, observers: Option<dedicated::background::RequestObservers>,
+ ) -> io::Result<Load> {
+     let document = base.ok_or(io::ErrorKind::PermissionDenied)?;
+@@ -424,4 +427,5 @@
+     let mut observation = Navigation::live(&events, &frame, &loader, kind);
+     observation.post = post;
++    observation.observers = observers;
+     let deadline = Instant::now() + Duration::from_secs(15);
+     let fetch = Fetch { document: &document, policy: events.resource_cache_policy(&frame) };
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -28,4 +28,5 @@
+     initiator: Initiator<'a>,
+     pub(super) post: Option<super::Post>,
++    pub(super) observers: Option<super::dedicated::background::RequestObservers>,
+     kind: Kind,
+     request: String,
+@@ -58,4 +59,14 @@
+ }
+
++fn observed_headers(fields: &[(Vec<u8>, Vec<u8>)]) -> String {
++    fields.iter().filter_map(|(name, value)| {
++        let name = std::str::from_utf8(name).ok()?;
++        if !matches!(name, "Accept" | "Accept-Encoding" | "Content-Type" | "Origin" | "User-Agent"
++            | "Sec-Fetch-Site" | "Sec-Fetch-Mode" | "Sec-Fetch-Dest") { return None; }
++        let value = std::str::from_utf8(value).ok()?;
++        Some(format!(r#"{{"name":{},"value":{}}}"#, string(name), string(value)))
++    }).collect::<Vec<_>>().join(",")
++}
++
+ fn response_info(
+     url: &Url, head: &HttpResponseHeaders, mime: &[u8], size: usize, transfer: Option<super::connection::Transfer>,
+@@ -165,5 +176,5 @@
+         let request = if kind == Kind::Document { loader.to_owned() } else { RandomIds.target_id() };
+         let child_frame = (kind == Kind::ChildDocument).then(|| RandomIds.target_id());
+-        Self { events, frame, network_target: frame, loader, child_frame, initiator, kind, request, post: None, capture: None, redirect: None }
++        Self { events, frame, network_target: frame, loader, child_frame, initiator, kind, request, observers: None, post: None, capture: None, redirect: None }
+     }
+
+@@ -261,4 +272,20 @@
+     }
+
++    pub(super) fn sent_headers(&self, url: &Url, parsed: &RequestUrl, document: &super::Document, site: transport::FetchSite) {
++        let Some(observers) = &self.observers else { return };
++        if self.kind != Kind::Xhr || self.initiator != Initiator::Script || document.url.origin() != url.origin() { return; }
++        let mut fields = transport::headers(self.kind, parsed, &document.agent, site);
++        let method = if let Some(post) = &self.post {
++            if transport::post_headers(&mut fields, parsed, post).is_err() { return; }
++            "POST"
++        } else { "GET" };
++        let headers = observed_headers(&fields);
++        let Ok(time) = SystemTime::now().duration_since(UNIX_EPOCH) else { return };
++        observers.sent(format!(
++            r#"{{"requestId":{},"type":"xmlhttprequest","method":"{method}","url":{},"initiator":{},"frameId":0,"parentFrameId":-1,"timeStamp":{},"requestHeaders":[{headers}]}}"#,
++            string(&self.request), string(url.as_str()), string(&document.url.origin().ascii_serialization()), time.as_millis()
++        ));
++    }
++
+     pub(super) fn served_from_cache(&mut self) {
+         self.events.publish(&Session::Page(self.network_target.to_owned()), &format!(
+@@ -310,4 +337,18 @@
+ }
+
++#[test]
++fn extension_observers_receive_only_selected_request_fields() {
++    let fields = [("Cookie", "hidden"), ("Authorization", "hidden"), ("X-Other", "hidden"),
++        ("Origin", "http://shop.test"), ("Content-Type", "text/plain"), ("User-Agent", "\"tea\"")];
++    let input = fields.map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()));
++    let values = observed_headers(&input);
++    let sent: serde_json::Value = serde_json::from_str(&format!("[{values}]")).unwrap();
++    assert_eq!(sent, serde_json::json!([
++        {"name":"Origin", "value":"http://shop.test"},
++        {"name":"Content-Type", "value":"text/plain"},
++        {"name":"User-Agent", "value":"\"tea\""}
++    ]));
++}
++
+ #[test]
+ fn response_metadata_uses_the_negotiated_protocol_and_omits_cookies() {

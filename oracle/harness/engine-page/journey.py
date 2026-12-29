@@ -80,6 +80,9 @@ class Case(StrEnum):
     EXTENSION_SCRIPTING = 'extension-scripting'
     EXTENSION_SENDER = 'extension-sender'
     EXTENSION_BROADCAST = 'extension-broadcast'
+    EXTENSION_EXTERNAL = 'extension-external'
+    EXTENSION_RULES = 'extension-rules'
+    EXTENSION_HEADERS = 'extension-headers'
     EXTENSION_CALLBACK = 'extension-callback'
     EXTENSION_MANAGER = 'extension-manager'
     EXTENSION_LOOKUP = 'extension-lookup'
@@ -4299,6 +4302,9 @@ CONTROL_CASES = {
     Case.EXTENSION_SCRIPTING: lambda client: extension_scripting(client),
     Case.EXTENSION_SENDER: lambda client: extension_sender(client),
     Case.EXTENSION_BROADCAST: lambda client: extension_broadcast(client),
+    Case.EXTENSION_EXTERNAL: lambda client: extension_external(client),
+    Case.EXTENSION_RULES: lambda client: extension_rules(client),
+    Case.EXTENSION_HEADERS: lambda client: extension_headers(client),
     Case.EXTENSION_CALLBACK: lambda client: extension_callback(client),
     Case.EXTENSION_MANAGER: lambda client: extension_manager(client),
     Case.EXTENSION_LOOKUP: lambda client: extension_lookup(client),
@@ -4366,6 +4372,10 @@ A second Ctrl-C forces exit. Restart from the beginning.
                       help='direct Ladybird scripting control with a background page and host permission')
     mode.add_argument('--background-broadcast', action='store_true',
                       help='direct Ladybird control for delivery to a live package page with a background page')
+    mode.add_argument('--background-external', action='store_true',
+                      help='direct Ladybird control for external messages with a background page')
+    mode.add_argument('--background-headers', action='store_true',
+                      help='direct Ladybird control for sent headers with a background page')
     mode.add_argument('--background-callback', action='store_true',
                       help='direct Ladybird control for mixed promise and callback messaging with a background page')
     mode.add_argument('--background-manager', action='store_true',
@@ -4397,6 +4407,10 @@ A second Ctrl-C forces exit. Restart from the beginning.
         parser.error('--background-scripting requires --browser')
     if args.background_broadcast and args.hydrogen:
         parser.error('--background-broadcast requires --browser')
+    if args.background_external and args.hydrogen:
+        parser.error('--background-external requires --browser')
+    if args.background_headers and args.hydrogen:
+        parser.error('--background-headers requires --browser')
     if args.background_callback and args.hydrogen:
         parser.error('--background-callback requires --browser')
     if args.background_manager and args.hydrogen:
@@ -4437,6 +4451,12 @@ A second Ctrl-C forces exit. Restart from the beginning.
             return
         if args.background_broadcast:
             extension_broadcast(browser, service=False)
+            return
+        if args.background_external:
+            extension_external(browser, service=False)
+            return
+        if args.background_headers:
+            extension_headers(browser, service=False)
             return
         if args.background_callback:
             extension_callback(browser, service=False)
@@ -5435,6 +5455,193 @@ if (runtime.onMessage.hasListener(order)) document.title = 'Ready';
     print('worker reached its packaged page, handled a nested message and rejected after close', flush=True)
 
 
+def extension_external(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'background': {'type': 'module', **entry},
+        'externally_connectable': {'matches': ['http://127.0.0.1/*']},
+    }
+    worker = """
+chrome.runtime.onMessage.addListener((_, sender, reply) => reply('internal'));
+chrome.runtime.onMessageExternal.addListener((order, sender, reply) => {
+    setTimeout(() => reply([order.drink, sender.url, sender.origin, sender.frameId,
+        sender.id ?? null, sender.tab?.id, sender.tab?.url ?? null]), 10);
+    return true;
+});
+"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'orders.js').write_text(worker)
+        package = extension_path_id(root)
+        menu = f"""<!doctype html><link rel="icon" href="data:,"><title>Orders</title>
+<script>
+document.addEventListener('order', async () => {{
+    const node = document.documentElement;
+    const runtime = globalThis.chrome?.runtime;
+    if (!runtime?.sendMessage) {{ node.dataset.reply = '"absent"'; return; }}
+    try {{
+        const order = {{drink: 'tea π', url: 'http://unrelated.invalid/', tabId: -1}};
+        const [first, second, wrong] = await Promise.all([
+            runtime.sendMessage('{package}', order),
+            new Promise(resolve => runtime.sendMessage('{package}', {{drink: 'coffee'}}, resolve)),
+            runtime.sendMessage('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', order).then(() => 'accepted', e => e.message)
+        ]);
+        node.dataset.reply = JSON.stringify([runtime.id ?? null, first, second, wrong]);
+    }} catch (e) {{ node.dataset.reply = JSON.stringify(String(e)); }}
+}});
+</script>""".encode()
+        with application('', assets={'/menu': ('text/html', menu)}) as (url, _, _, _), unpacked(browser, root) as client:
+            tabs = set()
+            with capture.visit(client, url) as first, capture.visit(client, url) as second:
+                for page in (first, second):
+                    value = tab_request(client, page)
+                    if not isinstance(value, list) or len(value) != 4 or not isinstance(value[1], list):
+                        raise ValueError(f'missing external reply: {value}')
+                    tab = value[1][5]
+                    sender = [url, url.removesuffix('/menu'), 0, None, tab, url]
+                    if type(tab) is not int or tab <= 0 or value != [
+                        None, ['tea π', *sender], ['coffee', *sender], 'Could not establish connection. Receiving end does not exist.',
+                    ]:
+                        raise ValueError(f'wrong external sender: {value}')
+                    tabs.add(tab)
+                if len(tabs) != 2:
+                    raise ValueError(f'expected separate senders: {tabs}')
+            with capture.visit(client, url.replace('127.0.0.1', 'localhost')) as other:
+                if tab_request(client, other) != 'absent':
+                    raise ValueError('runtime visible to unmatched origin')
+
+
+def extension_rules(browser: Path | capture.Cdp) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1', 'options_page': 'options.html',
+        'permissions': ['declarativeNetRequestWithHostAccess'], 'host_permissions': ['http://127.0.0.1/*'],
+        'declarative_net_request': {'rule_resources': [{'id': 'orders', 'enabled': True, 'path': 'rules/order.json'}]},
+    }
+    observed: SimpleQueue[tuple[str, dict[str, str]]] = SimpleQueue()
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
+    with application('', assets={'/menu': ('text/html', menu)}, observed=observed) as (url, _, release, _), tempfile.TemporaryDirectory() as directory:
+        release.set()
+        origin = url.removesuffix('/menu')
+        rule = {
+            'id': 1, 'priority': 1,
+            'action': {'type': 'modifyHeaders', 'requestHeaders': [
+                {'header': name, 'operation': 'set', 'value': value}
+                for name, value in [('Origin', origin), ('Referer', origin + '/')]
+            ]},
+            'condition': {'urlFilter': '||' + origin.removeprefix('http://') + '/api/Items/', 'resourceTypes': ['xmlhttprequest']},
+        }
+        root = Path(directory).resolve()
+        (root / 'rules').mkdir()
+        (root / 'rules' / 'order.json').write_text(json.dumps([rule]))
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'options.html').write_text('<!doctype html><title>Options</title>')
+
+        def receipts(address: str) -> dict[str, tuple[str | None, str | None]]:
+            with capture.visit(client, address) as page:
+                text(client, page, """globalThis.done = '';
+                Promise.all(['/api/items/tea', '/api/availability/tea'].map(async path => (await fetch(path)).ok))
+                    .then(results => done = results.join()); ''""")
+                deadline = time.monotonic() + 5
+                while text(client, page, 'globalThis.done') != 'true,true':
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('missing rule fixture response')
+                    time.sleep(.025)
+            headers = {}
+            while not observed.empty():
+                path, fields = observed.get_nowait()
+                if path.startswith('/api/'):
+                    headers[path] = (fields.get('origin'), fields.get('referer'))
+            return headers
+
+        with unpacked(browser, root) as client:
+            sent = receipts(url)
+            if sent != {'/api/items/tea': (origin, origin + '/'), '/api/availability/tea': (None, url)}:
+                raise ValueError(f'wrong rule scope: {sent}')
+            other = url.replace('127.0.0.1', 'localhost')
+            sent = receipts(other)
+            if sent != {'/api/items/tea': (None, other), '/api/availability/tea': (None, other)}:
+                raise ValueError(f'rule reached a different site: {sent}')
+
+
+def extension_headers(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'background': {'type': 'module', **entry},
+        'permissions': ['webRequest'], 'host_permissions': ['http://127.0.0.1/*'],
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    worker = """
+const calls = [];
+const sent = chrome.webRequest.onSendHeaders;
+function observe(details) {
+    const value = name => details.requestHeaders.find(h => h.name.toLowerCase() === name)?.value;
+    calls.push([details.url, details.initiator, details.method, details.type, details.frameId, details.tabId,
+        details.requestId, value('content-type'), value('origin')]);
+}
+const filter = {urls: ['http://127.0.0.1/order*', 'http://localhost/order*'], types: ['xmlhttprequest', 'other']};
+sent.addListener(observe, filter, ['requestHeaders', 'extraHeaders']);
+chrome.runtime.onMessage.addListener((command, sender, respond) => {
+    if (command === 'stop') sent.removeListener(observe);
+    respond([sender.tab.id, calls, sent.hasListener(observe)]);
+});
+"""
+    content = """
+document.addEventListener('order', async () => {
+    const node = document.documentElement;
+    try { node.dataset.reply = JSON.stringify(await chrome.runtime.sendMessage(node.dataset.request)); }
+    catch (error) { node.dataset.reply = JSON.stringify(String(error)); }
+});
+"""
+
+    def submit(page: str, path: str) -> None:
+        text(client, page, f"""globalThis.result = '';
+            fetch({json.dumps(path)}, {{method: 'POST', body: 'tea'}}).then(response => {{
+                result = response.ok ? 'done' : 'failed';
+            }}); ''""")
+        deadline = time.monotonic() + 5
+        while text(client, page, "globalThis.result") != 'done':
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'missing response for {path}')
+            time.sleep(.025)
+
+    posts: SimpleQueue[tuple[str, dict[str, str], bytes]] = SimpleQueue()
+    menu = b'<!doctype html><link rel="icon" href="data:,"><title>Orders</title>'
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}, posts=posts) as (url, _, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'orders.js').write_text(worker)
+        (root / 'load.js').write_text(content)
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            tab, calls, listening = tab_request(client, page)
+            if calls or not listening:
+                raise ValueError('expected one idle listener')
+            with capture.visit(client, url.replace('127.0.0.1', 'localhost')) as other:
+                submit(other, '/order')
+            submit(page, '/empty')
+            submit(page, '/order')
+            submit(page, '/order')
+            result = tab_request(client, page, 'stop')
+            origin = url.removesuffix('/menu')
+            if result[0] != tab or result[2] or len(result[1]) != 2:
+                raise ValueError(f'wrong webRequest filter result: {result}')
+            ids = set()
+            for call in result[1]:
+                if call != [origin + '/order', origin, 'POST', 'xmlhttprequest', 0, tab, call[6],
+                            'text/plain;charset=UTF-8', origin] or not isinstance(call[6], str) or not call[6]:
+                    raise ValueError(f'wrong sent headers: {call}')
+                ids.add(call[6])
+            submit(page, '/order')
+            if len(ids) != 2 or tab_request(client, page) != result:
+                raise ValueError('request ID reuse or delivery after removal')
+            for path in ['/order', '/empty', '/order', '/order', '/order']:
+                observed, fields, body = posts.get_nowait()
+                if observed != path or body != b'tea' or fields['content-type'] != 'text/plain;charset=UTF-8':
+                    raise ValueError(f'wrong server receipt for {path}')
+
+
 def extension_callback(browser: Path | capture.Cdp, *, service: bool = True) -> None:
     entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
     manifest = {
@@ -6179,6 +6386,11 @@ def extension_budget(browser: Path) -> None:
         reject('duplicate root', valid, f'{first},{first}')
         reject('duplicate manifest key', '{"name":"Other",' + valid[1:])
         reject('permission', json.dumps({**manifest, 'permissions': ['tabs']}))
+        reject('future minimum', json.dumps({**manifest, 'minimum_chrome_version': '157'}))
+        reject('duplicate permission', json.dumps({**manifest, 'permissions': ['notifications', 'notifications']}))
+        reject('weaker policy', json.dumps({**manifest, 'content_security_policy': {'extension_pages': "script-src 'self' 'unsafe-eval'"}}))
+        reject('icon path', json.dumps({**manifest, 'icons': {'16': '../16.png'}}))
+        reject('non-image icon', json.dumps({**manifest, 'icons': {'16': 'start.js'}}))
         reject('manifest size', valid.ljust(65537))
         for key in ('', '***', 'AB==', 42, None):
             reject('invalid public key', json.dumps({**manifest, 'key': key}))
@@ -6199,6 +6411,28 @@ def extension_budget(browser: Path) -> None:
         (first / 'link.js').unlink()
         for name in ('/prefs.html', 'prefs.html?query', 'start.js'):
             reject('invalid options page', json.dumps({**manifest, 'options_page': name}))
+        withheld = ['downloads', 'offscreen', 'clipboardWrite', 'notifications', 'cookies']
+        config.write_text(json.dumps({**json.loads(options), 'permissions': withheld}))
+        command = [browser, '--headless', '--remote-debugging-port=0', f'--load-extension={first}', 'about:blank']
+        with browser_process(command) as (process, fd):
+            client = capture.Cdp(local.endpoint(process, fd))
+            try:
+                identifier = extension_path_id(first)
+                with capture.visit(client, f'chrome-extension://{identifier}/prefs.html') as page:
+                    declared = text(client, page, 'chrome.runtime.getManifest().permissions.join(",")')
+                    if declared != ','.join(withheld):
+                        raise ValueError(f'changed requested permissions: {declared!r}')
+                    missing = text(client, page, '[chrome.downloads, chrome.offscreen, chrome.notifications, chrome.cookies].every(x=>x===undefined).toString()')
+                    if missing != 'true':
+                        raise ValueError('unexpected extension capability')
+                notice = f'manganese: {identifier} withheld permissions: {", ".join(withheld)}'
+                if notice.encode() not in os.pread(fd, 16384, 0).splitlines():
+                    raise ValueError('missing withheld permissions notice')
+                client.send('Browser.close')
+                if process.wait(timeout=10):
+                    raise ValueError('withheld permissions shutdown failed')
+            finally:
+                client.close()
         (first / 'prefs.html').write_bytes(b' ' * 1048577)
         reject('options size', options)
         source.write_bytes(b' ' * 524289)
@@ -6368,6 +6602,15 @@ def run(browser: Path, case: Case) -> None:
         return
     if case is Case.EXTENSION_BROADCAST:
         extension_broadcast(browser)
+        return
+    if case is Case.EXTENSION_EXTERNAL:
+        extension_external(browser)
+        return
+    if case is Case.EXTENSION_RULES:
+        extension_rules(browser)
+        return
+    if case is Case.EXTENSION_HEADERS:
+        extension_headers(browser)
         return
     if case is Case.EXTENSION_CALLBACK:
         extension_callback(browser)

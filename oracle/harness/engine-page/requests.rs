@@ -162,6 +162,16 @@ impl Host {
                 last = id;
                 continue;
             }
+            #[cfg(feature = "embedded")]
+            if let ToPage::EnableExternal { .. } = request {
+                if child || self.external_messages || !self.preloads.is_empty() {
+                    return reject(socket, id, Failure::Unsupported);
+                }
+                self.external_messages = true;
+                packet::reply(socket, &FromPage::Prepared { id }, None)?;
+                last = id;
+                continue;
+            }
             let world = match request {
                 ToPage::Preload { .. } => None,
                 ToPage::PreloadWorld { slot, .. } => Some(slot),
@@ -178,10 +188,15 @@ impl Host {
 
     pub(super) fn open(&mut self, html: &[u8]) {
         let scripts = std::mem::take(&mut self.preloads);
-        let spans: Vec<_> = scripts.iter().map(|(world, source)| Preload {
+        let mut spans = Vec::new();
+        if self.external_messages {
+            // LB_EXTERNAL_WORLD is reserved for this built-in installer.
+            spans.push(Preload { source: span(concat!("(", include_str!("extension-send.js"), ")()")), world: u8::MAX });
+        }
+        spans.extend(scripts.iter().map(|(world, source)| Preload {
             source: span(source),
             world: world.map_or(0, WorldSlot::get),
-        }).collect();
+        }));
         // SAFETY: the sealed HTML, scripts and span array remain readable for this one
         // synchronous open. The facade copies sources and Drop releases the live page.
         self.page = unsafe { lb_open_with_scripts(html.as_ptr(), html.len(), spans.as_ptr(), spans.len()) };

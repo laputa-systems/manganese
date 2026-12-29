@@ -5,7 +5,6 @@ from functools import partial
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import time
@@ -14,7 +13,7 @@ from journey import (
     SUITE_KEY, application, capture, connected, desktop_session, expect_paths, extension_target, open_popup,
     peer_key, prepare_loopback, presented_png, renderer_pool, screenshot_png, text,
 )
-from settings import ASSETS, IDENTITY, POPUP, press
+from settings import ASSETS, IDENTITY, POPUP, install_full, press
 
 DASHBOARD = {
     'features/chatgpt/dashboard.css': '9269039b50dd060111339915bf7d831d02488884b8a3097e12d6bd4a5483eb4c',
@@ -65,7 +64,7 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
 
 def package(suite: Path, root: Path, full: bool, organizer: bool) -> None:
     if full:
-        shutil.copytree(suite, root, ignore=shutil.ignore_patterns('_metadata'))
+        install_full(suite, root)
     assets = ASSETS | POPUP | INJECT
     if organizer:
         assets.update(DASHBOARD)

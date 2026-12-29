@@ -3,11 +3,13 @@
     const {parse, stringify} = JSON;
     const pending = new Map();
     let serial = 0;
-    const ports = createPorts(post, slot);
+    const external = !createPorts;
+    const ports = createPorts?.(post, slot);
+    if (external) (globalThis.chrome ??= {}).runtime = {};
     const messages = new Set();
     const packageId = chrome.runtime.id;
     if (slot === 0 && installPage) chrome.runtime.onMessage = ports.event(messages);
-    chrome.runtime.connect = function (info = {}) {
+    if (!external) chrome.runtime.connect = function (info = {}) {
         if (arguments.length > 1 || !info || typeof info !== 'object' || Array.isArray(info)
             || Object.keys(info).some(key => key !== 'name') || (info.name !== undefined && typeof info.name !== 'string')
             || ports.full() || serial >= 0xffffffff)
@@ -29,15 +31,19 @@
             enqueue(() => { if (lastError === error) lastError = undefined; });
         }
     }
-    chrome.runtime.sendMessage = function (message, callback) {
-        if (arguments.length !== 1 && (arguments.length !== 2 || typeof callback !== 'function'))
-            throw new TypeError('Expected an internal message and optional callback');
+    chrome.runtime.sendMessage = function (...args) {
+        const destination = external ? args.shift() : '';
+        if (external && (typeof destination !== 'string' || !/^[a-p]{32}$/.test(destination)))
+            throw new TypeError('Expected an extension ID');
+        const [message, callback] = args;
+        if (args.length !== 1 && (args.length !== 2 || typeof callback !== 'function'))
+            throw new TypeError('Expected a message and optional callback');
         const reply = new Promise((resolve, reject) => {
             const json = stringify(message);
             if (!json || serial >= 0xffffffff || pending.size >= 16)
                 throw new TypeError('Invalid or over-budget extension message');
             const id = ++serial;
-            post(slot, id, json);
+            post(slot, id, destination + json);
             pending.set(id, {resolve, reject});
         });
         if (callback === undefined) return reply;
@@ -60,7 +66,8 @@
         pending.delete(id);
         if (operation === 'unanswered') return result.resolve(undefined);
         if (!json) {
-            result.reject(new Error('The message port closed before a response was received.'));
+            result.reject(new Error(external ? 'Could not establish connection. Receiving end does not exist.' :
+                'The message port closed before a response was received.'));
             return;
         }
         try { result.resolve(parse(json)); }

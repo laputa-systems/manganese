@@ -58,7 +58,7 @@ async fn launch(
     }
     let selected = events.selected_user_agent(&frame, None);
     let identity = PageIdentity::resolve(selected.as_deref()).map_err(io::Error::other)?.navigator;
-    let response = subresource(events.clone(), frame.clone(), loader, Some(document.clone()), super::ResourceMethod::Get(RequestKind::Script), reference).await?;
+    let response = subresource(events.clone(), frame.clone(), loader, Some(document.clone()), super::ResourceMethod::Get(RequestKind::Script), reference, None).await?;
     if response.url != url || !(200..300).contains(&response.status) { return Err(invalid()); }
     let module = kind.is_module();
     let (role, target, registration) = match &kind {

@@ -87,6 +87,7 @@ pub(super) struct Host {
     tree: tree::Tree,
     #[cfg(feature = "requests")]
     preloads: Vec<(Option<web_protocol::WorldSlot>, String)>,
+    external_messages: bool,
 }
 
 impl Drop for Host {
@@ -169,6 +170,7 @@ impl Host {
             tree: tree::Tree::default(),
             #[cfg(feature = "requests")]
             preloads: Vec::new(),
+            external_messages: false,
         })
     }
 

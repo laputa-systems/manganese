@@ -1,0 +1,50 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -31,4 +31,5 @@
+     pub(crate) document: Document,
+     pub referrer: Option<String>,
++    pub external_messages: bool,
+ }
+
+@@ -221,5 +222,5 @@
+             locks: crate::web_locks::Client::new(owner.storage.borrow().locks.clone()),
+             browser: owner.browser.clone(), storage: owner.storage.clone(), events: owner.events.clone(),
+-            session: owner.session.clone(),
++            session: owner.session.clone(), external_messages: false,
+             tab: owner.tab.clone(), loading: None, document: Document::Local,
+             referrer: Some(format!("{}/", parent.origin().ascii_serialization())),
+@@ -253,4 +254,7 @@
+         };
+         if let Some(settings) = settings { process.emulate(settings)?; }
++        if process.target.as_ref().is_some_and(|t| t.external_messages) {
++            process.call(ToPage::EnableExternal { id: process.next }, None)?;
++        }
+         let mut remaining = web_protocol::MAX_SCRIPT;
+         for (world, script) in scripts {
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -155,5 +155,10 @@
+                 PageRequest::Extension(message) => {
+                     let tab = events.extension_sender(&self.frame, &self.document)?;
+-                    self.mailbox.submit(message, tab)?;
++                    if message.slot.is_none() && self.mailbox.externally_connectable() {
++                        let tab = tab.ok_or(io::ErrorKind::PermissionDenied)?;
++                        self.mailbox.from_website(message, tab, self.document.url())?;
++                    } else {
++                        self.mailbox.submit(message, tab)?;
++                    }
+                     continue;
+                 }
+@@ -401,5 +406,5 @@
+         };
+         let mut target = crate::browser::Target {
+-            session: session.clone(),
++            session: session.clone(), external_messages: false,
+             locks: crate::web_locks::Client::new(self.storage.borrow().locks.clone()),
+             tab: command.target_lifetime(), browser: self.requests.clone(), loading: Some(loading), referrer: None,
+@@ -447,4 +452,5 @@
+             let path = load.url.path().to_owned();
+             target.document = crate::browser::Document::Network(document);
++            target.external_messages = mailbox.externally_connectable();
+             (url, path, load.body, load.chain)
+         } else if source.is_none() && requested.starts_with("chrome-extension://") {

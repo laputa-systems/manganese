@@ -32,6 +32,17 @@ POPUP = {
 IDENTITY = 'iollcidiekkhoepdpmghaihbjccfkhla'
 
 
+def install_full(suite: Path, root: Path) -> None:
+    shutil.copytree(suite, root, ignore=shutil.ignore_patterns('_metadata'))
+    for path, digest in {
+        'manifest.json': '38f0d3e22db1929c859e58f2b27c36dd8793946982f5bec8aa2584838c7e7acd',
+        'service-worker.js': '9a7b50b9645d2175ac0a2042d0f2067498f79b59a3aaa13918ceaacce8f1ffa9',
+        'rules/youtube-headers.json': '0b036680c3deceb80f9fc7231920c46b0f131fce8208fac987e20b03fe58b0f0',
+    }.items():
+        if hashlib.sha256((root / path).read_bytes()).hexdigest() != digest:
+            raise ValueError(f'expected full suite {path} at extensions 7e3cbdc')
+
+
 def press(client: capture.Cdp, page: str, selector: str, desktop: tuple[Path, Path] | None) -> None:
     point = text(client, page, f"""(() => {{
         const el = document.querySelector('[data-{selector}]');
@@ -162,7 +173,7 @@ def main() -> None:
         suite = args.suite.resolve(strict=True)
         root = Path(directory).resolve() / 'extension-files'
         if args.full:
-            shutil.copytree(suite, root, ignore=shutil.ignore_patterns('_metadata'))
+            install_full(suite, root)
         assets = ASSETS | POPUP if args.via_popup else ASSETS
         for name, digest in assets.items():
             content = (suite / name).read_bytes()

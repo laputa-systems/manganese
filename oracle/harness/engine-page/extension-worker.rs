@@ -14,7 +14,7 @@ use smol::channel::{self, Receiver, Sender};
 use smol::stream::Stream;
 use smol::future::or;
 use smol::{Async, Timer};
-use web_protocol::{ExtensionAction, ExtensionMessage, ExtensionPayload as Payload, ExtensionScript, FromPage, ServiceState, TabEvent, ToPage, WorkerAction, WorkerEvent, WorldSlot};
+use web_protocol::{ExtensionAction, ExtensionMessage, ExtensionPayload as Payload, ExtensionScript, FromPage, ServiceState, TabEvent, ToPage, WebsiteSender, WorkerAction, WorkerEvent, WorldSlot};
 
 use crate::child::{Role, Worker};
 use crate::identity::PageIdentity;
@@ -26,8 +26,14 @@ use super::{MAX_QUEUED, Turn, invalid};
 const IDLE: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Eq, PartialEq)]
+enum Caller {
+    Extension(Option<NonZeroU32>),
+    Website(WebsiteSender),
+}
+
 struct Call {
-    tab: Option<NonZeroU32>,
+    caller: Caller,
     json: String,
     reply: Sender<Payload>,
 }
@@ -37,6 +43,7 @@ enum Delivery {
     Port { port: Sender<String>, data: Option<String> },
     Answer { serial: NonZeroU32, json: String },
     Message(Call),
+    SentHeaders { tab: NonZeroU32, details: String },
     Tab { tab: NonZeroU32, window: NonZeroU32, event: TabEvent },
     Reset,
 }
@@ -150,17 +157,88 @@ impl Document {
 pub(crate) struct Mailbox {
     document: Option<Document>,
     routes: Vec<(Option<WorldSlot>, Route, u32)>,
+    external: Vec<(String, Route)>,
+    last_external: u32,
+    observers: Vec<Route>,
+    rules: Vec<crate::extensions::HeaderRule>,
     ports: Vec<Port>,
     replies: Vec<Pin<Box<dyn Future<Output = ExtensionMessage>>>>,
 }
 
+fn request(
+    route: Option<&Route>, caller: Caller, slot: Option<WorldSlot>, serial: NonZeroU32, json: String,
+) -> impl Future<Output = ExtensionMessage> + use<> {
+    let (reply, result) = channel::bounded(1);
+    if let Some(route) = route {
+        // Both an absent destination and a full queue close only this response channel.
+        let _ = route.0.try_send(Delivery::Message(Call { caller, json, reply }));
+    }
+    async move {
+        let payload = result.recv().await.unwrap_or_else(|_| Payload::Message(String::new()));
+        ExtensionMessage { slot, serial, payload }
+    }
+}
+
+pub(crate) struct RequestObservers {
+    tab: NonZeroU32,
+    routes: Vec<Route>,
+    pub(crate) rules: Vec<crate::extensions::HeaderRule>,
+}
+
+impl RequestObservers {
+    pub(crate) fn sent(&self, details: String) {
+        if details.len() > web_protocol::MAX_WORKER_MESSAGE { return; }
+        for route in &self.routes {
+            // Request observation is passive. A busy listener cannot stall the network.
+            let _ = route.0.try_send(Delivery::SentHeaders { tab: self.tab, details: details.clone() });
+        }
+    }
+}
+
 impl Mailbox {
+    pub(crate) fn add_rule(&mut self, rule: crate::extensions::HeaderRule) {
+        self.rules.push(rule);
+    }
+
+    pub(crate) fn watch_requests(&mut self, route: &Route) {
+        self.observers.push(route.clone());
+    }
+
+    pub(crate) fn observers(&self, tab: impl FnOnce() -> io::Result<Option<NonZeroU32>>) -> io::Result<Option<RequestObservers>> {
+        if self.observers.is_empty() && self.rules.is_empty() { return Ok(None); }
+        Ok(tab()?.map(|tab| RequestObservers { tab, routes: self.observers.clone(), rules: self.rules.clone() }))
+    }
+
     pub(crate) fn bind(&mut self, slot: Option<WorldSlot>, route: &Route) {
         self.routes.push((slot, route.clone(), 0));
     }
 
     pub(crate) fn world(&self, route: &Route) -> Option<WorldSlot> {
         self.routes.iter().find(|(_, owner, _)| owner.0.same_channel(&route.0)).and_then(|entry| entry.0)
+    }
+
+    pub(crate) fn allow_external(&mut self, package: &str, route: &Route) {
+        self.external.push((package.to_owned(), route.clone()));
+    }
+
+    pub(crate) fn externally_connectable(&self) -> bool {
+        !self.external.is_empty()
+    }
+
+    pub(crate) fn from_website(&mut self, message: ExtensionMessage, tab: NonZeroU32, url: &str) -> io::Result<()> {
+        let ExtensionMessage { slot: None, serial, payload: Payload::Message(text) } = message else { return Err(invalid()) };
+        if !self.externally_connectable() || url.len() > web_protocol::MAX_EXTENSION_URL
+            || self.replies.len() >= MAX_QUEUED || serial.get() <= self.last_external
+        {
+            return Err(invalid());
+        }
+        let (id, json) = text.split_at_checked(32).ok_or_else(invalid)?;
+        if json.is_empty() || !id.bytes().all(|b| (b'a'..=b'p').contains(&b)) { return Err(invalid()); }
+        self.last_external = serial.get();
+        let route = self.external.iter().find(|(package, _)| package == id).map(|(_, route)| route);
+        let caller = Caller::Website(WebsiteSender { tab, url: url.to_owned() });
+        self.replies.push(Box::pin(request(route, caller, None, serial, json.to_owned())));
+        Ok(())
     }
 
     pub(crate) fn submit(&mut self, message: ExtensionMessage, tab: Option<NonZeroU32>) -> io::Result<()> {
@@ -177,13 +255,7 @@ impl Mailbox {
                     return Err(invalid());
                 }
                 *last = serial.get();
-                let (reply, result) = channel::bounded(1);
-                // A full queue closes just this response channel.
-                let _ = route.0.try_send(Delivery::Message(Call { tab, json, reply }));
-                self.replies.push(Box::pin(async move {
-                    let payload = result.recv().await.unwrap_or_else(|_| Payload::Message(String::new()));
-                    ExtensionMessage { slot, serial, payload }
-                }));
+                self.replies.push(Box::pin(request(Some(route), Caller::Extension(tab), slot, serial, json)));
             }
             Payload::Connect(name) => {
                 if self.ports.len() >= MAX_QUEUED || serial.get() <= *last { return Err(invalid()); }
@@ -462,7 +534,13 @@ impl<'a> Agent<'a> {
             Delivery::Message(call) => {
                 let serial = self.serial()?;
                 let timeout = Instant::now() + TIMEOUT;
-                self.dispatch(serial, call.tab, Payload::Message(call.json)).await?;
+                match call.caller {
+                    Caller::Extension(tab) => self.dispatch(serial, tab, Payload::Message(call.json)).await?,
+                    Caller::Website(sender) => {
+                        let command = ToPage::DispatchExternal { id: self.next, serial, sender, json: call.json };
+                        if !matches!(self.turn(command, None).await?, FromPage::Completed { .. }) { return Err(invalid()); }
+                    }
+                }
                 self.pending.push((serial, timeout, call.reply));
                 if self.pending.len() == 1 { self.deadline = timeout; }
             }
@@ -480,6 +558,10 @@ impl<'a> Agent<'a> {
             }
             Delivery::Answer { serial, json } => {
                 self.turn(ToPage::ExtensionResult { id: self.next, serial, json }, None).await?;
+            }
+            Delivery::SentHeaders { tab, details } => {
+                let reply = self.turn(ToPage::SentHeaders { id: self.next, tab, details }, None).await?;
+                if !matches!(reply, FromPage::Completed { .. }) { return Err(invalid()); }
             }
             Delivery::Tab { tab, window, event } => {
                 let reply = self.turn(ToPage::ExtensionTab { id: self.next, tab, window, event }, None).await?;
@@ -527,6 +609,36 @@ mod tests {
     }
 
     #[test]
+    fn only_the_matching_worker_receives_the_website_sender_and_message() {
+        let (tx, rx) = channel::bounded(1);
+        let package = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let url = "https://shop.example/menu";
+        let message = |id: &str, serial| ExtensionMessage {
+            slot: None, serial: NonZeroU32::new(serial).unwrap(), payload: Payload::Message(format!("{id}21")),
+        };
+        let mut mailbox = Mailbox::default();
+        let tab = NonZeroU32::new(7).unwrap();
+        assert!(mailbox.from_website(message(package, 1), tab, url).is_err());
+        mailbox.allow_external(package, &Route(tx));
+        assert!(mailbox.from_website(order(None, 1), tab, url).is_err());
+        assert!(mailbox.from_website(message(package, 1), tab, &"a".repeat(web_protocol::MAX_EXTENSION_URL + 1)).is_err());
+        assert!(mailbox.from_website(ExtensionMessage { payload: Payload::Connect(package.into()), ..order(None, 1) }, tab, url).is_err());
+        assert!(mailbox.from_website(ExtensionMessage { slot: Some(WorldSlot::new(1).unwrap()), ..message(package, 1) }, tab, url).is_err());
+        mailbox.from_website(message(other, 1), tab, url).unwrap();
+        let reply = smol::block_on(std::future::poll_fn(|cx| mailbox.poll(cx)));
+        assert_eq!(reply.payload, Payload::Message(String::new()));
+        assert!(rx.try_recv().is_err());
+        mailbox.from_website(message(package, 2), tab, url).unwrap();
+        assert!(mailbox.from_website(message(package, 2), tab, url).is_err());
+        let Delivery::Message(call) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(call.caller, Caller::Website(WebsiteSender { tab, url: url.to_owned() }));
+        assert_eq!(call.json, "21");
+        drop(mailbox);
+        assert!(call.reply.try_send(Payload::Message("42".into())).is_err());
+    }
+
+    #[test]
     fn reply_channels_are_private_to_the_injected_document_and_slot() {
         let (tx, rx) = channel::bounded(3);
         let route = Route(tx);
@@ -544,9 +656,9 @@ mod tests {
         let Delivery::Message(stale) = rx.try_recv().unwrap() else { panic!() };
         let Delivery::Message(first) = rx.try_recv().unwrap() else { panic!() };
         let Delivery::Message(second) = rx.try_recv().unwrap() else { panic!() };
-        assert_eq!(stale.tab, NonZeroU32::new(9));
-        assert_eq!(first.tab, NonZeroU32::new(7));
-        assert_eq!(second.tab, first.tab);
+        assert_eq!(stale.caller, Caller::Extension(NonZeroU32::new(9)));
+        assert_eq!(first.caller, Caller::Extension(NonZeroU32::new(7)));
+        assert_eq!(second.caller, first.caller);
         drop(a);
         assert!(stale.reply.try_send(Payload::Message("0".into())).is_err());
         second.reply.try_send(Payload::Message("35".into())).unwrap();

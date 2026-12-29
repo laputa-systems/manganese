@@ -36,6 +36,7 @@ for test in navigation smoke requests scroll pixels; do
         check navigation --blank-history
         check navigation --extension
         check navigation --extension-route
+        check navigation --external-message
         check navigation --extension-worker
         check navigation --keyboard
         check navigation --snapshot

@@ -1457,7 +1457,8 @@ that language after a new browser opens the profile. Use
 `--browser "$browser"` with the same delegated limits as the
 journeys. Add `--tinyland "$tools"` for compositor input and
 frame checks. Use `--hydrogen "$hydrogen"` for the reference.
-`--full` copies the complete suite for the Hydrogen control.
+Use `--full` to run the [installed suite](#the-installed-suite) on
+Hydrogen or Manganese.
 
 ### Address field
 
@@ -1541,7 +1542,8 @@ registers routes at document commit, assigns serials per worker
 and returns each reply only to the requesting document. The JSON
 limit is 4096 UTF-8 bytes. A document may wait on 16 calls. Each
 worker has a separate 16-entry queue and 16 pending replies.
-This path excludes imports, network access and external messaging.
+Worker imports and direct network access remain unavailable.
+[Website senders](#messages-from-websites) have a separate route.
 [Named ports](#internal-extension-ports) have a separate lifetime.
 
 Use `--case extension-worker` against Manganese and Hydrogen r2.
@@ -1772,7 +1774,7 @@ Both activations start from a local page and press the popup's
 Open organizer button. Require one dashboard, its stylesheet,
 Web Locks and the same target after reopening. In the component
 the session request has no listener. The dashboard must report a
-closed message port. In the isolated Hydrogen run with `--full`
+closed message port. With `--full` on both browsers,
 the suite's own handler reports that it could not reach ChatGPT.
 These are offline checks. They do not cover account data or any
 changes to chats.
@@ -1916,6 +1918,90 @@ does not redial and resend. The server test's extra trust anchor
 and fixed verification time stay in the test process. The browser
 continues to use its ordinary certificate policy. Live sites and
 HTTPS child and worker integration remain unqualified.
+
+### Messages from websites
+
+An exact `externally_connectable.matches` entry for an HTTP or
+HTTPS host lets a top-level page send JSON to a module worker.
+The [browser](extensions_linux.rs) selects allowed destinations
+using the final document URL. A [page installer](extension-send.js)
+adds `chrome.runtime.sendMessage` before parsing, with no package
+ID, extension storage or tab APIs. Send an extension ID and a
+message, with an optional reply callback. The ID and message share
+a 4096-byte budget.
+
+The [mailbox](extension-worker.rs) checks the destination and
+serial for each call. It supplies the committed address, at most
+4096 bytes, and the actual sending tab. The worker receives
+`onMessageExternal`, separately from internal messages. A missing
+destination closes only its reply channel. External ports, frames
+and extension-to-extension messages remain open.
+
+Run `journey.py --case extension-external` to check two tabs,
+callback and promise delivery, a missing destination, caller
+identity and an unmatched host. Hydrogen r2 agreed. The direct
+Ladybird control had no sender API in either background mode,
+including `--background-external`.
+
+### Observing outgoing requests
+
+A worker with `webRequest` and an exact HTTP or HTTPS host in
+`host_permissions` can observe same-origin page Fetch and XHR
+requests. [Navigation](headers.patch) queues an event on a network
+attempt, after interception and cache hits. It reports the tab,
+top-level frame, URL, initiator, method, time and request ID.
+The [worker listener](extension-request.js) filters by tab,
+resource type and exact host with a path or path prefix. Only
+listeners requesting `requestHeaders` receive fields. Even with
+`extraHeaders`, the list covers Accept, Accept-Encoding, Content-Type,
+Origin, User-Agent and Fetch metadata. Cookies, authorization and
+storage are unavailable through this event.
+
+The event has a 4096-byte budget and no reply channel. It reports
+the attempt before the network exchange. It cannot establish
+delivery to the server. Run `journey.py --case extension-headers`
+for POSTs on two hosts, path filtering, distinct request IDs and
+removal. Hydrogen r2 and direct Ladybird's background page
+(`--background-headers`) agreed. Its module worker did not
+complete the exchange.
+
+### The installed suite
+
+The [loader](extensions_linux.rs) reads the suite's descriptive
+fields, checks its minimum major against the browser product and
+checks the size and PNG header of each declared icon. It accepts
+the package's extension-page script and object policy. The renderer
+keeps its stricter built-in policy. Icons are not displayed yet.
+
+Run [right_click.py](right_click.py) with `--full`, then with
+`--full --organizer`. Run [settings.py](settings.py) with
+`--full --via-popup`. Use the same browser, suite directory and
+optional Tinyland argument as for the component tests. The loader
+in the tests copies the distribution without generated metadata.
+It checks the manifest, worker and enabled rule against extensions
+`7e3cbdc` as well as the exercised UI assets. Neither the manifest
+nor scripts are rewritten for these checks. Hydrogen r2 and the
+static browser agreed on the right-click toggle, the dashboard's
+offline error, its reuse and the saved language after restart.
+The direct host adapter lacks active-tab metadata at popup discovery.
+
+The [static rule reader](request-rules.rs) supports one enabled
+resource and one XHR rule. Its paired Origin and Referer must name
+the destination origin and its root. A host permission and an
+anchored host with a literal path prefix are required. The browser
+limits matches to same-origin requests. The network process derives
+Origin from the destination. Modified GETs bypass the shared cache.
+`journey.py --case extension-rules` checks mixed case, an adjacent
+path and a different host against a local HTTP server. Hydrogen
+agreed. The direct host left the headers unchanged.
+
+The manifest records requested permissions. The browser reports
+withheld permissions on stderr after endpoint discovery. Downloads,
+offscreen documents, clipboard writes, notifications and cookie
+access remain withheld from this worker. Unknown permissions and
+duplicate grants fail installation. `--case extension-budget`
+checks the distinction along with unsupported policies and icons.
+The installed archive workflows remain open.
 
 ### Live objects in the main world
 
@@ -2062,7 +2148,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `bec13dfd` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `7508a32f` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2814,16 +2900,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,999,840 byte static PIE,
-SHA-256 `cb7f1aa5da7e9232c7e2b8840b4727bbc41e0c7ec08003174d109e696b75ee4f`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/bec13dfda41969c74f37cea8536ddaa11abc12de/tools/libweb-probe)
+On 2026-12-28 the browser linked a 167,201,032 byte static PIE,
+SHA-256 `860e5d89d637c8f01eabd4952621c7fe23a2d044bd1c756c48eac300ca659d43`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/7508a32f77a02496428a4910b68deb9a91d213f3/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 86 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 89 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2833,10 +2919,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 100,624 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 123,195,392 bytes charged and the whole trial at
-  170,319,872. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,888,192 renderer bytes.
+  page used 100,588 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,482,688 bytes charged and the whole trial at
+  169,684,992. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 123,035,648 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2855,7 +2941,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,132 KiB under
+  page or network worker. Network virtual size was 135,232 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2883,11 +2969,11 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,152,998 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 204,692 bytes. Some of the largest inputs follow.
+contributed 206,100 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,305,310 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,316,321 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,318,666 |
 | OpenSSL crypto | 858 | 3,461,957 |

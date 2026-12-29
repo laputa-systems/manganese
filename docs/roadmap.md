@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  166,999,840 byte file with embedded fonts. All 86 browser journeys,
+  167,201,032 byte file with embedded fonts. All 89 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 123,195,392 charged
-  bytes and at 122,888,192 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,482,688 charged
+  bytes and at 123,035,648 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `bec13dfd`. The
+  the protocol and facade from Vanadium `7508a32f`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -152,7 +152,16 @@ This is the single plan for this repository: all current and future work, and th
   [HTTPS documents](../oracle/harness/engine-page/README.md#https-documents)
   use the committed origin and same-origin requests. Keep the
   CDP-intercepted order separate from the verified TLS tests.
-  Keep the complete installed suite open.
+  [Messages from websites](../oracle/harness/engine-page/README.md#messages-from-websites)
+  now reach the worker on matching hosts. The browser supplies
+  the sender URL and tab number.
+  [Request listeners](../oracle/harness/engine-page/README.md#observing-outgoing-requests)
+  receive a bounded subset of outgoing Fetch and XHR headers on
+  matching hosts.
+  [The unchanged extension suite](../oracle/harness/engine-page/README.md#the-installed-suite)
+  passes the right-click, Organizer and settings journeys with
+  CDP and Tinyland. Its worker runs with five permissions withheld.
+  Finish the installed capture and archive workflows.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also
   lays out and reparents 2,048 siblings and reports source errors

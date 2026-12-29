@@ -34,7 +34,9 @@ unsafe extern "C" {
     unsafe fn lb_initialize_service() -> c_int;
     unsafe fn lb_run_service(address: Span, environment: Span, source: Span, module: bool) -> *mut c_void;
     unsafe fn lb_run_extension(address: Span, preload: Span, source: Span) -> *mut c_void;
+    unsafe fn lb_notify_headers(tab: u32, details: Span) -> bool;
     unsafe fn lb_notify_tab(tab: u32, window: u32, event: c_int) -> bool;
+    unsafe fn lb_external_message(serial: u32, tab: u32, url: Span, json: Span) -> bool;
     unsafe fn lb_extension_request(serial: u32, tab: u32, text: Span, kind: c_int) -> bool;
     unsafe fn lb_extension_result(serial: u32, json: Span) -> bool;
     unsafe fn lb_take_extension(slot: *mut u8, serial: *mut u32, tab: *mut u32, kind: *mut u8, buffer: *mut u8) -> usize;
@@ -388,7 +390,7 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
         let id = command.id();
         if id <= last { return Err(invalid()); }
         last = id;
-        if extension && !matches!(command, ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }) {
+        if extension && !matches!(command, ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::SentHeaders { .. } | ToPage::DispatchExternal { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }) {
             return Err(invalid());
         }
         let _turn = extension.then(|| super::live::services::Turn::begin(&command)).transpose()?;
@@ -447,6 +449,18 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
             ToPage::ExtensionResult { serial, json, .. } if extension => {
                 // SAFETY: the worker copies the borrowed reply before running the Promise callback.
                 if !unsafe { lb_extension_result(serial.get(), span(json.as_bytes())) } { return Err(invalid()); }
+                FromPage::Completed { id }
+            }
+            ToPage::SentHeaders { tab, details, .. } if extension => {
+                // SAFETY: the active worker borrows these event details only during this dispatch.
+                if !unsafe { lb_notify_headers(tab.get(), span(details.as_bytes())) } { return Err(invalid()); }
+                FromPage::Completed { id }
+            }
+            ToPage::DispatchExternal { serial, sender, json, .. } if extension => {
+                // SAFETY: the active service borrows both bounded strings only until this call returns.
+                if !unsafe { lb_external_message(serial.get(), sender.tab.get(), span(sender.url.as_bytes()), span(json.as_bytes())) } {
+                    return Err(invalid());
+                }
                 FromPage::Completed { id }
             }
             ToPage::DispatchExtension { serial, tab, payload, .. } if extension => {
