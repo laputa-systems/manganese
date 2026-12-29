@@ -73,5 +73,7 @@ agent-admit --memory-max 256M --wait 2h -- cpu-slot run --cpus 1 -- \
 
 The check verifies the archive digest, resolves both drivers and their
 profile inputs and requires one decision per source and name with the
-correct targets. A reviewer must still judge the transfer itself when
+correct targets. Only `apply`, `not-applicable` and `superseded` are
+valid inventory states. Run the script without arguments for input help.
+Interrupting it discards the temporary checkout. A reviewer must still judge the transfer itself when
 either product changes. The frozen oracle stays at r2.

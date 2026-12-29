@@ -1,8 +1,56 @@
+import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 import run
+import check_hydrogen
+
+
+class Hydrogen(unittest.TestCase):
+    def test_patch_states(self):
+        self.assertEqual(check_hydrogen.patch_targets('apply'), 'HDW')
+        for state in ('not-applicable', 'superseded'):
+            self.assertEqual(check_hydrogen.patch_targets(state), '-')
+        with self.assertRaisesRegex(ValueError, 'unknown Hydrogen patch state'):
+            check_hydrogen.patch_targets('skipped')
+
+    def test_inputs(self):
+        command = [sys.executable, '-B', check_hydrogen.__file__]
+        help_text = subprocess.check_output(command, text=True)
+        for flag in ('-h', '--help'):
+            self.assertEqual(subprocess.check_output([*command, flag], text=True), help_text)
+        self.assertIn('Example:', help_text)
+        self.assertIn(check_hydrogen.WORKSTATION, help_text)
+        invalid = subprocess.run([*command, 'recipe'], capture_output=True, text=True)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn('ungoogled', invalid.stderr)
+
+    def test_cancel_after_staging(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig), TemporaryDirectory() as directory:
+                staged = f"""import check_hydrogen as audit
+import signal
+
+def stage(repository, archive, desktop):
+    (desktop / 'recipe.tar').touch()
+    signal.raise_signal({int(sig)})
+    raise AssertionError('continued after cancellation')
+
+audit.check = stage
+audit.run_interruptible(audit.main)
+"""
+                result = subprocess.run(
+                    [sys.executable, '-B', '-c', staged, 'recipe', 'archive'],
+                    cwd=check_hydrogen.HERE, env={**os.environ, 'TMPDIR': directory},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, -sig, result.stderr)
+                self.assertIn('Interrupted.', result.stderr)
+                self.assertEqual(list(Path(directory).iterdir()), [])
 
 
 STATUS = """reason: completed

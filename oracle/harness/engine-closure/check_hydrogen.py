@@ -13,6 +13,9 @@ import tempfile
 
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / 'launch'))
+from witness_signals import run_interruptible
+
 BUILD = HERE.parents[1] / 'build'
 WORKSTATION = '2699c8f3834930284a2cda50ed108c44586f1db2'
 TOPICS = {
@@ -33,6 +36,14 @@ def profiles(root: Path, names: list[str]) -> set[str]:
             if line and not line.startswith('#'):
                 options.add(line.split(' = ', 1)[0])
     return options
+
+
+def patch_targets(state: str) -> str:
+    if state == 'apply':
+        return 'HDW'
+    if state in ('not-applicable', 'superseded'):
+        return '-'
+    raise ValueError(f'unknown Hydrogen patch state {state!r}')
 
 
 def check(repository: Path, archive: Path, desktop: Path) -> None:
@@ -86,7 +97,7 @@ def check(repository: Path, archive: Path, desktop: Path) -> None:
         raise ValueError('patch dispositions do not cover the inventory exactly once')
     for row in decisions:
         project, name, state = row.split('\t')
-        expected[project, name] = 'HDW' if state == 'apply' else '-'
+        expected[project, name] = patch_targets(state)
 
     header, *rows = lines('jaq', '--from', 'tsv', '-r', '@tsv', HERE / 'hydrogen.tsv')
     if header.split('\t') != ['input', 'targets', 'disposition', 'topic', 'name']:
@@ -102,10 +113,21 @@ def check(repository: Path, archive: Path, desktop: Path) -> None:
     print('Matched Linux GN profiles and patch sets for Hydrogen r2 and workstation r3')
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog='Example: python3 -B oracle/harness/engine-closure/check_hydrogen.py '
+               '../chromium-build ./ungoogled.tar.gz',
+    )
+    parser.add_argument('chromium_build', type=Path, help=f'local chromium-build repository containing {WORKSTATION}')
+    parser.add_argument('ungoogled', type=Path, help='ungoogled source archive pinned in oracle/build/config/inputs.lock')
+    args = parser.parse_args(sys.argv[1:] or ['--help'])
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            check(args.chromium_build, args.ungoogled, Path(directory).resolve())
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        sys.exit(f'{parser.prog}: {error}')
+
+
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('chromium_build', type=Path)
-    parser.add_argument('ungoogled', type=Path)
-    args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as directory:
-        check(args.chromium_build, args.ungoogled, Path(directory).resolve())
+    run_interruptible(main)
