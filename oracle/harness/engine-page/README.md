@@ -749,8 +749,20 @@ Other archives and the host still require their own portability checks.
 
 Use the [full browser replay](#full-browser-on-crabc) on Threadripper.
 The opt-in bctl image must run `--version` on the actual virtual CPU,
-then check browser startup separately. Both portable executables
-reported the expected version on Reactor. The full guest did not
+then check browser startup separately. In the first portable pair
+at [`812b131a`](https://github.com/laputa-systems/manganese/commit/812b131a4f697f28d9855b6f3e04427d74f14e08)
+both executables reported the expected version on Reactor. That Crabc
+file, also used for the Laputa desktop proof, was 163,423,832 bytes,
+SHA-256 `2dd7bdb96909a46d90fa3caabbae6f3c297056008c1b1e997052a1e847cc5101`.
+The musl control was 162,993,824 bytes,
+SHA-256 `4531e3489b6b5ede1dc2cd3e12027f4a7bd6e8f34047a7f989a92cdcc6fc8125`.
+Two static replays with fresh overlays matched both browser files
+byte for byte. This reused the donor checkout, tools and Rust cache.
+For the original `ef23726eae07` build label, use a disposable worktree
+at that revision and copy `archives.sh`, `objects.jaq`, `page-shell.sh`
+and `replay.sh` from `812b131a` into its engine-page harness.
+
+The full guest did not
 reach CDP. The kernel reports `0::/` and the browser requires
 a bounded session with a private renderer subtree.
 
@@ -2066,7 +2078,36 @@ bytes. The direct adapter lacks download policy control. The
 worker now receives nested results and fulfilled promises from
 injected code. Pending results have a dedicated recipient. Calls
 from the offscreen document stay bound to their owning worker.
-Large pages and thread capture remain open.
+Large page capture remains open.
+
+### Saving a Hacker News thread
+
+Run [downloads.py](downloads.py) with `--thread "$suite"` and the
+same browser, download directory policy and limits as for `--capture`.
+[The paired check](product.sh) runs this in both modes.
+[The fixture](thread_archive.py) follows the installed suite test
+at extensions `7e3cbdc`. It fulfills the HTTPS document and worker
+requests locally through separate CDP sessions. It never signs in
+or depends on a live thread.
+
+The browser exposes the installed background worker as a
+`service_worker` target for Fetch interception. A flattened session
+can fulfill requests for that target. It cannot evaluate code in the
+worker. The host permits bounded UTF-8 `application/json` replies on
+exact HTTPS origins from the enabled package's manifest. GETs carry
+no credentials, use a separate connection, bypass the cache and
+reject redirects. The host checks the grant again after the reply.
+Image reads still require a live tab grant. The typed JSON body
+reaches the worker through Vanadium's page protocol. The worker
+parses the response and handles errors.
+
+A stale popup request and malformed JSON must each fail before any
+download. A trusted click then starts from comment 8, follows its
+parent to story 7 and fetches sibling 9. The check requires a single
+`hn-7.html`, the story title, both comments, repaired markup and the
+ordered item IDs in the exported data. The same assertions passed
+on Hydrogen r2. This covers the installed handler and download, with
+fixture responses standing in for the network service.
 
 ### Desktop and headless qualification
 
@@ -2103,6 +2144,16 @@ frames to headless RGBA. Both modes passed Loupe, uploads, downloads,
 right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
+
+With Vanadium `34e73313`, [the new pair](#static-results) each passed
+92 Tinyland and 92 headless journeys, the full paired checks above
+and the [Hacker News thread](#saving-a-hacker-news-thread).
+The same two binaries passed [the guest and host test](#bctl-guest-and-host)
+in both modes. The Crabc renderer pool peaked at 140,394,496 bytes
+during the crawler and 140,484,608 in a repeat. Both binaries passed
+178 protected cases and all 16 box cases. In the sample each passed
+134 required scripted cases and met nine of twelve CSS relations.
+Both passed 19/23 managed SDK tests and 4/4 Linux checks.
 
 The window keeps a scale-one emulated viewport when the compositor
 configures a different size. During a remote navigation, it reserves
@@ -2366,7 +2417,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `be36ed91` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `34e73313` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2442,7 +2493,11 @@ and cannot read the other document. The order frame posts a list,
 the parent replies with a record, and the exchange repeats after a
 reload. Verify the source window stays the same and a reply with the
 wrong target origin never arrives. A timed top-level navigation to
-the receipt must discard both documents.
+the receipt must discard both documents. Clear the checkout events and
+wait for load before inspecting the receipt. The HTTP request alone
+can arrive while the checkout still owns the command channel.
+[The navigation test](#page-initiated-document-navigation) separately
+holds the parser and verifies which global receives queued commands.
 
 The [frame owner](frame-host.rs) fetches the child document with
 a fresh network session. It supplies the parent's serialized origin as
@@ -3118,23 +3173,20 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 162,993,824 byte static PIE,
-SHA-256 `4531e3489b6b5ede1dc2cd3e12027f4a7bd6e8f34047a7f989a92cdcc6fc8125`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/be36ed9177287e9d242a1db884122e885c46449d/tools/libweb-probe)
+On 2026-12-29 the browser linked a 163,013,240 byte static PIE,
+SHA-256 `ca6087215c363e55fba19654b82b1eb9fe381fecd5db2dbd994ad1dc02578335`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/34e733132c1be898874989852263fa7cc5f59821/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 163,423,832 bytes, SHA-256
-`2dd7bdb96909a46d90fa3caabbae6f3c297056008c1b1e997052a1e847cc5101`.
-Both report `ef23726eae07`, the base host revision used for the
-[portable donor rebuild](#portable-donor-inputs). To reproduce that exact
-label, use a disposable worktree at `ef23726eae07`. Copy `archives.sh`,
-`objects.jaq`, `page-shell.sh` and `replay.sh` from this revision
-into that worktree before the static replay. Both links read HEAD.
-The two page-linked shells passed all 93,004 admitted cases apiece
-with the [page environment](../engine-js/README.md#crabc-on-x86-64).
-That grade excludes browser integration. A second static replay with a
-fresh overlay matched both browser files byte for byte. That check
-reused the same donor checkout, tools and Rust artifact cache.
+The Crabc build was 163,443,376 bytes, SHA-256
+`250f801b5f5196a994f7cb81577c2cb5b2558b75a89d0c89bf31410256e73d58`.
+Both report `812b131a4f69`. To repeat the build label, start a
+disposable worktree at that revision and overlay this revision's
+`oracle/harness/engine-page` there. Both links read HEAD.
+The page-linked shells matched the [first portable pair](#portable-donor-inputs)
+byte for byte. Each passed all 93,004 admitted cases with the
+[page environment](../engine-js/README.md#crabc-on-x86-64).
+That grade excludes browser integration.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
@@ -3148,10 +3200,10 @@ reused the same donor checkout, tools and Rust artifact cache.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 105,088 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,753,024 bytes charged and the whole trial at
-  163,401,728. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,511,360 renderer bytes.
+  page used 104,800 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,167,296 bytes charged and the whole trial at
+  163,016,704. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,449,920 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3170,7 +3222,7 @@ reused the same donor checkout, tools and Rust artifact cache.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 131,472 KiB under
+  page or network worker. Network virtual size was 131,496 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3198,7 +3250,7 @@ reused the same donor checkout, tools and Rust artifact cache.
 
 Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,400 bytes
 of text across 19 Ladybird components. Six additional facade objects
-contributed 205,754 bytes. Some of the largest inputs follow.
+contributed 205,850 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

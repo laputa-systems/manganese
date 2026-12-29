@@ -553,7 +553,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             preload.push(')');
             let source = read(&dir, &path, package_bytes.min(MAX_SCRIPT))?;
             package_bytes = package_bytes.checked_sub(preload.len() + source.len()).ok_or_else(invalid)?;
-            let (route, worker) = Background::module(&id, &path, preload, &source, settings, package.clone())?;
+            let (route, worker) = Background::module(&id, &path, preload, &source, settings, package.clone(), &request_hosts)?;
             workers.push(worker);
             Some(route)
         } else { None };

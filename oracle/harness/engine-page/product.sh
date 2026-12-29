@@ -39,6 +39,7 @@ files() {
     trial downloads --limits delegated --extension "$@"
     trial downloads --limits delegated --onefile "$suite" "$@"
     trial downloads --limits delegated --capture "$suite" "$@"
+    trial downloads --limits delegated --thread "$suite" "$@"
 }
 echo 'Tinyland desktop and paired TodoMVC frames'
 trial journey --limits delegated --tinyland "$tools" "$todos"

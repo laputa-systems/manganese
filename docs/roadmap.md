@@ -17,8 +17,10 @@ This is the single plan for this repository: all current and future work, and th
   passed through both components and the real SDK across a restart
   in both modes on Linux. The [portable donor rebuild](../oracle/harness/engine-page/README.md#portable-donor-inputs)
   removed the AVX-512 startup fault. Both versions ran in Reactor.
-  The Crabc guest launched the browser but the browser stopped before
-  CDP. Reactor at bctl `8216b0d77` reports only the root cgroup.
+  The [opt-in image and launcher](https://github.com/joshuarli/bctl/commit/32d31a65c06de633148573220eedbb6a5a10ab15)
+  keep the Hydrogen disk separate. The Crabc guest launched the browser
+  but the browser stopped before CDP. Reactor `dafaf628` reports
+  only the root cgroup.
   Provide a real bounded session, delegated renderer pool and
   per-page limits in Reactor before repeating the VM restart test.
   Do not bypass the browser's startup check.
@@ -74,11 +76,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  162,993,824 byte file with embedded fonts. All 92 browser journeys,
+  163,013,240 byte file with embedded fonts. All 92 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,753,024 charged
-  bytes and at 122,511,360 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,167,296 charged
+  bytes and at 122,449,920 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -176,18 +178,22 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 92 journeys in each mode with the same 163,423,832-byte
+  passed all 92 journeys in each mode with the same 163,443,376-byte
   Crabc executable. The musl control matched. Require both modes for
   applicable application and extension changes, starting with Tinyland.
   The two modes matched 12 TodoMVC frames. The installed extension
   suite passed right-click, Organizer, settings and Onefile page
-  capture with both valid and damaged PNG inputs. Three permissions
-  remain withheld. The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/5916ae736d92dedef9c49db241f9f7e3bd6c70b8/docs/TINYLAND.md#opt-in-crabc-browser)
-  packaged the earlier 167,825,448-byte Crabc build from `99399498` beside Ghostty.
-  QEMU drove a form and verified persistence after a browser restart.
+  capture with both valid and damaged PNG inputs. Its
+  [Hacker News archive](../oracle/harness/engine-page/README.md#saving-a-hacker-news-thread)
+  followed a comment to the parent story, retrieved the sibling and
+  saved a complete HTML file using fixture replies. Clipboard writes,
+  notifications and cookies remain withheld. The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/a74be3e485e2ecbcfc2c0b6b67c74f045151dcd2/docs/TINYLAND.md#opt-in-crabc-browser)
+  packaged the portable 163,423,832-byte Crabc build from `812b131a`
+  beside Ghostty. Two QEMU boots drove a form and verified the receipt
+  after a browser restart. The separate profile omits Chromium.
   Keep this opt-in until a durable artifact source, installation and
-  platform qualification. Continue with thread capture and appliance
-  convergence. Keep the production pin unchanged.
+  platform qualification. Continue with installed extension workflows
+  and appliance convergence. Keep the production pin unchanged.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also
   lays out and reparents 2,048 siblings and reports source errors

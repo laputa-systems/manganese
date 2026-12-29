@@ -63,10 +63,12 @@ async fn launch(
     let module = kind.is_module();
     let (role, target, registration) = match &kind {
         WorkerKind::Dedicated(name) | WorkerKind::DedicatedModule(name) => (
-            Role::Dedicated, Target::Dedicated(name.clone()),
+            Role::Dedicated, Target::Dedicated { frame: frame.clone(), name: name.clone() },
             Phase::Dedicated { module },
         ),
-        WorkerKind::Service | WorkerKind::ServiceModule => (Role::Service, Target::Service, Phase::Registering { module }),
+        WorkerKind::Service | WorkerKind::ServiceModule => (
+            Role::Service, Target::Service { frame: frame.clone() }, Phase::Registering { module },
+        ),
     };
     let event = WorkerEvent::Run {
         address: url.as_str().to_owned(), kind, environment, bytes: response.body.len().try_into().map_err(|_| invalid())?,
@@ -77,7 +79,7 @@ async fn launch(
     let (reply, _) = std::future::poll_fn(|cx| initial.reply(&process, cx)).await?;
     if !matches!(reply, FromPage::IdentitySet { .. }) { return Err(invalid()); }
     document.url = url;
-    let mut target = events.script_worker(frame.clone(), document.url.as_str().to_owned(), target)?;
+    let mut target = events.script_worker(document.url.as_str().to_owned(), target)?;
     smol::future::or(
         async { target.resume().await; Ok::<_, io::Error>(()) },
         async { Timer::after(Duration::from_secs(10)).await; Err(io::ErrorKind::TimedOut.into()) },
@@ -147,13 +149,15 @@ async fn get(
         .inspect_err(|error| observation.failed(error))
 }
 
-pub(super) async fn extension_png(
-    events: &EventPublisher, extension: &str, reference: &str, deadline: Instant,
-) -> io::Result<(url_parser::Origin, Vec<u8>)> {
+async fn extension_asset(
+    events: &EventPublisher, extension: &str, target: &str, reference: &str,
+    json_origins: &[url_parser::Origin], deadline: Instant,
+) -> io::Result<background::WorkerAsset> {
     let url = url_parser::Url::parse(reference).map_err(|_| invalid())?;
     let parsed = policy(&url, None)?;
     let origin = url.origin();
-    let revoked = || !events.granted_origin(extension, &origin);
+    let json = json_origins.contains(&origin);
+    let revoked = || if json { !events.extension_enabled(extension) } else { !events.granted_origin(extension, &origin) };
     if url.as_str() != reference || url.fragment().is_some() || revoked() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -165,14 +169,31 @@ pub(super) async fn extension_png(
         agent: PageIdentity::resolve(None).map_err(io::Error::other)?.headers,
         validators: super::cache::Validators::default(),
     };
-    let slot = super::connection::Slot::default();
-    let (response, _) = slot.exchange(&parsed, &request, deadline, &revoked).await?;
+    let response = match super::navigation::intercept_worker_asset(events, target, &parsed, &request).await? {
+        Some(response) => response,
+        None => {
+            super::checkpoint(deadline, &revoked)?;
+            let slot = super::connection::Slot::default();
+            slot.exchange(&parsed, &request, deadline, &revoked).await?.0
+        }
+    };
     super::checkpoint(deadline, &revoked)?;
-    if response.head.response_code() != 200 || response.body.len() > super::Kind::Image.limit() {
+    if response.head.response_code() != 200 { return Err(invalid()); }
+    if json && response.head.normalized_header(b"Content-Type").is_some_and(|value| {
+        let mime = value.split(|&c| c == b';').next().unwrap_or_default();
+        http1::http_util::trim_lws(mime).eq_ignore_ascii_case(b"application/json")
+    }) {
+        super::delivery(&response.head, super::Kind::Xhr)?;
+        if response.body.len() > super::Kind::Xhr.limit() || std::str::from_utf8(&response.body).is_err() {
+            return Err(invalid());
+        }
+        return Ok(background::WorkerAsset::Json(response.body));
+    }
+    if response.body.len() > super::Kind::Image.limit() || !events.granted_origin(extension, &origin) {
         return Err(invalid());
     }
     super::delivery(&response.head, super::Kind::Image)?;
-    Ok((origin, response.body))
+    Ok(background::WorkerAsset::Png(origin, response.body))
 }
 
 struct Pending {

@@ -1,0 +1,85 @@
+--- a/crates/devtools-endpoint/src/connection.rs
++++ b/crates/devtools-endpoint/src/connection.rs
+@@ -333,4 +333,8 @@
+                                         handler.store_attachment(root, session_id, target, sink, flattened, false);
+                                     }
++                                    None if flattened && let Some(session) = handler.attach_extension_worker(root, &target) => {
++                                        before.extend(root.take_pending());
++                                        reply = crate::cdp::attachment_reply(id, Some(&session));
++                                    }
+                                     None => reply = crate::cdp::attachment_error(id, "No target with given id found"),
+                                 }
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -681,5 +681,10 @@
+     }
+
+-    /// Only a live activeTab grant for the exact origin covers an extension fetch.
++    /// The host owns the immutable manifest. Disabling its package revokes pending reads.
++    pub fn extension_enabled(&self, extension: &str) -> bool {
++        self.0.upgrade().is_some_and(|handler| handler.registry().enabled_package(extension).is_some())
++    }
++
++    /// Only a live activeTab grant for the exact origin covers an image read.
+     pub fn granted_origin(&self, extension: &str, origin: &url_parser::Origin) -> bool {
+         self.0.upgrade().is_some_and(|handler| handler.registry().granted_origin(extension, origin))
+@@ -726,7 +731,7 @@
+     }
+
+-    /// Register a child target after its host has admitted the script and process.
+-    pub fn script_worker(&self, frame: String, url: String, worker: crate::handler::worker::Worker) -> io::Result<crate::handler::worker::Registration> {
+-        self.0.upgrade().ok_or(io::ErrorKind::NotConnected)?.register_worker(frame, url, worker)
++    /// Register a worker target after its host has admitted the script and process.
++    pub fn script_worker(&self, url: String, worker: crate::handler::worker::Worker) -> io::Result<crate::handler::worker::Registration> {
++        self.0.upgrade().ok_or(io::ErrorKind::NotConnected)?.register_worker(url, worker)
+     }
+ }
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -546,5 +546,5 @@
+
+     pub(crate) fn granted_origin(&self, extension: &str, origin: &url_parser::Origin) -> bool {
+-        self.extensions.iter().any(|info| info.enabled && info.id == extension)
++        self.enabled_package(extension).is_some()
+             && self.targets.iter().any(|page| {
+                 page.active_grants.contains(extension) && web_origin(&page.url).as_ref() == Some(origin)
+@@ -594,5 +594,5 @@
+     }
+
+-    fn enabled_package(&self, extension: &str) -> Option<&ExtensionInfo> {
++    pub(crate) fn enabled_package(&self, extension: &str) -> Option<&ExtensionInfo> {
+         self.extensions.iter().find(|info| info.enabled && info.id == extension)
+     }
+@@ -994,5 +994,7 @@
+         registry.commit_navigation(&page.id, &page.closed(), NavigationKind::New, next, next, None).unwrap();
+         assert_eq!(registry.action("orders", number, None).unwrap(), initial);
++        assert!(registry.enabled_package("orders").is_some());
+         registry.extensions[0].enabled = false;
++        assert!(registry.enabled_package("orders").is_none());
+         assert!(registry.action("orders", number, None).is_none());
+         assert!(registry.close(&page.id));
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -86,4 +86,22 @@
+ }
+
++pub(super) async fn intercept_worker_asset(
++    events: &EventPublisher, target: &str, parsed: &RequestUrl, request: &super::Request,
++) -> io::Result<Option<Response>> {
++    let site = transport::FetchSite::for_request(request.kind, parsed, &request.referer)?;
++    let mut fields = transport::headers(request.kind, parsed, &request.agent, site);
++    fields.extend(request.cache_load.headers().iter().map(|&(name, value)| (name.to_vec(), value.to_vec())));
++    let headers: Vec<_> = fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
++    let pause = FetchRequest {
++        frame: "", network_id: &RandomIds.target_id(), resource: FetchResource::Xhr, method: FetchMethod::Get,
++        priority: FetchPriority::High, url: &request.url, headers: &headers,
++    };
++    match events.pause_request(target, pause).await {
++        DocumentDecision::Fulfill(input) => fulfill(input).map(Some),
++        DocumentDecision::Fail(code) => Err(rejected(code)),
++        DocumentDecision::Continue(_) => Ok(None),
++    }
++}
++
+ fn fulfill(input: FulfilledDocument) -> io::Result<Response> {
+     if !(200..=599).contains(&input.status) || !is_valid_header_value(input.phrase.as_bytes())

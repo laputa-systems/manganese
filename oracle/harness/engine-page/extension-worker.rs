@@ -38,8 +38,9 @@ struct Call {
     reply: Sender<Payload>,
 }
 
-enum WorkerAsset {
+pub(super) enum WorkerAsset {
     Script(Vec<u8>),
+    Json(Vec<u8>),
     Png(url_parser::Origin, Vec<u8>),
 }
 
@@ -49,7 +50,8 @@ impl WorkerAsset {
         match self {
             Self::Script(bytes) => Some((ResponseFormat::Text, bytes)),
             Self::Png(origin, bytes) if events.granted_origin(extension, &origin) => Some((ResponseFormat::Png, bytes)),
-            Self::Png(..) => None,
+            Self::Json(bytes) if events.extension_enabled(extension) => Some((ResponseFormat::Json, bytes)),
+            Self::Png(..) | Self::Json(_) => None,
         }
     }
 }
@@ -419,6 +421,7 @@ pub(crate) struct HostCall {
 
 pub(crate) struct Background {
     extension: String,
+    json_origins: Vec<url_parser::Origin>,
     address: String,
     preload_bytes: u32,
     body: Vec<u8>,
@@ -429,7 +432,8 @@ pub(crate) struct Background {
 
 impl Background {
     pub(crate) fn module(extension: &str, path: &str, mut preload: String, source: &str,
-        settings: Option<StorageKey>, package: Option<Rc<crate::extensions::ExtensionPackage>>) -> io::Result<(Route, Self)> {
+        settings: Option<StorageKey>, package: Option<Rc<crate::extensions::ExtensionPackage>>,
+        hosts: &[url_parser::Url]) -> io::Result<(Route, Self)> {
         let preload_bytes = preload.len().try_into().map_err(|_| invalid())?;
         if source.is_empty() || preload.len() + source.len() > web_protocol::MAX_SCRIPT {
             return Err(invalid());
@@ -437,7 +441,8 @@ impl Background {
         preload.push_str(source);
         let (sender, calls) = channel::bounded(MAX_QUEUED);
         let address = format!("chrome-extension://{extension}/{path}");
-        Ok((Route(sender), Self { extension: extension.to_owned(), address, preload_bytes, body: preload.into_bytes(), calls, settings, package }))
+        let json_origins = hosts.iter().filter(|url| url.scheme() == "https").map(url_parser::Url::origin).collect();
+        Ok((Route(sender), Self { extension: extension.to_owned(), json_origins, address, preload_bytes, body: preload.into_bytes(), calls, settings, package }))
     }
 
     async fn serve(self, storage: &RefCell<Storage>, scripts: &Sender<HostCall>, events: &EventPublisher) -> io::Result<()> {
@@ -475,6 +480,8 @@ impl Background {
             Agent::start(event, &self.body, area),
             async { Timer::after(TIMEOUT).await; Err(io::ErrorKind::TimedOut.into()) },
         ).await?;
+        let target = events.script_worker(self.address.clone(), super::Target::Extension)?;
+        target.ready();
         let (replies, incoming) = channel::bounded(MAX_QUEUED);
         let mut window = Weak::new();
         self.sync_client(&mut worker, &mut window).await?;
@@ -509,13 +516,15 @@ impl Background {
                     budget.take(serial)?;
                     if answers.len() >= super::MAX_ACTIVE_SUBRESOURCES { return Err(invalid()); }
                     let deadline = worker.deadline.min(Instant::now() + TIMEOUT);
+                    let worker_id = target.id();
                     answers.push(Box::pin(async move {
                         let asset = if reference.starts_with('/') {
                             self.package.as_ref().and_then(|package| package.worker_script(&reference))
                                 .map(|bytes| WorkerAsset::Script(bytes.to_vec()))
                         } else {
-                            let fetch = super::extension_png(events, &self.extension, &reference, deadline);
-                            or(async { fetch.await.ok().map(|(origin, bytes)| WorkerAsset::Png(origin, bytes)) },
+                            let fetch = super::extension_asset(events, &self.extension, worker_id,
+                                &reference, &self.json_origins, deadline);
+                            or(async { fetch.await.ok() },
                                 async { Timer::at(deadline).await; None }).await
                         };
                         Delivery::Fetched { serial, asset }
@@ -764,6 +773,18 @@ impl<'a> Agent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_reads_are_scoped_to_exact_https_origins() {
+        let hosts = ["https://api.example/*", "http://local.example/*"].map(|host| url_parser::Url::parse(host).unwrap());
+        let (_, worker) = Background::module("orders", "worker.js", String::new(), "0", None, None, &hosts).unwrap();
+        let may_read = |url| worker.json_origins.contains(&url_parser::Url::parse(url).unwrap().origin());
+        assert!(may_read("https://api.example/v0/item/23.json"));
+        for address in ["http://api.example/", "https://api.example.other/", "https://api.example:8443/",
+            "http://local.example/", "https://local.example/"] {
+            assert!(!may_read(address), "{address}");
+        }
+    }
 
     fn order(slot: Option<WorldSlot>, number: u32) -> ExtensionMessage {
         ExtensionMessage { slot, serial: NonZeroU32::new(number).unwrap(), payload: Payload::Message("21".into()) }

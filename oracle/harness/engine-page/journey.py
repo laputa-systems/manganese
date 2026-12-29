@@ -2723,6 +2723,26 @@ def post(client: capture.Cdp) -> None:
         print('POST changed a cached order, uploaded 150000 bytes, followed 303 as GET and sent an empty body', flush=True)
 
 
+def wait_for_navigation(client: capture.Cdp, page: str, navigation: int) -> None:
+    deadline = time.monotonic() + 8
+    loader = None
+    loaded = set()
+    fired = False
+    while not fired or not loader or loader not in loaded:
+        item = client.next_message(deadline)
+        if item.get('sessionId') != page:
+            continue
+        if item.get('id') == navigation:
+            reply = item.get('result', {})
+            loader = reply.get('loaderId')
+            if reply.get('errorText') or not loader:
+                raise ValueError(f'HTTPS navigation failed: {item!r}')
+        elif item.get('method') == 'Page.lifecycleEvent' and item['params']['name'] == 'load':
+            loaded.add(item['params']['loaderId'])
+        elif item.get('method') == 'Page.loadEventFired':
+            fired = True
+
+
 def secure_document(client: capture.Cdp) -> None:
     origin = 'https://verified.https.test'
     menu = """<!doctype html><meta charset=utf-8><link rel=icon href=data:,>
@@ -2754,20 +2774,7 @@ def secure_document(client: capture.Cdp) -> None:
         client.events.clear()
         navigation = enqueue(client, page, 'Page.navigate', {'url': origin + '/menu'})
         fulfill('/menu', 'GET', menu, 200, 'text/html')
-        deadline = time.monotonic() + 8
-        loader = None
-        loaded = False
-        while not loader or not loaded:
-            item = client.next_message(deadline)
-            if item.get('sessionId') != page:
-                continue
-            if item.get('id') == navigation:
-                reply = item.get('result', {})
-                loader = reply.get('loaderId')
-                if reply.get('errorText') or not loader:
-                    raise ValueError(f'HTTPS navigation failed: {item!r}')
-            elif item.get('method') == 'Page.loadEventFired':
-                loaded = True
+        wait_for_navigation(client, page, navigation)
         state = text(client, page, "[location.origin, isSecureContext, document.cookie].join('|')")
         if state != f'{origin}|true|order=green':
             raise ValueError(f'unexpected HTTPS state {state!r}')
@@ -2999,12 +3006,16 @@ def remote_frame(client: capture.Cdp) -> None:
                 expect_paths(local, '/checkout')
                 expect_paths(remote, '/order', '/order')
                 print('cross-origin frame isolated globals and exchanged messages over reload', flush=True)
+                client.events.clear()
                 text(client, page, f"setTimeout(() => location.assign('{destination}/receipt'), 30); 'leaving'")
                 expect_paths(remote, '/receipt')
                 deadline = time.monotonic() + 5
-                while text(client, page, 'document.title') != 'Receipt':
-                    if time.monotonic() > deadline:
-                        raise TimeoutError('top-level checkout navigation stalled')
+                while True:
+                    event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
+                    if event['name'] == 'load':
+                        break
+                if text(client, page, 'document.title') != 'Receipt':
+                    raise ValueError('wrong checkout receipt title')
                 if text(client, page, "JSON.stringify([location.href, frames.length, typeof first])") != json.dumps(
                         [destination + '/receipt', 0, 'undefined'], separators=(',', ':')):
                     raise ValueError('cross-origin checkout retained prior state')

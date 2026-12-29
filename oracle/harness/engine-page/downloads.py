@@ -256,6 +256,7 @@ def main() -> None:
     target.add_argument('--browser', type=Path, help='combined static Manganese executable')
     target.add_argument('--hydrogen', type=Path, help='pinned Hydrogen r2 executable')
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--thread', type=Path, help='save a discussion from the installed suite')
     mode.add_argument('--capture', type=Path, help='use the unchanged production extension suite from this directory')
     mode.add_argument('--onefile', type=Path, help='use the installed suite offscreen helper from this directory')
     mode.add_argument('--extension', action='store_true', help='archive two blobs from an offscreen extension document')
@@ -282,7 +283,10 @@ def main() -> None:
         from uploads import sdk_files
         sdk_files(native, bool(args.hydrogen), args.sdk.resolve(strict=True), DIRECTORY)
         return
-    if args.capture:
+    if args.thread:
+        from thread_archive import exercise as save_thread
+        action = partial(save_thread, suite=args.thread, directory=DIRECTORY, tools=args.tinyland)
+    elif args.capture:
         from onefile import exercise as save_page
         action = partial(save_page, suite=args.capture, directory=DIRECTORY, helper=ONEFILE, tools=args.tinyland)
     elif args.extension or args.onefile:
@@ -300,7 +304,7 @@ def main() -> None:
                 }))
             capture.replay(args.hydrogen, Path(profile), '', ['blob'], lambda client, _: action(client))
     elif action is not exercise:
-        action(browser if args.capture else native)
+        action(browser if args.capture or args.thread else native)
     else:
         with connected(native) as client:
             exercise(client)
