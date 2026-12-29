@@ -54,6 +54,7 @@ for test in navigation smoke requests scroll pixels; do
     if [ "$test" = requests ]; then
         check requests --overlap
         check requests --localhost
+        check requests --https
     fi
     if [ "$test" = pixels ]; then check pixels --text; fi
     rm "$dir/test/$test"

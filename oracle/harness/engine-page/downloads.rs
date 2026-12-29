@@ -87,11 +87,11 @@ fn publish(directory: &Path, guid: &str, name: &str, body: &[u8], cancellation: 
         drop(file);
         cancellation.publish(|| Ok(renameat(&directory, temporary.as_str(), &directory, name)?))
     };
-    if let Err(error) = save() {
-        unlinkat(&directory, temporary.as_str(), AtFlags::empty())?;
-        return Err(error);
-    }
-    Ok(())
+    save().inspect_err(|_| {
+        if let Err(cleanup) = unlinkat(&directory, temporary.as_str(), AtFlags::empty()) {
+            eprintln!("manganese: removing partial download also failed: {cleanup}");
+        }
+    })
 }
 
 #[cfg(test)]
@@ -126,6 +126,12 @@ mod tests {
             assert!(name.is_symlink());
             assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         }
+        fs::create_dir(root.join("occupied")).unwrap();
+        let error = publish(&root, "test", "occupied", b"new", &DownloadCancellation::default()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        assert!(root.join("occupied").is_dir());
+        assert!(!root.join(".test.part").exists());
+        fs::remove_dir(root.join("occupied")).unwrap();
         publish(&root, "test", "file", b"new", &DownloadCancellation::default()).unwrap();
         assert_eq!(fs::read(&name).unwrap(), b"new");
         assert_eq!(fs::read(&original).unwrap(), b"prior");

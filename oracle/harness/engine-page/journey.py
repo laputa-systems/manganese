@@ -53,6 +53,7 @@ class Case(StrEnum):
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
     POST = 'post'
+    HTTPS = 'https'
     SESSION_STORAGE = 'session-storage'
     WEB_LOCKS = 'web-locks'
     TURNS = 'turns'
@@ -2636,6 +2637,65 @@ def post(client: capture.Cdp) -> None:
         print('POST changed a cached order, uploaded 150000 bytes, followed 303 as GET and sent an empty body', flush=True)
 
 
+def secure_document(client: capture.Cdp) -> None:
+    origin = 'https://verified.https.test'
+    menu = """<!doctype html><meta charset=utf-8><link rel=icon href=data:,>
+        <button style="width:160px;height:80px" onclick="order()">Order</button>
+        <script>
+        document.cookie='order=green; Path=/; Secure; SameSite=Strict';
+        function order() {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST','/orders');
+            xhr.onload = () => { document.title = xhr.status + ':' + xhr.responseText; };
+            xhr.onerror = () => { document.title = 'failed'; };
+            xhr.send('green tea');
+        }
+        </script>"""
+
+    with capture.visit(client, 'data:text/html,Menu') as page:
+        def fulfill(path: str, method: str, response: str, status: int, mime: str) -> None:
+            pause = client.wait_event('Fetch.requestPaused', session=page, timeout=6)
+            request = pause['request']
+            if request['url'] != origin + path or request['method'] != method:
+                raise ValueError(f'wrong request for {path}: {request!r}')
+            client.send('Fetch.fulfillRequest', {
+                'requestId': pause['requestId'], 'responseCode': status,
+                'responseHeaders': [{'name': 'Content-Type', 'value': mime}],
+                'body': base64.b64encode(response.encode()).decode(),
+            }, session=page)
+
+        client.send('Fetch.enable', {'patterns': [{'urlPattern': origin + '/*', 'requestStage': 'Request'}]}, session=page)
+        client.events.clear()
+        navigation = enqueue(client, page, 'Page.navigate', {'url': origin + '/menu'})
+        fulfill('/menu', 'GET', menu, 200, 'text/html')
+        deadline = time.monotonic() + 8
+        loader = None
+        loaded = False
+        while not loader or not loaded:
+            item = client.next_message(deadline)
+            if item.get('sessionId') != page:
+                continue
+            if item.get('id') == navigation:
+                reply = item.get('result', {})
+                loader = reply.get('loaderId')
+                if reply.get('errorText') or not loader:
+                    raise ValueError(f'HTTPS navigation failed: {item!r}')
+            elif item.get('method') == 'Page.loadEventFired':
+                loaded = True
+        state = text(client, page, "[location.origin, isSecureContext, document.cookie].join('|')")
+        if state != f'{origin}|true|order=green':
+            raise ValueError(f'unexpected HTTPS state {state!r}')
+        click(client, page, 40, 40)
+        fulfill('/orders', 'POST', 'accepted', 201, 'text/plain')
+        deadline = time.monotonic() + 6
+        while (answer := text(client, page, 'document.title')) != '201:accepted':
+            if time.monotonic() >= deadline:
+                raise ValueError(f'unexpected HTTPS order {answer!r}')
+            time.sleep(.025)
+        client.send('Fetch.disable', session=page)
+        print('intercepted HTTPS document, Secure cookie and same-origin order', state, answer, flush=True)
+
+
 def session_storage(client: capture.Cdp) -> None:
     def check(page: str, expected: str, script: str = '') -> None:
         state = text(client, page, script + """
@@ -4256,6 +4316,7 @@ CONTROL_CASES = {
     Case.CHILD_TREE: child_tree,
     Case.CHILD_NETWORK: child_network,
     Case.POST: post,
+    Case.HTTPS: secure_document,
     Case.SESSION_STORAGE: session_storage,
     Case.WEB_LOCKS: web_locks,
     Case.REMOTE_FRAME: remote_frame,

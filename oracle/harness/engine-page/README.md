@@ -1840,14 +1840,14 @@ a 303 to GET and a 307 which resends a URL-encoded form. The
 [standalone window](#tinyland-window) submits that form before
 storing its receipt. Restart must not submit the order again.
 
-A document can submit a same-origin HTTP Fetch or XHR body of
+A document can submit a same-origin HTTP or HTTPS Fetch or XHR body of
 up to 1 MiB. The [renderer](requests.rs) sends the reference, a
 media type tag and sealed bytes. The [browser](post.patch)
 resolves the reference and supplies Origin and Content-Length.
 It skips cache reads on POST and invalidates entries and pending
 writes for the URL on a successful response or redirect. A
 redirect returns a checked Location to Fetch. The next request
-gets a new serial and its own CDP events. HTTPS submissions, multipart data, navigations and worker POSTs remain open.
+gets a new serial and its own CDP events. Multipart data, navigations and worker POSTs remain open.
 
 ### File selection and the Shadowdriver transfer
 
@@ -1893,6 +1893,29 @@ operation serial and sealed UTF-16 payload rules. Session data
 stays out of the profile. One tab holds at most 5 Mi UTF-16 code
 units and 16,384 entries across its origins. Opener copies, event
 delivery and crash restoration remain open.
+
+### HTTPS documents
+
+The top-level URL comes from the browser after navigation. The
+[page adapter](requests.rs) installs a canonical HTTPS origin before
+parsing. This enables same-origin resources and submissions. HTTP
+pages still require loopback and unsupported response policies still
+block delivery.
+
+Run `journey.py --case https` to serve the menu and accept a POST
+through CDP Fetch interception. Hydrogen r2 sets a Secure cookie,
+reports a secure context and gives the page a 201 response. The
+direct adapter rejects Fetch.enable. This check has no TLS peer.
+
+The [transport tests](secure.patch) use a separate TLS server and
+the existing test certificate policy. In the staged browser unit
+tests run `network::transport::tests::negotiate_verified_https`.
+It compares the binary POST over HTTP/1.1 and HTTP/2, including a
+submission on the reused HTTP/2 connection. A failed submission
+does not redial and resend. The server test's extra trust anchor
+and fixed verification time stay in the test process. The browser
+continues to use its ordinary certificate policy. Live sites and
+HTTPS child and worker integration remain unqualified.
 
 ### Live objects in the main world
 
@@ -2039,7 +2062,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `7c4c5b6a` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `bec13dfd` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2791,16 +2814,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 167,001,992 byte static PIE,
-SHA-256 `281000d23247637d9cb01bd0a8cc9946186ab1f40c4fe88015e1e295ceae8e4a`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/7c4c5b6a25432d5f5c4eb760453d117064e7ef77/tools/libweb-probe)
+On 2026-12-28 the browser linked a 166,999,840 byte static PIE,
+SHA-256 `cb7f1aa5da7e9232c7e2b8840b4727bbc41e0c7ec08003174d109e696b75ee4f`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/bec13dfda41969c74f37cea8536ddaa11abc12de/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 85 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 86 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2810,10 +2833,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 102,376 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 123,109,376 bytes charged and the whole trial at
-  170,328,064. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 123,138,048 renderer bytes.
+  page used 100,624 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 123,195,392 bytes charged and the whole trial at
+  170,319,872. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,888,192 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2860,7 +2883,7 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,152,998 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 204,420 bytes. Some of the largest inputs follow.
+contributed 204,692 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

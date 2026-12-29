@@ -1,0 +1,232 @@
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -419,5 +419,5 @@
+     let (kind, post) = match method {
+         ResourceMethod::Get(kind) => (kind, None),
+-        ResourceMethod::Post(post) if document.url.scheme() == "http" => (web_protocol::RequestKind::Fetch, Some(post)),
++        ResourceMethod::Post(post) if matches!(document.url.scheme(), "http" | "https") => (web_protocol::RequestKind::Fetch, Some(post)),
+         ResourceMethod::Post(_) => return Err(io::ErrorKind::Unsupported.into()),
+     };
+--- a/crates/manganese/src/network/transport.rs
++++ b/crates/manganese/src/network/transport.rs
+@@ -97,6 +97,7 @@
+
+ pub(super) fn post_headers(fields: &mut Vec<(Vec<u8>, Vec<u8>)>, url: &RequestUrl, post: &super::Post) -> io::Result<()> {
+-    if url.is_cryptographic() || post.body.len() > web_protocol::MAX_POST { return Err(io::ErrorKind::InvalidInput.into()); }
+-    fields.push((b"Origin".to_vec(), format!("http://{}", url.host_and_optional_port()).into_bytes()));
++    if post.body.len() > web_protocol::MAX_POST { return Err(io::ErrorKind::InvalidInput.into()); }
++    let scheme = if url.is_cryptographic() { "https" } else { "http" };
++    fields.push((b"Origin".to_vec(), format!("{scheme}://{}", url.host_and_optional_port()).into_bytes()));
+     if let Some(content) = post.content.media_type() {
+         fields.push((b"Content-Type".to_vec(), content.as_bytes().to_vec()));
+@@ -194,5 +195,5 @@
+
+     async fn read(&self, info: RequestInfo, kind: Kind) -> io::Result<Response> {
+-        let (head, body) = super::h2::read(&self.client, &info, kind).await?;
++        let (head, body) = super::h2::read(&self.client, info, kind).await?;
+         decode(head, body, kind.limit(), self.chain.clone()).await
+     }
+--- a/crates/manganese/src/network/connection.rs
++++ b/crates/manganese/src/network/connection.rs
+@@ -176,5 +176,5 @@
+             match lease.connection.exchange(request).await {
+                 Ok(response) => return Ok((response, Transfer { id: lease.connection.id, reused: true })),
+-                Err(error) if error.kind() == io::ErrorKind::NotConnected => (),
++                Err(error) if request.post.is_none() && error.kind() == io::ErrorKind::NotConnected => (),
+                 Err(error) => return Err(error),
+             }
+--- a/crates/manganese/src/network/h2.rs
++++ b/crates/manganese/src/network/h2.rs
+@@ -4,5 +4,5 @@
+ use http1::http_util::{is_valid_header_name, is_valid_header_value, trim_lws};
+ use http1::redirect::is_redirect_status;
+-use http1::request::RequestInfo;
++use http1::request::{RequestInfo, UploadBody};
+ use http1::response_headers::HttpResponseHeaders;
+
+@@ -74,8 +74,12 @@
+
+ pub(super) async fn read(
+-    client: &h2_client::Client, info: &RequestInfo, kind: Kind,
++    client: &h2_client::Client, info: RequestInfo, kind: Kind,
+ ) -> io::Result<(HttpResponseHeaders, Vec<u8>)> {
+-    let (request, priority) = request(info, kind)?;
+-    let mut response = client.request_with_priority(request, priority).await.map_err(before_headers)?;
++    let (request, priority) = request(&info, kind)?;
++    let mut response = match info.upload {
++        UploadBody::None => client.request_with_priority(request, priority).await,
++        UploadBody::Bytes(body) => client.request_with_body(request.map(|()| body.into()), priority).await,
++        UploadBody::Chunked(_) => return Err(io::ErrorKind::InvalidInput.into()),
++    }.map_err(before_headers)?;
+     let head = headers(response.status(), response.headers())?;
+     let mut body = Vec::new();
+@@ -98,4 +102,20 @@
+
+     #[test]
++    fn submission_has_the_secure_origin_and_declared_byte_count() {
++        let url = "https://example.test:8443/submit";
++        let info = transport::prepare(Request {
++            kind: Kind::Xhr, url: url.into(), referer: String::new(), cookie: String::new(),
++            agent: Default::default(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
++            post: Some(crate::network::Post { content: web_protocol::PostType::Binary, body: vec![1, 2, 3] }),
++        }, RequestUrl::parse(url).unwrap()).unwrap();
++        let (outgoing, priority) = request(&info, Kind::Xhr).unwrap();
++        assert_eq!(priority, RequestPriority::Medium);
++        assert_eq!(outgoing.method(), "POST");
++        assert_eq!(outgoing.headers()["origin"], "https://example.test:8443");
++        assert_eq!(outgoing.headers()["content-length"], "3");
++        assert_eq!(outgoing.headers()["content-type"], "application/octet-stream");
++    }
++
++    #[test]
+     fn explicit_agents_suppress_default_hints_but_keep_request_metadata() {
+         let url = "https://example.test/";
+--- a/crates/manganese/src/network/transport/tests.rs
++++ b/crates/manganese/src/network/transport/tests.rs
+@@ -21,4 +21,6 @@
+ const TIMEOUT: Duration = Duration::from_secs(8);
+
++const SUBMISSION: &[u8] = &[0, 1, 128, 255];
++
+ fn received_frame(plain: &[u8], stream: u32, kind: u8) -> bool {
+     if plain.len() < PREFACE.len() { return false; }
+@@ -29,4 +31,8 @@
+         if frames[3] == kind && frames[5..9] == stream.to_be_bytes() {
+             match kind {
++                0 => {
++                    assert_eq!(frames[4] & 1, 1);
++                    assert_eq!(&frames[9..9 + length], SUBMISSION);
++                }
+                 1 => assert_eq!(frames[4] & 5, 5),
+                 3 => assert_eq!(&frames[9..9 + length], &8_u32.to_be_bytes()),
+@@ -47,5 +53,5 @@
+
+ #[derive(Clone, Copy, PartialEq, Eq)]
+-enum Exchange { Http11, NoAlpn, H2, Compressed, ShortBody, Reuse, Multiplex, GoAway }
++enum Exchange { Http11, Upload11, NoAlpn, H2, UploadH2, Compressed, ShortBody, Reuse, Multiplex, GoAway }
+
+ fn origin(peer: TcpStream, case: Exchange) -> usize {
+@@ -55,7 +61,7 @@
+ fn origin_when(mut peer: TcpStream, case: Exchange, release: impl FnOnce()) -> usize {
+     let protocol = match case {
+-        Exchange::Http11 => Some(ApplicationProtocol::Http11),
++        Exchange::Http11 | Exchange::Upload11 => Some(ApplicationProtocol::Http11),
+         Exchange::NoAlpn => None,
+-        Exchange::H2 | Exchange::Compressed | Exchange::ShortBody | Exchange::Reuse | Exchange::Multiplex | Exchange::GoAway => Some(ApplicationProtocol::Http2),
++        Exchange::H2 | Exchange::UploadH2 | Exchange::Compressed | Exchange::ShortBody | Exchange::Reuse | Exchange::Multiplex | Exchange::GoAway => Some(ApplicationProtocol::Http2),
+     };
+     peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+@@ -82,4 +88,15 @@
+         tls.read_tls(&mut input, &mut output).handle_all(&mut plain).unwrap();
+         peer.write_all(&output).unwrap();
++        if case == Exchange::Upload11 {
++            let Some(split) = plain.windows(4).position(|s| s == b"\r\n\r\n") else { continue };
++            if plain.len() < split + 4 + SUBMISSION.len() { continue; }
++            assert_eq!(&plain[split + 4..], SUBMISSION);
++            let head = str::from_utf8(&plain[..split + 2]).unwrap().to_ascii_lowercase();
++            assert!(head.starts_with("post /test?x=1 http/1.1\r\n"));
++            assert!(head.contains("\r\ncontent-length: 4\r\n"));
++            assert!(head.contains("\r\norigin: https://verified.https.test\r\n"));
++            assert!(head.contains("\r\ncontent-type: application/octet-stream\r\n"));
++            break;
++        }
+         if !h2 && plain.ends_with(b"\r\n\r\n") {
+             assert!(plain.starts_with(b"GET /test?x=1 HTTP/1.1\r\n"));
+@@ -87,5 +104,5 @@
+         }
+     };
+-    receive(&mut peer, &mut tls, 1, 1);
++    receive(&mut peer, &mut tls, 1, u8::from(case != Exchange::UploadH2));
+     assert_eq!(tls.alpn_protocol(), protocol.as_ref());
+     let mut reply = Vec::new();
+@@ -142,6 +159,6 @@
+     }
+     if case == Exchange::Reuse {
+-        for (stream, data) in [(3, b"style".as_slice()), (5, b"script"), (7, b"xhr")] {
+-            receive(&mut peer, &mut tls, u32::from(stream), 1);
++        for (stream, data) in [(3, b"style".as_slice()), (5, b"script"), (7, b"xhr"), (9, b"post")] {
++            receive(&mut peer, &mut tls, u32::from(stream), u8::from(stream != 9));
+             let mut reply = Vec::new();
+             frame(&mut reply, stream, 1, 4, b"\x88");
+@@ -185,5 +202,5 @@
+         std::process::exit(if serve(stream, policy).is_ok() { 0 } else { 1 });
+     }
+-    for case in [Exchange::Reuse, Exchange::Http11, Exchange::NoAlpn, Exchange::H2, Exchange::Compressed, Exchange::ShortBody, Exchange::GoAway] {
++    for case in [Exchange::Reuse, Exchange::Http11, Exchange::Upload11, Exchange::NoAlpn, Exchange::H2, Exchange::UploadH2, Exchange::Compressed, Exchange::ShortBody, Exchange::GoAway] {
+         let (peer, worker, pid) = fixture();
+         let mut request = Request {
+@@ -191,4 +208,9 @@
+             cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+         };
++        let submission = || crate::network::Post { content: web_protocol::PostType::Binary, body: SUBMISSION.to_vec() };
++        if matches!(case, Exchange::Upload11 | Exchange::UploadH2) {
++            request.kind = Kind::Xhr;
++            request.post = Some(submission());
++        }
+         if case == Exchange::Reuse {
+             let slot = crate::network::connection::Slot::default();
+@@ -201,6 +223,7 @@
+                 assert_eq!(response.body, b"page");
+                 assert!(!transfer.reused);
+-                for (kind, name) in [(Kind::Style, "style"), (Kind::Script, "script"), (Kind::Xhr, "xhr")] {
++                for (kind, name) in [(Kind::Style, "style"), (Kind::Script, "script"), (Kind::Xhr, "xhr"), (Kind::Xhr, "post")] {
+                     request.kind = kind;
++                    request.post = (name == "post").then(submission);
+                     request.url = format!("https://verified.https.test/{name}");
+                     request.cookie = format!("turn={name}");
+@@ -213,4 +236,5 @@
+                 }
+             });
++            request.post = None;
+             let checks = std::cell::Cell::new(0);
+             let stopped = || {
+@@ -230,10 +254,10 @@
+         let encoded_len = origin(peer, case);
+         crate::interrupt::wait(control, rustix::event::PollFlags::IN, Some(Instant::now() + TIMEOUT), || false).unwrap();
+-        let response = wire::response(control, wire::Turn::FIRST, Kind::Document, true);
++        let response = wire::response(control, wire::Turn::FIRST, request.kind, true);
+         if case == Exchange::ShortBody {
+             assert_eq!(response.err().unwrap().to_string(), "net::ERR_INVALID_RESPONSE");
+         } else {
+             let response = response.unwrap();
+-            let h2 = matches!(case, Exchange::H2 | Exchange::Compressed | Exchange::GoAway);
++            let h2 = matches!(case, Exchange::H2 | Exchange::UploadH2 | Exchange::Compressed | Exchange::GoAway);
+             assert_eq!(response.head.version().major, if h2 { 2 } else { 1 });
+             assert_eq!(response.head.response_code(), 200);
+@@ -354,4 +378,36 @@
+     crate::interrupt::wait(&pid, rustix::event::PollFlags::IN, Some(deadline), || false).unwrap();
+ }
++
++#[test]
++fn a_failed_post_on_a_reused_stream_is_never_replayed() {
++    use wire::Turn;
++
++    if std::env::var_os(CHILD).is_some() {
++        let socket = child::channel().unwrap();
++        wire::request(&socket, Turn::FIRST).unwrap();
++        completed(&socket, Turn::FIRST, b"ready");
++        let next = Turn::FIRST.next().unwrap();
++        let post = wire::request(&socket, next).unwrap().post.unwrap();
++        assert_eq!(post.body, SUBMISSION);
++        wire::finish(&socket, next, Err(io::ErrorKind::NotConnected.into())).unwrap();
++        return;
++    }
++
++    let slot = crate::network::connection::Slot::default();
++    let (worker, pid) = test_worker("a_failed_post_on_a_reused_stream_is_never_replayed", Stdio::inherit());
++    let mut request = test_request(Kind::Xhr);
++    let deadline = Instant::now() + TIMEOUT;
++    let parsed = RequestUrl::parse(&request.url).unwrap();
++    smol::block_on(async {
++        let (initial, _) = slot.exchange_with(&parsed, &request, deadline, &|| false, async { Ok(worker) }).await.unwrap();
++        assert_eq!(initial.body, b"ready");
++        request.post = Some(crate::network::Post { content: web_protocol::PostType::Binary, body: SUBMISSION.to_vec() });
++        let failure = slot.exchange_with(&parsed, &request, deadline, &|| false, async {
++            panic!("redial would repeat the submitted order")
++        }).await.err().unwrap();
++        assert_eq!(failure.kind(), io::ErrorKind::NotConnected);
++    });
++    crate::interrupt::wait(&pid, rustix::event::PollFlags::IN, Some(deadline), || false).unwrap();
++}
+
+ #[test]
