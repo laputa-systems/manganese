@@ -77,11 +77,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,806,424 byte file with embedded fonts. All 94 browser journeys,
+  163,793,488 byte file with embedded fonts. All 94 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,474,944 charged
-  bytes and at 107,458,560 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,442,176 charged
+  bytes and at 107,290,624 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -190,7 +190,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 94 journeys in each mode with the same 164,232,464-byte
+  passed all 94 journeys in each mode with the same 164,223,624-byte
   Crabc executable. A second replay reproduced both static binaries.
   The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
@@ -208,7 +208,12 @@ This is the single plan for this repository: all current and future work, and th
   [transcript check](../oracle/harness/engine-page/README.md#reading-a-video-transcript)
   requires exact Markdown and SRT from the installed worker on a
   declared HTTPS host. It also checks refusal on an unrelated tab.
-  Clipboard writes, notifications and cookies remain withheld.
+  Its error on a URL without a video ID matched Hydrogen r2.
+  The [browser banner](../oracle/harness/engine-page/README.md#extension-notifications)
+  now handles basic notifications from installed workers with the
+  permission and a manifest icon. The window checks cover replacement,
+  click dismissal, expiry and input returning to the page. Clipboard
+  writes and cookie access remain withheld.
   The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/773e02e6cb1204a702708a3433e5cb04f98d6399/docs/TINYLAND.md#opt-in-crabc-browser)
   now packages the [93-journey Crabc build](https://github.com/laputa-systems/manganese/commit/986244abe0f339826c4ba55dba40d6307265c1f0)
   beside Ghostty. Two builds produced the same package. Two QEMU

@@ -4734,7 +4734,7 @@ def peer_click(runtime: Path, x: int, y: int) -> None:
     peer_command(runtime, b'\x02')
 
 
-def presented_png(output: Path, png: bytes) -> None:
+def presented_png(output: Path, png: bytes, *, timeout: float = 4) -> None:
     # The native screenshot encoder uses 8-bit RGBA, noninterlaced, with the PNG Up filter.
     if png[24:29] != b'\x08\x06\0\0\0':
         raise ValueError('unexpected native screenshot format')
@@ -4759,7 +4759,7 @@ def presented_png(output: Path, png: bytes) -> None:
         encoded = rows[start + 1:start + stride + 1]
         previous = bytes((a + b) & 255 for a, b in zip(previous, encoded, strict=True))
         pixels.extend(previous)
-    end = time.monotonic() + 4
+    end = time.monotonic() + timeout
     while True:
         observed = (output / 'frame.rgba').read_bytes()
         if observed == pixels:

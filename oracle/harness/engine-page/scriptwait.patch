@@ -13,7 +13,7 @@
 +        let result = tab.run_script(extension, script, &self.events, reply);
          if let Some(desktop) = &mut self.desktop { desktop.changed(&frame); }
          result
-@@ -587,9 +588,13 @@
+@@ -588,9 +589,17 @@
                  Event::Host(call) => {
                      if call.reply.is_closed() { continue; }
 -                    let result = match call.action {
@@ -24,6 +24,10 @@
 +                    match call.action {
 +                        background::HostAction::Inject { tab, script } => {
 +                            let _ = self.inject(&call.extension, tab, &script, call.reply);
++                        }
++                        background::HostAction::Notify(notice) => {
++                            let result = self.notify(&call.extension, notice, &mut last_notification);
++                            let _ = call.reply.try_send(result.unwrap_or_default());
 +                        }
 +                        background::HostAction::Offscreen(request) => {
 +                            let result = documents.handle(&self, &call.extension, request);

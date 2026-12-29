@@ -2121,9 +2121,9 @@ agreed. The direct host left the headers unchanged.
 
 The manifest records requested permissions. The browser reports
 withheld permissions on stderr after endpoint discovery. Clipboard
-writes, notifications and cookie access remain withheld from
-this worker. Unknown permissions and
-duplicate grants fail installation. `--case extension-budget`
+writes and cookie access remain withheld. Only a worker with
+[packaged icons](#extension-notifications) can use its notification
+grant. Unknown permissions and duplicate grants fail installation. `--case extension-budget`
 checks the distinction along with unsupported policies and icons.
 See [offscreen archives](#offscreen-archives) for installed page capture.
 
@@ -2190,6 +2190,32 @@ both formats worked after opening the action popup and failed
 without it. With the manifest grant both formats matched Hydrogen r2
 without the popup. This checks the page extraction path. It does
 not play video, contact YouTube or request captions from a service.
+
+### Extension notifications
+
+The same transcript journey opens a local YouTube menu without
+a video ID. Compare the installed worker's exact error to Hydrogen
+r2. In Tinyland compare the banner it draws to the expected title
+and error text, then replace it with a different message. Check
+that a click dismisses the banner without reaching the page,
+the replacement expires after five seconds and the same click
+reaches the page once the banner is gone. The page screenshot
+must exclude browser UI.
+
+Only installed workers with the notifications permission and
+a packaged manifest icon receive [the API](extension-notifications.js).
+`chrome.notifications.create` takes one basic request with a
+title, message and packaged icon URL. The two single lines allow
+128 and 1,024 UTF-8 bytes respectively. The browser checks the
+icon against that worker's manifest and assigns a string ID.
+Unsupported types, malformed lines and unlisted icons must
+fail without consuming an ID.
+
+The browser shows one text banner with the package ID. It uses
+the address field's glyphs and clips at the window edge. The
+icon is checked but not painted. Headless mode validates and
+acknowledges the request without opening a window. No system
+notification service is involved.
 
 ### Saving a Hacker News thread
 
@@ -2273,14 +2299,14 @@ right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
-With Vanadium `8d7d66b5`, [the new pair](#static-results) each passed
+With Vanadium `15f17acb`, [the new pair](#static-results) each passed
 94 Tinyland and 94 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,472,768 bytes
-during the crawler and 125,591,552 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,485,056 bytes
+during the crawler and 125,386,752 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 Both passed 4/4 Linux checks and 19/23 [managed SDK tests](#managed-sdk-tests).
@@ -2539,7 +2565,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `8d7d66b5` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `15f17acb` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -3338,15 +3364,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,806,424 byte static PIE,
-SHA-256 `1677203c6a2059ec645dddedbde719e8419d0a32648fc5c046e8a0b72934295d`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/8d7d66b58729e30d05c7b81962d3810e3a9e845e/tools/libweb-probe)
+On 2026-12-29 the browser linked a 163,793,488 byte static PIE,
+SHA-256 `bb3082ba40db98111534973d538f831cc41b903b76593b4f6544b965b062e36c`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/15f17acb2ecf098d40fda1ac37e49f8607e49a6b/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,232,464 bytes, SHA-256
-`436564ed6d38ea30869e652f2cc0a77ff1a3215b641634efa14b0675ffa70128`.
+The Crabc build was 164,223,624 bytes, SHA-256
+`17267b5398747680bb7bd3dbcf1dcfbbbbde86f2a93ea86c9b199e0e6a0ebf59`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `7112c0f69a16`. To repeat the
+inventory byte for byte. Both report `064ad6a57d41`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
@@ -3367,10 +3393,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,512 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,474,944 bytes charged and the whole trial at
-  151,764,992. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,458,560 renderer bytes.
+  page used 88,436 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,442,176 bytes charged and the whole trial at
+  150,900,736. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,290,624 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3389,7 +3415,7 @@ That grade excludes browser integration.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,188 KiB under
+  page or network worker. Network virtual size was 132,172 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3421,7 +3447,7 @@ contributed 208,250 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 40,407,061 |
+| LibWeb bindings archive including bundled Rust | 178 | 40,400,720 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 360 | 2,993,411 |
 | OpenSSL crypto | 858 | 3,461,957 |

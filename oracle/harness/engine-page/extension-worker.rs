@@ -412,6 +412,7 @@ fn action(events: &EventPublisher, package: &str, tab: NonZeroU32, request: Exte
 pub(crate) enum HostAction {
     Inject { tab: NonZeroU32, script: ExtensionScript },
     Offscreen(web_protocol::OffscreenRequest),
+    Notify(web_protocol::BasicNotification),
 }
 
 pub(crate) struct HostCall {
@@ -514,6 +515,7 @@ impl Background {
             if attachment.is_some() { return Err(invalid()); }
             if let FromPage::InjectScript { serial, .. } | FromPage::TabAction { serial, .. }
                 | FromPage::ManageTabs { serial, .. } | FromPage::Offscreen { serial, .. }
+                | FromPage::Notify { serial, .. }
                 | FromPage::ExtensionMessage { message: ExtensionMessage { serial, payload: Payload::Broadcast(_), .. }, .. } = &message
             {
                 if serial.get() <= last_request { return Err(invalid()); }
@@ -557,10 +559,12 @@ impl Background {
                     worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
                     continue;
                 }
-                FromPage::InjectScript { serial, .. } | FromPage::Offscreen { serial, .. } => {
+                FromPage::InjectScript { serial, .. } | FromPage::Offscreen { serial, .. }
+                | FromPage::Notify { serial, .. } => {
                     let action = match message {
                         FromPage::InjectScript { tab, script, .. } => HostAction::Inject { tab, script },
                         FromPage::Offscreen { request, .. } => HostAction::Offscreen(request),
+                        FromPage::Notify { notification, .. } => HostAction::Notify(notification),
                         _ => return Err(invalid()),
                     };
                     let (reply, result) = channel::bounded(1);

@@ -48,16 +48,17 @@
 +    async fn run(mut self, endpoint: Option<&Endpoint>, scripts: Receiver<background::HostCall>) -> io::Result<()> {
          if let Some(endpoint) = endpoint { endpoint.navigate_initial_pages()?; }
          let Some(PageCommand::Navigate(initial)) = self.requests.recv().await else {
-@@ -574,6 +575,8 @@
+@@ -574,6 +575,9 @@
              }
          }
 +        let mut documents = offscreen::Documents::default();
++        let mut last_notification = 0;
          loop {
              interrupt::checkpoint()?;
 +            documents.pump();
              self.events.dismiss_background_popups();
              if let Some(desktop) = &mut self.desktop
-@@ -582,7 +585,11 @@
+@@ -582,7 +586,11 @@
              }
              match next(&self.requests, &mut self.tabs, &scripts, interval).await {
 -                Event::Script(call) => {

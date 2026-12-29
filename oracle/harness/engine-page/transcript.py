@@ -5,9 +5,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from journey import (
-    capture, enqueue, installed_session, prepare_loopback, presented_png, renderer_pool, screenshot_png, wait_for_navigation,
+    capture, enqueue, installed_session, peer_click, prepare_loopback, presented_png,
+    renderer_pool, screenshot_png, text, wait_for_navigation, worker_session,
 )
 from right_click import package, suite_parser, wait_for
 from settings import IDENTITY
@@ -39,6 +41,87 @@ Pour the tea π.
 """
 
 
+ERROR = 'Open a YouTube watch page with a valid video ID.'
+
+
+def banner(output: Path, previous: bytes | None = None) -> bytes:
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        frame = (output / 'frame.rgba').read_bytes()
+        area = frame[516 * 800 * 4:]
+        if area != previous and area.startswith(bytes((27, 90, 152, 255)) * 800 * 4):
+            if len(area) != 84 * 800 * 4:
+                raise ValueError('incomplete notification frame')
+            for offset in (0, 42):
+                lines = area[(offset + 10) * 3200:(offset + 34) * 3200]
+                if len(set(lines[::4])) < 3:
+                    raise ValueError('notification text is missing')
+            return area
+        time.sleep(.025)
+    raise ValueError('notification absent from the Tinyland window')
+
+
+def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, *, native: bool) -> None:
+    url = 'https://www.youtube.com/'
+    client.send('Fetch.enable', {'patterns': [{'urlPattern': url}]}, session=page)
+    navigation = enqueue(client, page, 'Page.navigate', {'url': url})
+    respond(client, url, 'text/html; charset=utf-8', '<!doctype html><title>No video</title><body>Menu', page)
+    wait_for_navigation(client, page, navigation)
+    wait_for(client, page, 'document.title', 'No video')
+    if native:
+        _, worker = worker_session(client, IDENTITY)
+        if desktop:
+            before = screenshot_png(client, page)
+            presented_png(desktop[1], before)
+            text(client, page, """window.bannerInput=0;
+                for (const type of ['mousedown','mouseup','click']) addEventListener(type,()=>bannerInput++);
+                'ready'""")
+        probe = """globalThis.noticeState = 'pending';
+            (async()=>{
+              const basic = {type:'basic', title:'YouTube Transcript Copier',
+                message:%s, iconUrl:chrome.runtime.getURL('icons/128.png')};
+              for (const changes of [{type:'image'}, {message:'a\\nb'}, {title:'x'.repeat(129)},
+                  {iconUrl:'https://example.test/logo.png'}, {iconUrl:chrome.runtime.getURL('icons/missing.png')}]) {
+                try { await chrome.notifications.create({...basic, ...changes}); }
+                catch (e) {
+                  if (e.name === (changes.iconUrl?.endsWith('missing.png') ? 'Error' : 'TypeError')) continue;
+                  throw e;
+                }
+                throw Error('unexpected notification success');
+              }
+              return chrome.notifications.create(basic);
+            })().then(id=>noticeState=typeof id+':'+id, error=>noticeState=String(error)); 'started'""" % json.dumps(ERROR)
+        text(client, worker, probe)
+        wait_for(client, worker, 'noticeState', 'string:1')
+        if desktop:
+            reference = banner(desktop[1])
+            if screenshot_png(client, page) != before:
+                raise ValueError('browser notification changed the page screenshot')
+            peer_click(desktop[0], 502, 564)
+            presented_png(desktop[1], before)
+            wait_for(client, page, 'String(bannerInput)', '0')
+    result = client.evaluate(page, f"chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})", timeout=16)
+    if result != {'error': ERROR}:
+        raise ValueError(f'unexpected transcript error: {result!r}')
+    if native:
+        if desktop and banner(desktop[1]) != reference:
+            raise ValueError('installed notification differs from the expected title and message')
+        started = time.monotonic()
+        text(client, worker, """noticeState='pending';chrome.notifications.create({type:'basic',title:'Done',
+            message:'Finished',iconUrl:chrome.runtime.getURL('icons/128.png')})
+            .then(id=>noticeState=typeof id+':'+id, error=>noticeState=String(error)); 'started'""")
+        wait_for(client, worker, 'noticeState', 'string:3')
+        if desktop:
+            banner(desktop[1], previous=reference)
+            presented_png(desktop[1], before, timeout=8)
+            if time.monotonic() - started < 5:
+                raise ValueError('replacement notification expired early')
+            peer_click(desktop[0], 502, 564)
+            wait_for(client, page, 'String(bannerInput)', '3')
+            print('banner expired and input reached the page again', flush=True)
+        print('notification grant, bad requests, installed error and replacement passed', flush=True)
+
+
 def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> None:
     with installed_session(browser, root, tools) as (client, desktop), capture.visit(client, 'data:text/html,blank') as page:
         client.send('Fetch.enable', {'patterns': [{'urlPattern': VIDEO}]}, session=page)
@@ -59,6 +142,7 @@ def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> Non
             if result != expected:
                 raise ValueError(f'unexpected result for {message!r}: {result!r}')
         print('installed worker refused the wrong tab and returned exact Markdown and SRT captions', flush=True)
+        notify(client, page, desktop, native=isinstance(browser, Path))
 
 
 def main() -> None:

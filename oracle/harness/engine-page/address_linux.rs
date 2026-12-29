@@ -166,7 +166,7 @@ pub(super) fn unavailable(width: usize, height: usize) -> Vec<u8> {
     pixels
 }
 
-fn draw_text(pixels: &mut [u8], width: usize, text: &[u8]) {
+pub(super) fn draw_text(pixels: &mut [u8], width: usize, text: &[u8]) {
     let mut x = 14;
     for &c in text {
         if x + 20 >= width { break; }

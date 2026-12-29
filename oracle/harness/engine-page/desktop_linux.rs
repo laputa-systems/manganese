@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use devtools_endpoint::endpoint::{DesktopNavigation, TabCommand};
 use devtools_endpoint::registry::TabSelection;
@@ -30,6 +31,8 @@ pub(super) struct Desktop {
     shortcuts: Vec<u32>,
     address: Option<Address>,
     clipboard: Clipboard,
+    banner: Option<Banner>,
+    banner_press: bool,
     pointer: Option<(f64, f64)>,
     target: Option<String>,
     focus: Focus,
@@ -39,6 +42,49 @@ pub(super) struct Desktop {
     sequence: u64,
     waiting: Option<u64>,
     buffers: Vec<(u64, File)>,
+}
+
+struct Banner {
+    title: String,
+    message: String,
+    expires: Instant,
+}
+
+impl Banner {
+    const HEIGHT: u32 = 84;
+
+    fn paint(&self, pixels: &mut [u8], width: usize, height: u32) {
+        let stride = width * 4;
+        let area = &mut pixels[height.saturating_sub(Self::HEIGHT) as usize * stride..];
+        for (index, row) in area.chunks_exact_mut(stride).enumerate() {
+            let color = if index < 4 { [152, 90, 27, 255] }
+                else if index < 42 { [247, 235, 216, 255] }
+                else { [248, 248, 248, 255] };
+            for pixel in row.chunks_exact_mut(4) { pixel.copy_from_slice(&color); }
+        }
+        for (rows, line) in area.chunks_mut(42 * stride).zip([&self.title, &self.message]) {
+            let text: Vec<_> = line.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c as u8 } else { b'?' }).collect();
+            address::draw_text(rows, width, &text);
+        }
+    }
+}
+
+impl super::Browser {
+    pub(super) fn notify(&mut self, package: &str, notice: web_protocol::BasicNotification, last: &mut u64) -> Option<String> {
+        let extension = self.extensions.iter().find(|entry| entry.id == package)?;
+        if !extension.notification_icons.contains(&notice.icon_url) { return None; }
+        let id = last.checked_add(1)?;
+        if let Some(desktop) = &mut self.desktop {
+            desktop.banner = Some(Banner {
+                title: format!("Extension {package}  |  {}", notice.title),
+                message: notice.message,
+                expires: Instant::now() + Duration::from_secs(5),
+            });
+            desktop.dirty = true;
+        }
+        *last = id;
+        Some(format!(r#""{id}""#))
+    }
 }
 
 fn wayland(error: Box<dyn std::error::Error>) -> io::Error {
@@ -148,7 +194,7 @@ impl Desktop {
         let window = Window::connect(UnixStream::connect(path)?).map_err(wayland)?;
         Ok(Self {
             window, keyboard: Keyboard::default(), shortcuts: Vec::new(), address: None, clipboard: Clipboard::default(),
-            pointer: None, target: None, focus: Focus::Hidden,
+            banner: None, banner_press: false, pointer: None, target: None, focus: Focus::Hidden,
             unavailable: false, size: None, dirty: false, sequence: 0, waiting: None, buffers: Vec::new(),
         })
     }
@@ -168,8 +214,17 @@ impl Desktop {
         }
     }
 
+    fn over_banner(&self) -> bool {
+        self.banner.is_some() && self.address.is_none()
+            && matches!((self.size, self.pointer), (Some((_, h)), Some((_, y))) if y >= f64::from(h.saturating_sub(Banner::HEIGHT)))
+    }
+
     pub(super) fn pump(&mut self, tabs: &mut [Tab], publisher: &EventPublisher,
                        requests: &super::NavigationReceiver) -> io::Result<bool> {
+        if self.banner.as_ref().is_some_and(|banner| Instant::now() >= banner.expires) {
+            self.banner = None;
+            self.dirty = true;
+        }
         if publisher.sync_foreground(&mut self.target) {
             self.address = None;
             self.focus = Focus::Hidden;
@@ -269,14 +324,25 @@ impl Desktop {
                 Event::PointerEnter { surface: Surface::Toplevel, x, y, .. }
                 | Event::PointerMotion { x, y, .. } => {
                     self.pointer = Some((x, y));
+                    if self.over_banner() || self.banner_press { continue; }
                     MouseAction::Move
                 }
                 Event::PointerLeave { .. } => { self.pointer = None; continue; }
                 Event::PointerButton { button: 0x110, pressed, .. } => {
+                    if !pressed && std::mem::take(&mut self.banner_press) { continue; }
+                    if self.over_banner() {
+                        if pressed {
+                            self.banner_press = true;
+                            self.banner = None;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     if pressed { MouseAction::Press { click_count: 1 } }
                     else { MouseAction::Release { click_count: 1 } }
                 }
                 Event::PointerAxis { axis, value, .. } => {
+                    if self.over_banner() || self.banner_press { continue; }
                     if let (Some((x, y)), Some(tab)) = (self.pointer, visible)
                         && x < f64::from(tab.width) && y < f64::from(tab.height) {
                         let (dx, dy) = match axis {
@@ -333,7 +399,11 @@ impl Desktop {
             } else {
                 vec![255; width as usize * height as usize * 4]
             };
-            if let Some(address) = &self.address { address.paint(&mut pixels, width as usize); }
+            if let Some(address) = &self.address {
+                address.paint(&mut pixels, width as usize);
+            } else if let Some(banner) = &self.banner {
+                banner.paint(&mut pixels, width as usize, height);
+            }
             let file = crate::packet::seal(&pixels)?;
             if let Some(address) = &mut self.address { address.frame = Some(pixels); }
             self.sequence = self.sequence.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
@@ -358,6 +428,18 @@ mod tests {
                    [3, 2, 1, 255, 9, 8, 7, 255, 255, 255, 255, 255]);
         assert_eq!(window_pixels(rgba, (2, 2), (3, 1)),
                    [3, 2, 1, 255, 6, 5, 4, 255, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn notification_text_and_background_stay_inside_the_banner() {
+        let banner = Banner { title: "Extension".into(), message: "Tea π".into(), expires: Instant::now() };
+        for (w, h) in [(1, 1), (17, 45), (42, 84), (127, 115)] {
+            let mut pixels = vec![0; w * h * 4];
+            banner.paint(&mut pixels, w, h as u32);
+            let first = h.saturating_sub(Banner::HEIGHT as usize) * w * 4;
+            assert!(pixels[..first].iter().all(|byte| *byte == 0));
+            assert!(pixels[first..].chunks_exact(4).all(|pixel| pixel[3] == 255));
+        }
     }
 
     #[test]

@@ -291,6 +291,16 @@ pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure
     let Some(serial) = NonZeroU32::new(serial) else { return Ok(None) };
     let slot = if slot == 0 { None } else { Some(web_protocol::WorldSlot::new(slot).map_err(|_| Failure::Internal)?) };
     let text = std::str::from_utf8(data.get(..size).ok_or(Failure::Internal)?).map_err(|_| Failure::Internal)?;
+    if kind == 20 {
+        if slot.is_some() || tab != 0 { return Err(Failure::Internal); }
+        let mut lines = text.split('\n');
+        let (Some(title), Some(message), Some(icon_url), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next()) else { return Err(Failure::Internal); };
+        let notification = web_protocol::BasicNotification {
+            title: title.into(), message: message.into(), icon_url: icon_url.into(),
+        };
+        return Ok(Some(FromPage::Notify { id, serial, notification }));
+    }
     if kind >= 16 {
         use web_protocol::OffscreenRequest;
         if slot.is_some() || tab != 0 { return Err(Failure::Internal); }

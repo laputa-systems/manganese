@@ -34,6 +34,7 @@ pub(crate) struct Injection {
     pub(crate) withheld: Vec<String>,
     pub(crate) offscreen: Option<String>,
     pub(crate) downloads: bool,
+    pub(crate) notification_icons: Vec<String>,
     groups: Vec<ContentScript>,
     external: Vec<Url>,
     request_hosts: Vec<Url>,
@@ -318,8 +319,9 @@ fn module_worker(tokens: &mut Tokenizer<'_>) -> io::Result<String> {
     Ok(path)
 }
 
-fn icons(tokens: &mut Tokenizer<'_>, dir: &File) -> io::Result<()> {
+fn icons(tokens: &mut Tokenizer<'_>, dir: &File) -> io::Result<Vec<String>> {
     begin(tokens, Token::MapStart)?;
+    let mut paths = Vec::new();
     let mut sizes = std::collections::HashSet::new();
     while tokens.token() != Token::Stop {
         let key = string(tokens)?;
@@ -335,10 +337,11 @@ fn icons(tokens: &mut Tokenizer<'_>, dir: &File) -> io::Result<()> {
             || header[16..20] != size.to_be_bytes() || header[20..24] != size.to_be_bytes() {
             return Err(invalid());
         }
+        paths.push(path);
     }
     tokens.next();
-    if sizes.is_empty() { return Err(invalid()); }
-    Ok(())
+    if paths.is_empty() { return Err(invalid()); }
+    Ok(paths)
 }
 
 fn extension_policy(tokens: &mut Tokenizer<'_>) -> io::Result<()> {
@@ -438,6 +441,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let mut web_request = false;
         let mut offscreen = false;
         let mut downloads = false;
+        let mut notification_icons = Vec::new();
         let mut modify_headers = false;
         let mut ruleset = None;
         let mut popup = None;
@@ -456,7 +460,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                 "minimum_chrome_version" if metadata.insert(field.clone()) => {
                     if !supported_major(&string(&mut tokens)?) { return Err(invalid()); }
                 }
-                "icons" if metadata.insert(field.clone()) => icons(&mut tokens, &dir)?,
+                "icons" if metadata.insert(field.clone()) => notification_icons = icons(&mut tokens, &dir)?,
                 "content_security_policy" if metadata.insert(field.clone()) => extension_policy(&mut tokens)?,
                 "manifest_version" if !mv3 && tokens.token() == Token::Int32(3) => {
                     tokens.next();
@@ -530,6 +534,16 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         if (scripting || offscreen) && (background.is_none() || pages.is_empty()) { return Err(invalid()); }
         let id = extension_id(key.as_deref().unwrap_or(identity));
         if inventory.iter().any(|item| item.id == id) { return Err(invalid()); }
+        if background.is_some() && !notification_icons.is_empty()
+            && let Some(index) = withheld.iter().position(|permission| permission == "notifications")
+        {
+            withheld.remove(index);
+            for path in &mut notification_icons {
+                *path = format!("chrome-extension://{id}/{path}");
+            }
+        } else {
+            notification_icons.clear();
+        }
         let package = if pages.is_empty() { None } else {
             let area = storage.then(|| profile_local_storage::StorageKey::extension_local(
                 &id, &extension_id(identity))).transpose().map_err(|_| invalid())?;
@@ -552,6 +566,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                 (web_request, include_str!("extension-request.js")),
                 (offscreen, include_str!("extension-offscreen.js")),
                 (downloads, include_str!("extension-downloads.js")),
+                (!notification_icons.is_empty(), include_str!("extension-notifications.js")),
             ] {
                 preload.push(',');
                 preload.push_str(if enabled { install } else { "undefined" });
@@ -605,7 +620,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             id: id.clone(), enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
-        scripts.push(Injection { id, withheld, offscreen, downloads, groups, external, request_hosts, rule, runtime, package, route, scripting });
+        scripts.push(Injection { id, withheld, offscreen, downloads, notification_icons, groups, external, request_hosts, rule, runtime, package, route, scripting });
     }
     Ok(Loaded { inventory, scripts, workers })
 }
@@ -655,7 +670,7 @@ mod tests {
             world,
         };
         let injection = Injection {
-            id: "orders".into(), withheld: Vec::new(), offscreen: None, downloads: false, external: Vec::new(), request_hosts: Vec::new(), rule: None,
+            id: "orders".into(), withheld: Vec::new(), offscreen: None, downloads: false, notification_icons: Vec::new(), external: Vec::new(), request_hosts: Vec::new(), rule: None,
             groups: vec![group(None, "ordinary"), group(world, "1"), group(world, "2")],
             runtime: Some("init".into()), package: None, route: None, scripting: false,
         };
@@ -696,6 +711,38 @@ mod tests {
         assert_eq!(observer.scripts[0].request_hosts.len(), 1);
         assert!(read("scripting", "http").is_err());
         assert!(read("activeTab", "https").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_the_granted_worker_can_request_a_manifest_icon() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("notifications-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("popup.html"), "orders").unwrap();
+        fs::write(root.join("worker.js"), "export {};").unwrap();
+        fs::write(root.join("cup.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x10").unwrap();
+        let install = |permission: bool, worker: bool, icon: bool| {
+            let mut fields = Vec::from([
+                r#""manifest_version":3,"name":"Orders","version":"1""#,
+                r#""action":{"default_popup":"popup.html"}"#,
+            ]);
+            if permission { fields.push(r#""permissions":["notifications"]"#); }
+            if worker { fields.push(r#""background":{"service_worker":"worker.js","type":"module"}"#); }
+            if icon { fields.push(r#""icons":{"16":"cup.png"}"#); }
+            fs::write(root.join("manifest.json"), format!("{{{}}}", fields.join(","))).unwrap();
+            read_extensions(std::iter::once(root.as_path()), true).unwrap().scripts.remove(0)
+        };
+        let enabled = install(true, true, true);
+        assert_eq!(enabled.notification_icons, [format!("chrome-extension://{}/cup.png", enabled.id)]);
+        assert!(enabled.withheld.is_empty());
+        let denied = install(false, true, true);
+        assert!(denied.notification_icons.is_empty() && denied.withheld.is_empty());
+        for other in [install(true, false, true), install(true, true, false)] {
+            assert!(other.notification_icons.is_empty());
+            assert_eq!(other.withheld, ["notifications"]);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
