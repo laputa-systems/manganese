@@ -1,8 +1,11 @@
 """Read a local video transcript with the installed extension and no popup."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 
 from journey import (
@@ -61,12 +64,20 @@ def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> Non
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog='Example: %(prog)s --browser ./manganese --suite ./dist/extension-suite',
+    )
+    revision = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+    parser.add_argument('-v', '--version', action='version', version=f'%(prog)s 1 (source sha256 {revision})')
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--browser', type=Path, help='combined static Manganese executable')
     target.add_argument('--hydrogen', type=Path, help='pinned Hydrogen r2 executable')
     parser.add_argument('--suite', type=Path, required=True, help='production dist/extension-suite from extensions 7e3cbdc')
     parser.add_argument('--tinyland', type=Path, help='also compare the presented Wayland frame')
+    if not sys.argv[1:]:
+        parser.print_help()
+        return
     args = parser.parse_args()
     if args.tinyland and not args.browser:
         parser.error('--tinyland requires --browser')
@@ -85,4 +96,7 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        capture.run_interruptible(main, force_on_second=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f'transcript.py: {error}')

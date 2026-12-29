@@ -285,7 +285,7 @@ pub(super) fn extension_kind(payload: &ExtensionPayload) -> c_int {
 pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure> {
     let mut data = [0; web_protocol::MAX_EXTENSION_FUNCTION];
     let (mut slot, mut serial, mut tab, mut kind) = (0, 0, 0, 0);
-    // SAFETY: the bridge borrows disjoint outputs, including the sized buffer, only for this call.
+    // SAFETY: the bridge borrows these disjoint outputs for this call and copies at most data.len() bytes.
     let size = unsafe { lb_take_extension(&mut slot, &mut serial, &mut tab, &mut kind, data.as_mut_ptr(), data.len()) };
     if size > data.len() { return Err(Failure::Internal); }
     let Some(serial) = NonZeroU32::new(serial) else { return Ok(None) };
