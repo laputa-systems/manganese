@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from journey import (
     Native, Window, application, capture, click, connected, expect_paths, prepare_loopback,
@@ -22,6 +23,17 @@ let a=document.createElement('a');
 a.href=window.URL.createObjectURL(new Blob([{source}]));
 a.download='{name}';a.click();window.download=a.href;{after}
 ">Download</button>"""
+
+
+def download_start(client: capture.Cdp) -> dict:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        event = client.next_message(deadline)
+        if event.get('method') == 'Browser.downloadProgress':
+            raise ValueError(f'progress before download start: {event}')
+        if event.get('method') == 'Browser.downloadWillBegin':
+            return event['params']
+    raise TimeoutError('missing download start')
 
 
 def exercise(client: capture.Cdp) -> None:
@@ -43,7 +55,7 @@ def exercise(client: capture.Cdp) -> None:
         client.send('Browser.setDownloadBehavior', params)
         with application('', assets={'/menu': ('text/html', html)}) as (url, _, _, _), capture.visit(client, url) as page:
             click(client, page, 40, 30)
-            begin = client.wait_event('Browser.downloadWillBegin', timeout=5)
+            begin = download_start(client)
             guid = begin['guid']
             source = text(client, page, 'window.download')
             if (begin.get('suggestedFilename') != name or begin.get('url') != source

@@ -1981,8 +1981,13 @@ DIR contains `sdk` and `xsh` from the [3.1 image](../../launch/contract/shadowdr
 The client selects a file and clicks the upload and download
 buttons. The server compares all 150,000 bytes. The client checks
 the acknowledgement, download name, matching start and completion
-GUID and exact bytes in a private home. This local journey adds no
-clause or evidence to the frozen appliance workload.
+GUID and exact bytes in a private home. Shadowdriver dispatches
+[each method on a separate task](https://github.com/joshuarli/shadowdriver/blob/31e59198392509062b42a9a7efaf37a7398b8cd9/src/chromium.rs#L5222-L5269).
+Either callback can run first. Require the same nonempty GUID for
+every update and exactly one start before accepting the completed
+file. The companion `downloads.py` check reads CDP messages in wire
+order and rejects progress before the start. This local journey
+adds no clause or evidence to the frozen appliance workload.
 
 ### Tab session storage
 

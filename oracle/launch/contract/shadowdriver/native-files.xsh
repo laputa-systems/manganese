@@ -31,20 +31,27 @@ proc receive(client: ProcessHandle) -> Result[Str] {
   click(client, "blob")
   let file = p"/home/browser/Downloads/client-download.txt"
   var guid = ""
+  var began = false
+  var completed = false
   for _ in range(100) {
     let events = driver.request(client, "events", null)?.require(List[Event])?
     for event in events {
+      if event.method not in ["Browser.downloadWillBegin", "Browser.downloadProgress"] { continue }
+      let id = json.get(event.params, ["guid"])?.require(Str)?
+      fail "unmatched download" if id == "" or (guid != "" and id != guid)
+      guid = id
       if event.method == "Browser.downloadWillBegin" {
-        fail "unexpected download" unless guid == "" and json.get(event.params, ["suggestedFilename"])? == "client-download.txt"
-        guid = json.get(event.params, ["guid"])?.require(Str)?
+        fail "unexpected download" if began or json.get(event.params, ["suggestedFilename"])? != "client-download.txt"
+        began = true
+      } else {
+        let state = json.get(event.params, ["state"])?.require(Str)?
+        fail "unexpected progress" if completed or state not in ["inProgress", "completed"]
+        completed = state == "completed"
       }
-      if event.method == "Browser.downloadProgress" {
-        fail "unmatched progress" unless guid != "" and json.get(event.params, ["guid"])? == guid
-        if json.get(event.params, ["state"])? == "completed" {
-          fail "wrong download" unless file.read_bytes()? == b"client download"
-          return guid
-        }
-      }
+    }
+    if began and completed {
+      fail "wrong download" unless file.read_bytes()? == b"client download"
+      return guid
     }
     time.sleep(50ms)
   }
