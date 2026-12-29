@@ -2,7 +2,7 @@
 use std::ffi::{c_int, c_void};
 use web_protocol::{Failure, FromPage, Rect, ToPage, ViewportMetrics, encode_rects};
 
-use super::{Host, Reply, check};
+use super::{FramePoint, Host, Reply, check};
 
 #[repr(C)]
 #[derive(Default)]
@@ -53,7 +53,7 @@ fn viewport_reply(request: &ToPage, metrics: ViewportMetrics) -> Result<Reply, F
 unsafe extern "C" {
     unsafe fn lb_fragments(page: *mut c_void, node: u32, context: *mut c_void, emit: EmitRect) -> c_int;
     unsafe fn lb_scroll(page: *mut c_void, x: u32, y: u32) -> c_int;
-    unsafe fn lb_wheel(page: *mut c_void, x: f64, y: f64, delta_x: f64, delta_y: f64) -> c_int;
+    unsafe fn lb_wheel(page: *mut c_void, x: f64, y: f64, delta_x: f64, delta_y: f64, point: &mut FramePoint) -> c_int;
     unsafe fn lb_bounds(page: *mut c_void, node: u32, rect: &mut Bounds) -> c_int;
     unsafe fn lb_viewport(page: *mut c_void, width: u32, height: u32, metrics: &mut Metrics) -> c_int;
 }
@@ -110,10 +110,12 @@ impl Host {
             }
             ToPage::Wheel { width, height, input, .. } => {
                 self.viewport(width, height)?;
-                // SAFETY: dispatch owns the open page. The protocol has checked all four inputs.
-                let status = unsafe { lb_wheel(self.page, input.x(), input.y(), input.delta_x(), input.delta_y()) };
+                let mut point = FramePoint::default();
+                // SAFETY: dispatch owns the page and the point until the call returns.
+                let status = unsafe { lb_wheel(self.page, input.x(), input.y(), input.delta_x(), input.delta_y(), &mut point) };
                 match status {
                     0 => {}
+                    3 => return Ok((FromPage::FrameInput { id, x: point.x, y: point.y }, None)),
                     1 | 2 => return Err(Failure::Unsupported),
                     _ => return Err(Failure::Internal),
                 }

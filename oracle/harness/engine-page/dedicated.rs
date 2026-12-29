@@ -7,7 +7,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::ptr::NonNull;
 
 use web_protocol::{
-    Failure, FromPage, MAX_WORKER_MESSAGE, ToPage, ServiceState, WorkerAction, WorkerEvent, WorkerExit, WorkerKind,
+    ExtensionPayload, Failure, FromPage, MAX_WORKER_MESSAGE, ToPage, ServiceState, WorkerAction, WorkerEvent, WorkerExit, WorkerKind,
 };
 
 use super::Span;
@@ -33,6 +33,12 @@ unsafe extern "C" {
     unsafe fn lb_update_service(state: c_int) -> c_int;
     unsafe fn lb_initialize_service() -> c_int;
     unsafe fn lb_run_service(address: Span, environment: Span, source: Span, module: bool) -> *mut c_void;
+    unsafe fn lb_run_extension(address: Span, preload: Span, source: Span) -> *mut c_void;
+    unsafe fn lb_notify_tab(tab: u32, window: u32, event: c_int) -> bool;
+    unsafe fn lb_extension_request(serial: u32, tab: u32, text: Span, kind: c_int) -> bool;
+    unsafe fn lb_extension_result(serial: u32, json: Span) -> bool;
+    unsafe fn lb_take_extension(slot: *mut u8, serial: *mut u32, tab: *mut u32, kind: *mut u8, buffer: *mut u8) -> usize;
+    unsafe fn lb_clear_extension();
     unsafe fn lb_take_service_state() -> c_int;
     unsafe fn lb_service_message(channel: NonNull<c_void>, data: Span, receive: Receive) -> bool;
     unsafe fn lb_receive_service(
@@ -228,11 +234,76 @@ pub(super) fn deliver(serial: NonZeroU64, event: WorkerEvent) -> Result<(), Fail
                 if unsafe { lb_update_service(value) } != 0 { return Err(Failure::Internal); }
                 Ok(())
             }
-            WorkerEvent::Run { .. } | WorkerEvent::Registration(_) => Err(Failure::Internal),
+            WorkerEvent::Run { .. } | WorkerEvent::RunExtension { .. } | WorkerEvent::Registration(_) => Err(Failure::Internal),
             WorkerEvent::Message(bytes) => port.deliver(&bytes),
             WorkerEvent::Exit(reason) => owner.finish(reason),
         }
     })
+}
+
+pub(super) fn extension_kind(payload: &ExtensionPayload) -> c_int {
+    match payload {
+        ExtensionPayload::Message(_) => 0,
+        ExtensionPayload::Connect(_) => 1,
+        ExtensionPayload::Post(_) => 2,
+        ExtensionPayload::Disconnect => 3,
+    }
+}
+
+pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure> {
+    let mut data = [0; MAX_WORKER_MESSAGE];
+    let (mut slot, mut serial, mut tab, mut kind) = (0, 0, 0, 0);
+    // SAFETY: the bridge writes at most 4096 bytes and borrows the disjoint slots only for this call.
+    let size = unsafe { lb_take_extension(&mut slot, &mut serial, &mut tab, &mut kind, data.as_mut_ptr()) };
+    let Some(serial) = NonZeroU32::new(serial) else { return Ok(None) };
+    let slot = if slot == 0 { None } else { Some(web_protocol::WorldSlot::new(slot).map_err(|_| Failure::Internal)?) };
+    let text = std::str::from_utf8(data.get(..size).ok_or(Failure::Internal)?).map_err(|_| Failure::Internal)?;
+    if let Some(tab) = NonZeroU32::new(tab) {
+        if slot.is_some() { return Err(Failure::Internal); }
+        if kind >= 5 {
+            use web_protocol::ExtensionAction::*;
+            let action = match kind {
+                11 if text.is_empty() => GetTab,
+                5 if text.is_empty() => GetTitle,
+                6 => SetTitle(text.to_owned()),
+                7 if text.is_empty() => GetBadgeText,
+                8 => SetBadgeText(text.to_owned()),
+                9 if text.is_empty() => GetBadgeBackground,
+                10 if text.len() == 8 && text.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    SetBadgeBackground(u32::from_str_radix(text, 16).map_err(|_| Failure::Internal)?.to_be_bytes())
+                }
+                _ => return Err(Failure::Internal),
+            };
+            return Ok(Some(FromPage::TabAction { id, serial, tab, action }));
+        }
+        use web_protocol::ExtensionScript;
+        let script = match kind {
+            1 => ExtensionScript::Function(text.to_owned()),
+            2 => ExtensionScript::File(text.to_owned()),
+            3 => ExtensionScript::AllFramesFile(text.to_owned()),
+            4 => ExtensionScript::MainFile(text.to_owned()),
+            _ => return Err(Failure::Internal),
+        };
+        return Ok(Some(FromPage::InjectScript { id, serial, tab, script }));
+    }
+    let payload = match kind {
+        0 => ExtensionPayload::Message(text.to_owned()),
+        1 => ExtensionPayload::Connect(text.to_owned()),
+        2 if !text.is_empty() => ExtensionPayload::Post(text.to_owned()),
+        3 if text.is_empty() => ExtensionPayload::Disconnect,
+        _ => return Err(Failure::Internal),
+    };
+    let message = web_protocol::ExtensionMessage { slot, serial, payload };
+    Ok(Some(FromPage::ExtensionMessage { id, message }))
+}
+
+struct WorkerBindings;
+
+impl Drop for WorkerBindings {
+    fn drop(&mut self) {
+        // SAFETY: the worker still owns its live thread heap.
+        unsafe { lb_clear_extension() };
+    }
 }
 
 fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
@@ -256,25 +327,40 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
     super::live::set_identity(&identity).map_err(|_| invalid())?;
     packet::reply(&channel, &FromPage::IdentitySet { id: setup }, None)?;
     let (start, Some(body)) = packet::request(&channel)? else { return Err(invalid()); };
-    let ToPage::Worker { id, serial, event: WorkerEvent::Run { address, kind, environment, .. } } = start else {
-        return Err(invalid());
-    };
+    let ToPage::Worker { id, serial, ref event } = start else { return Err(invalid()); };
     if id <= setup { return Err(invalid()); }
-    let url = span(address.as_bytes());
-    let settings = span(&environment);
-    let source = span(&body);
-    let module = kind.is_module();
     let service = matches!(role, child::Role::Service);
-    let raw = match kind {
-        // SAFETY: the spans live throughout bootstrap. The service scope roots the relay until exit.
-        WorkerKind::Service | WorkerKind::ServiceModule if service => unsafe { lb_run_service(url, settings, source, module) },
-        WorkerKind::Dedicated(name) | WorkerKind::DedicatedModule(name) if !service => {
-            let name = span(name.as_bytes());
-            // SAFETY: the spans and name live throughout bootstrap. The worker roots its relay until exit.
-            unsafe { lb_run_dedicated(url, name, settings, source, module) }
+    let extension = matches!(event, WorkerEvent::RunExtension { .. });
+    let _bindings = WorkerBindings;
+    let startup = if extension {
+        super::live::services::install_storage()?;
+        Some(super::live::services::Turn::begin(&start)?)
+    } else { None };
+    let raw = match event {
+        WorkerEvent::RunExtension { address, preload_bytes, .. } if service => {
+            let (preload, module) = body.split_at_checked(*preload_bytes as usize).ok_or_else(invalid)?;
+            // SAFETY: the browser-supplied spans live throughout bootstrap. The service scope roots its relay.
+            unsafe { lb_run_extension(span(address.as_bytes()), span(preload), span(module)) }
+        }
+        WorkerEvent::Run { address, kind, environment, .. } => {
+            let url = span(address.as_bytes());
+            let settings = span(environment);
+            let source = span(&body);
+            let module = kind.is_module();
+            match kind {
+                // SAFETY: the spans live throughout bootstrap. The service scope roots the relay until exit.
+                WorkerKind::Service | WorkerKind::ServiceModule if service => unsafe { lb_run_service(url, settings, source, module) },
+                WorkerKind::Dedicated(name) | WorkerKind::DedicatedModule(name) if !service => {
+                    let name = span(name.as_bytes());
+                    // SAFETY: the spans and name live throughout bootstrap. The worker roots its relay until exit.
+                    unsafe { lb_run_dedicated(url, name, settings, source, module) }
+                }
+                _ => return Err(invalid()),
+            }
         }
         _ => return Err(invalid()),
     };
+    drop(startup);
     let mut port = Port::new(NonNull::new(raw).ok_or_else(invalid)?);
     drop(body);
     packet::reply(&channel, &FromPage::Completed { id }, None)?;
@@ -284,6 +370,10 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
         let id = command.id();
         if id <= last { return Err(invalid()); }
         last = id;
+        if extension && !matches!(command, ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }) {
+            return Err(invalid());
+        }
+        let _turn = extension.then(|| super::live::services::Turn::begin(&command)).transpose()?;
         if let ToPage::EvaluateByValue { .. } = command {
             let script = data.ok_or_else(invalid)?;
             let (reply, value) = super::live::Host::inspect_worker(id, &script)
@@ -317,6 +407,8 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
                 } else { None };
                 if let Some(state) = state {
                     FromPage::Worker { id, serial, action: WorkerAction::Registration(state) }
+                } else if extension && let Some(message) = take_extension(id).map_err(|_| invalid())? {
+                    message
                 } else if let Some(bytes) = port.message().map_err(|_| invalid())? {
                     FromPage::Worker { id, serial, action: WorkerAction::Message(bytes) }
                 } else if closed {
@@ -328,6 +420,24 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
                 } else {
                     FromPage::Idle { id }
                 }
+            }
+            ToPage::ExtensionTab { tab, window, event, .. } if extension => {
+                // SAFETY: the live service receives only validated identifiers and an lb_tab_event.
+                if !unsafe { lb_notify_tab(tab.get(), window.get(), event as c_int) } { return Err(invalid()); }
+                FromPage::Completed { id }
+            }
+            ToPage::ExtensionResult { serial, json, .. } if extension => {
+                // SAFETY: the worker copies the borrowed reply before running the Promise callback.
+                if !unsafe { lb_extension_result(serial.get(), span(json.as_bytes())) } { return Err(invalid()); }
+                FromPage::Completed { id }
+            }
+            ToPage::DispatchExtension { serial, tab, payload, .. } if extension => {
+                let data = span(payload.text().as_bytes());
+                // SAFETY: the service borrows the validated payload during one synchronous dispatch.
+                if !unsafe { lb_extension_request(serial.get(), tab.map_or(0, NonZeroU32::get), data, extension_kind(&payload)) } {
+                    return Err(invalid());
+                }
+                FromPage::Completed { id }
             }
             ToPage::Worker { serial: peer, event: WorkerEvent::Message(data), .. } if peer == serial => {
                 if service {

@@ -1,0 +1,245 @@
+--- a/crates/manganese/src/cli.rs
++++ b/crates/manganese/src/cli.rs
+@@ -11,4 +11,5 @@
+ pub enum Command {
+     Help, Version, DumpDom, Screenshot,
++    Window { profile: Option<PathBuf>, extensions: Option<String> },
+     DevTools { display: Display, port: u16, profile: Option<PathBuf>, user_agent: UserAgentPolicy, extensions: Option<String> },
+ }
+@@ -37,5 +38,5 @@
+ }
+
+-const WAYLAND: Argument = literal(&["--wayland"], "Show the active page in a Wayland window.");
++const WAYLAND: Argument = literal(&["--wayland"], "Open a window. Ctrl+L edits the address and Ctrl+Q quits. No debugger unless a port is requested.");
+ const HEADLESS: Argument = literal(&["--headless"], "Render without a window.");
+ const INPUT: Argument = literal(&["-"], "Read up to 1 MiB of UTF-8 HTML from stdin.");
+@@ -81,5 +82,5 @@
+         let headless = HEADLESS.name();
+         match self.command {
+-            Command::Help | Command::Version => name.into(),
++            Command::Help | Command::Version | Command::Window { .. } => name.into(),
+             Command::DumpDom | Command::Screenshot => format!("{headless} {name} {}", INPUT.name()),
+             Command::DevTools { port, .. } if example => format!("{headless} {name}={port}"),
+@@ -96,4 +97,5 @@
+ pub fn help() -> String {
+     let mut text = String::from("Usage\n");
++    writeln!(text, "  manganese {} [{}] [{}] [about:blank]", WAYLAND.name(), PROFILE.syntax(), EXTENSIONS.syntax()).unwrap();
+     for form in FORMS { writeln!(text, "  manganese {}", form.usage(false)).unwrap(); }
+     text.push_str("\nOptions\n");
+@@ -111,5 +113,5 @@
+         let args = flag.usage(true);
+         match flag.command {
+-            Command::Help | Command::Version | Command::DevTools { .. } => writeln!(text, "  manganese {args}"),
++            Command::Help | Command::Version | Command::Window { .. } | Command::DevTools { .. } => writeln!(text, "  manganese {args}"),
+             Command::DumpDom | Command::Screenshot => {
+                 let output = if flag.command == Command::Screenshot { " >page.png" } else { "" };
+@@ -118,4 +120,5 @@
+         }.unwrap();
+     }
++    text.push_str("  manganese --wayland\n");
+     text.push_str("\nReport problems at https://github.com/laputa-systems/manganese/issues\n");
+     text
+@@ -201,4 +204,7 @@
+         }
+     }
++    if display == Display::Wayland && port.is_none() && address.is_none() && user_agent.is_none() {
++        return Ok(Command::Window { profile, extensions });
++    }
+     let port = port.ok_or_else(|| format!("missing {}", PORT.name()))?;
+     Ok(Command::DevTools { display, port, profile, extensions, user_agent: user_agent.unwrap_or(UserAgentPolicy::Configurable) })
+@@ -252,4 +258,9 @@
+         assert_eq!(check("--headless --load-extension=/a,/b --remote-debugging-port=9"),
+             Ok(Command::DevTools { display: Display::Headless, port: 9, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: Some("/a,/b".into()) }));
++        assert_eq!(check("--wayland"), Ok(Command::Window { profile: None, extensions: None }));
++        assert_eq!(check("--wayland --user-data-dir profile --load-extension=/a about:blank"),
++            Ok(Command::Window { profile: Some("profile".into()), extensions: Some("/a".into()) }));
++        assert!(check("--wayland --remote-debugging-address=127.0.0.1").is_err());
++        assert!(check("--wayland --user-agent-policy=configurable").is_err());
+         assert_eq!(check("--wayland --remote-debugging-port=0"),
+             Ok(Command::DevTools { display: Display::Wayland, port: 0, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: None }));
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -30,7 +30,11 @@
+     interrupt::checkpoint()?;
+     let output = match command {
++        Command::Window { profile, extensions } => {
++            let loaded = extensions::load(extensions.as_deref(), profile.as_deref())?;
++            return devtools::serve(devtools::Mode::Window, profile.as_deref(), loaded);
++        }
+         Command::DevTools { display, port, profile, user_agent, extensions } => {
+             let loaded = extensions::load(extensions.as_deref(), profile.as_deref())?;
+-            return devtools::serve(display, port, profile.as_deref(), user_agent, loaded);
++            return devtools::serve(devtools::Mode::Debug { display, port, user_agent }, profile.as_deref(), loaded);
+         }
+         Command::Help => cli::help().into_bytes(),
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -529,6 +529,6 @@
+     }
+
+-    async fn run(mut self, endpoint: &Endpoint, scripts: Receiver<background::ScriptCall>) -> io::Result<()> {
+-        endpoint.navigate_initial_pages()?;
++    async fn run(mut self, endpoint: Option<&Endpoint>, scripts: Receiver<background::ScriptCall>) -> io::Result<()> {
++        if let Some(endpoint) = endpoint { endpoint.navigate_initial_pages()?; }
+         let Some(PageCommand::Navigate(initial)) = self.requests.recv().await else {
+             return Err(io::Error::other("missing startup page"));
+@@ -540,5 +540,5 @@
+         }
+         let interval = Duration::from_millis(if self.desktop.is_some() { 16 } else { 50 });
+-        eprintln!("DevTools listening on {}", endpoint.browser_url());
++        if let Some(endpoint) = endpoint { eprintln!("DevTools listening on {}", endpoint.browser_url()); }
+         loop {
+             interrupt::checkpoint()?;
+@@ -578,14 +578,16 @@
+ }
+
+-pub fn serve(display: crate::cli::Display, port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy,
+-             loaded: crate::extensions::Loaded) -> io::Result<()> {
+-    let desktop = match display {
+-        crate::cli::Display::Headless => None,
+-        crate::cli::Display::Wayland => Some(desktop::Desktop::connect()?),
++pub enum Mode {
++    Window,
++    Debug { display: crate::cli::Display, port: u16, user_agent: devtools_endpoint::cdp::UserAgentPolicy },
++}
++
++pub fn serve(mode: Mode, profile: Option<&std::path::Path>, loaded: crate::extensions::Loaded) -> io::Result<()> {
++    let desktop = match mode {
++        Mode::Debug { display: crate::cli::Display::Headless, .. } => None,
++        _ => Some(desktop::Desktop::connect()?),
+     };
+     let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
+-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+     let mut config = launch::embedded_config();
+-    config.user_agent_policy = user_agent;
+     let product = format!("Manganese/{}", env!("CARGO_PKG_VERSION"));
+     config.identity = Identity {
+@@ -596,20 +598,42 @@
+     let initial = Target::new(&RandomIds.target_id(), TargetKind::Page, BLANK, BLANK);
+     let registry = Registry::new(Box::new(RandomIds), None, vec![initial]).with_extensions(loaded.inventory);
+-    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::check_new_page)?;
++    let window;
++    let (endpoint, events, requests) = match mode {
++        Mode::Window => {
++            let (local, requests) = devtools_endpoint::endpoint::LocalBrowser::open(config, registry, crate::child::check_new_page)?;
++            window = local;
++            (None, window.event_publisher(), requests)
++        }
++        Mode::Debug { port, user_agent, .. } => {
++            config.user_agent_policy = user_agent;
++            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
++            let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::check_new_page)?;
++            let events = endpoint.event_publisher();
++            (Some(endpoint), events, requests)
++        }
++    };
+     let browser = Browser {
+         desktop, extensions: loaded.scripts,
+         network: crate::network::Session::new(), storage: storage.clone(),
+-        requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
++        requests: Rc::new(requests), tabs: Vec::new(), events, next_context: 1,
+         nodes: inspector::NodeIds::default(),
+     };
+-    let cookies = endpoint.register_cookie_owner()?;
+-    let cache = endpoint.register_cache_owner()?;
+-    let local = endpoint.register_local_storage()?;
+     let network = browser.network.clone();
+-    let controls = smol::future::or(network.serve(cookies), network.evict(cache));
+-    let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
+     let (scripts, pending) = smol::channel::bounded(crate::network::dedicated::MAX_QUEUED);
+-    let controls = smol::future::or(controls, background::serve(loaded.workers, &storage, &scripts));
+-    let result = smol::block_on(smol::future::or(browser.run(&endpoint, pending), controls));
++    let result = {
++        let run = browser.run(endpoint.as_ref(), pending);
++        let workers = background::serve(loaded.workers, &storage, &scripts);
++        let running = smol::future::or(run, workers);
++        if let Some(endpoint) = &endpoint {
++            let cookies = endpoint.register_cookie_owner()?;
++            let cache = endpoint.register_cache_owner()?;
++            let local = endpoint.register_local_storage()?;
++            let controls = smol::future::or(network.serve(cookies), network.evict(cache));
++            let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
++            smol::block_on(smol::future::or(running, controls))
++        } else {
++            smol::block_on(running)
++        }
++    };
+     let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))
+         .and_then(|cell| cell.into_inner().close());
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -298,5 +298,5 @@
+     config: Config,
+     pub(crate) registry: Arc<Mutex<Registry>>,
+-    address: SocketAddr,
++    address: Option<SocketAddr>,
+     pub(crate) sessions: Arc<Mutex<Vec<(Session, Weak<SessionSink>)>>>,
+     navigation: Option<NavigationSender>,
+@@ -330,8 +330,8 @@
+ impl Handler {
+     pub fn new(config: Config, registry: Registry, address: SocketAddr) -> Self {
+-        Self::with_navigation(config, registry, address, None)
++        Self::with_navigation(config, registry, Some(address), None)
+     }
+
+-    pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<NavigationSender>) -> Self {
++    pub(crate) fn with_navigation(config: Config, registry: Registry, address: Option<SocketAddr>, navigation: Option<NavigationSender>) -> Self {
+         Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Arc::new(Mutex::new(Vec::new())), download: Mutex::default(), download_items: Mutex::default(), local_storage: Default::default(), cache_clear: Default::default(), cookie_queries: Default::default(), navigation, fetch_id: std::sync::atomic::AtomicU64::new(1), auto: Mutex::new(Vec::new()) }
+     }
+@@ -830,5 +830,5 @@
+             None => (authority.clone(), Some(80)),
+         };
+-        host == self.address.ip().to_string() && port == Some(self.address.port())
++        self.address.is_some_and(|address| host == address.ip().to_string() && port == Some(address.port()))
+     }
+
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -558,4 +558,32 @@
+ }
+
++fn navigation_channel(host: PageHost) -> (NavigationSender, Receiver<PageCommand>) {
++    let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
++    (NavigationSender { host, sender, queued: Arc::new(AtomicUsize::new(0)) }, receiver)
++}
++
++/// Owns a window's page registry and navigation lifetime without a debugger listener.
++pub struct LocalBrowser {
++    handler: Arc<Handler>,
++    _lifetime: Sender<()>,
++}
++
++impl LocalBrowser {
++    /// Admit the startup pages to the same native navigation queue as an inspected window.
++    ///
++    /// # Errors
++    /// Fails if a renderer or navigation slot is unavailable.
++    pub fn open(config: Config, registry: Registry, can_open: fn() -> io::Result<()>) -> io::Result<(Self, NavigationReceiver)> {
++        let (sender, commands) = navigation_channel(PageHost::Native(can_open));
++        let handler = Arc::new(Handler::with_navigation(config, registry, None, Some(sender)));
++        if !handler.admit_initial_pages() { return Err(io::Error::other("could not admit startup page")); }
++        let (lifetime, stopped) = smol::channel::bounded(1);
++        Ok((Self { handler, _lifetime: lifetime }, NavigationReceiver { commands, stopped }))
++    }
++
++    /// A publisher does not keep this window alive.
++    pub fn event_publisher(&self) -> EventPublisher { EventPublisher(Arc::downgrade(&self.handler)) }
++}
++
+ impl std::fmt::Debug for Endpoint {
+     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+@@ -1205,6 +1233,5 @@
+     fn navigation_endpoint(address: SocketAddr, config: Config, registry: Registry, lifecycle: BrowserClose,
+         host: PageHost) -> io::Result<(Self, NavigationReceiver)> {
+-        let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
+-        let sender = NavigationSender { host, sender, queued: Arc::new(AtomicUsize::new(0)) };
++        let (sender, receiver) = navigation_channel(host);
+         let (endpoint, stopped) = Self::start_inner(address, config, registry, Some(sender), lifecycle)?;
+         Ok((endpoint, NavigationReceiver { commands: receiver, stopped }))
+@@ -1221,5 +1248,5 @@
+         let address = std_listener.local_addr()?;
+         let listener = nonblocking(std_listener.into())?;
+-        let handler = Arc::new(Handler::with_navigation(config, registry, address, navigation));
++        let handler = Arc::new(Handler::with_navigation(config, registry, Some(address), navigation));
+         let (stop, stopped) = smol::channel::bounded::<()>(1);
+         let shutdown = (lifecycle == BrowserClose::Available).then(|| stop.clone());

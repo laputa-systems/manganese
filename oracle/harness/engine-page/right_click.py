@@ -1,0 +1,163 @@
+"""Exercise the pinned Allow Right-Click component through the suite popup."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+from journey import (
+    SUITE_KEY, application, capture, connected, desktop_session, expect_paths, open_popup,
+    peer_key, prepare_loopback, presented_png, renderer_pool, screenshot_png, text,
+)
+from settings import ASSETS, IDENTITY, POPUP, press
+
+INJECT = {
+    'inject/allow-right-click/core.js': 'de5098c4b013e126573c3bf2585149a00a0f66b08a28938dd9d94274a9dd19de',
+    'inject/allow-right-click/mouse.js': '9382ddb4368e42b604c673c931607fbb9bf1060f8e2e4b2258d331297864dc0c',
+    'inject/allow-right-click/styles.js': '59dd2a775e2aaa3105c72fedd86e46401bad95771f2044f1e53b9695b92056c1',
+    'inject/allow-right-click/listen/isolated.js': '712887fdb236e3be757f0aff9197030d72d565f0c06a71f2e4df2f73a58609ed',
+    'inject/allow-right-click/listen/main.js': '9f5d8d1834dac396e08eb91ac2320f07cfe7cd3b731fbc7b6105af7ce2dde58f',
+    'inject/allow-right-click/user-select/isolated.js': 'cb352a3d9f91e9c3f6ee8af0c25c99c41e3d60a5faff9225f98719b9f4ceef7e',
+    'inject/allow-right-click/user-select/main.js': 'a14a268f46d6d3a939b51e3d7207848d021d6b2d692f99cabf766509d8f7c2ec',
+}
+SOURCE = 'f5fb76c5f23f929f341c969688b41adda5fc9293454abb395e1b29cd44a5b7ce'
+
+# Run the original component as a module with the two suite message routes.
+ENTRY = """
+const activeTabs = new Set();
+const arc = createAllowRightClickBackground({
+    setActive(tab, state) { if (state) activeTabs.add(tab); else activeTabs.delete(tab); }
+});
+chrome.runtime.onMessage.addListener((request, sender, reply) => {
+    if (arc.isMessage(request)) {
+        arc.handleMessage(request, sender);
+        reply({ok: true});
+        return false;
+    }
+    const tab = request.tabId;
+    const fail = error => reply({ok: false, error: String(error)});
+    if (request.kind === "allow-right-click/toggle") {
+        arc.toggle(tab).then(() => reply({ok: true}), fail);
+        return true;
+    }
+    if (request.kind === "allow-right-click/status") {
+        arc.readStatus(tab).then(value => {
+            if ((value === "ready") !== activeTabs.has(tab)) return fail("wrong action state");
+            reply({status: value === "ready" ? "on" : value === "removed" ? "off" : ""});
+        }, fail);
+        return true;
+    }
+    return false;
+});
+"""
+
+
+def package(suite: Path, root: Path, full: bool) -> None:
+    if full:
+        shutil.copytree(suite, root, ignore=shutil.ignore_patterns('_metadata'))
+    for name, checksum in (ASSETS | POPUP | INJECT).items():
+        data = (suite / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != checksum:
+            raise ValueError(f'expected production asset {name} at extensions 7e3cbdc')
+        if not full:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(data)
+    if full:
+        return
+    source = (suite.parent.parent / 'extension-allow-right-click/src/background.ts').read_bytes()
+    if hashlib.sha256(source).hexdigest() != SOURCE:
+        raise ValueError('expected Allow Right-Click at extensions 7e3cbdc')
+    transform = """import {stripTypeScriptTypes} from 'node:module';
+import {readFileSync} from 'node:fs';
+process.stdout.write(stripTypeScriptTypes(readFileSync(0, 'utf8')));"""
+    module = subprocess.run(['node', '--input-type=module', '-e', transform], input=source,
+                            stdout=subprocess.PIPE, check=True, timeout=15).stdout
+    (root / 'worker.js').write_bytes(module + ENTRY.encode())
+    manifest = {
+        'name': 'Browser Extensions', 'version': '0.1.0', 'key': SUITE_KEY, 'manifest_version': 3,
+        'action': {'default_popup': 'popup.html', 'default_title': 'Browser Extensions'},
+        'permissions': ['activeTab', 'scripting'], 'background': {'service_worker': 'worker.js', 'type': 'module'},
+    }
+    (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+
+
+def wait_for(client: capture.Cdp, session: str, expression: str, expected: str) -> None:
+    deadline = time.monotonic() + 8
+    while (state := text(client, session, expression)) != expected:
+        if time.monotonic() >= deadline:
+            raise ValueError(f'expected {expected!r}, got {state!r} from {expression!r}')
+        time.sleep(.04)
+
+
+def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None) -> None:
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,><p id=order style="user-select:none">Tea</p>'
+    witness = """(() => {
+        const event = new MouseEvent('contextmenu', {cancelable:true});
+        event.preventDefault();
+        return [event.defaultPrevented, document.getElementById('order').style.userSelect, typeof window.pointers].join('/');
+    })()"""
+    original = 'true/none/undefined'
+    with application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _), capture.visit(client, url) as page:
+        wait_for(client, page, witness, original)
+        for state, expected in [('Not active', 'false/initial/undefined'), ('On for this tab', original), ('Off for this tab', None)]:
+            target, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
+            wait_for(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''", state)
+            if desktop is not None:
+                presented_png(desktop[1], screenshot_png(client, popup))
+            if expected:
+                press(client, popup, 'arc-toggle', desktop)
+            elif desktop is not None:
+                peer_key(desktop[0], 1)
+            else:
+                client.send('Target.closeTarget', {'targetId': target})
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
+                raise ValueError('wrong popup detached')
+            if expected:
+                wait_for(client, page, witness, expected)
+            print('right-click', state, text(client, page, witness), flush=True)
+        expect_paths(requests, '/menu')
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--browser', type=Path)
+    target.add_argument('--hydrogen', type=Path)
+    parser.add_argument('--suite', type=Path, required=True, help='production dist/extension-suite from extensions 7e3cbdc')
+    parser.add_argument('--full', action='store_true', help='install the complete suite instead of just Allow Right-Click')
+    parser.add_argument('--tinyland', type=Path, help='drive the browser through native Wayland input')
+    args = parser.parse_args()
+    if args.tinyland and not args.browser:
+        parser.error('--tinyland requires --browser')
+    prepare_loopback()
+    with tempfile.TemporaryDirectory() as directory:
+        profile = Path(directory) / 'profile'
+        profile.mkdir(mode=0o700)
+        root = Path(directory).resolve() / 'extension-files'
+        package(args.suite.resolve(strict=True), root, args.full)
+        print('full suite' if args.full else 'Allow Right-Click component', flush=True)
+        if args.hydrogen:
+            print('Hydrogen r2', capture.verify_browser(args.hydrogen), flush=True)
+
+            def run(client: capture.Cdp, _: str) -> None:
+                installed = client.send('Extensions.loadUnpacked', {'path': str(root)})
+                if installed['id'] != IDENTITY:
+                    raise ValueError('unexpected extension ID')
+                exercise(client)
+            capture.replay(args.hydrogen, profile, '', ['right-click'], run)
+        elif args.tinyland:
+            with renderer_pool.delegated(), desktop_session(
+                args.browser, args.tinyland.resolve(strict=True), f'--user-data-dir={profile}', f'--load-extension={root}',
+            ) as (client, runtime, output):
+                exercise(client, (runtime, output))
+        else:
+            with renderer_pool.delegated(), connected(args.browser, profile, extensions=(root,)) as client:
+                exercise(client)
+
+
+if __name__ == '__main__':
+    main()

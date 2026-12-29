@@ -18,6 +18,10 @@ struct Preload {
 unsafe extern "C" {
     unsafe fn lb_open_with_scripts(html: *const u8, length: usize, scripts: *const Preload, count: usize) -> *mut c_void;
     unsafe fn lb_execute(page: *mut c_void, script: Span) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_take_popup_close(page: *mut c_void) -> bool;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_extension_reply(page: *mut c_void, slot: u8, serial: u32, text: Span, kind: c_int) -> bool;
     unsafe fn lb_identity(agent: Span, platform: Span, languages: *const Span, count: usize) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_emulate(width: u32, height: u32, locale: Span, time_zone: Span) -> c_int;
@@ -209,15 +213,30 @@ impl Host {
                 FromPage::Completed { id }
             }
             #[cfg(feature = "embedded")]
+            (ToPage::ExtensionMessage { message, .. }, None) => {
+                let slot = message.slot.map_or(0, WorldSlot::get);
+                // SAFETY: the live page and reply are borrowed only until dispatch completes.
+                if !unsafe { lb_extension_reply(self.page, slot, message.serial.get(), span(message.payload.text()),
+                    super::super::dedicated::extension_kind(&message.payload)) } {
+                    return Err(Failure::Internal);
+                }
+                FromPage::Completed { id }
+            }
+            #[cfg(feature = "embedded")]
             (ToPage::Worker { serial, event, .. }, None) => {
                 super::super::dedicated::deliver(serial, event)?;
                 FromPage::Completed { id }
             }
             (ToPage::TakeRequest { .. }, None) => {
                 #[cfg(feature = "embedded")]
+                // SAFETY: the worker owns this live top-level document throughout the call.
+                if unsafe { lb_take_popup_close(self.page) } { return Ok((FromPage::ClosePopup { id }, None)); }
+                #[cfg(feature = "embedded")]
                 if let Some(message) = super::super::frame::take(id) { return Ok((message, None)); }
                 #[cfg(feature = "embedded")]
                 if let Some(message) = super::socket::take(id) { return Ok((message, None)); }
+                #[cfg(feature = "embedded")]
+                if let Some(message) = super::super::dedicated::take_extension(id)? { return Ok((message, None)); }
                 #[cfg(feature = "embedded")]
                 if let Some(message) = super::super::dedicated::take(id)? { return Ok((message, None)); }
                 let mut path = [0; web_protocol::MAX_PATH];
@@ -229,6 +248,7 @@ impl Host {
                     None => {
                         if let Some(message) = super::super::frame::take(id) { return Ok((message, None)); }
                         if let Some(message) = super::socket::take(id) { return Ok((message, None)); }
+                        if let Some(message) = super::super::dedicated::take_extension(id)? { return Ok((message, None)); }
                         if let Some(message) = super::super::dedicated::take(id)? { return Ok((message, None)); }
                         if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
                         let mut delay = 0;

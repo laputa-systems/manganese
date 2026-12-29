@@ -1,0 +1,121 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -175,4 +175,18 @@
+ }
+
++/// Destination within a window's tab strip, excluding action popups.
++#[derive(Clone, Copy)]
++pub enum TabSelection {
++    Previous,
++    Next,
++    /// Zero-based position from the start of the strip.
++    Index(usize),
++    Last,
++}
++
++fn tab_strip(targets: &[Target], window: i32) -> impl DoubleEndedIterator<Item = &Target> + Clone {
++    targets.iter().filter(move |t| t.window_id == window && t.tab_id.is_some() && t.popup_for.is_none())
++}
++
+ impl<'a> TabInfo<'a> {
+     pub(crate) fn new(page: &'a Target, targets: &[Target]) -> Option<Self> {
+@@ -181,5 +195,5 @@
+             None
+         } else {
+-            let window = targets.iter().filter(|t| t.window_id == page.window_id && t.tab_id.is_some() && t.popup_for.is_none());
++            let window = tab_strip(targets, page.window_id);
+             let index = window.clone().position(|t| t.id == page.id)?;
+             let active = window.max_by_key(|t| t.activity)?.id == page.id;
+@@ -467,4 +481,27 @@
+     }
+
++    pub(crate) fn select_tab(&mut self, selection: TabSelection) {
++        let id = {
++            let mut tabs = tab_strip(&self.targets, self.active_window);
++            let destination = match selection {
++                TabSelection::Index(index) => tabs.nth(index),
++                TabSelection::Last => tabs.next_back(),
++                TabSelection::Next | TabSelection::Previous => {
++                    let Some(active) = tabs.clone().max_by_key(|t| t.activity) else { return; };
++                    if matches!(selection, TabSelection::Next) {
++                        let mut from_active = tabs.clone().skip_while(|t| t.id != active.id);
++                        from_active.nth(1).or_else(|| tabs.next())
++                    } else {
++                        let mut from_active = tabs.clone().rev().skip_while(|t| t.id != active.id);
++                        from_active.nth(1).or_else(|| tabs.next_back())
++                    }
++                }
++            };
++            let Some(tab) = destination else { return; };
++            tab.id.clone()
++        };
++        self.activate(&id);
++    }
++
+     /// Targets with the most recently used first.
+     pub fn by_activity(&self) -> Vec<&Target> {
+@@ -493,7 +530,5 @@
+         if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
+         let window = self.targets.iter().find(|t| t.closed.same_channel(caller))?.window_id;
+-        let page = self.targets.iter().filter(|t| {
+-            t.window_id == window && t.tab_id.is_some() && t.popup_for.is_none()
+-        }).max_by_key(|t| t.activity)?;
++        let page = tab_strip(&self.targets, window).max_by_key(|t| t.activity)?;
+         let index = TabInfo::new(page, &self.targets)?.strip?.index;
+         let id = page.extension_tab().ok()??;
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -568,4 +568,20 @@
+ pub struct EventPublisher(Weak<Handler>);
+
++/// Window commands issued by the browser's keyboard handler.
++#[derive(Clone, Copy)]
++pub enum TabCommand {
++    New,
++    Close,
++    DismissPopup,
++    Select(crate::registry::TabSelection),
++}
++
++impl EventPublisher {
++    /// Ignore commands for a window whose foreground page has since changed.
++    pub fn tab_command(&self, displayed: Option<&str>, command: TabCommand) {
++        if let Some(handler) = self.0.upgrade() { handler.tab_command(displayed, command); }
++    }
++}
++
+ impl EventPublisher {
+     /// Obtain the sending document's tab at enqueue time. A toolbar popup is not a tab.
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -464,4 +464,30 @@
+     }
+
++    pub(crate) fn tab_command(&self, displayed: Option<&str>, command: crate::endpoint::TabCommand) {
++        use crate::endpoint::TabCommand;
++        let mut registry = self.registry();
++        let selected = registry.selected_page(registry.active_window());
++        if selected.map(|page| page.id.as_str()) != displayed { return; }
++        match command {
++            TabCommand::New => {
++                let target = registry.create("about:blank");
++                if self.admit_target(&mut registry, &target).is_err() { return; }
++                drop(registry);
++                self.auto_created(&target);
++            }
++            TabCommand::Close | TabCommand::DismissPopup => {
++                let Some(page) = selected else { return; };
++                if matches!(command, TabCommand::DismissPopup) && registry.caller_popup(&page.closed()).is_none() {
++                    return;
++                }
++                let page = page.clone();
++                registry.close(&page.id);
++                drop(registry);
++                self.finish_close(&page.id, Some(&page));
++            }
++            TabCommand::Select(selection) => registry.select_tab(selection),
++        }
++    }
++
+     pub(crate) fn open_options(&self, extension: &str, caller: &smol::channel::Receiver<()>) -> bool {
+         let mut registry = self.registry();

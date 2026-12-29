@@ -12,7 +12,7 @@ mod inspection;
 
 #[cfg(feature = "local-page")]
 #[path = "services.rs"]
-mod services;
+pub(super) mod services;
 
 #[cfg(feature = "local-page")]
 #[path = "viewport.rs"]
@@ -36,6 +36,13 @@ mod tree;
 #[cfg_attr(all(feature = "pixels", not(feature = "requests")), link(name = "web-probe-pixels"))]
 #[cfg_attr(all(feature = "requests", not(feature = "pixels")), link(name = "web-probe-requests"))]
 #[cfg_attr(not(any(feature = "pixels", feature = "requests")), link(name = "web-probe"))]
+#[repr(C)]
+#[derive(Default)]
+struct FramePoint {
+    x: u32,
+    y: u32,
+}
+
 unsafe extern "C" {
     unsafe fn lb_initialize() -> c_int;
     #[cfg(feature = "embedded")]
@@ -50,7 +57,7 @@ unsafe extern "C" {
         output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_keyboard(page: *mut c_void, phase: u8, key: u8, units: *const u16, length: usize) -> c_int;
-    unsafe fn lb_mouse(page: *mut c_void, x: f64, y: f64, action: u32, click_count: u32) -> c_int;
+    unsafe fn lb_mouse(page: *mut c_void, x: f64, y: f64, action: u32, click_count: u32, point: &mut FramePoint) -> c_int;
     #[cfg(feature = "pixels")]
     unsafe fn lb_render(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     #[cfg(feature = "local-page")]
@@ -205,7 +212,7 @@ impl Host {
             (ToPage::Evaluate { id, .. } | ToPage::EvaluateByValue { id, .. }, Some(bytes)) => {
                 let source = Self::script_source(&bytes)?;
                 #[cfg(feature = "local-page")]
-                { self.inspect(id, inspection::Inspection::Immediate { source: &source, by_value, slot: None }) }
+                { self.inspect(id, inspection::Inspection::Immediate { source: &source, by_value, world: inspection::World::Main }) }
                 #[cfg(not(feature = "local-page"))]
                 {
                     let result = self.string_result(&source)?;
@@ -214,11 +221,22 @@ impl Host {
                 }
             }
             #[cfg(feature = "embedded")]
+            (ToPage::InstallExtension { id, slot, .. }, Some(bytes)) => {
+                self.install_extension(id, slot, &Self::script_source(&bytes)?)
+            }
+            #[cfg(feature = "embedded")]
+            (ToPage::EvaluateExtension { id, slot, .. }, Some(bytes)) => {
+                let source = Self::script_source(&bytes)?;
+                self.inspect(id, inspection::Inspection::Immediate {
+                    source: &source, by_value: true, world: inspection::World::Extension(slot),
+                })
+            }
+            #[cfg(feature = "embedded")]
             (ToPage::CreateWorld { id, slot }, None) => self.create_world(id, slot),
             #[cfg(feature = "embedded")]
             (ToPage::EvaluateWorld { id, slot, .. } | ToPage::EvaluateWorldByValue { id, slot, .. }, Some(bytes)) => {
                 let source = Self::script_source(&bytes)?;
-                self.inspect(id, inspection::Inspection::Immediate { source: &source, by_value, slot: Some(slot) })
+                self.inspect(id, inspection::Inspection::Immediate { source: &source, by_value, world: inspection::World::Inspector(slot) })
             }
             #[cfg(feature = "embedded")]
             (op @ (ToPage::Retain { .. } | ToPage::CallFunction { .. }), Some(bytes)) => self.inspect_object(&op, &bytes),
@@ -278,10 +296,12 @@ impl Host {
                     MouseAction::Press { click_count } => (1, click_count),
                     MouseAction::Release { click_count } => (2, click_count),
                 };
-                // SAFETY: the active document is exclusively borrowed on the owning thread.
-                let status = unsafe { lb_mouse(self.page, input.x(), input.y(), action, count.into()) };
+                let mut point = FramePoint::default();
+                // SAFETY: the active document and child point are exclusively borrowed for this turn.
+                let status = unsafe { lb_mouse(self.page, input.x(), input.y(), action, count.into(), &mut point) };
                 match status {
                     0 => Ok((FromPage::MouseProcessed { id }, None)),
+                    3 => Ok((FromPage::FrameInput { id, x: point.x, y: point.y }, None)),
                     1 | 2 => Err(Failure::Unsupported),
                     _ => Err(Failure::Internal),
                 }

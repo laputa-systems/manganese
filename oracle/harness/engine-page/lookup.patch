@@ -1,0 +1,59 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -581,10 +581,20 @@
+
+     pub(crate) fn query_active_tab(&self, extension: &str, caller: &smol::channel::Receiver<()>) -> Option<String> {
+-        if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
+         let window = self.targets.iter().find(|t| t.closed.same_channel(caller))?.window_id;
+         let page = tab_strip(&self.targets, window).max_by_key(|t| t.activity)?;
+-        let index = TabInfo::new(page, &self.targets)?.strip?.index;
++        self.extension_details(extension, page).map(|tab| format!("[{tab}]"))
++    }
++
++    pub(crate) fn lookup_tab(&self, extension: &str, tab: std::num::NonZeroU32) -> Option<String> {
++        let page = self.targets.iter().find(|t| t.extension_tab().ok().flatten() == Some(tab))?;
++        self.extension_details(extension, page)
++    }
++
++    fn extension_details(&self, extension: &str, page: &Target) -> Option<String> {
++        if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
++        let StripPosition { index, active } = TabInfo::new(page, &self.targets)?.strip?;
+         let id = page.extension_tab().ok()??;
+-        let mut tab = format!(r#"[{{"id":{id},"active":true,"index":{index},"windowId":{window},"pinned":false"#);
++        let window = page.window_id;
++        let mut tab = format!(r#"{{"id":{id},"active":{active},"index":{index},"windowId":{window},"pinned":false"#);
+         if page.active_grants.contains(extension) {
+             tab.push_str(",\"url\":");
+@@ -593,5 +603,5 @@
+             crate::json::protocol_string(&page.title, &mut tab);
+         }
+-        tab.push_str("}]");
++        tab.push('}');
+         Some(tab)
+     }
+@@ -922,4 +932,6 @@
+         assert!(list(&registry, "orders").contains(r#""url":"https://a.test/start""#));
+         assert!(!list(&registry, "notes").contains(r#""url""#));
++        assert!(registry.lookup_tab("absent", number).is_none());
++        assert!(!registry.lookup_tab("notes", number).unwrap().contains(r#""url""#));
+         assert!(registry.query_active_tab("absent", &popup).is_none());
+         for (url, granted) in [("https://a.test/next", true), ("https://b.test/", false), ("https://a.test/back", false)] {
+@@ -927,4 +939,6 @@
+             assert_eq!(registry.script_target("orders", number).is_some(), granted);
+             assert_eq!(list(&registry, "orders").contains(url), granted);
++            let details = registry.lookup_tab("orders", number).unwrap();
++            assert_eq!(list(&registry, "orders"), format!("[{details}]"));
+         }
+         let other = registry.create("https://b.test/");
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -641,4 +641,9 @@
+     }
+
++    /// Look up an open tab, including URL and title only for the caller's active grant.
++    pub fn lookup_tab(&self, extension: &str, tab: std::num::NonZeroU32) -> Option<String> {
++        self.0.upgrade()?.registry().lookup_tab(extension, tab)
++    }
++
+     /// Read or update one enabled package's action for the lifetime of the current document.
+     pub fn extension_action(&self, extension: &str, tab: std::num::NonZeroU32,

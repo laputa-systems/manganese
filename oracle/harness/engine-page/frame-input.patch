@@ -1,0 +1,42 @@
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -309,5 +309,5 @@
+             }
+             let input = WheelInput::new(x, y, dx, dy).map_err(|e| Error::Invalid(e.to_string()))?;
+-            return Ok(self.page.wheel(self.width, self.height, input)?);
++            return Ok(self.dispatch_wheel(input)?);
+         }
+         let (action, mask) = match (kind.as_str(), button) {
+@@ -321,5 +321,5 @@
+         }
+         let input = MouseInput::new(x, y, action).map_err(|e| Error::Invalid(e.to_string()))?;
+-        self.page.mouse(self.width, self.height, input)?;
++        self.dispatch_mouse(input)?;
+         Ok(())
+     }
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -287,8 +287,9 @@
+     }
+
+-    pub fn mouse(&mut self, width: u32, height: u32, input: web_protocol::MouseInput) -> io::Result<()> {
++    pub fn mouse(&mut self, width: u32, height: u32, input: web_protocol::MouseInput) -> io::Result<Option<(u32, u32)>> {
+         let (reply, _) = self.process.call(ToPage::Mouse { id: self.process.next, width, height, input }, None)?;
+         match reply {
+-            FromPage::MouseProcessed { .. } => Ok(()),
++            FromPage::MouseProcessed { .. } => Ok(None),
++            FromPage::FrameInput { x, y, .. } => Ok(Some((x, y))),
+             _ => Err(io::ErrorKind::InvalidData.into()),
+         }
+@@ -296,8 +297,9 @@
+
+
+-    pub fn wheel(&mut self, width: u32, height: u32, input: web_protocol::WheelInput) -> io::Result<()> {
++    pub fn wheel(&mut self, width: u32, height: u32, input: web_protocol::WheelInput) -> io::Result<Option<(u32, u32)>> {
+         let (reply, _) = self.process.call(ToPage::Wheel { id: self.process.next, width, height, input }, None)?;
+         match reply {
+-            FromPage::WheelProcessed { .. } => Ok(()),
++            FromPage::WheelProcessed { .. } => Ok(None),
++            FromPage::FrameInput { x, y, .. } => Ok(Some((x, y))),
+             _ => Err(io::ErrorKind::InvalidData.into()),
+         }

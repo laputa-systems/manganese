@@ -58,6 +58,18 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/popup.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/settings.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/selection.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/action.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/background.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/frame-input.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/worker-settings.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/sender.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scripting.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/shortcuts.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/address.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/standalone.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/notify.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/badge.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/desk-history.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/lookup.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \
@@ -72,6 +84,8 @@ jaq -se --to toml '
         .dependencies."img-jpeg" = {path: "../../vendor/img/codecs/jpeg"} |
         .dependencies.graviola = (."dev-dependencies"."rustls-graviola" | del(.features)) |
         .dependencies.websocket = {path: "../websocket"} |
+        .package.build = "../../oracle/harness/engine-page/address_font.rs" |
+        ."build-dependencies" = {"glyph-masks": {workspace: true}, "glyph-outlines": {workspace: true}} |
         .dependencies."input-xkb" = {path: "../input-xkb"} |
         .dependencies."ozone-wayland" = {path: "../ozone-wayland"} |
         .dependencies.rand_chacha = "=0.3.1") +
@@ -81,7 +95,7 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["graviola","img-jpeg","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket"]
+            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"

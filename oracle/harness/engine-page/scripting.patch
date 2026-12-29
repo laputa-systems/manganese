@@ -1,0 +1,201 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -482,4 +482,12 @@
+     }
+
++    pub(crate) fn script_target(&self, extension: &str, tab: std::num::NonZeroU32) -> Option<&Target> {
++        if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
++        self.targets.iter().find(|page| {
++            page.extension_tab().ok().flatten() == Some(tab) && page.active_grants.contains(extension)
++                && web_origin(&page.url).is_some()
++        })
++    }
++
+     pub(crate) fn query_active_tab(&self, extension: &str, caller: &smol::channel::Receiver<()>) -> Option<String> {
+         if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
+@@ -501,4 +509,8 @@
+     }
+
++    pub(crate) fn caller_popup(&self, caller: &smol::channel::Receiver<()>) -> Option<&Target> {
++        self.targets.iter().find(|page| page.popup_for.is_some() && page.closed.same_channel(caller))
++    }
++
+     pub(crate) fn background_popup(&self) -> Option<&Target> {
+         let foreground = self.selected_page(self.active_window);
+@@ -782,6 +794,13 @@
+         let lifetime = page.closed();
+         let tab = page.tab_id.as_deref().unwrap();
++        let number = page.extension_tab().unwrap().unwrap();
++        assert!(registry.script_target("orders", number).is_none());
+         assert_eq!(registry.trigger_action("orders", tab), Ok(()));
+         let popup = registry.popup(&page.id).unwrap().closed();
++        assert_eq!(registry.script_target("orders", number).unwrap().id, page.id);
++        assert!(registry.script_target("notes", number).is_none());
++        assert!(registry.script_target("orders", std::num::NonZeroU32::MAX).is_none());
++        assert!(registry.caller_popup(&lifetime).is_none());
++        assert!(registry.caller_popup(&popup).is_some());
+         let list = |registry: &Registry, id| registry.query_active_tab(id, &popup).unwrap();
+         assert!(list(&registry, "orders").contains(r#""url":"https://a.test/start""#));
+@@ -790,4 +809,5 @@
+         for (url, granted) in [("https://a.test/next", true), ("https://b.test/", false), ("https://a.test/back", false)] {
+             registry.commit_navigation(&page.id, &lifetime, NavigationKind::New, url, url, None).unwrap();
++            assert_eq!(registry.script_target("orders", number).is_some(), granted);
+             assert_eq!(list(&registry, "orders").contains(url), granted);
+         }
+@@ -797,4 +817,5 @@
+         let id = registry.popup(&page.id).unwrap().id.clone();
+         assert!(registry.close(&id));
++        assert!(registry.caller_popup(&popup).is_none());
+         assert!(registry.query_active_tab("orders", &popup).is_none());
+     }
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -580,4 +580,12 @@
+     }
+
++    /// Resolve the activeTab grant to the live target that received it.
++    /// The browser host checks the calling package's scripting permission.
++    pub fn script_target(&self, extension: &str, tab: std::num::NonZeroU32) -> Option<String> {
++        let handler = self.0.upgrade()?;
++        let registry = handler.registry();
++        Some(registry.script_target(extension, tab)?.id.clone())
++    }
++
+     /// Return the permitted JSON tab list for a browser-selected extension document.
+     pub fn query_active_tab(&self, extension: &str, caller: &TargetLifetime) -> Option<String> {
+@@ -590,4 +598,11 @@
+     }
+
++    /// Honor a document's own close request only for a current toolbar popup.
++    pub fn close_popup(&self, document: &CommittedDocument) {
++        if !document.is_closed() && let Some(handler) = self.0.upgrade() {
++            handler.close_popup(&document.target.0);
++        }
++    }
++
+     /// Dismiss popups that lost focus, after delivering the initiating command's reply.
+     pub fn dismiss_background_popups(&self) {
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -139,4 +139,5 @@
+
+ pub enum PageRequest {
++    ClosePopup,
+     Extension(web_protocol::ExtensionMessage),
+     RemoteFrame(web_protocol::FrameAction),
+@@ -318,4 +319,5 @@
+             FromPage::Request { serial, kind, reference, .. } => Ok(Some(PageRequest::Transfer { serial, kind, reference })),
+             FromPage::RemoteFrame { action, .. } => Ok(Some(PageRequest::RemoteFrame(action))),
++            FromPage::ClosePopup { .. } => Ok(Some(PageRequest::ClosePopup)),
+             FromPage::ExtensionMessage { message, .. } => Ok(Some(PageRequest::Extension(message))),
+             FromPage::Worker { serial, action, .. } => Ok(Some(PageRequest::Worker { serial, action })),
+@@ -601,4 +603,19 @@
+     }
+
++    pub(super) fn install_extension(&mut self, slot: web_protocol::WorldSlot, source: &str) -> io::Result<()> {
++        let data = Utf16::Script.encode(&source.encode_utf16().collect::<Vec<_>>()).map_err(io::Error::other)?;
++        let request = ToPage::InstallExtension { id: self.process.next, slot, bytes: data.len() as u32 };
++        match self.process.call(request, Some(&data))?.0 {
++            FromPage::WorldCreated { slot: created, .. } if created == slot => Ok(()),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
++    pub(super) fn evaluate_extension(&mut self, slot: web_protocol::WorldSlot, source: &str) -> io::Result<Evaluation> {
++        let data = Utf16::Script.encode(&source.encode_utf16().collect::<Vec<_>>()).map_err(io::Error::other)?;
++        let request = ToPage::EvaluateExtension { id: self.process.next, slot, bytes: data.len() as u32 };
++        self.read_evaluation(request, Some(&data))
++    }
++
+     pub(super) fn create_world(&mut self, slot: web_protocol::WorldSlot) -> io::Result<()> {
+         let request = ToPage::CreateWorld { id: self.process.next, slot };
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -143,4 +143,8 @@
+                     continue;
+                 }
++                PageRequest::ClosePopup => {
++                    events.close_popup(&self.document);
++                    return Ok(());
++                }
+                 PageRequest::Extension(message) => {
+                     let tab = events.extension_sender(&self.frame, &self.document)?;
+@@ -289,9 +293,10 @@
+ enum Event {
+     Page(Option<PageCommand>),
++    Script(background::ScriptCall),
+     Renderer(usize, Option<Action>),
+     Checkpoint,
+ }
+
+-async fn next(requests: &NavigationReceiver, tabs: &mut [Tab], interval: Duration) -> Event {
++async fn next(requests: &NavigationReceiver, tabs: &mut [Tab], scripts: &Receiver<background::ScriptCall>, interval: Duration) -> Event {
+     let check = Instant::now() + interval;
+     let deadline = tabs.iter().filter_map(Tab::wake).fold(check, Instant::min);
+@@ -311,5 +316,12 @@
+         Event::Checkpoint
+     };
+-    smol::future::or(async { Event::Page(requests.recv().await) }, smol::future::or(inspector, stop)).await
++    let script = async {
++        match scripts.recv().await {
++            Ok(call) => Event::Script(call),
++            Err(_) => Event::Page(None),
++        }
++    };
++    let controls = smol::future::or(async { Event::Page(requests.recv().await) }, script);
++    smol::future::or(controls, smol::future::or(inspector, stop)).await
+ }
+
+@@ -507,5 +519,15 @@
+     }
+
+-    async fn run(mut self, endpoint: &Endpoint) -> io::Result<()> {
++    fn inject(&mut self, call: &background::ScriptCall) -> Option<String> {
++        if call.reply.is_closed() { return None; }
++        let frame = self.events.script_target(&call.extension, call.tab)?;
++        let extension = self.extensions.iter().find(|item| item.id == call.extension)?;
++        let tab = self.tabs.iter_mut().find(|tab| tab.frame == frame && !tab.document.is_closed())?;
++        let result = tab.run_script(extension, &call.script, &self.events);
++        if let Some(desktop) = &mut self.desktop { desktop.changed(&frame); }
++        result
++    }
++
++    async fn run(mut self, endpoint: &Endpoint, scripts: Receiver<background::ScriptCall>) -> io::Result<()> {
+         endpoint.navigate_initial_pages()?;
+         let Some(PageCommand::Navigate(initial)) = self.requests.recv().await else {
+@@ -526,5 +548,9 @@
+                 return Ok(());
+             }
+-            match next(&self.requests, &mut self.tabs, interval).await {
++            match next(&self.requests, &mut self.tabs, &scripts, interval).await {
++                Event::Script(call) => {
++                    let json = self.inject(&call).unwrap_or_default();
++                    let _ = call.reply.try_send(json);
++                }
+                 Event::Page(None) => return Ok(()),
+                 Event::Page(Some(PageCommand::StopLoading(stop))) => { stop.respond(); }
+@@ -583,6 +609,7 @@
+     let controls = smol::future::or(network.serve(cookies), network.evict(cache));
+     let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
+-    let controls = smol::future::or(controls, background::serve(loaded.workers, &storage));
+-    let result = smol::block_on(smol::future::or(browser.run(&endpoint), controls));
++    let (scripts, pending) = smol::channel::bounded(crate::network::dedicated::MAX_QUEUED);
++    let controls = smol::future::or(controls, background::serve(loaded.workers, &storage, &scripts));
++    let result = smol::block_on(smol::future::or(browser.run(&endpoint, pending), controls));
+     let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))
+         .and_then(|cell| cell.into_inner().close());
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -478,4 +478,12 @@
+     }
+
++    pub(crate) fn close_popup(&self, caller: &smol::channel::Receiver<()>) {
++        let mut registry = self.registry();
++        let Some(page) = registry.caller_popup(caller).cloned() else { return; };
++        registry.close(&page.id);
++        drop(registry);
++        self.finish_close(&page.id, Some(&page));
++    }
++
+     pub(crate) fn dismiss_background_popups(&self) {
+         loop {

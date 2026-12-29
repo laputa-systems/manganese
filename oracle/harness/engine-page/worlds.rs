@@ -19,6 +19,15 @@ impl Worlds {
         }
         Self { reserved, contexts: Vec::new() }
     }
+
+    fn available(&self) -> Option<WorldSlot> {
+        let index = self.reserved.iter().position(|used| !used)?;
+        WorldSlot::new(index as u8 + 1).ok()
+    }
+
+    fn reserve(&mut self, slot: WorldSlot) {
+        self.reserved[usize::from(slot.get() - 1)] = true;
+    }
 }
 
 impl IsolatedWorld {
@@ -35,6 +44,42 @@ impl IsolatedWorld {
 }
 
 impl Tab {
+    pub(super) fn run_script(&mut self, extension: &crate::extensions::Injection, script: &web_protocol::ExtensionScript,
+                             events: &EventPublisher) -> Option<String> {
+        let (route, runtime, source) = extension.script(script)?;
+        if matches!(script, web_protocol::ExtensionScript::AllFramesFile(_)) {
+            let selector = "iframe, frame".encode_utf16().collect::<Vec<_>>();
+            if self.page.query_selector(0, &selector).ok()?.is_some() { return None; }
+        }
+        let result = if matches!(script, web_protocol::ExtensionScript::MainFile(_)) {
+            self.page.evaluate(&source.encode_utf16().collect::<Vec<_>>(), true, false, None)
+        } else {
+            let slot = match self.mailbox.world(route) {
+                Some(slot) => slot,
+                None => {
+                    let slot = self.worlds.available()?;
+                    self.page.install_extension(slot, runtime).ok()?;
+                    self.worlds.reserve(slot);
+                    self.mailbox.bind(Some(slot), route);
+                    slot
+                }
+            };
+            self.page.evaluate_extension(slot, source)
+        };
+        self.poll_requests(events).ok()?;
+        let value = match result.ok()? {
+            Evaluation::ByValue(value) => value,
+            Evaluation::Returned(Value::Boolean(value)) => InspectorValue::Boolean(value),
+            Evaluation::Returned(Value::Number(n)) if n.is_finite() => InspectorValue::Number(n),
+            Evaluation::Returned(Value::String(units)) => InspectorValue::String(units),
+            Evaluation::Returned(Value::Undefined | Value::Null | Value::Number(_)) => InspectorValue::Null,
+            _ => return None,
+        };
+        let mut json = String::new();
+        write_value(&value, &mut json);
+        (json.len() <= web_protocol::MAX_WORKER_MESSAGE).then_some(json)
+    }
+
     fn create_isolated_world(&mut self, params: Option<&[u8]>) -> Result<String> {
         use FieldKind::{Bool, String as Text};
         let [frame, name, access, alias] = fields(params, [
@@ -56,11 +101,10 @@ impl Tab {
         if !name.is_empty() && let Some(world) = self.worlds.contexts.iter().find(|world| world.name == name) {
             return Ok(reply(world.id(self.context)));
         }
-        let index = self.worlds.reserved.iter().position(|used| !used)
+        let slot = self.worlds.available()
             .ok_or_else(|| Error::Unavailable("Isolated world limit reached".into()))?;
-        let slot = WorldSlot::new(index as u8 + 1).map_err(|_| Error::Unavailable("Invalid world slot".into()))?;
         self.page.create_world(slot)?;
-        self.worlds.reserved[index] = true;
+        self.worlds.reserve(slot);
         let world = IsolatedWorld { slot, name, unique: UniqueContextId::random() };
         let id = world.id(self.context);
         self.runtime.retain(RendererClient::is_active);

@@ -1,6 +1,7 @@
 //! Browser-side unpacked MV3 content scripts and extension documents. The renderer receives source and a
 //! document-local world slot. It never sees a directory or a file descriptor.
 
+use crate::network::dedicated::background::{Background, Mailbox, Route};
 use base64::Engine as _;
 use devtools_endpoint::{cbor::{Token, Tokenizer}, json_parser::to_cbor, registry::ExtensionInfo};
 use graviola::hashing::{Hash, Sha256};
@@ -14,6 +15,7 @@ use web_protocol::{MAX_PRELOADS, MAX_SCRIPT, WorldSlot};
 pub(crate) struct Loaded {
     pub inventory: Vec<ExtensionInfo>,
     pub scripts: Vec<Injection>,
+    pub workers: Vec<Background>,
 }
 
 // Chromium encodes the first 128 bits of SHA-256 using digits a through p.
@@ -28,6 +30,8 @@ pub(crate) struct Injection {
     groups: Vec<ContentScript>,
     runtime: Option<String>,
     package: Option<Rc<ExtensionPackage>>,
+    route: Option<Route>,
+    scripting: bool,
 }
 
 pub(crate) struct ExtensionPackage {
@@ -38,7 +42,7 @@ pub(crate) struct ExtensionPackage {
 }
 
 impl ExtensionPackage {
-    fn read(dir: &File, id: &str, pages: &[&str], budget: &mut usize,
+    fn read(dir: &File, id: &str, pages: &[&str], budget: &mut usize, scripting: bool,
             storage: Option<profile_local_storage::StorageKey>) -> io::Result<Self> {
         // Package only local documents and parser assets. After startup
         // neither a URL nor a renderer message can name a filesystem object.
@@ -54,20 +58,24 @@ impl ExtensionPackage {
         }
         let mut assets = std::collections::HashMap::new();
         let mut remaining = 512;
-        let mut queue = vec![(dir.try_clone()?, "")];
+        let mut queue = vec![(dir.try_clone()?, String::new())];
         while let Some((root, prefix)) = queue.pop() {
             for entry in rustix::fs::Dir::read_from(&root)? {
                 if remaining == 0 { return Err(invalid()); }
                 remaining -= 1;
                 let entry = entry?;
                 let Ok(file) = entry.file_name().to_str() else { continue; };
-                if file == "chunks" && prefix.is_empty() {
+                if !filename(file) || matches!(file, "." | "..") { continue; }
+                let subtree = scripting && (prefix == "/inject" || prefix.starts_with("/inject/"));
+                if (prefix.is_empty() && (file == "chunks" || (scripting && file == "inject")))
+                    || (subtree && entry.file_type() == rustix::fs::FileType::Directory)
+                {
                     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
                     let child = openat2(&root, file, flags, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS)?;
-                    queue.push((File::from(child), "/chunks"));
+                    queue.push((File::from(child), format!("{prefix}/{file}")));
                     continue;
                 }
-                if !filename(file) || !(file.ends_with(".css") || file.ends_with(".js")) { continue; }
+                if !(file.ends_with(".js") || (!subtree && file.ends_with(".css"))) { continue; }
                 let body = read(&root, file, *budget)?.into_bytes();
                 *budget -= body.len();
                 if assets.insert(format!("{prefix}/{file}"), body).is_some() { return Err(invalid()); }
@@ -85,6 +93,7 @@ impl ExtensionPackage {
             Destination::ClassicScript if path.ends_with(".js") => {}
             _ => return Err(FetchFailure::Unsupported),
         }
+        if path.starts_with("/inject/") { return Err(FetchFailure::Resource); }
         let body = self.assets.get(path).ok_or(FetchFailure::Resource)?;
         Ok(crate::network::Resource { path: path.to_owned(), body: body.clone(), child: None })
     }
@@ -97,19 +106,37 @@ struct ContentScript {
 }
 
 impl Injection {
-    pub(crate) fn document(&self, address: &str) -> Option<(Rc<ExtensionPackage>, Vec<u8>, String)> {
+    pub(crate) fn script<'a>(&'a self, script: &'a web_protocol::ExtensionScript) -> Option<(&'a Route, &'a str, &'a str)> {
+        if !self.scripting { return None; }
+        let source = match script {
+            web_protocol::ExtensionScript::File(path) | web_protocol::ExtensionScript::AllFramesFile(path)
+                | web_protocol::ExtensionScript::MainFile(path) => {
+                if !path.ends_with(".js") { return None; }
+                let path = path.strip_prefix('/').unwrap_or(path);
+                let bytes = self.package.as_ref()?.assets.get(&format!("/{path}"))?;
+                std::str::from_utf8(bytes).ok()?
+            }
+            web_protocol::ExtensionScript::Function(source) => source,
+        };
+        if source.len() > MAX_SCRIPT { return None; }
+        Some((self.route.as_ref()?, self.runtime.as_deref()?, source))
+    }
+
+    pub(crate) fn document(&self, address: &str, mailbox: &mut Mailbox) -> Option<(Rc<ExtensionPackage>, Vec<u8>, String)> {
         let package = self.package.as_ref()?;
         let html = package.pages.get(address)?;
+        if let Some(route) = &self.route { mailbox.bind(None, route); }
         Some((Rc::clone(package), html.clone(), self.runtime.clone()?))
     }
 
-    pub(crate) fn append(&self, url: &Url, batch: &mut Vec<(Option<WorldSlot>, String)>) {
+    pub(crate) fn append(&self, url: &Url, batch: &mut Vec<(Option<WorldSlot>, String)>, mailbox: &mut Mailbox) {
         let mut runtime = self.runtime.as_ref();
         for group in &self.groups {
             if !group.origins.iter().any(|p| p.scheme() == url.scheme() && p.host() == url.host()) {
                 continue;
             }
             if group.world.is_some() && let Some(source) = runtime.take() {
+                if let Some(route) = &self.route { mailbox.bind(group.world, route); }
                 batch.push((group.world, source.clone()));
             }
             batch.extend(group.scripts.iter().map(|script| (group.world, script.clone())));
@@ -217,7 +244,25 @@ fn content_script(
     Ok(ContentScript { origins, scripts, world })
 }
 
-fn action_popup(tokens: &mut Tokenizer<'_>) -> io::Result<String> {
+fn module_worker(tokens: &mut Tokenizer<'_>) -> io::Result<String> {
+    begin(tokens, Token::MapStart)?;
+    let (mut path, mut module) = (None, false);
+    while tokens.token() != Token::Stop {
+        match string(tokens)?.as_str() {
+            "service_worker" if path.is_none() => path = Some(string(tokens)?),
+            "type" if !module && string(tokens)? == "module" => module = true,
+            _ => return Err(invalid()),
+        }
+    }
+    tokens.next();
+    let path = path.ok_or_else(invalid)?;
+    if !module || !path.ends_with(".js") || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
+        return Err(invalid());
+    }
+    Ok(path)
+}
+
+fn action_popup(tokens: &mut Tokenizer<'_>) -> io::Result<(String, Option<String>)> {
     begin(tokens, Token::MapStart)?;
     let mut title = None;
     let mut popup = None;
@@ -229,7 +274,7 @@ fn action_popup(tokens: &mut Tokenizer<'_>) -> io::Result<String> {
         }
     }
     tokens.next();
-    popup.ok_or_else(invalid)
+    Ok((popup.ok_or_else(invalid)?, title))
 }
 
 fn version(value: &str) -> bool {
@@ -256,11 +301,12 @@ pub(crate) fn load(paths: Option<&str>, profile: Option<&std::path::Path>) -> io
             return read_extensions(std::iter::once(path.as_path()), false);
         }
     }
-    Ok(Loaded { inventory: Vec::new(), scripts: Vec::new() })
+    Ok(Loaded { inventory: Vec::new(), scripts: Vec::new(), workers: Vec::new() })
 }
 
 fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled: bool) -> io::Result<Loaded> {
     let mut inventory = Vec::<ExtensionInfo>::new();
+    let mut workers = Vec::new();
     let mut scripts = Vec::new();
     let mut remaining = MAX_SCRIPT;
     let mut count = MAX_PRELOADS;
@@ -283,9 +329,13 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let (mut mv3, mut name, mut number) = (false, None, None);
         let mut key = None;
         let mut options_page = None;
+        let mut background = None;
         let mut popup = None;
+        let mut action_title = None;
         let mut storage = false;
         let mut active_tab = false;
+        let mut permissions = false;
+        let mut scripting = false;
         let mut groups = Vec::new();
         while tokens.token() != Token::Stop {
             match string(&mut tokens)?.as_str() {
@@ -299,16 +349,23 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     if bytes.is_empty() { return Err(invalid()); }
                     key = Some(bytes);
                 }
-                "permissions" if !storage && !active_tab => {
+                "permissions" if !permissions => {
+                    permissions = true;
                     for permission in strings(&mut tokens)? {
                         match permission.as_str() {
                             "storage" if !storage => storage = true,
                             "activeTab" if !active_tab => active_tab = true,
+                            "scripting" if !scripting => scripting = true,
                             _ => return Err(invalid()),
                         }
                     }
                 }
-                "action" if popup.is_none() => popup = Some(action_popup(&mut tokens)?),
+                "background" if background.is_none() => background = Some(module_worker(&mut tokens)?),
+                "action" if popup.is_none() => {
+                    let (path, title) = action_popup(&mut tokens)?;
+                    popup = Some(path);
+                    action_title = title;
+                }
                 "options_page" if options_page.is_none() => options_page = Some(string(&mut tokens)?),
                 "name" if name.is_none() => name = Some(string(&mut tokens)?),
                 "version" if number.is_none() => number = Some(string(&mut tokens)?),
@@ -327,42 +384,99 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         if !mv3 || (groups.is_empty() && pages.is_empty()) { return Err(invalid()); }
         if storage && (pages.is_empty() || !groups.is_empty()) { return Err(invalid()); }
         if active_tab && popup.is_none() { return Err(invalid()); }
+        if scripting && (background.is_none() || pages.is_empty()) { return Err(invalid()); }
         let id = extension_id(key.as_deref().unwrap_or(identity));
         if inventory.iter().any(|item| item.id == id) { return Err(invalid()); }
         let package = if pages.is_empty() { None } else {
             let area = storage.then(|| profile_local_storage::StorageKey::extension_local(
                 &id, &extension_id(identity))).transpose().map_err(|_| invalid())?;
-            Some(Rc::new(ExtensionPackage::read(&dir, &id, &pages, &mut package_bytes, area)?))
+            Some(Rc::new(ExtensionPackage::read(&dir, &id, &pages, &mut package_bytes, scripting, area)?))
         };
-        let runtime = if package.is_some() || groups.iter().any(|group| group.world.is_some()) {
+        let isolated = groups.iter().any(|group| group.world.is_some());
+        let route = if let Some(path) = background {
+            if !isolated && package.is_none() { return Err(invalid()); }
+            let settings = package.as_ref().and_then(|package| package.storage.clone());
+            let mut preload = runtime_script(&id, &text);
+            preload.push_str(";\n");
+            preload.push('(');
+            preload.push_str(include_str!("extension-listener.js"));
+            preload.push_str(")(");
+            preload.push_str(include_str!("extension-ports.js"));
+            for (enabled, install) in [
+                (settings.is_some(), include_str!("extension-storage.js")),
+                (scripting, include_str!("extension-scripting.js")),
+                (popup.is_some(), include_str!("extension-badge.js")),
+            ] {
+                preload.push(',');
+                preload.push_str(if enabled { install } else { "undefined" });
+            }
+            preload.push(')');
+            let source = read(&dir, &path, package_bytes.min(MAX_SCRIPT))?;
+            package_bytes = package_bytes.checked_sub(preload.len() + source.len()).ok_or_else(invalid)?;
+            let (route, worker) = Background::module(&id, &path, preload, &source, settings)?;
+            workers.push(worker);
+            Some(route)
+        } else { None };
+        let runtime = if package.is_some() || isolated {
             count = count.checked_sub(1).ok_or_else(invalid)?;
             let mut source = runtime_script(&id, &text);
-            if package.is_some() {
-                source.push_str(";\n(");
-                source.push_str(include_str!("extension-action.js"));
-                source.push_str(")(");
-                if storage { source.push_str(include_str!("extension-storage.js")); }
-                source.push(')');
+            if route.is_some() || package.is_some() {
+                source.push_str(";\n");
+                if route.is_some() {
+                    source.push('(');
+                    source.push_str(include_str!("extension-send.js"));
+                    source.push_str(")(");
+                    source.push_str(include_str!("extension-ports.js"));
+                    source.push(',');
+                }
+                if package.is_some() {
+                    source.push('(');
+                    source.push_str(include_str!("extension-action.js"));
+                    source.push_str(")(");
+                    if storage { source.push_str(include_str!("extension-storage.js")); }
+                    source.push(')');
+                }
+                if route.is_some() { source.push(')'); }
             }
             remaining = remaining.checked_sub(source.encode_utf16().count() * 2).ok_or_else(invalid)?;
             Some(source)
         } else {
             None
         };
-        scripts.push(Injection { id: id.clone(), groups, runtime, package });
         inventory.push(ExtensionInfo {
+            observer: route.clone().map(|route| Box::new(route) as Box<dyn devtools_endpoint::registry::TabObserver>),
+            action_title,
             popup: popup.map(|page| format!("chrome-extension://{id}/{page}")),
             options: options_page.map(|page| format!("chrome-extension://{id}/{page}")), active_tab,
-            id, enabled, path: canonical, name: name.ok_or_else(invalid)?,
+            id: id.clone(), enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
+        scripts.push(Injection { id, groups, runtime, package, route, scripting });
     }
-    Ok(Loaded { inventory, scripts })
+    Ok(Loaded { inventory, scripts, workers })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_one_local_module_worker_entry() {
+        let parse = |input: &str| {
+            let data = to_cbor(input.as_bytes()).unwrap();
+            module_worker(&mut Tokenizer::new(&data))
+        };
+        assert_eq!(parse(r#"{"type":"module","service_worker":"orders/app.js"}"#).unwrap(), "orders/app.js");
+        for invalid in [
+            r#"{"service_worker":"app.js"}"#,
+            r#"{"type":"classic","service_worker":"app.js"}"#,
+            r#"{"type":"module","scripts":["app.js"]}"#,
+            r#"{"type":"module","service_worker":"https://example.com/app.js"}"#,
+            r#"{"type":"module","service_worker":"app.js?ver=1"}"#,
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn match_on_final_scheme_and_exact_host_across_ports() {
@@ -375,14 +489,15 @@ mod tests {
         let injection = Injection {
             id: "orders".into(),
             groups: vec![group(None, "ordinary"), group(world, "1"), group(world, "2")],
-            runtime: Some("init".into()), package: None,
+            runtime: Some("init".into()), package: None, route: None, scripting: false,
         };
         let mut batch = Vec::new();
+        let mut mailbox = Mailbox::default();
         for url in ["http://example.com/", "https://a.example.com/", "https://example.com@else.test/"] {
-            injection.append(&Url::parse(url).unwrap(), &mut batch);
+            injection.append(&Url::parse(url).unwrap(), &mut batch, &mut mailbox);
         }
         assert!(batch.is_empty());
-        injection.append(&Url::parse("https://example.com:4433/checkout").unwrap(), &mut batch);
+        injection.append(&Url::parse("https://example.com:4433/checkout").unwrap(), &mut batch, &mut mailbox);
         assert_eq!(batch, [(None, "ordinary".into()), (world, "init".into()), (world, "1".into()), (world, "2".into())]);
         for value in ["*://example.com/*", "http://*/*", "http://a:80/*", "http://a/path/*", "file://a/*", "http://127.1/*"] {
             assert!(pattern(value).is_err(), "{value}");
@@ -395,10 +510,12 @@ mod tests {
         let page = ExtensionPackage {
             id: "a".repeat(32), storage: None,
             pages: Default::default(),
-            assets: [("/options.js".into(), vec![1]), ("/options.css".into(), vec![2])].into(),
+            assets: [("/options.js".into(), vec![1]), ("/options.css".into(), vec![2]),
+                ("/inject/controls.js".into(), vec![3])].into(),
         };
         assert_eq!(page.resource("/options.js", ClassicScript).unwrap().body, [1]);
         assert_eq!(page.resource("/options.css", Style).unwrap().body, [2]);
+        assert!(page.resource("/inject/controls.js", ClassicScript).is_err());
         for destination in [Image, Style, ChildDocument] {
             assert!(page.resource("/options.js", destination).is_err());
         }

@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use devtools_endpoint::endpoint::EventPublisher;
-use web_protocol::{FrameAction, FrameEvent, FrameMessage, FrameViewport};
+use web_protocol::{FrameAction, FrameEvent, FrameMessage, FrameViewport, MouseInput, WheelInput};
 
 use super::{Page, PageIdentity, PageRequest, Tab};
 use crate::network::{Load, remote_frame};
@@ -37,6 +37,12 @@ impl Child {
         }
     }
 
+    fn input_target(&mut self, x: u32, y: u32) -> io::Result<(&mut Page, FrameViewport)> {
+        let (page, viewport) = self.surface().ok_or(io::ErrorKind::NotConnected)?;
+        if !viewport.contains(x, y) { return Err(invalid()); }
+        Ok((page, viewport))
+    }
+
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Load>> {
         match self {
             Self::Loading { request, .. } => request.as_mut().poll(cx),
@@ -48,6 +54,24 @@ impl Child {
 fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
 
 impl Tab {
+    pub(super) fn dispatch_mouse(&mut self, input: MouseInput) -> io::Result<()> {
+        if let Some((x, y)) = self.page.mouse(self.width, self.height, input)? {
+            let (child, view) = self.child.input_target(x, y)?;
+            let event = MouseInput::new(x.into(), y.into(), input.action()).map_err(|_| invalid())?;
+            if child.mouse(view.width(), view.height(), event)?.is_some() { return Err(invalid()); }
+        }
+        Ok(())
+    }
+
+    pub(super) fn dispatch_wheel(&mut self, input: WheelInput) -> io::Result<()> {
+        if let Some((x, y)) = self.page.wheel(self.width, self.height, input)? {
+            let (child, view) = self.child.input_target(x, y)?;
+            let event = WheelInput::new(x.into(), y.into(), input.delta_x(), input.delta_y()).map_err(|_| invalid())?;
+            if child.wheel(view.width(), view.height(), event)?.is_some() { return Err(invalid()); }
+        }
+        Ok(())
+    }
+
     pub(super) fn wake(&self) -> Option<Instant> {
         let Child::Active { page, .. } = &self.child else { return self.page.wake; };
         self.page.wake.into_iter().chain(page.wake).min()

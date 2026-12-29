@@ -1,8 +1,13 @@
+#[path = "address_linux.rs"]
+mod address;
+use address::Address;
 use std::fs::File;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+use devtools_endpoint::endpoint::{DesktopNavigation, TabCommand};
+use devtools_endpoint::registry::TabSelection;
 use input_xkb::{Key, Keyboard, Transition};
 use ozone_wayland::{Axis, Event, Surface, Window};
 use web_protocol::{KeyboardInput, MouseAction, MouseInput, WheelInput};
@@ -20,6 +25,8 @@ enum Focus {
 pub(super) struct Desktop {
     window: Window,
     keyboard: Keyboard,
+    shortcuts: Vec<u32>,
+    address: Option<Address>,
     pointer: Option<(f64, f64)>,
     target: Option<String>,
     focus: Focus,
@@ -32,6 +39,31 @@ pub(super) struct Desktop {
 
 fn wayland(error: Box<dyn std::error::Error>) -> io::Error {
     io::Error::other(format!("Wayland: {error}"))
+}
+
+fn navigation(key: &Key) -> Option<DesktopNavigation> {
+    match (key.modifiers & !(2 | 16), key.keysyms.as_slice()) {
+        (8, [0xff51]) => Some(DesktopNavigation::Back),
+        (8, [0xff53]) => Some(DesktopNavigation::Forward),
+        (0, [0xffc2]) | (4, [0x52 | 0x72]) => Some(DesktopNavigation::Reload { bypass: false }),
+        (4, [0xffc2]) | (5, [0x52 | 0x72]) => Some(DesktopNavigation::Reload { bypass: true }),
+        _ => None,
+    }
+}
+
+fn shortcut(key: &Key) -> Option<TabCommand> {
+    // XKB Shift and Control occupy bits 0 and 2. Ignore Caps Lock and Num Lock.
+    let command = match (key.modifiers & !(2 | 16), key.keysyms.as_slice()) {
+        (0, [0xff1b]) => TabCommand::DismissPopup,
+        (4, [0x74 | 0x54]) => TabCommand::New,
+        (4, [0x77 | 0x57]) => TabCommand::Close,
+        (4, [0xff09 | 0xff56]) => TabCommand::Select(TabSelection::Next),
+        (4, [0xff55]) | (5, [0xfe20 | 0xff09]) => TabCommand::Select(TabSelection::Previous),
+        (4, [n @ 0x31..=0x38]) => TabCommand::Select(TabSelection::Index((*n - 0x31) as usize)),
+        (4, [0x39]) => TabCommand::Select(TabSelection::Last),
+        _ => return None,
+    };
+    Some(command)
 }
 
 fn key_input(key: Key) -> Option<KeyboardInput> {
@@ -79,25 +111,30 @@ impl Desktop {
         }
         let window = Window::connect(UnixStream::connect(path)?).map_err(wayland)?;
         Ok(Self {
-            window, keyboard: Keyboard::default(), pointer: None, target: None, focus: Focus::Hidden,
+            window, keyboard: Keyboard::default(), shortcuts: Vec::new(), address: None, pointer: None, target: None, focus: Focus::Hidden,
             size: None, dirty: false, sequence: 0, waiting: None, buffers: Vec::new(),
         })
     }
 
     pub(super) fn navigated(&mut self, frame: &str) {
         if self.target.as_deref() == Some(frame) {
+            self.address = None;
             self.focus = Focus::Hidden;
             self.dirty = true;
         }
     }
 
     pub(super) fn changed(&mut self, frame: &str) {
-        if self.target.as_deref() == Some(frame) { self.dirty = true; }
+        if self.target.as_deref() == Some(frame) {
+            if let Some(address) = &mut self.address { address.frame = None; }
+            self.dirty = true;
+        }
     }
 
     pub(super) fn pump(&mut self, tabs: &mut [Tab], publisher: &EventPublisher,
                        requests: &super::NavigationReceiver) -> io::Result<bool> {
         if publisher.sync_foreground(&mut self.target) {
+            self.address = None;
             self.focus = Focus::Hidden;
             self.dirty = true;
         }
@@ -105,12 +142,59 @@ impl Desktop {
             Some(tab.frame.as_str()) == self.target.as_deref() && !tab.document.is_closed()
         });
         let mut input = false;
+        let mut switched = false;
         for event in self.window.poll_events().map_err(wayland)? {
-            let key = self.keyboard.handle_event(&event)?.and_then(key_input);
-            let visible = current.as_deref_mut().filter(|_| self.focus == Focus::Visible);
+            if matches!(event, Event::KeyboardLeave { .. }) { self.shortcuts.clear(); }
+            let key = self.keyboard.handle_event(&event)?;
+            if let Some(key) = &key {
+                if key.transition == Transition::Pressed && key.modifiers & !(2 | 16) == 4
+                    && matches!(key.keysyms.as_slice(), [0x51 | 0x71]) { return Ok(false); }
+                if let Some(index) = self.shortcuts.iter().position(|code| *code == key.evdev) {
+                    if key.transition == Transition::Released { self.shortcuts.swap_remove(index); }
+                    continue;
+                }
+                if self.focus == Focus::Visible && let Some(tab) = current.as_deref() {
+                    if let Some(address) = &mut self.address {
+                        if key.transition == Transition::Pressed {
+                            self.shortcuts.push(key.evdev);
+                            if address.dismissed(key, tab, publisher) { self.address = None; }
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if key.transition == Transition::Pressed && let Some(command) = navigation(key) {
+                        self.shortcuts.push(key.evdev);
+                        publisher.navigate_displayed(&tab.frame, &tab.document, command);
+                        continue;
+                    }
+                    if key.transition == Transition::Pressed && key.modifiers & !(2 | 16) == 4
+                        && matches!(key.keysyms.as_slice(), [0x4c | 0x6c])
+                    {
+                        self.shortcuts.push(key.evdev);
+                        self.address = Some(Address::new(tab.document.url()));
+                        self.dirty = true;
+                        continue;
+                    }
+                }
+                if key.transition == Transition::Pressed && let Some(command) = shortcut(key) {
+                    self.shortcuts.push(key.evdev);
+                    if self.focus == Focus::Visible {
+                        publisher.tab_command(self.target.as_deref(), command);
+                        if publisher.sync_foreground(&mut self.target) {
+                            self.focus = Focus::Hidden;
+                            self.dirty = true;
+                            switched = true;
+                        }
+                    }
+                    continue;
+                }
+            }
+            let key = key.and_then(key_input);
+            let visible = current.as_deref_mut().filter(|_| self.focus == Focus::Visible && self.address.is_none());
             let action = match event {
                 Event::Close => return Ok(false),
                 Event::Configure { width, height } => {
+                    if let Some(address) = &mut self.address { address.frame = None; }
                     self.size = Some(dimensions(width, height)?);
                     self.dirty = true;
                     continue;
@@ -149,7 +233,7 @@ impl Desktop {
                             Axis::Vertical => (0.0, value),
                         };
                         let wheel = WheelInput::new(x, y, dx, dy).map_err(io::Error::other)?;
-                        input |= page_reply(tab.page.wheel(tab.width, tab.height, wheel), tab, requests)?.is_some();
+                        input |= page_reply(tab.dispatch_wheel(wheel), tab, requests)?.is_some();
                     }
                     continue;
                 }
@@ -162,16 +246,19 @@ impl Desktop {
             };
             if let (Some((x, y)), Some(tab)) = (self.pointer, visible) {
                 let mouse = MouseInput::new(x, y, action).map_err(io::Error::other)?;
-                input |= page_reply(tab.page.mouse(tab.width, tab.height, mouse), tab, requests)?.is_some();
+                input |= page_reply(tab.dispatch_mouse(mouse), tab, requests)?.is_some();
             }
         }
         if input && let Some(tab) = current.as_deref_mut() {
             self.dirty = true;
             if page_reply(tab.poll_requests(publisher), tab, requests)?.is_none() { return Ok(true); }
         }
+        if switched { return Ok(true); }
         let Some((width, height)) = self.size else { return Ok(true); };
         if self.dirty && self.waiting.is_none() && self.buffers.len() < 2 {
-            let pixels = if let Some(tab) = current {
+            let mut pixels = if let Some(cached) = self.address.as_mut().and_then(|bar| bar.frame.take()) {
+                cached
+            } else if let Some(tab) = current {
                 tab.width = width;
                 tab.height = height;
                 let frame = tab.page.pixels(width, height, Capture::Viewport, tab.child.surface());
@@ -183,7 +270,9 @@ impl Desktop {
             } else {
                 vec![255; width as usize * height as usize * 4]
             };
+            if let Some(address) = &self.address { address.paint(&mut pixels, width as usize); }
             let file = crate::packet::seal(&pixels)?;
+            if let Some(address) = &mut self.address { address.frame = Some(pixels); }
             self.sequence = self.sequence.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
             self.window.submit(self.sequence, &file, width as i32, height as i32).map_err(wayland)?;
             self.buffers.push((self.sequence, file));

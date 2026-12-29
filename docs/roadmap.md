@@ -57,11 +57,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  166,432,672 byte file with embedded fonts. All 70 browser journeys,
+  166,892,592 byte file with embedded fonts. All 79 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,167,296 charged
-  bytes and at 122,077,184 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,974,208 charged
+  bytes and at 122,249,216 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -75,7 +75,7 @@ This is the single plan for this repository: all current and future work, and th
   started two GETs, updated the DOM and changed the pixels. A timed
   abort canceled a blocked transfer and a new GET finished on the
   same page. The private build uses both
-  the protocol and facade from Vanadium `07c3e28b`. The
+  the protocol and facade from Vanadium `a8ddd10b`. The
   [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
   matches Hydrogen for identity, viewport, locale and time zone
   across document start, navigation and debugger detach. The static
@@ -86,7 +86,12 @@ This is the single plan for this repository: all current and future work, and th
   [P3](../oracle/harness/engine-page/README.md#tinyland-window)
   accepts input in one native window under Tinyland. A form and
   four TodoMVC applications check edits and whole-frame output.
-  The browser interface and media journeys remain open.
+  The [address field](../oracle/harness/engine-page/README.md#address-field)
+  navigates from the keyboard. A standalone window with no CDP
+  listener places a local order, quits and recovers the receipt
+  after restart. [History shortcuts](../oracle/harness/engine-page/README.md#keyboard-history-navigation)
+  follow a second journey back and forward and reload its destination.
+  More controls and media remain open.
   [Isolated worlds](../oracle/harness/engine-page/README.md#isolated-inspector-worlds)
   now have separate globals and wrappers, share DOM edits and
   retire their context identifiers on navigation.
@@ -111,15 +116,23 @@ This is the single plan for this repository: all current and future work, and th
   now saves a language and restores it after browser restart with
   a storage-only manifest. Tinyland checks tab activation,
   foreground input and the return to a surviving page on close.
+  [Keyboard shortcuts](../oracle/harness/engine-page/README.md#desktop-tab-selection)
+  open, switch and close tabs and dismiss the current popup.
   [Extension actions](../oracle/harness/engine-page/README.md#the-active-tab-and-extension-options)
   grant tab details, open options and dismiss the popup. The
-  production popup still needs a worker for right-click status.
+  production popup and [Allow Right-Click](../oracle/harness/engine-page/README.md#worker-scripting)
+  component toggle page behavior through CDP and Tinyland. A shared
+  service worker receives tab events, exchanges messages and named
+  ports, shares package settings and can set per-tab action state.
+  The browser supplies sender identity and gates tab details on the
+  activeTab grant. Hydrogen withheld ungranted URL and title fields
+  that direct Ladybird exposed.
   Keep the complete installed suite open.
   The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
   checks a fragment link and two history changes. The page also
   lays out and reparents 2,048 siblings and reports source errors
   on malformed audio and video. Hydrogen passed the same checks.
-  This leaves playback and history traversal open. The
+  Playback and full session history remain open. The
   [style thread setting](../oracle/harness/engine-page/README.md#renderer-thread-count)
   keeps the renderer on one thread even with three or more CPUs.
   The Unicode journey passed at one, two, three, four and eight CPUs.
@@ -368,7 +381,10 @@ This is the single plan for this repository: all current and future work, and th
   process teardown on removal. The [screenshot test](../oracle/harness/engine-page/README.md#painting-a-cross-site-child)
   compares clipped child content under a sibling to a local reference.
   Each of the three browsers also matched its empty page after removal.
-  Remote input, nested frames and additional children remain open.
+  The [pointer check](../oracle/harness/engine-page/README.md#input-to-a-cross-site-child)
+  delivers trusted click and wheel events to the visible button
+  and keeps clipped and covered hits on the parent. Remote keyboard
+  input, nested frames and additional children remain open.
   The SDK now [records unapproved image requests](../oracle/harness/engine-page/README.md#pausing-image-requests).
   The browser refuses off-origin parser images even if the client
   continues or supplies a response. The SDK now observes readiness

@@ -1,0 +1,50 @@
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -72,5 +72,5 @@
+ }
+
+-fn policy(url: &Url, source: Option<&Url>) -> io::Result<RequestUrl> {
++pub(crate) fn policy(url: &Url, source: Option<&Url>) -> io::Result<RequestUrl> {
+     if url.as_str().len() > MAX_PATH || !url.username().is_empty() || url.password().is_some()
+         || !matches!(url.scheme(), "http" | "https") || url.path().contains("//") {
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -578,4 +578,12 @@
+
+ impl EventPublisher {
++    /// Submit a validated address for the displayed top-level document.
++    /// A replaced page, an action popup or a full navigation queue refuses it.
++    pub fn submit_address(&self, frame: &str, document: &CommittedDocument, url: String) -> bool {
++        !document.is_closed() && self.0.upgrade().is_some_and(|handler| {
++            handler.submit_address(frame, &document.target.0, url)
++        })
++    }
++
+     /// Ignore commands for a window whose foreground page has since changed.
+     pub fn tab_command(&self, displayed: Option<&str>, command: TabCommand) {
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -464,4 +464,23 @@
+     }
+
++    pub(crate) fn submit_address(&self, frame: &str, displayed: &smol::channel::Receiver<()>, url: String) -> bool {
++        let Some(sender) = &self.navigation else { return false; };
++        let (target_closed, stop) = {
++            let registry = self.registry();
++            let Some(page) = registry.selected_page(registry.active_window()) else { return false; };
++            if page.id != frame || !page.closed().same_channel(displayed) || registry.caller_popup(displayed).is_some() {
++                return false;
++            }
++            (page.closed(), page.lifecycle.stop.clone())
++        };
++        sender.try_send(PageCommand::Navigate(NavigationCommand {
++            target_id: frame.to_owned(), kind: crate::registry::NavigationKind::New,
++            url, referrer: None, reload_script: None, cache_policy: self.cache_policy(frame),
++            extra_headers: self.extra_headers(frame), target_closed, stop,
++            registry: Arc::downgrade(&self.registry), admission: None,
++            reply: Some(NavigationReply::NoClient),
++        }))
++    }
++
+     pub(crate) fn tab_command(&self, displayed: Option<&str>, command: crate::endpoint::TabCommand) {
+         use crate::endpoint::TabCommand;

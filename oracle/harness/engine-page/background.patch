@@ -1,0 +1,102 @@
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -29,4 +29,5 @@
+ use crate::browser::{Evaluation, Page, PageRequest};
+ use crate::cli::BLANK;
++use crate::network::dedicated::background;
+ use crate::identity::PageIdentity;
+ use crate::interrupt;
+@@ -46,4 +47,5 @@
+     socket: crate::network::socket::PageSocket,
+     dedicated: crate::network::dedicated::Dedicated,
++    mailbox: background::Mailbox,
+     navigation: Option<NavigationCommand>,
+     evaluations: Vec<inspector::Awaited>,
+@@ -141,4 +143,8 @@
+                     continue;
+                 }
++                PageRequest::Extension(message) => {
++                    self.mailbox.submit(message)?;
++                    continue;
++                }
+                 PageRequest::Worker { serial, action } => {
+                     worker_actions += 1;
+@@ -195,4 +201,5 @@
+
+ enum Action {
++    Extension(web_protocol::ExtensionMessage),
+     Frame(io::Result<crate::network::Load>),
+     Worker(std::num::NonZeroU64, web_protocol::WorkerEvent),
+@@ -222,4 +229,7 @@
+             return Poll::Ready(command.map(Action::Inspect));
+         }
++        if let Poll::Ready(reply) = self.mailbox.poll(cx) {
++            return Poll::Ready(Some(Action::Extension(reply)));
++        }
+         if let Poll::Ready((serial, event)) = self.dedicated.poll(cx) {
+             return Poll::Ready(Some(Action::Worker(serial, event)));
+@@ -231,4 +241,8 @@
+         match action {
+             Action::Frame(result) => self.commit_child(events, result),
++            Action::Extension(reply) => {
++                self.page.extension_reply(reply)?;
++                self.poll_requests(events)
++            }
+             Action::Worker(serial, event) => {
+                 self.sync_identity(events, None)?;
+@@ -344,4 +358,5 @@
+             return Ok(None);
+         }
++        let mut mailbox = background::Mailbox::default();
+         let mut scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
+             .flat_map(|(_, entries)| entries.into_iter().map(|entry| entry.source))
+@@ -391,5 +406,5 @@
+                 for injection in &self.extensions {
+                     if active.contains(&injection.id) {
+-                        injection.append(&load.url, &mut scripts);
++                        injection.append(&load.url, &mut scripts, &mut mailbox);
+                     }
+                 }
+@@ -402,5 +417,5 @@
+             let active = command.enabled_extensions().map_err(|_| NavigationFailure::Stopped)?;
+             let (package, html, runtime) = self.extensions.iter().filter(|item| active.contains(&item.id))
+-                .find_map(|item| item.document(requested)).ok_or_else(|| "net::ERR_BLOCKED_BY_CLIENT".to_owned())?;
++                .find_map(|item| item.document(requested, &mut mailbox)).ok_or_else(|| "net::ERR_BLOCKED_BY_CLIENT".to_owned())?;
+             scripts.insert(0, (None, runtime));
+             target.document = crate::browser::Document::Extension(package);
+@@ -440,5 +455,5 @@
+             frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), navigation: None,
+             child: frame_host::Child::default(), local_frames: Vec::new(), objects: Vec::new(),
+-            worlds: inspector::Worlds::new(&scripts),
++            mailbox, worlds: inspector::Worlds::new(&scripts),
+             socket: crate::network::socket::PageSocket::default(),
+             dedicated: crate::network::dedicated::Dedicated::default(), evaluations: Vec::new(),
+@@ -567,4 +582,5 @@
+     let controls = smol::future::or(network.serve(cookies), network.evict(cache));
+     let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
++    let controls = smol::future::or(controls, background::serve(loaded.workers));
+     let result = smol::block_on(smol::future::or(browser.run(&endpoint), controls));
+     let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -139,4 +139,5 @@
+
+ pub enum PageRequest {
++    Extension(web_protocol::ExtensionMessage),
+     RemoteFrame(web_protocol::FrameAction),
+     Worker { serial: NonZeroU64, action: web_protocol::WorkerAction },
+@@ -315,4 +316,5 @@
+             FromPage::Request { serial, kind, reference, .. } => Ok(Some(PageRequest::Transfer { serial, kind, reference })),
+             FromPage::RemoteFrame { action, .. } => Ok(Some(PageRequest::RemoteFrame(action))),
++            FromPage::ExtensionMessage { message, .. } => Ok(Some(PageRequest::Extension(message))),
+             FromPage::Worker { serial, action, .. } => Ok(Some(PageRequest::Worker { serial, action })),
+             FromPage::Socket { serial, action, .. } => Ok(Some(PageRequest::Socket { serial, action })),
+@@ -345,4 +347,8 @@
+     }
+
++    pub fn extension_reply(&mut self, message: web_protocol::ExtensionMessage) -> io::Result<()> {
++        self.deliver(ToPage::ExtensionMessage { id: self.process.next, message })
++    }
++
+     pub fn worker_event(&mut self, serial: NonZeroU64, event: web_protocol::WorkerEvent) -> io::Result<()> {
+         self.deliver(ToPage::Worker { id: self.process.next, serial, event })

@@ -1,0 +1,136 @@
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -180,5 +180,16 @@
+ pub(crate) const STORAGE_OPERATIONS: u32 = 16_384;
+
+-struct StorageTurn {
++#[derive(Clone, Copy)]
++pub(crate) struct ExtensionArea<'a> {
++    pub(crate) key: &'a profile_local_storage::StorageKey,
++    pub(crate) storage: &'a std::cell::RefCell<crate::storage::Storage>,
++}
++
++pub(crate) enum StorageClient<'a> {
++    Page(&'a crate::browser::Target),
++    Worker(ExtensionArea<'a>),
++}
++
++pub(crate) struct StorageTurn {
+     serial: NonZeroU32,
+     remaining: usize,
+@@ -186,11 +197,11 @@
+
+ impl StorageTurn {
+-    fn new() -> Self {
++    pub(crate) fn new() -> Self {
+         Self { serial: NonZeroU32::MIN, remaining: web_page::MAX_PAGE_BYTES }
+     }
+
+-    fn answer(
++    pub(crate) fn answer(
+         &mut self, parent: &ToPage, message: &FromPage, attachment: Option<OwnedFd>,
+-        target: Option<&crate::browser::Target>,
++        client: Option<StorageClient<'_>>,
+     ) -> io::Result<(ToPage, Option<Vec<u8>>)> {
+         use crate::storage::PageReply;
+@@ -207,7 +218,8 @@
+             None => Vec::new(),
+         };
+-        let reply = match (message, target) {
+-            (_, Some(target)) if target.closed() => return Err(io::ErrorKind::ConnectionAborted.into()),
+-            (FromPage::QueryActiveTab { .. }, Some(target))
++        use StorageClient::{Page, Worker};
++        let reply = match (message, client) {
++            (_, Some(Page(target))) if target.closed() => return Err(io::ErrorKind::ConnectionAborted.into()),
++            (FromPage::QueryActiveTab { .. }, Some(Page(target)))
+                 if let crate::browser::Document::Extension(package) = &target.document =>
+             {
+@@ -216,20 +228,27 @@
+                     .ok_or(StorageResult::Denied)
+             }
+-            (FromPage::OpenExtensionOptions { .. }, Some(target))
++            (FromPage::OpenExtensionOptions { .. }, Some(Page(target)))
+                 if let crate::browser::Document::Extension(package) = &target.document
+                     && target.events.open_extension_options(&package.id, &target.tab) => Ok(PageReply::Done(None)),
+-            (FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. }, Some(target))
+-                if let crate::browser::Document::Extension(package) = &target.document
+-                    && let Some(key) = &package.storage =>
+-            {
+-                let mut storage = target.storage.borrow_mut();
+-                if let FromPage::ReadExtensionSetting { bytes, .. } = message {
+-                    let request = web_protocol::StorageRequest::Get { key_bytes: *bytes };
+-                    storage.page_in(key.clone(), request, text)
+-                } else {
+-                    storage.write_settings(key, text)
+-                }
++            (FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. }, Some(client)) => {
++                let area = match client {
++                    Worker(area) => Some(area),
++                    Page(target) => match &target.document {
++                        crate::browser::Document::Extension(package) => package.storage.as_ref()
++                            .map(|key| ExtensionArea { key, storage: &target.storage }),
++                        _ => None,
++                    },
++                };
++                area.ok_or(StorageResult::Denied).and_then(|area| {
++                    let mut storage = area.storage.borrow_mut();
++                    if let FromPage::ReadExtensionSetting { bytes, .. } = message {
++                        let request = web_protocol::StorageRequest::Get { key_bytes: *bytes };
++                        storage.page_in(area.key.clone(), request, text)
++                    } else {
++                        storage.write_settings(area.key, text)
++                    }
++                })
+             }
+-            (FromPage::LocalStorage { request, .. }, Some(target)) if let Some(base) = target.base()
++            (FromPage::LocalStorage { request, .. }, Some(Page(target))) if let Some(base) = target.base()
+                 && matches!(base.url.scheme(), "https" | "http") =>
+             {
+@@ -290,5 +309,5 @@
+         if is_storage || matches!(reply, FromPage::ReadCookie { .. } | FromPage::WriteCookie { .. }) {
+             let (response, data) = if is_storage {
+-                storage.answer(request, &reply, attachment, target)?
++                storage.answer(request, &reply, attachment, target.map(StorageClient::Page))?
+             } else {
+                 let document = target.and_then(crate::browser::Target::base);
+@@ -393,4 +412,31 @@
+     }
+
++    #[test]
++    fn worker_settings_never_authorize_document_operations() {
++        use web_protocol::{StorageRequest, StorageResult};
++        let key = profile_local_storage::StorageKey::extension_local(&"a".repeat(32), &"b".repeat(32)).unwrap();
++        let storage = std::cell::RefCell::new(crate::storage::Storage::open(None).unwrap());
++        let owner = || Some(StorageClient::Worker(ExtensionArea { key: &key, storage: &storage }));
++        let id = NonZeroU64::MIN;
++        let parent = ToPage::TakeRequest { id };
++        let mut turn = StorageTurn::new();
++        let serial = turn.serial;
++        let local = FromPage::LocalStorage { id, serial, request: StorageRequest::Clear };
++        assert_eq!(turn.answer(&parent, &local, None, owner()).unwrap(),
++            (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
++        let serial = turn.serial;
++        assert_eq!(turn.answer(&parent, &FromPage::QueryActiveTab { id, serial }, None, owner()).unwrap(),
++            (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
++        let serial = turn.serial;
++        assert_eq!(turn.answer(&parent, &FromPage::OpenExtensionOptions { id, serial }, None, owner()).unwrap(),
++            (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
++        let serial = turn.serial;
++        let read = FromPage::ReadExtensionSetting { id, serial, bytes: 2 };
++        let sealed = || Some(seal(&[17, 0]).unwrap().into());
++        assert_eq!(turn.answer(&parent, &read, sealed(), owner()).unwrap(),
++            (ToPage::StorageResult { id, serial, result: StorageResult::Missing }, None));
++        assert!(turn.answer(&parent, &read, sealed(), owner()).is_err());
++    }
++
+     #[test]
+     fn storage_requires_a_matching_turn_and_a_sealed_attachment_even_on_denial() {
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -582,5 +582,5 @@
+     let controls = smol::future::or(network.serve(cookies), network.evict(cache));
+     let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
+-    let controls = smol::future::or(controls, background::serve(loaded.workers));
++    let controls = smol::future::or(controls, background::serve(loaded.workers, &storage));
+     let result = smol::block_on(smol::future::or(browser.run(&endpoint), controls));
+     let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))

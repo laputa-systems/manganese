@@ -1,0 +1,48 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -254,4 +254,10 @@
+     /// The persistent namespace associated with this tab.
+     pub fn session_namespace(&self) -> &str { &self.session_namespace }
++    pub(crate) fn extension_tab(&self) -> std::io::Result<Option<std::num::NonZeroU32>> {
++        if self.popup_for.is_some() { return Ok(None); }
++        let number = i32::try_from(self.number).ok().and_then(|n| std::num::NonZeroU32::new(n as u32));
++        number.map(Some).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
++    }
++
+     pub fn window_id(&self) -> i32 { self.window_id }
+     pub(crate) fn session_history(&self) -> Option<SessionHistory> { self.history.session_history() }
+@@ -483,5 +489,5 @@
+         }).max_by_key(|t| t.activity)?;
+         let index = TabInfo::new(page, &self.targets)?.strip?.index;
+-        let id = i32::try_from(page.number).ok()?;
++        let id = page.extension_tab().ok()??;
+         let mut tab = format!(r#"[{{"id":{id},"active":true,"index":{index},"windowId":{window},"pinned":false"#);
+         if page.active_grants.contains(extension) {
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -569,4 +569,15 @@
+
+ impl EventPublisher {
++    /// Obtain the sending document's tab at enqueue time. A toolbar popup is not a tab.
++    pub fn extension_sender(&self, frame: &str, document: &CommittedDocument) -> io::Result<Option<std::num::NonZeroU32>> {
++        let handler = self.0.upgrade().ok_or(io::ErrorKind::ConnectionAborted)?;
++        let registry = handler.registry();
++        let page = registry.get(frame).ok_or(io::ErrorKind::ConnectionAborted)?;
++        if document.is_closed() || !page.closed().same_channel(&document.target.0) {
++            return Err(io::ErrorKind::ConnectionAborted.into());
++        }
++        page.extension_tab()
++    }
++
+     /// Return the permitted JSON tab list for a browser-selected extension document.
+     pub fn query_active_tab(&self, extension: &str, caller: &TargetLifetime) -> Option<String> {
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -144,5 +144,6 @@
+                 }
+                 PageRequest::Extension(message) => {
+-                    self.mailbox.submit(message)?;
++                    let tab = events.extension_sender(&self.frame, &self.document)?;
++                    self.mailbox.submit(message, tab)?;
+                     continue;
+                 }

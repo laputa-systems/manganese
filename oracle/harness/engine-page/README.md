@@ -1241,14 +1241,18 @@ and arbitrary device scale factors remain open.
 
 ### Tinyland window
 
-`--wayland --remote-debugging-port=0` gives the combined browser a
-single [Wayland window](desktop_linux.rs). The browser connects to
+Start with `--wayland` for a single [window](desktop_linux.rs)
+without a debugging listener. Use Ctrl+L to enter a URL and Ctrl+Q
+to quit. Add `--user-data-dir=DIR` to persist local storage.
+Request `--remote-debugging-port=0` explicitly for a loopback CDP
+listener. Both forms share the page registry, renderer limits and
+browser navigation queue. The browser connects to
 `WAYLAND_DISPLAY` and keeps up to two sealed BGRA buffers for release
 by the compositor. It handles configure, frame and buffer callbacks
 alongside the page commands. The selected page fills the window. The compositor supplies pointer events, wheel movement
 and an XKB keymap. Printable keys can include a consumed Shift.
-This path does not include browser controls, clipboard or text input
-methods.
+The browser owns [tab shortcuts](#desktop-tab-selection). Clipboard
+and text input methods remain open.
 
 After [building the static browser](#reproduce-on-threadripper), use
 the XKB data from the [client setup](../../launch/contract/shadowdriver/README.md)
@@ -1267,7 +1271,14 @@ run_page_trial "$p/journey.py" --limits delegated --browser "$browser" \
 ```
 
 The remote host uses `MANGANESE_PEER_DESKTOP` for explicit input
-through Tinyland. It accepts commands on a private socket. A pickup form checks
+through Tinyland. It accepts commands on a private socket. First,
+launch twice with no debugger and the same private profile. Enter
+the menu address, type an initial, reserve tea and quit. The second
+launch must recover the order from local storage, request the
+matching receipt and present the confirmation. The fixture checks
+all four requests, the colors on the display and both clean exits.
+
+In a separate window with CDP, a pickup form checks
 a trusted click, key presses, an edit and a wheel event. It fetches
 a pickup time using that edit and changes the page color. The same
 window then runs the four [TodoMVC applications](#four-todomvc-applications).
@@ -1428,8 +1439,8 @@ The browser derives the storage area from the committed package
 and install location. Its [storage handler](extension-area.rs)
 validates the whole update before publishing or persisting it.
 This path excludes web origins, content script packages and
-extensions without the permission. Read-all, change events, sync
-storage and storage in workers remain open.
+extensions without the permission. Read-all, change events and sync
+storage remain open.
 
 Use `--case extension-storage` to compare with Hydrogen r2. It
 checks packaged module imports, data types, defaults, isolation
@@ -1448,6 +1459,29 @@ journeys. Add `--tinyland "$tools"` for compositor input and
 frame checks. Use `--hydrogen "$hydrogen"` for the reference.
 `--full` copies the complete suite for the Hydrogen control.
 
+### Address field
+
+Press Ctrl+L to show the committed HTTP or HTTPS address in the
+window. Typing replaces the selection. Ctrl+A selects all, and
+the arrows, Home, End, Delete and Backspace edit the text. Enter
+submits through the browser's network policy. Escape cancels.
+The first field accepts printable ASCII and complete web URLs.
+A red border signals rejected input. It has no clipboard, search
+engine or suggestion list.
+
+The browser draws the field over a retained frame and consumes
+input while editing. The page and its screenshot cannot see the
+field. Page replacement or a tab switch discards the edit. The
+[build script](address_font.rs) uses the workspace's pinned
+Vanadium glyph crates to rasterize printable ASCII from the
+same SerenitySans font as the page. The browser embeds the
+45,695-byte coverage table and reads no desktop fonts at runtime.
+
+Run the [Tinyland check](#tinyland-window). It rejects a file
+URL, checks the page saw no keys or request, cancels, types an
+HTTP address with a correction and verifies the new pixels,
+history entry and empty referrer.
+
 ### Desktop tab selection
 
 The browser publishes the selected page to the Wayland window
@@ -1456,6 +1490,18 @@ alone. While switching pages the window suppresses input until the
 compositor acknowledges the new frame. The Tinyland run checks
 `Target.activateTarget`, `Page.bringToFront`, selection on close,
 pointer input and the image shown after each switch.
+
+Use Ctrl+T and Ctrl+W to open a blank tab or close the foreground
+target. Ctrl+Tab and Ctrl+Shift+Tab cycle through the window's
+tabs in strip order. Ctrl+PageDown and Ctrl+PageUp do the same.
+Ctrl+1 through Ctrl+8 pick a position and Ctrl+9 selects the last
+tab. Escape dismisses the current action popup. The browser keeps
+the key release even if Control comes up first.
+
+The same Tinyland run exercises these bindings through the
+compositor and checks target identities, the visible pixels and
+input on both pages. The last popup in the Tinyland run of
+`right_click.py` closes on Escape.
 
 ### The active tab and extension options
 
@@ -1474,6 +1520,194 @@ journey to exercise the production popup and its options button
 on both sides of a restart. The narrower manifest has no worker,
 so the right-click status reads “Unavailable on this page”.
 The full Hydrogen control reports “Not active”.
+
+### Messages to an installed worker
+
+A package can declare a `background` with `type: "module"` and one
+local `service_worker` entry. The browser snapshots the module with the rest
+of the package. A matched isolated world or package page can call
+`chrome.runtime.sendMessage(value)`. The worker receives the value
+through `chrome.runtime.onMessage`, with the sender's package ID.
+A listener can keep the response open with a literal true and call
+`sendResponse` later. The fixture uses two different timer delays.
+
+The browser [starts a service process](extension-worker.rs) on the
+first message. It waits for the actual install and activation steps.
+The process retains its module state across tabs and exits on
+browser shutdown or after 30 seconds idle. Each request has a
+ten-second reply budget. A failed worker closes its outstanding
+channels. The next message can start a new process. The browser
+registers routes at document commit, assigns serials per worker
+and returns each reply only to the requesting document. The JSON
+limit is 4096 UTF-8 bytes. A document may wait on 16 calls. Each
+worker has a separate 16-entry queue and 16 pending replies.
+This path excludes imports, network access and external messaging.
+[Named ports](#internal-extension-ports) have a separate lifetime.
+
+Use `--case extension-worker` against Manganese and Hydrogen r2.
+Two tabs must receive four matching replies from one service worker
+with no page-world exposure. With direct Ladybird use
+`--background-page` on the same journey launcher. Its pinned
+manifest reader accepts a module background page via
+`background.scripts`. The control checks a page global, since the
+same host gave no reply with `background.service_worker`.
+
+### Storage in a service worker
+
+The browser gives an installed module access to the same
+`chrome.storage.local` area as its package pages when the manifest
+admits storage. The browser derives that area at installation.
+Each service call runs under the active turn's deadline and
+monotonically increasing storage serials.
+
+Use `--case worker-settings` to write from an options page, read
+and update in its worker, then read back on the page. Check the
+second installation separately and deny storage without permission.
+The worker still needs an installed document or a matched content
+script to send the first message.
+
+### Message senders
+
+The browser identifies the sending document at enqueue time and
+supplies its tab number and top frame ID to the installed worker.
+For a popup, the sender includes only the extension ID. The
+sender record carries no permission to run code in the tab.
+
+Use `--case extension-sender` for a content script, popup and
+options page. Check the real tab ID against the active tab query.
+The input includes an unrelated tab ID inside the application data.
+
+### Worker scripting
+
+A worker with the `scripting` permission can ask to execute one
+file or one serialized function in a top frame. For every call
+the browser checks that the package is enabled and holds an
+`activeTab` grant for this target. A cross-origin replacement
+revokes that grant. File names resolve only against the package
+snapshot. The browser reuses a private world for that extension
+in the target document, including a world set up at document
+start. It returns the result by value. A top-frame file can also run in
+the main world with no extension capabilities. An all-frames
+file in an isolated world is accepted only on a page without
+child frames. A child makes the whole request fail before the
+first script runs. Multiple files, injections in child frames
+and Promise results remain open.
+
+Run `--case extension-scripting` on both the combined browser
+and Hydrogen. Check denial without an action grant and two
+rounds of file and function calls after a user action. The page
+must see the title changes and keep its own global. With the
+direct host launcher use `--background-scripting`. Direct Ladybird
+checks the same two rounds from a background page using the
+sending tab and an explicit loopback host permission. The combined
+browser also checks that an edited package file cannot replace
+the installed copy, and that adding a child prevents a partial
+all-frames injection. It refuses universal access under both CDP
+spellings. Of the 32 world slots an installed content script
+uses one. A failed injection uses none. The check fills the
+remaining slots and reopens a named context at the limit.
+
+Use the same production suite and Tinyland inputs as for
+`settings.py`. Substitute `right_click.py` and omit `--via-popup`.
+Run with `--browser` in both modes. Repeat with `--hydrogen`
+alone and with `--hydrogen` plus `--full`.
+
+The component run verifies the pinned asset hashes and strips
+types from the original Allow Right-Click module with Node. A
+small worker entry connects the module to the suite's two popup
+requests. It tracks the module's action state, with no badge UI.
+The real popup changes the page's context menu and text selection
+policy, closes itself and reads back the new status on reopening.
+Toggling again must restore the page's handlers and style. The
+browser only honors close from the current packaged popup.
+Hydrogen also ran the complete production package. Its full
+service worker and manifest still require other browser APIs.
+
+### Worker tab events
+
+`--case extension-tabs` starts an installed module worker and two
+content scripts. Both tabs use the same name and location. The worker
+gets `tabs.onUpdated` at commit and load and `tabs.onRemoved` on
+an individual close. Event tab and window numbers come from the
+[registry](notify.patch). A popup is outside the tab strip.
+The first tab reads the worker's record after the second tab closes.
+A forged status in a runtime message cannot publish a tab event.
+
+The test requires positive IDs, a stable window, single delivery,
+listener removal and no title or URL without permission. Hydrogen
+r2 passed. The direct Ladybird adapter with `--background-tabs`
+reported both title and URL on completion. Keep the check.
+
+For now every enabled worker receives these transitions. There is
+no subscription store across worker restarts. Events and runtime
+messages use the same bounded queue. If a transition won't fit,
+retire the worker to discard stale tab state. Whole-window closure,
+filters and fields covered by a host grant remain open.
+
+### Internal extension ports
+
+Use `--case extension-ports` for an unpacked module worker and
+`--background-ports` for direct Ladybird. The same name is used in
+two content script worlds. Each receives an unsolicited ready
+message, then exchanges orders with the worker. Closing one tab
+must retire just its connection. The worker closes the other.
+Hydrogen r2 and direct Ladybird passed.
+
+`runtime.connect({name})` creates a port for the caller's package.
+The [relay](extension-worker.rs) binds it to the document, world
+and installed worker. Connect and one-shot calls consume increasing
+document serials. Each worker assigns its own serials. Later posts
+and disconnects retain the original channel and never carry a
+sender tab. The [port implementation](extension-ports.js) rejects
+posts after disconnect.
+
+Limit each document and worker to 16 ports with 16 queued messages
+per port and at most 4096 UTF-8 bytes per name or JSON value. The
+ordinary idle timeout still applies. A worker stop disconnects
+the ports. Calls to another extension, frames and native messaging
+are outside this implementation.
+
+### Per-tab action state
+
+An enabled package with a declared popup can read and change the
+title, badge text and background color for a numbered tab. The
+[worker API](extension-badge.js) accepts a hex RGB or RGBA value
+or four integer RGBA bytes. The browser keeps state separately for
+each package on each target and clears it on document replacement.
+A stale ID rejects the promise. A getter returns the configured
+title or package name, empty text and transparent black until set.
+There is no global setter or browser toolbar badge yet.
+
+Use `--case extension-badge` to set different values from two tabs,
+read them back, clear one, navigate and test an unknown tab. Run
+`--background-badge` with the direct host for its background page.
+Hydrogen r2 and the direct host agree on these transitions.
+
+### Keyboard history navigation
+
+Alt+Left and Alt+Right move through the selected tab's history.
+F5 and Ctrl+R reload with cache validation. Ctrl+F5 and Ctrl+Shift+R
+bypass the cache. The desktop sends the same navigation commands as
+DevTools, including the retained history entry ID. The Tinyland
+address test compares the actual frame with the tab screenshot,
+checks each request, requires a fresh loader and verifies the
+history cursor and unchanged entry IDs after each key.
+
+### Worker tab lookup
+
+A worker uses `chrome.tabs.get(id)` to request a single live tab.
+The [bridge](extension-worker.rs) binds the request to the installed
+package. Popup queries and worker lookups share one serializer.
+It includes the tab and window IDs, position, active state and
+pin state. The browser checks the current grant before adding the
+title and URL. Missing targets and replies larger than the result
+limit reject the promise. Action popups have no tab number.
+
+Run `--case extension-lookup` for two tabs, a background lookup,
+a closed tab, an unknown ID and a grant. Hydrogen r2 withheld both
+fields until the action. Direct Ladybird's `--background-lookup`
+returned the URL and title on the first lookup without a grant.
+Keep the stricter result.
 
 ### Live objects in the main world
 
@@ -1620,7 +1854,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `07c3e28b` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `a8ddd10b` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -1720,7 +1954,23 @@ request to its CDP event in `--case child-refusal`.
 The local child contracts still apply. A different port on the same
 hostname remains outside both child paths. The remote trial excludes
 form submission, subresources, storage, transferable objects, nested
-frames, additional child slots and input to the child.
+frames, additional child slots and keyboard input to the child.
+
+### Input to a cross-site child
+
+Run `--case remote-input` on the embedded and direct hosts and on
+Hydrogen r2. The checkout places a bordered order frame under a
+sibling with a clip. Verify that covered and clipped clicks stay
+on the parent. The button must receive a trusted click and wheel
+event at child coordinates (100, 42) from a pointer at (137, 61).
+After removal the parent must receive the click at that position.
+
+The owning page asks LibWeb for the actual hit and translated point.
+Only a mouse or wheel reply can carry this point. The browser checks
+the one active child and its viewport, then sends that child the
+original action through its own page channel. CDP and desktop
+pointer events share the same route. Cross-frame dragging, keyboard
+focus and wheel chaining remain open.
 
 ### Painting a cross-site child
 
@@ -2078,7 +2328,8 @@ first fragment change as an operation on the initial blank document.
 Run `--case history` for a fragment link followed by `replaceState`
 and `pushState`. Observe one hash change and history length deltas
 of one, one and two. Hydrogen also counts its initial blank entry.
-Traversal across documents remains open. The
+The [window](#keyboard-history-navigation) also traverses HTTP
+entries. Full session history restoration remains open. The
 initial entry of a same-origin blank iframe can be replaced without
 advancing the parent's history. Rejecting that update cost two
 sample documents. With it, both profiles returned to 127/134 and
@@ -2355,16 +2606,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,432,672 byte static PIE,
-SHA-256 `6025a57b79a11628b57273fb804a12acfcb752506c5ffee3d8ffad34b3c9abf7`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/07c3e28b980e0b7311cf086cb0b423b84f3484c1/tools/libweb-probe)
+On 2026-12-28 the browser linked a 166,892,592 byte static PIE,
+SHA-256 `a39fa0eb6965b867313ead03fcf1e1f1bca030e737f33fd8709a78aabbcf5e57`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/a8ddd10b1e9e491836bece58dc016002b1498c14/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 70 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 79 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2374,10 +2625,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 98,164 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,167,296 bytes charged and the whole trial at
-  170,577,920. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,077,184 renderer bytes.
+  page used 100,316 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,974,208 bytes charged and the whole trial at
+  162,967,552. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,249,216 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2396,7 +2647,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 134,728 KiB under
+  page or network worker. Network virtual size was 135,032 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2424,11 +2675,11 @@ Reproducible release bytes remain open.
 
 Of 961 C++ inputs reported by Ninja, 713 contributed 6,157,560 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 194,424 bytes. Some of the largest inputs follow.
+contributed 199,167 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,284,777 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,295,022 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 363 | 3,321,721 |
 | OpenSSL crypto | 858 | 3,461,957 |

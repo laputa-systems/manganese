@@ -50,6 +50,11 @@ unsafe extern "C" {
     #[cfg(feature = "embedded")]
     unsafe fn lb_create_world(page: *mut c_void, slot: u8) -> bool;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_install_extension(page: *mut c_void, slot: u8, source: super::super::Span) -> bool;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_inspect_extension(page: *mut c_void, slot: u8, source: *const u8, length: usize,
+        context: *mut c_void, emit: Emit) -> c_int;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_inspect_world(page: *mut c_void, slot: u8, source: *const u8, length: usize,
         context: *mut c_void, emit: Emit) -> c_int;
     unsafe fn lb_inspect(page: *mut c_void, source: *const u8, length: usize,
@@ -65,6 +70,14 @@ unsafe extern "C" {
     unsafe fn lb_cancel_awaited(page: *mut c_void, id: u64) -> bool;
 }
 
+pub(super) enum World {
+    Main,
+    #[cfg(feature = "embedded")]
+    Inspector(web_protocol::WorldSlot),
+    #[cfg(feature = "embedded")]
+    Extension(web_protocol::WorldSlot),
+}
+
 pub(super) enum Inspection<'a> {
     #[cfg(feature = "embedded")]
     Dedicated(&'a str),
@@ -76,7 +89,7 @@ pub(super) enum Inspection<'a> {
         data: &'a [u16],
         operation: Operation,
     },
-    Immediate { source: &'a str, by_value: bool, slot: Option<web_protocol::WorldSlot> },
+    Immediate { source: &'a str, by_value: bool, world: World },
     #[cfg(feature = "embedded")]
     Await(&'a str),
     #[cfg(feature = "embedded")]
@@ -159,6 +172,14 @@ impl Host {
     }
 
     #[cfg(feature = "embedded")]
+    pub(super) fn install_extension(&mut self, id: NonZeroU64, slot: web_protocol::WorldSlot, source: &str) -> Result<Reply, Failure> {
+        let input = super::super::Span { data: source.as_ptr(), size: source.len() };
+        // SAFETY: the worker owns the live document and lends the installer for this synchronous call.
+        if !unsafe { lb_install_extension(self.page, slot.get(), input) } { return Err(Failure::Unsupported); }
+        Ok((FromPage::WorldCreated { id, slot }, None))
+    }
+
+    #[cfg(feature = "embedded")]
     pub(super) fn release_object(&mut self, id: NonZeroU64, object: NonZeroU64) -> Result<Reply, Failure> {
         // SAFETY: the worker owns the live page and passes an opaque request number.
         if !unsafe { lb_release_object(self.page, object.get()) } { return Err(Failure::Unsupported); }
@@ -213,16 +234,16 @@ impl Host {
                 // SAFETY: the worker owns its VM and lends source and sink for the synchronous call.
                 unsafe { lb_inspect_dedicated(source.as_ptr(), source.len(), context, receive) }
             }
-            Inspection::Immediate { source, by_value: copy, slot } => {
+            Inspection::Immediate { source, by_value: copy, ref world } => {
                 by_value = copy;
                 // SAFETY: the document is live and the sink does not call back into the VM.
                 unsafe {
-                    match slot {
-                        None => lb_inspect(page, source.as_ptr(), source.len(), context, receive),
+                    match world {
+                        World::Main => lb_inspect(page, source.as_ptr(), source.len(), context, receive),
                         #[cfg(feature = "embedded")]
-                        Some(slot) => lb_inspect_world(page, slot.get(), source.as_ptr(), source.len(), context, receive),
-                        #[cfg(not(feature = "embedded"))]
-                        Some(_) => return Err(Failure::Unsupported),
+                        World::Inspector(slot) => lb_inspect_world(page, slot.get(), source.as_ptr(), source.len(), context, receive),
+                        #[cfg(feature = "embedded")]
+                        World::Extension(slot) => lb_inspect_extension(page, slot.get(), source.as_ptr(), source.len(), context, receive),
                     }
                 }
             }

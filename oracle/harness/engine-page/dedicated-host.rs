@@ -19,6 +19,9 @@ use crate::identity::PageIdentity;
 use crate::packet;
 use super::{Document, policy, subresource};
 
+#[path = "extension-worker.rs"]
+pub(crate) mod background;
+
 pub(crate) const MAX_QUEUED: usize = 16;
 
 #[derive(Debug)]
@@ -101,9 +104,25 @@ impl Turn {
     }
 
     fn reply(&mut self, process: &Async<Worker>, cx: &mut Context<'_>) -> Poll<io::Result<(FromPage, Option<Vec<u8>>)>> {
+        self.poll_reply(process, cx, None)
+    }
+
+    fn poll_reply(
+        &mut self, process: &Async<Worker>, cx: &mut Context<'_>,
+        settings: Option<(&mut packet::StorageTurn, packet::ExtensionArea<'_>)>,
+    ) -> Poll<io::Result<(FromPage, Option<Vec<u8>>)>> {
         let Self::Waiting { request, deadline } = self else { return Poll::Ready(Err(invalid())); };
         if Pin::new(deadline).poll(cx).is_ready() { return Poll::Ready(Err(io::ErrorKind::TimedOut.into())); }
         let (reply, attachment) = ready!(receive(process, cx))?;
+        if let Some((storage, area)) = settings
+            && matches!(reply, FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. })
+        {
+            let (response, bytes) = storage.answer(request, &reply, attachment, Some(packet::StorageClient::Worker(area)))?;
+            let data = response.encode().map_err(|_| invalid())?;
+            packet::send(process.get_ref(), &data, response.attachment_len().map_err(|_| invalid())?, bytes.as_deref())?;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         reply.validate_reply(request).map_err(|_| invalid())?;
         let data = packet::read_attachment(attachment, reply.attachment_len().map_err(|_| invalid())?)?;
         Poll::Ready(Ok((reply, data)))

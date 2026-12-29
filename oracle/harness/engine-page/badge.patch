@@ -1,0 +1,140 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -234,4 +234,5 @@
+     popup_for: Option<String>,
+     number: u64,
++    actions: std::collections::BTreeMap<String, ActionState>,
+     active_grants: HashSet<String>,
+     pub title: String,
+@@ -262,5 +263,5 @@
+         let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
+         let tab_id = (kind == TargetKind::Page).then(|| RandomIds.target_id());
+-        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, tab_id, popup_for: None, number: 0, active_grants: HashSet::new(), title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, window_id: 1, session_namespace: RandomIds.browser_id().replace('-', "_"), history: NavigationHistory::new(url), close, closed,
++        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, tab_id, popup_for: None, number: 0, actions: std::collections::BTreeMap::new(), active_grants: HashSet::new(), title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, window_id: 1, session_namespace: RandomIds.browser_id().replace('-', "_"), history: NavigationHistory::new(url), close, closed,
+             attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
+     }
+@@ -295,8 +296,22 @@
+ }
+
++#[derive(Clone, Debug, Default, Eq, PartialEq)]
++pub struct ActionState {
++    pub title: String,
++    pub text: String,
++    pub background: [u8; 4],
++}
++
++pub enum ActionUpdate {
++    Title(String),
++    Text(String),
++    Background([u8; 4]),
++}
++
+ /// One unpacked extension accepted by the browser at launch.
+ pub struct ExtensionInfo {
+     pub observer: Option<Box<dyn TabObserver>>,
+     pub enabled: bool,
++    pub action_title: Option<String>,
+     pub popup: Option<String>,
+     pub options: Option<String>,
+@@ -471,4 +486,5 @@
+         }
+         if !target.history.commit(kind, url, requested) { return None; }
++        target.actions.clear();
+         let changed = target.url != url;
+         if !target.active_grants.is_empty() && web_origin(&target.url) != web_origin(url) {
+@@ -536,4 +552,21 @@
+     }
+
++    pub(crate) fn action(&mut self, extension: &str, tab: std::num::NonZeroU32,
++        update: Option<ActionUpdate>) -> Option<ActionState> {
++        let info = self.extensions.iter().find(|item| item.enabled && item.id == extension && item.popup.is_some())?;
++        let page = self.targets.iter_mut().find(|t| t.extension_tab().ok().flatten() == Some(tab))?;
++        let state = page.actions.entry(extension.to_owned()).or_insert_with(|| ActionState {
++            title: info.action_title.as_ref().unwrap_or(&info.name).clone(),
++            ..ActionState::default()
++        });
++        match update {
++            Some(ActionUpdate::Title(title)) => state.title = title,
++            Some(ActionUpdate::Text(text)) => state.text = text,
++            Some(ActionUpdate::Background(color)) => state.background = color,
++            None => {}
++        }
++        Some(state.clone())
++    }
++
+     pub(crate) fn notify_tab(&self, id: &str, change: TabChange) {
+         let Some(target) = self.get(id) else { return; };
+@@ -841,11 +874,37 @@
+     }
+
+-    #[test]
+-    fn active_tab_grant_is_private_and_revoked_on_cross_origin_replacement() {
+-        let mut registry = launch().with_extensions(["orders", "notes"].map(|id| ExtensionInfo {
+-            observer: None,
++    fn with_actions() -> Registry {
++        launch().with_extensions(["orders", "notes"].map(|id| ExtensionInfo {
++            observer: None, action_title: None,
+             id: id.into(), name: id.into(), path: format!("/{id}").into(), version: "1".into(), enabled: true,
+             popup: Some(format!("chrome-extension://{id}/popup.html")), options: None, active_tab: true,
+-        }).into());
++        }).into())
++    }
++
++    #[test]
++    fn badges_follow_the_document_and_are_private_to_the_installed_action() {
++        let mut registry = with_actions();
++        let page = registry.create("https://a.test/");
++        let number = page.extension_tab().unwrap().unwrap();
++        let initial = ActionState { title: "orders".into(), ..ActionState::default() };
++        assert_eq!(registry.action("orders", number, None).unwrap(), initial);
++        assert!(registry.action("missing", number, None).is_none());
++        let title = ActionUpdate::Title("Ready".into());
++        registry.action("orders", number, Some(title)).unwrap();
++        assert_eq!(registry.action("notes", number, None).unwrap().title, "notes");
++        assert_eq!(registry.action("orders", number, None).unwrap().title, "Ready");
++        assert!(registry.script_target("orders", number).is_none());
++        let next = "https://a.test/next";
++        registry.commit_navigation(&page.id, &page.closed(), NavigationKind::New, next, next, None).unwrap();
++        assert_eq!(registry.action("orders", number, None).unwrap(), initial);
++        registry.extensions[0].enabled = false;
++        assert!(registry.action("orders", number, None).is_none());
++        assert!(registry.close(&page.id));
++        assert!(registry.action("notes", number, None).is_none());
++    }
++
++    #[test]
++    fn active_tab_grant_is_private_and_revoked_on_cross_origin_replacement() {
++        let mut registry = with_actions();
+         let page = registry.create("https://a.test/start");
+         let lifetime = page.closed();
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -28,5 +28,5 @@
+ use crate::handler::Session;
+ use crate::handler::SessionSink;
+-use crate::registry::{IdSource, RandomIds, Registry, TabChange};
++use crate::registry::{ActionState, ActionUpdate, IdSource, RandomIds, Registry, TabChange};
+ pub use crate::lifecycle::timestamp as monotonic_timestamp;
+
+@@ -634,4 +634,10 @@
+     }
+
++    /// Read or update one enabled package's action for the lifetime of the current document.
++    pub fn extension_action(&self, extension: &str, tab: std::num::NonZeroU32,
++        update: Option<ActionUpdate>) -> Option<ActionState> {
++        self.0.upgrade()?.registry().action(extension, tab, update)
++    }
++
+     /// Resolve the activeTab grant to the live target that received it.
+     /// The browser host checks the calling package's scripting permission.
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -622,6 +622,7 @@
+     let (scripts, pending) = smol::channel::bounded(crate::network::dedicated::MAX_QUEUED);
+     let result = {
++        let events = browser.events.clone();
+         let run = browser.run(endpoint.as_ref(), pending);
+-        let workers = background::serve(loaded.workers, &storage, &scripts);
++        let workers = background::serve(loaded.workers, &storage, &scripts, &events);
+         let running = smol::future::or(run, workers);
+         if let Some(endpoint) = &endpoint {

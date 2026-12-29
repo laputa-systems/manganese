@@ -1,0 +1,73 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -287,6 +287,15 @@
+ }
+
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum TabChange { Loading, Complete, Removed }
++
++/// Queue the transition under the registry lock without waiting for a worker.
++pub trait TabObserver: Send + Sync {
++    fn notify(&self, tab: std::num::NonZeroU32, window: std::num::NonZeroU32, change: TabChange);
++}
++
+ /// One unpacked extension accepted by the browser at launch.
+ pub struct ExtensionInfo {
++    pub observer: Option<Box<dyn TabObserver>>,
+     pub enabled: bool,
+     pub popup: Option<String>,
+@@ -527,4 +536,15 @@
+     }
+
++    pub(crate) fn notify_tab(&self, id: &str, change: TabChange) {
++        let Some(target) = self.get(id) else { return; };
++        let Ok(Some(tab)) = target.extension_tab() else { return; };
++        let Some(window) = u32::try_from(target.window_id).ok().and_then(std::num::NonZeroU32::new) else { return; };
++        for info in &self.extensions {
++            if info.enabled && let Some(observer) = &info.observer {
++                observer.notify(tab, window, change);
++            }
++        }
++    }
++
+     pub(crate) fn query_active_tab(&self, extension: &str, caller: &smol::channel::Receiver<()>) -> Option<String> {
+         if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
+@@ -654,4 +674,5 @@
+
+     pub fn close(&mut self, id: &str) -> bool {
++        self.notify_tab(id, TabChange::Removed);
+         let removed_window = self.targets.iter().find(|target| target.id == id).map(|target| target.window_id);
+         if let Some(target) = self.targets.iter().find(|target| target.id == id) {
+@@ -823,4 +844,5 @@
+     fn active_tab_grant_is_private_and_revoked_on_cross_origin_replacement() {
+         let mut registry = launch().with_extensions(["orders", "notes"].map(|id| ExtensionInfo {
++            observer: None,
+             id: id.into(), name: id.into(), path: format!("/{id}").into(), version: "1".into(), enabled: true,
+             popup: Some(format!("chrome-extension://{id}/popup.html")), options: None, active_tab: true,
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -28,5 +28,5 @@
+ use crate::handler::Session;
+ use crate::handler::SessionSink;
+-use crate::registry::{IdSource, RandomIds, Registry};
++use crate::registry::{IdSource, RandomIds, Registry, TabChange};
+ pub use crate::lifecycle::timestamp as monotonic_timestamp;
+
+@@ -458,4 +458,5 @@
+             &self.target_id, &self.target_closed, self.kind, url, &self.url, chain,
+         )?;
++        let loading = rendered.is_some();
+         let commands = rendered.map(|(commands, title)| {
+             changed |= target.set_title(title);
+@@ -464,4 +465,5 @@
+         let (replaced, sinks) = target.lifecycle.replace(&self.target_id, loader, commands);
+         let document = CommittedDocument { url: target.url.clone(), replaced, target: self.target_lifetime() };
++        if loading { registry.notify_tab(&self.target_id, TabChange::Loading); }
+         if changed { registry.publish_changed(&self.target_id); }
+         drop(registry);
+@@ -881,4 +883,5 @@
+         let Some(target) = registry.get_mut(frame) else { return false; };
+         let Some(sinks) = target.lifecycle.loaded(frame, loader, times) else { return false; };
++        registry.notify_tab(frame, TabChange::Complete);
+         let clients = handler.subscribers(&page);
+         for (name, time) in ["domContentEventFired", "loadEventFired"].into_iter().zip(times) {

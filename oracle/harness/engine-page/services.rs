@@ -108,10 +108,10 @@ thread_local! {
     static CURRENT: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
-pub(super) struct Turn(());
+pub(in super::super) struct Turn(());
 
 impl Turn {
-    pub(super) fn begin(parent: &ToPage) -> io::Result<Self> {
+    pub(in super::super) fn begin(parent: &ToPage) -> io::Result<Self> {
         CURRENT.with_borrow_mut(|slot| {
             if slot.is_some() { return Err(io::ErrorKind::InvalidData.into()); }
             *slot = Some(Pending {
@@ -127,11 +127,16 @@ impl Drop for Turn {
     fn drop(&mut self) { CURRENT.set(None); }
 }
 
-pub(super) fn install() -> io::Result<()> {
+pub(in super::super) fn install_storage() -> io::Result<()> {
     // SAFETY: The probe installs this process-lifetime callback on its initial thread before page input.
     if !unsafe { lb_install_services(Some(send)) } {
         return Err(io::Error::other("service installation failed"));
     }
+    Ok(())
+}
+
+pub(super) fn install() -> io::Result<()> {
+    install_storage()?;
     // SAFETY: The loader borrows fetch for the process lifetime and has not received input yet.
     if !unsafe { lb_install_resources(fetch) } {
         return Err(io::Error::other("resource installation failed"));

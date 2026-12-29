@@ -72,6 +72,14 @@ class Case(StrEnum):
     OBJECT_HANDLES = 'object-handles'
     EXTENSION_OPTIONS = 'extension-options'
     EXTENSION_POPUP = 'extension-popup'
+    WORKER_SETTINGS = 'worker-settings'
+    EXTENSION_SCRIPTING = 'extension-scripting'
+    EXTENSION_SENDER = 'extension-sender'
+    EXTENSION_LOOKUP = 'extension-lookup'
+    EXTENSION_BADGE = 'extension-badge'
+    EXTENSION_PORTS = 'extension-ports'
+    EXTENSION_TABS = 'extension-tabs'
+    EXTENSION_WORKER = 'extension-worker'
     EXTENSION_ACTION = 'extension-action'
     EXTENSION_STORAGE = 'extension-storage'
     EXTENSION_KEY = 'extension-key'
@@ -86,6 +94,7 @@ class Case(StrEnum):
     CHILD_REFUSAL = 'child-refusal'
     REMOTE_FRAME = 'remote-frame'
     REMOTE_PAINT = 'remote-paint'
+    REMOTE_INPUT = 'remote-input'
     SILENT = 'silent'
     SOCKET = 'socket'
     SOCKET_EXCHANGE = 'socket-exchange'
@@ -2423,6 +2432,62 @@ def child_inline(client: capture.Cdp) -> None:
             print('inline child inherited the parent origin and base with its own document and globals', flush=True)
 
 
+def remote_input(client: capture.Cdp) -> None:
+    child = b"""<!doctype html><style>body{margin:0}button{width:120px;height:64px}</style>
+    <button>Order</button>
+    <script>
+      const send = e => parent.postMessage([e.type, e.isTrusted, e.target.localName, e.clientX, e.clientY,
+                                              e.type === 'wheel' ? e.deltaY : e.button], '*');
+      onclick = send;
+      addEventListener('wheel', e => { e.preventDefault(); send(e); }, {passive:false});
+      parent.postMessage('ready', '*');
+    </script>"""
+    with application('', assets={'/cart': ('text/html', child)}) as (remote, child_requests, _, _):
+        origin = remote.removesuffix('/menu').replace('127.0.0.1', 'localhost')
+        html = f"""<!doctype html><link rel=icon href=data:,><style>
+            body {{ margin:0 }}
+            #clip {{ position:absolute;left:35px;top:17px;width:113px;height:58px;overflow:hidden }}
+            #cover {{ position:absolute;left:55px;top:32px;width:35px;height:24px;background:green }}
+            iframe {{ display:block;width:120px;height:64px;border:2px solid black }}
+        </style><script>
+            const seen = [];
+            onmessage = e => {{
+                if (e.origin === '{origin}' && e.source === frames[0]) seen.push(e.data);
+            }};
+            onclick = e => seen.push([e.type, e.isTrusted, e.target.id]);
+        </script>
+        <div id=clip><iframe src="{origin}/cart"></iframe></div><div id=cover></div>"""
+        with application('', assets={'/menu': ('text/html', html.encode())}) as (url, requests, _, _):
+            with capture.visit(client, url) as page:
+                expected: list[object] = []
+
+                def observe(item: object) -> None:
+                    expected.append(item)
+                    end = time.monotonic() + 4
+                    while (actual := json.loads(text(client, page, 'JSON.stringify(seen)'))) != expected:
+                        if len(actual) >= len(expected) or time.monotonic() >= end:
+                            raise ValueError(f'cross-site input: {actual!r}, expected {expected!r}')
+                        time.sleep(.02)
+
+                observe('ready')
+                click(client, page, 64, 40)
+                observe(['click', True, 'cover'])
+                click(client, page, 150, 50)
+                observe(['click', True, ''])
+                click(client, page, 137, 61)
+                observe(['click', True, 'button', 100, 42, 0])
+                client.send('Input.dispatchMouseEvent', {
+                    'type': 'mouseWheel', 'x': 137, 'y': 61, 'deltaX': 0, 'deltaY': 40,
+                }, session=page)
+                observe(['wheel', True, 'button', 100, 42, 40])
+                text(client, page, "document.querySelector('iframe').remove(); 'removed'")
+                click(client, page, 137, 61)
+                observe(['click', True, 'clip'])
+            expect_paths(requests, '/menu')
+        expect_paths(child_requests, '/cart')
+        print('trusted remote click and wheel, clipped and covered hits, frame removal', flush=True)
+
+
 def remote_paint(client: capture.Cdp) -> None:
     tile = """<style>
         body { margin:0 }
@@ -3884,24 +3949,23 @@ def running(
     command: list[str | Path] = [
         browser, '--headless', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', *options, 'about:blank',
     ]
-    with launched(command) as session:
-        yield session
+    with browser_process(command) as (process, fd):
+        client = capture.Cdp(local.endpoint(process, fd))
+        try:
+            yield process, client
+        finally:
+            client.close()
 
 
 @contextmanager
-def launched(
-    command: list[str | Path], desktop_environment: dict[str, str] | None = None,
-) -> Iterator[tuple[subprocess.Popen[bytes], capture.Cdp]]:
-    endpoint = local.endpoint if desktop_environment is None else desktop_endpoint
+def browser_process(
+    command: list[str | Path], environment: dict[str, str] | None = None,
+) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
     with tempfile.TemporaryFile() as log, subprocess.Popen(
-        command, env=desktop_environment, stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
+        command, env=environment, stdin=subprocess.DEVNULL, stderr=log, start_new_session=True,
     ) as process:
         try:
-            client = capture.Cdp(endpoint(process, log.fileno()))
-            try:
-                yield process, client
-            finally:
-                client.close()
+            yield process, log.fileno()
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -3934,6 +3998,14 @@ CONTROL_CASES = {
     Case.ISOLATED_WORLD: isolated_world,
     Case.EXTENSION_OPTIONS: lambda client: extension_options(client),
     Case.EXTENSION_POPUP: lambda client: extension_popup(client),
+    Case.WORKER_SETTINGS: lambda client: worker_settings(client),
+    Case.EXTENSION_SCRIPTING: lambda client: extension_scripting(client),
+    Case.EXTENSION_SENDER: lambda client: extension_sender(client),
+    Case.EXTENSION_LOOKUP: lambda client: extension_lookup(client),
+    Case.EXTENSION_BADGE: lambda client: extension_badge(client),
+    Case.EXTENSION_PORTS: lambda client: extension_ports(client),
+    Case.EXTENSION_TABS: lambda client: extension_tabs(client),
+    Case.EXTENSION_WORKER: lambda client: extension_worker(client),
     Case.EXTENSION_ACTION: lambda client: extension_action(client),
     Case.EXTENSION_STORAGE: lambda client: extension_storage(client),
     Case.EXTENSION_KEY: lambda client: extension_key(client),
@@ -3945,6 +4017,7 @@ CONTROL_CASES = {
     Case.CHILD_NETWORK: child_network,
     Case.REMOTE_FRAME: remote_frame,
     Case.REMOTE_PAINT: remote_paint,
+    Case.REMOTE_INPUT: remote_input,
     Case.ORIGIN_NAVIGATION: origin_navigation,
     Case.WORKER_FETCH: worker_fetch,
     Case.WORKER_MODULE: module_worker,
@@ -3985,6 +4058,18 @@ A second Ctrl-C forces exit. Restart from the beginning.
                       help='run every named browser case with a fresh delegated renderer pool per case')
     mode.add_argument('--tinyland', type=Path, nargs=2, metavar=('TOOLS', 'TINYSPEEDO'),
                       help='drive the Wayland window and TodoMVC apps with Tinyland and remote-host')
+    mode.add_argument('--background-scripting', action='store_true',
+                      help='direct Ladybird scripting control with a background page and host permission')
+    mode.add_argument('--background-lookup', action='store_true',
+                      help='direct Ladybird control for worker tab lookup with a background page')
+    mode.add_argument('--background-badge', action='store_true',
+                      help='direct Ladybird control for per-tab action state with a background page')
+    mode.add_argument('--background-ports', action='store_true',
+                      help='direct Ladybird control for extension ports with a background page')
+    mode.add_argument('--background-tabs', action='store_true',
+                      help='direct Ladybird control for tab notifications with a background page')
+    mode.add_argument('--background-page', action='store_true',
+                      help='direct Ladybird control with background.scripts and a page global')
     mode.add_argument('--case', type=Case, choices=Case, default=Case.UNICODE,
                         help='XHR with Greek pi (default) or Latin p, cancellation, tea orders, geometry, margins, trusted keys, text insertion, document scripts, unpacked MV3, local pages, timer services, storage, properties, origins, page turns, awaited evaluations, desktop settings, script, Wasm, media, socket refusal or unsupported navigation and capture')
     if not sys.argv[1:]:
@@ -3998,6 +4083,18 @@ A second Ctrl-C forces exit. Restart from the beginning.
         parser.error('--all-cases requires --browser and --limits delegated')
     if args.tinyland and (args.hydrogen or args.limits is not renderer_pool.Limits.DELEGATED):
         parser.error('--tinyland requires --browser and --limits delegated')
+    if args.background_scripting and args.hydrogen:
+        parser.error('--background-scripting requires --browser')
+    if args.background_lookup and args.hydrogen:
+        parser.error('--background-lookup requires --browser')
+    if args.background_badge and args.hydrogen:
+        parser.error('--background-badge requires --browser')
+    if args.background_ports and args.hydrogen:
+        parser.error('--background-ports requires --browser')
+    if args.background_tabs and args.hydrogen:
+        parser.error('--background-tabs requires --browser')
+    if args.background_page and args.hydrogen:
+        parser.error('--background-page requires --browser')
     if args.hydrogen and (args.loupe or args.todos or args.case not in CONTROL_CASES
                           or args.limits is not renderer_pool.Limits.SHARED):
         parser.error('--hydrogen requires shared limits and --case from ' + ', '.join(CONTROL_CASES))
@@ -4019,6 +4116,24 @@ A second Ctrl-C forces exit. Restart from the beginning.
         print('passed', len(Case), 'browser cases', flush=True)
         return
     with renderer_pool.budget(args.limits):
+        if args.background_scripting:
+            extension_scripting(browser, direct=True)
+            return
+        if args.background_lookup:
+            extension_lookup(browser, service=False)
+            return
+        if args.background_badge:
+            extension_badge(browser, service=False)
+            return
+        if args.background_ports:
+            extension_ports(browser, service=False)
+            return
+        if args.background_tabs:
+            extension_tabs(browser, service=False)
+            return
+        if args.background_page:
+            extension_worker(browser, service=False)
+            return
         if args.tinyland:
             desktop(browser, args.tinyland[0].resolve(strict=True), args.tinyland[1])
         elif args.loupe:
@@ -4043,6 +4158,14 @@ def peer_command(runtime: Path, command: bytes) -> None:
 def peer_key(runtime: Path, code: int) -> None:
     for action in (5, 6):
         peer_command(runtime, struct.pack('<BH', action, code))
+
+
+def peer_ctrl(runtime: Path, code: int, *, shift: bool = False, ctrl_up_first: bool = False) -> None:
+    down = [29, 42, code] if shift else [29, code]
+    for key in down:
+        peer_command(runtime, struct.pack('<BH', 5, key))
+    for key in down if ctrl_up_first else reversed(down):
+        peer_command(runtime, struct.pack('<BH', 6, key))
 
 
 def peer_click(runtime: Path, x: int, y: int) -> None:
@@ -4118,21 +4241,135 @@ def desktop_endpoint(process: subprocess.Popen[bytes], fd: int) -> str:
 
 
 @contextmanager
-def desktop_session(
+def window_process(
     browser: Path, tools: Path, *options: str,
-) -> Iterator[tuple[capture.Cdp, Path, Path]]:
+) -> Iterator[tuple[subprocess.Popen[bytes], int, Path, Path]]:
     with tempfile.TemporaryDirectory(dir=Path.home() / '.s') as name, tempfile.TemporaryDirectory() as directory:
         runtime, output = Path(name), Path(directory)
         xkb = os.environ.get('TINYLAND_XKB_ROOT', '/usr/share/X11/xkb')
         environment = {**os.environ, 'XDG_RUNTIME_DIR': name, 'XKB_CONFIG_ROOT': xkb,
                        'TINYLAND_XKB_ROOT': xkb, 'MANGANESE_PEER_DESKTOP': '1'}
         command = [tools / 'remote-host', output, tools / 'tinyland', '--remote', '--width', '800', '--height', '600',
-                   '--socket', 'wayland-test', '--', browser, '--wayland', '--remote-debugging-port=0', *options, 'about:blank']
-        with launched(command, environment) as (process, client):
+                   '--socket', 'wayland-test', '--', browser, '--wayland', *options, 'about:blank']
+        with browser_process(command, environment) as (process, fd):
+            yield process, fd, runtime, output
+
+
+@contextmanager
+def desktop_session(
+    browser: Path, tools: Path, *options: str,
+) -> Iterator[tuple[capture.Cdp, Path, Path]]:
+    with window_process(browser, tools, '--remote-debugging-port=0', *options) as (process, fd, runtime, output):
+        client = capture.Cdp(desktop_endpoint(process, fd))
+        try:
             yield client, runtime, output
             client.send('Browser.close')
             if process.wait(timeout=10):
                 raise RuntimeError('Tinyland or browser failed during shutdown')
+        finally:
+            client.close()
+
+
+def peer_address(runtime: Path, value: str) -> None:
+    keys = {letter: start + index for start, row in [
+        (2, '1234567890'), (16, 'qwertyuiop'), (30, 'asdfghjkl'), (44, 'zxcvbnm,./'),
+    ] for index, letter in enumerate(row)}
+    for letter in value:
+        if letter == ':':
+            peer_command(runtime, struct.pack('<BH', 5, 42))
+            peer_key(runtime, 39)
+            peer_command(runtime, struct.pack('<BH', 6, 42))
+        else:
+            peer_key(runtime, keys[letter])
+
+
+def desktop_address(client: capture.Cdp, runtime: Path, output: Path) -> None:
+    def bar(*, rejected: bool = False) -> None:
+        border = bytes.fromhex('aa2a30ff' if rejected else '1f2f41ff')
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            frame = (output / 'frame.rgba').read_bytes()
+            if frame.startswith(border):
+                if any(frame[i] < 100 for y in range(10, 34) for i in range((800 * y + 14) * 4, (800 * y + 256) * 4, 4)):
+                    return
+            time.sleep(.025)
+        raise ValueError(f'missing address text or border {border.hex()}, saw {frame[:4].hex()}')
+
+    def address(color: str) -> tuple[str, bytes]:
+        return 'text/html', f"""<!doctype html><link rel=icon href=data:,>
+            <style>html{{background:#{color}}}</style><title>Address</title>""".encode()
+
+    assets = {
+        '/menu': ('text/html', b"""<!doctype html><link rel=icon href=data:,>
+            <style>html{background:#657e4d}</style><input autofocus>
+            <script>globalThis.keys=[];onkeydown=onkeyup=e=>keys.push(e.key)</script>"""),
+        '/address': address('5375b5'),
+    }
+    with application('', assets=assets) as (url, requests, _, _), capture.visit(client, url) as page:
+        expect_paths(requests, '/menu')
+        wait_color(output, bytes.fromhex('657e4dff'))
+        original = screenshot_png(client, page)
+        peer_ctrl(runtime, 38)
+        bar()
+        peer_address(runtime, 'file:///menu')
+        peer_key(runtime, 28)
+        bar(rejected=True)
+        if screenshot_png(client, page) != original:
+            raise ValueError('address editor changed the document capture')
+        peer_key(runtime, 1)
+        presented_png(output, original)
+        if text(client, page, "keys.join(',')") or not requests.empty():
+            raise ValueError('the editor exposed input to the page or submitted a refused address')
+
+        target = url.removesuffix('menu') + 'address'
+        peer_ctrl(runtime, 38)
+        bar()
+        peer_address(runtime, target + 'x')
+        peer_key(runtime, 14)
+        peer_key(runtime, 28)
+        expect_paths(requests, '/address')
+        wait_color(output, bytes.fromhex('5375b5ff'))
+        presented_png(output, screenshot_png(client, page))
+        if text(client, page, "location.href + '|' + document.referrer") != target + '|':
+            raise ValueError('typed address did not replace the displayed page without a referrer')
+        history = client.send('Page.getNavigationHistory', session=page)
+        if [entry['url'] for entry in history['entries']][-2:] != [url, target]:
+            raise ValueError(f'wrong history for typed address: {history!r}')
+        print('Tinyland typed address, cancel, refused scheme, private editing and navigation history', flush=True)
+
+        def alt(code: int) -> None:
+            peer_command(runtime, struct.pack('<BH', 5, 56))
+            peer_key(runtime, code)
+            peer_command(runtime, struct.pack('<BH', 6, 56))
+
+        def loader() -> str:
+            return client.send('Page.getFrameTree', session=page)['frameTree']['frame']['loaderId']
+
+        entries = [(item['id'], item['url']) for item in history['entries']]
+        index = history['currentIndex']
+        client.send('Page.enable', session=page)
+        for name, press, path, cursor, color in [
+            ('back', lambda: alt(105), '/menu', index - 1, '657e4dff'),
+            ('forward', lambda: alt(106), '/address', index, '5375b5ff'),
+            ('reload', lambda: peer_ctrl(runtime, 19), '/address', index, '804528ff'),
+            ('F5', lambda: peer_key(runtime, 63), '/address', index, 'a7c998ff'),
+            ('force reload', lambda: peer_ctrl(runtime, 19, shift=True), '/address', index, '4a7697ff'),
+        ]:
+            if path == '/address':
+                assets[path] = address(color[:6])
+            before = loader()
+            client.events.clear()
+            press()
+            expect_paths(requests, path)
+            client.wait_event('Page.loadEventFired', session=page, timeout=5)
+            wait_color(output, bytes.fromhex(color))
+            presented_png(output, screenshot_png(client, page))
+            current = client.send('Page.getNavigationHistory', session=page)
+            if (current['currentIndex'] != cursor or loader() == before
+                    or [(item['id'], item['url']) for item in current['entries']] != entries
+                    or text(client, page, 'location.pathname') != path or not requests.empty()):
+                raise ValueError(f'wrong desktop {name} result: {current!r}')
+        print('Tinyland back, forward and reload advanced loaders without adding history entries', flush=True)
 
 
 def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:
@@ -4140,7 +4377,11 @@ def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:
         return 'text/html', f"""<!doctype html><link rel=icon href=data:,>
             <style>html{{background:#{color}}}input{{width:200px;height:70px}}</style>
             <input id=note><script>
-            const events = [];
+            const events = [], shortcuts = [];
+            onkeyup = onkeydown = e => {{
+              if (['Tab','PageUp','PageDown','Escape','t','w','9'].includes(e.key))
+                shortcuts.push(e.type + ':' + e.key);
+            }};
             note.onclick = e => events.push(e.isTrusted);
             note.oninput = e => events.push(e.isTrusted);
             </script>""".encode()
@@ -4156,6 +4397,10 @@ def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:
     def visible(page: str, color: str) -> None:
         wait_color(output, bytes.fromhex(color + 'ff'))
         presented_png(output, screenshot_png(client, page))
+
+    def tabs() -> dict[str, str]:
+        return {t['targetId']: t['url'] for t in client.send('Target.getTargets')['targetInfos']
+                if t['type'] == 'page'}
 
     colors = {'/menu': 'e6831a', '/second': '216da6', '/third': '99bb44'}
     assets = {path: form(color) for path, color in colors.items()}
@@ -4181,12 +4426,92 @@ def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:
             peer_key(runtime, 48)
             check(two, 'b')
             check(one, 'a')
+            before = tabs()
+            peer_ctrl(runtime, 15, shift=True)
+            visible(one, colors['/menu'])
+            peer_ctrl(runtime, 15)
+            visible(two, colors['/third'])
+            peer_ctrl(runtime, 104)
+            visible(one, colors['/menu'])
+            peer_ctrl(runtime, 109)
+            visible(two, colors['/third'])
+            peer_ctrl(runtime, len(before))
+            visible(one, colors['/menu'])
+            peer_ctrl(runtime, 10)
+            visible(two, colors['/third'])
+            peer_ctrl(runtime, 20, ctrl_up_first=True)
+            wait_color(output, bytes.fromhex('ffffffff'))
+            after = tabs()
+            created = after.keys() - before.keys()
+            if len(created) != 1 or after[created.pop()] != 'about:blank' or not before.items() <= after.items():
+                raise ValueError(f'Ctrl+T changed the wrong targets: {before!r} -> {after!r}')
+            peer_ctrl(runtime, 17, ctrl_up_first=True)
+            visible(two, colors['/third'])
+            peer_key(runtime, 1)
+            peer_click(runtime, 50, 40)
+            peer_key(runtime, 46)
+            check(two, 'bc')
+            check(one, 'a')
+            if tabs() != before or any(text(client, tab, "shortcuts.join(',')") for tab in (one, two)):
+                raise ValueError('tab shortcut leaked into content or changed existing tabs')
+            print('Tinyland tab shortcuts switched in strip order and closed only the new tab', flush=True)
         visible(one, colors['/menu'])
         check(one, 'a')
     print('Tinyland tab selection, background navigation, trusted input and close restored the previous page', flush=True)
 
 
+def window_order(browser: Path, tools: Path) -> None:
+    assets = {
+        '/menu': ('text/html', b"""<!doctype html><link rel=icon href=data:,>
+            <style>html{background:#36547b}body{margin:0}input,button{display:block;width:210px;height:60px}</style>
+            <input id=initial><button id=reserve>Reserve tea</button>
+            <script>
+            const order = localStorage.getItem('order');
+            if (order) {
+                fetch('/receipt?order=' + order).then(r => r.text()).then(message => {
+                    if (message === 'confirmed') document.documentElement.style.background='#07745f';
+                });
+            }
+            reserve.onclick = async e => {
+                if (!e.isTrusted || !initial.value) return;
+                const response = await fetch('/reserve?item=tea&initial=' + initial.value);
+                localStorage.setItem('order', await response.text());
+                document.documentElement.style.background='#864476';
+            };
+            </script>"""),
+        '/reserve?item=tea&initial=j': ('text/plain', b'tea-17'),
+        '/receipt?order=tea-17': ('text/plain', b'confirmed'),
+    }
+    with tempfile.TemporaryDirectory() as directory, application('', assets=assets) as (url, requests, _, _):
+        profile = Path(directory) / 'profile'
+        for restart in (False, True):
+            with window_process(browser, tools, f'--user-data-dir={profile}') as (process, fd, runtime, output):
+                wait_color(output, bytes.fromhex('ffffffff'))
+                peer_ctrl(runtime, 38)
+                peer_address(runtime, url)
+                peer_key(runtime, 28)
+                expect_paths(requests, '/menu')
+                if restart:
+                    expect_paths(requests, '/receipt?order=tea-17')
+                    wait_color(output, bytes.fromhex('07745fff'))
+                else:
+                    wait_color(output, bytes.fromhex('36547bff'))
+                    peer_click(runtime, 60, 31)
+                    peer_key(runtime, 36)
+                    peer_click(runtime, 60, 92)
+                    expect_paths(requests, '/reserve?item=tea&initial=j')
+                    wait_color(output, bytes.fromhex('864476ff'))
+                for code in (29, 16):
+                    peer_command(runtime, struct.pack('<BH', 5, code))
+                if process.wait(timeout=10) or not requests.empty():
+                    raise ValueError('unexpected request or failure quitting the window')
+                if b'DevTools listening on ' in os.pread(fd, 65536, 0):
+                    raise ValueError('standalone launch announced a debugging listener')
+        print('Tinyland ordered tea without CDP, quit with Ctrl+Q and recovered the receipt after restart', flush=True)
+
+
 def desktop(browser: Path, tools: Path, source: Path) -> None:
+    window_order(browser, tools)
     assets = {
         '/pickup': ('text/html', b"""<!doctype html><meta charset=utf-8><title>Pickup</title>
         <link rel=icon href=data:,><style>
@@ -4232,6 +4557,7 @@ def desktop(browser: Path, tools: Path, source: Path) -> None:
                 text(client, page, "document.documentElement.style.background = '#ade'")
         print('Tinyland closed ten active pages during repaint', flush=True)
         desktop_tabs(client, runtime, output)
+        desktop_address(client, runtime, output)
         todo_applications(client, source, (runtime, output))
 
 
@@ -4425,6 +4751,661 @@ def open_popup(client: capture.Cdp, identity: str, url: str, title: str | None =
     target = extension_target(client, f'chrome-extension://{identity}/popup.html', title)
     session = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
     return target, session
+
+
+def worker_settings(browser: Path | capture.Cdp) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Reading list', 'version': '1', 'options_page': 'library.html',
+        'background': {'type': 'module', 'service_worker': 'bookmarks.js'},
+    }
+    script = """
+const area = chrome.storage?.local;
+const initial = area?.get({book: 'empty'});
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (!area) { sendResponse('no permission'); return; }
+    (async () => {
+        const before = (await area.get({book: 'empty'})).book;
+        await area.set({book: request.title, page: request.number});
+        sendResponse([(await initial).book, before, self instanceof ServiceWorkerGlobalScope]);
+    })();
+    return true;
+});
+"""
+    expression = """(async () => {
+        const change = (title, number) => chrome.runtime.sendMessage({title, number});
+        const first = await change('茶', 3);
+        const area = chrome.storage?.local;
+        if (!area) return [first, typeof area];
+        const received = await area.get(['book', 'page']);
+        await area.set({book: 'options'});
+        const second = await change('π', 8);
+        return [first, received, second, await area.get(['book', 'page'])];
+    })()"""
+    with tempfile.TemporaryDirectory() as directory:
+        roots = [Path(directory) / name for name in ('one', 'two', 'plain')]
+        for root in roots:
+            root.mkdir()
+            options = manifest if root == roots[-1] else dict(manifest, permissions=['storage'])
+            (root / 'manifest.json').write_text(json.dumps(options), encoding='utf-8')
+            (root / 'library.html').write_text('<title>Reading list</title>', encoding='utf-8')
+            (root / 'bookmarks.js').write_text(script, encoding='utf-8')
+        instances = connected(browser, extensions=tuple(roots)) if isinstance(browser, Path) else nullcontext(browser)
+        with instances as client:
+            for root in roots:
+                identity = extension_path_id(root)
+                if not isinstance(browser, Path):
+                    installed = client.send('Extensions.loadUnpacked', {'path': str(root.resolve())})
+                    if installed['id'] != identity:
+                        raise ValueError('unexpected reading list installation')
+                expected = ['no permission', 'undefined'] if root == roots[-1] else [
+                    ['empty', 'empty', True], {'book': '茶', 'page': 3},
+                    ['empty', 'options', True], {'book': 'π', 'page': 8},
+                ]
+                with capture.visit(client, f'chrome-extension://{identity}/library.html') as page:
+                    result = client.send('Runtime.evaluate', {
+                        'expression': expression + '.then(JSON.stringify)', 'returnByValue': True, 'awaitPromise': True,
+                    }, session=page, timeout=10)
+                    value = result['result'].get('value')
+                    if not isinstance(value, str) or json.loads(value) != expected:
+                        raise ValueError(f'expected shared worker settings {expected!r}, got {result!r}')
+    print('module worker and settings page shared changes only within the authorized package', flush=True)
+
+
+def background_scripting(browser: Path, worker: str, order: str, menu: bytes) -> None:
+    origin = 'http://127.0.0.1/*'
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1', 'permissions': ['scripting'],
+        'background': {'scripts': ['worker.js'], 'type': 'module'}, 'host_permissions': [origin],
+        'content_scripts': [{'matches': [origin], 'js': ['start.js'], 'run_at': 'document_start'}],
+    }
+    trigger = """document.addEventListener('DOMContentLoaded', async () => {
+        const a = await chrome.runtime.sendMessage({});
+        const b = await chrome.runtime.sendMessage({});
+        document.documentElement.dataset.reply = JSON.stringify([chrome.runtime.id, a, b]);
+    });"""
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, _, _, _):
+        root = Path(directory).resolve()
+        for name, source in [('start.js', trigger), ('worker.js', worker), ('order.js', order),
+                             ('manifest.json', json.dumps(manifest))]:
+            (root / name).write_text(source, encoding='utf-8')
+        with unpacked(browser, root) as client, capture.visit(client, url) as page:
+            deadline = time.monotonic() + 8
+            while not (receipt := text(client, page, "document.documentElement.dataset.reply || ''")):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('no scripting receipt from the background page')
+                time.sleep(.025)
+            identity, *records = json.loads(receipt)
+            if not identity or records != [[i - 1, 0, i, [i, f'Order {i}"tea', identity]] for i in (1, 2)]:
+                raise ValueError(f'background script results differ: {receipt!r}')
+            if text(client, page, 'orders + "/" + document.title') != '44/Order 2':
+                raise ValueError('expected an isolated world with a shared title')
+    print('background page injected into the sending tab with host permission', flush=True)
+
+
+def extension_world_limit(client: capture.Cdp, page: str, *, injected: bool) -> None:
+    frame = client.send('Page.getFrameTree', session=page)['frameTree']['frame']['id']
+
+    def create(name: str, **options: bool) -> int:
+        params = {'frameId': frame, 'worldName': name, **options}
+        return client.send('Page.createIsolatedWorld', params, session=page)['executionContextId']
+
+    def refused(message: str, **options: bool) -> None:
+        try:
+            create('blocked', **options)
+        except CdpError as error:
+            if error.error.get('code') == -32000 and error.error.get('message') == message:
+                return
+            raise
+        raise ValueError(f'unexpected inspector grant with {options!r}')
+
+    refused('Universal access is unavailable', grantUniveralAccess=True)
+    refused('Universal access is unavailable', grantUniversalAccess=True)
+    count = 31 if injected else 32
+    worlds = [create(f'control-{i}') for i in range(count)]
+    refused('Isolated world limit reached')
+    if len(set(worlds)) != count or create('control-0') != worlds[0]:
+        raise ValueError('an extension and inspector shared a world or lost a named slot')
+
+
+def extension_scripting(browser: Path | capture.Cdp, *, direct: bool = False) -> None:
+    worker = """chrome.runtime.onMessage.addListener((request, sender, respond) => {
+        const tabId = request.tabId ?? sender.tab?.id;
+        async function apply() {
+            const target = {tabId};
+            if (request.all) {
+                const frames = await chrome.scripting.executeScript({target: {tabId, allFrames: true}, files: ['order.js']});
+                return frames.length;
+            }
+            const [before] = await chrome.scripting.executeScript({
+                target, func: () => globalThis.orders || 0
+            });
+            const [changed] = await chrome.scripting.executeScript({
+                target: {tabId, frameIds: [0]}, files: ['order.js'], injectImmediately: true
+            });
+            const [after] = await chrome.scripting.executeScript({
+                target, world: 'ISOLATED', func: suffix => [orders, document.title + suffix, chrome.runtime.id], args: ['"tea']
+            });
+            try {
+                await chrome.scripting.executeScript({target, files: ['missing.js']});
+                return 'missing file accepted';
+            } catch {
+                return [before.result, changed.frameId, changed.result, after.result];
+            }
+        }
+        apply().then(respond, () => respond('denied'));
+        return true;
+    });"""
+    popup = """globalThis.receipt = (async () => {
+        const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+        const first = await chrome.runtime.sendMessage({tabId: tab.id});
+        const second = await chrome.runtime.sendMessage({tabId: tab.id});
+        return JSON.stringify([first, second]);
+    })();
+    document.title = 'Started';"""
+    order = """globalThis.orders = (globalThis.orders || 0) + 1;
+    document.title = 'Order ' + orders;
+    orders"""
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1', 'action': {'default_popup': 'popup.html'},
+        'background': {'service_worker': 'worker.js', 'type': 'module'},
+    }
+    html = '<!doctype html><title>Starting</title><script type=module src="read.js"></script>'
+    menu = b'<!doctype html><title>Cart</title><link rel=icon href=data:,><script>globalThis.orders = 44</script>'
+    if direct:
+        if not isinstance(browser, Path):
+            raise ValueError('expected a direct host launcher')
+        background_scripting(browser, worker, order, menu)
+        return
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, _, _, _):
+        root = Path(directory)
+        identity = extension_path_id(root)
+        for name, source in [('worker.js', worker), ('read.js', popup), ('popup.html', html), ('order.js', order)]:
+            (root / name).write_text(source, encoding='utf-8')
+        for grant in (False, True):
+            permissions = ['activeTab', 'scripting'] if grant else ['scripting']
+            (root / 'manifest.json').write_text(json.dumps({**manifest, 'permissions': permissions}), encoding='utf-8')
+            with unpacked(browser, root) as client, capture.visit(client, url) as page:
+                if grant and isinstance(browser, Path):
+                    (root / 'order.js').write_text("document.title = 'late source'", encoding='utf-8')
+                target, session = open_popup(client, identity, url, 'Started')
+                result = client.send('Runtime.evaluate', {
+                    'expression': 'globalThis.receipt', 'returnByValue': True, 'awaitPromise': True,
+                }, session=session, timeout=10)
+                observed = result['result'].get('value')
+                want = [[i - 1, 0, i, [i, f'Order {i}"tea', identity]] for i in (1, 2)] if grant else ['denied', 'denied']
+                if not isinstance(observed, str) or json.loads(observed) != want:
+                    raise ValueError(f'unexpected scripting result with {permissions}: {result!r}')
+                if text(client, page, 'orders + "/" + document.title') != ('44/Order 2' if grant else '44/Cart'):
+                    raise ValueError('script changed the wrong world or failed to update the shared document')
+                if isinstance(browser, Path):
+                    extension_world_limit(client, page, injected=grant)
+                if grant and isinstance(browser, Path):
+                    if text(client, page, "document.body.append(document.createElement('iframe')); String(document.querySelectorAll('iframe').length)") != '1':
+                        raise ValueError('missing frame for allFrames control')
+                    result = client.send('Runtime.evaluate', {
+                        'expression': """chrome.tabs.query({active:true, currentWindow:true}).then(
+                            ([tab]) => chrome.runtime.sendMessage({tabId: tab.id, all: true}))""",
+                        'returnByValue': True, 'awaitPromise': True,
+                    }, session=session, timeout=10)
+                    if result['result'].get('value') != 'denied' or text(client, page, 'document.title') != 'Order 2':
+                        raise ValueError(f'allFrames request executed only in the top frame: {result!r}')
+                if client.send('Target.closeTarget', {'targetId': target}) != {'success': True}:
+                    raise ValueError('failed to close scripting popup')
+                if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != session:
+                    raise ValueError('scripting popup detached the wrong session')
+    print('worker scripting required activeTab, reused a private global and shared only the DOM', flush=True)
+
+
+def extension_sender(browser: Path | capture.Cdp) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1', 'options_page': 'options.html',
+        'action': {'default_popup': 'popup.html'},
+        'background': {'service_worker': 'from.js', 'type': 'module'},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['receipt.js'], 'run_at': 'document_start'}],
+    }
+    source = """chrome.runtime.onMessage.addListener((request, sender, respond) => {
+        respond({id: sender.id, tab: sender.tab?.id, frame: sender.frameId, order: request.order});
+    });"""
+    content = """document.addEventListener('DOMContentLoaded', async () => {
+        const result = await chrome.runtime.sendMessage({order: 7, tab: {id: -1}, frameId: 42, id: 'fake'});
+        document.documentElement.dataset.reply = JSON.stringify(result);
+    });"""
+    page_module = """globalThis.receipt = (async () => {
+        const [active] = await chrome.tabs.query({active: true, currentWindow: true});
+        const result = await chrome.runtime.sendMessage({order: 8, tab: {id: -1}});
+        return JSON.stringify([active.id, result]);
+    })();
+    document.title = 'Loaded';"""
+    html = '<!doctype html><title>Orders</title><script type=module src="read.js"></script>'
+
+    def details(session: str) -> tuple[int, dict[str, object]]:
+        result = client.send('Runtime.evaluate', {
+            'expression': 'globalThis.receipt', 'returnByValue': True, 'awaitPromise': True,
+        }, session=session, timeout=10)
+        value = result['result'].get('value')
+        if not isinstance(value, str):
+            raise ValueError(f'expected a sender record: {result!r}')
+        number, sender = json.loads(value)
+        if type(number) is not int or number <= 0 or not isinstance(sender, dict):
+            raise ValueError(f'invalid extension sender response: {result!r}')
+        return number, sender
+
+    menu = b'<!doctype html><title>Cart</title><link rel=icon href=data:,>'
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        root = Path(directory)
+        identity = extension_path_id(root)
+        for name, data in [('manifest.json', json.dumps(manifest)), ('popup.html', html), ('options.html', html),
+                           ('read.js', page_module), ('from.js', source), ('receipt.js', content)]:
+            (root / name).write_text(data, encoding='utf-8')
+        with unpacked(browser, root) as client:
+            with capture.visit(client, url) as page:
+                expect_paths(requests, '/menu')
+                deadline = time.monotonic() + 5
+                while not (value := text(client, page, "document.documentElement.dataset.reply || ''")):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('missing content-script sender')
+                    time.sleep(.025)
+                target, popup = open_popup(client, identity, url, 'Loaded')
+                owner, sender = details(popup)
+                if json.loads(value) != {'id': identity, 'tab': owner, 'frame': 0, 'order': 7}:
+                    raise ValueError(f'wrong content-script sender for {owner}: {value!r}')
+                if sender != {'id': identity, 'order': 8}:
+                    raise ValueError(f'popup sender differs: {sender!r}')
+                if client.send('Target.closeTarget', {'targetId': target}) != {'success': True}:
+                    raise ValueError('failed to close sender popup')
+                if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
+                    raise ValueError('sender popup detached the wrong session')
+            with capture.visit(client, f'chrome-extension://{identity}/options.html') as page:
+                number, sender = details(page)
+                if number == owner or sender != {'id': identity, 'tab': number, 'frame': 0, 'order': 8}:
+                    raise ValueError(f'wrong settings sender for {number}: {sender!r}')
+    print('worker received the browser tab number and frame for content and options, neither for popup', flush=True)
+
+
+def extension_lookup(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'permissions': ['activeTab'],
+        'action': {'default_title': 'Cart', 'default_popup': 'popup.html'},
+        'background': {'type': 'module', **entry},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    background = """
+chrome.runtime.onMessage.addListener((key, sender, respond) => {
+    const id = key === 'sender' ? sender.tab.id : Number(key);
+    chrome.tabs.get(id).then(t => respond({
+        id: t.id, matches: t.id === sender.tab.id, window: t.windowId,
+        active: t.active, index: t.index, pinned: t.pinned, url: t.url, title: t.title
+    }), () => respond('rejected'));
+    return true;
+});
+"""
+    content = """document.addEventListener('order', async () => {
+    const node = document.documentElement;
+    node.dataset.reply = JSON.stringify(await chrome.runtime.sendMessage(node.dataset.request));
+});"""
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
+
+    def lookup(page: str, key: str | int = 'sender') -> object:
+        text(client, page, f"""delete document.documentElement.dataset.reply;
+            document.documentElement.dataset.request = {json.dumps(str(key))};
+            document.dispatchEvent(new Event('order')); ''""")
+        deadline = time.monotonic() + 5
+        while not (reply := text(client, page, "document.documentElement.dataset.reply || ''")):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'missing tab lookup response for {key}')
+            time.sleep(.025)
+        return json.loads(reply)
+
+    assets = {path: ('text/html', menu) for path in ('/menu', '/menu?next')}
+    with tempfile.TemporaryDirectory() as directory, application('', assets=assets) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'popup.html').write_text('<!doctype html><title>Orders</title>')
+        (root / 'orders.js').write_text(background)
+        (root / 'load.js').write_text(content)
+        with unpacked(browser, root) as client, capture.visit(client, url) as first:
+            tab = lookup(first)
+            if (not isinstance(tab, dict) or set(tab) != {'id', 'matches', 'window', 'active', 'index', 'pinned'}
+                    or not tab['matches'] or not tab['active'] or tab['pinned']
+                    or tab['window'] < 1 or tab['id'] < 1 or tab['index'] < 0):
+                raise ValueError(f'unexpected result before grant: {tab!r}')
+            with capture.visit(client, url + '?next') as second:
+                other = lookup(second)
+                if (not isinstance(other, dict) or other['id'] == tab['id'] or
+                        other != {**tab, 'id': other['id'], 'index': tab['index'] + 1}):
+                    raise ValueError(f'unexpected second tab: {tab!r}, {other!r}')
+                peer = lookup(second, tab['id'])
+                if peer != {**tab, 'active': False, 'matches': False}:
+                    raise ValueError(f'incorrect background tab: {peer!r}')
+            if lookup(first, other['id']) != 'rejected' or lookup(first, 2147483647) != 'rejected':
+                raise ValueError('lookup of a closed or unknown tab succeeded')
+            if service:
+                target, popup = open_popup(client, extension_path_id(root), url)
+                granted = lookup(first)
+                if granted != {**tab, 'url': url, 'title': 'Orders'}:
+                    raise ValueError(f'unexpected result after grant: {granted!r}')
+                if not client.send('Target.closeTarget', {'targetId': target})['success']:
+                    raise ValueError('lookup popup stayed open')
+                if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
+                    raise ValueError('wrong lookup popup detached')
+                if lookup(first) != granted:
+                    raise ValueError('closing the popup revoked activeTab')
+            expect_paths(requests, '/menu', '/menu?next')
+    print('worker looked up active and background tabs, rejected stale IDs and filtered tab details', flush=True)
+
+
+def extension_badge(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'action': {'default_title': 'Cart', 'default_popup': 'popup.html'},
+        'background': {'type': 'module', **entry},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    background = """
+const {action, runtime} = chrome;
+runtime.onMessage.addListener((request, sender, respond) => {
+    (async () => {
+        const tabId = sender.tab.id;
+        if (request === 'buy') {
+            await action.setTitle({tabId, title: 'Tea π'});
+            await action.setBadgeText({tabId, text: 'ON'});
+            await action.setBadgeBackgroundColor({tabId, color: '#188038'});
+        }
+        if (request === 'clear') {
+            await action.setTitle({tabId, title: 'Cart'});
+            await action.setBadgeText({tabId, text: ''});
+        }
+        if (request === 'invalid') {
+            try { await action.setTitle({tabId: 2147483647, title: 'Wrong'}); }
+            catch { return 'rejected'; }
+            return 'accepted';
+        }
+        const title = await action.getTitle({tabId});
+        const text = await action.getBadgeText({tabId});
+        return {title, text, color: await action.getBadgeBackgroundColor({tabId})};
+    })().then(respond, error => respond(String(error)));
+    return true;
+});
+"""
+    content = """document.addEventListener('order', async () => {
+    const node = document.documentElement;
+    node.dataset.reply = JSON.stringify(await chrome.runtime.sendMessage(node.dataset.request));
+});"""
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
+
+    def check(page: str, request: str, expected: object) -> None:
+        text(client, page, f"""delete document.documentElement.dataset.reply;
+            document.documentElement.dataset.request = {json.dumps(request)};
+            document.dispatchEvent(new Event('order')); ''""")
+        deadline = time.monotonic() + 5
+        while not (reply := text(client, page, "document.documentElement.dataset.reply || ''")):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'missing action response after {request}')
+            time.sleep(.025)
+        if json.loads(reply) != expected:
+            raise ValueError(f'action after {request}: expected {expected!r}, got {reply!r}')
+
+    initial = {'title': 'Cart', 'text': '', 'color': [0, 0, 0, 0]}
+    placed = {'title': 'Tea π', 'text': 'ON', 'color': [24, 128, 56, 255]}
+    assets = {path: ('text/html', menu) for path in ('/menu', '/menu?next')}
+    with tempfile.TemporaryDirectory() as directory, application('', assets=assets) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'popup.html').write_text('<!doctype html><title>Orders</title>')
+        (root / 'orders.js').write_text(background)
+        (root / 'load.js').write_text(content)
+        with unpacked(browser, root) as client, capture.visit(client, url) as first:
+            check(first, 'read', initial)
+            check(first, 'buy', placed)
+            with capture.visit(client, url) as second:
+                check(second, 'read', initial)
+                check(first, 'read', placed)
+                check(second, 'buy', placed)
+                cleared = {**initial, 'color': placed['color']}
+                check(first, 'clear', cleared)
+                check(second, 'read', placed)
+            check(first, 'invalid', 'rejected')
+            check(first, 'read', cleared)
+            check(first, 'buy', placed)
+            client.send('Page.navigate', {'url': url + '?next'}, session=first)
+            deadline = time.monotonic() + 5
+            while text(client, first, "location.search + ':' + document.readyState") != '?next:complete':
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('navigation with an active badge did not complete')
+                time.sleep(.025)
+            check(first, 'read', initial)
+            expect_paths(requests, '/menu', '/menu', '/menu?next')
+    print('worker title, badge text and color stayed scoped to their tab, missing target rejected', flush=True)
+
+
+def extension_ports(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'background': {'type': 'module', **entry},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    background = """
+const active = new Set();
+let closed = 0;
+chrome.runtime.onConnect.addListener(port => {
+    const {tab, id, frameId} = port.sender;
+    if (port.name !== 'lease:π' || id !== chrome.runtime.id || frameId !== 0 || !tab?.id) return;
+    active.add(port);
+    port.onDisconnect.addListener(() => { if (active.delete(port)) ++closed; });
+    port.onMessage.addListener((message, from) => {
+        if (from !== port) return;
+        if (message.end) {
+            active.delete(port);
+            port.disconnect();
+            return;
+        }
+        port.postMessage({order: message.order, tab: tab.id, count: active.size});
+    });
+    port.postMessage({ready: true, tab: tab.id});
+});
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    respond({active: active.size, closed, tab: sender.tab.id});
+});
+"""
+    content = """document.addEventListener('DOMContentLoaded', () => {
+    const node = document.documentElement;
+    const port = chrome.runtime.connect({name: 'lease:π'});
+    port.onMessage.addListener((message, source) => {
+        if (source === port && source.name === 'lease:π') node.dataset.reply = JSON.stringify(message);
+    });
+    port.onDisconnect.addListener(source => {
+        if (source !== port) return;
+        try { port.postMessage('late'); }
+        catch { node.dataset.disconnected = 'yes'; }
+    });
+    document.addEventListener('buy', () => port.postMessage({order: node.dataset.order}));
+    document.addEventListener('end', () => port.postMessage({end: true}));
+    document.addEventListener('check', async () => {
+        node.dataset.worker = JSON.stringify(await chrome.runtime.sendMessage('check'));
+    });
+});"""
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
+
+    def wait(page: str, key: str) -> str:
+        deadline = time.monotonic() + 5
+        while not (message := text(client, page, f"document.documentElement.dataset.{key} || ''")):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'missing extension port {key}')
+            time.sleep(.025)
+        return message
+
+    def open_tab(page: str) -> int:
+        ready = json.loads(wait(page, 'reply'))
+        tab = ready.get('tab')
+        if type(tab) is not int or tab <= 0 or ready != {'ready': True, 'tab': tab}:
+            raise ValueError(f'wrong port handshake: {ready!r}')
+        return tab
+
+    def order(page: str, tab: int, item: str, count: int) -> None:
+        text(client, page, f"""delete document.documentElement.dataset.reply;
+            document.documentElement.dataset.order = {json.dumps(item)};
+            document.dispatchEvent(new Event('buy')); ''""")
+        result = json.loads(wait(page, 'reply'))
+        if result != {'order': item, 'tab': tab, 'count': count}:
+            raise ValueError(f'crossed port replies: {result!r}')
+
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'orders.js').write_text(background)
+        (root / 'load.js').write_text(content)
+        with unpacked(browser, root) as client, capture.visit(client, url) as first:
+            owner = open_tab(first)
+            order(first, owner, 'green tea', 1)
+            with capture.visit(client, url) as second:
+                child = open_tab(second)
+                if child == owner:
+                    raise ValueError('worker reused the first tab for a second connection')
+                order(second, child, 'π', 2)
+                order(first, owner, 'black tea', 2)
+            deadline = time.monotonic() + 5
+            while True:
+                text(client, first, "delete document.documentElement.dataset.worker; document.dispatchEvent(new Event('check')); ''")
+                state = json.loads(wait(first, 'worker'))
+                if state == {'active': 1, 'closed': 1, 'tab': owner}:
+                    break
+                if time.monotonic() >= deadline:
+                    raise ValueError(f'worker did not retire just the closed tab: {state!r}')
+                time.sleep(.025)
+            order(first, owner, 'mint', 1)
+            text(client, first, "document.dispatchEvent(new Event('end')); ''")
+            if wait(first, 'disconnected') != 'yes':
+                raise ValueError('worker closure did not disconnect the content port')
+            expect_paths(requests, '/menu', '/menu')
+    print('two named ports delivered distinct replies, document teardown and worker disconnect', flush=True)
+
+
+def extension_tabs(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'background': {'type': 'module', **entry},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    background = """
+const history = [];
+const record = (id, change, tab) => {
+    if (!change.status) return;
+    history.push([id, change.status, tab.windowId, tab.id === id,
+        ['title','url','pendingUrl'].filter(key => key in tab || key in change)]);
+};
+chrome.tabs.onUpdated.addListener(record);
+chrome.tabs.onUpdated.addListener(record);
+const poison = () => history.push(['unexpected']);
+chrome.tabs.onRemoved.addListener(poison);
+chrome.tabs.onRemoved.removeListener(poison);
+chrome.tabs.onRemoved.addListener((id, info) => history.push([id, 'removed', info.windowId, info.isWindowClosing]));
+chrome.runtime.onMessage.addListener((request, sender, respond) => {
+    respond({tab: sender.tab?.id, history, tracked: chrome.tabs.onUpdated.hasListener(record)
+        && !chrome.tabs.onRemoved.hasListener(poison)});
+});
+"""
+    content = """document.addEventListener('read', async () => {
+    const node = document.documentElement;
+    const state = await chrome.runtime.sendMessage({status: 'loading', tab: -1});
+    node.dataset.events = JSON.stringify(state);
+});"""
+    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
+
+    def read(page: str, status: str, target: int | None = None) -> tuple[int, int]:
+        deadline = time.monotonic() + 5
+        state = None
+        while time.monotonic() < deadline:
+            text(client, page, "delete document.documentElement.dataset.events; document.dispatchEvent(new Event('read')); ''")
+            while not (value := text(client, page, "document.documentElement.dataset.events || ''")):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'missing worker state after {status}: {state!r}')
+                time.sleep(.025)
+            state = json.loads(value)
+            tab = target if target is not None else state.get('tab')
+            if type(tab) is not int or tab <= 0 or state.get('tracked') is not True:
+                raise ValueError(f'invalid tab event record: {state!r}')
+            events = [item for item in state['history'] if item[0] == tab]
+            if any(item[0] in (-1, 'unexpected') for item in state['history']):
+                raise ValueError(f'unexpected event: {state!r}')
+            if events and events[-1][1] == status:
+                window = events[-1][2]
+                expected = [[tab, 'loading', window, True, []], [tab, 'complete', window, True, []]]
+                if status == 'removed':
+                    expected.append([tab, 'removed', window, False])
+                if type(window) is not int or window <= 0 or events[-len(expected):] != expected:
+                    raise ValueError(f'wrong event order or tab fields: {state!r}')
+                return tab, window
+            time.sleep(.025)
+        raise TimeoutError(f'missing {status}: {state!r}')
+
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'orders.js').write_text(background)
+        (root / 'load.js').write_text(content)
+        with unpacked(browser, root) as client, capture.visit(client, url) as first:
+            owner, window = read(first, 'complete')
+            with capture.visit(client, url) as second:
+                child, other = read(second, 'complete')
+                if owner == child or window != other:
+                    raise ValueError(f'inconsistent tab identity: {owner}, {child}, {window}, {other}')
+            if read(first, 'removed', child) != (child, window):
+                raise ValueError('closure changed tab or window identity')
+            expect_paths(requests, '/menu', '/menu')
+    print('worker saw loading, complete and removal for the sending tab without disclosing URLs', flush=True)
+
+
+def extension_worker(browser: Path | capture.Cdp, *, service: bool = True) -> None:
+    entry = {'service_worker': 'orders.js'} if service else {'scripts': ['orders.js']}
+    manifest = {
+        'manifest_version': 3, 'name': 'Orders', 'version': '1',
+        'background': {'type': 'module', **entry},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['load.js'], 'run_at': 'document_start'}],
+    }
+    background = """
+let count = 0;
+chrome.runtime.onMessage.addListener((request, sender, respond) => {
+    if (request?.kind !== 'quote') return;
+    const sequence = ++count;
+    setTimeout(() => respond({sequence, price: request.qty * 7,
+        worker: typeof ServiceWorkerGlobalScope === 'function' && self instanceof ServiceWorkerGlobalScope,
+        fromPackage: sender.id === chrome.runtime.id}), request.qty === 3 ? 80 : 16);
+    return true;
+});
+"""
+    script = """document.addEventListener('order', async () => {
+    const node = document.documentElement;
+    const quote = qty => chrome.runtime.sendMessage({kind: 'quote', qty});
+    try { node.dataset.reply = JSON.stringify(await Promise.all([quote(3), quote(5)])); }
+    catch (error) { node.dataset.reply = String(error); }
+});"""
+    html = b"""<!doctype html><link rel=icon href=data:,><title>Tea</title>
+        <script>document.dispatchEvent(new Event('order'))</script>"""
+    assets = {'/menu': ('text/html', html)}
+    with tempfile.TemporaryDirectory() as directory, application('', assets=assets) as (url, requests, _, _):
+        root = Path(directory).resolve()
+        (root / 'manifest.json').write_text(json.dumps(manifest))
+        (root / 'orders.js').write_text(background)
+        (root / 'load.js').write_text(script)
+        with unpacked(browser, root) as client:
+            for first in (1, 3):
+                with capture.visit(client, url) as page:
+                    deadline = time.monotonic() + 5
+                    while not (reply := text(client, page, "document.documentElement.dataset.reply || ''")):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f'missing order replies starting at {first}')
+                        time.sleep(.04)
+                    expected = [{'sequence': first + offset, 'price': price, 'worker': service, 'fromPackage': True}
+                                for offset, price in enumerate((21, 35))]
+                    if json.loads(reply) != expected or text(client, page, 'typeof globalThis.chrome?.runtime?.sendMessage') != 'undefined':
+                        raise ValueError(f'background replies or isolated world mismatch: {reply!r}')
+            expect_paths(requests, '/menu', '/menu')
+            print('two isolated clients, four delayed replies from one', 'service worker' if service else 'background page', flush=True)
 
 
 def extension_action(browser: Path | capture.Cdp) -> None:
@@ -4837,6 +5818,30 @@ def run(browser: Path, case: Case) -> None:
         return
     if case is Case.EXTENSION_POPUP:
         extension_popup(browser)
+        return
+    if case is Case.WORKER_SETTINGS:
+        worker_settings(browser)
+        return
+    if case is Case.EXTENSION_SCRIPTING:
+        extension_scripting(browser)
+        return
+    if case is Case.EXTENSION_SENDER:
+        extension_sender(browser)
+        return
+    if case is Case.EXTENSION_LOOKUP:
+        extension_lookup(browser)
+        return
+    if case is Case.EXTENSION_BADGE:
+        extension_badge(browser)
+        return
+    if case is Case.EXTENSION_PORTS:
+        extension_ports(browser)
+        return
+    if case is Case.EXTENSION_TABS:
+        extension_tabs(browser)
+        return
+    if case is Case.EXTENSION_WORKER:
+        extension_worker(browser)
         return
     if case is Case.EXTENSION_ACTION:
         extension_action(browser)
