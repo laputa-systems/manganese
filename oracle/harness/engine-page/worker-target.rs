@@ -52,21 +52,21 @@ impl Client {
 pub enum Worker {
     Dedicated { frame: String, name: String },
     Service { frame: String },
-    Extension,
+    Extension { stop: Sender<()> },
 }
 
 impl Worker {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Dedicated { .. } => "worker",
-            Self::Service { .. } | Self::Extension => "service_worker",
+            Self::Service { .. } | Self::Extension { .. } => "service_worker",
         }
     }
 
     fn frame(&self) -> Option<&str> {
         match self {
             Self::Dedicated { frame, .. } | Self::Service { frame } => Some(frame),
-            Self::Extension => None,
+            Self::Extension { .. } => None,
         }
     }
 }
@@ -85,7 +85,7 @@ impl Target {
     fn name(&self) -> &str {
         match &self.worker {
             Worker::Dedicated { name, .. } => name,
-            Worker::Service { .. } | Worker::Extension => &self.url,
+            Worker::Service { .. } | Worker::Extension { .. } => &self.url,
         }
     }
 
@@ -95,7 +95,7 @@ impl Target {
                 let parent = quoted(frame);
                 (quoted(name), format!(r#","parentId":{parent},"parentFrameId":{parent}"#))
             }
-            Worker::Service { .. } | Worker::Extension => (quoted(&format!("Service Worker {}", self.url)), String::new()),
+            Worker::Service { .. } | Worker::Extension { .. } => (quoted(&format!("Service Worker {}", self.url)), String::new()),
         };
         format!(r#"{{"targetId":{},"type":{},"title":{title},"url":{},"attached":{}{owner},"canAccessOpener":false,"browserContextId":{}}}"#,
             quoted(&self.id), quoted(self.worker.kind()), quoted(&self.url), self.clients.iter().any(Client::active), quoted(context))
@@ -191,10 +191,25 @@ impl Drop for Registration {
         let Some(host) = self.host.upgrade() else { return; };
         let mut registry = host.registry();
         if let Some(index) = registry.workers.iter().position(|target| target.id == self.id) {
-            let target = registry.workers.swap_remove(index);
-            for client in target.clients { client.detach(&target.id); }
-            registry.publish_destroyed(&target.id);
+            registry.retire_worker(index);
         }
+    }
+}
+
+impl crate::registry::Registry {
+    pub(crate) fn close_extension_worker(&mut self, id: &str) -> bool {
+        let Some(index) = self.workers.iter().position(|t| t.id == id && matches!(t.worker, Worker::Extension { .. })) else {
+            return false;
+        };
+        self.retire_worker(index);
+        true
+    }
+
+    fn retire_worker(&mut self, index: usize) {
+        let target = self.workers.swap_remove(index);
+        if let Worker::Extension { stop } = target.worker { stop.close(); }
+        for client in target.clients { client.detach(&target.id); }
+        self.publish_destroyed(&target.id);
     }
 }
 
@@ -255,7 +270,7 @@ impl Handler {
 
     pub(crate) fn attach_extension_worker(&self, root: &SessionSink, target: &str) -> Option<String> {
         let mut registry = self.registry();
-        let index = registry.workers.iter().position(|item| item.id == target && matches!(item.worker, Worker::Extension))?;
+        let index = registry.workers.iter().position(|item| item.id == target && matches!(item.worker, Worker::Extension { .. }))?;
         let session = registry.session_id();
         let context = registry.context_id().to_owned();
         let worker = &mut registry.workers[index];
@@ -301,11 +316,11 @@ impl Handler {
                 let scope = Session::Page(target.id.clone());
                 if let Err(error) = cdp::auto_attach_request(message, &scope, Some(session))? { return Some(error); }
             }
-            method if method.starts_with("Fetch.") && matches!(target.worker, Worker::Service { .. } | Worker::Extension) => {
+            method if method.starts_with("Fetch.") && matches!(target.worker, Worker::Service { .. } | Worker::Extension { .. }) => {
                 if let Some(reply) = client.sink.fetch_control(message) { return Some(reply); }
                 return Some(cdp::worker_unavailable(id, method));
             }
-            _ if matches!(target.worker, Worker::Extension) => return Some(cdp::worker_unavailable(id, method)),
+            _ if matches!(target.worker, Worker::Extension { .. }) && method != "Runtime.evaluate" => return Some(cdp::worker_unavailable(id, method)),
             "Network.enable" | "Network.disable" => {
                 let mut network = client.sink.network.lock().expect("session network state is not poisoned");
                 match cdp::session_control(message, true)? {
@@ -402,11 +417,12 @@ mod tests {
         let (root, _wake) = host.open_session(Session::Browser);
         let (other, _second) = host.open_session(Session::Browser);
         let url = "chrome-extension://orders/service-worker.js";
-        let worker = host.register_worker(url.into(), Worker::Extension).unwrap();
+        let (stop, stopped) = channel::bounded(1);
+        let worker = host.register_worker(url.into(), Worker::Extension { stop }).unwrap();
         worker.ready();
         let page = register(&host);
         assert!(host.attach_extension_worker(&root, page.id()).is_none());
-        assert!(host.register_worker(url.into(), Worker::Extension).is_err());
+        assert!(host.register_worker(url.into(), Worker::Extension { stop: channel::bounded(1).0 }).is_err());
         let id = host.attach_extension_worker(&root, worker.id()).unwrap();
         let event = pending(&root);
         assert!(event.contains(r#""type":"service_worker""#) && event.contains(url));
@@ -417,16 +433,22 @@ mod tests {
         };
         assert_eq!(call(&other, "Fetch.enable"), None);
         assert_eq!(call(&root, "Fetch.enable"), Some(cdp::discovery_reply(37)));
-        assert_eq!(call(&root, "Runtime.evaluate"), Some(cdp::worker_unavailable(37, "Runtime.evaluate")));
+        assert_eq!(call(&root, "Network.enable"), Some(cdp::worker_unavailable(37, "Network.enable")));
         for _ in 1..16 {
             host.attach_extension_worker(&other, worker.id()).unwrap();
         }
         assert!(host.attach_extension_worker(&root, worker.id()).is_none());
         assert!(!host.detach_worker(&other, &id));
-        drop(worker);
+        assert!(!host.registry().close_extension_worker(page.id()));
+        assert!(!stopped.is_closed());
+        assert!(host.registry().close_extension_worker(worker.id()));
+        assert!(stopped.is_closed());
+        assert!(!host.registry().close_extension_worker(worker.id()));
         assert!(pending(&root).contains("Target.detachedFromTarget"));
         assert!(call(&root, "Fetch.enable").is_none());
-        let replacement = host.register_worker(url.into(), Worker::Extension).unwrap();
+        let replacement = host.register_worker(url.into(), Worker::Extension { stop: channel::bounded(1).0 }).unwrap();
+        assert_ne!(worker.id(), replacement.id());
+        drop(worker);
         assert!(host.attach_extension_worker(&root, replacement.id()).is_some());
     }
 

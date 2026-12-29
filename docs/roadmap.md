@@ -76,11 +76,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,013,240 byte file with embedded fonts. All 92 browser journeys,
+  163,041,304 byte file with embedded fonts. All 92 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,167,296 charged
-  bytes and at 122,449,920 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,810,368 charged
+  bytes and at 122,642,432 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -178,12 +178,15 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 92 journeys in each mode with the same 163,443,376-byte
+  passed all 92 journeys in each mode with the same 163,471,184-byte
   Crabc executable. The musl control matched. Require both modes for
   applicable application and extension changes, starting with Tinyland.
   The two modes matched 12 TodoMVC frames. The installed extension
   suite passed right-click, Organizer, settings and Onefile page
-  capture with both valid and damaged PNG inputs. Its
+  capture with both valid and damaged PNG inputs. After
+  [closing the extension worker](../oracle/harness/engine-page/README.md#the-installed-suite),
+  the next popup started a new worker and recovered the right-click
+  setting. Its
   [Hacker News archive](../oracle/harness/engine-page/README.md#saving-a-hacker-news-thread)
   followed a comment to the parent story, retrieved the sibling and
   saved a complete HTML file using fixture replies. Clipboard writes,

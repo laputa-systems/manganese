@@ -114,7 +114,41 @@ def wait_for(client: capture.Cdp, session: str, expression: str, expected: str, 
         time.sleep(.04)
 
 
-def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None) -> None:
+def worker_session(client: capture.Cdp) -> tuple[str, str]:
+    targets = client.send('Target.getTargets')['targetInfos']
+    worker, = [item['targetId'] for item in targets if item['type'] == 'service_worker' and
+               item['url'].startswith(f'chrome-extension://{IDENTITY}/')]
+    session = client.send('Target.attachToTarget', {'targetId': worker, 'flatten': True})['sessionId']
+    return worker, session
+
+
+def evict(client: capture.Cdp, *, hydrogen: bool) -> str:
+    worker, session = worker_session(client)
+    if text(client, session, "String(globalThis.lifecycleProbe = 42)") != '42':
+        raise ValueError('could not mark the installed worker')
+    # Hydrogen reports Inspector.targetCrashed if the debugger stays attached.
+    if hydrogen:
+        client.send('Target.detachFromTarget', {'sessionId': session})
+    if not client.send('Target.closeTarget', {'targetId': worker})['success']:
+        raise ValueError('worker did not close')
+    if client.wait_event('Target.detachedFromTarget', timeout=6).get('sessionId') != session:
+        raise ValueError('wrong worker detached')
+    try:
+        client.send('Runtime.evaluate', {'expression': 'globalThis.lifecycleProbe'}, session=session)
+    except capture.CdpError as error:
+        if error.error.get('code') != -32001:
+            raise
+    else:
+        raise ValueError('retired worker session answered')
+    deadline = time.monotonic() + 6
+    while any(item['targetId'] == worker for item in client.send('Target.getTargets')['targetInfos']):
+        if time.monotonic() >= deadline:
+            raise ValueError('worker still listed after close')
+        time.sleep(.04)
+    return worker
+
+
+def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, full: bool, hydrogen: bool) -> None:
     menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,><p id=order style="user-select:none">Tea</p>'
     witness = """(() => {
         const event = new MouseEvent('contextmenu', {cancelable:true});
@@ -124,11 +158,21 @@ def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None) -> N
     original = 'true/none/undefined'
     with application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _), capture.visit(client, url) as page:
         wait_for(client, page, witness, original)
+        retired = None
         for state, expected in [('Not active', 'false/initial/undefined'), ('On for this tab', original), ('Off for this tab', None)]:
             target, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
             wait_for(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''", state)
             if desktop is not None:
                 presented_png(desktop[1], screenshot_png(client, popup))
+            if retired is not None:
+                worker, session = worker_session(client)
+                if (not hydrogen and worker == retired) or text(client, session, 'typeof globalThis.lifecycleProbe') != 'undefined':
+                    raise ValueError('worker replacement reused its target or global')
+                client.send('Target.detachFromTarget', {'sessionId': session})
+                if client.wait_event('Target.detachedFromTarget', timeout=6).get('sessionId') != session:
+                    raise ValueError('wrong inspection session detached')
+                retired = None
+                print('replacement worker has fresh globals and reports the retained tab state', flush=True)
             if expected:
                 press(client, popup, 'arc-toggle', desktop)
             elif desktop is not None:
@@ -140,6 +184,8 @@ def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None) -> N
             if expected:
                 wait_for(client, page, witness, expected)
             print('right-click', state, text(client, page, witness), flush=True)
+            if full and state == 'Not active':
+                retired = evict(client, hydrogen=hydrogen)
         expect_paths(requests, '/menu')
 
 
@@ -212,7 +258,8 @@ def main() -> None:
         profile.mkdir(mode=0o700)
         root = Path(directory).resolve() / 'extension-files'
         package(args.suite.resolve(strict=True), root, args.full, args.organizer)
-        check = partial(exercise_organizer, full=args.full) if args.organizer else exercise
+        check = (partial(exercise_organizer, full=args.full) if args.organizer else
+                 partial(exercise, full=args.full, hydrogen=bool(args.hydrogen)))
         print('full suite' if args.full else 'component', 'Organizer' if args.organizer else 'Allow Right-Click', flush=True)
         if args.hydrogen:
             print('Hydrogen r2', capture.verify_browser(args.hydrogen), flush=True)

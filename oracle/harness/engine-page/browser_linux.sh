@@ -93,6 +93,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/workerassets.patch
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/scriptwait.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/appliance.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/installed-worker.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/eviction.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \

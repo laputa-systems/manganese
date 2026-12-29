@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from journey import capture, enqueue, installed_session, open_popup, presented_png, screenshot_png, text, wait_color, wait_for_navigation
-from right_click import package, wait_for
+from right_click import package, wait_for, worker_session
 from settings import IDENTITY, press
 
 
@@ -80,10 +80,7 @@ def exercise(browser: Path | capture.Cdp, *, suite: Path, directory: Path, tools
                 raise ValueError(f'wrong stale item result: {changed!r}')
             if not isinstance(browser, Path) and await_downloads(client, popup, '{}'):
                 raise ValueError('download started for a different comment')
-            targets = client.send('Target.getTargets')['targetInfos']
-            worker, = [item for item in targets if item['type'] == 'service_worker' and
-                       item['url'].startswith(f'chrome-extension://{IDENTITY}/')]
-            session = client.send('Target.attachToTarget', {'targetId': worker['targetId'], 'flatten': True})['sessionId']
+            _, session = worker_session(client)
             client.send('Fetch.enable', {'patterns': [{'urlPattern': API + '*'}]}, session=session)
             client.evaluate(popup, 'void (globalThis.rejected = save(8))')
             respond(client, API + '8.json', 'application/json', '{', session)

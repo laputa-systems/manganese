@@ -1,0 +1,18 @@
+--- a/crates/devtools-endpoint/src/cdp.rs
++++ b/crates/devtools-endpoint/src/cdp.rs
+@@ -959,5 +959,5 @@
+         "Target.closeTarget" => with_params(call_id, params, &target_id_field(), |values| {
+             let id = string_field(values, 0).unwrap_or_default();
+-            if registry.close(id) { Ok("{\"success\":true}".to_owned()) } else { Err((INVALID_PARAMS, TARGET_NOT_FOUND.to_owned())) }
++            if registry.close_extension_worker(id) || registry.close(id) { Ok("{\"success\":true}".to_owned()) } else { Err((INVALID_PARAMS, TARGET_NOT_FOUND.to_owned())) }
+         }),
+         "Target.getTargetInfo" => with_params(call_id, params, &[Field { name: "targetId", kind: FieldKind::String, optional: true }], |values| {
+--- a/crates/devtools-endpoint/src/handler.rs
++++ b/crates/devtools-endpoint/src/handler.rs
+@@ -922,5 +922,5 @@
+             true
+         });
+-        let removed = closed.filter(|id| registry.get(id).is_none());
++        let removed = closed.filter(|id| closed_target.is_some() && registry.get(id).is_none());
+         drop(registry);
+         if let Some(target) = created { self.auto_created(&target); }

@@ -436,7 +436,7 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
         let id = command.id();
         if id <= last { return Err(invalid()); }
         last = id;
-        if extension && !matches!(command, ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::SentHeaders { .. } | ToPage::DispatchExternal { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }
+        if extension && !matches!(command, ToPage::EvaluateByValue { .. } | ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::SentHeaders { .. } | ToPage::DispatchExternal { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }
             | ToPage::CheckRequest { .. } | ToPage::Response { .. } | ToPage::NetworkError { .. }
             | ToPage::SetOffscreenClient { .. } | ToPage::Worker { event: WorkerEvent::Message(_), .. }) {
             return Err(invalid());

@@ -57,6 +57,7 @@ impl WorkerAsset {
 }
 
 enum Delivery {
+    Inspect(devtools_endpoint::endpoint::RendererCommand),
     ClientReply(Vec<u8>),
     Fetched { serial: NonZeroU64, asset: Option<WorkerAsset> },
     Connect { tab: Option<NonZeroU32>, name: String, port: Sender<String> },
@@ -476,12 +477,19 @@ impl Background {
         let event = WorkerEvent::RunExtension {
             address: self.address.clone(), preload_bytes: self.preload_bytes, bytes: self.body.len() as u32,
         };
-        let mut worker = or(
+        let worker = or(
             Agent::start(event, &self.body, area),
             async { Timer::after(TIMEOUT).await; Err(io::ErrorKind::TimedOut.into()) },
         ).await?;
-        let target = events.script_worker(self.address.clone(), super::Target::Extension)?;
+        let (stop, stopped) = channel::bounded(1);
+        let target = events.script_worker(self.address.clone(), super::Target::Extension { stop })?;
         target.ready();
+        or(async { let _ = stopped.recv().await; Ok(()) }, self.drive(worker, target, first, scripts, events)).await
+    }
+
+    async fn drive(&self, mut worker: Agent<'_>, mut target: super::Registration, first: Delivery,
+                   scripts: &Sender<HostCall>, events: &EventPublisher) -> io::Result<()> {
+        let mut exception_id = 0;
         let (replies, incoming) = channel::bounded(MAX_QUEUED);
         let mut window = Weak::new();
         self.sync_client(&mut worker, &mut window).await?;
@@ -516,13 +524,13 @@ impl Background {
                     budget.take(serial)?;
                     if answers.len() >= super::MAX_ACTIVE_SUBRESOURCES { return Err(invalid()); }
                     let deadline = worker.deadline.min(Instant::now() + TIMEOUT);
-                    let worker_id = target.id();
+                    let worker_id = target.id().to_owned();
                     answers.push(Box::pin(async move {
                         let asset = if reference.starts_with('/') {
                             self.package.as_ref().and_then(|package| package.worker_script(&reference))
                                 .map(|bytes| WorkerAsset::Script(bytes.to_vec()))
                         } else {
-                            let fetch = super::extension_asset(events, &self.extension, worker_id,
+                            let fetch = super::extension_asset(events, &self.extension, &worker_id,
                                 &reference, &self.json_origins, deadline);
                             or(async { fetch.await.ok() },
                                 async { Timer::at(deadline).await; None }).await
@@ -598,9 +606,19 @@ impl Background {
                 Poll::Pending
             });
             let call = or(client_reply(&incoming), async { self.calls.recv().await.ok() });
-            if let Some(call) = or(answer, or(timer, call)).await {
+            let inspect = async { std::future::poll_fn(|cx| target.poll(cx)).await.map(Delivery::Inspect) };
+            if let Some(call) = or(answer, or(timer, or(call, inspect))).await {
                 match call {
                     Delivery::Reset => return Ok(()),
+                    Delivery::Inspect(command) => {
+                        if !command.client().is_active() { continue; }
+                        if let Some((evaluation, script)) = crate::devtools::WorkerEvaluation::start(command, target.unique()) {
+                            let id = worker.next;
+                            let request = ToPage::EvaluateByValue { id, bytes: script.len() as u32 };
+                            let (reply, value) = worker.exchange(request, Some(&script)).await?;
+                            evaluation.finish(crate::browser::Page::decode_evaluation(id, reply, value)?, &mut exception_id);
+                        }
+                    }
                     Delivery::Fetched { serial, asset } => {
                         let live = worker.turn(ToPage::CheckRequest { id: worker.next, serial }, None).await?;
                         let id = worker.next;
@@ -737,7 +755,7 @@ impl<'a> Agent<'a> {
                 let reply = self.turn(ToPage::ExtensionTab { id: self.next, tab, window, event }, None).await?;
                 if !matches!(reply, FromPage::Completed { .. }) { return Err(invalid()); }
             }
-            Delivery::Reset | Delivery::Fetched { .. } => return Err(invalid()),
+            Delivery::Reset | Delivery::Fetched { .. } | Delivery::Inspect(_) => return Err(invalid()),
         }
         if self.pending.is_empty() { self.deadline = Instant::now() + IDLE; }
         Ok(())
