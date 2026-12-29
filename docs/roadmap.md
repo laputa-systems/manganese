@@ -407,6 +407,14 @@ This is the single plan for this repository: all current and future work, and th
   Both lost two custom element documents. The run failed agreement.
   Require matching profiles before reporting a joint score and keep
   the independent engine's results separate.
+  With the Crabc browser from `59bdcd5b` both profiles returned the
+  same 5,547 rows. Each counted 171,985/173,804 script passes and
+  2,662/3,492 required relations. Five areas were complete and the
+  mean was 87.88%. The canary failed. Four pages lost the renderer
+  per profile and the server rejected a request for `/dummy.css`.
+  Keep both failures visible. Reproduce the import with an inert
+  DOMParser document, then check the two custom element losses,
+  large select and table spans under the same resource limits.
 
   The embedded browser also compares [whole areas](../oracle/harness/engine-page/README.md#whole-web-areas)
   in two fresh profiles. At `f98f2160` it passed 55/55 required cases

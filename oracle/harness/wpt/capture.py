@@ -199,12 +199,15 @@ def serve(tree: Path) -> Iterator[str]:
         def log_message(self, *_args: object) -> None:
             pass
 
+    trial_error = None
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         server.daemon_threads = False
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
             yield f'http://127.0.0.1:{server.server_port}'
+        except (ValueError, RuntimeError) as error:
+            trial_error = error
         finally:
             server.shutdown()
             thread.join()
@@ -212,7 +215,12 @@ def serve(tree: Path) -> Iterator[str]:
         failures = set()
         while not missing.empty():
             failures.add(missing.get_nowait())
-        raise ValueError(f'unsupported or missing WPT resources: {", ".join(sorted(failures))}')
+        message = f'unsupported or missing WPT resources: {", ".join(sorted(failures))}'
+        if trial_error is not None:
+            raise ValueError(f'{trial_error}\n{message}') from trial_error
+        raise ValueError(message)
+    if trial_error is not None:
+        raise trial_error
 
 
 def results(report: object) -> Cases:

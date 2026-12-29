@@ -4001,6 +4001,38 @@ which retains 100,000 element internals and checks the shadow roots.
 The loss on `append-children-to-new-parent-cycle.html` remains
 unexplained. Preserve both losses in the inventory.
 
+With the Crabc browser from `59bdcd5b` (executable SHA-256
+`ff3c0035deeda2017b1e9d8dc3b3020e02a7d210c1b10082a2f838084bc4deef`,
+driver digest `5d96c47ec4f5`), the two profiles produced identical
+rows for all 5,547 documents. Each counted 171,985/173,804 scripted
+passes and 2,662/3,492 required relations. Five areas were complete
+and the mean across all 30 areas was 87.88%. These are diagnostics
+from a failed canary.
+
+Both profiles lost the two custom element documents above, the forms
+case `the-select-element/options-length-too-large.html` and the table
+case `processing-model-1/span-limits.html`. The pool reported six group
+OOM kills across the two profiles. The total cannot assign causes to
+individual documents. Each profile completed 1,650 scripted documents.
+Four timed out, 19 reported incomplete results, 21 were unsupported
+and `dom/nodes/moveBefore/nonce.html` hit an unsupported response policy.
+
+The local server reported a separate error at shutdown. A request for
+`/dummy.css` returned 404. The pinned
+[DOMParser document](https://github.com/web-platform-tests/wpt/blob/ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc/domparsing/DOMParser-parseFromString-html.html#L71)
+contains that import inside parsed markup and returned 10/10. Its
+assertions only cover synchronous script discovery and execution
+in that example. Record the request independently of the score.
+
+For a completed pair the driver checks the browser digest before
+printing each profile's diagnostics to stderr. A page lost from
+either profile fails the run even if the other one completed it.
+Server shutdown now preserves that error alongside any missing
+resources. The area summaries on stdout still require agreement.
+With the same executable, `--canary --area dom/collections` returned 55/55
+twice. `--canary --area html/semantics/tabular-data` returned 157/163 twice and
+exited 1 with both losses on `span-limits.html`.
+
 ### Protected web cases in the browser
 
 ```sh

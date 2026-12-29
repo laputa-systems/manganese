@@ -1,5 +1,6 @@
 """Controls for the small paired browser sample."""
 import hashlib
+import io
 import json
 import os
 import signal
@@ -18,7 +19,7 @@ import closure
 import loupe
 import managed
 import pixels
-from sample import Protocol, browser_digest, controls, coverage, frame, report, verify_canary
+from sample import Canary, Protocol, browser_digest, controls, coverage, frame, report, verify_canary
 from corpus import chunk, filtered
 from pool import address_space, expect_request, initial_session, kill_browser
 from sample import Basis, CdpError, Document, Outcome, Pair, Reference, Relation, Result, Scope, capture, compare, grade, journey, required_passes, run, select, summary
@@ -195,13 +196,37 @@ class SampleTests(unittest.TestCase):
             browser.write_bytes(b'before')
             digest = browser_digest(browser)
             key = ('dom/a', 'one.html')
-            verify_canary(browser, digest, {key: Result(Outcome.COMPLETE)})
+            plans = {key: Document(key[1], {'required': Basis.HYDROGEN})}
+            complete = {key: Result(Outcome.COMPLETE, 1)}
+            with patch('sys.stderr', new_callable=io.StringIO) as diagnostics:
+                verify_canary(browser, digest, plans, complete, complete)
+                self.assertEqual(diagnostics.getvalue().count('1/1 complete areas'), 2)
             for outcome in [Outcome.CRASH, Outcome.DISCONNECTED]:
-                with self.assertRaisesRegex(ValueError, 'page process lost.*one.html'):
-                    verify_canary(browser, digest, {key: Result(outcome)})
+                for profile in [1, 2]:
+                    rows = [complete, complete]
+                    rows[profile - 1] = {key: Result(outcome)}
+                    with patch('sys.stderr', new_callable=io.StringIO) as diagnostics, \
+                            self.assertRaisesRegex(ValueError, f'page process lost.*profile {profile} one.html'):
+                        verify_canary(browser, digest, plans, *rows)
+                    self.assertIn(f'diagnostic profile {profile}: 0/1 complete areas', diagnostics.getvalue())
+                    self.assertIn(outcome.value, diagnostics.getvalue())
             browser.write_bytes(b'after')
-            with self.assertRaisesRegex(ValueError, 'browser changed'):
-                verify_canary(browser, digest, {key: Result(Outcome.COMPLETE)})
+            with patch('sys.stderr', new_callable=io.StringIO) as diagnostics, self.assertRaisesRegex(ValueError, 'browser changed'):
+                verify_canary(browser, digest, plans, complete, complete)
+            self.assertEqual(diagnostics.getvalue(), '')
+
+    def test_canary_describes_both_profiles_without_averaging_out_disagreement(self):
+        browser = Path(__file__)
+        doc = Document('dom/a.html', {'one': Basis.HYDROGEN})
+        plans = {('dom', doc.path): doc}
+        rows = [Result(Outcome.COMPLETE, 1), Result(Outcome.INCOMPLETE, 1)]
+        with patch('journey.connected', return_value=nullcontext(Mock(events=[]))), patch('sample.controls'), \
+                patch('sample.run', side_effect=rows), patch('sys.stderr', new_callable=io.StringIO) as diagnostics, \
+                patch('sys.stdout', new_callable=io.StringIO) as output, self.assertRaisesRegex(ValueError, 'profiles differed'):
+            compare(browser, 'origin', plans, canary=Canary(HERE, browser_digest(browser)))
+        self.assertIn('diagnostic profile 1: 1/1 complete areas', diagnostics.getvalue())
+        self.assertIn('diagnostic profile 2: 0/1 complete areas', diagnostics.getvalue())
+        self.assertNotIn('both profiles', output.getvalue())
 
     def test_unknown_or_pending_states_cannot_produce_a_report_or_frame(self):
         with patch('journey.text', return_value='unknown'), self.assertRaisesRegex(ValueError, 'testharness state'):

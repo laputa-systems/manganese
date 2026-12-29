@@ -23,6 +23,12 @@ from cdp import CdpError
 from references import Basis, Pair, Relation, verdicts
 
 
+@dataclass(frozen=True, slots=True)
+class Canary:
+    tree: Path
+    digest: str
+
+
 class Scope(Enum):
     SAMPLE = auto()
     CONTRACTS = auto()
@@ -348,16 +354,16 @@ def check_inventory(engine: Path, plans: dict[tuple[str, str], Document | Refere
 
 
 def compare(browser: Path, origin: str,
-            plans: dict[tuple[str, str], Document | Reference], *, control_tree: Path | None = None) -> dict[tuple[str, str], Result]:
+            plans: dict[tuple[str, str], Document | Reference], *, canary: Canary | None = None) -> dict[tuple[str, str], Result]:
     def trial() -> dict[tuple[str, str], Result]:
         rows = {}
         with journey.connected(browser) as client:
-            if control_tree is not None:
-                controls(client, control_tree, {Protocol.TESTHARNESS if isinstance(item, Document) else Protocol.REFTEST
+            if canary is not None:
+                controls(client, canary.tree, {Protocol.TESTHARNESS if isinstance(item, Document) else Protocol.REFTEST
                                                 for item in plans.values()})
             for key, item in plans.items():
                 try:
-                    result = run(client, origin, item, canary=control_tree is not None)
+                    result = run(client, origin, item, canary=canary is not None)
                 except (CdpError, TimeoutError) as error:
                     raise RuntimeError(f'{item.path}: {error}') from error
                 if any(event.get('method') == 'Inspector.targetCrashed' for event in client.events):
@@ -372,6 +378,8 @@ def compare(browser: Path, origin: str,
 
     first = trial()
     second = trial()
+    if canary is not None:
+        verify_canary(browser, canary.digest, plans, first, second)
     if mixed := [key[1] for key in plans if first[key] != second[key]]:
         raise ValueError(f'profiles differed in {mixed}')
     return first
@@ -382,10 +390,16 @@ def browser_digest(browser: Path) -> str:
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
-def verify_canary(browser: Path, digest: str, rows: dict[tuple[str, str], Result]) -> None:
+def verify_canary(browser: Path, digest: str, plans: dict[tuple[str, str], Document | Reference],
+                  first: dict[tuple[str, str], Result], second: dict[tuple[str, str], Result]) -> None:
     if browser_digest(browser) != digest:
         raise ValueError('browser changed during the canary')
-    losses = [path for (_, path), result in rows.items() if result.outcome in (Outcome.CRASH, Outcome.DISCONNECTED)]
+    losses = []
+    for profile, rows in enumerate((first, second), 1):
+        counts = Counter(row.outcome.value for row in rows.values())
+        print(f'diagnostic profile {profile}: {coverage(plans, rows)}, documents {dict(counts)}', file=sys.stderr)
+        losses.extend(f'profile {profile} {path} ({result.outcome})' for (_, path), result in rows.items()
+                      if result.outcome in (Outcome.CRASH, Outcome.DISCONNECTED))
     if losses:
         raise ValueError(f'page process lost ({len(losses)}): ' + ', '.join(losses))
 
@@ -448,14 +462,12 @@ A second Ctrl-C forces exit. Restart the comparison from the beginning.
         parser.error('run under cpu-slot with TMPDIR set')
     journey.prepare_loopback()
     print(f'WPT {pin} browser {browser}', flush=True)
-    if args.canary:
-        digest = browser_digest(browser)
-        print(f'canary {revision} browser sha256 {digest}', flush=True)
+    canary = Canary(tree, browser_digest(browser)) if args.canary else None
+    if canary is not None:
+        print(f'canary {revision} browser sha256 {canary.digest}', flush=True)
 
     with renderer_pool.budget(args.limits), capture.serve(tree) as origin:
-        first = compare(browser, origin, plans, control_tree=tree if args.canary else None)
-    if args.canary:
-        verify_canary(browser, digest, first)
+        first = compare(browser, origin, plans, canary=canary)
     if scope is Scope.CANARY:
         for area in sorted({key[0] for key in plans}):
             print(summary(area, {key: item for key, item in plans.items() if key[0] == area}, first))

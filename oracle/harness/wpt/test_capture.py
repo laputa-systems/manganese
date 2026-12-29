@@ -675,6 +675,19 @@ class CaptureTest(unittest.TestCase):
                     finally:
                         client.close()
 
+    def test_page_and_resource_losses_are_reported_together(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            with self.assertRaisesRegex(ValueError, r'page process lost\n.*GET /absent.css .*404') as failure:
+                with serve(Path(scratch)) as origin:
+                    client = HTTPConnection(urlsplit(origin).netloc, timeout=5)
+                    try:
+                        client.request('GET', '/absent.css')
+                        self.assertEqual(client.getresponse().status, 404)
+                    finally:
+                        client.close()
+                    raise RuntimeError('page process lost')
+            self.assertIsInstance(failure.exception.__cause__, RuntimeError)
+
     def test_missing_resources_invalidate_run_and_symlinks_cannot_escape_tree(self):
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch).resolve()
