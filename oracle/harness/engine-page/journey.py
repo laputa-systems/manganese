@@ -201,6 +201,7 @@ def application(
     posts: SimpleQueue[tuple[str, dict[str, str], bytes]] | None = None,
     observed: SimpleQueue[tuple[str, dict[str, str]]] | None = None,
     relay: socket_fixture.Relay | None = None,
+    dispositions: dict[str, str] | None = None,
 ) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
     release = threading.Event()
@@ -402,7 +403,9 @@ def application(
                 self.send_error(404)
                 return
             self.send_response(404 if self.path in ('/missing.png', '/missing.css') else 200)
-            self.send_header('Content-Type', content if content == 'application/wasm' else f'{content}; charset=utf-8')
+            self.send_header('Content-Type', content if content in ('application/wasm', 'application/octet-stream') else f'{content}; charset=utf-8')
+            if dispositions is not None and self.path in dispositions:
+                self.send_header('Content-Disposition', dispositions[self.path])
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(body)))
             if self.path in ('/next', '/api/promotions'):

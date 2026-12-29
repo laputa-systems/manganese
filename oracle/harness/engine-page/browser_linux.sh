@@ -96,6 +96,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/installed-worker.p
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/eviction.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/transcript.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/audio-output.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/http-download.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \
@@ -116,6 +117,7 @@ jaq -se --to toml '
         ."build-dependencies" = {"glyph-masks": {workspace: true}, "glyph-outlines": {workspace: true}} |
         .dependencies."input-xkb" = {path: "../input-xkb"} |
         .dependencies."ozone-wayland" = {path: "../ozone-wayland"} |
+        .dependencies."percent-encoding" = "=2.3.2" |
         .dependencies.rand_chacha = "=0.3.1") +
         {features: (.[2].features + {embedded:["local-page"]})}' \
     "$wpt_stage/inputs.json" >"$wpt_stage/Cargo.toml"
@@ -123,7 +125,7 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","webpkit","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket","socks-egress"]
+            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","webpkit","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket","socks-egress","percent-encoding"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"

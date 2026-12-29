@@ -10,6 +10,72 @@ use devtools_endpoint::registry::{IdSource, RandomIds};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, mkdirat, openat, openat2, renameat, renameat_with, RenameFlags, unlinkat};
 use url_parser::Url;
 
+fn extended_filename(value: &[u8]) -> Option<String> {
+    let mut fields = value.splitn(3, |&b| b == b'\'');
+    let charset = fields.next()?;
+    let language = fields.next()?;
+    let encoded = fields.next()?;
+    if !language.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') { return None; }
+    for (i, &byte) in encoded.iter().enumerate() {
+        match byte {
+            b'%' if encoded.get(i + 1..i + 3)?.iter().all(u8::is_ascii_hexdigit) => (),
+            b'%' | b'\'' | b'*' => return None,
+            _ if !http1::http_util::is_token_char(byte) => return None,
+            _ => (),
+        }
+    }
+    let decoded = percent_encoding::percent_decode(encoded);
+    if charset.eq_ignore_ascii_case(b"utf-8") {
+        decoded.decode_utf8().ok().map(|name| name.into_owned())
+    } else if charset.eq_ignore_ascii_case(b"iso-8859-1") {
+        Some(decoded.map(char::from).collect())
+    } else {
+        None
+    }
+}
+
+fn filename(value: &[u8]) -> Option<String> {
+    if http1::http_util::is_token(value) { return Some(str::from_utf8(value).ok()?.to_owned()); }
+    let mut bytes = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?.iter().copied();
+    let mut name = Vec::new();
+    while let Some(byte) = bytes.next() {
+        name.push(match byte {
+            b'\\' => bytes.next()?,
+            b'"' => return None,
+            _ => byte,
+        });
+    }
+    String::from_utf8(name).ok()
+}
+
+pub(crate) fn attachment(value: &[u8]) -> io::Result<web_protocol::DownloadName> {
+    use http1::http_util::{quoted_values, trim_lws};
+
+    let invalid = io::ErrorKind::InvalidData;
+    let mut fields = quoted_values(value, b';').into_iter().map(|(a, b)| &value[a..b]);
+    if !fields.next().is_some_and(|kind| kind.eq_ignore_ascii_case(b"attachment")) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let mut ordinary = None;
+    let mut extended = None;
+    for field in fields {
+        let equal = field.iter().position(|&b| b == b'=').ok_or(invalid)?;
+        let key = trim_lws(&field[..equal]);
+        let value = trim_lws(&field[equal + 1..]);
+        if !http1::http_util::is_token(key) { return Err(invalid.into()); }
+        if key.eq_ignore_ascii_case(b"filename*") {
+            if extended.is_some() { return Err(invalid.into()); }
+            extended = Some(extended_filename(value).ok_or(invalid)?);
+        } else if key.eq_ignore_ascii_case(b"filename") {
+            if ordinary.is_some() { return Err(invalid.into()); }
+            ordinary = Some(filename(value).ok_or(invalid)?);
+        }
+    }
+    let name = extended.or(ordinary).unwrap_or_else(|| "download".into());
+    if name.trim() != name { return Err(invalid.into()); }
+    web_protocol::DownloadName::try_from(name).map_err(|_| invalid.into())
+}
+
 pub(crate) struct Offer {
     address: String,
     filename: String,
@@ -160,6 +226,31 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn http_attachment_is_one_validated_file_name() {
+        let parsed = |value: &[u8]| attachment(value).map(web_protocol::DownloadName::into_string).ok();
+        for (value, expected) in [
+            ("attachment", "download"),
+            ("attachment; filename=receipt.txt", "receipt.txt"),
+            ("Attachment; FILENAME = \"saved; page.txt\"", "saved; page.txt"),
+            ("attachment; filename=x; filename*=UTF-8'en'%E7%A5%A8+2.csv", "票+2.csv"),
+            ("attachment; filename*=ISO-8859-1''%A3.pdf; filename=x", "£.pdf"),
+        ] {
+            assert_eq!(parsed(value.as_bytes()).as_deref(), Some(expected));
+        }
+        for value in [
+            "inline; filename=wrong", "attachment; filename=", "attachment; filename=\"bad",
+            "attachment; filename=\"../outside\"", "attachment; filename=.profile",
+            "attachment; filename*=UTF-8''bad%00name", "attachment; filename*=UTF-8''bad%2Fname",
+            "attachment; filename*=UTF-8''bad%X0", "attachment; filename=x; FILENAME=y",
+            "attachment; filename*=UTF-8''bad%FF", "attachment; filename*=UTF-8''bad*name",
+            "attachment; filename=ok; filename*=UTF-8''..%2Fname", "attachment; filename*=UTF-8''bad%",
+            "attachment; filename*=UTF-8''x; filename*=UTF-8''y",
+        ] {
+            assert!(parsed(value.as_bytes()).is_none(), "{value}");
+        }
+    }
 
     #[test]
     fn blob_must_belong_to_the_live_http_origin() {
