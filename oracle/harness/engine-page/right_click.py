@@ -12,9 +12,10 @@ import time
 
 from journey import (
     SUITE_KEY, application, capture, connected, desktop_session, expect_paths, extension_target, open_popup,
-    peer_key, prepare_loopback, presented_png, renderer_pool, screenshot_png, text, worker_session,
+    peer_address, peer_click, peer_ctrl, peer_key, prepare_loopback, presented_png, quit_window, renderer_pool,
+    screenshot_png, text, wait_color, window_process, worker_session,
 )
-from settings import ASSETS, IDENTITY, POPUP, install_full, press
+from settings import ASSETS, IDENTITY, POPUP, button_center, install_full, press
 
 DASHBOARD = {
     'features/chatgpt/dashboard.css': '9269039b50dd060111339915bf7d831d02488884b8a3097e12d6bd4a5483eb4c',
@@ -182,6 +183,58 @@ def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, f
         expect_paths(requests, '/menu')
 
 
+def standalone_action(browser: Path, tools: Path, root: Path) -> None:
+    menu = b"""<!doctype html><title>Orders</title><link rel=icon href=data:,>
+        <style>html{background:#36547b}body{margin:0}button{width:220px;height:90px}</style>
+        <button id=order style="user-select:none">Check selection</button>
+        <script>
+        order.onclick = input => {
+            if (!input.isTrusted || typeof window.pointers !== 'undefined') return;
+            const event = new MouseEvent('contextmenu', {cancelable:true});
+            event.preventDefault();
+            if (event.defaultPrevented && order.style.userSelect === 'none')
+                document.documentElement.style.background='#864476';
+            if (!event.defaultPrevented && order.style.userSelect === 'initial')
+                document.documentElement.style.background='#07745f';
+        };
+        </script>"""
+    load = f'--load-extension={root}'
+    with application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _):
+        with desktop_session(browser, tools, load) as (client, runtime, output), capture.visit(client, url):
+            _, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
+            wait_for(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''", 'Not active')
+            reference = screenshot_png(client, popup)
+            presented_png(output, reference)
+            x, y = button_center(client, popup, 'arc-toggle')
+            peer_key(runtime, 1)
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
+                raise ValueError('wrong reference popup detached')
+        expect_paths(requests, '/menu')
+        with window_process(browser, tools, load) as (process, fd, runtime, output):
+            wait_color(output, bytes.fromhex('ffffffff'))
+            peer_ctrl(runtime, 38)
+            peer_address(runtime, url)
+            peer_key(runtime, 28)
+            expect_paths(requests, '/menu')
+            wait_color(output, bytes.fromhex('36547bff'))
+            peer_click(runtime, 60, 31)
+            wait_color(output, bytes.fromhex('864476ff'))
+            peer_ctrl(runtime, 18, shift=True)
+            presented_png(output, reference)
+            peer_key(runtime, 1)
+            wait_color(output, bytes.fromhex('864476ff'))
+            peer_ctrl(runtime, 18, shift=True)
+            presented_png(output, reference)
+            peer_click(runtime, round(x), round(y))
+            wait_color(output, bytes.fromhex('864476ff'))
+            peer_click(runtime, 60, 31)
+            wait_color(output, bytes.fromhex('07745fff'))
+            quit_window(process, fd, runtime)
+            if not requests.empty():
+                raise ValueError('unexpected request during the keyboard action')
+        print('Ctrl+Shift+E opened the installed suite, Escape dismissed it and a trusted toggle worked without CDP', flush=True)
+
+
 def exercise_organizer(
     client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, full: bool, chats: bool,
 ) -> None:
@@ -302,6 +355,9 @@ def main() -> None:
                 args.browser, args.tinyland.resolve(strict=True), f'--user-data-dir={profile}', f'--load-extension={root}',
             ) as (client, runtime, output):
                 check(client, (runtime, output))
+            if args.full and not args.organizer:
+                with renderer_pool.delegated():
+                    standalone_action(args.browser, args.tinyland.resolve(strict=True), root)
         else:
             with renderer_pool.delegated(), connected(args.browser, profile, extensions=(root,)) as client:
                 check(client)

@@ -1588,13 +1588,21 @@ Use Ctrl+T and Ctrl+W to open a blank tab or close the foreground
 target. Ctrl+Tab and Ctrl+Shift+Tab cycle through the window's
 tabs in strip order. Ctrl+PageDown and Ctrl+PageUp do the same.
 Ctrl+1 through Ctrl+8 pick a position and Ctrl+9 selects the last
-tab. Escape dismisses the current action popup. The browser keeps
-the key release even if Control comes up first.
+tab. Ctrl+Shift+E opens the selected tab's extension action when
+exactly one enabled extension has a popup. With no eligible action,
+two candidates or a popup already open, the shortcut does nothing.
+It uses the same tab grant and lifetime as the CDP trigger. Escape
+dismisses the current action popup. The browser keeps the key
+release even if Control comes up first.
 
 The same Tinyland run exercises these bindings through the
 compositor and checks target identities, the visible pixels and
-input on both pages. The last popup in the Tinyland run of
-`right_click.py` closes on Escape.
+input on both pages. The full Tinyland run of `right_click.py`
+also checks a standalone browser without a debugging listener. It
+compares the popup with the CDP capture, dismisses it with Escape,
+opens it again and clicks Allow Right-Click. Trusted pointer input on
+the page checks the change in text selection and cancellation of
+the context menu.
 
 ### The active tab and extension options
 
@@ -2357,8 +2365,8 @@ including the installed worker restart, the [video transcript](#reading-a-video-
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,919,232 bytes
-during the crawler and 125,841,408 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,480,960 bytes
+during the crawler and 125,747,200 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 On the first Crabc document-download run the renderer disconnected
@@ -3421,15 +3429,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,848,696 byte static PIE,
-SHA-256 `fc37b7ab69d47e123322474bfd2601d2d22ddb80d125f58363f2fdf76377861d`.
+On 2026-12-29 the browser linked a 163,850,032 byte static PIE,
+SHA-256 `fdaebb11936d136cb4189691badb66713bb14fac27847caaeb3c225df4f96c00`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2899570600b6cbe0e68df98ea96b2301423fa691/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,274,608 bytes, SHA-256
-`99395db6ded3ca96832feec5eae83a53393d4624bc9213330cddd71506672165`.
+The Crabc build was 164,275,944 bytes, SHA-256
+`c1479d671fa4dd20699ccc1f23ecaa9bd8804c7ac130813bf20f1188a9cd6111`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `2daf255e43f9`. To repeat the
+inventory byte for byte. Both report `9dd749611104`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
@@ -3450,10 +3458,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,656 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,642,880 bytes charged and the whole trial at
-  150,487,040. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,765,760 renderer bytes.
+  page used 88,760 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,851,776 bytes charged and the whole trial at
+  150,724,608. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,552,768 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3478,7 +3486,7 @@ That grade excludes browser integration.
   delegated pool for each trial passed on each libc. The cause
   remains open. Keep the immediate replacement check.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,204 KiB under
+  page or network worker. Network virtual size was 132,200 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

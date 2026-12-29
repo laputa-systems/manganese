@@ -43,17 +43,22 @@ def install_full(suite: Path, root: Path) -> None:
             raise ValueError(f'expected full suite {path} at extensions 7e3cbdc')
 
 
-def press(client: capture.Cdp, page: str, selector: str, desktop: tuple[Path, Path] | None) -> None:
+def button_center(client: capture.Cdp, page: str, selector: str) -> tuple[float, float]:
     point = text(client, page, f"""(() => {{
         const el = document.querySelector('[data-{selector}]');
         const r = el.getBoundingClientRect();
         return [r.x + r.width / 2, r.y + r.height / 2].join(',');
     }})()""")
     x, y = point.split(',')
+    return float(x), float(y)
+
+
+def press(client: capture.Cdp, page: str, selector: str, desktop: tuple[Path, Path] | None) -> None:
+    x, y = button_center(client, page, selector)
     if desktop is None:
-        click(client, page, float(x), float(y))
+        click(client, page, x, y)
     else:
-        peer_click(desktop[0], round(float(x)), round(float(y)))
+        peer_click(desktop[0], round(x), round(y))
 
 
 @contextmanager

@@ -26,9 +26,21 @@
 +            let window = tab_strip(targets, page.window_id);
              let index = window.clone().position(|t| t.id == page.id)?;
              let active = window.max_by_key(|t| t.activity)?.id == page.id;
-@@ -467,4 +481,27 @@
+@@ -467,4 +481,39 @@
      }
 
++    pub(crate) fn open_action(&mut self) -> Option<Target> {
++        let page = self.selected_page(self.active_window)?;
++        if page.popup_for.is_some() { return None; }
++        let mut eligible = self.extensions.iter().filter(|item| item.enabled && item.popup.is_some());
++        let extension = eligible.next()?.id.clone();
++        if eligible.next().is_some() { return None; }
++        let tab = page.tab_id.clone()?;
++        let owner = page.id.clone();
++        self.trigger_action(&extension, &tab).ok()?;
++        self.popup(&owner).cloned()
++    }
++
 +    pub(crate) fn select_tab(&mut self, selection: TabSelection) {
 +        let id = {
 +            let mut tabs = tab_strip(&self.targets, self.active_window);
@@ -54,7 +66,7 @@
 +
      /// Targets with the most recently used first.
      pub fn by_activity(&self) -> Vec<&Target> {
-@@ -493,7 +530,5 @@
+@@ -493,7 +542,5 @@
          if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
          let window = self.targets.iter().find(|t| t.closed.same_channel(caller))?.window_id;
 -        let page = self.targets.iter().filter(|t| {
@@ -63,9 +75,33 @@
 +        let page = tab_strip(&self.targets, window).max_by_key(|t| t.activity)?;
          let index = TabInfo::new(page, &self.targets)?.strip?.index;
          let id = page.extension_tab().ok()??;
+@@ -767,4 +814,23 @@
+     }
+
++    #[test]
++    fn keyboard_action_requires_one_enabled_popup_and_a_selected_tab() {
++        let mut registry = with_actions();
++        let page = registry.create("https://a.test/open");
++        let origin = web_origin("https://a.test/").unwrap();
++        assert!(registry.open_action().is_none());
++        assert!(!registry.granted_origin("orders", &origin));
++        registry.extensions[1].enabled = false;
++        let popup = registry.open_action().unwrap();
++        assert_eq!(popup.url, "chrome-extension://orders/popup.html");
++        assert_eq!(popup.popup_for.as_deref(), Some(page.id.as_str()));
++        assert!(registry.granted_origin("orders", &origin));
++        assert!(!registry.granted_origin("notes", &origin));
++        assert!(registry.open_action().is_none());
++        registry.close(&popup.id);
++        registry.extensions[0].popup = None;
++        assert!(registry.open_action().is_none());
++    }
++
+     #[test]
+     fn active_tab_grant_is_private_and_revoked_on_cross_origin_replacement() {
 --- a/crates/devtools-endpoint/src/endpoint.rs
 +++ b/crates/devtools-endpoint/src/endpoint.rs
-@@ -568,4 +568,20 @@
+@@ -568,4 +568,21 @@
  pub struct EventPublisher(Weak<Handler>);
 
 +/// Window commands issued by the browser's keyboard handler.
@@ -74,6 +110,7 @@
 +    New,
 +    Close,
 +    DismissPopup,
++    OpenAction,
 +    Select(crate::registry::TabSelection),
 +}
 +
@@ -88,7 +125,7 @@
      /// Obtain the sending document's tab at enqueue time. A toolbar popup is not a tab.
 --- a/crates/devtools-endpoint/src/handler.rs
 +++ b/crates/devtools-endpoint/src/handler.rs
-@@ -464,4 +464,30 @@
+@@ -464,4 +464,35 @@
      }
 
 +    pub(crate) fn tab_command(&self, displayed: Option<&str>, command: crate::endpoint::TabCommand) {
@@ -97,8 +134,13 @@
 +        let selected = registry.selected_page(registry.active_window());
 +        if selected.map(|page| page.id.as_str()) != displayed { return; }
 +        match command {
-+            TabCommand::New => {
-+                let target = registry.create("about:blank");
++            TabCommand::New | TabCommand::OpenAction => {
++                let target = if matches!(command, TabCommand::New) {
++                    registry.create("about:blank")
++                } else {
++                    let Some(target) = registry.open_action() else { return; };
++                    target
++                };
 +                if self.admit_target(&mut registry, &target).is_err() { return; }
 +                drop(registry);
 +                self.auto_created(&target);

@@ -152,6 +152,7 @@ fn shortcut(key: &Key) -> Option<TabCommand> {
     // XKB Shift and Control occupy bits 0 and 2. Ignore Caps Lock and Num Lock.
     let command = match (key.modifiers & !(2 | 16), key.keysyms.as_slice()) {
         (0, [0xff1b]) => TabCommand::DismissPopup,
+        (5, [0x45 | 0x65]) => TabCommand::OpenAction,
         (4, [0x74 | 0x54]) => TabCommand::New,
         (4, [0x77 | 0x57]) => TabCommand::Close,
         (4, [0xff09 | 0xff56]) => TabCommand::Select(TabSelection::Next),

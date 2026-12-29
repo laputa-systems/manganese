@@ -5115,6 +5115,15 @@ def save_order(runtime: Path, output: Path, downloads: Path, *, restart: bool) -
     check()
 
 
+def quit_window(process: subprocess.Popen[bytes], fd: int, runtime: Path) -> None:
+    for code in (29, 16):
+        peer_command(runtime, struct.pack('<BH', 5, code))
+    if process.wait(timeout=10):
+        raise ValueError('failed to quit the window')
+    if b'DevTools listening on ' in os.pread(fd, 65536, 0):
+        raise ValueError('standalone launch announced a debugging listener')
+
+
 def window_order(browser: Path, tools: Path) -> None:
     posts: SimpleQueue[tuple[str, dict[str, str], bytes]] = SimpleQueue()
     assets = {
@@ -5178,12 +5187,9 @@ def window_order(browser: Path, tools: Path) -> None:
                             raise ValueError((target, path, body))
                     wait_color(output, bytes.fromhex('864476ff'))
                 save_order(runtime, output, Path(directory) / 'Downloads', restart=restart)
-                for code in (29, 16):
-                    peer_command(runtime, struct.pack('<BH', 5, code))
-                if process.wait(timeout=10) or not requests.empty() or not posts.empty():
-                    raise ValueError('unexpected request or failure quitting the window')
-                if b'DevTools listening on ' in os.pread(fd, 65536, 0):
-                    raise ValueError('standalone launch announced a debugging listener')
+                quit_window(process, fd, runtime)
+                if not requests.empty() or not posts.empty():
+                    raise ValueError('unexpected order request')
         print('Tinyland ordered tea without CDP, saved the receipt, quit with Ctrl+Q and saved a second copy after restart', flush=True)
 
 
