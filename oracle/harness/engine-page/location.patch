@@ -30,7 +30,7 @@
 +            FromPage::Navigate { mode, reference, .. } => {
 +                let base = self.base().ok_or(io::ErrorKind::PermissionDenied)?;
 +                let url = base.join(&reference).map_err(|_| io::ErrorKind::InvalidInput)?;
-+                if base.scheme() != "http" || url.origin() != base.origin() || url.fragment().is_some()
++                if !matches!(base.scheme(), "http" | "https") || url.origin() != base.origin() || url.fragment().is_some()
 +                    || !url.username().is_empty() || url.password().is_some()
 +                    || url[url_parser::Position::BeforePath..] != reference
 +                {

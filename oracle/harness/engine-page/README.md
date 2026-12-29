@@ -2053,9 +2053,14 @@ pages still require loopback and unsupported response policies still
 block delivery.
 
 Run `journey.py --case https` to serve the menu and accept a POST
-through CDP Fetch interception. Hydrogen r2 sets a Secure cookie,
-reports a secure context and gives the page a 201 response. The
-direct adapter rejects Fetch.enable. This check has no TLS peer.
+through CDP Fetch interception. After trusted input, require a 201
+response and a same-origin GET to the receipt. Check that
+`location.assign` adds a history entry and `location.replace` replaces
+it. Each new document must see the previous URL as its referrer,
+a secure context and the Secure cookie. A property from the old
+window must be absent. Both Hydrogen r2 and the static browser
+passed. The direct adapter rejects Fetch.enable. This check has
+no TLS peer.
 
 The [transport tests](secure.patch) use a separate TLS server and
 the existing test certificate policy. In the staged browser unit
@@ -2368,15 +2373,15 @@ right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
-With Vanadium `28995706`, [the new pair](#static-results) each passed
-94 Tinyland and 94 headless journeys, the full paired checks above
+With Vanadium `2ac413aa`, [the new pair](#static-results) each passed
+95 Tinyland and 95 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
 [clipboard consent](#copying-subtitles),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,825,024 bytes
-during the crawler and 125,562,880 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,972,480 bytes
+during the crawler and 125,845,504 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 On the first Crabc document-download run the renderer disconnected
@@ -2640,7 +2645,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `28995706` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `2ac413aa` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -3170,6 +3175,21 @@ passed 6,908/6,908 in Shadow DOM's declarative getHTML test.
 
 ### Page-initiated document navigation
 
+Run `--case activation` to follow a link, submit an order by GET and
+open the receipt through script. Check the trusted click at each
+step. The query must include the clicked submitter, exclude disabled
+inputs and replace the old query on the form action. Each document
+checks the previous URL during parsing. Hydrogen r2 passed. The
+direct host sent the right requests in isolation. Its CDP adapter
+timed out waiting for the first post-click load event here. The
+standalone Tinyland check repeats the order without a CDP listener.
+
+LibWeb may ask the UI to finish the unload decision after user input.
+The page adapter completes the local check only on an active top-level
+document without a child or a beforeunload listener. The static probes
+reject both a possible prompt and a POST form. Fetch submissions use
+a different path. A navigation carries no grant of user activation.
+
 Run `--case navigation` on the static browser. A timer calls
 `location.replace` and then the next page calls `location.assign`.
 Check each document request, loader change, frame ID, title, history
@@ -3187,7 +3207,7 @@ as a barrier before releasing the image. Only the old document
 may see that evaluation or return its result.
 
 The [host](page-navigation.patch) resolves a path and optional query
-against the committed HTTP document. It checks origin on each hop
+against the committed HTTP or HTTPS document. It checks origin on each hop
 before cookies and dispatch. Push and replace both require the
 original target and history entry. A new document gets a new command
 channel. The browser services the old page while fetching and drains
@@ -3439,15 +3459,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,863,576 byte static PIE,
-SHA-256 `250c1d02ece4987e1a90c9a82e028a3e99870218f070d3d108506f615477be50`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2899570600b6cbe0e68df98ea96b2301423fa691/tools/libweb-probe)
+On 2026-12-29 the browser linked a 163,864,704 byte static PIE,
+SHA-256 `03d1d41788b3b9e54a2d7e3ff3cc9cd45f46f01900d055eea24e97a5bb672930`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2ac413aadaa33ee5b98b9a0f005803302c49da28/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,293,584 bytes, SHA-256
-`8e92c07e0e3309ac0d2b1915a225c4cdd8a2df28201ac82b5b16152381e98dda`.
+The Crabc build was 164,294,840 bytes, SHA-256
+`ff3c0035deeda2017b1e9d8dc3b3020e02a7d210c1b10082a2f838084bc4deef`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `8f7f7dd4fb47`. To repeat the
+inventory byte for byte. Both report `09bdf5052a43`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
@@ -3458,7 +3478,7 @@ That grade excludes browser integration.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 94 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 95 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -3468,9 +3488,9 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,776 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,831,296 bytes charged and the whole trial at
-  149,475,328. Neither limit recorded an event during either crawl
+  page used 88,756 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,741,184 bytes charged and the whole trial at
+  150,618,112. Neither limit recorded an event during either crawl
   in that run. A repeat peaked at 107,671,552 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
@@ -3524,7 +3544,7 @@ That grade excludes browser integration.
 
 Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,400 bytes
 of text across 19 Ladybird components. Six additional facade objects
-contributed 208,394 bytes. Some of the largest inputs follow.
+contributed 209,274 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

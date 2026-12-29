@@ -128,6 +128,7 @@ class Case(StrEnum):
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
     NAVIGATION = 'navigation'
+    ACTIVATION = 'activation'
     ORIGIN_NAVIGATION = 'origin-navigation'
     ORIGIN_RETRY = 'origin-retry'
     ASSETS = 'assets'
@@ -574,6 +575,69 @@ def pending_navigation(client: capture.Cdp) -> None:
             raise ValueError(f'queued evaluation crossed documents: {observed!r} {state!r} {event!r}')
 
 
+def checkout_pages() -> dict[str, tuple[str, bytes]]:
+    def page(background: str, content: str) -> tuple[str, bytes]:
+        return 'text/html', f"""<!doctype html><link rel=icon href=data:,>
+            <style>html{{background:#{background}}}body{{margin:0}}a,button{{display:block;width:200px;height:70px}}</style>
+            <script>window.source = document.referrer</script>{content}""".encode()
+
+    return {
+        '/menu': page('36547b', '<a href="/details?item=tea" onclick="return event.isTrusted">Tea</a>'),
+        '/details?item=tea': page('864476', """
+            <form action="/checkout?old=value" method=get>
+            <input type=hidden name=item value="iced tea"><input type=hidden name=skip value=1 disabled>
+            <button name=pay value=now onclick="return event.isTrusted">Pay</button>
+            <button name=pay value=later>Wait</button></form>"""),
+        '/checkout?item=iced+tea&pay=now': page('95661b', """
+            <button onclick="if(event.isTrusted) location.assign('/receipt')">Receipt</button>"""),
+        '/receipt': page('07745f', '<title>Paid</title><p>Receipt</p>'),
+    }
+
+
+def activated_navigation(client: capture.Cdp) -> None:
+    assets = checkout_pages()
+    observed: SimpleQueue[tuple[str, dict[str, str]]] = SimpleQueue()
+    with application('', assets=assets, observed=observed) as (url, requests, _, _), capture.visit(client, url) as page:
+        root = url.removesuffix('/menu')
+        expect_paths(requests, '/menu')
+        if observed.get(timeout=5)[0] != '/menu':
+            raise ValueError('missing initial menu')
+        source = url
+        for path in list(assets)[1:]:
+            client.events.clear()
+            click(client, page, 40, 20)
+            expect_paths(requests, path)
+            sent, headers = observed.get(timeout=5)
+            if sent != path or headers.get('referer') != source:
+                raise ValueError(f'wrong navigation from {source} to {sent}: {headers.get("referer")!r}')
+            client.wait_event('Page.loadEventFired', session=page, timeout=6)
+            destination = root + path
+            state = text(client, page, "[location.href, window.source, document.referrer].join('|')")
+            if state != f'{destination}|{source}|{source}':
+                raise ValueError(f'wrong document state after click: {state!r}')
+            source = destination
+        if text(client, page, 'document.title') != 'Paid' or not requests.empty():
+            raise ValueError('missing receipt or extra checkout requests')
+        print('trusted link, GET form, location change and referrers matched', flush=True)
+
+
+def document_change(
+    client: capture.Cdp, page: str, frame: dict[str, object], method: str, url: str,
+) -> dict[str, object]:
+    event = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+    if (event['type'] != 'Document' or event['request']['url'] != url
+            or event['initiator']['type'] != 'script' or event['request']['headers'].get('Referer') != frame['url']):
+        raise ValueError(f'wrong document request: {event!r}')
+    next_frame = client.wait_event('Page.frameNavigated', session=page, timeout=5)['frame']
+    if (next_frame['id'] != frame['id'] or next_frame['loaderId'] == frame['loaderId']
+            or next_frame['loaderId'] != event['loaderId'] or next_frame['url'] != url):
+        raise ValueError(f'wrong frame after {method}: {next_frame!r}')
+    client.wait_event('Runtime.executionContextsCleared', session=page, timeout=5)
+    client.wait_event('Runtime.executionContextCreated', session=page, timeout=5)
+    client.wait_event('Page.loadEventFired', session=page, timeout=5)
+    return next_frame
+
+
 def document_navigation(client: capture.Cdp) -> None:
     assets = {
         '/current': ('text/plain', b'still active'),
@@ -607,17 +671,7 @@ def document_navigation(client: capture.Cdp) -> None:
             text(client, page, f"window.marker=1; setTimeout(() => location.{method}('{path}'), 30); 'armed'")
             if requests.get(timeout=5)[0] != path:
                 raise ValueError(f'wrong navigation request for {path}')
-            event = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
-            if (event['type'] != 'Document' or event['request']['url'] != root + path
-                    or event['initiator']['type'] != 'script' or event['request']['headers'].get('Referer') != source):
-                raise ValueError(f'wrong document request: {event!r}')
-            next_frame = client.wait_event('Page.frameNavigated', session=page, timeout=5)['frame']
-            if (next_frame['id'] != frame['id'] or next_frame['loaderId'] == frame['loaderId']
-                    or next_frame['loaderId'] != event['loaderId'] or next_frame['url'] != root + path):
-                raise ValueError(f'wrong frame after {method}: {next_frame!r}')
-            client.wait_event('Runtime.executionContextsCleared', session=page, timeout=5)
-            client.wait_event('Runtime.executionContextCreated', session=page, timeout=5)
-            client.wait_event('Page.loadEventFired', session=page, timeout=5)
+            next_frame = document_change(client, page, frame, method, root + path)
             observed = text(client, page, "[document.title, window.start, document.body.innerText.trim()].join('|')")
             if observed != f"{title}|{path.split('?')[0]}|undefined|true|{title} document":
                 raise ValueError(f'wrong page or startup state: {observed!r}')
@@ -2802,8 +2856,26 @@ def secure_document(client: capture.Cdp) -> None:
             if time.monotonic() >= deadline:
                 raise ValueError(f'unexpected HTTPS order {answer!r}')
             time.sleep(.025)
+        client.send('Network.enable', session=page)
+        client.send('Runtime.enable', session=page)
+        frame = client.send('Page.getFrameTree', session=page)['frameTree']['frame']
+        receipt = """<!doctype html><link rel=icon href=data:,><title>Paid</title>
+            <script>window.receipt = [document.referrer, isSecureContext, document.cookie, typeof window.menu].join('|')</script>"""
+        for method, path in [('assign', '/receipt?order=tea'), ('replace', '/paid')]:
+            client.events.clear()
+            text(client, page, f"window.menu=1; location.{method}('{path}'); 'leaving'")
+            fulfill(path, 'GET', receipt, 200, 'text/html')
+            source = frame['url']
+            frame = document_change(client, page, frame, method, origin + path)
+            result = text(client, page, 'window.receipt')
+            if result != f'{source}|true|order=green|undefined':
+                raise ValueError(f'unexpected HTTPS receipt after {method}: {result!r}')
+        history = client.send('Page.getNavigationHistory', session=page)
+        if (history['currentIndex'] != len(history['entries']) - 1
+                or [item['url'] for item in history['entries'][-2:]] != [origin + '/menu', origin + '/paid']):
+            raise ValueError(f'wrong HTTPS history: {history!r}')
         client.send('Fetch.disable', session=page)
-        print('intercepted HTTPS document, Secure cookie and same-origin order', state, answer, flush=True)
+        print('intercepted HTTPS document, Secure cookie, order and receipt', state, answer, flush=True)
 
 
 def session_storage(client: capture.Cdp) -> None:
@@ -4538,6 +4610,7 @@ CONTROL_CASES = {
     Case.REMOTE_PAINT: remote_paint,
     Case.REMOTE_INPUT: remote_input,
     Case.ORIGIN_NAVIGATION: origin_navigation,
+    Case.ACTIVATION: activated_navigation,
     Case.WORKER_FETCH: worker_fetch,
     Case.WORKER_MODULE: module_worker,
     Case.SERVICE_REQUEST: service_request,
@@ -5197,8 +5270,27 @@ def window_order(browser: Path, tools: Path) -> None:
         print('Tinyland ordered tea without CDP, saved the receipt, quit with Ctrl+Q and saved a second copy after restart', flush=True)
 
 
+def window_checkout(browser: Path, tools: Path) -> None:
+    assets = checkout_pages()
+    with application('', assets=assets) as (url, requests, _, _), window_process(browser, tools) as (process, fd, runtime, output):
+        wait_color(output, bytes.fromhex('ffffffff'))
+        peer_ctrl(runtime, 38)
+        peer_address(runtime, url)
+        peer_key(runtime, 28)
+        for path, color in zip(assets, ['36547bff', '864476ff', '95661bff', '07745fff'], strict=True):
+            if path != '/menu':
+                peer_click(runtime, 40, 20)
+            expect_paths(requests, path)
+            wait_color(output, bytes.fromhex(color))
+        quit_window(process, fd, runtime)
+        if not requests.empty():
+            raise ValueError('extra standalone checkout requests')
+        print('Tinyland followed a link, submitted a GET form and opened the receipt without CDP', flush=True)
+
+
 def desktop(browser: Path, tools: Path, source: Path) -> None:
     window_order(browser, tools)
+    window_checkout(browser, tools)
     assets = {
         '/pickup': ('text/html', b"""<!doctype html><meta charset=utf-8><title>Pickup</title>
         <link rel=icon href=data:,><style>
