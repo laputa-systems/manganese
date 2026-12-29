@@ -55,17 +55,16 @@ mod tests {
     use super::*;
 
     unsafe extern "C" fn collect(context: *mut c_void, bytes: *const u8, size: usize) -> bool {
-        // SAFETY: The test lends a separate vector. The encoder keeps its bytes live.
-        let output = unsafe { &mut *context.cast::<Vec<u8>>() };
-        assert!(output.is_empty());
+        // SAFETY: The test lends this collection exclusively for the call.
+        let output = unsafe { &mut *context.cast::<Vec<Vec<u8>>>() };
         // SAFETY: The sink receives exactly size initialized bytes.
-        output.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, size) });
+        output.push(unsafe { std::slice::from_raw_parts(bytes, size) }.to_vec());
         false
     }
 
     #[test]
     fn reject_bad_inputs_and_propagate_the_sink_result() {
-        let mut output = Vec::<u8>::new();
+        let mut output = Vec::<Vec<u8>>::new();
         let context = (&raw mut output).cast();
         let data = [0_u8, 0, 255, 255, 64, 0, 0, 128, 0, 0, 0, 0];
         let ptr = data.as_ptr();
@@ -82,9 +81,10 @@ mod tests {
         }
         // SAFETY: Both the bitmap and output outlive this synchronous encode.
         assert!(!unsafe { encode(ptr, 3, 1, 100, context, collect) });
-        assert_eq!(rgba(&output), Some((3, 1, vec![255, 0, 0, 255, 0, 0, 128, 128, 0, 0, 0, 0])));
-        for n in 0..output.len() {
-            assert!(rgba(&output[..n]).is_none());
+        let [file] = output.as_slice() else { panic!("expected one WebP file"); };
+        assert_eq!(rgba(file), Some((3, 1, vec![255, 0, 0, 255, 0, 0, 128, 128, 0, 0, 0, 0])));
+        for n in 0..file.len() {
+            assert!(rgba(&file[..n]).is_none());
         }
     }
 }
