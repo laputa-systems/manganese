@@ -14,7 +14,7 @@ success for an operation it did not perform.
 
 | Version 3 area | Native contract | Evidence required |
 |---|---|---|
-| A, B, T | A single static x86-64 PIE starts every role. Embed resources, fonts and Vanadium. Pin and rebuild inputs offline. Only retained video decoders may bring C code. | Inspect the executable, rebuild it and launch it with no helper, dynamic library, resource directory or desktop service. Apply the [toolchain comparison](roadmap.md#shipping-form). |
+| A, B, T | One static PIE per Linux architecture starts every role. Embed resources, fonts and Vanadium. Pin and rebuild inputs offline. Only retained video decoders may bring C code. | Inspect each executable, rebuild it and launch it with no helper, dynamic library, resource directory or desktop service. Apply the [toolchain comparison](roadmap.md#shipping-form). |
 | C, D | Bound allocations and work. Lock each sandboxed page to one origin before it reads untrusted input. Isolate the network and workers. The browser owns identity and permission decisions. | Exercise cross-origin frames, forged and late messages, navigation, cancellation, allocation failure, process death and restart. Verify that a page cannot open a file or socket, start a process or map executable memory. |
 | E | Use the interpreter as the reference for ECMAScript without shared memory, en-US Intl and the listed Wasm features. Preserve the [execution and sandbox contract](roadmap.md#execution-and-the-page-sandbox) for future tiers. | Pass admitted test262, mjsunit and Wasm cases. Exercise Tansu's defuddle module, module workers, async jobs, exceptions and collection under pressure. |
 | F, G, H | Parse and render documents, run scripts, lay out text including CJK and emoji, and expose the retained DOM, CSS, editing and worker APIs. | Pass the [web feature contracts](roadmap.md#web-feature-contracts) including `make qualify-web`, Grab and Onefile. Run the full pinned WPT canary and record compatibility gaps. Preserve the bottom of a 3,000-element chain and the last of 2,000 siblings during capture. Verify shadow roots, forms, isolated worlds and observer delivery. |
@@ -26,14 +26,25 @@ success for an operation it did not perform.
 | S | Drive tabs, frames, scripts, capture, interception and downloads via CDP. | Run the native SDK, crawler, render pool, Grab and installed extension clients. Test their actual method calls, events, errors, target teardown and reconnect behavior. |
 | U | Qualify one immutable build against all [completion suites](roadmap.md#completion). | Record failures as well as passes. A trace identifies required behavior. A successful trace capture alone cannot qualify the product. |
 
+## Native desktop
+
+Qualify x86-64 and ARM64 Linux independently in canonical Laputa.
+Run the same ARM64 executable with 4 KiB and 16 KiB pages. Record the
+executable and kernel digests and the guest's measured page size for
+each run. Exercise all roles and sandbox denials, Vanadium, software
+painting to Wayland shared memory, input, clipboard, audio and restart
+under Tinyland. Apply the same consumer requirements on both architectures.
+Apple qualification requires both distributed and source-built Aurora
+kernels at 16 KiB. Keep emulated results separate from hardware evidence.
+
 ## Native appliance
 
 Adapt the bctl launcher and image to the static browser. Keep one
 executable per architecture with the same desktop and headless code.
 Use the [additional guest gates](roadmap.md#native-bctl-backend)
 for each of amd64 and arm64 before replacing Hydrogen. A passing
-desktop build gives no credit for VM enforcement. Outside the guest,
-the desktop target remains x86-64.
+desktop build gives no credit for VM enforcement. The version 3
+Chromium-derived appliance and its source oracle remain x86-64 only.
 
 ## Sign-in
 

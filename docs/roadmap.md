@@ -1137,6 +1137,7 @@ The owner set the initial scope on 2026-12-25, authorized headless work through 
 | NE7 | The native browser drops retained Blink and V8. This replaces decision 18 for this campaign | No V8 C++ API and no prototype of it. The Blink witness stays in Git and does not ship here. Standards govern DOM, CSS and layout, including imported implementations. Decision 20, which keeps Chromium's video decoders, is unchanged |
 | NE8 | The product is one static executable (2026-12-26). See [Shipping form](#shipping-form) | Replaces requirement T05, a musl-dynamic PIE, for this campaign |
 | NE9 | Compare Ladybird reuse before scaling JavaScript work (2026-12-27) | Try an integrated engine behind the existing host first. Preserve shipping requirements and the control during E1 |
+| NE10 | Extend the [native Linux desktop](native-requirements.md#native-desktop) to ARM64 (2026-12-29) | Qualify the same desktop contracts on x86-64 and ARM64. Keep the Threadripper host restriction and use ARM64 guests there. Decision 17 still governs the paused drop-in campaign. No ARM64 Chromium or source-oracle build. |
 
 ### Native bctl backend
 
@@ -1245,7 +1246,7 @@ An absent API is undefined or reports failure as the standard says. It never pre
 | Accessibility | No desktop screen-reader integration. The appliance must qualify the semantic operations its clients use, including the required `Accessibility` calls |
 | Accounts | Password manager, autofill, payment, sync, federated sign-in through the browser |
 | Google and advertising | Safe Browsing, Translate, component updates, metrics, variations, on-device AI, Topics, Protected Audience, fenced frames, Attribution Reporting (mostly *already*) |
-| Platform | arm64 on the desktop (qualify it separately for bctl), X11, GTK, D-Bus, portals, Crashpad (*already*); input methods, until Tinyland offers `text-input-v3` |
+| Platform | X11, GTK, D-Bus, portals, Crashpad (*already*); input methods, until Tinyland offers `text-input-v3` |
 | Interface | Themes, settings pages, bookmarks manager, spellcheck, interface languages other than English |
 
 Consequences outside this repository:
@@ -1356,7 +1357,7 @@ supported. Preserve the current 16-page limit and origin isolation.
 
 ### Shipping form
 
-**One file.** The browser ships as one static x86-64 PIE. Browser, network, page and worker processes are the same file, started in different roles and with their own sandboxes. It loads no library and needs no helper program, D-Bus or resource directory. Outside it are only the kernel, the compositor, the devices, and the user's profile.
+**One file.** The browser ships as one static PIE per Linux architecture (x86-64 and ARM64). Browser, network, page and worker processes are the same file, started in different roles and with their own sandboxes. It loads no library and needs no helper program, D-Bus or resource directory. Outside it are only the kernel, the compositor, the devices, and the user's profile.
 
 - **Ours is Rust.** Vanadium is linked in. Its `vsh` is a test tool and does not ship.
 - **C code** is limited to the retained video decoders (decision 20): pinned, reproducibly built, statically linked and audited, each with a manifest entry.
@@ -1364,7 +1365,7 @@ supported. Preserve the current 16-page limit and origin isolation.
 - **Sound** cannot use `libasound`, which loads plugins. P3 settles how to reach the device.
 
 **Runtime.** Crabc is the target. Keep the static musl browser as
-the deployment control while x86-64 support is in development.
+the deployment control on each architecture until its Crabc build qualifies.
 Run the [paired browser build](../oracle/harness/engine-page/README.md#full-browser-on-crabc)
 independently of Shadowdriver, MV3 and desktop completion. Compare the
 same admitted scripts, page journeys, renderer limits and consumer suites.
@@ -1673,7 +1674,7 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1. First page done 2026-12-26 |
 | P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page. Static page process runs 2026-12-26 |
 | P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 |
-| P3 | Test the desktop window, browser interface, input, sound, video, downloads and profiles through Tinyland. Replay applicable application and extension journeys headlessly on the same executable | P1 |
+| P3 | Test the [native desktop matrix](native-requirements.md#native-desktop) through Tinyland, including the browser interface, input, sound, video, downloads and profiles. Replay applicable application and extension journeys headlessly on each corresponding executable | P1 |
 | A1 | [Native bctl backend](#native-bctl-backend). Prove opt-in launch, enforcement, rollback and consumer compatibility in Reactor on amd64 and arm64 | Parallel with P1–P3. Gate appliance promotion separately |
 | P4 | Speed and memory on signed-out and recorded journeys, against Hydrogen and Ladybird. A recommendation on whether a compiler is needed, with the measurements | P2, P3 |
 | R1 | Every completion suite passes on one frozen build in its [shipping form](#shipping-form), except what needs O1. An independent security review of the sandbox, the protocol and the shipping collector | P4 |
