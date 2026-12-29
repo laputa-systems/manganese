@@ -46,12 +46,14 @@ trial journey --limits delegated --tinyland "$tools" "$todos"
 echo 'Tinyland browser and extensions'
 applications --window "$tools"
 extensions --full --tinyland "$tools"
+trial right_click --suite "$suite" --full --organizer --chats --tinyland "$tools"
 trial transcript --suite "$suite" --tinyland "$tools"
 extensions --tinyland "$tools"
 files --tinyland "$tools"
 echo 'Headless browser and extensions'
 applications
 extensions --full
+trial right_click --suite "$suite" --full --organizer --chats
 trial transcript --suite "$suite"
 extensions
 files

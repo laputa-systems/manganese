@@ -661,12 +661,43 @@ trace, so the browser check also inspects linked GC symbols. Keep
 `browser-crabc.trace` separate from the interpreter's `crabc.trace`.
 The existing x86-64 Rust target, C++ objects and LLVM build remain.
 
-The [child environment](pool.patch) requests 64 MiB allocator arenas
-before Crabc initializes. A 1 GiB reservation exceeded both the page
-startup envelope and the network budget. Disable transparent huge
-pages early and purge unused pages immediately. Delayed release
-prevented the ten-tab crawler from opening its last tabs. Keep the
-same renderer, aggregate, swap and network limits on both links.
+The [child environment](pool.patch) asks Crabc for 128 MiB allocator
+arenas in pages and frames, 64 MiB elsewhere. Its 1 GiB default
+exceeded both the page startup envelope and the network budget.
+Disable transparent huge pages early and purge unused pages
+immediately. Delayed release prevented the ten-tab crawler from
+opening its last tabs. Keep the same 98 GiB address ceiling,
+64 MiB post-startup growth limit and independent page, aggregate,
+swap and network limits on both links.
+
+#### Repeated page captures
+
+Run the [Organizer fixture](#read-only-chat-fixtures) in both modes.
+At 64 MiB the renderer sometimes failed on the second activation.
+Layout, focus and text were still correct. Recording succeeded but
+the bitmap allocation failed. In one run only 32 KiB of virtual
+headroom remained at peak despite about 19 MiB of anonymous RSS.
+Repeated capture also produced incomplete frames before page exit.
+The renderer now drops the previous reply buffer before reading
+another request. Keep frame allocations in the startup arena. The
+larger reservation applies only to processes that paint.
+
+For a Crabc control at `fbead6ba`, keep the 64 MiB arena and the
+two purge and huge-page settings above. Cap address growth at
+64 MiB after startup. Allocate two blocks with `calloc(1, 1920000)`,
+free both and repeat 240 times. Check virtual bytes from
+`/proc/self/statm` before each frame. With
+`MIMALLOC_ARENA_MAX_OBJECT_SIZE=1M` both blocks had to use the OS
+path. The process grew from 70,397,952 to 86,257,664 virtual bytes.
+At `4M` it stayed at 70,397,952. This isolates growth under the
+pinned allocator. It does not measure resident memory or establish
+a general allocator fix.
+
+In a development run with the new settings, compare 128 captures
+before and after the second activation. Three runs gave 768
+identical PNGs. Overriding the viewport to 1920 × 1080 before
+capture gave another 128 identical PNGs at that size. Both trials
+retained more than 31 MiB of page address headroom.
 
 When a [thread workspace](regex-work.patch) fails to reserve address
 space, limit the retry to 32 MiB unless the allocation needs more.
@@ -1818,6 +1849,25 @@ the suite's own handler reports that it could not reach ChatGPT.
 These are offline checks. They do not cover account data or any
 changes to chats.
 
+#### Read-only chat fixtures
+
+Add `--full --organizer --chats` to the browser and suite arguments.
+[The fixture](organizer.py) uses the installed worker from the same
+suite. It fulfills the worker's HTTPS reads through the worker's
+own DevTools session. Require three chat links, their icons, the
+Work badge and one selected preview. A click on the row must show
+one user message and exactly the two remaining assistant messages.
+The preview must omit both the placeholder and the empty reply.
+Require [128 identical captures](#repeated-page-captures) at 800 × 600
+before reopening from the popup. It must select the same dashboard. Run this
+in addition to both offline failure checks.
+
+The data is synthetic. Use a private network namespace, with
+loopback only. Hydrogen r2 ran the same read checks headlessly.
+The paired test also compares Tinyland's displayed frames before
+and after a native click. No account, chat mutation or remote
+authenticated read is covered.
+
 ### Web Locks
 
 Use `journey.py --case web-locks` with the static browser, Hydrogen
@@ -2134,12 +2184,26 @@ can fulfill requests for that target and use synchronous, by-value
 the current worker. The next message can start it again.
 
 The host permits bounded UTF-8 `application/json` replies on
-exact HTTPS origins from the enabled package's manifest. GETs carry
+exact HTTPS origins from the enabled package's `webRequest` host
+list. A `scripting` permission alone cannot authorize a worker read.
+GETs carry
 no credentials, use a separate connection, bypass the cache and
 reject redirects. The host checks the grant again after the reply.
 Image reads still require a live tab grant. The typed JSON body
 reaches the worker through Vanadium's page protocol. The worker
 parses the response and handles errors.
+
+For the [Organizer fixture](#read-only-chat-fixtures) the installed
+worker also asks for Fetch credentials mode `include`. The browser
+sends no credentials. For a permitted JSON response Vanadium names
+that extension alone and accepts this mode. A worker GET with its
+own Authorization header is local only. The header value stays in
+the worker. The browser receives a distinct read (tag 143), requires
+the origin grant and accepts only a locally fulfilled JSON 200.
+Either a missing interceptor or `Fetch.continueRequest` must fail
+without connecting. In `--case extension-assets` the listener
+receives no connection on continuation, then accepts the control
+request from the same worker without the header.
 
 A stale popup request and malformed JSON must each fail before any
 download. A trusted click then starts from comment 8, follows its
@@ -2185,19 +2249,18 @@ right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
-With Vanadium `07ac4297`, [the new pair](#static-results) each passed
+With Vanadium `939dc8a8`, [the new pair](#static-results) each passed
 92 Tinyland and 92 headless journeys, the full paired checks above
-including the installed worker restart, the [video transcript](#reading-a-video-transcript)
-and the [Hacker News thread](#saving-a-hacker-news-thread).
+including the installed worker restart, the [video transcript](#reading-a-video-transcript),
+the [Hacker News thread](#saving-a-hacker-news-thread) and
+[Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 140,488,704 bytes
-during the crawler and 140,943,360 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,452,288 bytes
+during the crawler and 125,263,872 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
-Both passed 4/4 Linux checks. The managed SDK passed 19/23 on
-musl and 18/23 on Crabc. On Crabc the interval fixture reported no
-layout shifts. Repeating the full capture group on the same Crabc
-file recovered that case. Keep the first result and track the miss.
+Both passed 4/4 Linux checks and 19/23 [managed SDK tests](#managed-sdk-tests).
+The interval case passed on both. Keep tracking the earlier miss.
 
 The window keeps a scale-one emulated viewport when the compositor
 configures a different size. During a remote navigation, it reserves
@@ -2461,19 +2524,29 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `07ac4297` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `939dc8a8` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
 | `chromium_persistence` | 3/4 | 2/4 |
 | `shd56_detach` | 0/1 | 1/1 |
-| `capture_contract` | 13/15 musl, 12/15 Crabc (13/15 repeat) | 13/15 |
+| `capture_contract` | 13/15 | 13/15 |
 
-On Crabc, `unfinished_interval_reaches_a_diagnostic_deadline` reported
-a deadline, the correct interval reason and one pending interval,
-but zero layout shifts. The fixture schedules one height change 50 ms
-after restoration. Check when the SDK installs its observers relative
-to the change under load. Do not average the runs or change the test.
+With Vanadium `07ac4297` the Crabc run of
+`unfinished_interval_reaches_a_diagnostic_deadline` reported a deadline,
+the correct reason and one pending interval, but zero layout shifts.
+The whole capture group then recovered from 12/15 to 13/15 on repeat.
+The fixture schedules one height change 50 ms after restoration.
+
+For a timing control, serve the pinned SDK's `interval-deadline` fixture
+on loopback. Install `ts/browser/generated/document_start.js` before
+navigating. After load, await `pre_capture.js` then `final_readiness.js`
+with `Runtime.evaluate`. Repeat while waiting for `#deadline-shift` to
+reach 2000px between scripts. On each runtime, both immediate runs
+counted a shift and both delayed runs counted zero. All eight ended at
+2000px with reason `intervals` at the deadline. The observer in the final
+script can miss a change that already happened. The original run did
+not record that ordering. Keep its failure and the SDK assertion.
 
 The crawler used to stop on `about:blank#second`. It now passes
 with the [fragment command](#same-document-history). The detach workload
@@ -3223,14 +3296,14 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 162,981,512 byte static PIE,
-SHA-256 `4419f54ec37e6195e847ca0639308df6bfcca0859280b404b2600522351e8f20`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/07ac4297894a8f3fca7453cfe094c54af3771aaa/tools/libweb-probe)
+On 2026-12-29 the browser linked a 162,986,992 byte static PIE,
+SHA-256 `066a0594e22a75d7b3431ed5c7ed587c31719e8a3519052bacc3f7a49c0b007d`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/939dc8a8f2f738ae00ecb3e6a306530aeb067767/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 163,411,648 bytes, SHA-256
-`83ac688afdaacde2c45e4d8e77e70212405cf759385e369f73b1d1a0eb4fa321`.
-Both report `3cc06e9c5abb`. To repeat the build label, start a
+The Crabc build was 163,417,000 bytes, SHA-256
+`df418b186d9021c93572aec7a06f90067485ce700b0a4a8c59925a920e04668e`.
+Both report `e3fb3e9487de`. To repeat the build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
 The page-linked shells matched the [first portable pair](#portable-donor-inputs)
@@ -3250,10 +3323,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 105,148 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,552,320 bytes charged and the whole trial at
-  163,262,464. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 121,868,288 renderer bytes.
+  page used 88,268 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,270,144 bytes charged and the whole trial at
+  151,437,312. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 106,958,848 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3300,7 +3373,7 @@ That grade excludes browser integration.
 
 Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,400 bytes
 of text across 19 Ladybird components. Six additional facade objects
-contributed 205,850 bytes. Some of the largest inputs follow.
+contributed 207,482 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

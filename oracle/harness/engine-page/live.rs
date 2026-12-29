@@ -388,6 +388,7 @@ impl Host {
         loop {
             let (message, attachment) = reply.unwrap_or_else(|reason| (FromPage::Failed { id: last, reason }, None));
             packet::reply(socket, &message, attachment.as_deref())?;
+            drop(attachment);
             let (request, data) = packet::request(socket)?;
             if request.id() <= last { return Err(io::ErrorKind::InvalidData.into()); }
             last = request.id();

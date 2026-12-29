@@ -415,6 +415,10 @@ impl Host {
                 return Ok(Some((message, Some(data))));
             }
             2 => RequestKind::Script,
+            4 if page.is_null() => {
+                let message = FromPage::InterceptExtensionRead { id, serial, reference: reference.into() };
+                return Ok(Some((message, None)));
+            }
             _ => return Err(Failure::Internal),
         };
         Ok(Some((FromPage::Request { id, serial, kind, reference: reference.into() }, None)))

@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
+import select
 import shutil
 import signal
 import socket
@@ -5528,6 +5529,49 @@ def tab_request(client: capture.Cdp, page: str, key: str | int = 'sender') -> ob
     return json.loads(reply)
 
 
+def worker_session(client: capture.Cdp, identity: str) -> tuple[str, str]:
+    targets = client.send('Target.getTargets')['targetInfos']
+    worker, = [item['targetId'] for item in targets if item['type'] == 'service_worker' and
+               item['url'].startswith(f'chrome-extension://{identity}/')]
+    session = client.send('Target.attachToTarget', {'targetId': worker, 'flatten': True})['sessionId']
+    return worker, session
+
+
+def local_extension_read(client: capture.Cdp, identity: str) -> None:
+    _, worker = worker_session(client, identity)
+    url = 'https://localhost/item'
+    client.send('Fetch.enable', {'patterns': [{'urlPattern': 'https://localhost/*'}]}, session=worker)
+    with socket.create_server(('127.0.0.1', 443)) as listener:
+        for local in (True, False):
+            headers = {'Authorization': 'fixture'} if local else {}
+            script = f"""globalThis.readResult = 'waiting';
+                fetch('{url}', {{credentials:'omit', headers:{json.dumps(headers)}}})
+                    .then(() => readResult='loaded', error => readResult=error.name); 'started'"""
+            text(client, worker, script)
+            event = client.wait_event('Fetch.requestPaused', session=worker, timeout=5)
+            request = event['request']
+            if request['url'] != url or request['method'] != 'GET' or {
+                name.lower() for name in request['headers']
+            } & {'cookie', 'authorization'}:
+                raise ValueError('unexpected extension read or credentials in the browser')
+            client.send('Fetch.continueRequest', {'requestId': event['requestId']}, session=worker)
+            if not local:
+                listener.settimeout(5)
+                connection, _ = listener.accept()
+                connection.close()
+            deadline = time.monotonic() + 5
+            while (state := text(client, worker, 'readResult')) == 'waiting' and time.monotonic() < deadline:
+                time.sleep(.025)
+            if state != 'TypeError':
+                raise ValueError(f'expected a failed read, saw {state!r}')
+            if select.select([listener], [], [], 0)[0]:
+                raise ValueError('unexpected connection after continuing the worker read')
+    client.send('Target.detachFromTarget', {'sessionId': worker})
+    if client.wait_event('Target.detachedFromTarget', timeout=5)['sessionId'] != worker:
+        raise ValueError('wrong worker detached')
+    print('local worker read stayed offline, ordinary GET reached the listener', flush=True)
+
+
 def extension_assets(browser: Native | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Save image', 'version': '1',
@@ -5560,9 +5604,16 @@ def extension_assets(browser: Native | capture.Cdp) -> None:
         (root / 'popup.html').write_text('<!doctype html><title>Save</title>', encoding='utf-8')
         loader = root / 'inject/receipt/loader.js'
         loader.parent.mkdir(parents=True)
-        for grant in (False, True):
+        cases = [(False, False), (True, False)]
+        if isinstance(browser, Native):
+            cases.append((True, True))
+        for grant, local_read in cases:
             permissions = ['activeTab', 'scripting'] if grant else ['scripting']
-            (root / 'manifest.json').write_text(json.dumps({**manifest, 'permissions': permissions}), encoding='utf-8')
+            package = {**manifest, 'permissions': permissions}
+            if local_read:
+                permissions.append('webRequest')
+                package['host_permissions'] = ['https://localhost/*']
+            (root / 'manifest.json').write_text(json.dumps(package), encoding='utf-8')
             loader.write_text('const receipt = 21;', encoding='utf-8')
             observed: SimpleQueue[tuple[str, dict[str, str]]] = SimpleQueue()
             with application('', assets=assets, observed=observed) as (url, requests, _, _), unpacked(browser, root) as client:
@@ -5588,6 +5639,8 @@ def extension_assets(browser: Native | capture.Cdp) -> None:
                             raise ValueError(f'wrong path or credentials for {name}')
                     elif isinstance(browser, Native) and not observed.empty():
                         raise ValueError('an ungranted request reached the server')
+                    if local_read:
+                        local_extension_read(client, identity)
                     client.send('Target.closeTarget', {'targetId': target})
                     if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
                         raise ValueError('wrong asset popup detached')

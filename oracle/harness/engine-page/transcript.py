@@ -1,7 +1,5 @@
 """Read a local video transcript with the installed extension and no popup."""
 
-import argparse
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -11,7 +9,7 @@ import tempfile
 from journey import (
     capture, enqueue, installed_session, prepare_loopback, presented_png, renderer_pool, screenshot_png, wait_for_navigation,
 )
-from right_click import package, wait_for
+from right_click import package, suite_parser, wait_for
 from settings import IDENTITY
 from thread_archive import respond
 
@@ -64,17 +62,7 @@ def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> Non
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        epilog='Example: %(prog)s --browser ./manganese --suite ./dist/extension-suite',
-    )
-    revision = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
-    parser.add_argument('-v', '--version', action='version', version=f'%(prog)s 1 (source sha256 {revision})')
-    target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument('--browser', type=Path, help='combined static Manganese executable')
-    target.add_argument('--hydrogen', type=Path, help='pinned Hydrogen r2 executable')
-    parser.add_argument('--suite', type=Path, required=True, help='production dist/extension-suite from extensions 7e3cbdc')
-    parser.add_argument('--tinyland', type=Path, help='also compare the presented Wayland frame')
+    parser = suite_parser(__file__, __doc__, '')
     if not sys.argv[1:]:
         parser.print_help()
         return

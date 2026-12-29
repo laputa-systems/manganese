@@ -7,8 +7,8 @@ import re
 import tempfile
 import time
 
-from journey import capture, enqueue, installed_session, open_popup, presented_png, screenshot_png, text, wait_color, wait_for_navigation
-from right_click import package, wait_for, worker_session
+from journey import capture, enqueue, installed_session, open_popup, presented_png, screenshot_png, text, wait_color, wait_for_navigation, worker_session
+from right_click import package, wait_for
 from settings import IDENTITY, press
 
 
@@ -80,7 +80,7 @@ def exercise(browser: Path | capture.Cdp, *, suite: Path, directory: Path, tools
                 raise ValueError(f'wrong stale item result: {changed!r}')
             if not isinstance(browser, Path) and await_downloads(client, popup, '{}'):
                 raise ValueError('download started for a different comment')
-            _, session = worker_session(client)
+            _, session = worker_session(client, IDENTITY)
             client.send('Fetch.enable', {'patterns': [{'urlPattern': API + '*'}]}, session=session)
             client.evaluate(popup, 'void (globalThis.rejected = save(8))')
             respond(client, API + '8.json', 'application/json', '{', session)

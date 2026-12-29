@@ -10,9 +10,9 @@
 -        let worker = Self { socket, child, role: "--network" };
 +        let worker = Self { socket, child, role: "--network", _charge: None };
 @@ -63,1 +67,13 @@
-+        // Crabc allocates before main. Its default 1 GiB arena exceeds the network
-+        // ceiling and delayed purging retains page buffers across tab admission.
-+        command.env("MIMALLOC_ARENA_RESERVE", "64M")
++        // Crabc allocates before main. Its 1 GiB default exceeds the network
++        // limit, but a 64 MiB arena forces repeated page frames outside the arena.
++        command.env("MIMALLOC_ARENA_RESERVE", if matches!(role, "--page" | "--frame") { "128M" } else { "64M" })
 +            .env("MIMALLOC_ALLOW_THP", "0").env("MIMALLOC_PURGE_DELAY", "0");
 +        let (charge, membership) = if matches!(role, "--page" | "--frame" | "--dedicated" | "--service") {
 +            let (charge, membership) = pool::Charge::reserve()?;

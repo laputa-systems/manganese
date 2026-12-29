@@ -151,14 +151,14 @@ async fn get(
 
 async fn extension_asset(
     events: &EventPublisher, extension: &str, target: &str, reference: &str,
-    json_origins: &[url_parser::Origin], deadline: Instant,
+    json_origins: &[url_parser::Origin], intercept_only: bool, deadline: Instant,
 ) -> io::Result<background::WorkerAsset> {
     let url = url_parser::Url::parse(reference).map_err(|_| invalid())?;
     let parsed = policy(&url, None)?;
     let origin = url.origin();
     let json = json_origins.contains(&origin);
     let revoked = || if json { !events.extension_enabled(extension) } else { !events.granted_origin(extension, &origin) };
-    if url.as_str() != reference || url.fragment().is_some() || revoked() {
+    if url.as_str() != reference || url.fragment().is_some() || (intercept_only && !json) || revoked() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     // A resource read from the extension origin has no document credentials.
@@ -171,6 +171,7 @@ async fn extension_asset(
     };
     let response = match super::navigation::intercept_worker_asset(events, target, &parsed, &request).await? {
         Some(response) => response,
+        None if intercept_only => return Err(io::ErrorKind::PermissionDenied.into()),
         None => {
             super::checkpoint(deadline, &revoked)?;
             let slot = super::connection::Slot::default();
@@ -189,7 +190,7 @@ async fn extension_asset(
         }
         return Ok(background::WorkerAsset::Json(response.body));
     }
-    if response.body.len() > super::Kind::Image.limit() || !events.granted_origin(extension, &origin) {
+    if intercept_only || response.body.len() > super::Kind::Image.limit() || !events.granted_origin(extension, &origin) {
         return Err(invalid());
     }
     super::delivery(&response.head, super::Kind::Image)?;

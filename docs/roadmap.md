@@ -76,11 +76,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  162,981,512 byte file with embedded fonts. All 92 browser journeys,
+  162,986,992 byte file with embedded fonts. All 92 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,552,320 charged
-  bytes and at 121,868,288 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,270,144 charged
+  bytes and at 106,958,848 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -156,6 +156,15 @@ This is the single plan for this repository: all current and future work, and th
   reach installed documents and allow a nested request before the reply.
   [ChatGPT Organizer](../oracle/harness/engine-page/README.md#chatgpt-organizer)
   exercises the original dashboard and a second activation offline.
+  [Read-only fixtures](../oracle/harness/engine-page/README.md#read-only-chat-fixtures)
+  also load three synthetic chats and verify the filtered preview
+  against Hydrogen r2. Require the worker's manifest grant. A GET
+  with a caller-supplied Authorization header can receive a local
+  JSON reply only. Even an explicit continue must stay offline.
+  [Repeated capture](../oracle/harness/engine-page/README.md#repeated-page-captures)
+  exposed address exhaustion with Crabc. Release the preceding reply
+  before reading the next request. Reserve the larger allocator arena
+  at page and frame startup within the existing memory limits.
   [Web Locks](../oracle/harness/engine-page/README.md#web-locks)
   now coordinate top-level documents across renderer processes.
   [Document downloads](../oracle/harness/engine-page/README.md#document-blob-downloads)
@@ -178,11 +187,10 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 92 journeys in each mode with the same 163,411,648-byte
-  Crabc executable. The musl control matched. The separate SDK
-  run passed 19/23 on musl and 18/23 on Crabc. The Crabc interval
-  case recovered in a repeat of all 15 capture tests. Investigate
-  the missing layout shift under load. Require both modes for
+  passed all 92 journeys in each mode with the same 163,417,000-byte
+  Crabc executable. The musl control matched. Each passed 19/23
+  managed SDK tests including the interval test and all four Linux
+  checks. Track the earlier interval miss under load. Require both modes for
   applicable application and extension changes, starting with Tinyland.
   The two modes matched 12 TodoMVC frames. The installed extension
   suite passed right-click, Organizer, settings and Onefile page

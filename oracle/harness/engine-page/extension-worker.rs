@@ -519,19 +519,21 @@ impl Background {
                 if serial.get() <= last_request { return Err(invalid()); }
                 last_request = serial.get();
             }
+            let intercept_only = matches!(message, FromPage::InterceptExtensionRead { .. });
             let wake = match message {
-                FromPage::Request { serial, reference, kind: web_protocol::RequestKind::Fetch, .. } => {
+                FromPage::Request { serial, reference, kind: web_protocol::RequestKind::Fetch, .. }
+                | FromPage::InterceptExtensionRead { serial, reference, .. } => {
                     budget.take(serial)?;
                     if answers.len() >= super::MAX_ACTIVE_SUBRESOURCES { return Err(invalid()); }
                     let deadline = worker.deadline.min(Instant::now() + TIMEOUT);
                     let worker_id = target.id().to_owned();
                     answers.push(Box::pin(async move {
-                        let asset = if reference.starts_with('/') {
+                        let asset = if !intercept_only && reference.starts_with('/') {
                             self.package.as_ref().and_then(|package| package.worker_script(&reference))
                                 .map(|bytes| WorkerAsset::Script(bytes.to_vec()))
                         } else {
                             let fetch = super::extension_asset(events, &self.extension, &worker_id,
-                                &reference, &self.json_origins, deadline);
+                                &reference, &self.json_origins, intercept_only, deadline);
                             or(async { fetch.await.ok() },
                                 async { Timer::at(deadline).await; None }).await
                         };

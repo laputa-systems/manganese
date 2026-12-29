@@ -6,12 +6,13 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
 from journey import (
     SUITE_KEY, application, capture, connected, desktop_session, expect_paths, extension_target, open_popup,
-    peer_key, prepare_loopback, presented_png, renderer_pool, screenshot_png, text,
+    peer_key, prepare_loopback, presented_png, renderer_pool, screenshot_png, text, worker_session,
 )
 from settings import ASSETS, IDENTITY, POPUP, install_full, press
 
@@ -114,16 +115,8 @@ def wait_for(client: capture.Cdp, session: str, expression: str, expected: str, 
         time.sleep(.04)
 
 
-def worker_session(client: capture.Cdp) -> tuple[str, str]:
-    targets = client.send('Target.getTargets')['targetInfos']
-    worker, = [item['targetId'] for item in targets if item['type'] == 'service_worker' and
-               item['url'].startswith(f'chrome-extension://{IDENTITY}/')]
-    session = client.send('Target.attachToTarget', {'targetId': worker, 'flatten': True})['sessionId']
-    return worker, session
-
-
 def evict(client: capture.Cdp, *, hydrogen: bool) -> str:
-    worker, session = worker_session(client)
+    worker, session = worker_session(client, IDENTITY)
     if text(client, session, "String(globalThis.lifecycleProbe = 42)") != '42':
         raise ValueError('could not mark the installed worker')
     # Hydrogen reports Inspector.targetCrashed if the debugger stays attached.
@@ -165,7 +158,7 @@ def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, f
             if desktop is not None:
                 presented_png(desktop[1], screenshot_png(client, popup))
             if retired is not None:
-                worker, session = worker_session(client)
+                worker, session = worker_session(client, IDENTITY)
                 if (not hydrogen and worker == retired) or text(client, session, 'typeof globalThis.lifecycleProbe') != 'undefined':
                     raise ValueError('worker replacement reused its target or global')
                 client.send('Target.detachFromTarget', {'sessionId': session})
@@ -189,15 +182,24 @@ def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, f
         expect_paths(requests, '/menu')
 
 
-def exercise_organizer(client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, full: bool) -> None:
+def exercise_organizer(
+    client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, full: bool, chats: bool,
+) -> None:
     address = f'chrome-extension://{IDENTITY}/features/chatgpt/dashboard.html'
     menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,>'
     with application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _), capture.visit(client, url) as first:
+        worker = None
+
         def activate() -> str:
+            nonlocal worker
             _, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
             wait_for(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''", 'Not active')
             if desktop is not None:
                 presented_png(desktop[1], screenshot_png(client, popup))
+            if chats and worker is None:
+                from organizer import ORIGIN
+                _, worker = worker_session(client, IDENTITY)
+                client.send('Fetch.enable', {'patterns': [{'urlPattern': ORIGIN + '/*'}]}, session=worker)
             press(client, popup, 'chatgpt-dashboard', desktop)
             if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:
                 raise ValueError('wrong popup detached')
@@ -211,7 +213,10 @@ def exercise_organizer(client: capture.Cdp, desktop: tuple[Path, Path] | None = 
         try:
             page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
             state = "document.querySelector('.status')?.textContent ?? ''"
-            if full:
+            if worker is not None:
+                from organizer import exercise as preview
+                preview(client, worker, page, desktop)
+            elif full:
                 wait_for(client, page, state, "Couldn't reach ChatGPT. Check your connection, then reload the page.", timeout=65)
             else:
                 wait_for(client, page, state, 'The message port closed before a response was received.')
@@ -237,28 +242,50 @@ def exercise_organizer(client: capture.Cdp, desktop: tuple[Path, Path] | None = 
         expect_paths(requests, '/menu')
 
 
-def main() -> None:
+def suite_parser(source: str, description: str | None, example: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=__doc__,
-        epilog='Example: %(prog)s --browser ./manganese --suite ./dist/extension-suite --organizer',
+        description=description, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""Example
+  %(prog)s --browser ./manganese --suite ./dist/extension-suite{example}
+
+Use the private loopback harness in README.md. Ctrl-C requests cleanup
+and exits by SIGINT (130 in a shell). A second Ctrl-C forces exit.
+Rerun from the beginning after interruption.
+
+{capture.FOOTER}""",
     )
+    revision = hashlib.sha256(Path(source).read_bytes()).hexdigest()[:12]
+    version = f'%(prog)s 1 (source sha256 {revision})'
+    parser.add_argument('-v', '--version', action='version',
+                        version=version + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--browser', type=Path, help='combined static Manganese executable')
     target.add_argument('--hydrogen', type=Path, help='pinned Hydrogen r2 executable')
     parser.add_argument('--suite', type=Path, required=True, help='production dist/extension-suite from extensions 7e3cbdc')
+    parser.add_argument('--tinyland', type=Path, help='drive the browser through native Wayland input')
+    return parser
+
+
+def main() -> None:
+    parser = suite_parser(__file__, __doc__, ' --full --organizer --chats')
     parser.add_argument('--organizer', action='store_true', help='open the installed ChatGPT Organizer twice offline')
     parser.add_argument('--full', action='store_true', help='install the complete suite instead of just Allow Right-Click')
-    parser.add_argument('--tinyland', type=Path, help='drive the browser through native Wayland input')
+    parser.add_argument('--chats', action='store_true', help='serve three local read-only Organizer chats with --full --organizer')
+    if not sys.argv[1:]:
+        parser.print_help()
+        return
     args = parser.parse_args()
     if args.tinyland and not args.browser:
         parser.error('--tinyland requires --browser')
+    if args.chats and not (args.full and args.organizer):
+        parser.error('--chats requires --full --organizer')
     prepare_loopback()
     with tempfile.TemporaryDirectory() as directory:
         profile = Path(directory) / 'profile'
         profile.mkdir(mode=0o700)
         root = Path(directory).resolve() / 'extension-files'
         package(args.suite.resolve(strict=True), root, args.full, args.organizer)
-        check = (partial(exercise_organizer, full=args.full) if args.organizer else
+        check = (partial(exercise_organizer, full=args.full, chats=args.chats) if args.organizer else
                  partial(exercise, full=args.full, hydrogen=bool(args.hydrogen)))
         print('full suite' if args.full else 'component', 'Organizer' if args.organizer else 'Allow Right-Click', flush=True)
         if args.hydrogen:
@@ -281,4 +308,7 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    capture.run_interruptible(main, force_on_second=True)
+    try:
+        capture.run_interruptible(main, force_on_second=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f'right_click.py: {error}')
