@@ -4,7 +4,15 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **[Native engine](#campaign-native-engine), 2026-12-28.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The appliance campaign below remains paused.
+- **[Native engine](#campaign-native-engine), 2026-12-28.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The original drop-in campaign remains paused.
+
+- **[Native bctl backend](#native-bctl-backend), 2026-12-29.**
+  The owner reopened NE1 for an opt-in appliance. Keep Hydrogen
+  as the default and oracle. Work in parallel with desktop qualification.
+  The [Linux input audit](../oracle/harness/engine-closure/hydrogen.md)
+  covers 96 GN entries and 301 patch records. At bctl `8216b0d77`
+  Reactor reports only the root cgroup. Require working limits before
+  claiming a browser launch inside that guest.
 
 - **[Appliance 3.1](../oracle/launch/contract/shadowdriver/README.md), 2026-12-27.**
   The owner approved switching clause 7.5 after matching manifest 3.
@@ -1010,7 +1018,7 @@ Everything needed is on Threadripper. The owner's Mac is for reading and small e
 |---|---|
 | This repository | `~/repos/laputa-systems/manganese`, on `main` |
 | The engine | `~/repos/laputa-systems/vanadium`, with the pinned V8 and test262 sources in `.work/src` |
-| Consumers | `~/repos/extensions`, `~/repos/shadowdriver`, `~/repos/laputa-systems/laputa` |
+| Consumers | `~/repos/extensions`, `~/repos/shadowdriver`, `~/repos/laputa-systems/laputa`, `~/repos/bctl` |
 | Hydrogen, the oracle | `scripts/artifact`; see [Oracle](oracle.md) |
 
 1. Read this section, then the engine's `docs/roadmap.md` and `docs/architecture.md`.
@@ -1022,7 +1030,7 @@ Leave alone what belongs to the paused appliance campaign: the worktrees `webgl2
 
 ### Goal
 
-A personal browser for the Laputa desktop, the [extension suite](https://github.com/joshuarli/extensions) and Shadowdriver, with a native Rust engine. Chromium 156 is the oracle for the behavior that is kept. It is not the product.
+A personal browser for the Laputa desktop, the [extension suite](https://github.com/joshuarli/extensions), Shadowdriver and bctl, with a native Rust engine. Chromium 156 is the oracle for the behavior that is kept. It is not the product.
 
 ### Why this looks possible
 
@@ -1046,7 +1054,7 @@ The owner set the initial scope on 2026-12-25, authorized headless work through 
 
 | ID | Decision | Consequence |
 |---|---|---|
-| NE1 | Manganese need not be a drop-in for the appliance | Shadowdriver supports a native browser binary, and Hydrogen stays in the appliance. This removes the archive layout, the kernel ABI census, SOCKS-only egress, the audio worklet and render-pass tests, and the browser-use and agent-browser workloads |
+| NE1 | Adapt bctl to Manganese as a separate backend (amended 2026-12-29) | Keep direct Shadowdriver support. Run [native appliance qualification](#native-bctl-backend) on each architecture alongside Hydrogen. Preserve VM isolation, mandatory proxy egress and separate profiles. No Chromium archive, switch, ABI or profile compatibility requirement. |
 | NE2 | Pages need not see Hydrogen's exact persona (F16) | Report an honest identity and correct rendering. Keep the landed TLS and HTTP/2 profiles, but do not extend them. A signed-in site may treat the browser as a new or unknown one, so the site journeys below gate the release |
 | NE3 | No WebGL, PDF viewer or DevTools frontend on the desktop | Laputa's browser proof tests all three today, so it changes. PDFs download. Hydrogen's desktop build stays installable for debugging and WebGL sites |
 | NE4 | WebAuthn stays | `navigator.credentials` create and get, with phones over Bluetooth and USB security keys over `hidraw`, and a browser-drawn QR code, PIN and touch prompt. See [Passkeys](#passkeys) |
@@ -1055,6 +1063,43 @@ The owner set the initial scope on 2026-12-25, authorized headless work through 
 | NE7 | The native browser drops retained Blink and V8. This replaces decision 18 for this campaign | No V8 C++ API and no prototype of it. The Blink witness stays in Git and does not ship here. Standards govern DOM, CSS and layout, including imported implementations. Decision 20, which keeps Chromium's video decoders, is unchanged |
 | NE8 | The product is one static executable (2026-12-26). See [Shipping form](#shipping-form) | Replaces requirement T05, a musl-dynamic PIE, for this campaign |
 | NE9 | Compare Ladybird reuse before scaling JavaScript work (2026-12-27) | Try an integrated engine behind the existing host first. Preserve shipping requirements and the control during E1 |
+
+### Native bctl backend
+
+Use one Manganese build per architecture for the desktop and bctl.
+Give the appliance stricter authority at startup. Keep the frozen
+r2 oracle, clause 7.5 at 3.1 and the [historical drop-in
+campaign](#campaign-manganese) separate. Compare the
+[Linux Hydrogen inputs](../oracle/harness/engine-closure/hydrogen.md)
+at the consumer boundary. No change to a GN option or Chromium
+profile can qualify the new image.
+
+1. Select the image explicitly. Launch the verified static PIE directly
+   in Reactor as the browser user. Require the same VM, guest relay,
+   readiness checks, CDP capability, persistent volumes, clean shutdown
+   and recovery. A missing role, budget or syscall is a launch failure.
+   Test cancellation, early death and restart with no surviving worker.
+2. Require the guest SOCKS5 relay on loopback for every destination,
+   including loopback, literals, redirects, subresources, WebSockets
+   and workers. Keep name resolution and address policy on the host.
+   Test allowed and denied destinations and an unavailable relay.
+   No local DNS, fallback route or direct network interface.
+3. Use a separate native profile. Keep the Hydrogen volume intact.
+   Demonstrate a restart on each backend and a switch back without
+   opening, importing or rewriting the other backend's data.
+4. Run the original Shadowdriver and appliance workloads on each
+   candidate in the VM. Compare per case, including browser-use,
+   agent-browser, accessibility, capture, files and reconnect. Report
+   identity and unsupported-method differences. A missing capability
+   used by a retained workflow blocks migration even if desktop cuts
+   would allow it. Resolve that gap in the consumer or the native API
+   and replay the workflow. Preserve the original observation.
+5. Gate amd64 and arm64 independently. Require qualified resource
+   enforcement, confinement and workload parity on both before fleet
+   retirement. Keep Hydrogen the production default until promotion.
+   Preserve a separately installable, maintained fallback for public
+   browsing and a reproducible historical oracle. Never silently
+   switch browsers on error.
 
 ### What is kept, and who needs it
 
@@ -1068,7 +1113,7 @@ The owner set the initial scope on 2026-12-25, authorized headless work through 
 | Graphics | Software 2D raster and compositing over `wl_shm`, SVG, Canvas2D, `OffscreenCanvas` 2D with WebP export, PNG export and screenshots | Tansu, Onefile, Grab |
 | Images | PNG, JPEG, WebP, GIF, AVIF, SVG, ICO, BMP | Sites |
 | Media | H.264, VP9 and AV1; AAC, Opus, MP3; MP4 and WebM; MSE; ALSA playback; basic Web Audio | YouTube, X, Instagram |
-| Network | HTTP/1.1, HTTP/2, TLS, WebSocket, server-sent events, gzip, Brotli, Zstandard, cache, cookies; direct TCP with DNS, and an optional SOCKS5 proxy | Desktop; Shadowdriver |
+| Network | HTTP/1.1, HTTP/2, TLS, WebSocket, server-sent events, gzip, Brotli, Zstandard, cache, cookies. Direct TCP with DNS or explicit SOCKS5 outside the appliance. Mandatory SOCKS5 inside it | Desktop, Shadowdriver, bctl |
 | Storage | Cookies, local and session storage, IndexedDB, Cache Storage, service workers, Web Locks, blobs | Sites; MV3; the ChatGPT Organizer uses Web Locks |
 | Sign-in | WebAuthn with phone passkeys and USB security keys (NE4) | Owner; Laputa's mirror signs in with it |
 | Shell | Tabs, address bar, history, find, zoom, downloads, permission and login prompts, clipboard, a plain path prompt for uploads, session restore, native ad blocking | Desktop |
@@ -1123,10 +1168,10 @@ An absent API is undefined or reports failure as the standard says. It never pre
 | Loading | Prerendering, speculation rules, back/forward cache |
 | Extensions | MV2, Chrome Web Store, automatic updates, sync, native messaging, blocking `webRequest`, dynamic rules, side panel, context menus, the management page |
 | Debugging | DevTools frontend; the `Debugger`, `Profiler`, `HeapProfiler`, `Tracing`, `Overlay`, `Audits`, `LayerTree`, `Animation` and `WebAudio` domains; WebDriver; WebMCP (*already*) |
-| Accessibility | The accessibility tree and `Accessibility` domain. Neither the extensions nor Shadowdriver uses them, and Laputa has no screen reader; appliance automation does. Restore first if that changes |
+| Accessibility | No desktop screen-reader integration. The appliance must qualify the semantic operations its clients use, including the required `Accessibility` calls |
 | Accounts | Password manager, autofill, payment, sync, federated sign-in through the browser |
 | Google and advertising | Safe Browsing, Translate, component updates, metrics, variations, on-device AI, Topics, Protected Audience, fenced frames, Attribution Reporting (mostly *already*) |
-| Platform | arm64, X11, GTK, D-Bus, portals, Crashpad (*already*); input methods, until Tinyland offers `text-input-v3` |
+| Platform | arm64 on the desktop (qualify it separately for bctl), X11, GTK, D-Bus, portals, Crashpad (*already*); input methods, until Tinyland offers `text-input-v3` |
 | Interface | Themes, settings pages, bookmarks manager, spellcheck, interface languages other than English |
 
 Consequences outside this repository:
@@ -1554,7 +1599,8 @@ Everything up to O1 runs headless on Threadripper and does not wait for the owne
 | D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1. First page done 2026-12-26 |
 | P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page. Static page process runs 2026-12-26 |
 | P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 |
-| P3 | Desktop: window, browser interface, input, sound and video, downloads, profile. Tested under Tinyland's headless mode | P1 |
+| P3 | Test the desktop window, browser interface, input, sound, video, downloads and profiles through Tinyland. Replay applicable application and extension journeys headlessly on the same executable | P1 |
+| A1 | [Native bctl backend](#native-bctl-backend). Prove opt-in launch, enforcement, rollback and consumer compatibility in Reactor on amd64 and arm64 | Parallel with P1–P3. Gate appliance promotion separately |
 | P4 | Speed and memory on signed-out and recorded journeys, against Hydrogen and Ladybird. A recommendation on whether a compiler is needed, with the measurements | P2, P3 |
 | R1 | Every completion suite passes on one frozen build in its [shipping form](#shipping-form), except what needs O1. An independent security review of the sandbox, the protocol and the shipping collector | P4 |
 | B1 | [Passkeys](#passkeys): Bluetooth, the phone protocol and USB keys, tested without devices as far as possible | R1 |

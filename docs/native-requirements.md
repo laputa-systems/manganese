@@ -1,9 +1,10 @@
 # Native browser requirements, version 4 draft
 
-This draft governs the native build until owner review at O1. Version 3
-and its manifest still govern the appliance. Hydrogen stays in that image.
-The native product serves the Laputa desktop, the unpacked extension suite
-and Shadowdriver's native backend. The [scope decisions](roadmap.md#owner-decisions),
+This draft governs the native build until owner review at O1. The
+version 3 appliance and its 3.1 client manifest still govern the
+production Hydrogen backend. The native product serves Laputa,
+the unpacked extension suite, Shadowdriver and an opt-in
+[bctl backend](roadmap.md#native-bctl-backend). The [scope decisions](roadmap.md#owner-decisions),
 [minimum capabilities](roadmap.md#what-is-kept-and-who-needs-it) and
 [exclusions](roadmap.md#what-is-cut) are part of this draft. A missing
 feature must remain absent or fail as specified. It must never report
@@ -19,11 +20,20 @@ success for an operation it did not perform.
 | F, G, H | Parse and render documents, run scripts, lay out text including CJK and emoji, and expose the retained DOM, CSS, editing and worker APIs. | Pass the [web feature contracts](roadmap.md#web-feature-contracts) including `make qualify-web`, Grab and Onefile. Run the full pinned WPT canary and record compatibility gaps. Preserve the bottom of a 3,000-element chain and the last of 2,000 siblings during capture. Verify shadow roots, forms, isolated worlds and observer delivery. |
 | I, J, M | Software paint and composition, image decoding, canvas, export, screenshots, input and Wayland over shared memory. | Compare page pairs and screenshots, export real PNG and WebP data and exercise focus, text, mouse and clipboard under headless Tinyland. |
 | K, L | Play the listed audio and video formats and MSE. Output through ALSA without plugins. WebRTC is excluded. | Exercise seek, suspend, resume, stream changes and end of playback on recorded media and the signed-out video journeys. Verify sound with the owner at O1. |
-| N, O, Q | Direct DNS and TCP or explicit SOCKS5, TLS verification, HTTP/1.1 and HTTP/2, WebSocket, events and compression. Keep existing wire profiles. | Run transport tests and local fixtures for interception, redirects, cookies, cache, certificates, streaming and cancellation. Apply origin, CORS, CSP, CORP, COOP and COEP decisions before delivery. |
+| N, O, Q | Direct DNS and TCP or explicit SOCKS5 outside bctl, mandatory guest SOCKS5 in bctl, TLS verification, HTTP/1.1 and HTTP/2, WebSocket, events and compression. Keep existing wire profiles. | Run transport tests and local fixtures for interception, redirects, cookies, cache, certificates, streaming and cancellation. Apply origin, CORS, CSP, CORP, COOP and COEP decisions before delivery. |
 | P | Durable native profiles with partitioned storage, cookies, history, session restore, blobs, file transfer, IndexedDB, Cache Storage and Web Locks. | Reopen across headed and headless runs. Test concurrent dashboards, interrupted writes, disk exhaustion, denied file access and worker restarts. No cross-browser profile migration is required. |
 | R | Browser-owned shell, permission prompts, ad blocking, unpacked MV3 and passkeys. | Run installed extension tests including archive downloads, action dispatch and the ChatGPT organizer. Verify extension origins, host grants, revocation, external messages and isolated worlds. Run the sign-in tests below. |
 | S | Drive tabs, frames, scripts, capture, interception and downloads via CDP. | Run the native SDK, crawler, render pool, Grab and installed extension clients. Test their actual method calls, events, errors, target teardown and reconnect behavior. |
 | U | Qualify one immutable build against all [completion suites](roadmap.md#completion). | Record failures as well as passes. A trace identifies required behavior. A successful trace capture alone cannot qualify the product. |
+
+## Native appliance
+
+Adapt the bctl launcher and image to the static browser. Keep one
+executable per architecture with the same desktop and headless code.
+Use the [additional guest gates](roadmap.md#native-bctl-backend)
+for each of amd64 and arm64 before replacing Hydrogen. A passing
+desktop build gives no credit for VM enforcement. Outside the guest,
+the desktop target remains x86-64.
 
 ## Sign-in
 
