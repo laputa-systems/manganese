@@ -4,11 +4,59 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **[Native engine](#campaign-native-engine), 2026-12-28.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The original drop-in campaign remains paused.
+- **Handoff, 2026-12-29.** Paused at the owner's request.
+  Resume **A1 and P1 at persistent cookies**. Work only on Threadripper.
+  Run builds and qualification inside `agent-admit` and `cpu-slot`.
+  The last paired baseline is [Manganese `2a65c175`](https://github.com/laputa-systems/manganese/commit/2a65c1750e127b0c49139a3545e631fb6fb35fee)
+  with [Vanadium `3d90456e`](https://github.com/laputa-systems/vanadium/commit/3d90456efb029a6797590586ec12d0733c253003).
+  Crabc and musl passed 99 journeys in each mode, both crawler
+  variants and the installed extension checks. Keep the 19/23 managed
+  SDK result and the wider web canary discrepancies open.
+
+  1. Start with [HTTP attachments](https://github.com/laputa-systems/manganese/commit/ce20f0e8d92922b50e21b132bd4af0b7439fc831)
+     on `native/engine-http-download` and
+     [Reactor `openat2`](https://github.com/joshuarli/bctl/commit/73ef2ad8d80e14476d9b4e45975e6f8c2f598758)
+     on `native/reactor-openat2`. Both branches are separate from
+     the pinned packages. The browser branch passed its focused
+     download checks with Crabc and musl, headless and on Tinyland.
+     Its full product replay and second build remain open.
+     For the VM candidate, combine the kernel branch with bctl's
+     integration branch in a worktree. Build the committed kernel
+     and matching modules. Set the candidate browser digest only in
+     that worktree and [build the image](https://github.com/joshuarli/bctl/blob/a7e66058270b903332f0043598937ea676a515a5/docs/nanos-appliance.md#opt-in-manganese-image-on-x86-64-linux).
+     Use [bctl's profile proof](https://github.com/joshuarli/bctl/blob/a7e66058270b903332f0043598937ea676a515a5/tests/qualification/README.md)
+     on `integrate/manganese-native`. Run `attach` and `modes` first
+     against Hydrogen and then with `--manganese`. Use a short home
+     under `$HOME/.s`, an isolated loopback namespace and a local
+     resolver for `*.localhost`. The pinned image stops at the HTTP
+     download. An earlier development build with the new kernel
+     delivered the exact file and retained local storage after restart.
+     `document.cookie` stayed empty as expected. The server did
+     not receive the HttpOnly cookie on `/check`. Hydrogen passed
+     all three boots.
+  2. [Session](../crates/manganese/src/network/session.rs) always
+     opens an in-memory jar. Wire durable cookies to the exclusive
+     [profile](../crates/manganese/src/storage.rs) for explicit
+     `--user-data-dir`. Keep ephemeral sessions separate. Reuse
+     canonical cookie rules across HTTP, script and debugger writes.
+     The existing [staged jar](../crates/cookies/src/staged.rs) and
+     [canonical row](../crates/debugger-cookies/src/row.rs) are
+     starting points. Check partitions, expiry, deletion, session
+     cookies, failed commits and interrupted restarts. Preserve the
+     exact file and cookie assertions in bctl.
+  3. Before moving either package pin, replay the paired release,
+     [desktop and headless checks](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
+     and three VM generations with the same Crabc executable.
+     Recheck relay policy, teardown and rollback with distinct
+     disks. Leave Hydrogen the default. Arm64, deployment and
+     signed-in testing remain open. Return to the
+     [native sequence](#sequence-1) for the remaining gates through B1.
+
+- **[Native engine](#campaign-native-engine), 2026-12-29.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The original drop-in campaign remains paused.
 
 - **[Native bctl backend](#native-bctl-backend), 2026-12-29.**
   The owner reopened NE1 for an opt-in appliance. Keep Hydrogen
-  as the default and oracle. Work in parallel with desktop qualification.
+  as the default and oracle during desktop qualification.
   The [Linux input audit](../oracle/harness/engine-closure/hydrogen.md)
   covers 96 GN entries and 301 patch records. The experimental
   [appliance browser](../oracle/harness/engine-page/README.md#appliance-networking)
@@ -17,14 +65,19 @@ This is the single plan for this repository: all current and future work, and th
   passed through both components and the real SDK across a restart
   in both modes on Linux. The [portable donor rebuild](../oracle/harness/engine-page/README.md#portable-donor-inputs)
   removed the AVX-512 startup fault. Both versions ran in Reactor.
-  The [opt-in image and launcher](https://github.com/joshuarli/bctl/commit/315253bf93a500b5e48068f3f772312187a56ae0)
-  keep the Hydrogen disk separate. The browser matches Laputa's
-  desktop package byte for byte. It printed its version in Reactor.
-  The earlier Crabc guest started the browser, which stopped before
-  CDP. Reactor `dafaf628` reports only the root cgroup.
-  Provide a real bounded session, delegated renderer pool and
-  per-page limits in Reactor before repeating the VM restart test.
-  Do not bypass the browser's startup check.
+  [bctl's opt-in image](https://github.com/joshuarli/bctl/commit/2ef0ffc52af3249904fe5e034ca157abb7146b9b)
+  and [Laputa's desktop](https://github.com/laputa-systems/laputa/commit/b9cc765132d1d780e4791c208af405ebd708c155)
+  still share the `fd3b5871` Crabc executable from Manganese
+  `4b9bc66a`. They use separate native profiles from Hydrogen.
+  Reactor now enforces [memory domains](https://github.com/joshuarli/bctl/blob/a7e66058270b903332f0043598937ea676a515a5/docs/kernel/memory-domains.md).
+  The guest supervisor sets the session limit to 384 MiB and
+  the renderer pool to 256 MiB with no swap. The browser creates
+  64 MiB page leaves. Two packaged headless boots reused the
+  native disk and stopped cleanly. The SDK attached, detached
+  and reconnected in a live VM. Keep the four existing Reactor
+  `g0` failures visible. The native Linux failures are `userns`
+  and `syscall_edges`. The ordinary guest kernel fails
+  `exec_partial_map` at one and two CPUs.
 
 - **[Appliance 3.1](../oracle/launch/contract/shadowdriver/README.md), 2026-12-27.**
   The owner approved switching clause 7.5 after matching manifest 3.
