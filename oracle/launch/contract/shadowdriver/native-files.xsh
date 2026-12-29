@@ -6,12 +6,13 @@ type StartParams = {guid: Str, suggestedFilename: Str}
 type ProgressParams = {guid: Str, state: Str}
 type Event = {method: Str, params: Any}
 
-pure download(event: Event) -> Result[Download] {
+pure download(event: Event) -> Result[Download?] {
   match event.method {
     "Browser.downloadWillBegin" => {
       let start = event.params.require(StartParams)?
       fail "unexpected filename" unless start.suggestedFilename == "client-download.txt"
-      {guid: start.guid, step: .Start}
+      let step: Step = .Start
+      {guid: start.guid, step}
     }
     "Browser.downloadProgress" => {
       let progress = event.params.require(ProgressParams)?
@@ -22,7 +23,7 @@ pure download(event: Event) -> Result[Download] {
       }
       {guid: progress.guid, step}
     }
-    else => { fail f"unexpected SDK event {event.method}" }
+    else => null
   }
 }
 
@@ -61,6 +62,7 @@ proc receive(client: ProcessHandle) -> Result[Str] {
     let events = driver.request(client, "events", null)?.require(List[Event])?
     for event in events {
       let update = download(event)?
+      continue when update == null
       fail "unmatched download" if update.guid == "" or (guid != "" and update.guid != guid)
       guid = update.guid
       match update.step {
