@@ -141,6 +141,10 @@ if [ "$variant" != requests ]; then
     sha256sum "$source" "$navigation" "$services" "$patches/record.patch" "$patches/services.patch" "$patches/queue.patch" "$patches/decommit.patch"
 fi
 if [ "$variant" = static ]; then
+    # The direct host was built for Threadripper. The VM and other desktops need the donor's portable baseline.
+    mkdir -p "$root/Build/release"
+    jaq -e 'map(.command |= (split(" -march=native ") | join(" -march=x86-64-v2 ")))' \
+        Build/release/compile_commands.json >"$root/Build/release/compile_commands.json"
     mkdir -p "$root/$bindings/web_locks"
     for file in lock_table.rs lock_manager.rs; do
         cp "$bindings/web_locks/$file" "$root/$bindings/web_locks/$file"

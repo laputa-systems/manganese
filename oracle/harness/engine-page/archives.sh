@@ -12,7 +12,7 @@ ports="$stage/vcpkg/ports/x64-linux"
 
 export CC_x86_64_unknown_linux_musl=/usr/bin/clang CXX_x86_64_unknown_linux_musl=/usr/bin/clang++
 export AR_x86_64_unknown_linux_musl=/usr/bin/llvm-ar
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-Dwarnings --force-warn=deprecated -Csymbol-mangling-version=v0 -Ctarget-cpu=native -Cforce-frame-pointers=yes"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-Dwarnings --force-warn=deprecated -Csymbol-mangling-version=v0 -Ctarget-cpu=x86-64-v2 -Cforce-frame-pointers=yes"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/usr/bin/clang
 export LADYBIRD_LINKS_AK=1 LADYBIRD_PYTHON="$python/python3.13" LADYBIRD_STATIC_FLY_STRINGS="$build/AK/Utf16StaticFlyStrings.rs"
 export LLVM_LIBC_INCLUDE_DIR="$deps/include/llvm-libc"
@@ -53,21 +53,6 @@ jaq -ne -f "$patches/interpreter.jaq" "$stage/artifacts" >/dev/null || {
 }
 sh "$patches/css-headers.sh" "$stage" "$python"
 TMPDIR="$stage" sh "$probe/build.sh" "$PWD" --static-page
-jaq -er --arg root "$PWD" --arg ports "$ports" --rawfile css "$stage/css-objects" -f "$patches/objects.jaq" \
-    "$build/compile_commands.json" >"$stage/units"
-units=$(wc -l <"$stage/units")
-test "$units" -eq 289 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
-awk 'FNR == NR { selected[$1] = 1; next }
-    !($1 in selected) { print "missing CSS object", $1; lost++ }
-    END { if (lost) exit 1 }' "$stage/units" "$stage/css-objects" >&2
-while IFS="$(printf '\t')" read -r object source flags; do
-    mkdir -p "$stage/objects/${object%/*}"
-    target="$stage/objects/$object"
-    printf '%s\n' "$flags" -ffunction-sections -fdata-sections -c "$source" -o "$target" >"$target.rsp"
-    printf '@%s\000' "$target.rsp"
-done <"$stage/units" >"$stage/commands"
-xargs -0 -n 1 -P "$CPU_SLOT_COUNT" /usr/bin/clang++ <"$stage/commands"
-
 triple=x86_64-unknown-linux-musl
 "$PWD/Build/ninja/usr/lib/ninja-build/bin/ninja" -C "$build" -t inputs LibWeb compositorservice \
     "cargo/build/$triple/release/libcompositor_core.a" >"$stage/inputs"
@@ -79,6 +64,34 @@ if [ "$cpp_count" -ne 961 ] || [ "$archive_count" -ne 14 ]; then
     echo 'unexpected static page link inputs' >&2
     exit 1
 fi
+while IFS= read -r object; do
+    case "$object" in
+        Tests/*|Libraries/LibTest/*) echo "test in page link: $object" >&2; exit 1 ;;
+        */LibGfx.dir/ImageFormats/JPEGWriter.cpp.o) continue ;;
+        */LibRequests/*/Request.cpp.o) ;;
+        */LibRequests/*|*/RequestServer/*) continue ;;
+        */LibCamera/*|*/WebRTCClient/*|*/MediaCapture/CameraVideoSource.cpp.o) continue ;;
+        */Compositor/CompositorWebContentClientEndpoint.cpp.o|*/Compositor/RenderClockClientEndpoint.cpp.o|*/Compositor/RenderClockServerEndpoint.cpp.o) continue ;;
+        */Page/InputTraceCodecs.cpp.o|*/MediaCapture/MediaStream.cpp.o) continue ;;
+        */SkiaVulkanMemoryAllocator.cpp.o|*/VulkanContext.cpp.o|*/VulkanImage.cpp.o|*/ImportedYCbCrVulkanImage.cpp.o|*/GlobalFontConfig.cpp.o) continue ;;
+    esac
+    printf '%s\n' "$object"
+done <"$stage/cpp" >"$stage/page-objects"
+jaq -er --arg root "$PWD" --arg ports "$ports" --rawfile page "$stage/page-objects" -f "$patches/objects.jaq" \
+    "$build/compile_commands.json" >"$stage/units"
+units=$(wc -l <"$stage/units")
+test "$units" -eq 951 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+awk 'FNR == NR { selected[$1] = 1; next }
+    !($1 in selected) { print "missing page or CSS object", $1; lost++ }
+    END { if (lost) exit 1 }' "$stage/units" "$stage/css-objects" "$stage/page-objects" >&2
+while IFS="$(printf '\t')" read -r object source flags; do
+    mkdir -p "$stage/objects/${object%/*}"
+    target="$stage/objects/$object"
+    printf '%s\n' "$flags" -ffunction-sections -fdata-sections -c "$source" -o "$target" >"$target.rsp"
+    printf '@%s\000' "$target.rsp"
+done <"$stage/units" >"$stage/commands"
+xargs -0 -n 1 -P "$CPU_SLOT_COUNT" /usr/bin/clang++ <"$stage/commands"
+
 input() {
     test -f "$1" || { echo "missing $1" >&2; exit 1; }
     printf '%s\n' "$1"
@@ -97,22 +110,8 @@ test "$test_count" -eq 23 || { echo 'unexpected LibGC test inputs' >&2; exit 1; 
     input "$stage/libweb-static/libweb-probe.a"
     printf '%s\n' --start-lib
     while IFS= read -r object; do
-        case "$object" in
-            Tests/*|Libraries/LibTest/*) echo "test in page link: $object" >&2; exit 1 ;;
-            */LibGfx.dir/ImageFormats/JPEGWriter.cpp.o) continue ;;
-            */LibRequests/*/Request.cpp.o) ;;
-            */LibRequests/*|*/RequestServer/*) continue ;;
-            */LibCamera/*|*/WebRTCClient/*|*/MediaCapture/CameraVideoSource.cpp.o) continue ;;
-            */Compositor/CompositorWebContentClientEndpoint.cpp.o|*/Compositor/RenderClockClientEndpoint.cpp.o|*/Compositor/RenderClockServerEndpoint.cpp.o) continue ;;
-            */Page/InputTraceCodecs.cpp.o|*/MediaCapture/MediaStream.cpp.o) continue ;;
-            */SkiaVulkanMemoryAllocator.cpp.o|*/VulkanContext.cpp.o|*/VulkanImage.cpp.o|*/ImportedYCbCrVulkanImage.cpp.o|*/GlobalFontConfig.cpp.o) continue ;;
-        esac
-        if [ -f "$stage/objects/$object" ]; then
-            input "$stage/objects/$object"
-        else
-            input "$build/$object"
-        fi
-    done <"$stage/cpp"
+        input "$stage/objects/$object"
+    done <"$stage/page-objects"
     printf '%s\n' --end-lib
     while IFS= read -r archive; do
         input "$out/static-cargo/$triple/release/${archive##*/}"

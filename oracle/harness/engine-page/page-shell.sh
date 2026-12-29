@@ -13,7 +13,7 @@ while IFS= read -r flag; do
 done <"$dir/js-flags"
 rustc=$(rustup which rustc)
 set -- --edition=2024 --target=x86_64-unknown-linux-musl \
-    -C panic=abort -C opt-level=2 -C force-frame-pointers=yes -C target-cpu=native -Csymbol-mangling-version=v0 \
+    -C panic=abort -C opt-level=2 -C force-frame-pointers=yes -C target-cpu=x86-64-v2 -Csymbol-mangling-version=v0 \
     -C target-feature=+crt-static -C "link-arg=$dir/test/standalone-random.o" "$@"
 if [ "$runtime" != musl ]; then
     sh oracle/harness/engine-page/crabc_linux.sh "$dir" "$runtime" interpreter "$rustc" "$@"

@@ -709,9 +709,8 @@ in scratch. The pinned vcpkg manifest supplies eight direct packages
 and 22 ports in all.
 Build Skia with FreeType, HarfBuzz and ICU. Omit Vulkan and Fontconfig.
 Keep the donor's generated C++ headers and style sheets. [The archive
-build](archives.sh) regenerates the Rust bindings and recompiles the
-software compositor, the affected page and heap files and the font
-bridge in a private overlay. Its 14 Rust archives come from one feature graph
+build](archives.sh) regenerates the Rust bindings. It compiles every
+retained donor C++ file in a private overlay. Its 14 Rust archives come from one feature graph
 on Manganese's pinned nightly. Compiling them separately gave duplicate
 definitions. Mixing the donor's original toolchain with the browser's
 also duplicated the Rust exception personality. Keep duplicate-symbol
@@ -734,6 +733,26 @@ removal and all 243 afterward. Content
 fingerprinting alone rebuilt 12, including LibWeb and its bindings.
 Each C++ input uses its own response file. Compile at most one
 file per reserved CPU.
+
+#### Portable donor inputs
+
+Threadripper's test-web commands include `-march=native`. Reusing their
+object files made the static browser execute an AVX-512 instruction
+during LibGC startup on a narrower virtual CPU. Both C libraries stopped
+with SIGILL before `--version` ran. The static overlay now applies
+Ladybird's x86-64-v2 target to the command database, including facade
+inputs. The Rust donor archives and the shell use that target too.
+[Select](objects.jaq) exactly 928 page and 23 collector test units
+from the pin. Require a compile command per retained unit and check the
+test count separately. Never fall back to native objects from test-web.
+Other archives and the host still require their own portability checks.
+
+Use the [full browser replay](#full-browser-on-crabc) on Threadripper.
+The opt-in bctl image must run `--version` on the actual virtual CPU,
+then check browser startup separately. Both portable executables
+reported the expected version on Reactor. The full guest did not
+reach CDP. The kernel reports `0::/` and the browser requires
+a bounded session with a private renderer subtree.
 
 [The host link](browser_linux.sh) overlays the normal Cargo inputs and
 [scripts/native](../../../scripts/native). It replaces the page role
@@ -2196,7 +2215,11 @@ Reactor tree `dafaf628` booted the preceding `14c384d3` candidate,
 then the browser exited with SIGILL. Even `--version` stopped on both
 runtimes at an AVX-512 store in the LibGC descriptor constructor.
 The static build had reused C++ objects built for Threadripper.
-Exercise portable inputs in the guest before advancing either pin.
+With the [portable inputs](#portable-donor-inputs) both runtimes printed
+the version in Reactor. The Crabc image booted its guest service,
+then the browser rejected the root-only memory policy before CDP.
+The guest needs real session and renderer limits. Keep Hydrogen
+as the appliance default until both architectures qualify.
 
 ### Live objects in the main world
 
@@ -3095,12 +3118,23 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 167,455,256 byte static PIE,
-SHA-256 `517a13deff27246ca490902021be544ab4be4528feca18e4b80c1e8ccb4c256c`.
+On 2026-12-29 the browser linked a 162,993,824 byte static PIE,
+SHA-256 `4531e3489b6b5ede1dc2cd3e12027f4a7bd6e8f34047a7f989a92cdcc6fc8125`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/be36ed9177287e9d242a1db884122e885c46449d/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-Reproducible release bytes remain open.
+The Crabc build was 163,423,832 bytes, SHA-256
+`2dd7bdb96909a46d90fa3caabbae6f3c297056008c1b1e997052a1e847cc5101`.
+Both report `ef23726eae07`, the base host revision used for the
+[portable donor rebuild](#portable-donor-inputs). To reproduce that exact
+label, use a disposable worktree at `ef23726eae07`. Copy `archives.sh`,
+`objects.jaq`, `page-shell.sh` and `replay.sh` from this revision
+into that worktree before the static replay. Both links read HEAD.
+The two page-linked shells passed all 93,004 admitted cases apiece
+with the [page environment](../engine-js/README.md#crabc-on-x86-64).
+That grade excludes browser integration. A second static replay with a
+fresh overlay matched both browser files byte for byte. That check
+reused the same donor checkout, tools and Rust artifact cache.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
@@ -3114,10 +3148,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 105,288 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,695,680 bytes charged and the whole trial at
-  163,536,896. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 120,840,192 renderer bytes.
+  page used 105,088 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,753,024 bytes charged and the whole trial at
+  163,401,728. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 122,511,360 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3136,7 +3170,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,464 KiB under
+  page or network worker. Network virtual size was 131,472 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3162,27 +3196,27 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,152,998 bytes
-of text across 20 Ladybird components. Six additional facade objects
-contributed 209,252 bytes. Some of the largest inputs follow.
+Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,400 bytes
+of text across 19 Ladybird components. Six additional facade objects
+contributed 205,754 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,335,048 |
+| LibWeb bindings archive including bundled Rust | 178 | 40,438,462 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 363 | 3,318,666 |
+| LibWeb C++ | 360 | 2,993,411 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
 | FreeType | 29 | 551,034 |
-| LibFetch C++ | 52 | 539,604 |
+| LibFetch C++ | 52 | 474,712 |
 | GNU C++ library | 88 | 402,401 |
-| AK C++ | 39 | 400,376 |
-| LibWebCommon C++ | 75 | 373,183 |
-| LibUnicode C++ | 29 | 350,916 |
-| Compositor C++ | 12 | 180,857 |
-| LibCore C++ | 31 | 239,170 |
-| LibGC C++ | 15 | 133,284 |
+| AK C++ | 38 | 287,420 |
+| LibWebCommon C++ | 58 | 114,754 |
+| LibUnicode C++ | 29 | 302,837 |
+| Compositor C++ | 12 | 165,469 |
+| LibCore C++ | 27 | 113,004 |
+| LibGC C++ | 15 | 119,517 |
 
 The map also contains 27,687,488 bytes of ICU data outside the text
 totals. At `d51e0380` the disabled Wasm JIT still contributed 395,533

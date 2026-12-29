@@ -1,32 +1,21 @@
 ($root + "/Build/release") as $build |
-($css | split("\n") | map(select(length>0) | {key: ., value: true}) | from_entries) as $affected |
+($page | split("\n") | map(select(length>0) | {key: ., value: true}) | from_entries) as $objects |
 .[] | select(.directory==$build) |
 .output as $output |
 ($output | ltrimstr($build + "/")) as $rel |
-select($affected[$rel] or
+select($objects[$rel] or
        ($rel | startswith("Tests/LibGC/CMakeFiles/TestLibGC.dir/")) or
        ($rel | startswith("Tests/LibGC/CMakeFiles/libgc_api_test_init.dir/")) or
        ($rel | startswith("Libraries/LibTest/CMakeFiles/LibTest.dir/")) or
-       ($rel | startswith("Libraries/LibTest/CMakeFiles/LibTestMain.dir/")) or
-       ($rel | test("^Libraries/LibWeb/CMakeFiles/LibWeb[.]dir/(WebRTC/HelperConnection|Loader/ResourceLoader|WebSockets/WebSocket|Fetch/Fetching/AgentFetching|Page/Page|Internals/Internals|MediaCapture/MediaDevices|WebRTC/IncomingAudioThread|Bindings/MainThreadVM|CSS/FontLoading|CSS/Parser/RustSyntaxParsing|Fetch/Fetching/ClientContextSnapshots|HTML/Scripting/ScriptCompilation|HTML/LocalNavigable|HTML/EventLoop/EventLoop|Platform/ThreadPoolWork)[.]cpp[.]o$")) or
-       ($rel | test("^Libraries/LibWeb/CMakeFiles/LibWeb[.]dir/(Compositor/(CompositorConnection|CompositorHost|RenderClock)|HTML/HTMLCanvasElement)[.]cpp[.]o$")) or
-       $rel=="Libraries/LibCompositing/CMakeFiles/LibCompositing.dir/__/__/Services/Compositor/CompositorWebContentServerEndpoint.cpp.o" or
-       $rel=="Libraries/LibURL/CMakeFiles/LibURL.dir/PublicSuffixData.cpp.o" or
-       $rel=="Libraries/LibRequests/CMakeFiles/LibRequests.dir/Request.cpp.o" or
-       $rel=="Libraries/LibGfx/CMakeFiles/LibGfx.dir/Font/Typeface.cpp.o" or
-       $rel=="AK/CMakeFiles/AK.dir/Assertions.cpp.o" or
-       $rel=="AK/CMakeFiles/AK.dir/Random.cpp.o" or
-       $rel=="Libraries/LibCore/CMakeFiles/LibCore.dir/EventLoopImplementationUnix.cpp.o" or
-       $rel=="Libraries/LibCore/CMakeFiles/LibCore.dir/MimeData.cpp.o" or
-       $rel=="Libraries/LibGC/CMakeFiles/LibGC.dir/Heap.cpp.o" or
-       $rel=="Libraries/LibGC/CMakeFiles/LibGC.dir/HeapBlock.cpp.o" or
-       (($rel | startswith("Services/Compositor/CMakeFiles/compositorservice.dir/")) and
-          ($rel | test("/(SkiaVulkanMemoryAllocator|main)[.]cpp[.]o$") | not))) |
-.file as $file | select($file | startswith($root + "/")) |
-.command | select(test("^[a-zA-Z0-9_.,/:+= -]+$")) |
-split(" -o ") | select(length == 2 and .[1] == ($rel + " -c " + $file)) |
-.[0] | split(" ") | select(.[0] == "/usr/bin/clang++") |
+       ($rel | startswith("Libraries/LibTest/CMakeFiles/LibTestMain.dir/"))) |
+.file as $file | select($file | startswith($root + "/") and test("^[a-zA-Z0-9_./+-]+$")) |
+.command | split(" -o ") | select(length == 2 and .[1] == ($rel + " -c " + $file)) |
+.[0] | split(" ") | select(.[0] == "/usr/bin/clang++" and index("-march=x86-64-v2") != null) |
+select(all(.[];
+    test("^[a-zA-Z0-9_.,/:+=-]+$") or
+    . == "-DLADYBIRD_BUNDLED_LIBAVCODEC=\\\"libavcodec-ladybird.so.63\\\"" or
+    . == "-DLADYBIRD_BUNDLED_LIBSWRESAMPLE=\\\"libswresample-ladybird.so.7\\\"")) |
 .[1:] - ["-DUSE_VULKAN=1", "-DSK_VULKAN", "-DUSE_FONTCONFIG=1", "-DSK_FONTMGR_FONTCONFIG_AVAILABLE",
     "-DSK_FONTMGR_FCI_AVAILABLE", "-DAK_HAS_CPPTRACE=1", "-DLIBGC_HAS_CPPTRACE=1"] |
 map(if .==($build+"-deps/x64-linux-dynamic/include/skia") then $ports+"/include/skia" else . end) |
-([$rel, $file, (join(" "))]|@tsv)
+([$rel, $file, (join(" "))]|join("\t"))
