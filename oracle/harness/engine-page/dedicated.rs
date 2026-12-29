@@ -40,7 +40,7 @@ unsafe extern "C" {
     unsafe fn lb_external_message(serial: u32, tab: u32, url: Span, json: Span) -> bool;
     unsafe fn lb_extension_request(serial: u32, tab: u32, text: Span, kind: c_int) -> bool;
     unsafe fn lb_extension_result(serial: u32, json: Span) -> bool;
-    unsafe fn lb_take_extension(slot: *mut u8, serial: *mut u32, tab: *mut u32, kind: *mut u8, buffer: *mut u8) -> usize;
+    unsafe fn lb_take_extension(slot: *mut u8, serial: *mut u32, tab: *mut u32, kind: *mut u8, buffer: *mut u8, capacity: usize) -> usize;
     unsafe fn lb_clear_extension();
     unsafe fn lb_take_service_state() -> c_int;
     unsafe fn lb_service_message(channel: NonNull<c_void>, data: Span, receive: Receive) -> bool;
@@ -283,10 +283,11 @@ pub(super) fn extension_kind(payload: &ExtensionPayload) -> c_int {
 }
 
 pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure> {
-    let mut data = [0; MAX_WORKER_MESSAGE];
+    let mut data = [0; web_protocol::MAX_EXTENSION_FUNCTION];
     let (mut slot, mut serial, mut tab, mut kind) = (0, 0, 0, 0);
-    // SAFETY: the bridge writes at most 4096 bytes and borrows the disjoint slots only for this call.
-    let size = unsafe { lb_take_extension(&mut slot, &mut serial, &mut tab, &mut kind, data.as_mut_ptr()) };
+    // SAFETY: the bridge borrows disjoint outputs, including the sized buffer, only for this call.
+    let size = unsafe { lb_take_extension(&mut slot, &mut serial, &mut tab, &mut kind, data.as_mut_ptr(), data.len()) };
+    if size > data.len() { return Err(Failure::Internal); }
     let Some(serial) = NonZeroU32::new(serial) else { return Ok(None) };
     let slot = if slot == 0 { None } else { Some(web_protocol::WorldSlot::new(slot).map_err(|_| Failure::Internal)?) };
     let text = std::str::from_utf8(data.get(..size).ok_or(Failure::Internal)?).map_err(|_| Failure::Internal)?;

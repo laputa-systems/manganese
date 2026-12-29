@@ -76,11 +76,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,041,304 byte file with embedded fonts. All 92 browser journeys,
+  162,981,512 byte file with embedded fonts. All 92 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 122,810,368 charged
-  bytes and at 122,642,432 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 122,552,320 charged
+  bytes and at 121,868,288 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -178,8 +178,11 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 92 journeys in each mode with the same 163,471,184-byte
-  Crabc executable. The musl control matched. Require both modes for
+  passed all 92 journeys in each mode with the same 163,411,648-byte
+  Crabc executable. The musl control matched. The separate SDK
+  run passed 19/23 on musl and 18/23 on Crabc. The Crabc interval
+  case recovered in a repeat of all 15 capture tests. Investigate
+  the missing layout shift under load. Require both modes for
   applicable application and extension changes, starting with Tinyland.
   The two modes matched 12 TodoMVC frames. The installed extension
   suite passed right-click, Organizer, settings and Onefile page
@@ -189,8 +192,11 @@ This is the single plan for this repository: all current and future work, and th
   setting. Its
   [Hacker News archive](../oracle/harness/engine-page/README.md#saving-a-hacker-news-thread)
   followed a comment to the parent story, retrieved the sibling and
-  saved a complete HTML file using fixture replies. Clipboard writes,
-  notifications and cookies remain withheld. The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/a74be3e485e2ecbcfc2c0b6b67c74f045151dcd2/docs/TINYLAND.md#opt-in-crabc-browser)
+  saved a complete HTML file using fixture replies. The
+  [transcript check](../oracle/harness/engine-page/README.md#reading-a-video-transcript)
+  requires exact Markdown and SRT from the installed worker on a
+  declared HTTPS host. It also checks refusal on an unrelated tab.
+  Clipboard writes, notifications and cookies remain withheld. The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/a74be3e485e2ecbcfc2c0b6b67c74f045151dcd2/docs/TINYLAND.md#opt-in-crabc-browser)
   packaged the portable 163,423,832-byte Crabc build from `812b131a`
   beside Ghostty. Two QEMU boots drove a form and verified the receipt
   after a browser restart. The separate profile omits Chromium.

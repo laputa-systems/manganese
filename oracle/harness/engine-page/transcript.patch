@@ -1,0 +1,63 @@
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -312,4 +312,5 @@
+ pub struct ExtensionInfo {
+     pub pages: Vec<String>,
++    pub script_origins: Vec<url_parser::Origin>,
+     pub observer: Option<Box<dyn TabObserver>>,
+     pub enabled: bool,
+@@ -553,8 +554,9 @@
+
+     pub(crate) fn script_target(&self, extension: &str, tab: std::num::NonZeroU32) -> Option<&Target> {
+-        if !self.extensions.iter().any(|info| info.enabled && info.id == extension) { return None; }
++        let info = self.enabled_package(extension)?;
+         self.targets.iter().find(|page| {
+-            page.extension_tab().ok().flatten() == Some(tab) && page.active_grants.contains(extension)
+-                && web_origin(&page.url).is_some()
++            page.extension_tab().ok().flatten() == Some(tab) && web_origin(&page.url).is_some_and(|origin| {
++                page.active_grants.contains(extension) || info.script_origins.contains(&origin)
++            })
+         })
+     }
+@@ -940,5 +942,5 @@
+     fn with_actions() -> Registry {
+         launch().with_extensions(["orders", "notes"].map(|id| ExtensionInfo {
+-            pages: vec![format!("chrome-extension://{id}/popup.html")],
++            pages: vec![format!("chrome-extension://{id}/popup.html")], script_origins: Vec::new(),
+             observer: None, action_title: None,
+             id: id.into(), name: id.into(), path: format!("/{id}").into(), version: "1".into(), enabled: true,
+@@ -1002,4 +1004,25 @@
+     }
+
++    #[test]
++    fn manifest_scripts_follow_the_committed_origin_without_granting_tab_access() {
++        let mut registry = with_actions();
++        let origin = web_origin("https://a.test/").unwrap();
++        registry.extensions[0].script_origins.push(origin.clone());
++        let page = registry.create("https://a.test/start");
++        let number = page.extension_tab().unwrap().unwrap();
++        assert_eq!(registry.script_target("orders", number).unwrap().id, page.id);
++        assert!(registry.script_target("notes", number).is_none());
++        assert!(!registry.granted_origin("orders", &origin));
++        assert!(!registry.lookup_tab("orders", number).unwrap().contains(r#""url""#));
++        for url in ["http://a.test/", "https://sub.a.test/", "https://a.test:444/", "about:blank"] {
++            registry.commit_navigation(&page.id, &page.closed(), NavigationKind::New, url, url, None).unwrap();
++            assert!(registry.script_target("orders", number).is_none(), "{url}");
++        }
++        registry.commit_navigation(&page.id, &page.closed(), NavigationKind::New, "https://a.test/back", "", None).unwrap();
++        assert!(registry.script_target("orders", number).is_some());
++        registry.extensions[0].enabled = false;
++        assert!(registry.script_target("orders", number).is_none());
++    }
++
+     #[test]
+     fn active_tab_grant_is_private_and_revoked_on_cross_origin_replacement() {
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -691,5 +691,5 @@
+     }
+
+-    /// Resolve the activeTab grant to the live target that received it.
++    /// Check activeTab or a manifest script grant against the live target.
+     /// The browser host checks the calling package's scripting permission.
+     pub fn script_target(&self, extension: &str, tab: std::num::NonZeroU32) -> Option<String> {

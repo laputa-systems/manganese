@@ -513,9 +513,15 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let pages: Vec<_> = options_page.iter().chain(&popup).map(String::as_str).collect();
         if !mv3 || (groups.is_empty() && pages.is_empty() && external.is_empty()) { return Err(invalid()); }
         if (!external.is_empty() || web_request) && background.is_none() { return Err(invalid()); }
-        if (web_request || modify_headers) == request_hosts.is_empty() || modify_headers != ruleset.is_some() {
+        let script_origins: Vec<_> = request_hosts.iter()
+            .filter(|url| scripting && url.scheme() == "https")
+            .map(Url::origin).collect();
+        if web_request || modify_headers {
+            if request_hosts.is_empty() { return Err(invalid()); }
+        } else if script_origins.len() != request_hosts.len() {
             return Err(invalid());
         }
+        if modify_headers != ruleset.is_some() { return Err(invalid()); }
         let rule = ruleset.map(|path| HeaderRule::read(&dir, &path, &request_hosts)).transpose()?;
         if !web_request { request_hosts.clear(); }
         if storage && (pages.is_empty() || !groups.is_empty()) { return Err(invalid()); }
@@ -590,6 +596,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             None
         };
         inventory.push(ExtensionInfo {
+            script_origins,
             pages: package.iter().flat_map(|package| package.pages.keys().cloned()).collect(),
             observer: route.clone().map(|route| Box::new(route) as Box<dyn devtools_endpoint::registry::TabObserver>),
             action_title,
@@ -663,6 +670,33 @@ mod tests {
         for value in ["*://example.com/*", "http://*/*", "http://a:80/*", "http://a/path/*", "file://a/*", "http://127.1/*"] {
             assert!(pattern(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn script_hosts_are_independent_of_request_observation() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("script-origins-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("popup.html"), "open").unwrap();
+        fs::write(root.join("worker.js"), "export {};").unwrap();
+        let read = |permission, scheme| {
+            let manifest = format!(r#"{{"manifest_version":3,"name":"Orders","version":"1",
+                "action":{{"default_popup":"popup.html"}},
+                "background":{{"service_worker":"worker.js","type":"module"}},
+                "permissions":["{permission}"],"host_permissions":["{scheme}://a.test/*"]}}"#);
+            fs::write(root.join("manifest.json"), manifest).unwrap();
+            read_extensions(std::iter::once(root.as_path()), true)
+        };
+        let scripts = read("scripting", "https").unwrap();
+        assert_eq!(scripts.inventory[0].script_origins, [Url::parse("https://a.test/").unwrap().origin()]);
+        assert!(scripts.scripts[0].request_hosts.is_empty());
+        let observer = read("webRequest", "https").unwrap();
+        assert!(observer.inventory[0].script_origins.is_empty());
+        assert_eq!(observer.scripts[0].request_hosts.len(), 1);
+        assert!(read("scripting", "http").is_err());
+        assert!(read("activeTab", "https").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

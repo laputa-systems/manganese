@@ -1613,18 +1613,26 @@ The input includes an unrelated tab ID inside the application data.
 ### Worker scripting
 
 A worker with the `scripting` permission can ask to execute one
-file or one serialized function in a top frame. For every call
-the browser checks that the package is enabled and holds an
-`activeTab` grant for this target. A cross-origin replacement
-revokes that grant. File names resolve only against the package
-snapshot. The browser reuses a private world for that extension
+file or one serialized function in a top frame. The package must be
+enabled. On each call the browser requires either an `activeTab` grant
+for that tab or a matching HTTPS origin in the package's immutable
+`host_permissions`. A cross-origin replacement revokes the first grant
+and triggers a fresh match for the second. The manifest grant checks
+the exact host and effective port. It grants neither access to tab
+metadata nor permission to observe requests or read images.
+
+The worker can send 8,192 UTF-8 bytes of serialized function and
+arguments. The queue still holds 16 entries. File names and ordinary
+messages keep their 4,096-byte cap. File names resolve only against
+the package snapshot. The browser reuses a private world for that extension
 in the target document, including a world set up at document
 start. It returns the result by value. A top-frame file can also run in
 the main world with no extension capabilities. An all-frames
 file in an isolated world is accepted only on a page without
 child frames. A child makes the whole request fail before the
-first script runs. Multiple files, injections in child frames
-and Promise results remain open.
+first script runs. The [Onefile check](#offscreen-archives) exercises
+fulfilled promises. Multiple files and injections in child frames
+remain open.
 
 Run `--case extension-scripting` on both the combined browser
 and Hydrogen. Check denial without an action grant and two
@@ -2091,6 +2099,24 @@ injected code. Pending results have a dedicated recipient. Calls
 from the offscreen document stay bound to their owning worker.
 Large page capture remains open.
 
+### Reading a video transcript
+
+Run [transcript.py](transcript.py) with the full `--suite` path,
+`--browser` and optionally `--tinyland`. Use `--hydrogen` in place of
+`--browser` for the r2 control. Serve a local two-line transcript
+through a paused HTTPS navigation. The document asks the installed
+worker for Markdown and SRT over the external messaging interface.
+No popup opens. A request naming another tab must fail. Compare the
+entire successful replies, including the source, times, Unicode,
+line breaks and end time. Check the presented frame under Tinyland.
+
+The unmodified worker sends a 4,086-character function before
+arguments and the call wrapper. With only the larger source limit,
+both formats worked after opening the action popup and failed
+without it. With the manifest grant both formats matched Hydrogen r2
+without the popup. This checks the page extraction path. It does
+not play video, contact YouTube or request captions from a service.
+
 ### Saving a Hacker News thread
 
 Run [downloads.py](downloads.py) with `--thread "$suite"` and the
@@ -2159,15 +2185,19 @@ right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
-With Vanadium `34e73313`, [the new pair](#static-results) each passed
+With Vanadium `07ac4297`, [the new pair](#static-results) each passed
 92 Tinyland and 92 headless journeys, the full paired checks above
-including the installed worker restart and the [Hacker News thread](#saving-a-hacker-news-thread).
+including the installed worker restart, the [video transcript](#reading-a-video-transcript)
+and the [Hacker News thread](#saving-a-hacker-news-thread).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 140,546,048 bytes
-during the crawler and 140,488,704 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 140,488,704 bytes
+during the crawler and 140,943,360 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
-Both passed 19/23 managed SDK tests and 4/4 Linux checks.
+Both passed 4/4 Linux checks. The managed SDK passed 19/23 on
+musl and 18/23 on Crabc. On Crabc the interval fixture reported no
+layout shifts. Repeating the full capture group on the same Crabc
+file recovered that case. Keep the first result and track the miss.
 
 The window keeps a scale-one emulated viewport when the compositor
 configures a different size. During a remote navigation, it reserves
@@ -2431,13 +2461,19 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `34e73313` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `07ac4297` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
 | `chromium_persistence` | 3/4 | 2/4 |
 | `shd56_detach` | 0/1 | 1/1 |
-| `capture_contract` | 13/15 | 13/15 |
+| `capture_contract` | 13/15 musl, 12/15 Crabc (13/15 repeat) | 13/15 |
+
+On Crabc, `unfinished_interval_reaches_a_diagnostic_deadline` reported
+a deadline, the correct interval reason and one pending interval,
+but zero layout shifts. The fixture schedules one height change 50 ms
+after restoration. Check when the SDK installs its observers relative
+to the change under load. Do not average the runs or change the test.
 
 The crawler used to stop on `about:blank#second`. It now passes
 with the [fragment command](#same-document-history). The detach workload
@@ -3187,14 +3223,14 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,041,304 byte static PIE,
-SHA-256 `93fd8290a6343c2ccaa75be690ec655a4c4885df16ba051db43487379b9ff7a1`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/34e733132c1be898874989852263fa7cc5f59821/tools/libweb-probe)
+On 2026-12-29 the browser linked a 162,981,512 byte static PIE,
+SHA-256 `4419f54ec37e6195e847ca0639308df6bfcca0859280b404b2600522351e8f20`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/07ac4297894a8f3fca7453cfe094c54af3771aaa/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 163,471,184 bytes, SHA-256
-`8f76e36fff8ae2b20a624c47ca5332f1c8833fd36c9b3ab730d4812b50093858`.
-Both report `3258b5aa729a`. To repeat the build label, start a
+The Crabc build was 163,411,648 bytes, SHA-256
+`83ac688afdaacde2c45e4d8e77e70212405cf759385e369f73b1d1a0eb4fa321`.
+Both report `3cc06e9c5abb`. To repeat the build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
 The page-linked shells matched the [first portable pair](#portable-donor-inputs)
@@ -3214,10 +3250,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 105,164 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,810,368 bytes charged and the whole trial at
-  164,876,288. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,642,432 renderer bytes.
+  page used 105,148 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 122,552,320 bytes charged and the whole trial at
+  163,262,464. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 121,868,288 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3236,7 +3272,7 @@ That grade excludes browser integration.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 131,512 KiB under
+  page or network worker. Network virtual size was 131,528 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3268,7 +3304,7 @@ contributed 205,850 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 40,438,462 |
+| LibWeb bindings archive including bundled Rust | 178 | 40,454,668 |
 | Skia | 615 | 4,359,252 |
 | LibWeb C++ | 360 | 2,993,411 |
 | OpenSSL crypto | 858 | 3,461,957 |

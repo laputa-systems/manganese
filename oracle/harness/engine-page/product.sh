@@ -46,11 +46,13 @@ trial journey --limits delegated --tinyland "$tools" "$todos"
 echo 'Tinyland browser and extensions'
 applications --window "$tools"
 extensions --full --tinyland "$tools"
+trial transcript --suite "$suite" --tinyland "$tools"
 extensions --tinyland "$tools"
 files --tinyland "$tools"
 echo 'Headless browser and extensions'
 applications
 extensions --full
+trial transcript --suite "$suite"
 extensions
 files
 test "$(sha256sum "$browser")" = "$identity" || { echo 'browser changed during qualification' >&2; exit 1; }
