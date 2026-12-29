@@ -1,5 +1,7 @@
 #[path = "address_linux.rs"]
 mod address;
+#[path = "alsa_linux.rs"]
+mod alsa;
 #[path = "clipboard_linux.rs"]
 mod clipboard;
 use address::Address;
@@ -33,6 +35,7 @@ pub(super) struct Desktop {
     shortcuts: Vec<u32>,
     address: Option<Address>,
     clipboard: Clipboard,
+    playback: Option<alsa::Output>,
     banner: Option<Banner>,
     banner_press: bool,
     pointer: Option<(f64, f64)>,
@@ -79,11 +82,20 @@ impl Banner {
 
 impl super::Browser {
     pub(super) fn desktop_requests(&mut self, standalone: bool) {
+        let mut audio_loader = None;
+        let mut audio_block = None;
         for tab in &mut self.tabs {
+            let block = tab.page.audio.take();
             let copy = tab.mailbox.copy.take();
             let download = tab.window_download.take().filter(|_| standalone);
             let Some(desktop) = &mut self.desktop else { continue; };
             if desktop.focus != Focus::Visible { continue; }
+            if desktop.target.as_deref() == Some(&tab.frame) && !desktop.unavailable
+                && tab.navigation.is_none() && !tab.document.is_closed()
+            {
+                audio_loader = Some(tab.loader.as_str());
+                audio_block = block;
+            }
             if let Some(request) = copy {
                 if !tab.document.url().starts_with("https://") { continue; }
                 let Some(extension) = self.extensions.iter().find(|item| item.allows_copy(&tab.mailbox, request.slot))
@@ -96,6 +108,12 @@ impl super::Browser {
                     "Ctrl+Shift+S to save in Downloads    Esc to cancel".into(),
                     Confirmation::Save { loader: tab.loader.clone(), offer, receipt: None });
             }
+        }
+        if let Some(desktop) = &mut self.desktop && let Some(playback) = desktop.playback.as_mut()
+            && let Err(error) = playback.update(audio_loader, audio_block.as_deref())
+        {
+            eprintln!("manganese: ALSA playback disabled: {error}");
+            desktop.playback = None;
         }
     }
 
@@ -225,7 +243,7 @@ impl Drop for Desktop {
 }
 
 impl Desktop {
-    pub(super) fn connect() -> io::Result<Self> {
+    pub(super) fn connect(playback: Option<crate::cli::PlaybackDevice>) -> io::Result<Self> {
         let display = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty())
             .ok_or_else(|| io::Error::other("--wayland requires WAYLAND_DISPLAY"))?;
         let mut path = PathBuf::from(display);
@@ -237,6 +255,7 @@ impl Desktop {
         let window = Window::connect(UnixStream::connect(path)?).map_err(wayland)?;
         Ok(Self {
             window, keyboard: Keyboard::default(), shortcuts: Vec::new(), address: None, clipboard: Clipboard::default(),
+            playback: playback.map(alsa::Output::new),
             banner: None, banner_press: false, pointer: None, target: None, focus: Focus::Hidden,
             unavailable: false, size: None, dirty: false, sequence: 0, waiting: None, buffers: Vec::new(),
         })

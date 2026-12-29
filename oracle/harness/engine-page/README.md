@@ -2380,15 +2380,15 @@ right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
-With Vanadium `2ac413aa`, [the new pair](#static-results) each passed
-97 Tinyland and 97 headless journeys, the full paired checks above
+With Vanadium `3d90456e`, [the new pair](#static-results) each passed
+98 Tinyland and 98 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
 [clipboard consent](#copying-subtitles),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,988,864 bytes
-during the crawler and 125,968,384 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 127,528,960 bytes
+during the crawler and 125,779,968 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 On the first Crabc document-download run the renderer disconnected
@@ -2659,7 +2659,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `2ac413aa` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `3d90456e` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -3160,7 +3160,7 @@ now processes one render quantum per event loop turn. A queued
 script callback can run before the next quantum without waiting on
 the page thread. Suspension stops the chain until resume. The graph
 and output stay in checked control-thread cells. This exercises
-`OfflineAudioContext` and leaves device output and live playback open.
+`OfflineAudioContext`. See [live output](#live-web-audio) for the device path.
 
 ### Decoding audio buffers
 
@@ -3186,8 +3186,39 @@ The direct host and the prior embedded build rejected the first
 valid WAVE. Hydrogen r2 agrees on the valid inputs and resampling.
 It accepts a 16-bit mono header that claims three bytes per frame.
 Keep the donor's error on this inconsistent header. The test reaches
-the size controls only on the embedded candidate. Compressed audio,
-live output and media element playback need separate checks.
+the size controls only on the embedded candidate. Compressed audio
+and HTML media element playback remain open.
+
+### Live Web Audio
+
+Run `--case realtime-audio` in both modes. A trusted click starts
+a 48 kHz context. Require the buffer source's end event and at
+least 190 ms of context time for the 200 ms input. Check the clock
+stays fixed during suspension, that a scheduled oscillator stops
+after resume and that a closed context rejects another resume.
+Repeat on Hydrogen r2 and the direct Ladybird host.
+
+The previous embedded page closed on the first click. The default
+page client rejected the request for a playback group. Give Web
+Audio the same [page ID](capture-clients.patch) as media elements.
+Keep LibWeb's [real-time graph](realtime-audio.patch) and rate
+conversion. Vanadium mixes its running contexts on the page thread.
+The browser polls for one 10 ms stereo block at a time. Keep the
+earlier of the page timer and the next block deadline. A busy page
+can still miss a deadline.
+
+For a standalone window, pass `--wayland --alsa-device=hw:0,0` to
+select playback card 0 device 0. Only the browser can open the
+[ALSA playback node](alsa_linux.rs). Only the foreground document
+can submit samples. The first nonzero block opens the device for
+signed 16-bit little-endian stereo PCM at 48 kHz. Allow at most
+two pending blocks outside the driver. Drop the stream on a change
+of document or focus, or after 250 ms without audible samples.
+On a device error, log the failure and disable playback for this
+window. There is no device by default. Appliance, debugging and
+headless commands reject the option. The CDP journey exercises the
+graph and clock only. Check the samples separately on the Laputa
+guest's virtual sound card. HTML media playback is a separate path.
 
 ### Same-document history
 
@@ -3519,18 +3550,18 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,907,512 byte static PIE,
-SHA-256 `e24a3064444abf33fba8316e1035e340c04efc854bfc669d4cd2b7df0885c197`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2ac413aadaa33ee5b98b9a0f005803302c49da28/tools/libweb-probe)
+On 2026-12-29 the browser linked a 163,871,152 byte static PIE,
+SHA-256 `32b6e3fcb871f59f19a60b2c964948699e3f2b32f7e5f3f98906cdd292dcc0f1`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/3d90456efb029a6797590586ec12d0733c253003/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,337,776 bytes, SHA-256
-`c1fa95c7e6420472c9915772c00b9d084e2b42d33301b0e02c0c6a6a37fd6f1b`.
+The Crabc build was 164,305,384 bytes, SHA-256
+`fd3b587161b43b2b0ad51a18ff2f64375cc3daefe842b40386bd3e4f3c5a05f5`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `dc9d1c55f368`. To repeat the
+inventory byte for byte. Both report `7734be989db2`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
-`oracle/harness/engine-page` and `crates/audio-dsp` there. Both links read HEAD.
+`oracle/harness/engine-page` there. Both links read HEAD.
 The page-linked shells matched the [first portable pair](#portable-donor-inputs)
 byte for byte. Each passed all 93,004 admitted cases with the
 [page environment](../engine-js/README.md#crabc-on-x86-64).
@@ -3538,7 +3569,7 @@ That grade excludes browser integration.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 97 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 98 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -3548,10 +3579,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,764 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,868,160 bytes charged and the whole trial at
-  149,544,960. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,843,584 renderer bytes.
+  page used 88,756 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 109,481,984 bytes charged and the whole trial at
+  151,289,856. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,868,160 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3576,7 +3607,7 @@ That grade excludes browser integration.
   delegated pool for each trial passed on each libc. The cause
   remains open. Keep the immediate replacement check.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,252 KiB under
+  page or network worker. Network virtual size was 132,224 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3602,15 +3633,15 @@ That grade excludes browser integration.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,400 bytes
+Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,401 bytes
 of text across 19 Ladybird components. Six additional facade objects
 contributed 209,274 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 40,418,229 |
+| LibWeb bindings archive including bundled Rust | 178 | 40,416,983 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 360 | 2,993,411 |
+| LibWeb C++ | 360 | 2,993,412 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |

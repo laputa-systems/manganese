@@ -152,6 +152,11 @@ if [ "$variant" = static ]; then
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/offline-audio.patch"
     sha256sum "$patches/offline-audio.patch"
+    mixer="$audio/rendering/realtime_audio_renderer.rs"
+    cp "$mixer" "$root/$mixer"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/realtime-audio.patch"
+    cat "$probe/audio.rs" >>"$root/$mixer"
+    sha256sum "$patches/realtime-audio.patch" "$probe/audio.rs"
     cp "$bindings/web_audio/base_audio_context.rs" "$patches/local-audio.rs" \
         "$project/crates/audio-dsp/src/resample.rs" "$root/$bindings/web_audio/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/decode-audio.patch"

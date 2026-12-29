@@ -77,11 +77,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,907,512 byte file with embedded fonts. All 97 browser journeys,
+  163,871,152 byte file with embedded fonts. All 98 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,868,160 charged
-  bytes and at 107,843,584 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 109,481,984 charged
+  bytes and at 107,868,160 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -200,7 +200,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 97 journeys in each mode with the same 164,337,776-byte
+  passed all 98 journeys in each mode with the same 164,305,384-byte
   Crabc executable. A second replay reproduced both static binaries.
   The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
@@ -251,7 +251,10 @@ This is the single plan for this repository: all current and future work, and th
   Hydrogen and the direct host on gain, suspension and script
   processing. [Audio decoding](../oracle/harness/engine-page/README.md#decoding-audio-buffers)
   handles five WAVE encodings and resamples to the context rate.
-  Playback and full session history remain open. The
+  [Live Web Audio](../oracle/harness/engine-page/README.md#live-web-audio)
+  runs the graph and its playback clock in both modes. The window
+  can opt in to ALSA output for the active document. The Laputa guest
+  recorded both channels through its virtual sound device. Media elements and full session history remain open. The
   [style thread setting](../oracle/harness/engine-page/README.md#renderer-thread-count)
   keeps the renderer on one thread even with three or more CPUs.
   The Unicode journey passed at one, two, three, four and eight CPUs.
@@ -1644,7 +1647,7 @@ compare decoded frames. Recheck the shell whenever the runtime changes.
 | Runtime | 91 | Preserve one set of value, heap and root rules through the replacement of AK, Core, threading, platform support, URL, JS and GC glue. Require frozen JS results, stressed collection and lifetime checks at the boundary. |
 | LibWeb and LibWebCommon | 418 | Start with one live document from navigation to input, script, style, layout and pixels. Replace native ownership and callbacks around retained Rust algorithms. Retire the six separate facade objects as their last calls move. |
 
-The last row accounts for 3,108,165 bytes of text. It dominates the
+The last row accounts for 3,108,166 bytes of text. It dominates the
 uncertainty. Time and review the first complete document conversion
 before scaling ports. If the conversion has to replace the donor's
 DOM, heap and layout together, revisit C against the control and

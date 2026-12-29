@@ -650,22 +650,26 @@ See ../engine-js/LICENSE.ladybird.
  pub unsafe fn playback_manager_from_facade(
 --- a/Libraries/LibWeb/Page/Page.cpp
 +++ b/Libraries/LibWeb/Page/Page.cpp
-@@ -2223,14 +2223,14 @@
-     VERIFY_NOT_REACHED();
+@@ -2220,17 +2220,17 @@
+
+ Audio::PlaybackGroupId PageClient::audio_context_playback_group()
+ {
+-    VERIFY_NOT_REACHED();
++    return Audio::PlaybackGroupId { id().value() };
  }
 
 -MediaClient::OwnedRemotePlaybackManager PageClient::create_media_playback_manager(MediaClient::PlaybackMode)
 +MediaClient::OwnedRemotePlaybackManager PageClient::create_media_playback_manager(MediaClient::PlaybackMode mode)
  {
 -    VERIFY_NOT_REACHED();
-+    return MediaClient::OwnedRemotePlaybackManager::create(Audio::PlaybackGroupId { id().value() }, mode);
++    return MediaClient::OwnedRemotePlaybackManager::create(audio_context_playback_group(), mode);
  }
 
 -void PageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager const&)
 +void PageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager const& manager)
  {
 -    VERIFY_NOT_REACHED();
-+    manager.set_audio_group(Audio::PlaybackGroupId { id().value() });
++    manager.set_audio_group(audio_context_playback_group());
  }
 
  TranslationLanguageSample Page::translation_language_sample()

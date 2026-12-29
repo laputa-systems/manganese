@@ -1,0 +1,209 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -154,6 +154,7 @@
+ pub struct Page {
+     process: Process,
+     pub(crate) wake: Option<Instant>,
++    pub(crate) audio: Option<Box<[u8; web_protocol::AUDIO_BYTES]>>,
+ }
+
+ #[derive(Debug)]
+@@ -281,7 +282,7 @@
+         let commit = ToPage::Commit { id: process.next, path, bytes: html.len() as u32 };
+         let dom = process.call(commit, Some(html))?.1.ok_or(io::ErrorKind::InvalidData)?;
+         let dom = String::from_utf8(dom).map_err(|_| io::ErrorKind::InvalidData)?;
+-        Ok((Self { process, wake: None }, dom))
++        Ok((Self { process, wake: None, audio: None }, dom))
+     }
+
+     pub fn emulate(&mut self, settings: &PageSettings) -> io::Result<()> {
+@@ -333,7 +334,8 @@
+                 Ok(Some(PageRequest::Download(crate::downloads::Offer::from_page(base, address, filename, body)?)))
+             }
+             FromPage::Idle { .. } => Ok(None),
+-            FromPage::WakeAfter { milliseconds, .. } => {
++            FromPage::WakeAfter { milliseconds, .. } | FromPage::Audio { milliseconds, .. } => {
++                if let FromPage::Audio { pcm, .. } = reply { self.audio = Some(pcm); }
+                 let delay = Duration::from_millis(u64::from(milliseconds.get().max(4)));
+                 self.wake = Some(Instant::now() + delay);
+                 Ok(None)
+--- a/crates/manganese/src/cli.rs
++++ b/crates/manganese/src/cli.rs
+@@ -7,11 +7,28 @@
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum Display { Headless, Wayland }
+
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct PlaybackDevice {
++    pub card: u8,
++    pub device: u8,
++}
++
++impl PlaybackDevice {
++    fn parse(value: &OsStr) -> Option<Self> {
++        fn index(text: &str) -> Option<u8> {
++            if !text.bytes().all(|b| b.is_ascii_digit()) { return None; }
++            text.parse().ok()
++        }
++        let (card, device) = value.to_str()?.strip_prefix("hw:")?.split_once(',')?;
++        Some(Self { card: index(card)?, device: index(device)? })
++    }
++}
++
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub enum Command {
+     Help, Version, DumpDom, Screenshot,
+     Appliance { display: Display, profile: PathBuf },
+-    Window { profile: Option<PathBuf>, extensions: Option<String> },
++    Window { profile: Option<PathBuf>, extensions: Option<String>, playback: Option<PlaybackDevice> },
+     DevTools { display: Display, port: u16, profile: Option<PathBuf>, user_agent: UserAgentPolicy, extensions: Option<String> },
+ }
+
+@@ -53,6 +70,10 @@
+     names: &["--user-agent-policy"], value: Some("configurable|native-only"),
+     description: "Allow DevTools user-agent overrides (configurable, the default) or refuse them (native-only).",
+ };
++const PLAYBACK: Argument = Argument {
++    names: &["--alsa-device"], value: Some("hw:CARD,DEVICE"),
++    description: "Play the foreground tab on a 48 kHz stereo ALSA device in a standalone window.",
++};
+ const EXTENSIONS: Argument = Argument {
+     names: &["--load-extension"], value: Some("DIR[,DIR...]"),
+     description: "Read unpacked MV3 document-start scripts from absolute directories at startup.",
+@@ -95,12 +116,12 @@
+ }
+
+ fn arguments() -> impl Iterator<Item = Argument> {
+-    [HEADLESS, WAYLAND].into_iter().chain(FORMS.iter().map(|form| form.action)).chain([APPLIANCE, ADDRESS, PROFILE, AGENT_POLICY, EXTENSIONS, START, INPUT])
++    [HEADLESS, WAYLAND].into_iter().chain(FORMS.iter().map(|form| form.action)).chain([PLAYBACK, APPLIANCE, ADDRESS, PROFILE, AGENT_POLICY, EXTENSIONS, START, INPUT])
+ }
+
+ pub fn help() -> String {
+     let mut text = String::from("Usage\n");
+-    writeln!(text, "  manganese {} [{}] [{}] [about:blank]", WAYLAND.name(), PROFILE.syntax(), EXTENSIONS.syntax()).unwrap();
++    writeln!(text, "  manganese {} [{}] [{}] [{}] [about:blank]", WAYLAND.name(), PROFILE.syntax(), EXTENSIONS.syntax(), PLAYBACK.syntax()).unwrap();
+     writeln!(text, "  manganese ({}|{}) {} {}={} {}", HEADLESS.name(), WAYLAND.name(),
+         APPLIANCE.name(), PORT.name(), APPLIANCE_PORT, PROFILE.syntax()).unwrap();
+     for form in FORMS { writeln!(text, "  manganese {}", form.usage(false)).unwrap(); }
+@@ -150,10 +171,11 @@
+ }
+
+ fn is_debugger(name: &str) -> bool {
+-    [PORT, ADDRESS, PROFILE, AGENT_POLICY, EXTENSIONS, APPLIANCE].iter().any(|flag| flag.matches(name.as_ref()))
++    [PORT, ADDRESS, PROFILE, AGENT_POLICY, EXTENSIONS, PLAYBACK, APPLIANCE].iter().any(|flag| flag.matches(name.as_ref()))
+ }
+
+ fn debugger(display: Display, mut args: std::slice::Iter<'_, OsString>) -> Result<Command, String> {
++    let mut playback = None;
+     let mut appliance = false;
+     let mut port = None;
+     let mut address = None;
+@@ -198,6 +220,9 @@
+                     _ => return Err(format!("expected {}, got {text:?}", AGENT_POLICY.syntax())),
+                 });
+             }
++            key if PLAYBACK.matches(key.as_ref()) && playback.is_none() => {
++                playback = Some(PlaybackDevice::parse(value()?).ok_or_else(|| format!("expected {}", PLAYBACK.syntax()))?);
++            }
+             key if EXTENSIONS.matches(key.as_ref()) && extensions.is_none() => {
+                 let paths = value()?.to_str().ok_or_else(|| format!("expected {}", EXTENSIONS.syntax()))?;
+                 if paths.split(',').any(|path| !std::path::Path::new(path).is_absolute()) {
+@@ -216,6 +241,10 @@
+             _ => return Err(format!("unexpected argument {arg:?}")),
+         }
+     }
++    if playback.is_some() && (appliance || display != Display::Wayland || port.is_some()
++        || address.is_some() || user_agent.is_some()) {
++        return Err(format!("{} requires a standalone window", PLAYBACK.name()));
++    }
+     if appliance {
+         if port != Some(APPLIANCE_PORT) || extensions.is_some() || user_agent.is_some() {
+             return Err(format!("expected {}={} and no startup extensions or identity overrides with {}",
+@@ -226,7 +255,7 @@
+         return Ok(Command::Appliance { display, profile });
+     }
+     if display == Display::Wayland && port.is_none() && address.is_none() && user_agent.is_none() {
+-        return Ok(Command::Window { profile, extensions });
++        return Ok(Command::Window { profile, extensions, playback });
+     }
+     let port = port.ok_or_else(|| format!("missing {}", PORT.name()))?;
+     Ok(Command::DevTools { display, port, profile, extensions, user_agent: user_agent.unwrap_or(UserAgentPolicy::Configurable) })
+@@ -302,9 +331,9 @@
+             Ok(Command::DevTools { display: Display::Headless, port: 9, profile: None, user_agent: UserAgentPolicy::NativeOnly, extensions: None }));
+         assert_eq!(check("--headless --load-extension=/a,/b --remote-debugging-port=9"),
+             Ok(Command::DevTools { display: Display::Headless, port: 9, profile: None, user_agent: UserAgentPolicy::Configurable, extensions: Some("/a,/b".into()) }));
+-        assert_eq!(check("--wayland"), Ok(Command::Window { profile: None, extensions: None }));
++        assert_eq!(check("--wayland"), Ok(Command::Window { profile: None, extensions: None, playback: None }));
+         assert_eq!(check("--wayland --user-data-dir profile --load-extension=/a about:blank"),
+-            Ok(Command::Window { profile: Some("profile".into()), extensions: Some("/a".into()) }));
++            Ok(Command::Window { profile: Some("profile".into()), extensions: Some("/a".into()), playback: None }));
+         assert!(check("--wayland --remote-debugging-address=127.0.0.1").is_err());
+         assert!(check("--wayland --user-agent-policy=configurable").is_err());
+         assert_eq!(check("--wayland --remote-debugging-port=0"),
+@@ -348,6 +377,22 @@
+         }
+     }
+
++    #[test]
++    fn playback_uses_hardware_numbers_in_standalone_windows_only() {
++        let check = |args: &str| parse(&args.split_ascii_whitespace().map(OsString::from).collect::<Vec<_>>());
++        assert_eq!(check("--wayland --alsa-device=hw:12,0"), Ok(Command::Window {
++            profile: None, extensions: None, playback: Some(PlaybackDevice { card: 12, device: 0 }),
++        }));
++        for pair in ["default", "hw:1", "hw:0,256", "hw:2,+1", "hw:0,0p", "hw:0,/a", "hw:,"] {
++            assert!(check(&format!("--wayland --alsa-device {pair}")).is_err());
++        }
++        for form in ["--headless --remote-debugging-port=0", "--wayland --remote-debugging-port=0",
++                     "--wayland --appliance --remote-debugging-port=9221 --user-data-dir=/profile",
++                     "--wayland --alsa-device hw:2,0"] {
++            assert!(check(&format!("{form} --alsa-device=hw:1,2")).is_err());
++        }
++    }
++
+     #[test]
+     fn every_example_selects_its_command() {
+         let mut names = std::collections::HashSet::new();
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -45,9 +45,9 @@
+             };
+             return devtools::serve(mode, Some(&profile), extensions::load(None, Some(&profile))?);
+         }
+-        Command::Window { profile, extensions } => {
++        Command::Window { profile, extensions, playback } => {
+             let loaded = extensions::load(extensions.as_deref(), profile.as_deref())?;
+-            return devtools::serve(devtools::Mode::Window, profile.as_deref(), loaded);
++            return devtools::serve(devtools::Mode::Window(playback), profile.as_deref(), loaded);
+         }
+         Command::DevTools { display, port, profile, user_agent, extensions } => {
+             let loaded = extensions::load(extensions.as_deref(), profile.as_deref())?;
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -631,7 +631,7 @@
+ }
+
+ pub enum Mode {
+-    Window,
++    Window(Option<crate::cli::PlaybackDevice>),
+     Debug { display: crate::cli::Display, port: u16, user_agent: devtools_endpoint::cdp::UserAgentPolicy },
+ }
+
+@@ -639,7 +639,8 @@
+     crate::child::check_new_page()?;
+     let desktop = match mode {
+         Mode::Debug { display: crate::cli::Display::Headless, .. } => None,
+-        _ => Some(desktop::Desktop::connect()?),
++        Mode::Debug { .. } => Some(desktop::Desktop::connect(None)?),
++        Mode::Window(playback) => Some(desktop::Desktop::connect(playback)?),
+     };
+     let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
+     let mut config = launch::embedded_config();
+@@ -653,7 +654,7 @@
+     let registry = Registry::new(Box::new(RandomIds), None, vec![initial]).with_extensions(loaded.inventory);
+     let window;
+     let (endpoint, events, requests) = match mode {
+-        Mode::Window => {
++        Mode::Window(_) => {
+             let (local, requests) = devtools_endpoint::endpoint::LocalBrowser::open(config, registry, crate::child::check_new_page)?;
+             window = local;
+             (None, window.event_publisher(), requests)

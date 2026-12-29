@@ -126,6 +126,7 @@ class Case(StrEnum):
     SERVICE_MODULE = 'service-module'
     MEDIA = 'media'
     OFFLINE_AUDIO = 'offline-audio'
+    REALTIME_AUDIO = 'realtime-audio'
     DECODE_AUDIO = 'decode-audio'
     INCOMPLETE = 'incomplete'
     HISTORY = 'history'
@@ -1008,6 +1009,62 @@ def shallow_tree(client: capture.Cdp) -> None:
         if moved != '1|2048|4096':
             raise ValueError(f'wide sibling reparenting: {moved}')
         print('shallow layout', inserted, moved, flush=True)
+
+
+def realtime_audio(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        text(client, page, """
+            document.body.innerHTML = '<button style="width:180px;height:80px">Play</button>';
+            window.audioReport = 'waiting';
+            document.querySelector('button').onclick = event => (async () => {
+                if (!event.isTrusted) throw Error('untrusted click');
+                const context = new AudioContext({sampleRate: 48000});
+                await context.resume();
+                if (context.state !== 'running' || context.sampleRate !== 48000)
+                    throw Error('audio did not start');
+                audioReport = 'playing';
+                const input = context.createBuffer(2, 9600, context.sampleRate);
+                input.getChannelData(0).fill(0.25);
+                input.getChannelData(1).fill(-0.125);
+                const source = context.createBufferSource();
+                source.buffer = input;
+                source.connect(context.destination);
+                const ended = new Promise(resolve => source.onended = resolve);
+                const start = context.currentTime;
+                source.start();
+                await ended;
+                if (context.currentTime - start < 0.19) throw Error('premature completion');
+                await context.suspend();
+                const paused = context.currentTime;
+                await new Promise(resolve => setTimeout(resolve, 80));
+                if (context.state !== 'suspended' || context.currentTime !== paused)
+                    throw Error('audio advanced while paused');
+                await context.resume();
+                const oscillator = context.createOscillator();
+                const finished = new Promise(resolve => oscillator.onended = resolve);
+                oscillator.connect(context.destination);
+                oscillator.start();
+                oscillator.stop(context.currentTime + 0.05);
+                await finished;
+                if (context.currentTime <= paused) throw Error('no progress after resume');
+                await context.close();
+                const closed = await context.resume().then(() => 'accepted', error => error.name);
+                if (context.state !== 'closed' || closed !== 'InvalidStateError')
+                    throw Error('closed context resumed');
+                audioReport = 'complete';
+            })().catch(error => audioReport = String(error));
+            'ready'
+        """)
+        click(client, page, 45, 32)
+        deadline = time.monotonic() + 5
+        while True:
+            report = text(client, page, 'audioReport')
+            if report == 'complete':
+                break
+            if report not in ('waiting', 'playing') or time.monotonic() >= deadline:
+                raise ValueError(f'realtime audio: {report}')
+            time.sleep(.05)
+        print('live stereo buffer ended, playback paused, resumed, stopped and closed', flush=True)
 
 
 def offline_audio(client: capture.Cdp) -> None:
@@ -4769,6 +4826,7 @@ def connected(browser: Native, profile: Path | None = None, *, extensions: tuple
 
 CONTROL_CASES = {
     Case.OFFLINE_AUDIO: offline_audio,
+    Case.REALTIME_AUDIO: realtime_audio,
     Case.DECODE_AUDIO: decode_audio,
     Case.JPEG_IMAGE: lambda client: painted_resource(client, Case.JPEG_IMAGE),
     Case.WEBP: webp,

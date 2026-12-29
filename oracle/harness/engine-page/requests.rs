@@ -53,6 +53,8 @@ unsafe extern "C" {
         capacity: usize, written: &mut usize) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_next_wake(page: *mut c_void, milliseconds: &mut u32) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_poll_audio(output: *mut u8, capacity: usize, delay: &mut u32) -> c_int;
     unsafe fn lb_check_request(page: *mut c_void, serial: u64, active: &mut c_int) -> c_int;
     unsafe fn lb_response(page: *mut c_void, serial: u64, status: c_uint, format: c_uint, body: *const u8, length: usize) -> c_int;
     unsafe fn lb_network_error(page: *mut c_void, serial: u64) -> c_int;
@@ -362,9 +364,14 @@ impl Host {
                         let mut delay = 0;
                         // SAFETY: the live page and delay slot are exclusive for this call.
                         if unsafe { lb_next_wake(self.page, &mut delay) } != 0 { return Err(Failure::Internal); }
-                        match std::num::NonZeroU32::new(delay) {
-                            Some(milliseconds) => FromPage::WakeAfter { id, milliseconds },
-                            None => FromPage::Idle { id },
+                        let mut pcm = [0; web_protocol::AUDIO_BYTES];
+                        // SAFETY: The mixer can borrow both slots exclusively until this page poll returns.
+                        let audio = unsafe { lb_poll_audio(pcm.as_mut_ptr(), pcm.len(), &mut delay) };
+                        match (audio, std::num::NonZeroU32::new(delay)) {
+                            (0, None) => FromPage::Idle { id },
+                            (0, Some(milliseconds)) => FromPage::WakeAfter { id, milliseconds },
+                            (1, Some(milliseconds)) => FromPage::Audio { id, milliseconds, pcm: Box::new(pcm) },
+                            _ => return Err(Failure::Internal),
                         }
                     }
                     #[cfg(not(feature = "embedded"))]
