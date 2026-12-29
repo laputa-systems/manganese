@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from journey import (
-    capture, enqueue, installed_session, peer_click, peer_command, peer_ctrl, peer_key, prepare_loopback, presented_png,
+    banner, capture, enqueue, installed_session, peer_click, peer_command, peer_ctrl, peer_key, prepare_loopback, presented_png,
     renderer_pool, screenshot_png, text, wait_for_navigation, worker_session,
 )
 from right_click import package, suite_parser, wait_for
@@ -42,23 +42,6 @@ Pour the tea π.
 
 
 ERROR = 'Open a YouTube watch page with a valid video ID.'
-
-
-def banner(output: Path, previous: bytes | None = None) -> bytes:
-    deadline = time.monotonic() + 4
-    while time.monotonic() < deadline:
-        frame = (output / 'frame.rgba').read_bytes()
-        area = frame[516 * 800 * 4:]
-        if area != previous and area.startswith(bytes((27, 90, 152, 255)) * 800 * 4):
-            if len(area) != 84 * 800 * 4:
-                raise ValueError('incomplete notification frame')
-            for offset in (0, 42):
-                lines = area[(offset + 10) * 3200:(offset + 34) * 3200]
-                if len(set(lines[::4])) < 3:
-                    raise ValueError('notification text is missing')
-            return area
-        time.sleep(.025)
-    raise ValueError('notification absent from the Tinyland window')
 
 
 def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, *, native: bool) -> None:

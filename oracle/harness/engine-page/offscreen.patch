@@ -56,7 +56,7 @@
          loop {
              interrupt::checkpoint()?;
 +            documents.pump();
-+            self.copy_requests();
++            self.desktop_requests(endpoint.is_none());
              self.events.dismiss_background_popups();
              if let Some(desktop) = &mut self.desktop
 @@ -582,7 +587,11 @@

@@ -1,8 +1,11 @@
 """Exercise page and extension blob downloads in a private browser home."""
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 from functools import partial
 import hashlib
+from itertools import product
 import json
 from pathlib import Path
 import subprocess
@@ -11,8 +14,8 @@ import tempfile
 import time
 
 from journey import (
-    Native, Window, application, capture, click, connected, expect_paths, prepare_loopback,
-    renderer_pool, tab_request, text, unpacked,
+    Native, Window, application, capture, click, connected, enqueue, expect_paths, prepare_loopback,
+    renderer_pool, tab_request, text, unpacked, wait_for_navigation,
 )
 
 
@@ -46,24 +49,42 @@ def download_start(client: capture.Cdp) -> dict[str, object]:
     raise TimeoutError('missing download start')
 
 
+@contextmanager
+def download_page(client: capture.Cdp, html: str, secure: bool) -> Iterator[tuple[str, str]]:
+    if secure:
+        from thread_archive import respond
+        url = 'https://shop.test:8443/menu'
+        with capture.visit(client, 'data:text/html,blank') as page:
+            client.send('Fetch.enable', {'patterns': [{'urlPattern': url}]}, session=page)
+            client.events.clear()
+            navigation = enqueue(client, page, 'Page.navigate', {'url': url})
+            respond(client, url, 'text/html; charset=utf-8', html, page)
+            wait_for_navigation(client, page, navigation)
+            yield url, page
+    else:
+        with application('', assets={'/menu': ('text/html', html.encode())}) as (url, _, _, _), capture.visit(client, url) as page:
+            yield url, page
+
+
 def exercise(client: capture.Cdp) -> None:
     files = {NAME: b'earlier download'}
     with (DIRECTORY / NAME).open('xb') as previous:
         previous.write(files[NAME])
     seen = set()
-    for policy, name, source, body, after in [
+    cases = [
         ('allow', NAME, "'client download'", PAYLOAD, ''),
         ('allowAndName', NAME, "'client download'", PAYLOAD, ''),
         ('allow', '資料.bin', 'new Uint8Array([0,1,128,255])', bytes([0, 1, 128, 255]), 'URL.revokeObjectURL(a.href)'),
         ('allow', 'empty.txt', "''", b'', ''),
         ('deny', 'blocked.txt', "'client download'", PAYLOAD, ''),
-    ]:
-        html = PAGE.format(source=source, name=name, after=after).encode()
+    ]
+    for secure, (policy, name, source, body, after) in product((False, True), cases):
+        html = PAGE.format(source=source, name=name, after=after)
         params = {'behavior': policy, 'eventsEnabled': True}
         if policy != 'deny':
             params['downloadPath'] = str(DIRECTORY)
         client.send('Browser.setDownloadBehavior', params)
-        with application('', assets={'/menu': ('text/html', html)}) as (url, _, _, _), capture.visit(client, url) as page:
+        with download_page(client, html, secure) as (url, page):
             click(client, page, 40, 30)
             begin = download_start(client)
             guid = begin['guid']
@@ -91,7 +112,7 @@ def exercise(client: capture.Cdp) -> None:
                 files[destination] = body
             if {path.name: path.read_bytes() for path in DIRECTORY.iterdir()} != files:
                 raise ValueError(f'wrong files for {policy}: {[(p.name, p.stat().st_size) for p in DIRECTORY.iterdir()]}')
-            print(policy, expected, sorted(files), flush=True)
+            print(url, policy, expected, sorted(files), flush=True)
 
 
 ONEFILE = {

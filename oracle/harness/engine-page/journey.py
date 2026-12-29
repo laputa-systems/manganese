@@ -5064,14 +5064,74 @@ def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:
     print('Tinyland tab selection, background navigation, trusted input and close restored the previous page', flush=True)
 
 
+def banner(output: Path, previous: bytes | None = None) -> bytes:
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        frame = (output / 'frame.rgba').read_bytes()
+        area = frame[516 * 800 * 4:]
+        if area != previous and area.startswith(bytes((27, 90, 152, 255)) * 800 * 4):
+            if len(area) != 84 * 800 * 4:
+                raise ValueError('incomplete banner frame')
+            for offset in (0, 42):
+                lines = area[(offset + 10) * 3200:(offset + 34) * 3200]
+                if len(set(lines[::4])) < 3:
+                    raise ValueError('banner text is missing')
+            return area
+        time.sleep(.025)
+    raise ValueError('banner absent from the Tinyland window')
+
+
+def save_order(runtime: Path, output: Path, downloads: Path, *, restart: bool) -> None:
+    prior = b'Reserved tea-17'
+    expected = {'receipt.txt': prior} if restart else {}
+    def check() -> None:
+        files = {path.name: path.read_bytes() for path in downloads.iterdir()} if downloads.exists() else {}
+        if files != expected:
+            raise ValueError(f'unexpected downloads: {files!r}')
+        if expected and (downloads.stat().st_mode & 0o777 != 0o700
+                         or any(path.stat().st_mode & 0o777 != 0o600 for path in downloads.iterdir())):
+            raise ValueError('unexpected permissions on the receipt or Downloads directory')
+
+    before = (output / 'frame.rgba').read_bytes()
+    peer_click(runtime, 60, 150)
+    prompt = banner(output)
+    check()
+    peer_key(runtime, 1)
+    end = time.monotonic() + 4
+    while (output / 'frame.rgba').read_bytes()[-len(prompt):] != before[-len(prompt):]:
+        if time.monotonic() >= end:
+            raise ValueError('dismissed download prompt remains visible')
+        time.sleep(.025)
+    check()
+    peer_click(runtime, 60, 150)
+    if banner(output) != prompt:
+        raise ValueError('changed download prompt')
+    peer_ctrl(runtime, 31, shift=True)
+    banner(output, previous=prompt)
+    if restart:
+        expected['receipt (1).txt'] = b'Restored tea-17'
+    else:
+        expected['receipt.txt'] = prior
+    check()
+
+
 def window_order(browser: Path, tools: Path) -> None:
     posts: SimpleQueue[tuple[str, dict[str, str], bytes]] = SimpleQueue()
     assets = {
         '/menu': ('text/html', b"""<!doctype html><link rel=icon href=data:,>
             <style>html{background:#36547b}body{margin:0}input,button{display:block;width:210px;height:60px}</style>
             <input id=initial><button id=reserve>Reserve tea</button>
+            <button id=save>Save receipt</button>
             <script>
             const order = localStorage.getItem('order');
+            save.onclick = event => {
+                const id = localStorage.getItem('order');
+                if (!event.isTrusted || !id) return;
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(new Blob([(order ? 'Restored ' : 'Reserved ') + id]));
+                link.download = 'receipt.txt';
+                link.click();
+            };
             if (order) {
                 fetch('/receipt?order=' + order).then(r => r.text()).then(message => {
                     if (message === 'confirmed') document.documentElement.style.background='#07745f';
@@ -5094,8 +5154,9 @@ def window_order(browser: Path, tools: Path) -> None:
     }
     with tempfile.TemporaryDirectory() as directory, application('', assets=assets, posts=posts) as (url, requests, _, _):
         profile = Path(directory) / 'profile'
+        home = {**os.environ, 'HOME': directory}
         for restart in (False, True):
-            with window_process(browser, tools, f'--user-data-dir={profile}') as (process, fd, runtime, output):
+            with window_process(browser, tools, f'--user-data-dir={profile}', environment=home) as (process, fd, runtime, output):
                 wait_color(output, bytes.fromhex('ffffffff'))
                 peer_ctrl(runtime, 38)
                 peer_address(runtime, url)
@@ -5116,13 +5177,14 @@ def window_order(browser: Path, tools: Path) -> None:
                                 or headers.get('origin') != url.removesuffix('/menu')):
                             raise ValueError((target, path, body))
                     wait_color(output, bytes.fromhex('864476ff'))
+                save_order(runtime, output, Path(directory) / 'Downloads', restart=restart)
                 for code in (29, 16):
                     peer_command(runtime, struct.pack('<BH', 5, code))
                 if process.wait(timeout=10) or not requests.empty() or not posts.empty():
                     raise ValueError('unexpected request or failure quitting the window')
                 if b'DevTools listening on ' in os.pread(fd, 65536, 0):
                     raise ValueError('standalone launch announced a debugging listener')
-        print('Tinyland ordered tea without CDP, quit with Ctrl+Q and recovered the receipt after restart', flush=True)
+        print('Tinyland ordered tea without CDP, saved the receipt, quit with Ctrl+Q and saved a second copy after restart', flush=True)
 
 
 def desktop(browser: Path, tools: Path, source: Path) -> None:

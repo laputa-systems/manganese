@@ -77,11 +77,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,866,744 byte file with embedded fonts. All 94 browser journeys,
+  163,848,696 byte file with embedded fonts. All 94 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,712,512 charged
-  bytes and at 107,413,504 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,642,880 charged
+  bytes and at 107,765,760 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -110,9 +110,11 @@ This is the single plan for this repository: all current and future work, and th
   supports keyboard navigation and plain text copy, cut and paste
   through Tinyland. The [extension prompt](../oracle/harness/engine-page/README.md#copying-subtitles)
   approves one plain text write from an isolated HTTPS script.
-  A standalone window with no CDP
-  listener places a local order, quits and recovers the receipt
-  after restart. [History shortcuts](../oracle/harness/engine-page/README.md#keyboard-history-navigation)
+  A standalone window with no CDP listener places a local order,
+  [saves a receipt](../oracle/harness/engine-page/README.md#document-blob-downloads)
+  on approval and recovers the order after restart. Saving a second
+  copy preserves the first. The CDP download checks cover both HTTP
+  and intercepted HTTPS pages. [History shortcuts](../oracle/harness/engine-page/README.md#keyboard-history-navigation)
   follow a second journey back and forward and reload its destination.
   More controls and media remain open.
   [Isolated worlds](../oracle/harness/engine-page/README.md#isolated-inspector-worlds)
@@ -191,7 +193,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 94 journeys in each mode with the same 164,292,656-byte
+  passed all 94 journeys in each mode with the same 164,274,608-byte
   Crabc executable. A second replay reproduced both static binaries.
   The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux

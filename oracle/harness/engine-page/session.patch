@@ -14,13 +14,14 @@
              referrer: Some(format!("{}/", parent.origin().ascii_serialization())),
 --- a/crates/manganese/src/devtools.rs
 +++ b/crates/manganese/src/devtools.rs
-@@ -39,4 +39,5 @@
+@@ -39,4 +39,6 @@
  struct Tab {
      page: Page,
 +    session: Rc<RefCell<crate::storage::Storage>>,
++    window_download: Option<crate::downloads::Offer>,
      agent: Option<Arc<UserAgentOverride>>,
      pending: Vec<Pending>,
-@@ -395,5 +396,10 @@
+@@ -395,5 +397,10 @@
              stop, events: self.events.clone(), frame: frame.to_owned(), loader: loader.clone(),
          };
 +        let session = match existing {
@@ -31,11 +32,12 @@
 +            session: session.clone(),
              locks: crate::web_locks::Client::new(self.storage.borrow().locks.clone()),
              tab: command.target_lifetime(), browser: self.requests.clone(), loading: Some(loading), referrer: None,
-@@ -481,5 +487,5 @@
+@@ -481,5 +488,6 @@
          let mut tab = Tab {
              agent: command.user_agent_override(),
 -            frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), navigation: None,
 +            frame: frame.to_owned(), loader: loader.clone(), page, session, document, pending: Vec::new(), navigation: None,
++            window_download: None,
              child: frame_host::Child::default(), local_frames: Vec::new(), objects: Vec::new(),
              mailbox, worlds: inspector::Worlds::new(&scripts),
 --- a/crates/manganese/src/packet.rs

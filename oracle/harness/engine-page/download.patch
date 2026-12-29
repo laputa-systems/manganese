@@ -40,7 +40,7 @@
                      continue;
                  }
 +                PageRequest::Download(offer) => {
-+                    downloads.deliver(events, &self.frame, offer)?;
++                    downloads.deliver(events, &self.frame, offer, &mut self.window_download)?;
 +                    continue;
 +                }
                  PageRequest::ClosePopup => {

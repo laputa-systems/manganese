@@ -1,12 +1,13 @@
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
 
 use devtools_endpoint::endpoint::{DOWNLOAD_DIRECTORY, DownloadBehavior, DownloadCancellation, EventPublisher};
 use devtools_endpoint::json::protocol_string;
 use devtools_endpoint::registry::{IdSource, RandomIds};
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, openat, openat2, renameat, renameat_with, RenameFlags, unlinkat};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, mkdirat, openat, openat2, renameat, renameat_with, RenameFlags, unlinkat};
 use url_parser::Url;
 
 pub(crate) struct Offer {
@@ -19,10 +20,28 @@ impl Offer {
     pub(crate) fn from_page(base: &Url, address: String, filename: String, contents: Vec<u8>) -> io::Result<Self> {
         let origin = base.origin().ascii_serialization();
         let token = address.strip_prefix("blob:").and_then(|url| url.strip_prefix(&origin)).and_then(|path| path.strip_prefix('/'));
-        if base.scheme() != "http" || !token.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')) {
+        if !matches!(base.scheme(), "http" | "https") || !token.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(Self { address, filename, contents })
+    }
+
+    pub(crate) fn label(&self) -> Option<&str> {
+        let name = self.filename.as_str();
+        (!name.is_empty() && name.len() <= 48 && !name.starts_with('.') && !name.contains(['/', '\\'])
+            && name.trim() == name && name.bytes().all(|b| b == b' ' || b.is_ascii_graphic()))
+            .then_some(name)
+    }
+
+    pub(crate) fn save(&self, home: &Path) -> io::Result<String> {
+        if !home.is_absolute() || self.label().is_none() { return Err(io::ErrorKind::InvalidInput.into()); }
+        let root = openat2(CWD, home, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+        if let Err(error) = mkdirat(&root, "Downloads", Mode::RWXU) && error != rustix::io::Errno::EXIST {
+            return Err(error.into());
+        }
+        let directory = openat2(&root, "Downloads", OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+        publish_in(directory, &RandomIds.browser_id(), &self.filename, &self.contents,
+            &DownloadCancellation::default(), Conflict::Uniquify)
     }
 }
 
@@ -39,46 +58,51 @@ enum Conflict {
 
 pub(crate) fn archive(events: &EventPublisher, frame: &str, address: String, filename: String, contents: Vec<u8>) -> io::Result<Option<String>> {
     let offer = Offer { address, filename, contents };
-    Batch::default().transfer(events, frame, offer, Conflict::Uniquify)
+    transfer(events, frame, offer, events.download_behavior(), Conflict::Uniquify)
 }
 
 impl Batch {
-    pub(crate) fn deliver(&mut self, events: &EventPublisher, frame: &str, offer: Offer) -> io::Result<()> {
-        self.transfer(events, frame, offer, Conflict::Replace).map(|_| ())
-    }
-
-    fn transfer(&mut self, events: &EventPublisher, frame: &str, offer: Offer, conflict: Conflict) -> io::Result<Option<String>> {
+    pub(crate) fn deliver(&mut self, events: &EventPublisher, frame: &str, offer: Offer, pending: &mut Option<Offer>) -> io::Result<()> {
         self.count += 1;
         self.bytes += offer.contents.len();
         if self.count > 8 || self.bytes > web_protocol::MAX_RESOURCE { return Err(io::ErrorKind::InvalidData.into()); }
         let policy = events.download_behavior();
-        if policy == DownloadBehavior::Default { return Ok(None); }
-        let guid = RandomIds.browser_id();
-        let cancellation = Arc::new(DownloadCancellation::default());
-        events.start_download(&guid, cancellation.clone());
-        events.publish_download(&format!(
-            r#"{{"method":"Browser.downloadWillBegin","params":{{"frameId":{},"guid":"{guid}","url":{},"suggestedFilename":{}}}}}"#,
-            quoted(frame), quoted(&offer.address), quoted(&offer.filename)));
-        let destination = match policy {
-            DownloadBehavior::Allow => Some(offer.filename.as_str()),
-            DownloadBehavior::AllowAndName => Some(guid.as_str()),
-            _ => None,
-        };
-        let total = offer.contents.len();
-        let progress = |state: &str, received: usize, path: &str| events.publish_download(&format!(
-            r#"{{"method":"Browser.downloadProgress","params":{{"guid":"{guid}","totalBytes":{total},"receivedBytes":{received},"state":"{state}"{path}}}}}"#));
-        progress("inProgress", 0, "");
-        let saved = destination.and_then(|name|
-            publish(Path::new(DOWNLOAD_DIRECTORY), &guid, name, &offer.contents, &cancellation, conflict).ok());
-        if let Some(name) = &saved {
-            let path = quoted(&format!("{DOWNLOAD_DIRECTORY}/{name}"));
-            progress("completed", total, &format!(r#","filePath":{path}"#));
-        } else {
-            progress("canceled", 0, "");
+        if policy == DownloadBehavior::Default {
+            if pending.is_none() { *pending = Some(offer); }
+            return Ok(());
         }
-        events.end_download(&guid);
-        Ok(saved)
+        transfer(events, frame, offer, policy, Conflict::Replace).map(|_| ())
     }
+}
+
+fn transfer(events: &EventPublisher, frame: &str, offer: Offer, policy: DownloadBehavior, conflict: Conflict) -> io::Result<Option<String>> {
+    if offer.contents.len() > web_protocol::MAX_RESOURCE { return Err(io::ErrorKind::InvalidData.into()); }
+    if policy == DownloadBehavior::Default { return Ok(None); }
+    let guid = RandomIds.browser_id();
+    let cancellation = Arc::new(DownloadCancellation::default());
+    events.start_download(&guid, cancellation.clone());
+    events.publish_download(&format!(
+        r#"{{"method":"Browser.downloadWillBegin","params":{{"frameId":{},"guid":"{guid}","url":{},"suggestedFilename":{}}}}}"#,
+        quoted(frame), quoted(&offer.address), quoted(&offer.filename)));
+    let destination = match policy {
+        DownloadBehavior::Allow => Some(offer.filename.as_str()),
+        DownloadBehavior::AllowAndName => Some(guid.as_str()),
+        _ => None,
+    };
+    let total = offer.contents.len();
+    let progress = |state: &str, received: usize, path: &str| events.publish_download(&format!(
+        r#"{{"method":"Browser.downloadProgress","params":{{"guid":"{guid}","totalBytes":{total},"receivedBytes":{received},"state":"{state}"{path}}}}}"#));
+    progress("inProgress", 0, "");
+    let saved = destination.and_then(|name|
+        publish(Path::new(DOWNLOAD_DIRECTORY), &guid, name, &offer.contents, &cancellation, conflict).ok());
+    if let Some(name) = &saved {
+        let path = quoted(&format!("{DOWNLOAD_DIRECTORY}/{name}"));
+        progress("completed", total, &format!(r#","filePath":{path}"#));
+    } else {
+        progress("canceled", 0, "");
+    }
+    events.end_download(&guid);
+    Ok(saved)
 }
 
 fn quoted(text: &str) -> String {
@@ -88,10 +112,14 @@ fn quoted(text: &str) -> String {
 }
 
 fn publish(directory: &Path, guid: &str, name: &str, body: &[u8], cancellation: &DownloadCancellation, conflict: Conflict) -> io::Result<String> {
+    let directory = openat2(CWD, directory, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+    publish_in(directory, guid, name, body, cancellation, conflict)
+}
+
+fn publish_in(directory: OwnedFd, guid: &str, name: &str, body: &[u8], cancellation: &DownloadCancellation, conflict: Conflict) -> io::Result<String> {
     if name.starts_with('.') || Path::new(name).file_name().is_none_or(|part| part != name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let directory = openat2(CWD, directory, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
     let temporary = format!(".{guid}.part");
     let mut file = File::from(openat(&directory, temporary.as_str(),
         OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY, Mode::RUSR | Mode::WUSR)?);
@@ -135,10 +163,42 @@ mod tests {
         let base = Url::parse("http://localhost:8201/menu").unwrap();
         let offer = |url: &str| Offer::from_page(&base, url.into(), "file".into(), vec![]);
         assert!(offer("blob:http://localhost:8201/3a-7d").is_ok());
+        let secure = Url::parse("https://shop.test:8443/menu").unwrap();
+        let from_shop = |url: &str| Offer::from_page(&secure, url.into(), "receipt.txt".into(), vec![]);
+        assert!(from_shop("blob:https://shop.test:8443/3a-7d").is_ok());
+        for address in ["blob:http://shop.test:8443/3a", "blob:https://shop.test/3a", "blob:https://other.test:8443/3a"] {
+            assert!(from_shop(address).is_err());
+        }
         for address in ["blob:http://localhost:8201", "blob:http://localhost:8201/", "blob:http://localhost:82010/1",
                         "blob:http://localhost:8201/1/2", "blob:http://localhost:8201/1?x", "blob:https://localhost:8201/1"] {
             assert!(offer(address).is_err(), "{address}");
         }
+    }
+
+    #[test]
+    fn a_window_save_requires_a_legible_leaf_and_a_real_downloads_directory() {
+        let home = std::env::temp_dir().join(format!("desktop-{}", RandomIds.browser_id()));
+        fs::create_dir(&home).unwrap();
+        let mut offer = Offer { address: String::new(), filename: String::new(), contents: b"tea".to_vec() };
+        for name in ["", "../file", ".secret", "a/b", "a\\b", " file", "x ", "a\t", "π", &"m".repeat(49)] {
+            offer.filename = name.into();
+            assert!(offer.label().is_none());
+            assert!(offer.save(&home).is_err());
+        }
+        let folder = home.join("Downloads");
+        assert!(!folder.exists());
+        offer.filename = "receipt.txt".into();
+        assert!(offer.save(Path::new(".")).is_err());
+        symlink(&home, &folder).unwrap();
+        assert!(offer.save(&home).is_err());
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+        fs::remove_file(&folder).unwrap();
+        assert_eq!(offer.save(&home).unwrap(), "receipt.txt");
+        offer.contents.push(b'!');
+        assert_eq!(offer.save(&home).unwrap(), "receipt (1).txt");
+        assert_eq!(fs::read(folder.join("receipt.txt")).unwrap(), b"tea");
+        assert_eq!(fs::read(folder.join("receipt (1).txt")).unwrap(), b"tea!");
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

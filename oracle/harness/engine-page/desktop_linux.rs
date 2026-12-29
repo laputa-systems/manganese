@@ -48,7 +48,12 @@ struct Banner {
     title: String,
     message: String,
     expires: Instant,
-    copy: Option<CopyRequest>,
+    confirmation: Option<Confirmation>,
+}
+
+enum Confirmation {
+    Copy(CopyRequest),
+    Save { loader: String, offer: crate::downloads::Offer },
 }
 
 impl Banner {
@@ -71,23 +76,38 @@ impl Banner {
 }
 
 impl super::Browser {
-    pub(super) fn copy_requests(&mut self) {
+    pub(super) fn desktop_requests(&mut self, standalone: bool) {
         for tab in &mut self.tabs {
-            let Some(request) = tab.mailbox.copy.take() else { continue; };
+            let copy = tab.mailbox.copy.take();
+            let download = tab.window_download.take().filter(|_| standalone);
+            if copy.is_none() && download.is_none() { continue; }
             let Some(desktop) = &mut self.desktop else { continue; };
+            let Some((width, height)) = desktop.size else { continue; };
             if desktop.target.as_deref() != Some(&tab.frame) || desktop.focus != Focus::Visible
-                || desktop.address.is_some() || desktop.unavailable || desktop.copy_pending()
-                || !matches!(desktop.size, Some((w, h)) if w >= 600 && h >= Banner::HEIGHT * 2)
-                || tab.document.is_closed() || !tab.document.url().starts_with("https://") {
+                || desktop.address.is_some() || desktop.unavailable || desktop.awaiting_confirmation()
+                || width < 600 || height < Banner::HEIGHT * 2
+                || tab.document.is_closed() || tab.navigation.is_some() {
                 continue;
             }
-            let Some(extension) = self.extensions.iter().find(|item| item.allows_copy(&tab.mailbox, request.slot))
-                else { continue; };
+            let (title, message, action) = if let Some(request) = copy {
+                if !tab.document.url().starts_with("https://") { continue; }
+                let Some(extension) = self.extensions.iter().find(|item| item.allows_copy(&tab.mailbox, request.slot))
+                    else { continue; };
+                (format!("Clipboard request from {}", extension.id),
+                 format!("Ctrl+Shift+C to copy {} bytes    Esc to cancel", request.text.len()),
+                 Confirmation::Copy(request))
+            } else if let Some(offer) = download {
+                let Some(name) = offer.label() else { continue; };
+                (format!("Download {name}"),
+                 "Ctrl+Shift+S to save in Downloads    Esc to cancel".to_owned(),
+                 Confirmation::Save { loader: tab.loader.clone(), offer })
+            } else {
+                continue;
+            };
+            if !address::fits(width as usize, &title) || !address::fits(width as usize, &message) { continue; }
             desktop.banner = Some(Banner {
-                title: format!("Clipboard request from {}", extension.id),
-                message: format!("Ctrl+Shift+C to copy {} bytes    Esc to cancel", request.text.len()),
+                title, message, confirmation: Some(action),
                 expires: Instant::now() + Duration::from_secs(7),
-                copy: Some(request),
             });
             // Accept a shortcut only after the compositor presents the prompt.
             desktop.focus = Focus::Hidden;
@@ -100,12 +120,12 @@ impl super::Browser {
         if !extension.notification_icons.contains(&notice.icon_url) { return None; }
         let id = last.checked_add(1)?;
         if let Some(desktop) = &mut self.desktop {
-            if desktop.copy_pending() { return None; }
+            if desktop.awaiting_confirmation() { return None; }
             desktop.banner = Some(Banner {
                 title: format!("Extension {package}  |  {}", notice.title),
                 message: notice.message,
                 expires: Instant::now() + Duration::from_secs(5),
-                copy: None,
+                confirmation: None,
             });
             desktop.dirty = true;
         }
@@ -226,40 +246,59 @@ impl Desktop {
         })
     }
 
-    fn copy_pending(&self) -> bool {
-        self.banner.as_ref().is_some_and(|banner| banner.copy.is_some())
+    fn awaiting_confirmation(&self) -> bool {
+        self.banner.as_ref().is_some_and(|banner| banner.confirmation.is_some())
     }
 
-    fn cancel_copy(&mut self) {
-        if self.copy_pending() {
+    fn cancel_confirmation(&mut self) {
+        if self.awaiting_confirmation() {
             self.banner = None;
             self.dirty = true;
         }
     }
 
-    fn copy_shortcut(&mut self, key: &Key, event: &Event) -> bool {
-        if key.transition != Transition::Pressed || !self.copy_pending() { return false; }
+    fn respond(&mut self, key: &Key, event: &Event, tab: &Tab) -> bool {
+        if key.transition != Transition::Pressed { return false; }
         let Event::Key { serial, .. } = event else { return false; };
-        let confirm = match (key.modifiers & !(2 | 16), key.keysyms.as_slice()) {
-            (5, [0x43 | 0x63]) => true,
-            (_, [0xff1b]) => false,
+        let Some(banner) = self.banner.as_mut() else { return false; };
+        let Some(action) = &banner.confirmation else { return false; };
+        let confirm = match (action, key.modifiers & !(2 | 16), key.keysyms.as_slice()) {
+            (Confirmation::Copy(_), 5, [0x43 | 0x63]) | (Confirmation::Save { .. }, 5, [0x53 | 0x73]) => true,
+            (_, _, [0xff1b]) => false,
             _ => return false,
         };
         self.shortcuts.push(key.evdev);
         self.dirty = true;
-        if let Some(banner) = self.banner.take()
-            && let Some(request) = banner.copy
-            && confirm && !request.answer.is_closed() && Instant::now() < banner.expires
-        {
-            let copied = self.clipboard.copy(&mut self.window, *serial, &request.text);
-            let _ = request.answer.try_send(copied);
+        let action = banner.confirmation.take();
+        let approved = confirm && Instant::now() < banner.expires && tab.navigation.is_none();
+        self.banner = None;
+        if approved {
+            match action {
+                Some(Confirmation::Copy(request)) if !request.answer.is_closed() => {
+                    let copied = self.clipboard.copy(&mut self.window, *serial, &request.text);
+                    let _ = request.answer.try_send(copied);
+                }
+                Some(Confirmation::Save { loader, offer }) if tab.loader == loader => {
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let saved = home.and_then(|home| offer.save(&home).ok());
+                    let (title, message) = match saved {
+                        Some(name) => ("Saved in Downloads", name),
+                        None => ("Download failed", "Cannot save the file in Downloads".into()),
+                    };
+                    self.banner = Some(Banner {
+                        title: title.into(), message, confirmation: None,
+                        expires: Instant::now() + Duration::from_secs(5),
+                    });
+                }
+                _ => {}
+            }
         }
         true
     }
 
     pub(super) fn navigated(&mut self, frame: &str) {
         if self.target.as_deref() == Some(frame) {
-            self.cancel_copy();
+            self.cancel_confirmation();
             self.address = None;
             self.focus = Focus::Hidden;
             self.dirty = true;
@@ -281,12 +320,12 @@ impl Desktop {
     pub(super) fn pump(&mut self, tabs: &mut [Tab], publisher: &EventPublisher,
                        requests: &super::NavigationReceiver) -> io::Result<bool> {
         if self.banner.as_ref().is_some_and(|banner| Instant::now() >= banner.expires
-            || banner.copy.as_ref().is_some_and(|request| request.answer.is_closed())) {
+            || matches!(&banner.confirmation, Some(Confirmation::Copy(request)) if request.answer.is_closed())) {
             self.banner = None;
             self.dirty = true;
         }
         if publisher.sync_foreground(&mut self.target) {
-            self.cancel_copy();
+            self.cancel_confirmation();
             self.address = None;
             self.focus = Focus::Hidden;
             self.dirty = true;
@@ -299,7 +338,7 @@ impl Desktop {
         let batch: Vec<_> = self.window.poll_events().map_err(wayland)?.collect();
         for event in batch {
             if matches!(event, Event::KeyboardLeave { .. }) {
-                self.cancel_copy();
+                self.cancel_confirmation();
                 self.shortcuts.clear();
             }
             if matches!(event, Event::KeyboardLeave { .. } | Event::Selection { .. })
@@ -317,7 +356,7 @@ impl Desktop {
                     continue;
                 }
                 if self.focus == Focus::Visible && let Some(tab) = current.as_deref() {
-                    if self.copy_shortcut(key, &event) { continue; }
+                    if self.respond(key, &event, tab) { continue; }
                     if let Some(address) = &mut self.address {
                         if key.transition == Transition::Pressed {
                             self.shortcuts.push(key.evdev);
@@ -339,7 +378,7 @@ impl Desktop {
                         && matches!(key.keysyms.as_slice(), [0x4c | 0x6c])
                     {
                         self.shortcuts.push(key.evdev);
-                        self.cancel_copy();
+                        self.cancel_confirmation();
                         self.address = Some(Address::new(tab.document.url()));
                         self.dirty = true;
                         continue;
@@ -350,7 +389,7 @@ impl Desktop {
                     if self.focus == Focus::Visible {
                         publisher.tab_command(self.target.as_deref(), command);
                         if publisher.sync_foreground(&mut self.target) {
-                            self.cancel_copy();
+                            self.cancel_confirmation();
                             self.focus = Focus::Hidden;
                             self.dirty = true;
                             switched = true;
@@ -366,7 +405,7 @@ impl Desktop {
             let action = match event {
                 Event::Close => return Ok(false),
                 Event::Configure { width, height } => {
-                    self.cancel_copy();
+                    self.cancel_confirmation();
                     if let Some(address) = &mut self.address { address.frame = None; }
                     self.size = Some(dimensions(width, height)?);
                     self.dirty = true;
@@ -500,7 +539,7 @@ mod tests {
 
     #[test]
     fn notification_text_and_background_stay_inside_the_banner() {
-        let banner = Banner { title: "Extension".into(), message: "Tea π".into(), expires: Instant::now(), copy: None };
+        let banner = Banner { title: "Extension".into(), message: "Tea π".into(), expires: Instant::now(), confirmation: None };
         for (w, h) in [(1, 1), (17, 45), (42, 84), (127, 115)] {
             let mut pixels = vec![0; w * h * 4];
             banner.paint(&mut pixels, w, h as u32);

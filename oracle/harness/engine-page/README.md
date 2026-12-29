@@ -1313,8 +1313,9 @@ browser navigation queue. The browser connects to
 by the compositor. It handles configure, frame and buffer callbacks
 alongside the page commands. The selected page fills the window. The compositor supplies pointer events, wheel movement
 and an XKB keymap. Printable keys can include a consumed Shift.
-The browser owns [tab shortcuts](#desktop-tab-selection). Clipboard
-and text input methods remain open.
+The browser owns [tab shortcuts](#desktop-tab-selection), the address
+clipboard and [download prompts](#document-blob-downloads). Input
+method support remains open.
 
 After [building the static browser](#reproduce-on-threadripper), use
 the XKB data from the [client setup](../../launch/contract/shadowdriver/README.md)
@@ -1342,10 +1343,12 @@ run_page_trial "$p/journey.py" --limits delegated --browser "$browser" \
 The remote host uses `MANGANESE_PEER_DESKTOP` for explicit input
 through Tinyland. It accepts commands on a private socket. First,
 launch twice with no debugger and the same private profile. Enter
-the menu address, type an initial, reserve tea and quit. The second
-launch must recover the order from local storage, request the
-matching receipt and present the confirmation. The fixture checks
-all four requests, the colors on the display and both clean exits.
+the menu address, type an initial, reserve tea and save a receipt.
+The second launch must recover the order from local storage and
+request its confirmation. On each launch dismiss the first download
+with Escape, then confirm a second offer. Compare the original and
+restored receipts in the temporary home's Downloads folder. Check
+the exact requests, window colors, private modes and clean exits.
 
 In a separate window with CDP, a pickup form checks
 a trusted click, key presses, an edit and a wheel event. It fetches
@@ -1917,7 +1920,7 @@ frame access remain outside this test.
 
 ### Document blob downloads
 
-The page can offer an HTTP document's own blob when LibWeb
+An HTTP or HTTPS page can offer its own blob when LibWeb
 processes an anchor with a download name. The renderer keeps
 [its own store](blob-local.patch). It has no Ladybird Hub, so
 creating a URL no longer allocates a shared buffer for the Hub.
@@ -1944,9 +1947,25 @@ both policies, checks immediate revocation, an empty file and
 explicit denial. Direct Ladybird's CDP adapter rejects
 `Browser.setDownloadBehavior`.
 
-This is a local blob journey. It does not exercise HTTP attachment
-responses, navigation, restart, a desktop prompt or extension
-downloads. Keep those and the full Shadowdriver client open.
+Repeat the five policies and payloads on an intercepted HTTPS
+document with a nondefault port. Require the exact blob origin
+including the scheme and port. This exercises document handling.
+The network tests cover the TLS handshake separately.
+
+Without a CDP listener the [Tinyland window](#tinyland-window)
+can present one offer for its active document. The name must fit
+on screen in full and use at most 48 printable ASCII bytes, with
+no surrounding spaces. Use Ctrl+Shift+S after the prompt appears
+to save in `$HOME/Downloads`. Escape, leaving the tab and seven
+seconds of inactivity cancel. The browser opens the directory
+without following links and creates it with mode 0700 if absent.
+Files use mode 0600. A name collision leaves the old file intact
+and adds a number before the final extension. No application
+opens automatically. The clipboard shortcut cannot approve a save.
+
+The appliance requires a debugging endpoint and follows the CDP
+policy. Keep attachment responses, resumable transfers and a
+general file picker open.
 
 ### HTTP form submissions
 
@@ -2331,17 +2350,22 @@ right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
-With Vanadium `5f0a3a2b`, [the new pair](#static-results) each passed
+With Vanadium `28995706`, [the new pair](#static-results) each passed
 94 Tinyland and 94 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
 [clipboard consent](#copying-subtitles),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,759,488 bytes
-during the crawler and 125,743,104 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,919,232 bytes
+during the crawler and 125,841,408 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
+On the first Crabc document-download run the renderer disconnected
+during the second profile's navigation to `css/css-color/rgba-005.html`.
+There was no pressure event. Two further complete runs passed both
+profiles. Alternating local and data pages in 600 new targets with
+screenshots also passed. The disconnect remains unexplained.
 Both passed 4/4 Linux checks and 19/23 [managed SDK tests](#managed-sdk-tests).
 The interval case passed on both. Keep tracking the earlier miss.
 
@@ -2598,7 +2622,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `5f0a3a2b` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `28995706` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -3397,15 +3421,15 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,866,744 byte static PIE,
-SHA-256 `6725340ecbc9bf734f6d1caaf504567602ef615b668eb7fa32b65e142c1e81b6`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/5f0a3a2b47dca96a98a0ee1cb9ada622d7beb0e7/tools/libweb-probe)
+On 2026-12-29 the browser linked a 163,848,696 byte static PIE,
+SHA-256 `fc37b7ab69d47e123322474bfd2601d2d22ddb80d125f58363f2fdf76377861d`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/2899570600b6cbe0e68df98ea96b2301423fa691/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 164,292,656 bytes, SHA-256
-`52cd85f03d2404d9d7c2ad08e2a6196ea222f176c35f876ab2e6debd93d15bf4`.
+The Crabc build was 164,274,608 bytes, SHA-256
+`99395db6ded3ca96832feec5eae83a53393d4624bc9213330cddd71506672165`.
 A second static replay reproduced both binaries and the musl link
-inventory byte for byte. Both report `7337fbfaddcd`. To repeat the
+inventory byte for byte. Both report `2daf255e43f9`. To repeat the
 build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
@@ -3426,10 +3450,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,588 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,712,512 bytes charged and the whole trial at
-  150,282,240. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,413,504 renderer bytes.
+  page used 88,656 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,642,880 bytes charged and the whole trial at
+  150,487,040. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,765,760 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3454,7 +3478,7 @@ That grade excludes browser integration.
   delegated pool for each trial passed on each libc. The cause
   remains open. Keep the immediate replacement check.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 132,200 KiB under
+  page or network worker. Network virtual size was 132,204 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3482,7 +3506,7 @@ That grade excludes browser integration.
 
 Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,400 bytes
 of text across 19 Ladybird components. Six additional facade objects
-contributed 208,250 bytes. Some of the largest inputs follow.
+contributed 208,394 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

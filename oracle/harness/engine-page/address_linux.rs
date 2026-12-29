@@ -166,6 +166,11 @@ pub(super) fn unavailable(width: usize, height: usize) -> Vec<u8> {
     pixels
 }
 
+pub(super) fn fits(width: usize, text: &str) -> bool {
+    text.bytes().all(|c| c == b' ' || c.is_ascii_graphic())
+        && 34 + text.bytes().map(|c| usize::from(glyph(c)[0])).sum::<usize>() < width
+}
+
 pub(super) fn draw_text(pixels: &mut [u8], width: usize, text: &[u8]) {
     let mut x = 14;
     for &c in text {
@@ -240,6 +245,14 @@ mod tests {
         bar.insert(&"b".repeat(web_protocol::MAX_PATH));
         assert!(bar.rejected);
         assert_eq!(bar.text, "teast");
+    }
+
+    #[test]
+    fn prompts_must_fit_without_losing_the_end_of_a_file_name() {
+        assert!(fits(600, "Download receipt.txt"));
+        assert!(!fits(600, &"W".repeat(94)));
+        assert!(!fits(600, "receipt\n.txt"));
+        assert!(!fits(600, "π.txt"));
     }
 
     #[test]
