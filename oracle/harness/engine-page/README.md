@@ -2266,14 +2266,14 @@ right-click, Organizer, settings directly and through the popup,
 offscreen transfers and installed page capture. This checks specific
 flows of the real suite. Other extension features remain open.
 
-With Vanadium `939dc8a8`, [the new pair](#static-results) each passed
-92 Tinyland and 92 headless journeys, the full paired checks above
+With Vanadium `dbc52674`, [the new pair](#static-results) each passed
+93 Tinyland and 93 headless journeys, the full paired checks above
 including the installed worker restart, the [video transcript](#reading-a-video-transcript),
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,325,312 bytes
-during the crawler and 125,194,240 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,308,928 bytes
+during the crawler and 125,038,592 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 Both passed 4/4 Linux checks and 19/23 [managed SDK tests](#managed-sdk-tests).
@@ -2541,7 +2541,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `939dc8a8` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `dbc52674` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2769,18 +2769,22 @@ Out-of-process children, new navigation in an existing child,
 independent child history and frame-specific DevTools sessions
 remain open.
 
-### Same-origin PNG files
+### Same-origin PNG and JPEG files
 
 The static page uses the document's resource channel for images.
 The browser checks origin, method, path, a successful HTTP status
-and the `image/png` media type. The page receives a sealed binary
-attachment. Style sheets and scripts still require UTF-8.
-The [existing Rust decoder](png.rs) runs in the confined renderer.
-It accepts one noninterlaced, unmanaged frame up to 4 MiB encoded,
-8,192 pixels per side and 2,097,152 pixels total. It expands palettes
-and packed samples to 8-bit channels. Animated and ICC-tagged images
-remain unsupported. A local size-sealed file holds the straight RGBA
-pixels. LibCore needs a writable mapping, so the file stays inside
+and the `image/png` or `image/jpeg` media type. Reject PNG bytes
+served as JPEG and the reverse. Extension workers still accept only
+PNG images. The page receives a sealed binary attachment. Style sheets
+and scripts still require UTF-8.
+The [renderer](image.rs) uses the existing Rust codecs. Allow one
+frame up to 4 MiB encoded, 8,192 pixels per side and 2,097,152
+pixels total. For noninterlaced PNG it expands palettes and packed
+samples to 8-bit channels. [JPEG](jpeg.rs) accepts single-scan,
+8-bit grayscale, RGB or YCbCr input. Reject APP1 and APP2 before
+decoding, including EXIF orientation and ICC profiles. Animated,
+progressive and color-managed images remain unsupported.
+A local size-sealed file holds the straight RGBA pixels. LibCore needs a writable mapping, so the file stays inside
 the renderer. Files sent across the page socket keep the write seal.
 
 [The binding change](image.patch) queues the result with the live
@@ -2790,9 +2794,14 @@ and the painter binds their IDs for one replay. There is no image
 worker or new renderer permission.
 
 Run `--case image` for a one-pixel red sample scaled to 96 by 96.
+Run `--case jpeg-image` to display the [2 by 2 JPEG](../../probes/capability/fixtures/sample.jpg)
+in a 96-pixel square. Check intrinsic dimensions, removal from view
+and exact equality with the same document painted in `#fe0000`.
+Hydrogen r2 and the direct host both passed this comparison.
 Run `--case png` for a red and blue image and an indexed background.
 The two captures must match equivalent CSS boxes and survive hiding
-and showing the element. Bad bytes, a MIME mismatch, a missing file
+and showing the element. Bad bytes, a short JPEG, both swapped
+media types, an unrelated type, a missing file
 and a PNG over 4 MiB must leave the DOM usable but refuse partial
 screenshots, even after removing the element. The server log must
 show no GET for an image on a second loopback port, then a successful
@@ -3313,14 +3322,14 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,019,160 byte static PIE,
-SHA-256 `9b0322cf19c70e6f5c93aa37dd9e8a7a69e477a02a821fe9c0c44e4b7871c0da`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/939dc8a8f2f738ae00ecb3e6a306530aeb067767/tools/libweb-probe)
+On 2026-12-29 the browser linked a 163,161,736 byte static PIE,
+SHA-256 `834446ee55ebff6cdd688396cf2ad00317de31663a9235bd1bc3ed45ef02ccfb`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/dbc5267478258e5d606b1d71cd0303b213172ec8/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 163,449,168 bytes, SHA-256
-`46b901b77913ee1c9f5ccaf70b22b7a49ebfe067181591faf0e0fe72a4675db3`.
-Both report `2ff9dd98eefe`. To repeat the build label, start a
+The Crabc build was 163,591,744 bytes, SHA-256
+`014e51e9152f2143b243b45465d7038457301e8e7337551f94e07c23620200aa`.
+Both report `da0af24e61a7`. To repeat the build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
 The page-linked shells matched the [first portable pair](#portable-donor-inputs)
@@ -3330,7 +3339,7 @@ That grade excludes browser integration.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 92 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 93 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -3340,10 +3349,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,132 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,233,280 bytes charged and the whole trial at
-  148,127,744. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,130,880 renderer bytes.
+  page used 88,340 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,491,328 bytes charged and the whole trial at
+  148,230,144. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,196,416 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3362,7 +3371,7 @@ That grade excludes browser integration.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 131,548 KiB under
+  page or network worker. Network virtual size was 131,684 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -3374,7 +3383,7 @@ That grade excludes browser integration.
   now complete. The [child document](#local-frame-behavior) in the custom
   elements test added five passes. A GET form targeting a named child
   added the last two in the directionality test. With
-  [indexed PNG](#same-origin-png-files) the fixed background image
+  [indexed PNG](#same-origin-png-and-jpeg-files) the fixed background image
   matched its reference. For custom elements, form directionality
   and the CSS image, a process trace on an
   [earlier build](https://github.com/laputa-systems/manganese/tree/adde8d11/oracle/harness/engine-page#static-results)
@@ -3390,7 +3399,7 @@ That grade excludes browser integration.
 
 Of 961 C++ inputs reported by Ninja, 676 contributed 4,896,400 bytes
 of text across 19 Ladybird components. Six additional facade objects
-contributed 207,482 bytes. Some of the largest inputs follow.
+contributed 207,818 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|

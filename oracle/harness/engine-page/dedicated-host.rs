@@ -180,17 +180,15 @@ async fn extension_asset(
     };
     super::checkpoint(deadline, &revoked)?;
     if response.head.response_code() != 200 { return Err(invalid()); }
-    if json && response.head.normalized_header(b"Content-Type").is_some_and(|value| {
-        let mime = value.split(|&c| c == b';').next().unwrap_or_default();
-        http1::http_util::trim_lws(mime).eq_ignore_ascii_case(b"application/json")
-    }) {
+    if json && super::has_mime(&response.head, b"application/json") {
         super::delivery(&response.head, super::Kind::Xhr)?;
         if response.body.len() > super::Kind::Xhr.limit() || std::str::from_utf8(&response.body).is_err() {
             return Err(invalid());
         }
         return Ok(background::WorkerAsset::Json(response.body));
     }
-    if intercept_only || response.body.len() > super::Kind::Image.limit() || !events.granted_origin(extension, &origin) {
+    if intercept_only || !super::has_mime(&response.head, b"image/png")
+        || response.body.len() > super::Kind::Image.limit() || !events.granted_origin(extension, &origin) {
         return Err(invalid());
     }
     super::delivery(&response.head, super::Kind::Image)?;

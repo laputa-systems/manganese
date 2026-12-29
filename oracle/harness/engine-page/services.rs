@@ -9,8 +9,8 @@ use web_protocol::{CookieFailure, Destination, FromPage, MAX_COOKIE, MAX_REFEREN
 use super::packet;
 
 #[cfg(feature = "embedded")]
-#[path = "png.rs"]
-mod png;
+#[path = "image.rs"]
+mod image;
 
 #[cfg(feature = "embedded")]
 #[path = "jpeg.rs"]
@@ -185,11 +185,11 @@ pub(super) fn install() -> io::Result<()> {
     #[cfg(feature = "embedded")]
     {
         // SAFETY: The decoder outlives LibWeb and consumes each input synchronously.
-        if !unsafe { lb_install_image_decoder(png::decode) } {
+        if !unsafe { lb_install_image_decoder(image::decode) } {
             return Err(io::Error::other("image decoder installation failed"));
         }
         // SAFETY: Both callbacks outlive LibWeb. No pixel or stream pointer escapes a callback.
-        if !unsafe { lb_install_canvas(png::blank, jpeg::encode) } {
+        if !unsafe { lb_install_canvas(image::blank, jpeg::encode) } {
             return Err(io::Error::other("canvas installation failed"));
         }
     }

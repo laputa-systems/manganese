@@ -76,11 +76,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,019,160 byte file with embedded fonts. All 92 browser journeys,
+  163,161,736 byte file with embedded fonts. All 93 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,233,280 charged
-  bytes and at 107,130,880 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,491,328 charged
+  bytes and at 107,196,416 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -189,7 +189,7 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 92 journeys in each mode with the same 163,449,168-byte
+  passed all 93 journeys in each mode with the same 163,591,744-byte
   Crabc executable. The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
   checks. Track the earlier interval miss under load. Require both modes for
@@ -233,9 +233,9 @@ This is the single plan for this repository: all current and future work, and th
   diagnostics before and after that fix. Both LLVM and
   strict Forge passed 33 standalone tests in debug and release.
   Independent source review closed for one page per process at
-  `7bf882a6` with Vanadium `1562265`. [PNG files](../oracle/harness/engine-page/README.md#same-origin-png-files)
-  now load through the browser. A scaled image and an indexed CSS
-  background matched reference boxes. The fixed background case in
+  `7bf882a6` with Vanadium `1562265`. [PNG and JPEG files](../oracle/harness/engine-page/README.md#same-origin-png-and-jpeg-files)
+  now load through the browser. Scaled PNG and JPEG images and an
+  indexed CSS background matched reference boxes. The fixed background case in
   the web sample passed in both profiles. The [local frame checks](../oracle/harness/engine-page/README.md#local-frame-behavior)
   cover initial same-origin HTTP and inline documents, clipped
   pixels, trusted input, network events and response bodies.

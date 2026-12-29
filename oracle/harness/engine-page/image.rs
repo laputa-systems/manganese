@@ -1,4 +1,4 @@
-//! Single-frame PNGs for the embedded software renderer.
+//! Single-frame PNG and JPEG images for the embedded software renderer.
 use std::os::fd::IntoRawFd;
 
 use img_png::{ColorType, Decoder, Event};
@@ -6,15 +6,20 @@ use img_png::{ColorType, Decoder, Event};
 const MAX_INPUT: usize = 4 << 20;
 const MAX_PIXELS: usize = 2 << 20;
 
+pub(super) fn pixel_count(width: u32, height: u32) -> Option<usize> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    (pixels != 0 && pixels <= MAX_PIXELS && width.max(height) <= 8192).then_some(pixels)
+}
+
 fn rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) { return super::jpeg::rgba(bytes); }
     let mut decoder = Decoder::new(16 << 20);
     decoder.push(bytes).ok()?;
     decoder.finish();
     let Event::Header(header) = decoder.next_event().ok()? else { return None; };
     let (width, height) = (header.width, header.height);
-    let pixels = (width as usize).checked_mul(height as usize)?;
-    if pixels == 0 || pixels > MAX_PIXELS || width.max(height) > 8192
-        || header.interlaced || header.animation_control.is_some() || header.frame_control.is_some()
+    let pixels = pixel_count(width, height)?;
+    if header.interlaced || header.animation_control.is_some() || header.frame_control.is_some()
         || header.icc_profile.is_some() {
         return None;
     }
@@ -43,7 +48,7 @@ fn rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, out))
 }
 
-/// Decode one PNG. Return -1 without changing the outputs on failure.
+/// Decode one PNG or JPEG. Return -1 without changing the outputs on failure.
 ///
 /// # Safety
 ///
@@ -94,16 +99,56 @@ mod tests {
         file
     }
 
+    fn unpack(bytes: &[u8], width: &mut u32, height: &mut u32) -> i32 {
+        // SAFETY: The slice and two distinct outputs are live and disjoint throughout decode.
+        unsafe { decode(bytes.as_ptr(), bytes.len(), width, height) }
+    }
+
+    const SAMPLE: &[u8] = include_bytes!("../../probes/capability/fixtures/sample.jpg");
+
+    #[test]
+    fn baseline_jpeg_uses_straight_rgba_in_a_private_pixel_file() {
+        use std::os::unix::fs::FileExt;
+
+        let (mut w, mut h) = (0, 0);
+        let fd = unpack(SAMPLE, &mut w, &mut h);
+        // SAFETY: Successful decode returns an owned descriptor, transferred here once.
+        let file = unsafe { private_pixels(fd, 16) };
+        assert_eq!((w, h), (2, 2));
+        let mut pixels = [0; 16];
+        file.read_exact_at(&mut pixels, 0).unwrap();
+        assert_eq!(pixels.as_slice(), [254, 0, 0, 255].repeat(4));
+    }
+
+    #[test]
+    fn refused_jpeg_does_not_publish_dimensions_or_pixels() {
+        let reject = |bytes: &[u8]| {
+            let (mut w, mut h) = (7, 9);
+            assert_eq!(unpack(bytes, &mut w, &mut h), -1);
+            assert_eq!((w, h), (7, 9));
+        };
+        reject(&SAMPLE[..4]);
+        reject(&SAMPLE[..SAMPLE.len() - 2]);
+        for marker in [0xe1, 0xe2] {
+            let mut data = SAMPLE.to_vec();
+            data.splice(2..2, [0xff, marker, 0, 4, 1, 2]);
+            reject(&data);
+        }
+        let sof = SAMPLE.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        for (width, height) in [(8193u16, 1u16), (2049, 1024)] {
+            let mut data = SAMPLE.to_vec();
+            data[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
+            data[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
+            reject(&data);
+        }
+    }
+
     #[test]
     fn decoded_pixels_are_writable_only_inside_a_fixed_extent() {
         use std::os::unix::fs::FileExt;
 
         let pixel = [21, 42, 63, 84];
         let mut input = img_png::encode(1, 1, ColorType::Rgba, BitDepth::Eight, &pixel, img_png::Compression::Low).unwrap();
-        let unpack = |bytes: &[u8], width: &mut u32, height: &mut u32| {
-            // SAFETY: The slice and two distinct outputs are live and disjoint throughout decode.
-            unsafe { decode(bytes.as_ptr(), bytes.len(), width, height) }
-        };
         let (mut w, mut h) = (0, 0);
         let fd = unpack(&input, &mut w, &mut h);
         // SAFETY: Successful decode returns an owned descriptor, transferred here once.

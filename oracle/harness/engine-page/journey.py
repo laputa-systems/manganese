@@ -65,6 +65,7 @@ class Case(StrEnum):
     INSERT = 'insert'
     IMAGE = 'image'
     PNG = 'png'
+    JPEG_IMAGE = 'jpeg-image'
     CANVAS = 'canvas'
     JPEG = 'jpeg'
     CHILD = 'child'
@@ -325,7 +326,8 @@ def application(
             elif self.path == '/cross' and image_origin is not None:
                 content = 'text/html'
                 body = f'<!doctype html><img id=tile src="{image_origin}/stripes.png">'.encode()
-            elif self.path in ('/bad', '/wrong-type', '/missing', '/large', '/stripes'):
+            elif self.path in ('/bad', '/wrong-type', '/missing', '/large', '/stripes',
+                               '/png-as-jpeg', '/jpeg-as-png', '/truncated-jpeg'):
                 content = 'text/html'
                 body = (f'<!doctype html><style>body{{margin:0}}img{{display:block}}</style>'
                         f'<img id=tile src="{self.path}.png">').encode()
@@ -333,6 +335,12 @@ def application(
                 content = 'text/html'
                 body = (f'<!doctype html><style>body{{margin:0}}#tile{{width:128px;height:96px;'
                         f'background:url({self.path}.png) no-repeat}}</style><div id=tile></div>').encode()
+            elif self.path == '/png-as-jpeg.png':
+                content, body = 'image/jpeg', striped_png(indexed=False)
+            elif self.path == '/jpeg-as-png.png':
+                content, body = 'image/png', SAMPLE_JPEG.read_bytes()
+            elif self.path == '/truncated-jpeg.png':
+                content, body = 'image/jpeg', SAMPLE_JPEG.read_bytes()[:-2]
             elif self.path in ('/bad.png', '/wrong-type.png', '/missing.png', '/large.png', '/stripes.png', '/pattern.png'):
                 content = 'text/plain' if self.path == '/wrong-type.png' else 'image/png'
                 body = b'invalid' if self.path == '/bad.png' else striped_png(
@@ -3116,10 +3124,19 @@ def child_load(client: capture.Cdp) -> None:
             print('two hidden child documents loaded local scripts and retained separate globals and bodies', flush=True)
 
 
+SAMPLE_JPEG = Path(__file__).resolve().parents[2] / 'probes/capability/fixtures/sample.jpg'
+
+
 def painted_resource(client: capture.Cdp, case: Case) -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        if case is Case.IMAGE:
+        color = 'red'
+        if case is Case.JPEG_IMAGE:
+            (root / 'sample.jpg').write_bytes(SAMPLE_JPEG.read_bytes())
+            element = '<img id=tile src=sample.jpg>'
+            ready = "tile.complete && tile.naturalWidth===2 && tile.naturalHeight===2"
+            color = '#fe0000'
+        elif case is Case.IMAGE:
             (root / 'red.png').write_bytes(base64.b64decode(
                 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='))
             element = '<img id=tile src=red.png>'
@@ -3134,12 +3151,16 @@ def painted_resource(client: capture.Cdp, case: Case) -> None:
             '<!doctype html><style>body{background:white;margin:0}#tile{display:block;border:0;'
             'width:96px;height:96px}</style>' + element, encoding='utf-8')
         with capture.serve(root) as origin, capture.visit(client, origin + '/main.html') as page:
+            if case is Case.JPEG_IMAGE and text(client, page, '[innerWidth,innerHeight].join()') != '800,600':
+                client.send('Emulation.setDeviceMetricsOverride', {
+                    'width': 800, 'height': 600, 'deviceScaleFactor': 1, 'mobile': False,
+                }, session=page)
             if text(client, page, f'String({ready})') != 'true':
                 raise ValueError(f'{case} did not finish loading')
             painted = screenshot(client, page)
             text(client, page, "tile.remove();'empty'")
             blank = screenshot(client, page)
-            text(client, page, "document.body.innerHTML='<div id=tile style=background:red></div>'; 'red'")
+            text(client, page, f"document.body.innerHTML='<div id=tile style=background:{color}></div>'; 'red'")
             reference = screenshot(client, page)
             if painted != reference or painted == blank:
                 raise ValueError(f'{case} failed paint comparison {painted=} {blank=} {reference=}')
@@ -3325,7 +3346,8 @@ def network_png(client: capture.Cdp) -> None:
         application(ANSWER, image_origin=other.removesuffix('/menu')) as (menu, requests, _, _),
     ):
         root = menu.removesuffix('/menu')
-        for path in ['/bad', '/wrong-type', '/missing', '/large', '/cross', '/gone', '/stripes', '/pattern']:
+        for path in ['/bad', '/wrong-type', '/missing', '/large', '/cross', '/gone',
+                     '/png-as-jpeg', '/jpeg-as-png', '/truncated-jpeg', '/stripes', '/pattern']:
             with capture.visit(client, root + path) as page:
                 paths = [path] if path == '/cross' else [path, path + '.png']
                 for expected in paths:
@@ -4407,6 +4429,7 @@ def connected(browser: Native, profile: Path | None = None, *, extensions: tuple
 
 
 CONTROL_CASES = {
+    Case.JPEG_IMAGE: lambda client: painted_resource(client, Case.JPEG_IMAGE),
     Case.PROMISES: promises,
     Case.TAB_TARGETS: tab_targets,
     Case.ISOLATED_WORLD: isolated_world,
@@ -5640,7 +5663,7 @@ def extension_assets(browser: Native | capture.Cdp) -> None:
     html = b'<!doctype html><title>Order</title><link rel=icon href=data:,>'
     png = striped_png(indexed=True)
     path = '/tile.png?order=1'
-    assets = {'/menu': ('text/html', html), path: ('image/png', png)}
+    assets = {'/menu': ('text/html', html), path: ('image/png', png), '/tile.jpg': ('image/jpeg', SAMPLE_JPEG.read_bytes())}
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         identity = extension_path_id(root)
@@ -5667,14 +5690,16 @@ def extension_assets(browser: Native | capture.Cdp) -> None:
                     if isinstance(browser, Native):
                         loader.write_text('throw Error("replaced")', encoding='utf-8')
                     target, popup = open_popup(client, identity, url, 'Save')
-                    address = url.removesuffix('/menu') + path + '#part'
-                    result = client.send('Runtime.evaluate', {
-                        'expression': f'chrome.runtime.sendMessage({json.dumps(address)})',
-                        'returnByValue': True, 'awaitPromise': True,
-                    }, session=popup, timeout=10)
-                    expected = [200, 'image/png', base64.b64encode(png).decode()] if grant else ['denied']
-                    if result['result'].get('value') != ['const receipt = 21;', *expected]:
-                        raise ValueError(f'worker fetch with grant={grant} returned {result!r}')
+                    def read_asset(resource: str, expected: list[str | int]) -> None:
+                        address = url.removesuffix('/menu') + resource + '#part'
+                        result = client.send('Runtime.evaluate', {
+                            'expression': f'chrome.runtime.sendMessage({json.dumps(address)})',
+                            'returnByValue': True, 'awaitPromise': True,
+                        }, session=popup, timeout=10)
+                        if result['result'].get('value') != ['const receipt = 21;', *expected]:
+                            raise ValueError(f'worker fetch of {resource} with grant={grant} returned {result!r}')
+
+                    read_asset(path, [200, 'image/png', base64.b64encode(png).decode()] if grant else ['denied'])
                     expect_paths(requests, '/menu')
                     observed.get(timeout=5)
                     if grant:
@@ -5684,6 +5709,10 @@ def extension_assets(browser: Native | capture.Cdp) -> None:
                     elif isinstance(browser, Native) and not observed.empty():
                         raise ValueError('an ungranted request reached the server')
                     if local_read:
+                        read_asset('/tile.jpg', ['denied'])
+                        name, headers = observed.get(timeout=5)
+                        if name != '/tile.jpg' or 'cookie' in headers:
+                            raise ValueError(f'wrong JPEG path or credentials for {name}')
                         local_extension_read(client, identity)
                     client.send('Target.closeTarget', {'targetId': target})
                     if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != popup:

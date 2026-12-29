@@ -26,9 +26,13 @@
              self.pending.push(Pending { serial, transfer: Box::pin(transfer) });
 --- a/crates/manganese/src/network.rs
 +++ b/crates/manganese/src/network.rs
-@@ -273,3 +273,7 @@
+@@ -273,3 +273,11 @@
          if !http1::redirect::is_redirect_status(response.head.response_code()) {
 -            let request_format = request_format(&response.head, navigation.kind());
++            if navigation.kind() == Kind::Image
++                && has_mime(&response.head, b"image/jpeg") != response.body.starts_with(&[0xff, 0xd8, 0xff]) {
++                return Err(io::Error::new(io::ErrorKind::InvalidData, "Image type mismatch"));
++            }
 +            let request_format = if navigation.is_live_resource() && matches!(navigation.kind(), Kind::Style | Kind::Script) {
 +                Some(web_protocol::ResponseFormat::Text)
 +            } else {

@@ -12,7 +12,15 @@
              Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
 +            Self::Image => 4 << 20,
          }
-@@ -206,2 +207,6 @@
+@@ -205,3 +206,14 @@
++fn has_mime(head: &HttpResponseHeaders, expected: &[u8]) -> bool {
++    head.normalized_header(b"Content-Type").is_some_and(|value| {
++        let mime = value.split(|&c| c == b';').next().unwrap_or_default();
++        http1::http_util::trim_lws(mime).eq_ignore_ascii_case(expected)
++    })
++}
++
+ fn delivery(head: &HttpResponseHeaders, kind: Kind) -> io::Result<()> {
      check_policy(head)?;
 +    if kind == Kind::ChildDocument && (head.response_code() != 200
 +        || head.has_header(b"X-Frame-Options") || head.has_header(b"Refresh")) {
@@ -29,7 +37,7 @@
 -        Kind::Document => mime.eq_ignore_ascii_case(b"text/html"),
 +        Kind::Document | Kind::ChildDocument => mime.eq_ignore_ascii_case(b"text/html"),
          Kind::Style => mime.eq_ignore_ascii_case(b"text/css"),
-+        Kind::Image => mime.eq_ignore_ascii_case(b"image/png"),
++        Kind::Image => mime.eq_ignore_ascii_case(b"image/png") || mime.eq_ignore_ascii_case(b"image/jpeg"),
          Kind::Script => mime.eq_ignore_ascii_case(b"text/javascript") || mime.eq_ignore_ascii_case(b"application/javascript"),
 @@ -259,3 +265,5 @@
          if !http1::redirect::is_redirect_status(response.head.response_code()) {
@@ -186,7 +194,7 @@
 +        Kind::Document | Kind::ChildDocument => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
          Kind::Script | Kind::Xhr => "*/*",
          Kind::Style => "text/css,*/*;q=0.1",
-+        Kind::Image => "image/png",
++        Kind::Image => "image/png, image/jpeg",
      });
 @@ -58,2 +59,4 @@
              Kind::Style => ("same-origin", "no-cors", "style"),
@@ -209,7 +217,7 @@
 +
 +pub(crate) fn image_pixels(bytes: &[u8]) -> io::Result<File> {
 +    // LibCore maps this private buffer read/write. It never crosses the page socket.
-+    memory_file("manganese-png", bytes, 0, PIXEL_SEALS)
++    memory_file("manganese-image", bytes, 0, PIXEL_SEALS)
 +}
 +
 +const PIXEL_SEALS: SealFlags = SealFlags::SHRINK.union(SealFlags::GROW).union(SealFlags::SEAL);
