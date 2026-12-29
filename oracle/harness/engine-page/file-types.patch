@@ -1,0 +1,15 @@
+Copyright (c) 2020, Andreas Kling <andreas@ladybird.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibCore/MimeData.cpp
++++ b/Libraries/LibCore/MimeData.cpp
+@@ -146,6 +146,6 @@
+     }
+
+-    auto mime_type = guess_mime_type_based_on_filename(filename);
+-    if (mime_type == "application/octet-stream"sv || mime_type.starts_with("extra/"sv))
++    auto mime_type = mime_type_from_filename(filename).value_or(""sv);
++    if (mime_type.starts_with("extra/"sv))
+         return ""sv;
+     return mime_type;

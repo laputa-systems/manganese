@@ -1,0 +1,132 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -25,4 +25,5 @@
+     pub browser: Rc<NavigationReceiver>,
+     pub storage: Rc<RefCell<crate::storage::Storage>>,
++    pub session: Rc<RefCell<crate::storage::Storage>>,
+     pub events: EventPublisher,
+     pub tab: TargetLifetime,
+@@ -220,4 +221,5 @@
+             locks: crate::web_locks::Client::new(owner.storage.borrow().locks.clone()),
+             browser: owner.browser.clone(), storage: owner.storage.clone(), events: owner.events.clone(),
++            session: owner.session.clone(),
+             tab: owner.tab.clone(), loading: None, document: Document::Local,
+             referrer: Some(format!("{}/", parent.origin().ascii_serialization())),
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -39,4 +39,5 @@
+ struct Tab {
+     page: Page,
++    session: Rc<RefCell<crate::storage::Storage>>,
+     agent: Option<Arc<UserAgentOverride>>,
+     pending: Vec<Pending>,
+@@ -395,5 +396,10 @@
+             stop, events: self.events.clone(), frame: frame.to_owned(), loader: loader.clone(),
+         };
++        let session = match existing {
++            Some(index) => self.tabs[index].session.clone(),
++            None => Rc::new(RefCell::new(crate::storage::Storage::for_tab())),
++        };
+         let mut target = crate::browser::Target {
++            session: session.clone(),
+             locks: crate::web_locks::Client::new(self.storage.borrow().locks.clone()),
+             tab: command.target_lifetime(), browser: self.requests.clone(), loading: Some(loading), referrer: None,
+@@ -481,5 +487,5 @@
+         let mut tab = Tab {
+             agent: command.user_agent_override(),
+-            frame: frame.to_owned(), loader: loader.clone(), page, document, pending: Vec::new(), navigation: None,
++            frame: frame.to_owned(), loader: loader.clone(), page, session, document, pending: Vec::new(), navigation: None,
+             child: frame_host::Child::default(), local_frames: Vec::new(), objects: Vec::new(),
+             mailbox, worlds: inspector::Worlds::new(&scripts),
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -251,4 +251,9 @@
+                 })
+             }
++            (FromPage::SessionStorage { request, .. }, Some(Page(target))) if let Some(base) = target.base()
++                && matches!(base.url.scheme(), "https" | "http") =>
++            {
++                target.session.borrow_mut().page(&base.url.origin().ascii_serialization(), *request, text)
++            }
+             (FromPage::LocalStorage { request, .. }, Some(Page(target))) if let Some(base) = target.base()
+                 && matches!(base.url.scheme(), "https" | "http") =>
+@@ -305,5 +310,5 @@
+         let (len, attachment) = receive(socket, &mut packet)?;
+         let reply = FromPage::decode(&packet[..len]).map_err(protocol)?;
+-        let is_storage = matches!(reply, FromPage::LocalStorage { .. }
++        let is_storage = matches!(reply, FromPage::LocalStorage { .. } | FromPage::SessionStorage { .. }
+             | FromPage::ReadExtensionSetting { .. } | FromPage::WriteExtensionSettings { .. }
+             | FromPage::QueryActiveTab { .. } | FromPage::OpenExtensionOptions { .. } | FromPage::WebLock { .. });
+@@ -433,4 +438,8 @@
+             (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
+         let serial = turn.serial;
++        let session = FromPage::SessionStorage { id, serial, request: StorageRequest::Clear };
++        assert_eq!(turn.answer(&parent, &session, None, owner()).unwrap(),
++            (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
++        let serial = turn.serial;
+         assert_eq!(turn.answer(&parent, &FromPage::QueryActiveTab { id, serial }, None, owner()).unwrap(),
+             (ToPage::StorageResult { id, serial, result: StorageResult::Denied }, None));
+--- a/crates/manganese/src/storage.rs
++++ b/crates/manganese/src/storage.rs
+@@ -114,4 +114,6 @@
+     profile: Option<Profile>,
+     areas: HashMap<StorageKey, Area>,
++    max_units: usize,
++    max_keys: usize,
+     units: usize,
+     keys: usize,
+@@ -122,5 +124,12 @@
+         let profile = path.map(Profile::open).transpose()
+             .map_err(|e| io::Error::new(e.kind(), OpenProfile(e)))?;
+-        Ok(Self { profile, areas: HashMap::new(), units: 0, keys: 0, locks: Default::default() })
++        Ok(Self { profile, max_units: SESSION_UNITS, max_keys: SESSION_KEYS, ..Self::for_tab() })
++    }
++
++    pub(crate) fn for_tab() -> Self {
++        Self {
++            profile: None, areas: HashMap::new(), units: 0, keys: 0, locks: Default::default(),
++            max_units: AREA_UNITS, max_keys: AREA_KEYS,
++        }
+     }
+
+@@ -136,6 +145,6 @@
+         let mut area = Area::default();
+         if let Some(profile) = &mut self.profile {
+-            let entries = profile.database.entries_bounded(key, AREA_KEYS.min(SESSION_KEYS - self.keys),
+-                AREA_UNITS.min(SESSION_UNITS - self.units)).map_err(Error::Database)?;
++            let entries = profile.database.entries_bounded(key, AREA_KEYS.min(self.max_keys - self.keys),
++                AREA_UNITS.min(self.max_units - self.units)).map_err(Error::Database)?;
+             for (name, value) in entries {
+                 area.units += name.0.len() + value.0.len();
+@@ -210,6 +219,6 @@
+                 if units > AREA_UNITS { return Err(Error::Quota); }
+                 if old.is_none() && area.values.len() == AREA_KEYS { return Err(Error::Limit); }
+-                if self.units - removed + size > SESSION_UNITS || self.areas.len() == SESSION_AREAS
+-                    || old.is_none() && self.keys == SESSION_KEYS {
++                if self.units - removed + size > self.max_units || self.areas.len() == SESSION_AREAS
++                    || old.is_none() && self.keys == self.max_keys {
+                     return Err(Error::Limit);
+                 }
+@@ -307,4 +316,22 @@
+     }
+
++    #[test]
++    fn tab_areas_share_a_memory_budget_and_release_it_on_clear() {
++        use StorageRequest::*;
++        let mut tab = Storage::for_tab();
++        assert!(tab.profile.is_none());
++        assert_eq!((tab.max_units, tab.max_keys), (AREA_UNITS, AREA_KEYS));
++        tab.max_units = 3;
++        let set = Set { key_bytes: 2, value_bytes: 2 };
++        let other = "https://storage.test:8080";
++        assert!(matches!(tab.page(ORIGIN, set, vec![0, 0xd800]), Ok(PageReply::Done(_))));
++        assert!(matches!(tab.page(other, set, vec![0, 12]), Err(StorageResult::Limit)));
++        assert!(matches!(tab.page(ORIGIN, Get { key_bytes: 2 }, vec![0]),
++            Ok(PageReply::Text(Some(value))) if value == [0xd800]));
++        assert!(matches!(tab.page(other, Length, vec![]), Ok(PageReply::Length(0))));
++        assert!(matches!(tab.page(ORIGIN, Clear, vec![]), Ok(PageReply::Done(_))));
++        assert!(matches!(tab.page(other, set, vec![0, 12]), Ok(PageReply::Done(_))));
++    }
++
+     #[test]
+     fn scripts_and_devtools_share_exact_key_and_value_units_within_one_origin() {

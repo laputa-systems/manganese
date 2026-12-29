@@ -1,0 +1,84 @@
+--- a/crates/manganese/src/main.rs
++++ b/crates/manganese/src/main.rs
+@@ -5,4 +5,6 @@
+ #[path = "../../../oracle/harness/engine-page/extensions_linux.rs"]
+ mod extensions;
++#[path = "../../../oracle/harness/engine-page/downloads.rs"]
++mod downloads;
+ mod identity;
+ mod interrupt;
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -140,4 +140,5 @@
+
+ pub enum PageRequest {
++    Download(crate::downloads::Offer),
+     ClosePopup,
+     Extension(web_protocol::ExtensionMessage),
+@@ -311,6 +312,11 @@
+     pub fn take_request(&mut self) -> io::Result<Option<PageRequest>> {
+         self.wake = None;
+-        let (reply, _) = self.process.call(ToPage::TakeRequest { id: self.process.next }, None)?;
++        let (reply, contents) = self.process.call(ToPage::TakeRequest { id: self.process.next }, None)?;
+         match reply {
++            FromPage::Download { address, filename, .. } => {
++                let base = self.base().ok_or(io::ErrorKind::PermissionDenied)?;
++                let body = contents.ok_or(io::ErrorKind::InvalidData)?;
++                Ok(Some(PageRequest::Download(crate::downloads::Offer::from_page(base, address, filename, body)?)))
++            }
+             FromPage::Idle { .. } => Ok(None),
+             FromPage::WakeAfter { milliseconds, .. } => {
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -132,4 +132,5 @@
+     fn update_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
+         if self.navigation.is_some() { return Ok(()); }
++        let mut downloads = crate::downloads::Batch::default();
+         let mut socket_actions = 0;
+         let mut worker_actions = 0;
+@@ -143,4 +144,8 @@
+                     continue;
+                 }
++                PageRequest::Download(offer) => {
++                    downloads.deliver(events, &self.frame, offer)?;
++                    continue;
++                }
+                 PageRequest::ClosePopup => {
+                     events.close_popup(&self.document);
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -323,4 +323,8 @@
+         let FromPage::Fetch { id, destination, ref reference, .. } = reply else {
+             reply.validate_reply(request).map_err(protocol)?;
++            if let FromPage::Download { bytes, .. } = reply {
++                budget.admit()?;
++                if !budget.charge(bytes as usize) { return Err(invalid()); }
++            }
+             let data = read_attachment(attachment, reply.attachment_len().map_err(protocol)?)?;
+             if let FromPage::Request { serial, .. } = reply { budget.take(serial)?; }
+@@ -623,4 +627,25 @@
+     }
+
++    #[test]
++    fn downloads_charge_both_document_limits_including_empty_files() {
++        let id = NonZeroU64::MIN;
++        for (bytes, requests, body, allowed) in [(1, 1, "a", true), (0, 1, "", true), (0, 1, "a", false), (1, 0, "", false)] {
++            let (a, b) = sockets();
++            let mut budget = Budget { bytes, requests, ..Budget::new() };
++            let offer = FromPage::Download {
++                id, address: "blob:http://localhost/f3".into(), filename: "photo.png".into(), bytes: body.len() as u32,
++            };
++            reply(&b, &offer, Some(body.as_bytes())).unwrap();
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
++            let result = exchange(&a, &ToPage::TakeRequest { id }, None, deadline, None, &mut budget);
++            if allowed {
++                assert_eq!(result.unwrap(), (offer, Some(body.as_bytes().to_vec())));
++                assert_eq!((budget.requests, budget.bytes), (0, 0));
++            } else {
++                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
++            }
++        }
++    }
++
+     #[test]
+     fn queued_requests_share_the_parser_budget_and_reject_replays() {

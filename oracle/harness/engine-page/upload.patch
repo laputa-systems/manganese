@@ -1,0 +1,91 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -545,4 +545,15 @@
+     }
+
++    pub fn select_file(&mut self, key: std::num::NonZeroU32, filename: String, data: &[u8]) -> io::Result<()> {
++        let bytes = u32::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
++        let command = ToPage::SelectFile { id: self.process.next, key, filename, bytes };
++        command.attachment_len().map_err(|_| io::ErrorKind::InvalidInput)?;
++        if !self.process.budget.charge(data.len()) { return Err(io::ErrorKind::FileTooLarge.into()); }
++        match self.process.call(command, Some(data))?.0 {
++            FromPage::Completed { .. } => Ok(()),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
+     pub fn query_selector(&mut self, scope: u32, selector: &[u16]) -> io::Result<Option<u32>> {
+         let data = Utf16::Selector.encode(selector).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+--- a/crates/manganese/src/devtools/inspector/dom.rs
++++ b/crates/manganese/src/devtools/inspector/dom.rs
+@@ -19,5 +19,5 @@
+ }
+
+-enum Inspection { Describe, Children, Query, Attributes, OuterHtml, Geometry(Geometry) }
++enum Inspection { Describe, Children, Query, FileInput, Attributes, OuterHtml, Geometry(Geometry) }
+
+ enum Geometry { Model, Quads, Location, ScrollIntoView }
+@@ -33,4 +33,5 @@
+             "DOM.requestChildNodes" => Self::Inspect(Inspection::Children),
+             "DOM.querySelector" => Self::Inspect(Inspection::Query),
++            "DOM.setFileInputFiles" => Self::Inspect(Inspection::FileInput),
+             "DOM.getAttributes" => Self::Inspect(Inspection::Attributes),
+             "DOM.getOuterHTML" => Self::Inspect(Inspection::OuterHtml),
+@@ -342,4 +343,33 @@
+ }
+
++fn upload(params: Option<&[u8]>) -> Result<(String, Vec<u8>)> {
++    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
++    use std::io::Read;
++    use std::os::unix::fs::MetadataExt;
++    use std::path::Path;
++
++    let [files] = fields(params, [required("files", FieldKind::ArrayOf(&FieldKind::String))])?;
++    let Some(FieldValue::List(files)) = files else { return Err(Error::Invalid("files".into())); };
++    let [FieldValue::String(path)] = files.as_slice() else {
++        return Err(Error::Invalid("Expected one file".into()));
++    };
++    let denied = || Error::Unavailable("File input not authorized".into());
++    let path = Path::new(path);
++    if !path.is_absolute() || std::env::var_os("MANGANESE_FILE_INPUT").as_deref() != Some(path.as_os_str()) {
++        return Err(denied());
++    }
++    let name = path.file_name().and_then(|value| value.to_str()).ok_or_else(denied)?;
++    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
++    let fd = openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS).map_err(|_| denied())?;
++    let file = std::fs::File::from(fd);
++    let meta = file.metadata().map_err(|_| denied())?;
++    let limit = web_protocol::MAX_POST as u64;
++    if !meta.is_file() || meta.nlink() != 1 || meta.len() > limit { return Err(denied()); }
++    let mut bytes = Vec::with_capacity(meta.len() as usize);
++    file.take(limit + 1).read_to_end(&mut bytes).map_err(|_| denied())?;
++    if bytes.len() as u64 != meta.len() { return Err(denied()); }
++    Ok((name.into(), bytes))
++}
++
+ fn frontend(tree: &Tree<'_>, session: &Attachment, params: Option<&[u8]>) -> Result<usize> {
+     let [id] = fields(params, [required("nodeId", FieldKind::Int)])?;
+@@ -428,4 +458,14 @@
+                 Ok(format!(r#"{{"nodeId":{id}}}"#))
+             }
++            Inspection::FileInput => {
++                let index = frontend(&tree, session, params)?;
++                let node = &tree.nodes[index];
++                if !matches!(&node.kind, NodeKind::Element { tag, .. } if tag == "input") {
++                    return Err(Error::Unavailable("Node is not a file input".into()));
++                }
++                let (name, data) = upload(params)?;
++                self.page.select_file(node.key, name, &data)?;
++                Ok("{}".into())
++            }
+             Inspection::Attributes => {
+                 let index = frontend(&tree, session, params)?;
+--- a/crates/devtools-endpoint/method-inventory.tsv
++++ b/crates/devtools-endpoint/method-inventory.tsv
+@@ -23,5 +23,5 @@
+ DOM.resolveNode	renderer	trace
+ DOM.scrollIntoViewIfNeeded	renderer	trace
+-DOM.setFileInputFiles	pending	trace	Requires browser-authorized file handles and a renderer blob service
++DOM.setFileInputFiles	renderer	trace
+ DOMStorage.clear	native	harness:dom-storage/witness.py
+ DOMStorage.disable	native	harness:dom-storage/witness.py

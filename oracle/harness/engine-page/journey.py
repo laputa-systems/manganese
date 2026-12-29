@@ -52,6 +52,8 @@ class Case(StrEnum):
     PROMISES = 'promises'
     PROPERTIES = 'properties'
     ORIGIN = 'origin'
+    POST = 'post'
+    SESSION_STORAGE = 'session-storage'
     WEB_LOCKS = 'web-locks'
     TURNS = 'turns'
     GEOMETRY = 'geometry'
@@ -180,6 +182,7 @@ def expect_paths(requests: SimpleQueue[tuple[str, str]], *paths: str) -> None:
 def application(
     answer: str, *, image_origin: str | None = None, assets: dict[str, tuple[str, bytes]] | None = None,
     redirects: dict[str, str] | None = None, sockets: socket_fixture.Peer | None = None,
+    posts: SimpleQueue[tuple[str, dict[str, str], bytes]] | None = None,
     observed: SimpleQueue[tuple[str, dict[str, str]]] | None = None,
 ) -> Iterator[tuple[str, SimpleQueue[tuple[str, str]], threading.Event, threading.Event]]:
     requests: SimpleQueue[tuple[str, str]] = SimpleQueue()
@@ -196,6 +199,31 @@ def application(
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
+
+        def do_POST(self) -> None:
+            if posts is None or self.path not in ('/order', '/receipt', '/empty', '/upload', '/submit', '/confirm'):
+                self.send_error(404)
+                return
+            length = int(self.headers.get('Content-Length', '-1'))
+            if not 0 <= length <= 1 << 20:
+                self.send_error(413)
+                return
+            body = self.rfile.read(length)
+            posts.put((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+            requests.put((self.path, self.headers.get('User-Agent', '')))
+            accepted = self.path == '/order'
+            if accepted:
+                delivered.set()
+            redirect = {'/receipt': (303, '/callback'), '/submit': (307, '/confirm')}.get(self.path)
+            self.send_response(redirect[0] if redirect else 201)
+            if redirect:
+                self.send_header('Location', redirect[1])
+            result = b'' if redirect else str(length).encode()
+            self.send_header('Content-Length', str(len(result)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Type', 'text/plain')
+            self.end_headers()
+            self.wfile.write(result)
 
         def do_GET(self) -> None:
             if observed is not None:
@@ -231,6 +259,15 @@ def application(
                     self.send_header('Content-Length', str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
+                return
+            if self.path == '/order' and posts is not None:
+                value = b'accepted' if delivered.is_set() else b'open'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(value)))
+                self.send_header('Content-Type', 'text/plain')
+                self.send_header('Cache-Control', 'public, max-age=300')
+                self.end_headers()
+                self.wfile.write(value)
                 return
             if assets is not None and self.path in assets:
                 content, body = assets[self.path]
@@ -2549,6 +2586,112 @@ def remote_paint(client: capture.Cdp) -> None:
             print('remote child matched the clipped, occluded local tile', reference, flush=True)
 
 
+def post(client: capture.Cdp) -> None:
+    posts: SimpleQueue[tuple[str, dict[str, str], bytes]] = SimpleQueue()
+    page = b'<!doctype html><meta charset=utf-8><title>Submit</title><link rel=icon href=data:,>'
+    with application('', assets={'/menu': ('text/html', page)}, posts=posts) as (url, paths, _, _), \
+            capture.visit(client, url) as session:
+        started = text(client, session, """
+            window.result = '';
+            (async () => {
+                const initial = await (await fetch('/order')).text();
+                const again = await (await fetch('/order')).text();
+                const order = await fetch('/order', {method:'POST',body:'tea=煎茶'});
+                const count = await order.text();
+                const status = await (await fetch('/order')).text();
+                const payload = Uint8Array.from({length:150000}, (_,i) => i % 256);
+                const file = await fetch('/upload', {method:'POST',body:new Blob([payload])});
+                const receipt = await fetch('/receipt', {method:'POST',body:'item=tea'});
+                const submission = await fetch('/submit', {method:'POST',
+                    body:new URLSearchParams({order:'tea-17', initial:'j'})});
+                const empty = await fetch('/empty', {method:'POST'});
+                return [initial, again, order.status, count, status, await file.text(), await receipt.text(),
+                        submission.redirected, await submission.text(), await empty.text()].join('|');
+            })().then(v=>window.result=v, e=>window.result=String(e)); 'started'
+        """)
+        if started != 'started':
+            raise ValueError(started)
+        limit = time.monotonic() + 15
+        while not (result := text(client, session, 'window.result')):
+            if time.monotonic() > limit:
+                raise TimeoutError('POST sequence did not settle')
+            time.sleep(.025)
+        if result != 'open|open|201|10|accepted|150000|ack|true|22|0':
+            raise ValueError(result)
+        for path, content, payload in [
+            ('/order', 'text/plain;charset=utf-8', 'tea=煎茶'.encode()),
+            ('/upload', '', (bytes(range(256)) * 586)[:150000]),
+            ('/receipt', 'text/plain;charset=utf-8', b'item=tea'),
+            ('/submit', 'application/x-www-form-urlencoded;charset=utf-8', b'order=tea-17&initial=j'),
+            ('/confirm', 'application/x-www-form-urlencoded;charset=utf-8', b'order=tea-17&initial=j'),
+            ('/empty', '', b''),
+        ]:
+            target, headers, body = posts.get(timeout=5)
+            if (path != target or body != payload or headers.get('origin') != url.removesuffix('/menu')
+                    or headers.get('content-type', '').lower() != content or headers.get('content-length') != str(len(payload))):
+                raise ValueError((path, target, headers, len(body)))
+        expect_paths(paths, '/menu', '/order', '/order', '/order', '/upload', '/receipt', '/callback', '/submit', '/confirm', '/empty')
+        if not posts.empty() or not paths.empty():
+            raise ValueError('unexpected retry or request')
+        print('POST changed a cached order, uploaded 150000 bytes, followed 303 as GET and sent an empty body', flush=True)
+
+
+def session_storage(client: capture.Cdp) -> None:
+    def check(page: str, expected: str, script: str = '') -> None:
+        state = text(client, page, script + """
+            [location.port, window.first, sessionStorage.length, sessionStorage.order,
+             sessionStorage.getItem('empty') === '', localStorage.order].join('|')""")
+        if state != expected:
+            raise ValueError(f'session storage expected {expected!r}, saw {state!r}')
+
+    def replace(page: str, destination: str) -> None:
+        reply = client.send('Page.navigate', {'url': destination}, session=page)
+        if reply.get('errorText') or not reply.get('loaderId'):
+            raise capture.NavigationError(reply)
+        deadline = time.monotonic() + 10
+        while True:
+            event = client.wait_event('Page.lifecycleEvent', session=page, timeout=deadline - time.monotonic())
+            if event.get('loaderId') == reply['loaderId'] and event.get('name') == 'load':
+                return
+
+    menu = b"""<!doctype html><link rel=icon href=data:,>
+        <script>window.first = sessionStorage.getItem('order') ?? 'new'</script><title>Menu</title>"""
+    assets = {'/menu': ('text/html', menu), '/review': ('text/html', menu)}
+    with application('', assets=assets) as (url, _, _, _), application('', assets=assets) as (other, _, _, _):
+        origin = url.removesuffix('/menu')
+        a = origin.rsplit(':', 1)[1]
+        b = other.removesuffix('/menu').rsplit(':', 1)[1]
+        with capture.visit(client, url) as first:
+            check(first, f'{a}|new|0||false|')
+            check(first, f'{a}|new|2|茶|true|shared', """
+                sessionStorage.order = '茶';
+                sessionStorage.setItem('empty','');
+                localStorage.order = 'shared';
+            """)
+            with capture.visit(client, url) as second:
+                check(second, f'{a}|new|0||false|shared')
+                check(second, f'{a}|new|1|coffee|false|shared', "sessionStorage.order='coffee';")
+                replace(first, origin + '/review')
+                check(first, f'{a}|茶|2|茶|true|shared')
+                keys = text(client, first, "Object.keys(sessionStorage).sort().join(',')")
+                if keys != 'empty,order':
+                    raise ValueError(keys)
+                replace(first, other)
+                check(first, f'{b}|new|0||false|')
+                check(first, f'{b}|new|1|juice|false|', "sessionStorage.order='juice';")
+                replace(first, url)
+                check(first, f'{a}|茶|1|茶|false|shared', "sessionStorage.removeItem('empty');")
+                check(first, f'{a}|茶|0||false|shared', 'sessionStorage.clear();')
+                check(second, f'{a}|new|1|coffee|false|shared')
+                replace(first, other)
+                check(first, f'{b}|juice|1|juice|false|')
+        with capture.visit(client, url) as fresh:
+            check(fresh, f'{a}|new|0||false|shared')
+        with capture.visit(client, other) as fresh:
+            check(fresh, f'{b}|new|0||false|')
+        print('sessionStorage retained across documents, separated by tab and origin, discarded on close', flush=True)
+
+
 def web_locks(client: capture.Cdp) -> None:
     def wait(page: str, expected: str) -> None:
         deadline = time.monotonic() + 5
@@ -4112,6 +4255,8 @@ CONTROL_CASES = {
     Case.OBJECT_HANDLES: object_handles,
     Case.CHILD_TREE: child_tree,
     Case.CHILD_NETWORK: child_network,
+    Case.POST: post,
+    Case.SESSION_STORAGE: session_storage,
     Case.WEB_LOCKS: web_locks,
     Case.REMOTE_FRAME: remote_frame,
     Case.REMOTE_PAINT: remote_paint,
@@ -4580,6 +4725,7 @@ def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:
 
 
 def window_order(browser: Path, tools: Path) -> None:
+    posts: SimpleQueue[tuple[str, dict[str, str], bytes]] = SimpleQueue()
     assets = {
         '/menu': ('text/html', b"""<!doctype html><link rel=icon href=data:,>
             <style>html{background:#36547b}body{margin:0}input,button{display:block;width:210px;height:60px}</style>
@@ -4594,14 +4740,19 @@ def window_order(browser: Path, tools: Path) -> None:
             reserve.onclick = async e => {
                 if (!e.isTrusted || !initial.value) return;
                 const response = await fetch('/reserve?item=tea&initial=' + initial.value);
-                localStorage.setItem('order', await response.text());
+                const id = await response.text();
+                const confirmation = await fetch('/submit', {
+                    method: 'POST', body: new URLSearchParams({order:id, initial:initial.value}),
+                });
+                if (confirmation.status !== 201 || await confirmation.text() !== '22') return;
+                localStorage.setItem('order', id);
                 document.documentElement.style.background='#864476';
             };
             </script>"""),
         '/reserve?item=tea&initial=j': ('text/plain', b'tea-17'),
         '/receipt?order=tea-17': ('text/plain', b'confirmed'),
     }
-    with tempfile.TemporaryDirectory() as directory, application('', assets=assets) as (url, requests, _, _):
+    with tempfile.TemporaryDirectory() as directory, application('', assets=assets, posts=posts) as (url, requests, _, _):
         profile = Path(directory) / 'profile'
         for restart in (False, True):
             with window_process(browser, tools, f'--user-data-dir={profile}') as (process, fd, runtime, output):
@@ -4618,11 +4769,16 @@ def window_order(browser: Path, tools: Path) -> None:
                     peer_click(runtime, 60, 31)
                     peer_key(runtime, 36)
                     peer_click(runtime, 60, 92)
-                    expect_paths(requests, '/reserve?item=tea&initial=j')
+                    expect_paths(requests, '/reserve?item=tea&initial=j', '/submit', '/confirm')
+                    for target in ('/submit', '/confirm'):
+                        path, headers, body = posts.get(timeout=5)
+                        if (path != target or body != b'order=tea-17&initial=j'
+                                or headers.get('origin') != url.removesuffix('/menu')):
+                            raise ValueError((target, path, body))
                     wait_color(output, bytes.fromhex('864476ff'))
                 for code in (29, 16):
                     peer_command(runtime, struct.pack('<BH', 5, code))
-                if process.wait(timeout=10) or not requests.empty():
+                if process.wait(timeout=10) or not requests.empty() or not posts.empty():
                     raise ValueError('unexpected request or failure quitting the window')
                 if b'DevTools listening on ' in os.pread(fd, 65536, 0):
                     raise ValueError('standalone launch announced a debugging listener')

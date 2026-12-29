@@ -252,6 +252,11 @@ impl Host {
                 self.inspect(id, inspection::Inspection::Poll(evaluation)),
             #[cfg(feature = "embedded")]
             (ToPage::CancelEvaluation { id, evaluation }, None) => self.cancel_evaluation(id, evaluation),
+            #[cfg(feature = "embedded")]
+            (ToPage::SelectFile { id, key, filename, .. }, Some(bytes)) => {
+                self.select_file(key, &filename, &bytes)?;
+                Ok((FromPage::Completed { id }, None))
+            }
             #[cfg(feature = "local-page")]
             (ToPage::Query { id, scope, .. }, Some(bytes)) => {
                 let selector = Utf16::Selector.decode(&bytes).map_err(|_| Failure::Internal)?;

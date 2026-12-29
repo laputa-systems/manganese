@@ -20,6 +20,8 @@ struct Record {
 type Visit = unsafe extern "C" fn(*mut c_void, &Record) -> bool;
 
 unsafe extern "C" {
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_select_file(page: *mut c_void, node_id: i64, name: Span, body: Span) -> c_int;
     unsafe fn lb_snapshot(page: *mut c_void, context: *mut c_void, visit: Visit) -> c_int;
     unsafe fn lb_versions(page: *mut c_void, tree: &mut u64, text: &mut u64) -> c_int;
     unsafe fn lb_heap(page: *mut c_void, used: &mut usize, allocated: &mut usize) -> c_int;
@@ -91,6 +93,15 @@ unsafe extern "C" fn visit(context: *mut c_void, record: &Record) -> bool {
 }
 
 impl Host {
+    #[cfg(feature = "embedded")]
+    pub(super) fn select_file(&mut self, key: NonZeroU32, filename: &str, bytes: &[u8]) -> Result<(), Failure> {
+        let (&id, _) = self.tree.keys.iter().find(|(_, bound)| **bound == key).ok_or(Failure::Unsupported)?;
+        let name = Span { data: filename.as_ptr(), size: filename.len() };
+        let body = Span { data: bytes.as_ptr(), size: bytes.len() };
+        // SAFETY: both spans last through the synchronous copy on the live page's owning thread.
+        super::check(unsafe { lb_select_file(self.page, id, name, body) }, 0, 0)
+    }
+
     fn versions(&self) -> Result<(u64, u64), Failure> {
         let mut stamps = (0, 0);
         // SAFETY: the live document is on its owning thread with distinct writable outputs.

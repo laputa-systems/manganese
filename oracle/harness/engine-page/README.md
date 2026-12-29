@@ -303,7 +303,7 @@ That getter tried to create an opaque origin just to serialize it.
 It now returns the literal `null` for data and about URLs after the
 existing access check. The release control lacks this getter.
 
-[services.patch](services.patch) sends document cookies and localStorage
+[services.patch](services.patch) sends document cookies and Web Storage
 through a synchronous callback after the native document checks. The
 page sends nested protocol requests with the active command ID and an
 independent sequence for each service. The browser owns the origin,
@@ -1797,6 +1797,103 @@ profile and reserves space for up to two notices per admitted
 request in each renderer's 128-notice channel. Worker and remote
 frame access remain outside this test.
 
+### Document blob downloads
+
+The page can offer an HTTP document's own blob when LibWeb
+processes an anchor with a download name. The renderer keeps
+[its own store](blob-local.patch). It has no Ladybird Hub, so
+creating a URL no longer allocates a shared buffer for the Hub.
+A pending offer retains the blob across revocation. Only the
+browser receives a sealed copy and chooses a destination.
+
+The [host](downloads.rs) checks the committed origin, the fixed
+directory and the CDP policy. It accepts up to eight offers and
+16 MiB per turn. Offers also spend the document's request and
+byte budgets. A fresh private file becomes visible under its
+final name only after writing succeeds and cancellation loses
+the publication race. Under `allow`, Hydrogen replaces an existing
+file of the same name. Under `allowAndName` it uses the GUID.
+The host never follows the old file's link or a directory symlink.
+No caller gets a download path in the renderer.
+
+Use the same limits as the browser journeys. Run
+`downloads.py --browser "$browser" --limits delegated` in place of
+`journey.py`, or `downloads.py --hydrogen "$hydrogen"` for r2.
+Keep `unshare -Urn` and the repository scratch directory. The
+harness gives the browser a private `/home/browser/Downloads`.
+It compares begin and terminal events with the saved bytes under
+both policies, checks immediate revocation, an empty file and
+explicit denial. Direct Ladybird's CDP adapter rejects
+`Browser.setDownloadBehavior`.
+
+This is a local blob journey. It does not exercise HTTP attachment
+responses, navigation, restart, a desktop prompt or extension
+downloads. Keep those and the full Shadowdriver client open.
+
+### HTTP form submissions
+
+Run `journey.py --case post` on Hydrogen r2, direct Ladybird and the
+static browser. The first GET fills the cache. The next one reuses
+it. A UTF-8 POST updates the order and the next GET must see the
+change. Check every byte of a 150,000-byte blob, an empty POST,
+a 303 to GET and a 307 which resends a URL-encoded form. The
+[standalone window](#tinyland-window) submits that form before
+storing its receipt. Restart must not submit the order again.
+
+A document can submit a same-origin HTTP Fetch or XHR body of
+up to 1 MiB. The [renderer](requests.rs) sends the reference, a
+media type tag and sealed bytes. The [browser](post.patch)
+resolves the reference and supplies Origin and Content-Length.
+It skips cache reads on POST and invalidates entries and pending
+writes for the URL on a successful response or redirect. A
+redirect returns a checked Location to Fetch. The next request
+gets a new serial and its own CDP events. HTTPS submissions, multipart data, navigations and worker POSTs remain open.
+
+### File selection and the Shadowdriver transfer
+
+For CDP, give the browser one absolute `MANGANESE_FILE_INPUT` path.
+Without it a file read fails. `DOM.setFileInputFiles` accepts a
+node ID and that single path. The [browser](upload.patch) opens a
+regular file without following symlinks, requires one link and
+reads at most 1 MiB. The page receives the filename and sealed
+bytes. A connected file control receives a snapshot even if the
+browser's file changes later. Multiple selections, a picker and
+directory input remain open. A [LibCore change](file-types.patch)
+keeps `application/octet-stream` for a registered `.bin` file.
+Unknown extensions keep an empty MIME type.
+
+Run `uploads.py` with `--browser` inside the same delegated budget
+and loopback setup as `journey.py`. It checks grants, invalid
+inputs, trusted events and the whole POST. Use `--hydrogen` for
+the reference. The direct host lacks `DOM.getDocument`.
+
+Use `downloads.py --sdk DIR` with the same browser arguments to
+exercise the [XSH client](../../launch/contract/shadowdriver/native-files.xsh).
+DIR contains `sdk` and `xsh` from the [3.1 image](../../launch/contract/shadowdriver/README.md).
+The client selects a file and clicks the upload and download
+buttons. The server compares all 150,000 bytes. The client checks
+the acknowledgement, download name, matching start and completion
+GUID and exact bytes in a private home. This local journey adds no
+clause or evidence to the frozen appliance workload.
+
+### Tab session storage
+
+Run `journey.py --case session-storage` with Hydrogen r2, direct
+Ladybird and the combined build. A parser script reads the tab's
+order before evaluation. The check crosses a same-origin document
+replacement and a second port, returns to both origins and opens
+fresh tabs after close. It compares reads, writes, property keys,
+removal and clear with the independent localStorage value.
+
+The [host](session.patch) keeps a store per top-level tab.
+The current HTTP or HTTPS document supplies the origin through
+the browser's committed URL. The page can select the storage
+area but cannot name a tab or origin. Both areas share a checked
+operation serial and sealed UTF-16 payload rules. Session data
+stays out of the profile. One tab holds at most 5 Mi UTF-16 code
+units and 16,384 entries across its origins. Opener copies, event
+delivery and crash restoration remain open.
+
 ### Live objects in the main world
 
 [`Runtime.evaluate` and `Runtime.callFunctionOn`](handles.rs) can
@@ -1942,7 +2039,7 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
-| SDK group at `401a3c99` | Static with Vanadium `fe4abf06` | Hydrogen r2 |
+| SDK group at `401a3c99` | Static with Vanadium `7c4c5b6a` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
 | `crawler_tabs` | 1/1 | 1/1 |
@@ -2694,16 +2791,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-28 the browser linked a 166,778,632 byte static PIE,
-SHA-256 `0e4fee4c0c5356a434a77bd95b89c33f1ffa38b60671f7736726a1821c17e8b0`.
-This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/fe4abf0663f9ede38933e2bc10c71b323c7b5a47/tools/libweb-probe)
+On 2026-12-28 the browser linked a 167,001,992 byte static PIE,
+SHA-256 `281000d23247637d9cb01bd0a8cc9946186ab1f40c4fe88015e1e295ceae8e4a`.
+This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/7c4c5b6a25432d5f5c4eb760453d117064e7ef77/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
 Reproducible release bytes remain open.
 
 * The facade passed its navigation, input, form, storage, viewport,
   emulation and pixel checks. Both deep-tree and missing-table
-  refusals passed. The browser passed all 83 journey modes, including 19/19 local pages,
+  refusals passed. The browser passed all 85 journey modes, including 19/19 local pages,
   trusted input, a Greek XHR reply, cancellation, late-cookie rejection
   and local storage across restart. The Greek page changed from PNG
   `4fbff8eb` to `ce7683ec`, matching the shared build. All four
@@ -2713,10 +2810,10 @@ Reproducible release bytes remain open.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 100,192 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 122,261,504 bytes charged and the whole trial at
-  169,291,776. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 122,302,464 renderer bytes.
+  page used 102,376 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 123,109,376 bytes charged and the whole trial at
+  170,328,064. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 123,138,048 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -2735,7 +2832,7 @@ Reproducible release bytes remain open.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 135,072 KiB under
+  page or network worker. Network virtual size was 135,132 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).
@@ -2761,15 +2858,15 @@ Reproducible release bytes remain open.
 
 ### Remaining native code
 
-Of 961 C++ inputs reported by Ninja, 713 contributed 6,157,560 bytes
+Of 961 C++ inputs reported by Ninja, 713 contributed 6,152,998 bytes
 of text across 20 Ladybird components. Six additional facade objects
-contributed 199,407 bytes. Some of the largest inputs follow.
+contributed 204,420 bytes. Some of the largest inputs follow.
 
 | Input | Objects | Text bytes |
 |---|---:|---:|
-| LibWeb bindings archive including bundled Rust | 178 | 42,268,015 |
+| LibWeb bindings archive including bundled Rust | 178 | 42,305,310 |
 | Skia | 615 | 4,359,252 |
-| LibWeb C++ | 363 | 3,321,721 |
+| LibWeb C++ | 363 | 3,318,666 |
 | OpenSSL crypto | 858 | 3,461,957 |
 | ICU internationalization and common | 321 | 1,845,003 |
 | HarfBuzz and subset | 48 | 910,013 |
@@ -2780,7 +2877,7 @@ contributed 199,407 bytes. Some of the largest inputs follow.
 | LibWebCommon C++ | 75 | 373,183 |
 | LibUnicode C++ | 29 | 350,916 |
 | Compositor C++ | 12 | 180,857 |
-| LibCore C++ | 31 | 240,677 |
+| LibCore C++ | 31 | 239,170 |
 | LibGC C++ | 15 | 133,284 |
 
 The map also contains 27,687,488 bytes of ICU data outside the text

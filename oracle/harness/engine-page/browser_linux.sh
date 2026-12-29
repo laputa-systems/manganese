@@ -24,8 +24,14 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/emulation.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/await.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/fragment.patch"
 set --
-mkdir -p "$wpt_stage/crates/manganese/src/network"
-for file in network.rs network/navigation.rs network/wire.rs network/h2.rs network/transport.rs network/session.rs network/cache.rs resources.rs packet.rs storage.rs; do
+mkdir -p "$wpt_stage/crates/devtools-endpoint/tests" "$wpt_stage/crates/manganese/src/devtools/inspector"
+for path in crates/devtools-endpoint/src/fetch_interception.rs crates/devtools-endpoint/tests/endpoint.rs \
+    crates/manganese/src/devtools/inspector/dom.rs; do
+    cp "$path" "$wpt_stage/$path"
+    set -- "$@" --ro-bind "$wpt_stage/$path" "$PWD/$path"
+done
+mkdir -p "$wpt_stage/crates/manganese/src/network/transport"
+for file in network.rs network/navigation.rs network/wire.rs network/h2.rs network/transport.rs network/transport/tests.rs network/session.rs network/cache.rs resources.rs packet.rs storage.rs; do
     path="crates/manganese/src/$file"
     cp "$path" "$wpt_stage/$path"
     set -- "$@" --ro-bind "$wpt_stage/$path" "$PWD/$path"
@@ -72,6 +78,10 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/desk-history.patch
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/lookup.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/manager.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/locks.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/download.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/post.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/upload.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/session.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \

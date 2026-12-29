@@ -223,12 +223,14 @@ if [ "$variant" = static ]; then
         "$bindings/service_worker/messages.rs" "$bindings/service_worker/service_worker.rs" \
         Libraries/LibWeb/WebSockets/WebSocket.cpp Libraries/LibWeb/HTML/WorkerAgentParent.cpp \
         Libraries/LibMediaClient/Rust/src/ffi.rs \
-        Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp; do
+        Libraries/LibWeb/FileAPI/BlobURLStore.cpp \
+        Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp \
+        Libraries/LibCore/MimeData.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message frame suffix caption margin-trim trim-layout; do
+    for change in blob-local file-types embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message frame suffix caption margin-trim trim-layout; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     cat "$images/message_port.rs" "$patches/worker-port.rs" >"$root/$images/message_port.rs"

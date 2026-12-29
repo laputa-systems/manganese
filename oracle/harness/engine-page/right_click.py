@@ -158,10 +158,14 @@ def exercise_organizer(client: capture.Cdp, desktop: tuple[Path, Path] | None = 
                 raise ValueError('wrong popup detached')
             return extension_target(client, address, 'ChatGPT Organizer')
 
+        def close_dashboard() -> None:
+            if not client.send('Target.closeTarget', {'targetId': target})['success']:
+                raise ValueError('dashboard did not close')
+
         target = activate()
-        page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
-        state = "document.querySelector('.status')?.textContent ?? ''"
         try:
+            page = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+            state = "document.querySelector('.status')?.textContent ?? ''"
             if full:
                 wait_for(client, page, state, "Couldn't reach ChatGPT. Check your connection, then reload the page.", timeout=65)
             else:
@@ -176,11 +180,15 @@ def exercise_organizer(client: capture.Cdp, desktop: tuple[Path, Path] | None = 
             if desktop is not None:
                 presented_png(desktop[1], screenshot_png(client, page))
             print('Organizer', text(client, page, state), 'same target on second activation', flush=True)
-        finally:
-            if not client.send('Target.closeTarget', {'targetId': target})['success']:
-                raise ValueError('dashboard did not close')
-            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != page:
-                raise ValueError('wrong dashboard detached')
+        except BaseException as failure:
+            try:
+                close_dashboard()
+            except Exception as cleanup:
+                failure.add_note(f'Closing the dashboard also failed: {cleanup}')
+            raise
+        close_dashboard()
+        if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != page:
+            raise ValueError('wrong dashboard detached')
         expect_paths(requests, '/menu')
 
 

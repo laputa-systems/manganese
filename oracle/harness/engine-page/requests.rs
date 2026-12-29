@@ -19,6 +19,8 @@ unsafe extern "C" {
     unsafe fn lb_open_with_scripts(html: *const u8, length: usize, scripts: *const Preload, count: usize) -> *mut c_void;
     unsafe fn lb_execute(page: *mut c_void, script: Span) -> c_int;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_take_download(page: *mut c_void, sink: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, Span, Span, Span)) -> bool;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_take_popup_close(page: *mut c_void) -> bool;
     #[cfg(feature = "embedded")]
     unsafe fn lb_web_lock_notice(page: *mut c_void, number: u32, stolen: bool) -> bool;
@@ -38,6 +40,8 @@ unsafe extern "C" {
     unsafe fn lb_take_navigation(page: *mut c_void, mode: &mut u32, path: *mut u8,
         capacity: usize, written: &mut usize) -> c_int;
     unsafe fn lb_title(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_post_body(page: *mut c_void, serial: u64, content: &mut u8, data: &mut Span) -> bool;
     unsafe fn lb_take_request(page: *mut c_void, kind: &mut u32, serial: &mut u64, path: *mut u8,
         capacity: usize, written: &mut usize) -> c_int;
     #[cfg(feature = "embedded")]
@@ -68,6 +72,38 @@ pub(crate) fn set_identity(identity: &Identity) -> Result<(), Failure> {
     };
     if status != 0 { return Err(Failure::Unsupported); }
     Ok(())
+}
+
+#[cfg(feature = "embedded")]
+fn download(page: *mut c_void, id: NonZeroU64) -> Option<Reply> {
+    struct Offer {
+        id: NonZeroU64,
+        reply: Option<Reply>,
+    }
+
+    unsafe extern "C" fn copy(context: *mut c_void, url: Span, name: Span, body: Span) {
+        // SAFETY: lb_take_download calls once, synchronously, with the caller's exclusive
+        // Offer and the address, name and retained blob borrowed for the duration of copy.
+        let offer = unsafe { &mut *context.cast::<Offer>() };
+        let read = |span: &Span| {
+            if span.size == 0 { return Vec::new(); }
+            // SAFETY: these are the three live spans supplied to this callback.
+            unsafe { std::slice::from_raw_parts(span.data, span.size) }.to_vec()
+        };
+        let (Ok(address), Ok(filename), Ok(bytes)) = (String::from_utf8(read(&url)), String::from_utf8(read(&name)), u32::try_from(body.size))
+            else { return; };
+        let message = FromPage::Download { id: offer.id, address, filename, bytes };
+        if message.attachment_len().is_ok() {
+            offer.reply = Some((message, Some(read(&body))));
+        }
+    }
+
+    let mut offer = Offer { id, reply: None };
+    // SAFETY: the live page borrows the output and calls copy only before returning.
+    while unsafe { lb_take_download(page, std::ptr::from_mut(&mut offer).cast(), copy) } {
+        if offer.reply.is_some() { return offer.reply; }
+    }
+    None
 }
 
 impl Host {
@@ -241,6 +277,8 @@ impl Host {
             }
             (ToPage::TakeRequest { .. }, None) => {
                 #[cfg(feature = "embedded")]
+                if let Some(reply) = download(self.page, id) { return Ok(reply); }
+                #[cfg(feature = "embedded")]
                 // SAFETY: the worker owns this live top-level document throughout the call.
                 if unsafe { lb_take_popup_close(self.page) } { return Ok((FromPage::ClosePopup { id }, None)); }
                 #[cfg(feature = "embedded")]
@@ -255,7 +293,7 @@ impl Host {
                 #[cfg(feature = "embedded")]
                 if let Some(message) = self.navigation(id, &mut path)? { return Ok((message, None)); }
                 match Self::take_transfer(self.page, id, &mut path)? {
-                    Some(message) => message,
+                    Some(reply) => return Ok(reply),
                     #[cfg(feature = "embedded")]
                     None => {
                         if let Some(message) = super::super::frame::take(id) { return Ok((message, None)); }
@@ -282,10 +320,14 @@ impl Host {
 
     #[cfg(feature = "embedded")]
     pub(crate) fn take_worker_request(id: NonZeroU64) -> Result<Option<FromPage>, Failure> {
-        Self::take_transfer(std::ptr::null_mut(), id, &mut [0; web_protocol::MAX_PATH])
+        match Self::take_transfer(std::ptr::null_mut(), id, &mut [0; web_protocol::MAX_PATH])? {
+            None => Ok(None),
+            Some((message, None)) => Ok(Some(message)),
+            Some((_, Some(_))) => Err(Failure::Internal),
+        }
     }
 
-    fn take_transfer(page: *mut c_void, id: NonZeroU64, path: &mut [u8]) -> Result<Option<FromPage>, Failure> {
+    fn take_transfer(page: *mut c_void, id: NonZeroU64, path: &mut [u8]) -> Result<Option<Reply>, Failure> {
         let (mut kind, mut serial, mut written) = (u32::MAX, 0, 0);
         // SAFETY: the current agent is live on this thread. Null selects the worker role.
         let status = unsafe { lb_take_request(page, &mut kind, &mut serial, path.as_mut_ptr(), path.len(), &mut written) };
@@ -297,10 +339,27 @@ impl Host {
         let kind = match kind {
             0 => RequestKind::Fetch,
             1 => RequestKind::Style,
+            #[cfg(feature = "embedded")]
+            3 if !page.is_null() => {
+                let mut body = span("");
+                let mut media = u8::MAX;
+                // SAFETY: lb_take_request just returned this serial on the same page.
+                if !unsafe { lb_post_body(page, serial.get(), &mut media, &mut body) } || body.size > web_protocol::MAX_POST {
+                    return Err(Failure::Internal);
+                }
+                let content = web_protocol::PostType::try_from(media).map_err(|_| Failure::Internal)?;
+                let mut data = Vec::new();
+                if body.size != 0 {
+                    // SAFETY: no other page call can run before the pending request's bytes are copied.
+                    data.extend_from_slice(unsafe { std::slice::from_raw_parts(body.data, body.size) });
+                }
+                let message = FromPage::Post { id, serial, reference: reference.into(), content, bytes: data.len() as u32 };
+                return Ok(Some((message, Some(data))));
+            }
             2 => RequestKind::Script,
             _ => return Err(Failure::Internal),
         };
-        Ok(Some(FromPage::Request { id, serial, kind, reference: reference.into() }))
+        Ok(Some((FromPage::Request { id, serial, kind, reference: reference.into() }, None)))
     }
 
     #[cfg(feature = "embedded")]
@@ -326,6 +385,7 @@ impl Host {
                 let (kind, body) = match format {
                     ResponseFormat::Text => (0, message.response_text(&data).map_err(|_| Failure::Internal)?.as_bytes()),
                     ResponseFormat::Wasm => (1, message.wasm_bytes(&data).map_err(|_| Failure::Internal)?),
+                    ResponseFormat::Location => (2, message.redirect_location(&data).map_err(|_| Failure::Internal)?.as_bytes()),
                 };
                 // SAFETY: the current agent consumes the borrowed response bytes synchronously.
                 if unsafe { lb_response(page, serial.get(), status.into(), kind, body.as_ptr(), body.len()) } != 0 {

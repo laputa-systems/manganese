@@ -106,6 +106,7 @@ struct Request {
     key_length: usize,
     value: *const u16,
     value_length: usize,
+    session_storage: u32,
 }
 
 type Text = unsafe extern "C" fn(*mut c_void, *const u16, usize) -> bool;
@@ -235,6 +236,12 @@ unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> 
         let mut slot = slot.try_borrow_mut().map_err(|_| Error::Internal)?;
         let turn = slot.as_mut().ok_or(Error::Internal)?;
         let operation = Operation::try_from(input.operation)?;
+        let session = match (input.session_storage, operation) {
+            (0, _) => false,
+            (1, Operation::Length | Operation::Key | Operation::Get | Operation::Set
+                | Operation::Remove | Operation::Clear) => true,
+            _ => return Err(Error::Internal),
+        };
         if input.key.is_null() || input.value.is_null() { return Err(Error::Internal); }
         if input.key_length.saturating_add(input.value_length) > MAX_STORAGE_BYTES / 2 {
             return Err(if matches!(operation, Operation::Set | Operation::ExtensionSet) { Error::Quota } else { Error::Limit });
@@ -255,8 +262,8 @@ unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> 
                 if line.len() > MAX_COOKIE { return Err(Error::Limit); }
                 turn.cookie(Some(&line), emit)
             }
-            Operation::Length => turn.storage(StorageRequest::Length, None, emit),
-            Operation::Key => turn.storage(StorageRequest::Key { index: input.index }, None, emit),
+            Operation::Length => turn.storage(session, StorageRequest::Length, None, emit),
+            Operation::Key => turn.storage(session, StorageRequest::Key { index: input.index }, None, emit),
             Operation::Get | Operation::Set | Operation::Remove => {
                 let mut bytes = Utf16::Storage.encode(key).map_err(|_| Error::Limit)?;
                 let key_bytes = bytes.len() as u32;
@@ -269,9 +276,9 @@ unsafe extern "C" fn send(input: &Request, context: *mut c_void, text: Text) -> 
                 } else {
                     StorageRequest::Remove { key_bytes }
                 };
-                turn.storage(request, Some(&bytes), emit)
+                turn.storage(session, request, Some(&bytes), emit)
             }
-            Operation::Clear => turn.storage(StorageRequest::Clear, None, emit),
+            Operation::Clear => turn.storage(session, StorageRequest::Clear, None, emit),
             Operation::Acquire(_) | Operation::LockAbort | Operation::LockRelease |
             Operation::LockRetire | Operation::LockQuery => {
                 let (command, data) = operation.lock(input.index, key, value)?;
@@ -337,9 +344,15 @@ impl Pending {
         }
     }
 
-    fn storage(&mut self, request: StorageRequest, bytes: Option<&[u8]>,
+    fn storage(&mut self, session: bool, request: StorageRequest, bytes: Option<&[u8]>,
         emit: impl FnOnce(&[u16]) -> Result<i32, Error>) -> Result<i32, Error> {
-        let message = FromPage::LocalStorage { id: self.parent.id(), serial: self.storage, request };
+        let id = self.parent.id();
+        let serial = self.storage;
+        let message = if session {
+            FromPage::SessionStorage { id, serial, request }
+        } else {
+            FromPage::LocalStorage { id, serial, request }
+        };
         self.storage_exchange(message, bytes, emit)
     }
 

@@ -1,0 +1,516 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -146,5 +146,5 @@
+     Worker { serial: NonZeroU64, action: web_protocol::WorkerAction },
+     Socket { serial: NonZeroU64, action: web_protocol::SocketAction },
+-    Transfer { serial: NonZeroU64, kind: web_protocol::RequestKind, reference: String },
++    Transfer { serial: NonZeroU64, method: crate::network::ResourceMethod, reference: String },
+     Navigate { mode: web_protocol::NavigationMode, url: url_parser::Url },
+ }
+@@ -325,5 +325,12 @@
+                 Ok(None)
+             }
+-            FromPage::Request { serial, kind, reference, .. } => Ok(Some(PageRequest::Transfer { serial, kind, reference })),
++            FromPage::Request { serial, kind, reference, .. } => Ok(Some(PageRequest::Transfer {
++                serial, method: crate::network::ResourceMethod::Get(kind), reference,
++            })),
++            FromPage::Post { serial, content, reference, .. } => {
++                let body = contents.ok_or(io::ErrorKind::InvalidData)?;
++                let method = crate::network::ResourceMethod::Post(crate::network::Post { content, body });
++                Ok(Some(PageRequest::Transfer { serial, method, reference }))
++            }
+             FromPage::RemoteFrame { action, .. } => Ok(Some(PageRequest::RemoteFrame(action))),
+             FromPage::ClosePopup { .. } => Ok(Some(PageRequest::ClosePopup)),
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -137,6 +137,6 @@
+         let mut frame_budget = frame_host::MAX_ACTIONS;
+         while let Some(request) = self.next_request(events, &mut frame_budget)? {
+-            let (serial, kind, reference) = match request {
+-                PageRequest::Transfer { serial, kind, reference } => (serial, kind, reference),
++            let (serial, method, reference) = match request {
++                PageRequest::Transfer { serial, method, reference } => (serial, method, reference),
+                 PageRequest::RemoteFrame(action) => {
+                     frame_budget = frame_budget.checked_sub(1).ok_or(io::ErrorKind::InvalidData)?;
+@@ -188,5 +188,5 @@
+             }
+             let transfer = crate::network::subresource(events.clone(), self.frame.clone(), self.loader.clone(),
+-                self.page.network_document().cloned(), kind, reference);
++                self.page.network_document().cloned(), method, reference);
+             self.pending.push(Pending { serial, transfer: Box::pin(transfer) });
+         }
+--- a/crates/manganese/src/packet.rs
++++ b/crates/manganese/src/packet.rs
+@@ -323,10 +323,12 @@
+         let FromPage::Fetch { id, destination, ref reference, .. } = reply else {
+             reply.validate_reply(request).map_err(protocol)?;
+-            if let FromPage::Download { bytes, .. } = reply {
+-                budget.admit()?;
+-                if !budget.charge(bytes as usize) { return Err(invalid()); }
++            match reply {
++                FromPage::Request { serial, .. } | FromPage::Post { serial, .. } => budget.take(serial)?,
++                FromPage::Download { .. } => budget.admit()?,
++                _ => {}
+             }
++            if let FromPage::Download { bytes, .. } | FromPage::Post { bytes, .. } = reply
++                && !budget.charge(bytes as usize) { return Err(invalid()); }
+             let data = read_attachment(attachment, reply.attachment_len().map_err(protocol)?)?;
+-            if let FromPage::Request { serial, .. } = reply { budget.take(serial)?; }
+             return Ok((reply, data));
+         };
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -33,4 +33,15 @@
+ enum Kind { Document, ChildDocument, Script, Style, Image, Xhr }
+
++pub(crate) enum ResourceMethod {
++    Get(web_protocol::RequestKind),
++    Post(Post),
++}
++
++#[derive(Clone)]
++pub(crate) struct Post {
++    pub content: web_protocol::PostType,
++    pub body: Vec<u8>,
++}
++
+ #[derive(Clone, Copy)]
+ struct Fetch<'a> {
+@@ -135,4 +146,7 @@
+         self, session: &Session, url: &Url, response: &Response, navigation: &mut Navigation<'_>,
+     ) -> io::Result<()> {
++        if navigation.post.is_some() && (200..400).contains(&response.head.response_code()) {
++            session.cache.borrow_mut().invalidate(url.as_str());
++        }
+         let transfer = match self {
+             Self::Network(write, transfer) => {
+@@ -194,6 +208,10 @@
+     let mut request = Request {
+         kind, url: url.as_str().to_owned(), referer, cookie, cache_load, validators: cache::Validators::default(),
+-        agent: document.agent.clone(),
++        agent: document.agent.clone(), post: navigation.post.clone(),
+     };
++    if request.post.is_some() {
++        let (response, transfer) = connection.exchange(&parsed, &request, deadline, closed).await?;
++        return Ok((response, Source::Network(None, transfer)));
++    }
+     let write = match session.cache.borrow_mut().lookup(&mut request, &parsed, cache::now()?)? {
+         cache::Lookup::Hit(response) => return Ok((response, Source::Memory)),
+@@ -345,4 +363,16 @@
+             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "net::ERR_UNSAFE_REDIRECT"));
+         }
++        if navigation.post.is_some() {
++            // LibWeb decides whether to follow, change methods or reuse the body.
++            policy(&next, Some(&fetch.document.url))?;
++            let location = &next[url_parser::Position::BeforePath..url_parser::Position::AfterQuery];
++            if location.len() > web_protocol::MAX_POST_PATH { return Err(io::ErrorKind::InvalidData.into()); }
++            source.accept(&fetch.document.session, &url, &response, navigation)?;
++            return Ok(Load {
++                request_format: Some(web_protocol::ResponseFormat::Location),
++                url, status: u16::try_from(response.head.response_code()).map_err(|_| io::ErrorKind::InvalidData)?,
++                body: location.as_bytes().to_vec(), chain: None,
++            });
++        }
+         source.accept(&fetch.document.session, &url, &response, navigation)?;
+         if url.origin() != next.origin() { fetch.document.connection.close(); }
+@@ -383,9 +413,15 @@
+ pub async fn subresource(
+     events: devtools_endpoint::endpoint::EventPublisher, frame: String, loader: String, base: Option<Document>,
+-    kind: web_protocol::RequestKind, reference: String,
++    method: ResourceMethod, reference: String,
+ ) -> io::Result<Load> {
+     let document = base.ok_or(io::ErrorKind::PermissionDenied)?;
+     let url = document.url.join(&reference).map_err(|_| io::ErrorKind::InvalidInput)?;
++    let (kind, post) = match method {
++        ResourceMethod::Get(kind) => (kind, None),
++        ResourceMethod::Post(post) if document.url.scheme() == "http" => (web_protocol::RequestKind::Fetch, Some(post)),
++        ResourceMethod::Post(_) => return Err(io::ErrorKind::Unsupported.into()),
++    };
+     let mut observation = Navigation::live(&events, &frame, &loader, kind);
++    observation.post = post;
+     let deadline = Instant::now() + Duration::from_secs(15);
+     let fetch = Fetch { document: &document, policy: events.resource_cache_policy(&frame) };
+@@ -427,4 +463,5 @@
+ struct Request {
+     kind: Kind,
++    post: Option<Post>,
+     agent: AgentHeaders,
+     cache_load: CacheLoad,
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -3,5 +3,5 @@
+
+ use devtools_endpoint::endpoint::{DocumentCapture, DocumentDecision, EventPublisher,
+-    FetchPriority, FetchRequest, FetchResource, FulfilledDocument, monotonic_timestamp};
++    FetchMethod, FetchPriority, FetchRequest, FetchResource, FulfilledDocument, monotonic_timestamp};
+ use devtools_endpoint::handler::Session;
+ use devtools_endpoint::registry::{IdSource, RandomIds};
+@@ -27,4 +27,5 @@
+ pub struct Navigation<'a> {
+     initiator: Initiator<'a>,
++    pub(super) post: Option<super::Post>,
+     kind: Kind,
+     request: String,
+@@ -164,5 +165,5 @@
+         let request = if kind == Kind::Document { loader.to_owned() } else { RandomIds.target_id() };
+         let child_frame = (kind == Kind::ChildDocument).then(|| RandomIds.target_id());
+-        Self { events, frame, network_target: frame, loader, child_frame, initiator, kind, request, capture: None, redirect: None }
++        Self { events, frame, network_target: frame, loader, child_frame, initiator, kind, request, post: None, capture: None, redirect: None }
+     }
+
+@@ -216,7 +217,12 @@
+             ),
+         };
++        let method = if self.post.is_some() { FetchMethod::Post } else { FetchMethod::Get };
+         let fields = if let Some(parsed) = parsed {
+             let site = transport::FetchSite::for_request(self.kind, parsed, &referer)?;
+             let mut fields = transport::headers(self.kind, parsed, &base.agent, site);
++            if let Some(post) = &self.post {
++                transport::post_headers(&mut fields, parsed, post)?;
++                fields.push((b"Content-Length".to_vec(), post.body.len().to_string().into_bytes()));
++            }
+             fields.extend(cache_load.headers().iter().map(|&(name, value)| (name.to_vec(), value.to_vec())));
+             if !referer.is_empty() {
+@@ -240,9 +246,9 @@
+         let document_url = if self.child_frame.is_some() { url } else { document };
+         self.publish("requestWillBeSent", &format!(
+-            r#""loaderId":"{}","frameId":"{}","type":"{}","documentURL":{},"wallTime":{wall},"request":{{"url":{}{fragment},"method":"GET","headers":{},"initialPriority":"{priority}","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{initiator},"redirectHasExtraInfo":false{redirect}"#,
++            r#""loaderId":"{}","frameId":"{}","type":"{}","documentURL":{},"wallTime":{wall},"request":{{"url":{}{fragment},"method":"{method}","headers":{},"initialPriority":"{priority}","referrerPolicy":"strict-origin-when-cross-origin"}},"initiator":{initiator},"redirectHasExtraInfo":false{redirect}"#,
+             loader, frame, self.resource_type(), string(document_url), string(url), headers(&fields)
+         ));
+         let request = FetchRequest {
+-            frame, network_id: &self.request, resource: self.resource_type(), priority, url, headers: &fields,
++            frame, network_id: &self.request, resource: self.resource_type(), method, priority, url, headers: &fields,
+         };
+         let action = self.events.pause_request(self.frame, request).await;
+@@ -265,5 +271,5 @@
+         let size = response.encoded_len;
+         let info = response_info(url, &response.head, &mime, size, transfer);
+-        if http1::redirect::is_redirect_status(response.head.response_code()) {
++        if self.post.is_none() && http1::redirect::is_redirect_status(response.head.response_code()) {
+             self.redirect = Some(info);
+             return;
+--- a/crates/manganese/src/network/cache.rs
++++ b/crates/manganese/src/network/cache.rs
+@@ -125,4 +125,12 @@
+     }
+
++    pub(super) fn invalidate(&mut self, address: &str) {
++        let Some(url) = http_cache::key::spec_for_request(address) else { return };
++        self.pending.retain(|token| token.upgrade().is_some_and(|key| key.url != url));
++        for index in (0..self.entries.len()).rev() {
++            if self.entries[index].key.url == url { self.remove(index); }
++        }
++    }
++
+     pub(super) fn lookup(&mut self, request: &mut Request, url: &RequestUrl, requested: i64) -> io::Result<Lookup> {
+         let key = Key {
+@@ -225,5 +233,5 @@
+
+     fn request() -> Request {
+-        Request { kind: Kind::Xhr, agent: Default::default(), url: "https://example.test/menu?q=1".into(),
++        Request { kind: Kind::Xhr, post: None, agent: Default::default(), url: "https://example.test/menu?q=1".into(),
+             referer: "https://example.test/".into(), cookie: String::new(),
+             cache_load: CacheLoad::Normal, validators: Validators::default() }
+@@ -253,4 +261,24 @@
+     }
+
++    #[test]
++    fn mutation_removes_cached_responses_and_pending_writes_for_the_same_url_only() {
++        let mut cache = Cache::default();
++        let req = request();
++        let mut pending = req.clone();
++        pending.kind = Kind::Script;
++        let mut other = req.clone();
++        other.url.push_str("&other");
++        for get in [&req, &other] {
++            let write = miss(&mut cache, get, 0);
++            cache.finish(write, &response("Cache-Control: max-age=60", "old"), 1);
++        }
++        let stale = miss(&mut cache, &pending, 1);
++        cache.invalidate(&req.url);
++        cache.finish(stale, &response("Cache-Control: max-age=60", "stale"), 2);
++        assert!(matches!(lookup(&mut cache, &req, 3), Lookup::Miss(_)));
++        assert!(matches!(lookup(&mut cache, &pending, 3), Lookup::Miss(_)));
++        assert_eq!(hit(&mut cache, &other, 3).body, b"old");
++    }
++
+     #[test]
+     fn vary_matches_the_agent_and_language_sent_by_the_worker() {
+--- a/crates/manganese/src/network/transport.rs
++++ b/crates/manganese/src/network/transport.rs
+@@ -96,4 +96,13 @@
+ }
+
++pub(super) fn post_headers(fields: &mut Vec<(Vec<u8>, Vec<u8>)>, url: &RequestUrl, post: &super::Post) -> io::Result<()> {
++    if url.is_cryptographic() || post.body.len() > web_protocol::MAX_POST { return Err(io::ErrorKind::InvalidInput.into()); }
++    fields.push((b"Origin".to_vec(), format!("http://{}", url.host_and_optional_port()).into_bytes()));
++    if let Some(content) = post.content.media_type() {
++        fields.push((b"Content-Type".to_vec(), content.as_bytes().to_vec()));
++    }
++    Ok(())
++}
++
+ pub(super) fn prepare(request: Request, url: RequestUrl) -> io::Result<RequestInfo> {
+     let site = FetchSite::for_request(request.kind, &url, &request.referer)?;
+@@ -102,9 +111,15 @@
+         if !value.is_empty() { headers.push((name.to_vec(), value.to_vec())); }
+     }
++    let (method, upload) = match request.post {
++        Some(post) => {
++            if request.kind != Kind::Xhr || request.validators.present() { return Err(io::ErrorKind::InvalidInput.into()); }
++            post_headers(&mut headers, &url, &post)?;
++            (b"POST".to_vec(), UploadBody::Bytes(post.body))
++        }
++        None => (b"GET".to_vec(), UploadBody::None),
++    };
+     Ok(RequestInfo {
+-        url,
+-        method: b"GET".to_vec(),
++        url, method, upload,
+         cache_load: request.cache_load,
+-        upload: UploadBody::None,
+         caller_headers: headers,
+         referrer: (!request.referer.is_empty()).then_some(request.referer),
+--- a/crates/manganese/src/network/h2.rs
++++ b/crates/manganese/src/network/h2.rs
+@@ -102,5 +102,5 @@
+         for agent in ["", "Custom/2"] {
+             let info = transport::prepare(Request {
+-                kind: Kind::Document, url: url.into(), referer: String::new(), cookie: String::new(),
++                kind: Kind::Document, post: None, url: url.into(), referer: String::new(), cookie: String::new(),
+                 cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+                 agent: crate::network::AgentHeaders::new(agent, "fr,en;q=0.9").unwrap(),
+@@ -124,5 +124,5 @@
+         let url = "https://example.test:8443/p%20a?q=1#part";
+         let info = transport::prepare(Request {
+-            kind: Kind::Xhr, agent: Default::default(), url: url.into(), referer: "https://example.test:8443/document".into(),
++            kind: Kind::Xhr, post: None, agent: Default::default(), url: url.into(), referer: "https://example.test:8443/document".into(),
+             cookie: "a=one; b=two".into(), cache_load: http1::request::CacheLoad::BypassCache, validators: Default::default(),
+         }, RequestUrl::parse(url).unwrap()).unwrap();
+--- a/crates/manganese/src/network/wire.rs
++++ b/crates/manganese/src/network/wire.rs
+@@ -16,8 +16,9 @@
+ pub(super) const COOKIE: usize = 64 << 10;
+ const REQUEST: usize = MAX_PATH * 2 + COOKIE + Validators::MAX_ETAG + Validators::MAX_MODIFIED
+-    + AgentHeaders::MAX_AGENT + AgentHeaders::MAX_LANGUAGE + 29;
++    + AgentHeaders::MAX_AGENT + AgentHeaders::MAX_LANGUAGE + 29 + 5 + web_protocol::MAX_POST;
+ const REQUEST_TAG: u8 = 0x80;
+ const CANCEL: u8 = REQUEST_TAG | 5;
+-const VERSION: &[u8; 3] = b"MN\x09";
++const VERSION: &[u8; 3] = b"MN\x0a";
++const POST: u8 = REQUEST_TAG | 9;
+
+ #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+@@ -116,4 +117,12 @@
+     for (_, value) in request.validators.fields() { put(&mut data, value)?; }
+     for value in request.agent.overrides() { put(&mut data, value)?; }
++    if let Some(post) = &request.post {
++        if request.kind != Kind::Xhr || request.validators.present() || post.body.len() > web_protocol::MAX_POST {
++            return Err(invalid());
++        }
++        data.push(post.content as u8);
++        put(&mut data, &post.body)?;
++        return send(socket, turn, POST, &data);
++    }
+     let code = match request.kind {
+         Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4, Kind::Image => 6, Kind::ChildDocument => 7,
+@@ -150,4 +159,5 @@
+ fn parse_request(code: u8, data: &[u8]) -> io::Result<Request> {
+     let kind = match code ^ REQUEST_TAG {
++        9 => Kind::Xhr,
+         1 => Kind::Document,
+         2 => Kind::Script,
+@@ -169,9 +179,19 @@
+     let validators = Validators::new(etag, modified).ok_or_else(invalid)?;
+     let agent = read_agent(&mut fields)?;
++    let post = if code == POST {
++        if validators.present() { return Err(invalid()); }
++        let (&kind, rest) = fields.split_first().ok_or_else(invalid)?;
++        fields = rest;
++        let content = web_protocol::PostType::try_from(kind).map_err(|_| invalid())?;
++        let body = take(&mut fields, web_protocol::MAX_POST)?.to_vec();
++        Some(super::Post { content, body })
++    } else {
++        None
++    };
+     if cache_load == CacheLoad::BypassCache && validators.present() || !fields.is_empty()
+         || !is_valid_header_value(referer.as_bytes()) || !is_valid_header_value(cookie.as_bytes()) {
+         return Err(invalid());
+     }
+-    Ok(Request { kind, url, referer, cookie, cache_load, validators, agent })
++    Ok(Request { kind, url, referer, cookie, cache_load, validators, agent, post })
+ }
+
+@@ -307,8 +327,38 @@
+
+     #[test]
++    fn post_transfers_bytes_with_a_fixed_media_type_and_cannot_be_a_navigation() {
++        let (a, b) = sockets();
++        let mut outgoing = Request {
++            kind: Kind::Xhr, agent: Default::default(), cache_load: CacheLoad::Normal, validators: Validators::default(),
++            url: "http://localhost:8201/upload".into(), referer: "http://localhost:8201/menu".into(), cookie: String::new(),
++            post: Some(crate::network::Post { content: web_protocol::PostType::Binary, body: vec![0, 1, 128, 255] }),
++        };
++        start(&a, Turn::FIRST, &outgoing).unwrap();
++        let (turn, code, mut data) = receive(&b, REQUEST).unwrap();
++        assert_eq!((turn, code), (Turn::FIRST, POST));
++        let decoded = parse_request(code, &data).unwrap();
++        let url = http1::request_url::RequestUrl::parse(&decoded.url).unwrap();
++        let info = crate::network::transport::prepare(decoded, url).unwrap();
++        assert_eq!(info.method, b"POST");
++        assert!(matches!(info.upload, http1::request::UploadBody::Bytes(bytes) if bytes == [0, 1, 128, 255]));
++        assert!(info.caller_headers.iter().any(|(k, v)| k == b"Origin" && v == b"http://localhost:8201"));
++        assert!(info.caller_headers.iter().any(|(k, v)| k == b"Content-Type" && v == b"application/octet-stream"));
++        assert!(parse_request(REQUEST_TAG | 4, &data).is_err());
++        assert!(parse_request(code, &data[..data.len() - 1]).is_err());
++        let content = data.len() - 9;
++        data[content] = 123;
++        assert!(parse_request(code, &data).is_err());
++        outgoing.kind = Kind::Document;
++        assert!(start(&a, Turn::FIRST, &outgoing).is_err());
++        outgoing.kind = Kind::Xhr;
++        outgoing.post.as_mut().unwrap().body.resize(web_protocol::MAX_POST + 1, 0);
++        assert!(start(&a, Turn::FIRST, &outgoing).is_err());
++    }
++
++    #[test]
+     fn request_binds_a_single_bounded_cookie_field() {
+         let (a, b) = sockets();
+         let mut outgoing = Request {
+-            kind: Kind::Xhr, agent: AgentHeaders::new("Example/1", "fr,en;q=0.9").unwrap(),
++            kind: Kind::Xhr, post: None, agent: AgentHeaders::new("Example/1", "fr,en;q=0.9").unwrap(),
+             cache_load: CacheLoad::Normal, url: "https://example.test/stock".into(),
+             validators: Validators::default(),
+@@ -380,5 +430,5 @@
+         let date = b"Mon, 01 Jan 2024 12:30:00 GMT";
+         let mut outgoing = Request {
+-            kind: Kind::Document, agent: Default::default(), url: "https://test.invalid/".into(), referer: String::new(),
++            kind: Kind::Document, post: None, agent: Default::default(), url: "https://test.invalid/".into(), referer: String::new(),
+             cookie: String::new(), cache_load: CacheLoad::ValidateCache,
+             validators: Validators::new(b"W/\"a,b\"", date).unwrap(),
+@@ -461,5 +511,5 @@
+         assert_eq!(turn.next(), None);
+         let request_data = Request {
+-            agent: Default::default(), kind: Kind::Xhr, url: "https://example.test/".into(), referer: String::new(), cookie: String::new(),
++            agent: Default::default(), kind: Kind::Xhr, post: None, url: "https://example.test/".into(), referer: String::new(), cookie: String::new(),
+             cache_load: CacheLoad::Normal, validators: Default::default(),
+         };
+--- a/crates/devtools-endpoint/src/fetch_interception.rs
++++ b/crates/devtools-endpoint/src/fetch_interception.rs
+@@ -129,5 +129,5 @@
+ }
+
+-/// Initial priority of a paused GET.
++/// Initial priority of a paused request.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum FetchPriority { High, VeryHigh }
+@@ -144,6 +144,25 @@
+ }
+
++/// HTTP method reported consistently by the Network and Fetch domains.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FetchMethod { Get, Post }
++
++impl FetchMethod {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::Get => "GET",
++            Self::Post => "POST",
++        }
++    }
++}
++
++impl std::fmt::Display for FetchMethod {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
++}
++
+ /// A browser request before dispatch, with its matching Network identity.
+ pub struct FetchRequest<'a> {
++    /// The same method the browser uses to prepare the request.
++    pub method: FetchMethod,
+     /// Frame reported in Network.requestWillBeSent.
+     pub frame: &'a str,
+@@ -234,5 +253,5 @@
+             .map(|(name, value)| (String::from_utf8_lossy(name).into_owned(), Json::str(String::from_utf8_lossy(value))))
+             .collect();
+-        let request = Json::dict([("url", Json::str(input.url)), ("method", Json::str("GET")),
++        let request = Json::dict([("url", Json::str(input.url)), ("method", Json::str(input.method.as_str())),
+             ("headers", Json::Dict(headers)), ("initialPriority", Json::str(input.priority.protocol_name())),
+             ("referrerPolicy", Json::str("strict-origin-when-cross-origin"))]);
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -20,5 +20,5 @@
+ pub use crate::fetch_interception::{
+     AuthenticationResponse, AuthenticationScheme, DocumentDecision, DocumentInterception, DocumentRequest, FetchPriority,
+-    FetchRequest, FetchResource, FulfilledDocument,
++    FetchMethod, FetchRequest, FetchResource, FulfilledDocument,
+ };
+ use crate::connection::Connection;
+@@ -939,5 +939,5 @@
+     pub async fn pause_document_request(&self, request: DocumentRequest<'_>) -> DocumentDecision {
+         self.pause_request(request.frame, FetchRequest {
+-            frame: request.frame, network_id: request.loader, resource: FetchResource::Document,
++            frame: request.frame, network_id: request.loader, resource: FetchResource::Document, method: FetchMethod::Get,
+             priority: FetchPriority::VeryHigh, url: request.url, headers: request.headers,
+         }).await
+--- a/crates/devtools-endpoint/tests/endpoint.rs
++++ b/crates/devtools-endpoint/tests/endpoint.rs
+@@ -244,5 +244,5 @@
+ #[test]
+ fn stalled_fetches_are_bounded_and_release_their_own_slots() {
+-    use devtools_endpoint::endpoint::{DocumentDecision, FetchPriority, FetchRequest, FetchResource, MAX_ACTIVE_SUBRESOURCES};
++    use devtools_endpoint::endpoint::{DocumentDecision, FetchMethod, FetchPriority, FetchRequest, FetchResource, MAX_ACTIVE_SUBRESOURCES};
+
+     let (endpoint, _navigation) = Endpoint::start_browser(
+@@ -253,7 +253,7 @@
+     assert!(next_message(&mut page).contains(r#""result":{}"#));
+     let publisher = endpoint.event_publisher();
+-    let start = |network_id: &'static str| {
++    let start = |network_id: &'static str, method| {
+         Box::pin(publisher.pause_request(launch::PAGE_ID, FetchRequest {
+-            frame: launch::PAGE_ID, network_id, resource: FetchResource::Xhr, priority: FetchPriority::High,
++            frame: launch::PAGE_ID, network_id, resource: FetchResource::Xhr, method, priority: FetchPriority::High,
+             url: "http://example.invalid/api", headers: &[(b"Cookie", b"private=value")],
+         }))
+@@ -261,18 +261,21 @@
+     let mut held = Vec::new();
+     for _ in 0..=MAX_ACTIVE_SUBRESOURCES {
+-        let mut request = start("pending");
++        let mut request = start("pending", FetchMethod::Get);
+         assert!(smol::block_on(smol::future::poll_once(request.as_mut())).is_none());
+         let event = next_message(&mut page);
+         assert!(event.contains("Fetch.requestPaused") && !event.contains("private=value"), "{event}");
++        assert_eq!(field(event.split_once(r#""request":"#).unwrap().1, "method"), "GET");
+         held.push((field(&event, "requestId"), request));
+     }
+-    let refused = smol::block_on(smol::future::poll_once(start("overflow")));
++    let refused = smol::block_on(smol::future::poll_once(start("overflow", FetchMethod::Get)));
+     assert!(matches!(refused, Some(DocumentDecision::Fail(-12))));
+     let (removed, cancel) = held.swap_remove(1);
+     drop(cancel);
+-    let mut next = start("replacement");
++    let mut next = start("replacement", FetchMethod::Post);
+     assert!(smol::block_on(smol::future::poll_once(next.as_mut())).is_none());
+     let event = next_message(&mut page);
+     assert_ne!(field(&event, "requestId"), removed);
++    assert_eq!(field(event.split_once(r#""request":"#).unwrap().1, "method"), "POST");
++    assert!(!event.contains("private=value"), "{event}");
+     send_command(&mut page, &format!(r#"{{"id":2,"method":"Fetch.continueRequest","params":{{"requestId":"{removed}"}}}}"#));
+     assert!(next_message(&mut page).contains("Invalid InterceptionId."));
+--- a/crates/manganese/src/network/transport/tests.rs
++++ b/crates/manganese/src/network/transport/tests.rs
+@@ -188,5 +188,5 @@
+         let (peer, worker, pid) = fixture();
+         let mut request = Request {
+-            agent: Default::default(), kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
++            agent: Default::default(), post: None, kind: Kind::Document, url: "https://verified.https.test/test?x=1#ignored".into(), referer: String::new(),
+             cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+         };
+@@ -262,5 +262,5 @@
+ fn test_request(kind: Kind) -> Request {
+     Request {
+-        agent: Default::default(), kind, url: "https://verified.https.test/test".into(), referer: String::new(),
++        agent: Default::default(), post: None, kind, url: "https://verified.https.test/test".into(), referer: String::new(),
+         cookie: String::new(), cache_load: http1::request::CacheLoad::Normal, validators: Default::default(),
+     }

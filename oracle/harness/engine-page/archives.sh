@@ -56,7 +56,7 @@ TMPDIR="$stage" sh "$probe/build.sh" "$PWD" --static-page
 jaq -er --arg root "$PWD" --arg ports "$ports" --rawfile css "$stage/css-objects" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
-test "$units" -eq 288 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+test "$units" -eq 289 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
 awk 'FNR == NR { selected[$1] = 1; next }
     !($1 in selected) { print "missing CSS object", $1; lost++ }
     END { if (lost) exit 1 }' "$stage/units" "$stage/css-objects" >&2

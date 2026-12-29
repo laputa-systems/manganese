@@ -1,0 +1,57 @@
+--- a/Libraries/LibWeb/FileAPI/BlobURLStore.cpp
++++ b/Libraries/LibWeb/FileAPI/BlobURLStore.cpp
+@@ -46,40 +46,16 @@
+     s_blob_url_store = nullptr;
+ }
+
+-// The entry as the user agent's blob URL store has it: a Blob's bytes in shared memory, and the environment's origin.
+-static ErrorOr<SerializedBlobURLEntry> serialize_blob_url_entry(BlobURLEntry const& entry)
+-{
+-    auto object = TRY(entry.object.visit(
+-        [](GC::Ref<Blob> const& blob) -> ErrorOr<SerializedBlobURLEntry::Object> {
+-            return SerializedBlobURLEntry::Blob { .type = blob->type().to_utf8(), .data = TRY(blob->shared_bytes()) };
+-        },
+-        [](GC::Ref<MediaSourceExtensions::MediaSource> const&) -> ErrorOr<SerializedBlobURLEntry::Object> {
+-            return SerializedBlobURLEntry::MediaSource {};
+-        }));
+-
+-    return SerializedBlobURLEntry { .object = move(object), .origin = entry.environment->origin(), .environment_policy_container = entry.environment->policy_container()->serialize() };
+-}
+-
+ // https://w3c.github.io/FileAPI/#add-an-entry
+ ErrorOr<Utf16String> add_entry_to_blob_url_store(BlobURLEntry::Object object)
+ {
+     // 1. Let store be the user agent’s blob URL store.
+     auto& store = blob_url_store();
+
+-    // 2. Let url be the result of generating a new blob URL.
+-    // 3. Let entry be a new blob URL entry consisting of object and the current settings object.
+-    // NB: The Hub generates the URL when registering the entry.
++    // The renderer owns its blob store. Manganese has no cross-process blob hub.
+     auto& settings = HTML::current_settings_object();
+-    BlobURLEntry entry { object, settings };
+-
+-    // 4. Set store[url] to entry.
+-    auto added_entry = settings.page().client().page_did_add_blob_url_entry(settings, TRY(serialize_blob_url_entry(entry)));
+-    // AD-HOC: An environment that the Hub does not know of gets a URL that only this agent's store has.
+-    if (!added_entry.has_value())
+-        added_entry = AddedBlobURLEntry { .url = generate_a_new_blob_url(settings.origin()), .token = 0 };
+-    auto url = move(added_entry->url);
+-    entry.token = added_entry->token;
+-    store.set(url, move(entry));
++    auto url = generate_a_new_blob_url(settings.origin());
++    store.set(url, BlobURLEntry { object, settings });
+
+     // 5. Return url.
+     return url;
+@@ -150,8 +126,8 @@
+         return {};
+
+     auto object = entry->object.visit(
+-        [&](GC::Ref<Blob> const& blob) -> ErrorOr<URL::BlobURLEntry::Object> {
+-            return URL::BlobURLEntry::Blob { entry->token, BlobURLObject::create(blob->type().to_utf8(), TRY(blob->shared_bytes())) };
++        [&](GC::Ref<Blob> const&) -> ErrorOr<URL::BlobURLEntry::Object> {
++            return URL::BlobURLEntry::Blob { entry->token, nullptr };
+         },
+         [](GC::Ref<MediaSourceExtensions::MediaSource> const&) -> ErrorOr<URL::BlobURLEntry::Object> {
+             return URL::BlobURLEntry::MediaSource {};

@@ -22,7 +22,7 @@ See ../engine-js/LICENSE.ladybird.
      // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-length
      pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
          // The length getter steps are to return this's map's size.
-+        if let Some(host) = host::local(self.storage_type) {
++        if let Some(host) = host::for_storage(self.storage_type) {
 +            return host.length();
 +        }
          Ok(u32::try_from(self.map.size()).expect("the quota keeps a map below 2^32 entries"))
@@ -32,7 +32,7 @@ See ../engine-js/LICENSE.ladybird.
          // 2. Let keys be the result of running get the keys on this's map.
          // NB: We combine these steps so we don't have to do two IPC calls and cause a race condition if the storage bottle
          //     changes size between them.
-+        if let Some(host) = host::local(self.storage_type) {
++        if let Some(host) = host::for_storage(self.storage_type) {
 +            return host.key(index);
 +        }
          let keys = self.map.keys();
@@ -42,7 +42,7 @@ See ../engine-js/LICENSE.ladybird.
      pub(crate) fn get_item(&self, _: &BrandedCallContext<'_>, key: Utf16String) -> WebIdlResult<Option<Utf16String>> {
          // 1. If this's map[key] does not exist, then return null.
          // 2. Return this's map[key].
-+        if let Some(host) = host::local(self.storage_type) {
++        if let Some(host) = host::for_storage(self.storage_type) {
 +            return host.get(&key);
 +        }
          Ok(self.map.get(&key))
@@ -52,7 +52,7 @@ See ../engine-js/LICENSE.ladybird.
      ) -> WebIdlResult<()> {
          // 1. Let oldValue be null.
          // 2. Let reorder be true.
-+        if let Some(host) = host::local(this.storage_type) {
++        if let Some(host) = host::for_storage(this.storage_type) {
 +            return host.set(&key, &value);
 +        }
          let mut reorder = true;
@@ -62,7 +62,7 @@ See ../engine-js/LICENSE.ladybird.
      pub(crate) fn remove_item(this: &Ref<Self>, cx: &BrandedCallContext<'_>, key: Utf16String) -> WebIdlResult<()> {
          // 1. If this's map[key] does not exist, then return.
          // 2. Set oldValue to this's map[key].
-+        if let Some(host) = host::local(this.storage_type) {
++        if let Some(host) = host::for_storage(this.storage_type) {
 +            return host.remove(&key);
 +        }
          let Some(old_value) = this.map.get(&key) else {
@@ -72,7 +72,7 @@ See ../engine-js/LICENSE.ladybird.
      // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-clear
      pub(crate) fn clear(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
          // 1. If this's map is empty, then return.
-+        if let Some(host) = host::local(this.storage_type) {
++        if let Some(host) = host::for_storage(this.storage_type) {
 +            return host.clear();
 +        }
          if this.map.size() == 0 {
@@ -145,6 +145,16 @@ See ../engine-js/LICENSE.ladybird.
          let storage = Storage::create(vm, realm, StorageType::Local, map);
 
          // 5. Set this's associated Document's local storage holder to storage.
+@@ -430,6 +433,9 @@
+         let map = map.ok_or_else(|| dom_exception("SecurityError", "sessionStorage is not available"))?;
+
+         // 4. Let storage be a new Storage object whose map is map.
++        if let Some(host) = crate::html::storage::host::for_storage(StorageType::Session) {
++            host.length()?;
++        }
+         let storage = Storage::create(vm, realm, StorageType::Session, map);
+
+         // 5. Set this's associated Document's session storage holder to storage.
 --- a/Libraries/LibWeb/Bindings/Rust/src/html/location.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/html/location.rs
 @@ -239,6 +239,11 @@

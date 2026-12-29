@@ -17,6 +17,7 @@ select($affected[$rel] or
        $rel=="AK/CMakeFiles/AK.dir/Assertions.cpp.o" or
        $rel=="AK/CMakeFiles/AK.dir/Random.cpp.o" or
        $rel=="Libraries/LibCore/CMakeFiles/LibCore.dir/EventLoopImplementationUnix.cpp.o" or
+       $rel=="Libraries/LibCore/CMakeFiles/LibCore.dir/MimeData.cpp.o" or
        $rel=="Libraries/LibGC/CMakeFiles/LibGC.dir/Heap.cpp.o" or
        $rel=="Libraries/LibGC/CMakeFiles/LibGC.dir/HeapBlock.cpp.o" or
        (($rel | startswith("Services/Compositor/CMakeFiles/compositorservice.dir/")) and
