@@ -637,7 +637,10 @@ python3 -B .github/scripts/static_product.py package x86_64 "$work" "$work/dist"
 ```
 
 Two builds in separate work directories gave the same archive digest,
-`7384c6511db3886b8a5f2fc15ef729d58d786c24cdc8edbc27824b0994d7e9c1`.
+`7384c6511db3886b8a5f2fc15ef729d58d786c24cdc8edbc27824b0994d7e9c1`
+at Crabc `fbead6ba`. The published `release-68c0a7d5` archive,
+digest `313290822e228acd2decb339f97a7a994ba26d592451bac9305b561eda9db912`,
+is pinned for current candidate builds.
 Use the [same XSH linker](../engine-js/README.md#crabc-on-x86-64) and
 the static page environment above. Set `CRABC` to the Crabc checkout
 on the host. The interpreter and browser use the same runtime archive.

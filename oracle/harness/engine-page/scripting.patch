@@ -174,7 +174,7 @@
 +                }
                  Event::Page(None) => return Ok(()),
                  Event::Page(Some(PageCommand::StopLoading(stop))) => { stop.respond(); }
-@@ -583,6 +609,7 @@
+@@ -583,7 +609,8 @@
      let controls = smol::future::or(network.serve(cookies), network.evict(cache));
      let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
 -    let controls = smol::future::or(controls, background::serve(loaded.workers, &storage));
@@ -182,6 +182,7 @@
 +    let (scripts, pending) = smol::channel::bounded(crate::network::dedicated::MAX_QUEUED);
 +    let controls = smol::future::or(controls, background::serve(loaded.workers, &storage, &scripts));
 +    let result = smol::block_on(smol::future::or(browser.run(&endpoint, pending), controls));
+     let cookies_closed = network.close();
      let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))
          .and_then(|cell| cell.into_inner().close());
 --- a/crates/devtools-endpoint/src/handler.rs

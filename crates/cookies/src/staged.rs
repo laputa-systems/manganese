@@ -202,6 +202,16 @@ impl StagedCookieJar {
         self.pending(result)
     }
 
+    /// Selects cross-site navigation cookies and stages access updates.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or this operation exceeds its journal bound.
+    pub fn cross_site_navigation_header(&mut self, url: &url_parser::Url) -> Result<PendingCookieOperation<'_, String>, StagedCookieError> {
+        self.begin()?;
+        let result = self.jar.cross_site_navigation_header(url);
+        self.pending(result)
+    }
+
     /// Evicts expired and over-limit cookies, staging every removal.
     ///
     /// # Errors

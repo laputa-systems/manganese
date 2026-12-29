@@ -39,14 +39,14 @@
      fn navigation_endpoint(address: SocketAddr, config: Config, registry: Registry, lifecycle: BrowserClose,
 --- a/crates/manganese/src/devtools.rs
 +++ b/crates/manganese/src/devtools.rs
-@@ -321,7 +321,7 @@
+@@ -349,7 +349,7 @@
      };
      let initial = Target::new(&RandomIds.target_id(), TargetKind::Page, BLANK, BLANK);
      let registry = Registry::new(Box::new(RandomIds), None, vec![initial]);
 -    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry)?;
 +    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::check_new_page)?;
      let browser = Browser {
-         network: crate::network::Session::new(), storage: storage.clone(),
+         cookie_fallback: cookies_fallback, network: network.clone(), storage: storage.clone(),
          requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
 --- a/crates/devtools-endpoint/src/handler.rs
 +++ b/crates/devtools-endpoint/src/handler.rs
