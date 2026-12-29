@@ -58,5 +58,6 @@ trial right_click --suite "$suite" --full --organizer --chats
 trial transcript --suite "$suite"
 extensions
 files
-test "$(sha256sum "$browser")" = "$identity" || { echo 'browser changed during qualification' >&2; exit 1; }
+browser_sha=$(sha256sum "$browser")
+test "$browser_sha" = "$identity" || { echo 'browser changed during qualification' >&2; exit 1; }
 printf 'Passed both modes with %s\n' "$identity"
