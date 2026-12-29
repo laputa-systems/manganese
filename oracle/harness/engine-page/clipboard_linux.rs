@@ -10,12 +10,34 @@ use rustix::fs::{OFlags, fcntl_setfl};
 use web_protocol::MAX_PATH;
 
 const _: () = assert!(MAX_PATH <= libc::PIPE_BUF);
-const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextFormat {
+    PlainUtf8,
+    Plain,
+    Utf8String,
+}
+
+impl TextFormat {
+    const PREFERENCE: [Self; 3] = [Self::PlainUtf8, Self::Plain, Self::Utf8String];
+
+    fn mime(self) -> &'static str {
+        match self {
+            Self::PlainUtf8 => "text/plain;charset=utf-8",
+            Self::Plain => "text/plain",
+            Self::Utf8String => "UTF8_STRING",
+        }
+    }
+
+    fn select(offers: &[String]) -> Option<Self> {
+        Self::PREFERENCE.into_iter().find(|format| offers.iter().any(|value| value == format.mime()))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Clipboard {
     source: Option<(u64, String)>,
-    offer: Option<(u64, Option<&'static str>)>,
+    offer: Option<(u64, Option<TextFormat>)>,
 }
 
 impl Clipboard {
@@ -25,16 +47,15 @@ impl Clipboard {
                 if let Some((old, _)) = self.offer && Some(old) != *offer {
                     window.release_selection(old).map_err(super::wayland)?;
                 }
-                let mime = TEXT.into_iter().find(|mime| mime_types.iter().any(|value| value == mime));
-                self.offer = offer.map(|token| (token, mime));
+                self.offer = offer.map(|token| (token, TextFormat::select(mime_types)));
             }
             Event::SelectionCancelled { source } => {
                 if self.source.as_ref().is_some_and(|(id, _)| id == source) {
                     self.source = None;
                 }
             }
-            Event::SelectionSend { source, mime_type, destination } => {
-                if let Some((id, text)) = &self.source && id == source && TEXT.contains(&mime_type.as_str()) {
+            Event::SelectionSend { source, destination, .. } => {
+                if let Some((id, text)) = &self.source && id == source {
                     // A receiver can close or stop reading. One write of at most
                     // Linux PIPE_BUF bytes either fits in the pipe or fails.
                     if fcntl_setfl(destination, OFlags::NONBLOCK).is_ok() {
@@ -50,16 +71,17 @@ impl Clipboard {
 
     pub(super) fn copy(&mut self, window: &mut Window, serial: u32, text: &str) -> bool {
         if text.is_empty() || text.len() > MAX_PATH { return false; }
-        let Ok(source) = window.set_selection(serial, TEXT.map(str::to_owned).into()) else { return false; };
+        let types = TextFormat::PREFERENCE.map(|format| format.mime().to_owned());
+        let Ok(source) = window.set_selection(serial, types.into()) else { return false; };
         self.source = Some((source, text.to_owned()));
         true
     }
 
     pub(super) fn paste(&self, window: &mut Window) -> Option<Paste> {
-        let (token, Some(mime)) = self.offer? else { return None; };
+        let (token, Some(format)) = self.offer? else { return None; };
         let (reader, writer) = io::pipe().ok()?;
         let paste = Paste::new(reader).ok()?;
-        window.receive_selection(token, mime, &File::from(OwnedFd::from(writer))).ok()?;
+        window.receive_selection(token, format.mime(), &File::from(OwnedFd::from(writer))).ok()?;
         Some(paste)
     }
 }
@@ -91,6 +113,20 @@ impl Paste {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefer_utf8_plain_text_regardless_of_offer_order() {
+        let mut offered = vec!["text/html".to_owned()];
+        assert_eq!(TextFormat::select(&offered), None);
+        offered.push("UTF8_STRING".to_owned());
+        assert_eq!(TextFormat::select(&offered), Some(TextFormat::Utf8String));
+        offered.push("text/plain".to_owned());
+        assert_eq!(TextFormat::select(&offered), Some(TextFormat::Plain));
+        offered.push("text/plain;charset=utf-8".to_owned());
+        assert_eq!(TextFormat::select(&offered), Some(TextFormat::PlainUtf8));
+        offered.reverse();
+        assert_eq!(TextFormat::select(&offered), Some(TextFormat::PlainUtf8));
+    }
 
     #[test]
     fn paste_requires_the_complete_offer() {

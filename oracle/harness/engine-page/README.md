@@ -1533,7 +1533,9 @@ A red border signals rejected input. There is no search engine
 or suggestion list.
 
 Ctrl+C copies the selected address. Ctrl+X clears it once
-the selection request is flushed. Ctrl+V reads a plain text offer.
+the selection request is flushed. Ctrl+V selects the first format
+available in this order, independent of the peer's offer order.
+Prefer `text/plain;charset=utf-8`, then `text/plain`, then `UTF8_STRING`.
 Require one to 4,096 bytes of printable ASCII in the resulting
 field. Wait for EOF for up to one second without blocking input.
 A new keystroke, a selection change or loss of keyboard focus
@@ -2277,8 +2279,8 @@ including the installed worker restart, the [video transcript](#reading-a-video-
 the [Hacker News thread](#saving-a-hacker-news-thread) and
 [Organizer's three chats](#read-only-chat-fixtures).
 The same two binaries passed [the guest and host test](#bctl-guest-and-host)
-in both modes. The Crabc renderer pool peaked at 125,308,928 bytes
-during the crawler and 125,038,592 in a repeat. Both binaries passed
+in both modes. The Crabc renderer pool peaked at 125,206,528 bytes
+during the crawler and 125,108,224 in a repeat. Both binaries passed
 178 protected cases and all 16 box cases. In the sample each passed
 134 required scripted cases and met nine of twelve CSS relations.
 Both passed 4/4 Linux checks and 19/23 [managed SDK tests](#managed-sdk-tests).
@@ -2778,8 +2780,9 @@ remain open.
 
 The static page uses the document's resource channel for images.
 The browser checks origin, method, path, a successful HTTP status
-and the `image/png` or `image/jpeg` media type. Reject PNG bytes
-served as JPEG and the reverse. Extension workers still accept only
+and the `image/png` or `image/jpeg` media type. Match the declared
+format to its signature before forwarding any bytes. A missing or
+mismatched signature fails. Extension workers still accept only
 PNG images. The page receives a sealed binary attachment. Style sheets
 and scripts still require UTF-8.
 The [renderer](image.rs) uses the existing Rust codecs. Allow one
@@ -3327,14 +3330,16 @@ libpsl, libidn2, libunistring or the native JPEG encoder fails the build.
 
 ### Static results
 
-On 2026-12-29 the browser linked a 163,161,736 byte static PIE,
-SHA-256 `834446ee55ebff6cdd688396cf2ad00317de31663a9235bd1bc3ed45ef02ccfb`.
+On 2026-12-29 the browser linked a 163,160,424 byte static PIE,
+SHA-256 `26a7b087566d74cb7808ada2f99583c966a442893a166f5816338400cf140e7f`.
 This identifies one local build. For this run the [page facade](https://github.com/laputa-systems/vanadium/tree/dbc5267478258e5d606b1d71cd0303b213172ec8/tools/libweb-probe)
 and [navigator binding](navigator.patch) were rebuilt together.
 The host and static controls use the same donor archives.
-The Crabc build was 163,591,744 bytes, SHA-256
-`014e51e9152f2143b243b45465d7038457301e8e7337551f94e07c23620200aa`.
-Both report `da0af24e61a7`. To repeat the build label, start a
+The Crabc build was 163,590,432 bytes, SHA-256
+`8d8cef401b4f5b172d919652a669032661d609db80028fa4e2d20427c6dcd2e8`.
+A second static replay reproduced both binaries and the musl link
+inventory byte for byte. Both report `30a2c6da8cdf`. To repeat the
+build label, start a
 disposable worktree at that revision and overlay this revision's
 `oracle/harness/engine-page` there. Both links read HEAD.
 The page-linked shells matched the [first portable pair](#portable-donor-inputs)
@@ -3354,10 +3359,10 @@ That grade excludes browser integration.
   Each ran with two executables in a fresh
   isolated root. Only the test and browser binaries
   supplied application code and resources. In passive mode ten tabs and the initial
-  page used 88,340 KiB of anonymous RSS in one snapshot. The renderer
-  pool peaked at 107,491,328 bytes charged and the whole trial at
-  148,230,144. Neither limit recorded an event during either crawl
-  in that run. A repeat peaked at 107,196,416 renderer bytes.
+  page used 88,412 KiB of anonymous RSS in one snapshot. The renderer
+  pool peaked at 107,048,960 bytes charged and the whole trial at
+  149,041,152. Neither limit recorded an event during either crawl
+  in that run. A repeat peaked at 107,257,856 renderer bytes.
   On the `48ed3709` build one passive crawl failed on admission with
   `net::ERR_INSUFFICIENT_RESOURCES` before reaching ten tabs. Four
   successful trials spanned 122,249,216 to 209,793,024 renderer
@@ -3376,7 +3381,7 @@ That grade excludes browser integration.
   the same trial group. File pages left by a retired renderer can
   otherwise make the starting charge exceed the single-page limit.
   Killing the browser during a pending XHR left no live
-  page or network worker. Network virtual size was 131,684 KiB under
+  page or network worker. Network virtual size was 131,676 KiB under
   the original 393,216 KiB ceiling. The renderer alone had roughly
   97 GiB of virtual mappings, 64 MiB extra address headroom and a
   separate 64 MiB no-swap charge cap. See [limits](#renderer-limits).

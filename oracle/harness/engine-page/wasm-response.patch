@@ -25,7 +25,7 @@
      pub url: Url,
      pub status: u16,
 @@ -260,9 +268,11 @@
-         delivery(&response.head, navigation.kind())?;
+         delivery(&response.head, navigation.kind(), &response.body)?;
          if !http1::redirect::is_redirect_status(response.head.response_code()) {
 -            if navigation.kind() != Kind::Image {
 +            let request_format = request_format(&response.head, navigation.kind());

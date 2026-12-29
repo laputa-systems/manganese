@@ -76,11 +76,11 @@ This is the single plan for this repository: all current and future work, and th
   Both retain code from 87 Ladybird C++ objects.
   The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
   now runs the host, network and confined page roles from one
-  163,161,736 byte file with embedded fonts. All 93 browser journeys,
+  163,160,424 byte file with embedded fonts. All 93 browser journeys,
   including the empty insertion checks against Hydrogen,
   the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,491,328 charged
-  bytes and at 107,196,416 on repeat. Renderers now disable
+  pending request passed. The pool peaked at 107,048,960 charged
+  bytes and at 107,257,856 on repeat. Renderers now disable
   transparent huge pages locally. Keep tracking the earlier
   intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
   refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
@@ -189,8 +189,9 @@ This is the single plan for this repository: all current and future work, and th
   receive a bounded subset of outgoing Fetch and XHR headers on
   matching hosts.
   The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 93 journeys in each mode with the same 163,591,744-byte
-  Crabc executable. The musl control matched. Each passed 19/23
+  passed all 93 journeys in each mode with the same 163,590,432-byte
+  Crabc executable. A second replay reproduced both static binaries.
+  The musl control matched. Each passed 19/23
   managed SDK tests including the interval test and all four Linux
   checks. Track the earlier interval miss under load. Require both modes for
   applicable application and extension changes, starting with Tinyland.
