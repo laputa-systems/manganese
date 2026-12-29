@@ -2278,6 +2278,13 @@ approve the actual copy with Ctrl+Shift+C. A second
 Wayland client reads the selection through a pipe. Compare every
 byte, including the timestamps, UTF-8 and final newline.
 
+Wait for the success notification to replace the prompt. Dismiss
+it and compare the video page with the presented frame. After the
+transcript tab closes, require the original blank tab on screen
+before sending `Browser.close`. Otherwise Tinyland can exit while
+the remote host is still reading the final update. Keep treating
+a truncated message or a nonzero exit as a failure.
+
 A package needs both `scripting` and `clipboardWrite`. Its isolated
 script can request a plain text write on an HTTPS page. The
 browser checks the world against that installation and accepts

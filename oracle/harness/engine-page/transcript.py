@@ -163,37 +163,59 @@ def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | 
     text(client, page, f"""window.copied = 'pending';
         chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})
           .then(value=>copied=JSON.stringify(value),error=>copied=String(error)); 'ready'""")
-    banner(output, previous=prompt)
+    confirmation = banner(output, previous=prompt)
     peer_ctrl(runtime, 46, shift=True)
     wait_for(client, page, 'copied', '{"label":"SRT subtitles copied!"}')
     selection = subprocess.check_output([tools / 'selection', runtime], timeout=6)
     if selection != SUBTITLES.encode():
         raise ValueError(f'clipboard did not contain exact SRT bytes: {selection!r}')
+    banner(output, previous=confirmation)
+    after_copy = screenshot_png(client, page)
+    peer_click(runtime, 502, 564)
+    presented_png(output, after_copy)
+    if screenshot_png(client, page) != after_copy:
+        raise ValueError('dismissing the copy notification changed the page capture')
     print('cancelled an isolated write, then copied exact SRT bytes to a second Wayland client', flush=True)
 
 
+def blank_tab(client: capture.Cdp) -> str:
+    targets = client.send('Target.getTargets')['targetInfos']
+    pages = [target for target in targets if target['type'] == 'page']
+    if len(pages) != 1 or pages[0]['url'] != 'about:blank':
+        raise ValueError(f'unexpected tabs around transcript: {pages}')
+    return pages[0]['targetId']
+
+
 def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> None:
-    with installed_session(browser, root, tools) as (client, desktop), capture.visit(client, 'data:text/html,blank') as page:
-        video(client, page, desktop)
-        for message, expected in [
-            ({'action': 'getTranscript', 'tabId': 2147483647}, {'error': 'External requests can only access the sending tab.'}),
-            ({'action': 'getTranscript'}, {'transcript': MARKDOWN}),
-            ({'action': 'getSubtitle'}, {'transcript': SUBTITLES}),
-        ]:
-            expression = f"chrome.runtime.sendMessage('{IDENTITY}', {json.dumps(message)})"
-            result = client.evaluate(page, expression, timeout=16)
-            if result != expected:
-                raise ValueError(f'unexpected result for {message!r}: {result!r}')
-        print('installed worker refused the wrong tab and returned exact Markdown and SRT captions', flush=True)
-        notify(client, page, desktop, native=isinstance(browser, Path))
-        if isinstance(browser, Path):
-            copy_subtitles(client, page, desktop, tools)
-        else:
+    with installed_session(browser, root, tools) as (client, desktop):
+        original = blank_tab(client) if desktop is not None else None
+        with capture.visit(client, 'data:text/html,blank') as page:
             video(client, page, desktop)
-            result = client.evaluate(page, f"chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})", timeout=16)
-            if result != {'label': 'SRT subtitles copied!'}:
-                raise ValueError(f'unexpected copy result: {result!r}')
-            print('installed worker acknowledged subtitle copy', flush=True)
+            for message, expected in [
+                ({'action': 'getTranscript', 'tabId': 2147483647}, {'error': 'External requests can only access the sending tab.'}),
+                ({'action': 'getTranscript'}, {'transcript': MARKDOWN}),
+                ({'action': 'getSubtitle'}, {'transcript': SUBTITLES}),
+            ]:
+                expression = f"chrome.runtime.sendMessage('{IDENTITY}', {json.dumps(message)})"
+                result = client.evaluate(page, expression, timeout=16)
+                if result != expected:
+                    raise ValueError(f'unexpected result for {message!r}: {result!r}')
+            print('installed worker refused the wrong tab and returned exact Markdown and SRT captions', flush=True)
+            notify(client, page, desktop, native=isinstance(browser, Path))
+            if isinstance(browser, Path):
+                copy_subtitles(client, page, desktop, tools)
+            else:
+                video(client, page, desktop)
+                result = client.evaluate(page, f"chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})", timeout=16)
+                if result != {'label': 'SRT subtitles copied!'}:
+                    raise ValueError(f'unexpected copy result: {result!r}')
+                print('installed worker acknowledged subtitle copy', flush=True)
+        if desktop is not None:
+            if blank_tab(client) != original:
+                raise ValueError('closing the transcript replaced the original tab')
+            page = client.send('Target.attachToTarget', {'targetId': original, 'flatten': True})['sessionId']
+            presented_png(desktop[1], screenshot_png(client, page))
+            client.send('Target.detachFromTarget', {'sessionId': page})
 
 
 def main() -> None:
