@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from urllib.parse import urlsplit
 
@@ -24,6 +25,12 @@ def run(entry: journey.Native, client: Path, profile: Path, port: int, restart: 
     options = ['--appliance', '--remote-debugging-port=9221', f'--user-data-dir={profile}']
     with journey.native_process(entry, *options) as (process, log):
         cdp = journey.capture.Cdp(journey.native_endpoint(entry, process, log))
+
+        def shutdown() -> None:
+            cdp.send('Browser.close', timeout=3)
+            if process.wait(timeout=10):
+                raise RuntimeError('the guest failed to close the browser')
+
         try:
             check_guest(entry, running=True)
             environment = dict(os.environ, BCTL_ORDER_PORT=str(port), BCTL_ORDER_RESTART=str(restart).lower())
@@ -35,18 +42,31 @@ def run(entry: journey.Native, client: Path, profile: Path, port: int, restart: 
             if result.stdout.splitlines().count(marker) != 1:
                 raise ValueError(f'bctl client did not verify this launch: {result.stdout}')
             print(marker, flush=True)
-            cdp.send('Browser.close')
-            if process.wait(timeout=10):
-                raise RuntimeError('the guest failed to close the browser')
+        except BaseException:
+            try:
+                shutdown()
+            except Exception as error:
+                print(f'guest shutdown also failed: {error}', file=sys.stderr)
+            raise
+        else:
+            shutdown()
         finally:
             cdp.close()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog='On Threadripper export BCTL_GUEST and MANGANESE, then run '
+               'cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 -- '
+               'unshare -Urn python3 -B %(prog)s "$BCTL/tests/runtime-nanos/manganese-entry.sh" "$CLIENT"',
+    )
     parser.add_argument('entry', type=Path, help='bctl guest adapter')
     parser.add_argument('client', type=Path, help='bctl manganese integration test binary')
     parser.add_argument('--window', type=Path, help='Tinyland tools directory')
+    if not sys.argv[1:]:
+        parser.print_help()
+        return
     args = parser.parse_args()
     entry = journey.Window(args.entry, args.window) if args.window else args.entry
     journey.prepare_loopback()
@@ -70,4 +90,7 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        journey.capture.run_interruptible(main, force_on_second=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f'bctl.py: {error}')
