@@ -58,9 +58,17 @@ This is the single plan for this repository: all current and future work, and th
      [desktop and headless checks](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
      (pool, 99 journeys and sample contracts on musl and Crabc)
      and three VM generations above are done with the same Crabc
-     executable. Remaining: recheck relay policy, teardown and
-     rollback with distinct disks, then let the coordinator move
-     the pins. Leave Hydrogen the default. Arm64, deployment and
+     executable. Relay policy, teardown and rollback rechecked
+     2026-12-30 with distinct Hydrogen and Manganese profile
+     disks. Allowed loopback seed and download succeed on both;
+     navigation to `192.168.0.1` is refused at the host egress
+     service (`is not a public address` in the supervisor log;
+     egress unit tests 11/11); each `down` reaches stopped with
+     no VM process left; the Hydrogen profile reopens unchanged
+     after Manganese boots, with the default still on Hydrogen.
+     The guest placement test passes as the sole process in a
+     fresh admission leaf (28 guest unit tests pass). Remaining:
+     let the coordinator move the pins. Leave Hydrogen the default. Arm64, deployment and
      signed-in testing remain open. Return to the
      [native sequence](#sequence-1) for the remaining gates through B1.
 
