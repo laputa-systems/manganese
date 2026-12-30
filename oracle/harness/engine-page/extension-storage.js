@@ -59,6 +59,11 @@ send => {
                 if (arguments.length !== 1 || !items || typeof items !== 'object' || isArray(items))
                     throw new Invalid('Expected a settings object');
                 send(null, stringify(copy(items, new WeakKeys(), 0)));
+            },
+            async remove(key) {
+                if (arguments.length !== 1 || typeof key !== 'string')
+                    throw new Invalid('Expected a string key');
+                send(null, stringify(key));
             }
         }
     };

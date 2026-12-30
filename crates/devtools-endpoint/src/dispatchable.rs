@@ -196,15 +196,20 @@ fn deserialize_fields(tokenizer: &mut Tokenizer<'_>, fields: &[Field], path: &mu
     Ok(values)
 }
 
-/// Read one member of a CBOR map and advance to its next field or stop
-/// token. Preserve UTF-16 names and return values as standalone JSON.
-pub fn read_json_member(tokens: &mut Tokenizer<'_>) -> Result<(Vec<u16>, String), Status> {
-    let key = match tokens.token() {
+/// Decode a JSON key without advancing or replacing isolated UTF-16 surrogates.
+pub fn read_json_key(tokens: &Tokenizer<'_>) -> Result<Vec<u16>, Status> {
+    Ok(match tokens.token() {
         Token::String8 => std::str::from_utf8(tokens.string8()).map_err(|_| tokens.status(Error::JsonInvalidString))?
             .encode_utf16().collect(),
         Token::String16 => tokens.string16_units(),
         _ => return Err(tokens.status(Error::CborInvalidMapKey)),
-    };
+    })
+}
+
+/// Read one member of a CBOR map and advance to its next field or stop
+/// token. Preserve UTF-16 names and return values as standalone JSON.
+pub fn read_json_member(tokens: &mut Tokenizer<'_>) -> Result<(Vec<u16>, String), Status> {
+    let key = read_json_key(tokens)?;
     tokens.next();
     let value = read_json_value(tokens)?;
     tokens.next();
