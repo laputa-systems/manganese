@@ -2,7 +2,8 @@
 set -eu
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot}"
 : "${TMPDIR:?set TMPDIR to the checkout scratch directory}"
-test "$(hostname)" = threadripper
+host=$(hostname)
+test "$host" = threadripper
 test -x "$TMPDIR/engine-js"
 . oracle/harness/wpt/linux/jobs.sh
 wpt_stage=$(mktemp -d "$TMPDIR/libjs-test.XXXXXXXX")

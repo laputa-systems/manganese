@@ -1,8 +1,10 @@
 #!/bin/sh
 set -eu
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot}"
-test "$(hostname)" = threadripper
-here=$(dirname "$(realpath "$0")")
+host=$(hostname)
+test "$host" = threadripper
+script=$(realpath "$0")
+here=$(dirname "$script")
 cd "$here/../../.."
 export TMPDIR="$PWD/.work/tmp"
 export CARGO_TARGET_DIR="$TMPDIR/host-cdp"

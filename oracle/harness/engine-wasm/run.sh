@@ -6,8 +6,10 @@ set -eu
 : "${LADYBIRD_ROOT:?point to the pinned Ladybird checkout}"
 here=$(cd -P "$(dirname "$0")" && pwd -P)
 cd "$here/../../.."
-test "$(hostname)" = threadripper && test "$TMPDIR" = "$(pwd -P)/.work/tmp" || {
-    echo "Requires Threadripper and TMPDIR=$(pwd -P)/.work/tmp" >&2
+host=$(hostname)
+scratch=$(pwd -P)
+test "$host" = threadripper && test "$TMPDIR" = "$scratch/.work/tmp" || {
+    echo "Requires Threadripper and TMPDIR=$scratch/.work/tmp" >&2
     exit 2
 }
 export RUSTC_WRAPPER=kache CARGO_BUILD_JOBS="$CPU_SLOT_COUNT" CARGO_NET_OFFLINE=true
