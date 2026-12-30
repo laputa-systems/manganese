@@ -1511,6 +1511,12 @@ The host never publishes the callback on the page global.
 A packaged page can request `storage` and use promise-based
 `chrome.storage.local.get` with a string, list of strings or object
 of defaults. A `set` call writes an object as a single batch.
+The single-key `remove` used by Tansu sends a JSON string through
+the same settings write channel. This distinguishes deletion from
+setting a key to JSON null. The browser decodes the original UTF-16
+key and uses the profile's normal removal transaction. Removing a
+missing key succeeds without changing the quota. Lists of keys for
+removal remain unsupported.
 The browser derives the storage area from the committed package
 and install location. Its [storage handler](extension-area.rs)
 validates the whole update before publishing or persisting it.
