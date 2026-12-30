@@ -71,11 +71,12 @@
 +            mailbox, worlds: inspector::Worlds::new(&scripts),
              socket: crate::network::socket::PageSocket::default(),
              dedicated: crate::network::dedicated::Dedicated::default(), evaluations: Vec::new(),
-@@ -567,4 +582,5 @@
+@@ -567,5 +582,6 @@
      let controls = smol::future::or(network.serve(cookies), network.evict(cache));
      let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
 +    let controls = smol::future::or(controls, background::serve(loaded.workers));
      let result = smol::block_on(smol::future::or(browser.run(&endpoint), controls));
+     let cookies_closed = network.close();
      let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))
 --- a/crates/manganese/src/browser.rs
 +++ b/crates/manganese/src/browser.rs

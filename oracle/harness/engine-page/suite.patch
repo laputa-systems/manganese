@@ -1,6 +1,6 @@
 --- a/crates/manganese/src/devtools.rs
 +++ b/crates/manganese/src/devtools.rs
-@@ -569,4 +569,9 @@
+@@ -572,7 +572,12 @@
          let interval = Duration::from_millis(if self.desktop.is_some() { 16 } else { 50 });
          if let Some(endpoint) = endpoint { eprintln!("DevTools listening on {}", endpoint.browser_url()); }
 +        for extension in &self.extensions {
@@ -8,6 +8,9 @@
 +                eprintln!("manganese: {} withheld permissions: {}", extension.id, extension.withheld.join(", "));
 +            }
 +        }
+         if let Some(path) = &self.cookie_fallback {
+             eprintln!("manganese: cookie persistence unavailable for non-UTF-8 profile path {}; using an ephemeral session", path.display());
+         }
          loop {
              interrupt::checkpoint()?;
 --- a/crates/manganese/src/network.rs

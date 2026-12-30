@@ -96,6 +96,14 @@ impl Jar {
         cookies
     }
 
+    pub(crate) fn rows(&self) -> &[CanonicalCookie] { &self.cookies }
+
+    pub(crate) fn detached(&self) -> Self {
+        Self { cookies: self.cookies.clone(), store: None, now: self.now }
+    }
+
+    pub(crate) fn into_rows(self) -> Vec<CanonicalCookie> { self.cookies }
+
     pub(crate) fn live_cookies(&self) -> Vec<CanonicalCookie> {
         let mut cookies = self.ordered();
         cookies.retain(|cookie| !is_expired(cookie, self.now));

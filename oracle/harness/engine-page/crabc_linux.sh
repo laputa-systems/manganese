@@ -4,7 +4,7 @@ set -eu
 stage=$1
 case "$2" in
     crabc) digest=2e611be906e0bf2ad5ba00bbcbd7ed9b4cfbbb381ad96c374dcdb9af2a6bd888 ;;
-    crabc-browser) digest=7384c6511db3886b8a5f2fc15ef729d58d786c24cdc8edbc27824b0994d7e9c1 ;;
+    crabc-browser) digest=313290822e228acd2decb339f97a7a994ba26d592451bac9305b561eda9db912 ;;
     *) exit 2 ;;
 esac
 target=$3

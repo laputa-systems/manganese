@@ -127,10 +127,11 @@
      fn storage_requires_a_matching_turn_and_a_sealed_attachment_even_on_denial() {
 --- a/crates/manganese/src/devtools.rs
 +++ b/crates/manganese/src/devtools.rs
-@@ -582,5 +582,5 @@
+@@ -582,6 +582,6 @@
      let controls = smol::future::or(network.serve(cookies), network.evict(cache));
      let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
 -    let controls = smol::future::or(controls, background::serve(loaded.workers));
 +    let controls = smol::future::or(controls, background::serve(loaded.workers, &storage));
      let result = smol::block_on(smol::future::or(browser.run(&endpoint), controls));
+     let cookies_closed = network.close();
      let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))

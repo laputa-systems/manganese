@@ -287,18 +287,28 @@
              fields
 --- a/crates/manganese/src/network/session.rs
 +++ b/crates/manganese/src/network/session.rs
-@@ -106,5 +106,13 @@
+@@ -310,9 +310,19 @@
 
      pub(super) fn header(&self, url: &Url) -> io::Result<String> {
--        let line = self.jar.borrow_mut().first_party_header(url);
+-        let mut owner = self.jar.borrow_mut();
+-        let line = match &mut *owner {
+-            Owner::Ephemeral(jar) => jar.first_party_header(url),
+-            Owner::Durable(durable) => durable.transact(|staged| staged.first_party_header(url))?,
+-        };
 +        self.request_header(url, super::transport::FetchSite::SameOrigin)
 +    }
 +
 +    pub(super) fn request_header(&self, url: &Url, site: super::transport::FetchSite) -> io::Result<String> {
-+        let mut jar = self.jar.borrow_mut();
-+        let line = match site {
-+            super::transport::FetchSite::CrossSite => jar.cross_site_navigation_header(url),
-+            _ => jar.first_party_header(url),
++        let mut owner = self.jar.borrow_mut();
++        let line = match &mut *owner {
++            Owner::Ephemeral(jar) => match site {
++                super::transport::FetchSite::CrossSite => jar.cross_site_navigation_header(url),
++                _ => jar.first_party_header(url),
++            },
++            Owner::Durable(durable) => durable.transact(|staged| match site {
++                super::transport::FetchSite::CrossSite => staged.cross_site_navigation_header(url),
++                _ => staged.first_party_header(url),
++            })?,
 +        };
          if line.len() > super::wire::COOKIE { return Err(io::ErrorKind::FileTooLarge.into()); }
          Ok(line)

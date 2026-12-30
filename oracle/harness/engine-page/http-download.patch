@@ -1,0 +1,281 @@
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -250,7 +250,7 @@
+     navigation.sent_headers(url, &parsed, document, site);
+     let (mut response, transfer) = connection.exchange(&parsed, &request, deadline, closed).await?;
+     if response.head.response_code() == 304 && request.validators.present() {
+-        check_policy(&response.head)?;
++        check_policy(&response.head, kind)?;
+         let updated = session.cache.borrow().validated(&write, response);
+         response = match updated {
+             Some(merged) => merged,
+@@ -282,17 +282,22 @@
+     http_content_decoding::codings(&head.header_lines(), 4).map_err(decode_error)
+ }
+
+-fn check_policy(head: &HttpResponseHeaders) -> io::Result<()> {
++fn check_policy(head: &HttpResponseHeaders, kind: Kind) -> io::Result<Option<web_protocol::DownloadName>> {
+     let unsupported = [
+         "Content-Security-Policy", "Cross-Origin-Embedder-Policy",
+         "Cross-Origin-Opener-Policy", "Cross-Origin-Resource-Policy",
+-        "Referrer-Policy", "Content-Disposition", "Content-Range",
++        "Referrer-Policy", "Content-Range",
+         "Origin-Agent-Cluster", "Permissions-Policy",
+     ];
+     if unsupported.iter().any(|k| head.has_header(k.as_bytes())) {
+         return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported response policy"));
+     }
+-    Ok(())
++    let mut fields = head.enumerate_header(b"Content-Disposition");
++    let Some(field) = fields.next() else { return Ok(None); };
++    if kind != Kind::Document || head.response_code() != 200 || fields.next().is_some() {
++        return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported Content-Disposition"));
++    }
++    crate::downloads::attachment(field).map(Some)
+ }
+
+ fn has_mime(head: &HttpResponseHeaders, expected: &[u8]) -> bool {
+@@ -321,21 +326,21 @@
+     }
+ }
+
+-fn delivery(head: &HttpResponseHeaders, kind: Kind, body: &[u8]) -> io::Result<()> {
+-    check_policy(head)?;
++fn delivery(head: &HttpResponseHeaders, kind: Kind, body: &[u8]) -> io::Result<Option<web_protocol::DownloadName>> {
++    if let Some(name) = check_policy(head, kind)? { return Ok(Some(name)); }
+     if kind == Kind::ChildDocument && (head.response_code() != 200
+         || head.has_header(b"X-Frame-Options") || head.has_header(b"Refresh")) {
+         return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported frame response"));
+     }
+-    if http1::redirect::is_redirect_status(head.response_code()) { return Ok(()); }
+-    if kind == Kind::Xhr && matches!(head.response_code(), 204 | 205) { return Ok(()); }
++    if http1::redirect::is_redirect_status(head.response_code()) { return Ok(None); }
++    if kind == Kind::Xhr && matches!(head.response_code(), 204 | 205) { return Ok(None); }
+     if matches!(head.response_code(), 204 | 205 | 206 | 300..=399)
+         || (matches!(kind, Kind::Style | Kind::Script | Kind::Image) && !(200..300).contains(&head.response_code())) {
+         return Err(io::Error::other("net::ERR_INVALID_RESPONSE"));
+     }
+     let Some(content) = head.normalized_header(b"Content-Type") else {
+         if kind == Kind::Script { return Err(io::Error::new(io::ErrorKind::Unsupported, dedicated::InvalidScriptType)); }
+-        return if kind == Kind::Xhr { Ok(()) } else { Err(io::Error::other("Missing Content-Type")) };
++        return if kind == Kind::Xhr { Ok(None) } else { Err(io::Error::other("Missing Content-Type")) };
+     };
+     let mut parts = content.split(|&c| c == b';').map(http1::http_util::trim_lws);
+     let mime = parts.next().unwrap_or_default();
+@@ -353,7 +358,33 @@
+         && !param.eq_ignore_ascii_case(b"charset=\"utf-8\"")) {
+         return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported response type"));
+     }
+-    Ok(())
++    Ok(None)
++}
++
++#[test]
++fn attachments_require_a_complete_top_level_response() {
++    for (status, header, kind, accepted) in [
++        (200, "", Kind::Document, true),
++        (200, "Content-Disposition: attachment; filename=y\r\n", Kind::Document, false),
++        (200, "Content-Range: bytes 0-1/20\r\n", Kind::Document, false),
++        (200, "Content-Security-Policy: sandbox\r\n", Kind::Document, false),
++        (200, "", Kind::ChildDocument, false),
++        (200, "", Kind::Script, false),
++        (200, "", Kind::Xhr, false),
++        (206, "", Kind::Document, false),
++        (302, "", Kind::Document, false),
++        (304, "", Kind::Document, false),
++        (404, "", Kind::Document, false),
++    ] {
++        let response = format!("HTTP/1.1 {status} Test\r\nContent-Disposition: attachment; filename=x\r\n{header}\r\n");
++        let head = HttpResponseHeaders::try_to_create(response.as_bytes()).unwrap();
++        let value = delivery(&head, kind, b"\xff");
++        if accepted {
++            assert_eq!(value.unwrap().unwrap().as_str(), "x");
++        } else {
++            assert!(value.is_err(), "{response}");
++        }
++    }
+ }
+
+ fn request_format(head: &HttpResponseHeaders, kind: Kind) -> Option<web_protocol::ResponseFormat> {
+@@ -391,16 +422,17 @@
+     for _ in 0..=16 {
+         let (response, source) = attempt(&url, fetch, deadline, closed, navigation).await?;
+         checkpoint(deadline, closed)?;
+-        delivery(&response.head, navigation.kind(), &response.body)?;
++        let attachment = delivery(&response.head, navigation.kind(), &response.body)?;
+         if !http1::redirect::is_redirect_status(response.head.response_code()) {
+             let request_format = if navigation.is_live_resource() && matches!(navigation.kind(), Kind::Style | Kind::Script) {
+                 Some(web_protocol::ResponseFormat::Text)
+             } else {
+                 request_format(&response.head, navigation.kind())
+             };
+-            if navigation.kind() != Kind::Image && request_format != Some(web_protocol::ResponseFormat::Wasm) {
++            if attachment.is_none() && navigation.kind() != Kind::Image && request_format != Some(web_protocol::ResponseFormat::Wasm) {
+                 str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
+             }
++            navigation.attachment = attachment;
+             source.accept(&fetch.document.session, &url, &response, navigation)?;
+             return Ok(Load {
+                 request_format,
+@@ -439,18 +471,26 @@
+     Err(io::Error::other("net::ERR_TOO_MANY_REDIRECTS"))
+ }
+
+-pub async fn document(
++pub(crate) enum DocumentResponse {
++    Page(Load, Document),
++    Attachment(crate::downloads::Offer),
++}
++
++pub(crate) async fn document(
+     session: &Session, url: &str, policy: CachePolicy, agent: AgentHeaders,
+     navigation: &mut Navigation<'_>, closed: impl Fn() -> bool,
+-) -> io::Result<(Load, Document)> {
++) -> io::Result<DocumentResponse> {
+     let parsed = Url::parse(url).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "net::ERR_INVALID_URL"))?;
+     let mut document = session.bind(parsed.clone(), policy);
+     document.agent = agent;
+     let fetch = Fetch { document: &document, policy };
+     let loaded = load(parsed, fetch, Instant::now() + Duration::from_secs(15), closed, navigation).await
+         .inspect_err(|error| navigation.failed(error))?;
++    if let Some(name) = navigation.attachment.take() {
++        return crate::downloads::Offer::archive(loaded.url.into(), name, loaded.body).map(DocumentResponse::Attachment);
++    }
+     document.url = loaded.url.clone();
+-    Ok((loaded, document))
++    Ok(DocumentResponse::Page(loaded, document))
+ }
+
+ pub(crate) async fn remote_frame(
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -37,6 +37,7 @@
+     child_frame: Option<String>,
+     capture: Option<DocumentCapture>,
+     redirect: Option<String>,
++    pub(super) attachment: Option<web_protocol::DownloadName>,
+ }
+
+ fn string(value: &str) -> String {
+@@ -199,7 +200,7 @@
+     fn new(events: &'a EventPublisher, frame: &'a str, loader: &'a str, kind: Kind, initiator: Initiator<'a>) -> Self {
+         let request = if kind == Kind::Document { loader.to_owned() } else { RandomIds.target_id() };
+         let child_frame = (kind == Kind::ChildDocument).then(|| RandomIds.target_id());
+-        Self { events, frame, network_target: frame, loader, child_frame, initiator, kind, request, observers: None, post: None, capture: None, redirect: None }
++        Self { events, frame, network_target: frame, loader, child_frame, initiator, kind, request, observers: None, post: None, capture: None, redirect: None, attachment: None }
+     }
+
+     fn network_ids(&self) -> (&str, &str) {
+@@ -333,6 +334,10 @@
+             r#""loaderId":"{}","frameId":"{}","type":"{}","hasExtraInfo":false,"response":{info}"#,
+             loader, frame, self.resource_type()
+         ));
++        if self.attachment.is_some() {
++            self.failed(&io::ErrorKind::Interrupted.into());
++            return;
++        }
+         let capture = self.capture.as_ref().expect("a document response follows its request");
+         capture.receive_chunk(&response.body, monotonic_timestamp());
+         capture.finish(&mime, &response.body);
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -294,7 +294,7 @@
+         }
+     }
+
+-    async fn until_replaced(&mut self, events: &EventPublisher) -> io::Result<(crate::network::Load, crate::network::Document)> {
++    async fn until_replaced(&mut self, events: &EventPublisher) -> io::Result<crate::network::DocumentResponse> {
+         loop {
+             interrupt::checkpoint()?;
+             let deadline = self.wake();
+@@ -349,6 +349,12 @@
+     smol::future::or(controls, smol::future::or(inspector, stop)).await
+ }
+
++enum NavigationOutcome {
++    Document(String),
++    Fragment,
++    Download(String),
++}
++
+ enum NavigationFailure {
+     Stopped,
+     Failed(String),
+@@ -380,7 +386,7 @@
+ }
+
+ impl Browser {
+-    async fn commit(&mut self, command: &NavigationCommand) -> Result<Option<String>, NavigationFailure> {
++    async fn commit(&mut self, command: &NavigationCommand) -> Result<NavigationOutcome, NavigationFailure> {
+         let frame = command.target_id();
+         let existing = self.tabs.iter().position(|tab| tab.frame == frame);
+         if self.tabs.len() >= MAX_PAGES && existing.is_none() { return Err(NavigationFailure::Failed("Page limit reached".into())); }
+@@ -392,7 +398,7 @@
+             && command.can_push_fragment(&self.tabs[index].document, url.as_str())
+         {
+             self.tabs[index].navigate_fragment(command, &self.events, url.as_str())?;
+-            return Ok(None);
++            return Ok(NavigationOutcome::Fragment);
+         }
+         let mut mailbox = background::Mailbox::default();
+         let mut scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
+@@ -432,7 +438,7 @@
+         }.map_err(str::to_owned)?;
+         let (url, path, html, chain) = if network {
+             let mut nav = crate::network::Navigation::start(&self.events, frame, &loader, source.as_ref());
+-            let (load, document) = {
++            let response = {
+                 let fetch = crate::network::document(
+                     &self.network, requested, command.cache_policy(), identity.headers, &mut nav, || target.closed(),
+                 );
+@@ -442,6 +448,17 @@
+                     fetch.await
+                 }
+             }.map_err(|e| e.to_string())?;
++            let (load, document) = match response {
++                crate::network::DocumentResponse::Page(load, document) => (load, document),
++                crate::network::DocumentResponse::Attachment(offer) => {
++                    let tab = &mut self.tabs[existing.ok_or(NavigationFailure::Stopped)?];
++                    if target.closed() || tab.document.is_closed() { return Err(NavigationFailure::Stopped); }
++                    crate::downloads::Batch::default().deliver(&self.events, frame, offer, &mut tab.window_download)
++                        .map_err(|error| error.to_string())?;
++                    drop(nav);
++                    return Ok(NavigationOutcome::Download(loader));
++                }
++            };
+             target.referrer = source.as_ref().map(|_| nav.referer(&document, &load.url));
+             observation = Some(nav);
+             if !self.extensions.is_empty() {
+@@ -526,7 +543,7 @@
+             eprintln!("manganese: failed to read requests from the new page: {error}");
+         }
+         self.tabs.push(tab);
+-        Ok(Some(loader))
++        Ok(NavigationOutcome::Document(loader))
+     }
+
+     async fn navigate(&mut self, mut command: NavigationCommand) -> Result<(), NavigationFailure> {
+@@ -538,14 +555,17 @@
+                 reason
+             }
+         });
+-        if let Some(desktop) = &mut self.desktop && result.is_ok() {
+-            desktop.navigated(command.target_id());
+-        }
+         let frame_id = command.target_id().to_owned();
+-        let reply = NavigationResult {
+-            frame_id, loader_id: result.as_ref().ok().cloned().flatten(),
+-            error_text: result.as_ref().err().map(|error| error.message().to_owned()), is_download: false,
++        let (loader_id, error_text, is_download) = match &result {
++            Ok(NavigationOutcome::Document(loader)) => (Some(loader.clone()), None, false),
++            Ok(NavigationOutcome::Fragment) => (None, None, false),
++            Ok(NavigationOutcome::Download(loader)) => (Some(loader.clone()), Some("net::ERR_ABORTED".into()), true),
++            Err(error) => (None, Some(error.message().to_owned()), false),
+         };
++        if let Some(desktop) = &mut self.desktop && result.is_ok() {
++            if is_download { desktop.changed(&frame_id); } else { desktop.navigated(&frame_id); }
++        }
++        let reply = NavigationResult { frame_id, loader_id, error_text, is_download };
+         command.respond(reply);
+         result.map(drop)
+     }

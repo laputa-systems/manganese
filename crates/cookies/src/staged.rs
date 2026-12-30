@@ -123,6 +123,34 @@ impl StagedCookieJar {
         self.pending(included)
     }
 
+    /// Edits a private copy and publishes it only after the caller persists
+    /// the difference between the old and new rows in one transaction.
+    ///
+    /// # Errors
+    /// An unavailable owner, rejected edit or failed commit leaves the original
+    /// rows untouched. After a storage failure reload before serving requests.
+    pub fn edit<T>(
+        &mut self,
+        edit: impl FnOnce(&mut CookieJar) -> std::io::Result<T>,
+        commit: impl FnOnce(&[CanonicalCookie], &[CanonicalCookie]) -> std::io::Result<()>,
+    ) -> std::io::Result<T> {
+        self.begin().map_err(std::io::Error::other)?;
+        let mut candidate = CookieJar { jar: self.jar.jar.detached() };
+        let result = edit(&mut candidate)?;
+        commit(self.jar.jar.rows(), candidate.jar.rows())?;
+        *self = Self::from_stored(candidate.jar.into_rows());
+        Ok(result)
+    }
+
+    /// Copies session-only rows that cannot be recovered from the backing store.
+    ///
+    /// # Errors
+    /// Refuses to snapshot an uncommitted or invalid owner.
+    pub fn session_cookies(&self) -> Result<Vec<CanonicalCookie>, StagedCookieError> {
+        self.begin()?;
+        Ok(self.jar.jar.rows().iter().filter(|cookie| !cookie.is_persistent()).cloned().collect())
+    }
+
     /// Stages a bounded deletion of matching cookies.
     pub fn delete_matching(&mut self, limit: usize, matches: impl FnMut(&CanonicalCookie) -> bool)
         -> Result<PendingCookieOperation<'_, usize>, StagedCookieError> {
@@ -170,6 +198,56 @@ impl StagedCookieJar {
         self.begin()?;
         let result = self.jar.cookie_list(url, options, partitions);
         self.pending(result)
+    }
+
+    /// Selects a top-level document's visible cookies and stages access updates.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or this operation exceeds its journal bound.
+    pub fn document_cookie(&mut self, url: &url_parser::Url) -> Result<PendingCookieOperation<'_, String>, StagedCookieError> {
+        self.begin()?;
+        let result = self.jar.first_party_document_cookie(url);
+        self.pending(result)
+    }
+
+    /// Applies a top-level `document.cookie` assignment and stages its changes.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or this operation exceeds its journal bound.
+    pub fn set_document_cookie(&mut self, url: &url_parser::Url, line: &str) -> Result<PendingCookieOperation<'_, Option<AccessResult>>, StagedCookieError> {
+        self.begin()?;
+        let result = self.jar.set_from_document(url, line);
+        self.pending(result)
+    }
+
+    /// Selects first-party request cookies and stages access updates.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or this operation exceeds its journal bound.
+    pub fn first_party_header(&mut self, url: &url_parser::Url) -> Result<PendingCookieOperation<'_, String>, StagedCookieError> {
+        self.begin()?;
+        let result = self.jar.first_party_header(url);
+        self.pending(result)
+    }
+
+    /// Selects cross-site navigation cookies and stages access updates.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or this operation exceeds its journal bound.
+    pub fn cross_site_navigation_header(&mut self, url: &url_parser::Url) -> Result<PendingCookieOperation<'_, String>, StagedCookieError> {
+        self.begin()?;
+        let result = self.jar.cross_site_navigation_header(url);
+        self.pending(result)
+    }
+
+    /// Evicts expired and over-limit cookies, staging every removal.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or eviction exceeds the journal bound.
+    pub fn enforce_limits(&mut self, per_domain: usize, total: usize) -> Result<PendingCookieOperation<'_, ()>, StagedCookieError> {
+        self.begin()?;
+        self.jar.enforce_limits(per_domain, total);
+        self.pending(())
     }
 
     /// Applies a resource response cookie using the browser-authorized context.

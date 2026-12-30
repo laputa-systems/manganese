@@ -124,9 +124,9 @@
      }
 --- a/crates/manganese/src/devtools.rs
 +++ b/crates/manganese/src/devtools.rs
-@@ -315,4 +315,5 @@
-
+@@ -316,4 +316,5 @@
  struct Browser {
+     cookie_fallback: Option<std::path::PathBuf>,
 +    extensions: Vec<crate::extensions::Injection>,
      network: crate::network::Session,
      storage: Rc<RefCell<crate::storage::Storage>>,
@@ -148,13 +148,18 @@
 +            }
              let url = load.url.as_str().to_owned();
              let path = load.url.path().to_owned();
-@@ -500,5 +505,6 @@
+@@ -500,10 +505,11 @@
  }
 
 -pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy) -> io::Result<()> {
 +pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy,
 +             loaded: crate::extensions::Loaded) -> io::Result<()> {
      let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
+     let (network, cookies_fallback) = match storage.borrow().cookies_file() {
+         Some(path) if path.to_str().is_some() => (crate::network::Session::open(&path)?, None),
+         Some(path) => (crate::network::Session::new(), Some(path)),
+         None => (crate::network::Session::new(), None),
+     };
      let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 @@ -512,7 +518,8 @@
      };
@@ -164,7 +169,7 @@
      let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::check_new_page)?;
      let browser = Browser {
 +        extensions: loaded.scripts,
-         network: crate::network::Session::new(), storage: storage.clone(),
+         cookie_fallback: cookies_fallback, network: network.clone(), storage: storage.clone(),
          requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
 --- a/crates/manganese/src/browser.rs
 +++ b/crates/manganese/src/browser.rs

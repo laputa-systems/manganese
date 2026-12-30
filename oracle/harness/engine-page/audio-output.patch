@@ -188,7 +188,7 @@
      Debug { display: crate::cli::Display, port: u16, user_agent: devtools_endpoint::cdp::UserAgentPolicy },
  }
 
-@@ -639,7 +639,8 @@
+@@ -639,12 +639,13 @@
      crate::child::check_new_page()?;
      let desktop = match mode {
          Mode::Debug { display: crate::cli::Display::Headless, .. } => None,
@@ -197,6 +197,11 @@
 +        Mode::Window(playback) => Some(desktop::Desktop::connect(playback)?),
      };
      let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
+     let (network, cookies_fallback) = match storage.borrow().cookies_file() {
+         Some(path) if path.to_str().is_some() => (crate::network::Session::open(&path)?, None),
+         Some(path) => (crate::network::Session::new(), Some(path)),
+         None => (crate::network::Session::new(), None),
+     };
      let mut config = launch::embedded_config();
 @@ -653,7 +654,7 @@
      let registry = Registry::new(Box::new(RandomIds), None, vec![initial]).with_extensions(loaded.inventory);

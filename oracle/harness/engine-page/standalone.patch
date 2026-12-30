@@ -83,14 +83,20 @@
 +        if let Some(endpoint) = endpoint { endpoint.navigate_initial_pages()?; }
          let Some(PageCommand::Navigate(initial)) = self.requests.recv().await else {
              return Err(io::Error::other("missing startup page"));
-@@ -540,5 +540,5 @@
+@@ -540,8 +540,8 @@
          }
          let interval = Duration::from_millis(if self.desktop.is_some() { 16 } else { 50 });
 -        eprintln!("DevTools listening on {}", endpoint.browser_url());
+-        if let Some(path) = &self.cookie_fallback {
+-            eprintln!("manganese: cookie persistence unavailable for non-UTF-8 profile path {}; using an ephemeral session", path.display());
+-        }
 +        if let Some(endpoint) = endpoint { eprintln!("DevTools listening on {}", endpoint.browser_url()); }
++        if let Some(path) = &self.cookie_fallback {
++            eprintln!("manganese: cookie persistence unavailable for non-UTF-8 profile path {}; using an ephemeral session", path.display());
++        }
          loop {
              interrupt::checkpoint()?;
-@@ -578,14 +578,17 @@
+@@ -578,19 +578,22 @@
  }
 
 -pub fn serve(display: crate::cli::Display, port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy,
@@ -110,6 +116,11 @@
 +        _ => Some(desktop::Desktop::connect()?),
      };
      let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
+     let (network, cookies_fallback) = match storage.borrow().cookies_file() {
+         Some(path) if path.to_str().is_some() => (crate::network::Session::open(&path)?, None),
+         Some(path) => (crate::network::Session::new(), Some(path)),
+         None => (crate::network::Session::new(), None),
+     };
 -    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
      let mut config = launch::embedded_config();
 -    config.user_agent_policy = user_agent;
@@ -136,7 +147,7 @@
 +    };
      let browser = Browser {
          desktop, extensions: loaded.scripts,
-         network: crate::network::Session::new(), storage: storage.clone(),
+         cookie_fallback: cookies_fallback, network: network.clone(), storage: storage.clone(),
 -        requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
 +        requests: Rc::new(requests), tabs: Vec::new(), events, next_context: 1,
          nodes: inspector::NodeIds::default(),
@@ -144,7 +155,6 @@
 -    let cookies = endpoint.register_cookie_owner()?;
 -    let cache = endpoint.register_cache_owner()?;
 -    let local = endpoint.register_local_storage()?;
-     let network = browser.network.clone();
 -    let controls = smol::future::or(network.serve(cookies), network.evict(cache));
 -    let controls = smol::future::or(controls, crate::storage::Storage::serve(&storage, local));
      let (scripts, pending) = smol::channel::bounded(crate::network::dedicated::MAX_QUEUED);
@@ -165,6 +175,7 @@
 +            smol::block_on(running)
 +        }
 +    };
+     let cookies_closed = network.close();
      let closed = Rc::into_inner(storage).ok_or_else(|| io::Error::other("local storage outlived the browser"))
          .and_then(|cell| cell.into_inner().close());
 --- a/crates/devtools-endpoint/src/handler.rs

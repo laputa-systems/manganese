@@ -29,6 +29,18 @@ a.download='{name}';a.click();window.download=a.href;{after}
 ">Download</button>"""
 
 
+class DownloadBehavior(StrEnum):
+    ALLOW = 'allow'
+    ALLOW_AND_NAME = 'allowAndName'
+    DENY = 'deny'
+
+
+class DownloadState(StrEnum):
+    IN_PROGRESS = 'inProgress'
+    COMPLETED = 'completed'
+    CANCELED = 'canceled'
+
+
 class DownloadEvent(StrEnum):
     START = 'Browser.downloadWillBegin'
     PROGRESS = 'Browser.downloadProgress'
@@ -66,7 +78,75 @@ def download_page(client: capture.Cdp, html: str, secure: bool) -> Iterator[tupl
             yield url, page
 
 
+def attachments(client: capture.Cdp) -> None:
+    body = bytes(range(256)) + b'\0\nHTTP download\n'
+    assets = {
+        '/menu': ('text/html', b'<title>Active</title><link rel=icon href="data:,"><a id=link href="/download">Save</a>'),
+        '/download': ('application/octet-stream', body),
+        '/saved': ('text/html', b'<script>document.title = "Replaced"</script>'),
+    }
+    dispositions = {
+        '/download': 'attachment; filename="headed-proof.txt"',
+        '/saved': "ATTACHMENT; filename=fallback.txt; filename*=UTF-8''saved%20copy.txt",
+    }
+    with application('', assets=assets, redirects={'/redirect': '/saved'}, dispositions=dispositions) as fixture:
+        url, requests, _, _ = fixture
+        base = url.removesuffix('menu')
+        with capture.visit(client, url) as page:
+            frame = client.send('Page.getFrameTree', session=page)['frameTree']['frame']['id']
+            client.send('Network.enable', session=page)
+            for policy, redirect, name in [
+                (DownloadBehavior.ALLOW, False, 'headed-proof.txt'),
+                (DownloadBehavior.ALLOW_AND_NAME, True, 'saved copy.txt'),
+                (DownloadBehavior.DENY, False, 'headed-proof.txt'),
+            ]:
+                params = {'behavior': policy.value, 'eventsEnabled': True}
+                if policy is not DownloadBehavior.DENY:
+                    params['downloadPath'] = str(DIRECTORY)
+                client.send('Browser.setDownloadBehavior', params)
+                client.events.clear()
+                if redirect:
+                    result = client.send('Page.navigate', {'url': base + 'redirect'}, session=page)
+                    if (result.get('frameId') != frame or result.get('isDownload') is not True
+                            or result.get('errorText') != 'net::ERR_ABORTED' or not result.get('loaderId')):
+                        raise ValueError(result)
+                elif text(client, page, 'document.getElementById("link").click(); document.title') != 'Active':
+                    raise ValueError('unexpected document replacement')
+                begin = client.wait_event(DownloadEvent.START, timeout=5)
+                final = 'saved' if redirect else 'download'
+                response = client.wait_event('Network.responseReceived', session=page, timeout=5)
+                failed = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+                if (response.get('type') != 'Document' or response.get('response', {}).get('url') != base + final
+                        or not response.get('requestId') or response['requestId'] != failed.get('requestId')
+                        or failed.get('errorText') != 'net::ERR_ABORTED' or failed.get('canceled') is not True):
+                    raise ValueError((response, failed))
+                if (begin.get('frameId') != frame or begin.get('url') != base + final
+                        or begin.get('suggestedFilename') != name or not begin.get('guid')):
+                    raise ValueError(begin)
+                for _ in range(16):
+                    progress = client.wait_event(DownloadEvent.PROGRESS, timeout=5)
+                    if progress.get('guid') != begin['guid']:
+                        raise ValueError(progress)
+                    state = DownloadState(progress.get('state'))
+                    if state is not DownloadState.IN_PROGRESS:
+                        break
+                expected_state = DownloadState.CANCELED if policy is DownloadBehavior.DENY else DownloadState.COMPLETED
+                if state is not expected_state:
+                    raise ValueError(progress)
+                if policy is not DownloadBehavior.DENY:
+                    destination = DIRECTORY / (begin['guid'] if policy is DownloadBehavior.ALLOW_AND_NAME else name)
+                    expected = assets['/' + final][1]
+                    if destination.read_bytes() != expected or progress.get('receivedBytes') != len(expected):
+                        raise ValueError(progress)
+                    destination.unlink()
+                if list(DIRECTORY.iterdir()) or text(client, page, 'location.href + "|" + document.title') != url + '|Active':
+                    raise ValueError('attachment changed the document or left unexpected files')
+                print('attachment', policy, name, state, flush=True)
+            expect_paths(requests, '/menu', '/download', '/redirect', '/saved', '/download')
+
+
 def exercise(client: capture.Cdp) -> None:
+    attachments(client)
     files = {NAME: b'earlier download'}
     with (DIRECTORY / NAME).open('xb') as previous:
         previous.write(files[NAME])

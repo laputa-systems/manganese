@@ -637,7 +637,10 @@ python3 -B .github/scripts/static_product.py package x86_64 "$work" "$work/dist"
 ```
 
 Two builds in separate work directories gave the same archive digest,
-`7384c6511db3886b8a5f2fc15ef729d58d786c24cdc8edbc27824b0994d7e9c1`.
+`7384c6511db3886b8a5f2fc15ef729d58d786c24cdc8edbc27824b0994d7e9c1`
+at Crabc `fbead6ba`. The published `release-68c0a7d5` archive,
+digest `313290822e228acd2decb339f97a7a994ba26d592451bac9305b561eda9db912`,
+is pinned for current candidate builds.
 Use the [same XSH linker](../engine-js/README.md#crabc-on-x86-64) and
 the static page environment above. Set `CRABC` to the Crabc checkout
 on the host. The interpreter and browser use the same runtime archive.
@@ -1305,7 +1308,8 @@ and arbitrary device scale factors remain open.
 
 Start with `--wayland` for a single [window](desktop_linux.rs)
 without a debugging listener. Use Ctrl+L to enter a URL and Ctrl+Q
-to quit. Add `--user-data-dir=DIR` to persist local storage.
+to quit. Add `--user-data-dir=DIR` to persist local storage and
+cookies.
 Request `--remote-debugging-port=0` explicitly for a loopback CDP
 listener. Both forms share the page registry, renderer limits and
 browser navigation queue. The browser connects to
@@ -1925,6 +1929,27 @@ The experimental table accepts at most 512 entries across the
 profile and reserves space for up to two notices per admitted
 request in each renderer's 128-notice channel. Worker and remote
 frame access remain outside this test.
+
+### HTTP attachments
+
+A top-level navigation in an existing tab can receive one
+`Content-Disposition: attachment` on a 200 response.
+The [navigation adapter](http-download.patch) keeps the live document
+and sends the original bytes to the [download host](downloads.rs).
+The browser uses the same destination, byte limits, cancellation
+and publication rules as for blob downloads. It rejects duplicate
+headers, partial responses, unhandled response policies and attempts
+to supply a directory in the chosen name. Subframes and subresources
+cannot initiate downloads through this path.
+
+Run [downloads.py](downloads.py) as below. The HTTP checks compare a
+binary attachment from a link, a redirect to an HTML attachment with
+an extended filename, and denial. The test checks the final response
+URL, canceled document request, download events, exact bytes and
+continued access to the original document. A debugger navigation
+must report the download with its loader and `net::ERR_ABORTED`.
+The filename cases cover both `filename` and `filename*` from
+[RFC 6266](https://www.rfc-editor.org/rfc/rfc6266.html#section-4.3).
 
 ### Document blob downloads
 
