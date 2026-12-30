@@ -78,7 +78,8 @@ def main() -> None:
                             epilog=f"""Use one trace object per line from the pinned shd56_detach fixture.
 Include successful renders in the candidate debug log. This diagnoses a
 lifecycle difference. It does not certify the original detach assertion.
-Ctrl-C stops the comparison. Inputs are unchanged. Run again from the start.
+Ctrl-C stops the comparison (SIGINT, shell status 130). A second Ctrl-C forces exit.
+Inputs are unchanged. Run again from the start.
 Exit 1 on invalid evidence or a failed comparison, 2 on invalid arguments.
 
   python3 -B oracle/harness/engine-page/sdk_detach.py hydrogen.jsonl candidate.jsonl
