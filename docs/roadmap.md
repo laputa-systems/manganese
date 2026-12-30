@@ -19,6 +19,25 @@ This is the single plan for this repository: all current and future work, and th
   native functional surface passes. Keep Hydrogen and desktop defaults
   unchanged through the separate promotion gates.
 
+  **Functional work.** Reserve MNG-8 through MNG-14 for integrated
+  qualification by the coordinator. Claim one ready child at a time
+  through the fleet claim authority. Check the packet's write scope
+  against live claims before assigning overlapping files. A ready
+  packet says nothing about who is working on it. Use `todo show`
+  on the parent to see its required children, then on a child for
+  its prerequisites and acceptance checks. The coordinator verifies
+  the joined result against the original parent criteria.
+
+  | Gate | Child tickets | Integration evidence |
+  |---|---|---|
+  | MNG-8 | MNG-17–28 | Paired Reactor appliances |
+  | MNG-9 | MNG-29–38 | Rust SDK, Grab and browser protocol |
+  | MNG-10 | MNG-39–56 | Unmodified installed extensions |
+  | MNG-11 | MNG-57–78 | Tinyland image and signed-out sites |
+  | MNG-12 | MNG-79–120 | Thirty web areas, retained runtimes and complete ledger |
+  | MNG-13 | MNG-121–129 | Provenance and reproducible amd64 closure |
+  | MNG-14 | MNG-130–139 | ARM64 closure, both page sizes and Reactor comparison |
+
   **Recovery.** Threadripper holds the independent recovery store in
   `~/.local/share/manganese/reclaim-2026-12-29/`. From that directory,
   run `sha256sum -c SHA256SUMS` and
@@ -90,6 +109,27 @@ This is the single plan for this repository: all current and future work, and th
   `8ae3551c` and bctl `integrate/manganese-native` at `534ebe807`
   installed those exact bytes. The Tinyland QEMU profile passed
   including audio. Both consumers still require explicit selection.
+
+  **Reactor display readiness.** The bctl integration branch advanced
+  to `812462e7d` with the same guest payload. At `534ebe807`, three of
+  ten Manganese mode sequences reset before the first display reply.
+  The host now waits for one byte before handing off to the decoder.
+  Reproduce with bctl's `tests/qualification/profile.xsh` using
+  `BCTL_STARTUP_TRACE=1`, fresh fixture homes and ten alternating rounds
+  of `attach` and `modes` for Hydrogen and Manganese. Both reached 40 of
+  40 display ready events. The Linux reset controls distinguish an
+  unread configuration from a partial reply. Verify `SHA256SUMS` in
+  `~/.local/share/manganese/mng8-6dca7b73` and `mng8-readiness` there.
+
+  **Current consumer results.** The [managed suite](../oracle/harness/engine-page/README.md#managed-sdk-tests)
+  at Shadowdriver `5ff073fa` reproduced 19/23 and passed four separate
+  Linux controls on the published Crabc artifact. The unchanged
+  extensions `a5b5f69e` distribution failed before DevTools readiness.
+  The older fixture also rejected its manifest digest. Preserve both
+  failures. The tabular-data canary scored 157/163 in each profile.
+  Both lost `span-limits.html`. Two aggregate group kills do not
+  identify the failed allocation. Verify these receipts with
+  `sha256sum -cs SHA256SUMS` in `~/.local/share/manganese/p1-6dca7b73`.
 
   **Original candidate (superseded).**
   The recovery store also holds the original executable, replay log,
