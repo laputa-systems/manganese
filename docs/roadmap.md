@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **Native closure resumed 2026-12-30.** Use the fleet `todo` from
   usr `ebdeed509a97552264487afc0cd2e502b67e9253` or a compatible
-  successor. Run `todo check`, `todo ready` and `todo show MNG-7`
+  successor. Run `todo check`, `todo ready` and `todo show ID`
   from the checkout. The [typed tickets](../work/tickets/) define
   prerequisites and acceptance. The coordinator assigns exclusive
   branches from ready packets, with P0 first and numeric ID as a
@@ -81,8 +81,15 @@ This is the single plan for this repository: all current and future work, and th
   Attachment, reconnect, headed → headless → headed persistence and
   reopening Hydrogen passed with separate profile disks. Check the
   receipts with `sha256sum -cs SHA256SUMS` in
-  `~/.local/share/manganese/mng6-4efaac42/`. MNG-7 still requires
-  identical published bytes in both opt-in packages.
+  `~/.local/share/manganese/mng6-4efaac42/`.
+
+  **Published opt-in browser.** The
+  [amd64 executable](https://oci-blobs.17166969.xyz/sha256/6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba)
+  from `manganese/browser:amd64-4efaac4206ac` matched both clean builds
+  after anonymous readback. Laputa `integrate/manganese-crabc` at
+  `8ae3551c` and bctl `integrate/manganese-native` at `534ebe807`
+  installed those exact bytes. The Tinyland QEMU profile passed
+  including audio. Both consumers still require explicit selection.
 
   **Original candidate (superseded).**
   The recovery store also holds the original executable, replay log,
