@@ -61,7 +61,9 @@ def main() -> None:
                             epilog=f"""Run under cpu-slot and agent-admit in a private network namespace.
   unshare -Urn python3 -B oracle/harness/engine-page/sdk_capture.py "$SUITE/source" --browser "$BROWSER"
 
-Ctrl-C closes the browser. Rerun from the start. Exit 1 on mismatch, 2 on invalid arguments.
+Ctrl-C closes the browser and stops the run (SIGINT, shell status 130).
+A second Ctrl-C forces exit. Rerun from the start.
+Exit 1 on mismatch, 2 on invalid arguments.
 
 {capture.FOOTER}""")
     revision = sha256(Path(__file__).read_bytes()).hexdigest()[:12]
