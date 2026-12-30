@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::SystemTime;
 
 use cookies::{CookieChange, CookieJar, PendingCookieOperation, StagedCookieError, StagedCookieJar};
-use debugger_cookies::{Operation, Reply};
+use debugger_cookies::Operation;
 use devtools_endpoint::endpoint::{CacheEvictions, CachePolicy};
 use devtools_endpoint::cookie_access::{CookieCommand, CookieError, CookieQueries, CookieReply};
 use http1::response_headers::HttpResponseHeaders;
@@ -16,7 +16,6 @@ use url_parser::Url;
 const SET_COOKIE_FIELDS: usize = 128;
 const COOKIES_PER_DOMAIN: usize = 180;
 const COOKIES_PER_SESSION: usize = 3000;
-const COMMIT_BATCH: usize = 512;
 const BOOTSTRAP_ROWS: usize = 4096;
 const BOOTSTRAP_BYTES: usize = 16 * 1024 * 1024;
 
@@ -47,32 +46,18 @@ pub struct Document {
 }
 
 impl Document {
-    pub(crate) fn document_cookie(&self) -> String {
+    pub(crate) fn document_cookie(&self) -> io::Result<String> {
         match &mut *self.session.jar.borrow_mut() {
-            Owner::Ephemeral(jar) => jar.first_party_document_cookie(&self.url),
-            Owner::Durable(durable) => durable
-                .transact(|staged| staged.document_cookie(&self.url))
-                .unwrap_or_else(|error| {
-                    eprintln!("manganese: document cookie read failed: {error}");
-                    String::new()
-                }),
+            Owner::Ephemeral(jar) => Ok(jar.first_party_document_cookie(&self.url)),
+            Owner::Durable(durable) => durable.transact(|staged| staged.document_cookie(&self.url)),
         }
     }
 
-    pub(crate) fn set_document_cookie(&self, line: &str) {
-        let result = match &mut *self.session.jar.borrow_mut() {
-            Owner::Ephemeral(jar) => {
-                jar.set_from_document(&self.url, line);
-                jar.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION);
-                Ok(())
-            }
-            Owner::Durable(durable) => durable
-                .transact(|staged| staged.set_document_cookie(&self.url, line))
-                .and_then(|_| durable.transact(|staged| staged.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION))),
-        };
-        if let Err(error) = result {
-            eprintln!("manganese: document cookie write failed: {error}");
-        }
+    pub(crate) fn set_document_cookie(&self, line: &str) -> io::Result<()> {
+        self.session.jar.borrow_mut().edit(|jar| {
+            jar.set_from_document(&self.url, line);
+            Ok(())
+        })
     }
 
     pub fn expire_idle_connection(&self) { self.connection.expire(std::time::Instant::now()); }
@@ -91,129 +76,96 @@ impl fmt::Debug for Document {
 }
 
 fn unavailable() -> io::Error {
-    io::Error::new(io::ErrorKind::Other, "cookie store unavailable")
-}
-
-fn mutation(change: &CookieChange) -> CookieMutation<'_> {
-    match change {
-        CookieChange::Add(cookie) => CookieMutation::Add(cookie),
-        CookieChange::Delete(cookie) => CookieMutation::Delete(cookie),
-        CookieChange::UpdateAccess(cookie) => CookieMutation::UpdateAccess(cookie),
-    }
+    io::Error::other("cookie store unavailable")
 }
 
 fn expired(cookie: &CanonicalCookie, now: i64) -> bool {
     !cookie.expiry.is_null() && now >= cookie.expiry.windows_epoch_micros()
 }
 
-fn open_durable(path: &Path) -> io::Result<(CookieStore, StagedCookieJar)> {
+fn open_durable(path: &Path, volatile: Vec<CanonicalCookie>) -> io::Result<(CookieStore, StagedCookieJar)> {
     let config = StoreConfig::new(SessionCookies::Discard, None);
     let limits = BootstrapLimits { max_rows: BOOTSTRAP_ROWS, max_bytes: BOOTSTRAP_BYTES };
     let (mut store, loaded) = CookieStore::open_bounded(path, config, limits).map_err(io::Error::other)?;
-    for problem in &loaded.problems {
-        eprintln!("manganese: cookie load: {problem}");
+    if let Some(problem) = loaded.problems.first() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, problem.to_string()));
     }
     let now = ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros();
-    let mut live = Vec::new();
+    let mut live = volatile;
     let mut stale = Vec::new();
     for cookie in loaded.cookies {
         if expired(&cookie, now) { stale.push(cookie); } else { live.push(cookie); }
     }
-    for chunk in stale.chunks(COMMIT_BATCH) {
-        let mutations: Vec<_> = chunk.iter().map(CookieMutation::Delete).collect();
-        store.apply_atomic(&mutations).map_err(io::Error::other)?;
-    }
+    let mutations: Vec<_> = stale.iter().map(CookieMutation::Delete).collect();
+    store.apply_atomic(&mutations).map_err(io::Error::other)?;
     Ok((store, StagedCookieJar::from_stored(live)))
 }
 
-impl Durable {
-    fn attempt<T>(
-        &mut self,
-        operation: &mut impl FnMut(&mut StagedCookieJar) -> Result<PendingCookieOperation<'_, T>, StagedCookieError>,
-    ) -> io::Result<T> {
-        let staged = self.staged.as_mut().ok_or_else(unavailable)?;
-        let pending = operation(staged).map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
-        let committed = {
-            let mutations: Vec<_> = pending.changes().iter().map(mutation).collect();
-            let store = self.store.as_mut().ok_or_else(unavailable)?;
-            store.apply_atomic(&mutations)
+fn persist(store: &mut CookieStore, before: &[CanonicalCookie], after: &[CanonicalCookie]) -> io::Result<()> {
+    let mut bytes = 0usize;
+    for cookie in after.iter().filter(|cookie| cookie.is_persistent()) {
+        bytes += 256 + cookie.name.len() + cookie.value.len() + cookie.domain.len() + cookie.path.len()
+            + cookie.partition_key.as_ref().map_or(0, |key| key.top_level_site.len());
+        if bytes > BOOTSTRAP_BYTES { return Err(io::ErrorKind::FileTooLarge.into()); }
+    }
+    let old: std::collections::HashSet<_> = before.iter().filter(|cookie| cookie.is_persistent()).collect();
+    let new: std::collections::HashSet<_> = after.iter().filter(|cookie| cookie.is_persistent()).collect();
+    let removed = before.iter().filter(|cookie| cookie.is_persistent() && !new.contains(cookie)).map(CookieMutation::Delete);
+    let added = after.iter().filter(|cookie| cookie.is_persistent() && !old.contains(cookie)).map(CookieMutation::Add);
+    let changes: Vec<_> = removed.chain(added).collect();
+    store.apply_atomic(&changes).map_err(io::Error::other)
+}
+
+impl Owner {
+    fn edit<T>(&mut self, apply: impl FnOnce(&mut CookieJar) -> io::Result<T>) -> io::Result<T> {
+        let edit = |jar: &mut CookieJar| {
+            let result = apply(jar)?;
+            jar.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION);
+            Ok(result)
         };
-        match committed {
-            Ok(()) => Ok(pending.acknowledge_persisted()),
-            Err(error) => {
-                drop(pending);
-                Err(io::Error::other(error))
+        match self {
+            Owner::Ephemeral(jar) => edit(jar),
+            Owner::Durable(durable) => {
+                let staged = durable.staged.as_mut().ok_or_else(unavailable)?;
+                let store = durable.store.as_mut().ok_or_else(unavailable)?;
+                let result = staged.edit(edit, |before, after| persist(store, before, after));
+                if let Err(error) = result {
+                    let volatile = staged.session_cookies().map_err(io::Error::other)?;
+                    return Err(durable.recover(error, volatile));
+                }
+                result
             }
+        }
+    }
+}
+
+impl Durable {
+    fn recover(&mut self, error: io::Error, volatile: Vec<CanonicalCookie>) -> io::Error {
+        self.staged = None;
+        self.store = None;
+        match open_durable(&self.path, volatile) {
+            Ok((store, staged)) => {
+                self.store = Some(store);
+                self.staged = Some(staged);
+                error
+            }
+            Err(reload) => io::Error::other(format!("cookie transaction failed: {error}; reload failed: {reload}")),
         }
     }
 
     fn transact<T>(
         &mut self,
-        mut operation: impl FnMut(&mut StagedCookieJar) -> Result<PendingCookieOperation<'_, T>, StagedCookieError>,
+        operation: impl FnOnce(&mut StagedCookieJar) -> Result<PendingCookieOperation<'_, T>, StagedCookieError>,
     ) -> io::Result<T> {
-        match self.attempt(&mut operation) {
-            Ok(result) => Ok(result),
-            Err(first) => {
-                if let Err(second) = self.recover() {
-                    eprintln!("manganese: cookie persistence failed: {first}; reload failed: {second}");
-                }
-                Err(first)
-            }
-        }
-    }
-
-    fn recover(&mut self) -> io::Result<()> {
-        self.staged = None;
-        self.store = None;
-        let (store, staged) = open_durable(&self.path)?;
-        self.store = Some(store);
-        self.staged = Some(staged);
-        Ok(())
-    }
-
-    fn inspect(&mut self) -> io::Result<Vec<CanonicalCookie>> {
         let staged = self.staged.as_mut().ok_or_else(unavailable)?;
-        match staged.inspect() {
-            Ok(rows) => Ok(rows),
-            Err(_) => {
-                self.recover()?;
-                self.staged.as_mut().ok_or_else(unavailable)?.inspect()
-                    .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))
-            }
-        }
-    }
-
-    fn execute(&mut self, operation: Operation) -> io::Result<Reply> {
-        Ok(match operation {
-            Operation::All => Reply::All(self.inspect()?.iter().map(debugger_cookies::CookieRow::from).collect()),
-            Operation::Set { cookies, single } => {
-                let cookies: Vec<CanonicalCookie> =
-                    cookies.into_iter().map(CanonicalCookie::try_from).collect::<io::Result<_>>()?;
-                let mut included = true;
-                for chunk in cookies.chunks(COMMIT_BATCH) {
-                    let batch = chunk.to_vec();
-                    included &= self.transact(|staged| staged.set_debugger_cookies(batch.clone()))?;
-                }
-                if single { Reply::Success(included) } else { Reply::Done }
-            }
-            Operation::Receive { url, values } => {
-                for value in &values {
-                    self.transact(|staged| staged.set_from_navigation(&url, value))?;
-                }
-                Reply::Done
-            }
-            Operation::Delete(filter) => {
-                loop {
-                    let removed = self.transact(|staged| {
-                        staged.delete_matching(COMMIT_BATCH, |cookie| {
-                            filter.as_ref().is_none_or(|filter| filter.matches(cookie))
-                        })
-                    })?;
-                    if removed < COMMIT_BATCH { break; }
-                }
-                Reply::Done
-            }
-        })
+        let store = self.store.as_mut().ok_or_else(unavailable)?;
+        let volatile = staged.session_cookies().map_err(io::Error::other)?;
+        let result = operation(staged).map_err(io::Error::other).and_then(|pending| {
+            let mutations: Vec<_> = pending.changes().iter().map(CookieChange::as_mutation).collect();
+            store.apply_atomic(&mutations).map_err(io::Error::other)?;
+            Ok(pending.acknowledge_persisted())
+        });
+        result.map_err(|error| self.recover(error, volatile))
     }
 }
 
@@ -223,7 +175,7 @@ impl Session {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
-        let (store, staged) = open_durable(path)?;
+        let (store, staged) = open_durable(path, Vec::new())?;
         let durable = Durable { staged: Some(staged), store: Some(store), path: path.to_path_buf() };
         Ok(Self { jar: Rc::new(RefCell::new(Owner::Durable(durable))), cache: Rc::default() })
     }
@@ -232,10 +184,8 @@ impl Session {
         let owner = Rc::into_inner(self.jar)
             .ok_or_else(|| io::Error::other("cookie session outlived the browser"))?
             .into_inner();
-        if let Owner::Durable(mut durable) = owner
-            && let Some(store) = durable.store.take()
-        {
-            store.close().map_err(io::Error::other)?;
+        if let Owner::Durable(durable) = owner {
+            durable.store.ok_or_else(unavailable)?.close().map_err(io::Error::other)?;
         }
         Ok(())
     }
@@ -292,18 +242,8 @@ impl Session {
                 if matches!(&operation, Operation::Set { cookies, .. } if cookies.len() > COOKIES_PER_SESSION) {
                     return Err(CookieError::InvalidParameters("Too many cookies".into()));
                 }
-                let mut owner = self.jar.borrow_mut();
-                let result = match &mut *owner {
-                    Owner::Ephemeral(jar) => operation.execute_local(jar).map_err(|_| CookieError::StoreUnavailable)?,
-                    Owner::Durable(durable) => durable.execute(operation).map_err(|_| CookieError::StoreUnavailable)?,
-                };
-                match &mut *owner {
-                    Owner::Ephemeral(jar) => jar.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION),
-                    Owner::Durable(durable) => durable
-                        .transact(|staged| staged.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION))
-                        .map_err(|_| CookieError::StoreUnavailable)?,
-                }
-                result.into_protocol()
+                self.jar.borrow_mut().edit(|jar| operation.execute_local(jar))
+                    .map_err(|_| CookieError::StoreUnavailable)?.into_protocol()
             }
         }
     }
@@ -323,26 +263,14 @@ impl Session {
         if head.enumerate_header(b"Set-Cookie").nth(SET_COOKIE_FIELDS).is_some() {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        let mut owner = self.jar.borrow_mut();
-        match &mut *owner {
-            Owner::Ephemeral(jar) => {
-                for field in head.enumerate_header(b"Set-Cookie") {
-                    if let Ok(line) = str::from_utf8(field) {
-                        jar.set_from_navigation(url.as_str(), line);
-                    }
+        self.jar.borrow_mut().edit(|jar| {
+            for field in head.enumerate_header(b"Set-Cookie") {
+                if let Ok(line) = str::from_utf8(field) {
+                    jar.set_from_navigation(url.as_str(), line);
                 }
-                jar.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION);
-                Ok(())
             }
-            Owner::Durable(durable) => {
-                for field in head.enumerate_header(b"Set-Cookie") {
-                    if let Ok(line) = str::from_utf8(field) {
-                        durable.transact(|staged| staged.set_from_navigation(url.as_str(), line))?;
-                    }
-                }
-                durable.transact(|staged| staged.enforce_limits(COOKIES_PER_DOMAIN, COOKIES_PER_SESSION))
-            }
-        }
+            Ok(())
+        })
     }
 }
 
@@ -456,7 +384,7 @@ mod tests {
         ))).unwrap();
         session.receive(&url, &head("Set-Cookie: gone=; Max-Age=0; Path=/")).unwrap();
         let document = session.bind(url.clone(), CachePolicy::Default);
-        document.set_document_cookie("js=one; Max-Age=3600; Path=/");
+        document.set_document_cookie("js=one; Max-Age=3600; Path=/").unwrap();
         let sent_now = session.header(&url).unwrap();
         for expected in ["keep=qualified", "temp=one", "script=visible", "js=one"] {
             assert!(sent_now.split("; ").any(|cookie| cookie == expected), "{sent_now}");
@@ -473,7 +401,7 @@ mod tests {
         assert!(sent.contains(&"js=one"), "{line}");
         assert!(!sent.iter().any(|cookie| cookie.starts_with("temp=") || cookie.starts_with("gone=")), "{line}");
         let document = session.bind(url.clone(), CachePolicy::Default);
-        let visible = document.document_cookie();
+        let visible = document.document_cookie().unwrap();
         assert!(visible.contains("js=one") && visible.contains("script=visible"), "{visible}");
         assert!(!visible.contains("keep=qualified"), "{visible}");
         drop(document);
@@ -509,19 +437,69 @@ mod tests {
         let path = store_path("conflict");
         let session = Session::open(&path).unwrap();
         let config = StoreConfig::new(SessionCookies::Discard, None);
+        let url = Url::parse("https://forms.test/").unwrap();
+        session.receive(&url, &head("Set-Cookie: transient=present; Path=/")).unwrap();
         let mut other = CookieStore::open(&path, config).unwrap();
         let mut seed_owner = StagedCookieJar::from_stored(Vec::new());
         let pending = seed_owner.set_from_navigation("https://forms.test/", "saved=original; Max-Age=3600; Path=/").unwrap();
-        let mutations: Vec<_> = pending.changes().iter().map(mutation).collect();
+        let mutations: Vec<_> = pending.changes().iter().map(CookieChange::as_mutation).collect();
         other.apply_atomic(&mutations).unwrap();
         pending.acknowledge_persisted();
 
-        let url = Url::parse("https://forms.test/").unwrap();
-        let outcome = session.receive(&url, &head("Set-Cookie: saved=uncommitted; Max-Age=3600; Path=/"));
+        let outcome = session.receive(&url, &head("Set-Cookie: first=rollback; Max-Age=3600; Path=/\r\nSet-Cookie: saved=uncommitted; Max-Age=3600; Path=/"));
         assert!(outcome.is_err(), "conflicting commit must fail: {outcome:?}");
-        assert_eq!(session.header(&url).unwrap(), "saved=original");
+        let header = session.header(&url).unwrap();
+        let mut cookies: Vec<_> = header.split("; ").collect();
+        cookies.sort_unstable();
+        assert_eq!(cookies, ["saved=original", "transient=present"]);
         other.close().unwrap();
         session.close().unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_script_commit_and_reload_leave_the_session_unavailable() {
+        let path = store_path("failed-reload");
+        let session = Session::open(&path).unwrap();
+        let url = Url::parse("https://forms.test/").unwrap();
+        let document = session.bind(url.clone(), CachePolicy::Default);
+        let other = Session::open(&path).unwrap();
+        other.receive(&url, &head("Set-Cookie: saved=original; Max-Age=3600; Path=/")).unwrap();
+        other.close().unwrap();
+        let directory = path.parent().unwrap();
+        let moved = directory.with_extension("moved");
+        std::fs::rename(directory, &moved).unwrap();
+        std::fs::write(directory, b"unavailable").unwrap();
+        assert!(document.set_document_cookie("saved=uncommitted; Max-Age=3600; Path=/").is_err());
+        assert!(document.document_cookie().is_err());
+        assert!(document.set_document_cookie("temp=unavailable").is_err());
+        drop(document);
+        assert!(session.close().is_err());
+        std::fs::remove_file(directory).unwrap();
+        std::fs::rename(&moved, directory).unwrap();
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.header(&url).unwrap(), "saved=original");
+        reopened.close().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn an_oversize_persistent_jar_is_rejected_before_any_row_is_written() {
+        let path = store_path("byte-limit");
+        let config = StoreConfig::new(SessionCookies::Discard, None);
+        let mut store = CookieStore::open(&path, config).unwrap();
+        let expiry = ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros() + 3_600_000_000;
+        let mut rows = Vec::new();
+        for i in 0..COOKIES_PER_SESSION {
+            let mut row = canonical(&format!("n{i}"), &"x".repeat(2200), &format!("d{}.test", i / 100), expiry);
+            row.path = format!("/{}", "a".repeat(3500));
+            rows.push(row);
+        }
+        assert_eq!(persist(&mut store, &[], &rows).unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+        store.close().unwrap();
+        let (store, mut jar) = open_durable(&path, Vec::new()).unwrap();
+        assert!(jar.inspect().unwrap().is_empty());
+        store.close().unwrap();
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

@@ -123,6 +123,34 @@ impl StagedCookieJar {
         self.pending(included)
     }
 
+    /// Edits a private copy and publishes it only after the caller persists
+    /// the difference between the old and new rows in one transaction.
+    ///
+    /// # Errors
+    /// An unavailable owner, rejected edit or failed commit leaves the original
+    /// rows untouched. After a storage failure reload before serving requests.
+    pub fn edit<T>(
+        &mut self,
+        edit: impl FnOnce(&mut CookieJar) -> std::io::Result<T>,
+        commit: impl FnOnce(&[CanonicalCookie], &[CanonicalCookie]) -> std::io::Result<()>,
+    ) -> std::io::Result<T> {
+        self.begin().map_err(std::io::Error::other)?;
+        let mut candidate = CookieJar { jar: self.jar.jar.detached() };
+        let result = edit(&mut candidate)?;
+        commit(self.jar.jar.rows(), candidate.jar.rows())?;
+        *self = Self::from_stored(candidate.jar.into_rows());
+        Ok(result)
+    }
+
+    /// Copies session-only rows that cannot be recovered from the backing store.
+    ///
+    /// # Errors
+    /// Refuses to snapshot an uncommitted or invalid owner.
+    pub fn session_cookies(&self) -> Result<Vec<CanonicalCookie>, StagedCookieError> {
+        self.begin()?;
+        Ok(self.jar.jar.rows().iter().filter(|cookie| !cookie.is_persistent()).cloned().collect())
+    }
+
     /// Stages a bounded deletion of matching cookies.
     pub fn delete_matching(&mut self, limit: usize, matches: impl FnMut(&CanonicalCookie) -> bool)
         -> Result<PendingCookieOperation<'_, usize>, StagedCookieError> {

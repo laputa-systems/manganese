@@ -341,3 +341,54 @@ fn profile_cookies_survive_restart_session_cookies_do_not() {
         client.close();
     });
 }
+
+#[test]
+fn persistent_debugger_batches_enforce_domain_and_session_limits_before_restart() {
+    let profile = super::storage::Temp::new("cookie-limits");
+    let mut client = profile.open();
+    let expires = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
+    for (batch, count, expected) in [(0, 1205, 180), (1, 2200, 2380), (2, 2200, 3000)] {
+        let cookies: Vec<_> = (0..count).map(|i| {
+            let domain = if batch == 0 { 0 } else { i / 100 };
+            json!({"name":format!("cookie{i}"), "value":"saved", "expires":expires,
+                "url":format!("https://b{batch}d{domain}.test/")})
+        }).collect();
+        client.call("", "Storage.setCookies", json!({"cookies":cookies}));
+        let saved = client.call("", "Storage.getCookies", json!({}));
+        assert_eq!(saved["cookies"].as_array().unwrap().len(), expected);
+        client.close();
+        client = profile.open();
+        let reopened = client.call("", "Storage.getCookies", json!({}));
+        assert_eq!(reopened, saved);
+    }
+    client.close();
+}
+
+#[test]
+fn debugger_evicts_only_after_the_last_write_and_clears_large_rows_atomically() {
+    let profile = super::storage::Temp::new("cookie-clear");
+    let mut client = profile.open();
+    let expires = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
+    let mut cookies: Vec<_> = (0..192).map(|i| json!({
+        "name":format!("cookie{i}"), "value":"saved", "expires":expires, "url":"https://quota.test/"
+    })).collect();
+    let mut last = cookies.last().unwrap().clone();
+    last["expires"] = json!(1);
+    cookies.push(last);
+    client.call("", "Storage.setCookies", json!({"cookies":cookies}));
+    let saved = client.call("", "Storage.getCookies", json!({}));
+    assert_eq!(saved["cookies"].as_array().unwrap().len(), 180);
+    assert!(!saved["cookies"].as_array().unwrap().iter().any(|row| row["name"] == "cookie191"));
+    client.call("", "Storage.clearCookies", json!({}));
+    let cookies: Vec<_> = (0..812).map(|i| json!({
+        "name":format!("cookie{i}"), "value":"x".repeat(if i < 512 { 1 } else { 3900 }),
+        "expires":expires, "url":format!("https://d{}.test/", i / 100)
+    })).collect();
+    client.call("", "Storage.setCookies", json!({"cookies":cookies}));
+    client.call("", "Storage.clearCookies", json!({}));
+    assert_eq!(client.call("", "Storage.getCookies", json!({}))["cookies"], json!([]));
+    client.close();
+    let mut client = profile.open();
+    assert_eq!(client.call("", "Storage.getCookies", json!({}))["cookies"], json!([]));
+    client.close();
+}

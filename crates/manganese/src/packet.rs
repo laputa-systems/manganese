@@ -136,7 +136,7 @@ fn cookie(
     let (response, body) = match request {
         FromPage::ReadCookie { .. } => match document {
             Some(document) => {
-                let line = document.document_cookie();
+                let line = document.document_cookie()?;
                 if line.len() > web_protocol::MAX_COOKIE {
                     failed(CookieFailure::Limit)
                 } else {
@@ -148,7 +148,7 @@ fn cookie(
         FromPage::WriteCookie { .. } => {
             let line = request.cookie_text(data.as_deref().ok_or_else(invalid)?).map_err(protocol)?;
             if let Some(document) = document {
-                document.set_document_cookie(line);
+                document.set_document_cookie(line)?;
                 (ToPage::CookieWritten { id, serial }, None)
             } else {
                 failed(CookieFailure::Denied)
@@ -456,19 +456,19 @@ mod tests {
         let excess = NonZeroU32::new(COOKIE_OPERATIONS + 1).unwrap();
         let last = FromPage::WriteCookie { id, serial: excess, bytes: 3 };
         assert!(cookie(&parent, &last, value(), excess, Some(&document)).is_err());
-        assert_eq!(document.document_cookie(), "");
+        assert_eq!(document.document_cookie().unwrap(), "");
         let ack = (ToPage::CookieWritten { id, serial }, None);
         assert_eq!(cookie(&parent, &write, value(), serial, Some(&document)).unwrap(), ack);
-        assert_eq!(document.document_cookie(), "n=1");
+        assert_eq!(document.document_cookie().unwrap(), "n=1");
         for address in ["https://example.test/other", "https://other.test/list/1"] {
             let other = session.bind(Url::parse(address).unwrap(), CachePolicy::Default);
-            assert_eq!(other.document_cookie(), "");
+            assert_eq!(other.document_cookie().unwrap(), "");
         }
         let rejected = FromPage::WriteCookie { id, serial, bytes: 13 };
         let body = Some(seal(b"x=2; HttpOnly").unwrap().into());
         assert_eq!(cookie(&parent, &rejected, body, serial, Some(&document)).unwrap(), ack);
-        assert_eq!(document.document_cookie(), "n=1");
-        for n in 0..18 { document.set_document_cookie(&format!("c{n}={}", "x".repeat(3900))); }
+        assert_eq!(document.document_cookie().unwrap(), "n=1");
+        for n in 0..18 { document.set_document_cookie(&format!("c{n}={}", "x".repeat(3900))).unwrap(); }
         let limit = ToPage::CookieFailed { id, serial, reason: web_protocol::CookieFailure::Limit };
         assert_eq!(cookie(&parent, &read, None, serial, Some(&document)).unwrap(), (limit, None));
     }
