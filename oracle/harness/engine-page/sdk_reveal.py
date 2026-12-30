@@ -69,7 +69,8 @@ def main() -> None:
                             epilog=f"""On isolated loopback with the managed SDK launch adapter:
   cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 384 -- unshare -Urn python3 -B oracle/harness/engine-page/sdk_reveal.py "$GRAB" "$BROWSER" "$FIXTURE"
 
-Ctrl-C stops the run and discards temporary mirrors. Rerun from the start.
+Ctrl-C discards temporary mirrors and stops the run (SIGINT, shell status 130).
+A second Ctrl-C forces exit. Rerun from the start.
 Exit 1 on failure, 2 on invalid arguments.
 
 {capture.FOOTER}""")
