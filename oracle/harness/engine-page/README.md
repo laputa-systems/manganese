@@ -2145,6 +2145,16 @@ complete the exchange.
 
 ### The installed suite
 
+Use `right_click.py --current --browser "$BROWSER" --suite "$SUITE"`
+for the unmodified `dist/extension-suite` from extensions
+`a5b5f69efcd90f696fd86ac4b342ebaf99777c0f`. Run the headless probe
+on isolated loopback under the delegated browser limits. It checks
+the exact tree and all 30 digests before startup, then queries the
+installed inventory. The published Crabc browser rejects this manifest
+before DevTools starts. A matching distribution gives no credit for
+the seven component workflows.
+
+The following checks use the earlier distribution at `7e3cbdc`.
 The [loader](extensions_linux.rs) reads the suite's descriptive
 fields, checks its minimum major against the browser product and
 checks the size and PNG header of each declared icon. It accepts
