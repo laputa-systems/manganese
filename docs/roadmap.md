@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **Native closure resumed 2026-12-30.** Use the fleet `todo` from
   usr `ebdeed509a97552264487afc0cd2e502b67e9253` or a compatible
-  successor. Run `todo check`, `todo ready` and `todo show MNG-5`
+  successor. Run `todo check`, `todo ready` and `todo show MNG-7`
   from the checkout. The [typed tickets](../work/tickets/) define
   prerequisites and acceptance. The coordinator assigns exclusive
   branches from ready packets, with P0 first and numeric ID as a
@@ -62,21 +62,29 @@ This is the single plan for this repository: all current and future work, and th
   no complete score. Keep those failures distinct from the frozen WPT
   counts. None of the recovered engine patches has passed qualification.
 
-  **Integration.** The independently reviewed cookie transaction fix
-  at `417543bb` merged into `campaign/native-closure` at `749a4f81`.
-  MNG-3 closed there at `320b2ef3`. The
-  profile and attachment workers stopped before edits. Their tickets
-  reference `MNG-2/worker-access`. Check the current fleet worker
-  entitlement before resuming either assignment. The P0 candidate
-  cannot pass with either ticket open.
+  **Corrected amd64 candidate.** `4efaac42` includes atomic cookie
+  writes and evictions (`417543bb`), explicit profile rejection before
+  readiness (`a400fc84`) and attachment error propagation (`99bed668`).
+  Two clean static replays at the same source path on Threadripper
+  produced the same 188,670,784-byte Crabc executable, SHA-256
+  `6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba`.
+  Keep the qualified donor and its vcpkg inputs fixed. Use the replay
+  command below in `.work/wt/p0-pinned` with fresh `.work/tmp` and
+  distinct Kache stores, namespaces and daemon sockets for each run.
+  The embedded release profile uses one codegen unit for kbvm because
+  cross-unit promotion varied LLVM symbol names at `d73bf908`.
+  Reproduction across checkout paths remains open.
 
-  **Candidate on hold.** The following results describe the original
-  candidate. MNG-2 and MNG-4 still block mainline integration. In particular,
-  unsupported explicit profiles must fail before readiness, all cookie
-  changes and evictions for one command must commit together and
-  attachment publication errors must reach the caller. MNG-6 requires
-  fresh qualification. MNG-7 requires identical published bytes in
-  both opt-in packages. Work only on Threadripper.
+  Crabc and musl each passed 99 browser journeys and 178 documents
+  in both sample profiles with unchanged ordered IDs. On bctl
+  `809fb212e`, the installed Crabc file matched the digest above.
+  Attachment, reconnect, headed → headless → headed persistence and
+  reopening Hydrogen passed with separate profile disks. Check the
+  receipts with `sha256sum -cs SHA256SUMS` in
+  `~/.local/share/manganese/mng6-4efaac42/`. MNG-7 still requires
+  identical published bytes in both opt-in packages.
+
+  **Original candidate (superseded).**
   The recovery store also holds the original executable, replay log,
   link trace, input counts and journey receipts. The checked-out source
   at `7bd951ff` has tree `27907db6bca0066f2f5928654a6b16b269ef0e5b`.
