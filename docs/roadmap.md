@@ -29,7 +29,23 @@ This is the single plan for this repository: all current and future work, and th
   The separate Git store contains all 40 bases and reconstructed trees.
   Use `git --git-dir=recovery.git diff refs/bases/engine-intl refs/trees/engine-intl`
   to inspect a lane and `git --git-dir=recovery.git archive refs/trees/engine-intl`
-  to export its complete tree. The snapshot audit remains open in MNG-5.
+  to export its complete tree. Against `7bd951ff`, `engine-repeat`
+  has no remaining change. The other snapshots contain overlapping
+  work. See `three-way.txt` for the path-level comparison and
+  `harvest/engine-{intl,script,wasm}.diff` for the 16 clean changes,
+  each relative to that candidate. Recounted the truncated Intl hunk
+  header in the recovered copy. The original export remains intact.
+  Both interpreter builds failed `relative-parts.js` and reached the
+  ten-second bound on `large-arrays.js`. These are diagnostics outside
+  the frozen ledger. Review conflicts and prove the fixes in MNG-5.
+
+  **Integration.** The independently reviewed cookie transaction fix
+  is on `fix/p0-cookie-transactions` at `417543bb`. Integrate it with
+  the candidate on the campaign branch before closing MNG-3. The
+  profile and attachment workers stopped before edits. Their tickets
+  reference `MNG-2/worker-access`. Check the current fleet worker
+  entitlement before resuming either assignment. The P0 candidate
+  cannot pass with either ticket open.
 
   **Candidate on hold.** The following results describe the original
   candidate. MNG-2 through MNG-4 block integration. In particular,
@@ -38,6 +54,17 @@ This is the single plan for this repository: all current and future work, and th
   attachment publication errors must reach the caller. MNG-6 requires
   fresh qualification. MNG-7 requires identical published bytes in
   both opt-in packages. Work only on Threadripper.
+  The recovery store also holds the original executable, replay log,
+  link trace, input counts and journey receipts. The checked-out source
+  at `7bd951ff` has tree `27907db6bca0066f2f5928654a6b16b269ef0e5b`.
+  Its [static replay](../oracle/harness/engine-page/replay.sh) checks
+  Vanadium probe `3d90456e` and Ladybird `1f8ec02e`. Cargo separately
+  pins Vanadium crates at `5db8c4a1`. The Crabc archive SHA-256 is
+  `313290822e228acd2decb339f97a7a994ba26d592451bac9305b561eda9db912`
+  with XSH linker `9fd9ac28` and Rust `nightly-2026-11-09`. The
+  x86-64 ELF has PIE set and no dynamic dependencies. Its SHA-256 is
+  `b61a784d6e32ba45d6670c19f3512706203af8239a9ed6d94765a0d612b15e7d`.
+  Warm replay alone does not attest a clean build from that tree.
   Run builds and qualification inside `agent-admit` and `cpu-slot`.
   The last paired baseline is [Manganese `2a65c175`](https://github.com/laputa-systems/manganese/commit/2a65c1750e127b0c49139a3545e631fb6fb35fee)
   with [Vanadium `3d90456e`](https://github.com/laputa-systems/vanadium/commit/3d90456efb029a6797590586ec12d0733c253003).
