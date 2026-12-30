@@ -1,5 +1,51 @@
 # E1 B, a reduced Ladybird test-web runtime
 
+## Comparing the two amd64 Crabc pins
+
+The [previous consumer pin](../engine-page/README.md#appliance-networking)
+at `4b9bc66a` was 164,305,384 bytes. The [published browser](https://oci-blobs.17166969.xyz/sha256/6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba)
+at `4efaac42` is 188,670,784 bytes. The increase is 24,365,400 bytes
+(14.83%). These are file lengths. Resident memory depends on the workload.
+
+| File bytes | Previous | Published | Change |
+|---|---:|---:|---:|
+| `.text` | 73,602,257 | 87,550,801 | 13,948,544 |
+| Other bytes in load segments | 58,146,024 | 63,577,544 | 5,431,520 |
+| Nonloaded `.strtab` and `.symtab` | 32,553,412 | 37,538,720 | 4,985,308 |
+| Remaining file bytes outside load segments | 3,691 | 3,719 | 28 |
+
+The largest identified contributor is the database engine used for
+persistent cookies. Compare `crates/manganese/Cargo.toml` between the
+two revisions. The browser enables cookie storage, which pulls in
+`profile-cookies`, `sqlite` and Turso. Demangled text symbols naming
+Turso cover 11,932,112 distinct bytes in the published file and zero
+in the previous one. This includes generic code naming Turso types.
+It leaves 2,016,432 bytes of net text growth outside those ranges.
+Symbol attribution alone cannot establish the savings from removing
+a dependency. The separate musl link map also lists the Turso archives.
+
+On Threadripper set `old` to
+`$HOME/.local/share/manganese/p1-6dca7b73/previous-crabc`
+(SHA-256 `fd3b587161b43b2b0ad51a18ff2f64375cc3daefe842b40386bd3e4f3c5a05f5`)
+and `new` to the published file. Verify the hashes. Compare the
+nonoverlapping `PT_LOAD` file ranges and the three section sizes with
+`llvm-readelf -lSW`. Count overlapping symbol ranges only once.
+
+```sh
+for file in "$old" "$new"; do
+    sha256sum "$file"
+    wc -c "$file"
+    llvm-readelf -lSW "$file" | rg ' LOAD | (\.text|\.strtab|\.symtab) '
+    llvm-nm --defined-only --numeric-sort --print-size --radix=d --demangle "$file" >"$TMPDIR/text.nm" || exit 1
+    awk '$3 ~ /^[TtWw]$/ && $2+0 > 0 && /turso(_[[:alnum:]_]+)?::/ {
+        start = $1+0
+        stop = start+$2
+        if (start < end) start = end
+        if (stop > start) { bytes += stop-start; end = stop }
+    } END { print bytes+0 }' "$TMPDIR/text.nm"
+done
+```
+
 ## Crabc browser link trace inventory
 
 The native browser's `link.tsv` groups text sections from the native
