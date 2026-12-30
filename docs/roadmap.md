@@ -18,7 +18,8 @@ This is the single plan for this repository: all current and future work, and th
   sit in disposable `.work/` scratch, so versions on no ref are
   recoverable only while that directory survives; see its
   `MANIFEST.txt` for restore steps.
-  Resume **A1 and P1 at persistent cookies**. Work only on Threadripper.
+  **A1/P1 persistent cookies done 2026-12-30** (steps 1-3
+  below). Work only on Threadripper.
   Run builds and qualification inside `agent-admit` and `cpu-slot`.
   The last paired baseline is [Manganese `2a65c175`](https://github.com/laputa-systems/manganese/commit/2a65c1750e127b0c49139a3545e631fb6fb35fee)
   with [Vanadium `3d90456e`](https://github.com/laputa-systems/vanadium/commit/3d90456efb029a6797590586ec12d0733c253003).
@@ -26,42 +27,40 @@ This is the single plan for this repository: all current and future work, and th
   variants and the installed extension checks. Keep the 19/23 managed
   SDK result and the wider web canary discrepancies open.
 
-  1. Start with [HTTP attachments](https://github.com/laputa-systems/manganese/commit/ce20f0e8d92922b50e21b132bd4af0b7439fc831)
-     on `native/engine-http-download` and
-     [Reactor `openat2`](https://github.com/joshuarli/bctl/commit/73ef2ad8d80e14476d9b4e45975e6f8c2f598758)
-     on `native/reactor-openat2`. Both branches are separate from
-     the pinned packages. The browser branch passed its focused
-     download checks with Crabc and musl, headless and on Tinyland.
-     Its full product replay and second build remain open.
-     For the VM candidate, combine the kernel branch with bctl's
-     integration branch in a worktree. Build the committed kernel
-     and matching modules. Set the candidate browser digest only in
-     that worktree and [build the image](https://github.com/joshuarli/bctl/blob/a7e66058270b903332f0043598937ea676a515a5/docs/nanos-appliance.md#opt-in-manganese-image-on-x86-64-linux).
-     Use [bctl's profile proof](https://github.com/joshuarli/bctl/blob/a7e66058270b903332f0043598937ea676a515a5/tests/qualification/README.md)
-     on `integrate/manganese-native`. Run `attach` and `modes` first
-     against Hydrogen and then with `--manganese`. Use a short home
-     under `$HOME/.s`, an isolated loopback namespace and a local
-     resolver for `*.localhost`. The pinned image stops at the HTTP
-     download. An earlier development build with the new kernel
-     delivered the exact file and retained local storage after restart.
-     `document.cookie` stayed empty as expected. The server did
-     not receive the HttpOnly cookie on `/check`. Hydrogen passed
-     all three boots.
-  2. [Session](../crates/manganese/src/network/session.rs) always
-     opens an in-memory jar. Wire durable cookies to the exclusive
-     [profile](../crates/manganese/src/storage.rs) for explicit
-     `--user-data-dir`. Keep ephemeral sessions separate. Reuse
-     canonical cookie rules across HTTP, script and debugger writes.
-     The existing [staged jar](../crates/cookies/src/staged.rs) and
-     [canonical row](../crates/debugger-cookies/src/row.rs) are
-     starting points. Check partitions, expiry, deletion, session
-     cookies, failed commits and interrupted restarts. Preserve the
-     exact file and cookie assertions in bctl.
-  3. Before moving either package pin, replay the paired release,
+  1. **VM candidate qualified 2026-12-30.** [HTTP attachments](https://github.com/laputa-systems/manganese/commit/ce20f0e8d92922b50e21b132bd4af0b7439fc831)
+     plus persistent cookies ([6962db14](https://github.com/laputa-systems/manganese/commit/6962db14),
+     recorder patches refreshed in [7bd951ff](https://github.com/laputa-systems/manganese/commit/7bd951ff))
+     on `native/engine-http-download`, and Reactor `openat2`
+     cherry-picked onto bctl `integrate/manganese-native`
+     ([809fb212e](https://github.com/joshuarli/bctl/commit/809fb212e121ce8d8f0b04342aea48d0b6c30096)).
+     Candidate Crabc browser `b61a784d` (published
+     `release-68c0a7d5` archive pinned for candidate builds) built
+     twice with identical digest. [bctl's profile proof](https://github.com/joshuarli/bctl/blob/a7e66058270b903332f0043598937ea676a515a5/tests/qualification/README.md)
+     passed on the candidate kernel and image: `attach` and
+     `modes` against Hydrogen, then with `--manganese` — exact
+     download bytes, HttpOnly cookie and local storage across
+     headed, headless and headed boots. Display startup is flaky
+     (connection reset on some boots, both images); retries pass.
+     The candidate digest was set only in the candidate worktree;
+     Hydrogen remains the default.
+  2. **Persistent cookies wired** ([6962db14](https://github.com/laputa-systems/manganese/commit/6962db14)):
+     a durable staged jar under the exclusive profile for explicit
+     `--user-data-dir`, ephemeral sessions otherwise, with
+     canonical rules shared across HTTP, script and debugger
+     writes. Partitions, expiry, deletion, session-cookie
+     discard, failed-commit recovery and restarts are covered by
+     unit and integration tests and the bctl `modes` proof above;
+     the exact file and cookie assertions hold. Non-UTF-8 profile
+     paths fall back to ephemeral cookies with a startup warning
+     (the vendored SQLite stack is UTF-8-bound; the owned sqlite
+     crate now fails such opens cleanly instead of panicking).
+  3. Before moving either package pin, the paired replay,
      [desktop and headless checks](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-     and three VM generations with the same Crabc executable.
-     Recheck relay policy, teardown and rollback with distinct
-     disks. Leave Hydrogen the default. Arm64, deployment and
+     (pool, 99 journeys and sample contracts on musl and Crabc)
+     and three VM generations above are done with the same Crabc
+     executable. Remaining: recheck relay policy, teardown and
+     rollback with distinct disks, then let the coordinator move
+     the pins. Leave Hydrogen the default. Arm64, deployment and
      signed-in testing remain open. Return to the
      [native sequence](#sequence-1) for the remaining gates through B1.
 
