@@ -121,9 +121,28 @@ This is the single plan for this repository: all current and future work, and th
   unread configuration from a partial reply. Verify `SHA256SUMS` in
   `~/.local/share/manganese/mng8-6dca7b73` and `mng8-readiness` there.
 
+  **SDK reconnect and profile continuity.** In `mng8-readiness`, each
+  backend passed ten attachments. After the SDK requested termination,
+  a second connection to the same endpoint evaluated `6*7` and the
+  session still reported ready. Check for exactly one supervisor log
+  with one `runner enter_vm` and one `supervisor console_guest_ready`
+  per attachment. The separate `modes` proof requires three generations
+  per round, headed → headless → headed. All 60 generations refused a
+  live mode change, returned the stored value and sent the cookie while
+  hiding it from script. Each first generation saved the exact headed
+  download to the host. Check the ordered `roundtrips` in each
+  `result.log` against the three supervisor logs.
+
   **Current consumer results.** The [managed suite](../oracle/harness/engine-page/README.md#managed-sdk-tests)
-  at Shadowdriver `5ff073fa` reproduced 19/23 and passed four separate
-  Linux controls on the published Crabc artifact. The unchanged
+  advanced from 19/23 at Shadowdriver `5ff073fa` to 20/23 at `8b83347f`
+  on published Crabc. Managed reconnect passed 4/4 on Crabc and Hydrogen.
+  Both passed four separate Linux controls and the same 13/15 capture
+  cases. Explicit pool shutdown and an absent Grab hook account for the
+  two capture failures. Crabc retained the root session in all twelve
+  cross-site renders, so the SDK's detach assertion still failed.
+  Verify `SHA256SUMS` in `~/.local/share/manganese/sdk-8b83347f`.
+
+  The unchanged
   extensions `a5b5f69e` distribution failed before DevTools readiness.
   The older fixture also rejected its manifest digest. Preserve both
   failures. The tabular-data canary scored 157/163 in each profile.
