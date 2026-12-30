@@ -46,7 +46,7 @@ case $mode in
             test -x "$MANGANESE" || { echo 'build make native first' >&2; exit 1; }
         fi ;;
 esac
-revision=401a3c99ed3f828f687366df5b3cbdb05b6f4ae2
+revision=5ff073fa129a0fa27729bc8f694cf089ac72459a
 if [ "$mode" = suite ]; then
     mkdir -p "$CARGO_TARGET_DIR"
     stage=$(mktemp -d "$CARGO_TARGET_DIR/suite.XXXXXXXX")
@@ -73,17 +73,20 @@ trap 'interrupt INT' INT
 trap 'interrupt TERM' TERM
 if [ "$mode" = build ] || [ "$mode" = release ] || [ "$mode" = suite ]; then
     source=${SHADOWDRIVER_SOURCE:?set SHADOWDRIVER_SOURCE to the Shadowdriver Git checkout}
-    CARGO_NET_OFFLINE=true sh "$probe/rust-source.sh" "$source" "$revision" "$stage/source" \
-        abb8b74bc54513a12a8a0d70ca30dbdeb121c43cc11d62cff1d3e6626eee73b0 tests
+    # Cargo resolves every workspace member even when only the Rust SDK builds.
+    git -C "$source" archive --output="$stage/source.tar" "$revision"
+    mkdir "$stage/source"
+    tar -xf "$stage/source.tar" -C "$stage/source"
+    rm "$stage/source.tar"
+    (cd "$stage/source" && printf '%s  Cargo.lock\n' d67f732141fc17d82be58d51cfa22ec14d07a49b42c03d24359502564ceed88f | sha256sum -c - >&2)
     if [ "$mode" = suite ]; then
         # The tests embed CARGO_MANIFEST_DIR in their fixture and cache paths.
         export CARGO_TARGET_DIR="$stage/target"
         patch -s --batch --forward -F0 "$stage/source/src/chromium.rs" <"$probe/managed.patch"
         tests="$stage/source/tests"
-        grab=31e59198392509062b42a9a7efaf37a7398b8cd9
         mkdir -p "$tests/grab/mirror_policy"
         for file in mirror_policy.rs mirror_policy/offline_reveal.js; do
-            git -C "$source" cat-file blob "$grab:grab/src/$file" >"$tests/grab/$file"
+            cp "$stage/source/grab/src/$file" "$tests/grab/$file"
         done
         cp "$probe/consumer.rs" "$tests/consumer.rs"
         set -- --test chromium_tabs --test crawler_tabs --test chromium_persistence --test shd56_detach --test capture_contract --test consumer
@@ -97,7 +100,7 @@ if [ "$mode" = build ] || [ "$mode" = release ] || [ "$mode" = suite ]; then
     fi
     cd "$stage/source"
     export TMPDIR="$stage"
-    setsid cargo test --offline --locked "$@" --no-run --message-format=json-render-diagnostics >"$stage/build.jsonl" &
+    setsid cargo test --offline --locked -p shadowdriver "$@" --no-run --message-format=json-render-diagnostics >"$stage/build.jsonl" &
     builder=$!
     wait "$builder"
     builder=
