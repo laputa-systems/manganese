@@ -1491,7 +1491,10 @@ def live_assets(client: capture.Cdp) -> None:
     css = b'#asset { color: rgb(13, 42, 71) }'
     script = b'window.executions++; document.querySelector("#asset").textContent = "ready"'
     assets = {
-        '/assets': ('text/html', b'<!doctype html><p id=asset>loading</p>'),
+        '/assets': ('text/html', b'<!doctype html><link rel=stylesheet href="/first.css?v=a%2Fb&amp;v=x+y">'
+                    b'<p id=asset>loading</p><script src="/first.js?build"></script>'),
+        '/first.css?v=a%2Fb&v=x+y': ('text/css', b'#asset { width: 73px }'),
+        '/first.js?build': ('text/javascript', b'window.firstWidth = document.getElementById("asset").offsetWidth'),
         '/late.css?v=2': ('text/css', css),
         '/late.js': ('application/javascript', script),
         '/wrong.css': ('text/plain', b'#asset { color: red }'),
@@ -1503,6 +1506,8 @@ def live_assets(client: capture.Cdp) -> None:
     with application('', assets=assets, redirects=redirects) as (url, requests, _, _), \
             capture.visit(client, url.removesuffix('/menu') + '/assets') as page:
         root = url.removesuffix('/menu')
+        if text(client, page, 'String(window.firstWidth)') != '73':
+            raise ValueError('parser script did not observe the versioned stylesheet')
         client.send('Network.enable', session=page)
         response = client.send('Runtime.evaluate', {'expression': """
             window.executions = 0;

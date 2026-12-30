@@ -2323,6 +2323,41 @@ The text must fit in a single 4,096-byte pipe write. Only tab, CR
 and LF may appear as control characters. The browser owns the
 selection and the script receives no Wayland object.
 
+### Browsing a signed-out Hacker News thread
+
+[Replay](hacker_news.py) the six recorded response bodies from
+`https://news.ycombinator.com/item?id=8863` on loopback. The Threadripper
+copy is in `~/.local/share/manganese/signed-out/hn-8863`. The script
+pins each response by digest, including the query-bearing script and
+stylesheet. A new live page may differ. Keep the original HTML and
+resource URLs intact. No extension or live account is involved.
+
+Use the short Chromium profile path from
+[the worker control](#worker-requests-and-service-registrations) for
+Hydrogen r2. Use checkout scratch for the native run.
+
+```sh
+recording="$HOME/.local/share/manganese/signed-out/hn-8863"
+replay=oracle/harness/engine-page/hacker_news.py
+agent-admit --memory-max 1450M --wait 10m -- cpu-slot run --cpus 1 -- \
+    unshare -Urn python3 -B "$replay" "$recording" --hydrogen "$HYDROGEN"
+cpu-slot run --cpus 2 --timeout 750s -- agent-admit --memory-max 384M \
+    --pids-max 128 --wait 10m -- unshare -Urn python3 -B "$replay" "$recording" --browser "$BROWSER"
+```
+
+Require the login link and all 71 comment rows. Click the first
+thread toggle twice. Both replies must disappear and return while
+the next thread stays visible. Hydrogen r2 passed. At `4efaac42`
+both native builds left the thread expanded and requested neither
+the stylesheet nor the script. Vanadium `1a8b35f` preserves the query
+on both requests. Manganese `f86f53d9` checks the path-only reply
+against the path from the original request while retaining its serial
+and request ID. Crabc and musl passed the toggle and all 99 journeys.
+Verify the replay receipts with `sha256sum -cs SHA256SUMS` in
+`~/.local/share/manganese/mng11-f86f53d9`. This covers the recorded
+interaction only. Keep the installed extension and desktop checks
+separate.
+
 ### Saving a Hacker News thread
 
 Run [downloads.py](downloads.py) with `--thread "$suite"` and the

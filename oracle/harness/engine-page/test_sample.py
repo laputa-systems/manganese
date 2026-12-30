@@ -3,6 +3,8 @@ import hashlib
 import io
 import json
 import os
+import pty
+import shlex
 import signal
 import subprocess
 import sys
@@ -436,8 +438,28 @@ class SampleTests(unittest.TestCase):
                     if process.poll() is None:
                         process.kill()
 
+    def test_hacker_news_recording_must_match_before_launch(self) -> None:
+        import hacker_news
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                hacker_news.recording(directory)
+            (directory / 'hn.html').write_bytes(b'<title>wrong thread</title>')
+            with self.assertRaisesRegex(ValueError, 'hn.html'):
+                hacker_news.recording(directory)
+
+    def test_hacker_news_terminal_version(self) -> None:
+        master, slave = pty.openpty()
+        try:
+            subprocess.run([sys.executable, '-B', 'hacker_news.py', '-v'], cwd=HERE, stdout=slave,
+                           check=True, timeout=10)
+            self.assertIn(capture.FOOTER, os.read(master, 8192).decode().replace('\r\n', '\n'))
+        finally:
+            os.close(slave)
+            os.close(master)
+
     def test_help_version_and_usage(self):
-        for script in ('sample.py', 'pool.py', 'closure.py', 'journey.py'):
+        for script in ('sample.py', 'pool.py', 'closure.py', 'journey.py', 'hacker_news.py'):
             def cli(*args):
                 return subprocess.run([sys.executable, '-B', script, *args], cwd=HERE, capture_output=True,
                                       text=True, timeout=10)
@@ -455,7 +477,14 @@ class SampleTests(unittest.TestCase):
             required = ['--engine', '.', '--browser', '.'] if script == 'sample.py' else ['.']
             if script == 'journey.py':
                 required = ['--browser', '.']
+            if script == 'hacker_news.py':
+                example = shlex.split(next(line for line in usage.stdout.splitlines() if line.startswith('  unshare ')))
+                self.assertEqual(example[:5], ['unshare', '-Urn', 'python3', '-B', 'oracle/harness/engine-page/hacker_news.py'])
+                required = example[5:]
+                self.assertEqual(required, ['$HOME/.local/share/manganese/signed-out/hn-8863', '--browser', '$BROWSER'])
             cases = [([*required, '--bad'], '--bad')]
+            if script == 'hacker_news.py':
+                cases.append(([*required, '--hydrogen', './chromium'], '--hydrogen'))
             if script == 'sample.py':
                 cases += [([*required, '--area', 'dom/a', '--area', 'dom/a'], '--area'),
                           ([*required, '--contracts', '--contracts'], '--contracts'),

@@ -229,8 +229,10 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
         let ToPage::Fetched { path, .. } = reply else { return None; };
         #[cfg(feature = "embedded")]
         let reference = match destination {
-            Destination::ChildDocument => reference.split_once('?').map_or(reference, |(path, _)| path),
-            _ => reference,
+            // Fetched carries a path only. The request serial identifies the complete reference.
+            Destination::ChildDocument | Destination::Style | Destination::ClassicScript =>
+                reference.split_once('?').map_or(reference, |(path, _)| path),
+            Destination::Image => reference,
         };
         if path != reference { return None; }
         // SAFETY: the loader supplies a non-null synchronous copy function and its exclusive slot.
