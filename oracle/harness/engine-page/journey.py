@@ -7274,7 +7274,13 @@ def extension_install(browser: Native | capture.Cdp) -> None:
             opaque = profile / os.fsdecode(b'private-\xff')
             opaque.mkdir(mode=0o700)
             shutil.copytree(root, opaque / 'extension')
-            with connected(browser, opaque) as client:
+            binary = browser.binary if isinstance(browser, Window) else browser
+            rejected = subprocess.run([binary, '--headless', '--remote-debugging-port=0', f'--user-data-dir={opaque}'],
+                                      capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+            if (rejected.returncode != 1 or b'non-UTF-8' not in rejected.stderr
+                    or b'DevTools listening' in rejected.stderr or set(opaque.iterdir()) != {opaque / 'extension'}):
+                raise ValueError(f'expected rejection before profile startup: {rejected.returncode}, {rejected.stderr[:200]!r}')
+            with connected(browser, profile) as client:
                 check_extensions(client, {})
                 try:
                     client.send('Extensions.loadUnpacked', {'path': str(profile / 'private-\ufffd' / 'extension')})
@@ -7282,6 +7288,7 @@ def extension_install(browser: Native | capture.Cdp) -> None:
                     pass
                 else:
                     raise ValueError('a lossy profile path activated a staged package')
+                check_extensions(client, {})
         session = connected(browser, profile) if isinstance(browser, Native) else nullcontext(browser)
         with session as client, capture.visit(client, url) as page:
             check_extensions(client, {})
