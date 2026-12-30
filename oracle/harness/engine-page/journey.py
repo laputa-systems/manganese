@@ -7197,6 +7197,15 @@ def extension_storage(browser: Native | capture.Cdp) -> None:
                     return [selected.language, Object.hasOwn(selected, 'missing'), selected.failure === null,
                             Object.hasOwn(selected, '__proto__'), selected.__proto__];
                 })()""", [{'tag': 'zh-CN', 'labels': ['茶', False, None]}, False, True, True, 42])
+                check(page, """(async () => {
+                    const local = chrome.storage.local;
+                    await local.set({retainedNull: null});
+                    await local.remove('failure');
+                    await local.remove('missing');
+                    const data = await local.get(['language', 'failure', 'retainedNull', '__proto__']);
+                    return [data.language.tag, Object.hasOwn(data, 'failure'),
+                            Object.hasOwn(data, 'retainedNull'), data.retainedNull, data.__proto__];
+                })()""", ['zh-CN', False, True, None, 42])
                 client.send('HeapProfiler.collectGarbage', session=page)
                 check(page, "chrome.storage.local.get('language').then(x => x.language.tag)", 'zh-CN')
             with capture.visit(client, second) as page:
@@ -7206,6 +7215,7 @@ def extension_storage(browser: Native | capture.Cdp) -> None:
                     raise ValueError('storage exposed without permission')
             with capture.visit(client, first) as page:
                 check(page, 'globalThis.saved', [{'tag': 'zh-CN', 'labels': ['茶', False, None]}, 7])
+                check(page, "chrome.storage.local.get(['failure','retainedNull']).then(x => [Object.hasOwn(x,'failure'), Object.hasOwn(x,'retainedNull'), x.retainedNull])", [False, True, None])
                 check(page, """(async () => {
                     const cycle = {};
                     cycle.self = cycle;
