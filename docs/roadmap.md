@@ -4,22 +4,40 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Handoff, 2026-12-29.** Paused at the owner's request.
-  **Dirty lanes reclaimed 2026-12-29.** All forty dirty lanes under
-  `.work/wt/` were exported to patch archives at
-  `.work/tmp/reclaim-2026-12-29/patches/<lane>/` (staged and unstaged
-  binary diffs, untracked copies, status and HEAD metadata) and
-  verified by reconstructing each lane's index in a scratch index
-  (40/40 matched the worktree) before removal. `engine-repeat`'s
-  three staged blobs match `main` byte-for-byte; its patch is
-  archived anyway. The forty worktrees were retired, reclaiming
-  about 21 GiB (`.work/wt` 34.0G to 13.3G); every `native/*` branch
-  remains. The seven clean lanes stay checked out. The archives
-  sit in disposable `.work/` scratch, so versions on no ref are
-  recoverable only while that directory survives; see its
-  `MANIFEST.txt` for restore steps.
-  **A1/P1 persistent cookies done 2026-12-30** (steps 1-3
-  below). Work only on Threadripper.
+- **Native closure resumed 2026-12-30.** Use the fleet `todo` from
+  usr `ebdeed509a97552264487afc0cd2e502b67e9253` or a compatible
+  successor. Run `todo check`, `todo ready` and `todo show MNG-3`
+  from the checkout. The [typed tickets](../work/tickets/) define
+  prerequisites and acceptance. The coordinator assigns exclusive
+  branches from ready packets, with P0 first and numeric ID as a
+  tie-breaker. Packets do not grant a claim. Preserve the admitted
+  case IDs in every profile. Missing, incorrect, unsupported, timed
+  out, crashed and unexecuted cases remain open. After two attempts
+  without progress, diagnose the cause before a third. Park a third
+  failure with its reproducer and unblock condition. Require independent
+  review before acceptance. Defer performance work until the entire
+  native functional surface passes. Keep Hydrogen and desktop defaults
+  unchanged through the separate promotion gates.
+
+  **Recovery.** Threadripper holds the independent recovery store in
+  `~/.local/share/manganese/reclaim-2026-12-29/`. From that directory,
+  run `sha256sum -c SHA256SUMS` and
+  `git --git-dir=recovery.git fsck --full`. The original archive
+  `lanes.tar.gz` has SHA-256
+  `9b2ef6e56a8ec049d0664bf6c47668d449bdf99b1ea278db3b77b5ddbcbdf945`.
+  It preserves staged and unstaged patches and untracked contents.
+  The separate Git store contains all 40 bases and reconstructed trees.
+  Use `git --git-dir=recovery.git diff refs/bases/engine-intl refs/trees/engine-intl`
+  to inspect a lane and `git --git-dir=recovery.git archive refs/trees/engine-intl`
+  to export its complete tree. The snapshot audit remains open in MNG-5.
+
+  **Candidate on hold.** The following results describe the original
+  candidate. MNG-2 through MNG-4 block integration. In particular,
+  unsupported explicit profiles must fail before readiness, all cookie
+  changes and evictions for one command must commit together and
+  attachment publication errors must reach the caller. MNG-6 requires
+  fresh qualification. MNG-7 requires identical published bytes in
+  both opt-in packages. Work only on Threadripper.
   Run builds and qualification inside `agent-admit` and `cpu-slot`.
   The last paired baseline is [Manganese `2a65c175`](https://github.com/laputa-systems/manganese/commit/2a65c1750e127b0c49139a3545e631fb6fb35fee)
   with [Vanadium `3d90456e`](https://github.com/laputa-systems/vanadium/commit/3d90456efb029a6797590586ec12d0733c253003).
@@ -68,7 +86,8 @@ This is the single plan for this repository: all current and future work, and th
      after Manganese boots, with the default still on Hydrogen.
      The guest placement test passes as the sole process in a
      fresh admission leaf (28 guest unit tests pass). Remaining:
-     let the coordinator move the pins. Leave Hydrogen the default. Arm64, deployment and
+     correct and requalify the candidate before moving either pin.
+     Leave Hydrogen the default. Arm64, deployment and
      signed-in testing remain open. Return to the
      [native sequence](#sequence-1) for the remaining gates through B1.
 
