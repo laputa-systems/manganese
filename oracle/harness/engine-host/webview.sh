@@ -3,15 +3,19 @@ set -eu
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot}"
 : "${TMPDIR:?checkout scratch required}"
 : "${LADYBIRD_ROOT:?set LADYBIRD_ROOT to a --no-js-jit build}"
-test "$(hostname)" = threadripper
-here=$(dirname "$(realpath "$0")")
+host=$(hostname)
+test "$host" = threadripper
+script=$(realpath "$0")
+here=$(dirname "$script")
 pin=$(cat "$here/../wpt/ladybird.rev")
 cd "$here/../../.."
 . oracle/harness/wpt/linux/jobs.sh
 cd -P "$LADYBIRD_ROOT"
 lock_donor "$PWD"
-test "$(git rev-parse HEAD)" = "$pin"
-test "$(cat Build/release/COMMIT)" = "$pin"
+commit=$(git rev-parse HEAD)
+test "$commit" = "$pin"
+built_commit=$(cat Build/release/COMMIT)
+test "$built_commit" = "$pin"
 changes=$(git status --porcelain)
 test -z "$changes"
 rg -qx 'ENABLE_JS_JIT:BOOL=OFF' Build/release/CMakeCache.txt

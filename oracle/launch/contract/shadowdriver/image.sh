@@ -5,7 +5,8 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH='' cd -- "$here/../../../.." && pwd)
 cd "$root"
 . oracle/harness/wpt/linux/jobs.sh
-test "$(hostname)" = threadripper || { echo 'Run on Threadripper' >&2; exit 1; }
+host=$(hostname)
+test "$host" = threadripper || { echo 'Run on Threadripper' >&2; exit 1; }
 export CARGO_BUILD_JOBS="${CPU_SLOT_COUNT:?run inside agent-admit and cpu-slot}"
 export RUSTC_WRAPPER=kache
 export CARGO_TARGET_DIR="$root/.work/tmp/shadowdriver-appliance"

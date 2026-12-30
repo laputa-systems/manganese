@@ -3,7 +3,8 @@ set -eu
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot}"
 : "${TMPDIR:?set TMPDIR to the checkout scratch directory}"
 : "${LADYBIRD_ROOT:?set LADYBIRD_ROOT to a --no-js-jit build}"
-test "$(hostname)" = threadripper
+host=$(hostname)
+test "$host" = threadripper
 script=$(realpath "$0")
 here=$(dirname "$script")
 pin=$(cat "$here/../wpt/ladybird.rev")
@@ -12,8 +13,10 @@ cd "$here/../../.."
 cd -P "$LADYBIRD_ROOT"
 lock_donor "$PWD"
 build=$PWD/Build/release
-test "$(git rev-parse HEAD)" = "$pin"
-test "$(cat "$build/COMMIT")" = "$pin"
+commit=$(git rev-parse HEAD)
+test "$commit" = "$pin"
+built_commit=$(cat "$build/COMMIT")
+test "$built_commit" = "$pin"
 changes=$(git status --porcelain)
 test -z "$changes"
 rg -qx 'ENABLE_JS_JIT:BOOL=OFF' "$build/CMakeCache.txt"
@@ -29,13 +32,15 @@ ninja "$driver/main.cpp.o" "$driver/BiDiSession.cpp.o" "$driver/BrowserConnectio
     "$driver/Client.cpp.o" "$driver/Session.cpp.o" "$driver/WebSocket.cpp.o" \
     "$socket/ConnectionInfo.cpp.o" "$socket/Impl/AcceptedSocket.cpp.o" \
     "$socket/Impl/WebSocketImpl.cpp.o" "$socket/WebSocket.cpp.o" >"$out/jobs"
-test "$(wc -l <"$out/jobs")" -eq 10
+jobs_lines=$(wc -l <"$out/jobs")
+test "$jobs_lines" -eq 10
 lib=lib/liblagom-websocket.so.0.1.0
 ninja "$lib" >"$out/socket"
 awk 'sub(/ lib\/liblagom-dns[.]so[.]0[.]1[.]0 /, " -Wl,-z,defs ") { print; count++ }
     END { if (NR != 1 || count != 1) exit 1 }' "$out/socket" >"$out/link-socket"
 ninja bin/ladybird-driver >"$out/link-driver"
-test "$(wc -l <"$out/link-driver")" -eq 1
+link_lines=$(wc -l <"$out/link-driver")
+test "$link_lines" -eq 1
 for file in "$build"/lib/*; do
     case "${file##*/}" in liblagom-websocket.so*) continue ;; esac
     ln -s "$file" "$out/lib/"

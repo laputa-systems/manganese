@@ -18,7 +18,9 @@ esac
 
 : "${CPU_SLOT_COUNT:?run under agent-admit and cpu-slot}"
 : "${LADYBIRD_ROOT:?build the system allocator pin first}"
-test "$(uname -n)" = threadripper && test "${TMPDIR:-}" = "$(pwd -P)/.work/tmp" || {
+host=$(uname -n)
+scratch=$(pwd -P)
+test "$host" = threadripper && test "${TMPDIR:-}" = "$scratch/.work/tmp" || {
     echo 'requires Threadripper and TMPDIR set to checkout scratch' >&2
     exit 2
 }

@@ -6,7 +6,8 @@ if [ "$#" != 6 ]; then
     exit 2
 fi
 : "${TMPDIR:?set TMPDIR to checkout scratch}"
-test "$(uname -n)" = threadripper || { echo 'product.sh requires Threadripper' >&2; exit 1; }
+host=$(uname -n)
+test "$host" = threadripper || { echo 'product.sh requires Threadripper' >&2; exit 1; }
 p=$(dirname "$0")
 browser=$(realpath "$1")
 tools=$(realpath "$2")
@@ -58,5 +59,6 @@ trial right_click --suite "$suite" --full --organizer --chats
 trial transcript --suite "$suite"
 extensions
 files
-test "$(sha256sum "$browser")" = "$identity" || { echo 'browser changed during qualification' >&2; exit 1; }
+browser_sha=$(sha256sum "$browser")
+test "$browser_sha" = "$identity" || { echo 'browser changed during qualification' >&2; exit 1; }
 printf 'Passed both modes with %s\n' "$identity"
