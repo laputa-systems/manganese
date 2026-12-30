@@ -146,9 +146,12 @@ impl Batch {
 }
 
 fn transfer(events: &EventPublisher, frame: &str, offer: Offer, policy: DownloadBehavior, conflict: Conflict) -> io::Result<Option<String>> {
+    transfer_in(events, frame, offer, policy, conflict, Path::new(DOWNLOAD_DIRECTORY), Arc::new(DownloadCancellation::default()))
+}
+
+fn transfer_in(events: &EventPublisher, frame: &str, offer: Offer, policy: DownloadBehavior, conflict: Conflict, directory: &Path, cancellation: Arc<DownloadCancellation>) -> io::Result<Option<String>> {
     if policy == DownloadBehavior::Default { return Ok(None); }
     let guid = RandomIds.browser_id();
-    let cancellation = Arc::new(DownloadCancellation::default());
     events.start_download(&guid, cancellation.clone());
     events.publish_download(&format!(
         r#"{{"method":"Browser.downloadWillBegin","params":{{"frameId":{},"guid":"{guid}","url":{},"suggestedFilename":{}}}}}"#,
@@ -162,16 +165,22 @@ fn transfer(events: &EventPublisher, frame: &str, offer: Offer, policy: Download
     let progress = |state: &str, received: usize, path: &str| events.publish_download(&format!(
         r#"{{"method":"Browser.downloadProgress","params":{{"guid":"{guid}","totalBytes":{total},"receivedBytes":{received},"state":"{state}"{path}}}}}"#));
     progress("inProgress", 0, "");
-    let saved = destination.and_then(|name|
-        publish(Path::new(DOWNLOAD_DIRECTORY), &guid, name, &offer.contents, &cancellation, conflict).ok());
-    if let Some(name) = &saved {
+    let saved = match destination {
+        Some(name) => match publish(directory, &guid, name, &offer.contents, &cancellation, conflict) {
+            Ok(name) => Ok(Some(name)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && cancellation.is_canceled() => Ok(None),
+            Err(error) => Err(error),
+        },
+        None => Ok(None),
+    };
+    if let Ok(Some(name)) = &saved {
         let path = quoted(&format!("{DOWNLOAD_DIRECTORY}/{name}"));
         progress("completed", total, &format!(r#","filePath":{path}"#));
     } else {
         progress("canceled", 0, "");
     }
     events.end_download(&guid);
-    Ok(saved)
+    saved
 }
 
 fn quoted(text: &str) -> String {
@@ -226,6 +235,34 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn publication_failure_is_distinct_from_denial_and_cancellation() {
+        let endpoint = devtools_endpoint::endpoint::Endpoint::start(
+            "127.0.0.1:0".parse().unwrap(), devtools_endpoint::launch::config(),
+            devtools_endpoint::launch::random_registry(),
+        ).unwrap();
+        let events = endpoint.event_publisher();
+        let root = std::env::temp_dir().join(format!("download-transfer-{}", RandomIds.browser_id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("occupied")).unwrap();
+        let offer = || Offer { address: "https://example.test/file".into(), filename: "occupied".into(), contents: b"data".to_vec() };
+        let send = |policy, cancellation| transfer_in(&events, "frame", offer(), policy, Conflict::Replace, &root, cancellation);
+        let failed = Arc::new(DownloadCancellation::default());
+        let error = send(DownloadBehavior::Allow, failed.clone()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        assert_eq!(error.raw_os_error(), Some(rustix::io::Errno::ISDIR.raw_os_error()));
+        let denied = Arc::new(DownloadCancellation::default());
+        assert!(send(DownloadBehavior::Deny, denied.clone()).unwrap().is_none());
+        let canceled = Arc::new(DownloadCancellation::default());
+        canceled.cancel();
+        assert!(send(DownloadBehavior::Allow, canceled).unwrap().is_none());
+        events.cancel_downloads_for_shutdown();
+        assert!(!failed.is_canceled());
+        assert!(!denied.is_canceled());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn http_attachment_is_one_validated_file_name() {
