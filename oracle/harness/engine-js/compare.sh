@@ -2,7 +2,8 @@
 set -eu
 export LC_ALL=C
 : "${CPU_SLOT_COUNT:?run under agent-admit and cpu-slot}"
-test "$(hostname)" = threadripper
+host=$(hostname)
+test "$host" = threadripper
 profile=original
 if [ "${1:-}" = --text-modules ]; then
     shift
@@ -45,5 +46,6 @@ if [ -s "$work/lost.ids" ]; then
     exit 1
 fi
 comm -23 "$work/control.sorted" "$work/donor.sorted" > "$work/gained.ids"
-printf 'No control passes lost. Gained %s passes.\n' "$(wc -l < "$work/gained.ids")"
+gained=$(wc -l < "$work/gained.ids")
+printf 'No control passes lost. Gained %s passes.\n' "$gained"
 cat "$work/donor.sorted"

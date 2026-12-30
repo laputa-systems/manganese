@@ -6,7 +6,8 @@ if [ "$#" != 6 ]; then
     exit 2
 fi
 : "${TMPDIR:?set TMPDIR to checkout scratch}"
-test "$(uname -n)" = threadripper || { echo 'product.sh requires Threadripper' >&2; exit 1; }
+host=$(uname -n)
+test "$host" = threadripper || { echo 'product.sh requires Threadripper' >&2; exit 1; }
 p=$(dirname "$0")
 browser=$(realpath "$1")
 tools=$(realpath "$2")
