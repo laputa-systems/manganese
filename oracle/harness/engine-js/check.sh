@@ -88,6 +88,7 @@ if [ "$#" -eq 1 ]; then
     test "$1" = --static-page || exit 2
     expect 1 '' 'vsh: uncaught runtime TypeError:' --script=bounds.js
     expect 0 '' '' --script="$harness/view-extents.js"
+    expect 0 '' '' --script="$harness/relative-parts.js"
     printf '%s' 'globalThis.executed = (globalThis.executed || 0) + 1; export default 17;' >dual.js
     printf '%s' '{"answer":"π"}' >dual.json
     printf '%s' 'throw new Error("must stay text");' >raw.js
