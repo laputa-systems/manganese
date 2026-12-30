@@ -40,9 +40,18 @@ This is the single plan for this repository: all current and future work, and th
   the frozen ledger. Hydrogen r2 passes both probes. Keep the current
   extension sender, event and capacity checks and asynchronous download
   assertions. The older hooks and synchronous fixtures predate these
-  contracts. Do not apply the archived Wasm pool changes. They require
+  contracts. Independent review accepted the snapshot audit (MNG-5).
+  Verify the diagnostic receipts with `sha256sum -c audit/SHA256SUMS`
+  from the recovery store. Do not apply the archived Wasm pool changes. They require
   a 512 GiB primitive cage in place of 16 GiB. Preserve the trap handler
   and memory cases for separate qualification under the existing limits.
+  For the recovered memory case, apply `audit/intl-wasm-journeys.diff`
+  to `7bd951ff` with the recovered `relative-parts.js`. Use
+  `journey.py --case wasm-memory` with shared limits for Hydrogen
+  and delegated limits for Manganese. An inline icon keeps the fixture
+  free of unrelated favicon traffic. Hydrogen passed page and worker.
+  Both original Manganese builds timed out on the page with a peer
+  reset and no renderer OOM. Neither reached the worker.
 
   **Recovered Intl control.** Run
   `python3 -B oracle/harness/engine-page/page_intl.py --help` for the
