@@ -1749,11 +1749,26 @@ def isolated_world(client: capture.Cdp) -> None:
             raise ValueError('isolated write failed')
         client.send('HeapProfiler.collectGarbage', session=page)
         read = "[globalThis.label??'', document.body.local??-1, document.body.innerText.trim()]"
-        for context, value in ((root, ['page', 0]), (first, ['orders', 7]), (second, ['', -1])):
-            result = evaluate(read, uniqueContextId=context['uniqueId'])
-            if result != [*value, 'Jasmine']:
-                raise ValueError(f'incorrect world or wrapper in {context!r}: {result!r}')
+
+        def check_worlds() -> None:
+            for context, value in ((root, ['page', 0]), (first, ['orders', 7]), (second, ['', -1])):
+                result = evaluate(read, uniqueContextId=context['uniqueId'])
+                if result != [*value, 'Jasmine']:
+                    raise ValueError(f'incorrect world or wrapper in {context!r}: {result!r}')
+
+        check_worlds()
         client.send('Page.enable', session=page)
+        client.events.clear()
+        fragment = url + '#same'
+        reply = client.send('Page.navigate', {'url': fragment}, session=page)
+        if reply.get('frameId') != frame or 'loaderId' in reply or 'errorText' in reply:
+            raise capture.NavigationError(reply)
+        within = client.wait_event('Page.navigatedWithinDocument', session=page, timeout=6)
+        if within.get('frameId') != frame or within.get('url') != fragment:
+            raise ValueError(f'unexpected same-document navigation: {within!r}')
+        if create('orders λ') != first['id'] or create('receipts') != second['id']:
+            raise ValueError('fragment navigation replaced a named world')
+        check_worlds()
         client.events.clear()
         client.send('Page.navigate', {'url': url + '?next'}, session=page)
         client.wait_event('Page.loadEventFired', session=page, timeout=6)
