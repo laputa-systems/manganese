@@ -1,5 +1,6 @@
 """Compare exact page Intl results for seen, holdout and 20,000 seeded cases."""
 
+from collections.abc import Callable
 import hashlib
 import json
 from pathlib import Path
@@ -156,15 +157,19 @@ def observe(client: Cdp, origin: str) -> list[object]:
     client.send('Page.enable', session=page)
     client.send('Page.navigate', {'url': origin + '/first'}, session=page)
     client.wait_event('Page.loadEventFired', page, timeout=10)
+    return observations(lambda expression: client.evaluate(page, expression))
+
+
+def observations(evaluate: Callable[[str], object]) -> list[object]:
     identity = json.loads((PERSONA / 'headless-identity.json').read_text())['result']
-    defaults = client.evaluate(page, 'Intl.DateTimeFormat().resolvedOptions()')
+    defaults = evaluate('Intl.DateTimeFormat().resolvedOptions()')
     if defaults != identity['dateTime']:
         raise ValueError(f'default DateTimeFormat differs from frozen persona: {defaults!r}')
-    inventory = client.evaluate(page, f'({INVENTORY})({json.dumps(SEEN)})')
+    inventory = evaluate(f'({INVENTORY})({json.dumps(SEEN)})')
     frozen = json.loads((PERSONA / 'headless-intl.json').read_text())['result']
     if inventory != frozen:
         raise ValueError(f'Intl inventory differs from frozen persona: {inventory!r}')
-    baseline = client.evaluate(page, """JSON.stringify([
+    baseline = evaluate("""JSON.stringify([
         Intl.DateTimeFormat().resolvedOptions(),Intl.NumberFormat().resolvedOptions(),
         Intl.Collator().resolvedOptions(),new Intl.PluralRules().resolvedOptions(),
         new Date(0).toLocaleString(),(12345.67).toLocaleString(),
@@ -178,7 +183,7 @@ def observe(client: Cdp, origin: str) -> list[object]:
         for offset in range(0, len(cases), 64):
             batch = cases[offset:offset+64]
             expression = f'{json.dumps(batch)}.map({PROBE}).map(x => JSON.stringify(x))'
-            values = client.evaluate(page, expression)
+            values = evaluate(expression)
             if not isinstance(values, list) or len(values) != len(batch):
                 raise ValueError(f'incomplete {split} batch at {offset}')
             for case, value in zip(batch, values, strict=True):

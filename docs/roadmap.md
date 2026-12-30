@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **Native closure resumed 2026-12-30.** Use the fleet `todo` from
   usr `ebdeed509a97552264487afc0cd2e502b67e9253` or a compatible
-  successor. Run `todo check`, `todo ready` and `todo show MNG-3`
+  successor. Run `todo check`, `todo ready` and `todo show MNG-5`
   from the checkout. The [typed tickets](../work/tickets/) define
   prerequisites and acceptance. The coordinator assigns exclusive
   branches from ready packets, with P0 first and numeric ID as a
@@ -37,18 +37,32 @@ This is the single plan for this repository: all current and future work, and th
   header in the recovered copy. The original export remains intact.
   Both interpreter builds failed `relative-parts.js` and reached the
   ten-second bound on `large-arrays.js`. These are diagnostics outside
-  the frozen ledger. Review conflicts and prove the fixes in MNG-5.
+  the frozen ledger. Hydrogen r2 passes both probes. Keep the current
+  extension sender, event and capacity checks and asynchronous download
+  assertions. The older hooks and synchronous fixtures predate these
+  contracts. Do not apply the archived Wasm pool changes. They require
+  a 512 GiB primitive cage in place of 16 GiB. Preserve the trap handler
+  and memory cases for separate qualification under the existing limits.
+
+  **Recovered Intl control.** Run
+  `python3 -B oracle/harness/engine-page/page_intl.py --help` for the
+  two isolated commands. Require Hydrogen r2 to reproduce all 21,850
+  observations before comparing a browser. The original musl control
+  matches 12,650, including 536/786 explicit en-US cases. The original
+  Crabc candidate lost the renderer to OOM twice after holdout. It has
+  no complete score. Keep those failures distinct from the frozen WPT
+  counts. None of the recovered engine patches has passed qualification.
 
   **Integration.** The independently reviewed cookie transaction fix
-  is on `fix/p0-cookie-transactions` at `417543bb`. Integrate it with
-  the candidate on the campaign branch before closing MNG-3. The
+  at `417543bb` merged into `campaign/native-closure` at `749a4f81`.
+  MNG-3 closed there at `320b2ef3`. The
   profile and attachment workers stopped before edits. Their tickets
   reference `MNG-2/worker-access`. Check the current fleet worker
   entitlement before resuming either assignment. The P0 candidate
   cannot pass with either ticket open.
 
   **Candidate on hold.** The following results describe the original
-  candidate. MNG-2 through MNG-4 block integration. In particular,
+  candidate. MNG-2 and MNG-4 still block mainline integration. In particular,
   unsupported explicit profiles must fail before readiness, all cookie
   changes and evictions for one command must commit together and
   attachment publication errors must reach the caller. MNG-6 requires
