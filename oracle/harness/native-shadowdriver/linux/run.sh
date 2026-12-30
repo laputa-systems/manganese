@@ -89,7 +89,11 @@ if [ "$mode" = build ] || [ "$mode" = release ] || [ "$mode" = suite ]; then
             cp "$stage/source/grab/src/$file" "$tests/grab/$file"
         done
         cp "$probe/consumer.rs" "$tests/consumer.rs"
+        # The pinned SDK only exposes worker-session commands inside the crate.
+        cp "$probe/targets.rs" "$stage/source/src/targets.rs"
+        printf '\n#[cfg(test)]\n#[path = "targets.rs"]\nmod targets;\n' >>"$stage/source/src/crawler.rs"
         set -- --test chromium_tabs --test crawler_tabs --test chromium_persistence --test shd56_detach --test capture_contract --test consumer
+        set -- "$@" --lib
     else
         patch -s --batch --forward -F0 "$stage/source/tests/support/http.rs" <"$probe/listener.patch"
         cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"
@@ -107,6 +111,14 @@ if [ "$mode" = build ] || [ "$mode" = release ] || [ "$mode" = suite ]; then
     wait "$builder"
     builder=
     while [ "$#" -gt 0 ]; do
+        if [ "$1" = --lib ]; then
+            test_bin=$(jaq -esr '[.[] | select(.reason == "compiler-artifact" and .target.name == "shadowdriver"
+                and .target.kind == ["lib"] and .profile.test) | .executable | strings] |
+                select(length == 1) | .[0]' "$stage/build.jsonl")
+            cp "$test_bin" "$stage/targets"
+            shift
+            continue
+        fi
         test_bin=$(jaq -esr --arg name "$2" "[.[] | select(.reason == \"compiler-artifact\" and .target.name == \$name and
             .target.kind == [\"test\"]) | .executable | strings] | select(length == 1) | .[0]" "$stage/build.jsonl")
         if [ "$mode" = suite ]; then

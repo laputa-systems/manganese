@@ -1,7 +1,9 @@
 use std::num::NonZeroU64;
 
+use devtools_endpoint::endpoint::EventPublisher;
+use devtools_endpoint::handler::Session;
 use devtools_endpoint::registry::{IdSource, RandomIds};
-use web_protocol::FrameDocument;
+use web_protocol::{FrameDocument, LocalFrame};
 
 use super::{Result, Tab};
 
@@ -13,8 +15,30 @@ pub(in crate::devtools) struct LocalIdentity {
 }
 
 impl Tab {
-    pub(super) fn frame_tree(&mut self) -> Result<String> {
+    pub(in crate::devtools) fn detach_removed_frames(&mut self, events: &EventPublisher, children: &[LocalFrame]) {
+        self.local_frames.retain(|prior| {
+            if children.iter().any(|child| child.key == prior.key) { return true; }
+            events.publish_page(&Session::Page(self.frame.clone()), &format!(
+                r#"{{"method":"Page.frameDetached","params":{{"frameId":"{}","reason":"remove"}}}}"#, prior.frame,
+            ));
+            false
+        });
+    }
+
+    pub(in crate::devtools) fn check_local_frames(&mut self, events: &EventPublisher) -> std::io::Result<()> {
+        if self.local_frames.is_empty() { return Ok(()); }
+        match self.page.local_frames() {
+            Ok(children) => self.detach_removed_frames(events, &children),
+            // A partial inventory cannot establish that a known child was removed.
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    pub(super) fn frame_tree(&mut self, events: &EventPublisher) -> Result<String> {
         let children = self.page.local_frames()?;
+        self.detach_removed_frames(events, &children);
         let mut tree = format!(r#"{{"frameTree":{{"frame":{}"#, self.frame_info());
         let mut live = Vec::with_capacity(children.len());
         for child in children {
