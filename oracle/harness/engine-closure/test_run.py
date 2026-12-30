@@ -115,5 +115,42 @@ class Replay(unittest.TestCase):
             run.check_exit(127, '', BINARY, None)
 
 
+class LinkTrace(unittest.TestCase):
+    def test_inventory_preserves_members_duplicates_and_missing_containers(self):
+        import link_trace
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'browser'
+            binary.write_bytes(b'browser')
+            archive = root / 'lib.a'
+            archive.write_bytes(b'archive')
+            missing = root / 'missing.o'
+            trace = root / 'trace'
+            trace.write_text(f'trace: {archive}(a.o)\ntrace: {missing}\ntrace: {archive}(a.o)\n'
+                             f'trace: {archive}(lib.rmeta)\n')
+            result = link_trace.inventory(binary, trace)
+            self.assertEqual(result['binary_sha256'], 'd4c3e8a11256ab82a4fc72560eb4a2b0e87bad820c290dd9b03616de240aa6db')
+            self.assertEqual(result['observations'], 4)
+            self.assertEqual(result['inputs'], [
+                {'container': str(archive), 'member': 'a.o', 'observations': 2, 'container_present': True},
+                {'container': str(archive), 'member': 'lib.rmeta', 'observations': 1, 'container_present': True},
+                {'container': str(missing), 'member': None, 'observations': 1, 'container_present': False},
+            ])
+
+    def test_refuses_empty_and_malformed_traces(self):
+        import link_trace
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'browser'
+            binary.write_bytes(b'browser')
+            trace = root / 'trace'
+            for text in ('', 'warning: /a.o\n', 'trace: relative.o\n', 'trace: /lib.a()\n'):
+                trace.write_text(text)
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    link_trace.inventory(binary, trace)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,5 +1,36 @@
 # E1 B, a reduced Ladybird test-web runtime
 
+## Crabc browser link trace inventory
+
+The native browser's `link.tsv` groups text sections from the native
+`browser.map`; it does not enumerate the separate Crabc linker trace.
+Inventory that trace and identify the supplied browser with:
+
+```sh
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
+  python3 -B oracle/harness/engine-closure/link_trace.py \
+  "$page/manganese-crabc" "$page/browser-crabc.trace" > "$TMPDIR/link-inputs.json"
+```
+
+JSON contains both input digests, every distinct absolute container path
+and archive member, its observation count, and whether its container is
+currently a regular file. Missing containers remain in the inventory;
+permission errors and malformed or empty traces fail the command. An
+archive's presence does not check whether the member is still present or
+unchanged. A trace can include metadata, inspected or discarded inputs;
+it is not an inventory of retained code. The supplied binary digest does
+not prove the trace was produced by that binary. Capture and authenticate
+that association separately. Paths and presence reflect the original
+host and can change; retain output only after a successful exit.
+
+For the published x86-64 `mng6-4efaac42/c` trial, the supplied binary
+digest was `6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba`.
+The trace had 15,338 observations and 15,336 distinct path/member pairs;
+15,091 pairs had missing containers when inspected. The separate `d`
+receipt recorded the same binary digest, but its trace has a different
+digest and uses different scratch paths. This does not establish an
+offline rebuild, license coverage, runtime resources or shipping closure.
+
 This experiment repackages the [pinned musl build](../wpt/ladybird.rev)
 without relinking it. On Threadripper the reduced filesystem passed the
 same 21 local tests as the warm build. It kept 449,872,447 of 525,242,079
