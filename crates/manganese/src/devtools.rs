@@ -153,7 +153,6 @@ impl NavigationFailure {
 }
 
 struct Browser {
-    cookie_fallback: Option<std::path::PathBuf>,
     network: crate::network::Session,
     storage: Rc<RefCell<crate::storage::Storage>>,
     requests: Rc<NavigationReceiver>,
@@ -279,9 +278,6 @@ impl Browser {
             Err(NavigationFailure::Failed(reason)) => return Err(io::Error::other(reason)),
         }
         eprintln!("DevTools listening on {}", endpoint.browser_url());
-        if let Some(path) = &self.cookie_fallback {
-            eprintln!("manganese: cookie persistence unavailable for non-UTF-8 profile path {}; using an ephemeral session", path.display());
-        }
         loop {
             interrupt::checkpoint()?;
             match next(&self.requests, &mut self.tabs).await {
@@ -314,11 +310,13 @@ impl Browser {
 }
 
 pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy) -> io::Result<()> {
+    if profile.is_some_and(|path| path.to_str().is_none()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--user-data-dir does not support non-UTF-8 paths"));
+    }
     let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
-    let (network, cookies_fallback) = match storage.borrow().cookies_file() {
-        Some(path) if path.to_str().is_some() => (crate::network::Session::open(&path)?, None),
-        Some(path) => (crate::network::Session::new(), Some(path)),
-        None => (crate::network::Session::new(), None),
+    let network = match storage.borrow().cookies_file() {
+        Some(path) => crate::network::Session::open(&path)?,
+        None => crate::network::Session::new(),
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut config = launch::embedded_config();
@@ -333,7 +331,7 @@ pub fn serve(port: u16, profile: Option<&std::path::Path>, user_agent: devtools_
     let registry = Registry::new(Box::new(RandomIds), None, vec![initial]);
     let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry)?;
     let browser = Browser {
-        cookie_fallback: cookies_fallback, network: network.clone(), storage: storage.clone(),
+        network: network.clone(), storage: storage.clone(),
         requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
         nodes: inspector::NodeIds::default(),
     };

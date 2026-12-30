@@ -83,20 +83,14 @@
 +        if let Some(endpoint) = endpoint { endpoint.navigate_initial_pages()?; }
          let Some(PageCommand::Navigate(initial)) = self.requests.recv().await else {
              return Err(io::Error::other("missing startup page"));
-@@ -540,8 +540,8 @@
+@@ -540,5 +540,5 @@
          }
          let interval = Duration::from_millis(if self.desktop.is_some() { 16 } else { 50 });
 -        eprintln!("DevTools listening on {}", endpoint.browser_url());
--        if let Some(path) = &self.cookie_fallback {
--            eprintln!("manganese: cookie persistence unavailable for non-UTF-8 profile path {}; using an ephemeral session", path.display());
--        }
 +        if let Some(endpoint) = endpoint { eprintln!("DevTools listening on {}", endpoint.browser_url()); }
-+        if let Some(path) = &self.cookie_fallback {
-+            eprintln!("manganese: cookie persistence unavailable for non-UTF-8 profile path {}; using an ephemeral session", path.display());
-+        }
          loop {
              interrupt::checkpoint()?;
-@@ -578,19 +578,22 @@
+@@ -578,21 +578,24 @@
  }
 
 -pub fn serve(display: crate::cli::Display, port: u16, profile: Option<&std::path::Path>, user_agent: devtools_endpoint::cdp::UserAgentPolicy,
@@ -115,11 +109,13 @@
 +        Mode::Debug { display: crate::cli::Display::Headless, .. } => None,
 +        _ => Some(desktop::Desktop::connect()?),
      };
+     if profile.is_some_and(|path| path.to_str().is_none()) {
+         return Err(io::Error::new(io::ErrorKind::InvalidInput, "--user-data-dir does not support non-UTF-8 paths"));
+     }
      let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
-     let (network, cookies_fallback) = match storage.borrow().cookies_file() {
-         Some(path) if path.to_str().is_some() => (crate::network::Session::open(&path)?, None),
-         Some(path) => (crate::network::Session::new(), Some(path)),
-         None => (crate::network::Session::new(), None),
+     let network = match storage.borrow().cookies_file() {
+         Some(path) => crate::network::Session::open(&path)?,
+         None => crate::network::Session::new(),
      };
 -    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
      let mut config = launch::embedded_config();
@@ -147,7 +143,7 @@
 +    };
      let browser = Browser {
          desktop, extensions: loaded.scripts,
-         cookie_fallback: cookies_fallback, network: network.clone(), storage: storage.clone(),
+         network: network.clone(), storage: storage.clone(),
 -        requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
 +        requests: Rc::new(requests), tabs: Vec::new(), events, next_context: 1,
          nodes: inspector::NodeIds::default(),

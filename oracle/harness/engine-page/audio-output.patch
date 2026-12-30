@@ -188,7 +188,7 @@
      Debug { display: crate::cli::Display, port: u16, user_agent: devtools_endpoint::cdp::UserAgentPolicy },
  }
 
-@@ -639,12 +639,13 @@
+@@ -639,14 +639,15 @@
      crate::child::check_new_page()?;
      let desktop = match mode {
          Mode::Debug { display: crate::cli::Display::Headless, .. } => None,
@@ -196,11 +196,13 @@
 +        Mode::Debug { .. } => Some(desktop::Desktop::connect(None)?),
 +        Mode::Window(playback) => Some(desktop::Desktop::connect(playback)?),
      };
+     if profile.is_some_and(|path| path.to_str().is_none()) {
+         return Err(io::Error::new(io::ErrorKind::InvalidInput, "--user-data-dir does not support non-UTF-8 paths"));
+     }
      let storage = Rc::new(RefCell::new(crate::storage::Storage::open(profile)?));
-     let (network, cookies_fallback) = match storage.borrow().cookies_file() {
-         Some(path) if path.to_str().is_some() => (crate::network::Session::open(&path)?, None),
-         Some(path) => (crate::network::Session::new(), Some(path)),
-         None => (crate::network::Session::new(), None),
+     let network = match storage.borrow().cookies_file() {
+         Some(path) => crate::network::Session::open(&path)?,
+         None => crate::network::Session::new(),
      };
      let mut config = launch::embedded_config();
 @@ -653,7 +654,7 @@

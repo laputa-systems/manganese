@@ -46,7 +46,7 @@
 -    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry)?;
 +    let (endpoint, requests) = Endpoint::start_browser_with_local_pages(address, config, registry, crate::child::check_new_page)?;
      let browser = Browser {
-         cookie_fallback: cookies_fallback, network: network.clone(), storage: storage.clone(),
+         network: network.clone(), storage: storage.clone(),
          requests: Rc::new(requests), tabs: Vec::new(), events: endpoint.event_publisher(), next_context: 1,
 --- a/crates/devtools-endpoint/src/handler.rs
 +++ b/crates/devtools-endpoint/src/handler.rs

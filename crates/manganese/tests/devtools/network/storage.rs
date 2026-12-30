@@ -164,13 +164,22 @@ fn unsafe_directories_are_rejected_before_announcing_devtools() {
 }
 
 #[test]
-fn interrupt_releases_a_new_profile_and_preserves_committed_writes() {
+fn non_utf8_profile_is_rejected_before_announcing_devtools() {
     use std::os::unix::ffi::OsStrExt;
+
+    let root = Temp::new("non-utf8");
+    let path = root.0.join(std::ffi::OsStr::from_bytes(b"profile-\xff"));
+    assert!(rejected(&path).contains("non-UTF-8"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn interrupt_releases_a_new_profile_and_preserves_committed_writes() {
     use std::os::unix::process::ExitStatusExt;
     use rustix::process::{Pid, Signal, kill_process};
 
     let root = Temp::new("interrupt");
-    let path = root.0.join(std::ffi::OsStr::from_bytes(b"create-\xff"));
+    let path = root.0.join("create");
     let open = || Client::open_with(&["--user-data-dir".as_ref(), path.as_os_str()]);
     let listener = server();
     let id = storage_id(&listener);
