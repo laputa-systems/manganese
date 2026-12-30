@@ -1,0 +1,392 @@
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -293,39 +293,38 @@
+             }
+         }
+     }
++}
+
+-    async fn until_replaced(&mut self, events: &EventPublisher) -> io::Result<crate::network::DocumentResponse> {
+-        loop {
+-            interrupt::checkpoint()?;
+-            let deadline = self.wake();
+-            let activity = poll_fn(|cx| self.poll_action(cx));
+-            let action = if let Some(deadline) = deadline {
+-                smol::future::or(activity, async {
+-                    smol::Timer::at(deadline).await;
+-                    Some(Action::Wake)
+-                }).await
+-            } else {
+-                activity.await
+-            }.ok_or(io::ErrorKind::ConnectionAborted)?;
+-            self.act(action, events)?;
+-            if self.navigation.is_some() { return Err(io::ErrorKind::Interrupted.into()); }
+-            smol::future::yield_now().await;
+-        }
+-    }
++type Navigation<'a> = Pin<Box<dyn std::future::Future<Output = Result<(), NavigationFailure>> + 'a>>;
++
++struct Active<'a> {
++    frame: String,
++    load: Navigation<'a>,
+ }
+
+ enum Event {
++    Finished(usize, Result<(), NavigationFailure>),
+     Page(Option<PageCommand>),
+     Host(background::HostCall),
+     Renderer(usize, Option<Action>),
+     Checkpoint,
+ }
+
+-async fn next(requests: &NavigationReceiver, tabs: &mut [Tab], scripts: &Receiver<background::HostCall>, interval: Duration) -> Event {
++async fn next(browser: &RefCell<Browser>, active: &mut [Active<'_>], scripts: &Receiver<background::HostCall>, interval: Duration) -> Event {
+     let check = Instant::now() + interval;
+-    let deadline = tabs.iter().filter_map(Tab::wake).fold(check, Instant::min);
++    let requests = browser.borrow().requests.clone();
++    let deadline = browser.borrow().tabs.iter().filter_map(Tab::wake).fold(check, Instant::min);
+     let inspector = poll_fn(|cx| {
+-        for (index, tab) in tabs.iter_mut().enumerate() {
++        for (index, item) in active.iter_mut().enumerate() {
++            if let Poll::Ready(result) = item.load.as_mut().poll(cx) {
++                return Poll::Ready(Event::Finished(index, result));
++            }
++        }
++        for (index, tab) in browser.borrow_mut().tabs.iter_mut().enumerate() {
++            // Renderer requests lack an endpoint admission permit. Leave them on the tab until a slot is free.
++            if tab.navigation.is_some() && (active.len() == MAX_PAGES || active.iter().any(|item| item.frame == tab.frame)) {
++                continue;
++            }
+             if let Some(command) = tab.navigation.take() {
+                 return Poll::Ready(Event::Page(Some(PageCommand::Navigate(command))));
+             }
+@@ -386,44 +385,46 @@
+ }
+
+ impl Browser {
+-    async fn commit(&mut self, command: &NavigationCommand) -> Result<NavigationOutcome, NavigationFailure> {
++    async fn commit(browser: &RefCell<Self>, command: &NavigationCommand) -> Result<NavigationOutcome, NavigationFailure> {
++        let mut state = browser.borrow_mut();
+         let frame = command.target_id();
+-        let existing = self.tabs.iter().position(|tab| tab.frame == frame);
+-        if self.tabs.len() >= MAX_PAGES && existing.is_none() { return Err(NavigationFailure::Failed("Page limit reached".into())); }
++        let events = state.events.clone();
++        let mut existing = state.tabs.iter().position(|tab| tab.frame == frame);
++        if state.tabs.len() >= MAX_PAGES && existing.is_none() { return Err(NavigationFailure::Failed("Page limit reached".into())); }
+         let stop = command.stop_signal();
+         if command.target_lifetime().is_closed() || stop.requested() { return Err(NavigationFailure::Stopped); }
+         if let Some(index) = existing
+             && command.url().contains('#')
+             && let Ok(url) = url_parser::Url::parse(command.url())
+-            && command.can_push_fragment(&self.tabs[index].document, url.as_str())
++            && command.can_push_fragment(&state.tabs[index].document, url.as_str())
+         {
+-            self.tabs[index].navigate_fragment(command, &self.events, url.as_str())?;
++            state.tabs[index].navigate_fragment(command, &events, url.as_str())?;
+             return Ok(NavigationOutcome::Fragment);
+         }
+         let mut mailbox = background::Mailbox::default();
+-        let mut scripts: Vec<_> = self.events.document_scripts(frame).into_iter()
++        let mut scripts: Vec<_> = state.events.document_scripts(frame).into_iter()
+             .flat_map(|(_, entries)| entries.into_iter().map(|entry| entry.source))
+             .chain(command.reload_script().map(str::to_owned))
+             .map(|source| (None, source))
+             .collect();
+         let loader = RandomIds.target_id();
+         let loading = crate::network::Loading {
+-            stop, events: self.events.clone(), frame: frame.to_owned(), loader: loader.clone(),
++            stop, events: state.events.clone(), frame: frame.to_owned(), loader: loader.clone(),
+         };
+         let session = match existing {
+-            Some(index) => self.tabs[index].session.clone(),
++            Some(index) => state.tabs[index].session.clone(),
+             None => Rc::new(RefCell::new(crate::storage::Storage::for_tab())),
+         };
+         let mut target = crate::browser::Target {
+             session: session.clone(), external_messages: false,
+-            locks: crate::web_locks::Client::new(self.storage.borrow().locks.clone()),
+-            tab: command.target_lifetime(), browser: self.requests.clone(), loading: Some(loading), referrer: None,
++            locks: crate::web_locks::Client::new(state.storage.borrow().locks.clone()),
++            tab: command.target_lifetime(), browser: state.requests.clone(), loading: Some(loading), referrer: None,
+             document: crate::browser::Document::Local,
+-            storage: self.storage.clone(), events: self.events.clone(),
++            storage: state.storage.clone(), events: state.events.clone(),
+         };
+         let source = if command.page_initiated().map_err(|_| NavigationFailure::Stopped)? {
+             let index = existing.ok_or(NavigationFailure::Stopped)?;
+-            Some(self.tabs[index].page.base().cloned().ok_or(NavigationFailure::Stopped)?)
++            Some(state.tabs[index].page.base().cloned().ok_or(NavigationFailure::Stopped)?)
+         } else {
+             None
+         };
+@@ -437,23 +438,35 @@
+             PageIdentity::resolve(command.user_agent_override().as_deref())
+         }.map_err(str::to_owned)?;
+         let (url, path, html, chain) = if network {
+-            let mut nav = crate::network::Navigation::start(&self.events, frame, &loader, source.as_ref());
++            let network = state.network.clone();
++            drop(state);
++            let mut nav = crate::network::Navigation::start(&events, frame, &loader, source.as_ref());
+             let response = {
+                 let fetch = crate::network::document(
+-                    &self.network, requested, command.cache_policy(), identity.headers, &mut nav, || target.closed(),
++                    &network, requested, command.cache_policy(), identity.headers, &mut nav, || target.closed(),
+                 );
+-                if let (Some(_), Some(index)) = (&source, existing) {
+-                    smol::future::or(fetch, self.tabs[index].until_replaced(&self.events)).await
+-                } else {
+-                    fetch.await
+-                }
++                let superseded = poll_fn(|_| {
++                    if source.is_some() && !browser.borrow().tabs.iter().any(|tab|
++                        tab.frame == frame && !tab.document.is_closed() && tab.navigation.is_none())
++                    {
++                        return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
++                    }
++                    Poll::Pending
++                });
++                smol::future::or(superseded, fetch).await
+             }.map_err(|e| e.to_string())?;
++            state = browser.borrow_mut();
++            if target.closed() { return Err(NavigationFailure::Stopped); }
++            existing = state.tabs.iter().position(|tab| tab.frame == frame);
++            if state.tabs.len() >= MAX_PAGES && existing.is_none() {
++                return Err(NavigationFailure::Failed("Page limit reached".into()));
++            }
+             let (load, document) = match response {
+                 crate::network::DocumentResponse::Page(load, document) => (load, document),
+                 crate::network::DocumentResponse::Attachment(offer) => {
+-                    let tab = &mut self.tabs[existing.ok_or(NavigationFailure::Stopped)?];
++                    let tab = &mut state.tabs[existing.ok_or(NavigationFailure::Stopped)?];
+                     if target.closed() || tab.document.is_closed() { return Err(NavigationFailure::Stopped); }
+-                    crate::downloads::Batch::default().deliver(&self.events, frame, offer, &mut tab.window_download)
++                    crate::downloads::Batch::default().deliver(&events, frame, offer, &mut tab.window_download)
+                         .map_err(|error| error.to_string())?;
+                     drop(nav);
+                     return Ok(NavigationOutcome::Download(loader));
+@@ -461,9 +474,9 @@
+             };
+             target.referrer = source.as_ref().map(|_| nav.referer(&document, &load.url));
+             observation = Some(nav);
+-            if !self.extensions.is_empty() {
++            if !state.extensions.is_empty() {
+                 let active = command.enabled_extensions().map_err(|_| NavigationFailure::Stopped)?;
+-                for injection in &self.extensions {
++                for injection in &state.extensions {
+                     if active.contains(&injection.id) {
+                         injection.append(&load.url, &mut scripts, &mut mailbox);
+                     }
+@@ -476,7 +489,7 @@
+             (url, path, load.body, load.chain)
+         } else if source.is_none() && requested.starts_with("chrome-extension://") {
+             let active = command.enabled_extensions().map_err(|_| NavigationFailure::Stopped)?;
+-            let (package, html, runtime) = self.extensions.iter().filter(|item| active.contains(&item.id))
++            let (package, html, runtime) = state.extensions.iter().filter(|item| active.contains(&item.id))
+                 .find_map(|item| item.document(requested, &mut mailbox)).ok_or_else(|| "net::ERR_BLOCKED_BY_CLIENT".to_owned())?;
+             scripts.insert(0, (None, runtime));
+             target.document = crate::browser::Document::Extension(package);
+@@ -486,7 +499,7 @@
+             let url = url_parser::Url::parse(requested).map_err(|_| "net::ERR_INVALID_URL".to_owned())?;
+             (url.as_str().to_owned(), "/".into(), body, None)
+         };
+-        let overrides = inspector::Overrides::navigation(existing.map(|index| &self.tabs[index]), &self.events, frame)
++        let overrides = inspector::Overrides::navigation(existing.map(|index| &state.tabs[index]), &state.events, frame)
+             .map_err(|error| error.message().1.into_owned())?;
+         let settings = overrides.selected();
+         let (mut page, _) = Page::load(&url, path, &html, Some((target, identity.navigator, &settings)), &scripts)
+@@ -494,22 +507,22 @@
+         let ready = monotonic_timestamp();
+         let title = page.title().map_err(|error| error.to_string())?;
+         if let (Some(_), Some(index)) = (&source, existing) {
+-            let old = &mut self.tabs[index];
++            let old = &mut state.tabs[index];
+             for _ in 0..old.commands.len() {
+                 if old.document.is_closed() { return Err(NavigationFailure::Stopped); }
+                 let Ok(request) = old.commands.try_recv() else { break; };
+-                old.inspect(request, &self.events).map_err(|error| error.to_string())?;
++                old.inspect(request, &events).map_err(|error| error.to_string())?;
+                 if old.navigation.is_some() { return Err(NavigationFailure::Stopped); }
+             }
+         }
+-        let context = self.next_context;
++        let context = state.next_context;
+         // Reserve one ID per possible isolated world. Retired document IDs never alias a later commit.
+-        self.next_context = context.checked_add(1 + i32::from(web_protocol::MAX_WORLDS))
++        state.next_context = context.checked_add(1 + i32::from(web_protocol::MAX_WORLDS))
+             .ok_or_else(|| NavigationFailure::Failed("Execution context limit reached".into()))?;
+         let (document, recv) = command.commit_rendered(&url, chain, &loader, title).ok_or(NavigationFailure::Stopped)?;
+         page.committed();
+         observation.map_or_else(
+-            || self.events.commit_local_document(frame), crate::network::Navigation::commit,
++            || state.events.commit_local_document(frame), crate::network::Navigation::commit,
+         );
+         let mut tab = Tab {
+             agent: command.user_agent_override(),
+@@ -520,10 +533,10 @@
+             socket: crate::network::socket::PageSocket::default(),
+             dedicated: crate::network::dedicated::Dedicated::default(), evaluations: Vec::new(),
+             commands: Box::pin(recv), context, exception_id: 0, unique: UniqueContextId::random(), runtime: Vec::new(),
+-            width: settings.width, height: settings.height, overrides, dom: inspector::Dom::new(self.nodes.clone()),
++            width: settings.width, height: settings.height, overrides, dom: inspector::Dom::new(state.nodes.clone()),
+         };
+         if let Some(index) = existing {
+-            let old = self.tabs.swap_remove(index);
++            let old = state.tabs.swap_remove(index);
+             tab.runtime = old.runtime.into_iter().filter(RendererClient::is_active).collect();
+             tab.dom.inherit(old.dom);
+             for client in &tab.runtime {
+@@ -531,24 +544,24 @@
+             }
+         }
+         let session = Session::Page(frame.into());
+-        self.events.publish_page(&session, &format!(
++        state.events.publish_page(&session, &format!(
+             r#"{{"method":"Page.frameNavigated","params":{{"frame":{},"type":"Navigation"}}}}"#, tab.frame_info(),
+         ));
+         for client in &tab.runtime { tab.notify_context(client); }
+         tab.dom.updated();
+-        if !self.events.publish_loaded(frame, &loader, [ready, monotonic_timestamp()]) {
++        if !state.events.publish_loaded(frame, &loader, [ready, monotonic_timestamp()]) {
+             return Err(NavigationFailure::Stopped);
+         }
+-        if let Err(error) = tab.poll_requests(&self.events) {
++        if let Err(error) = tab.poll_requests(&state.events) {
+             eprintln!("manganese: failed to read requests from the new page: {error}");
+         }
+-        self.tabs.push(tab);
++        state.tabs.push(tab);
+         Ok(NavigationOutcome::Document(loader))
+     }
+
+-    async fn navigate(&mut self, mut command: NavigationCommand) -> Result<(), NavigationFailure> {
++    async fn navigate(browser: &RefCell<Self>, mut command: NavigationCommand) -> Result<(), NavigationFailure> {
+         command.start();
+-        let result = self.commit(&command).await.map_err(|reason| {
++        let result = Self::commit(browser, &command).await.map_err(|reason| {
+             if command.stop_signal().requested() || command.target_lifetime().is_closed() {
+                 NavigationFailure::Stopped
+             } else {
+@@ -562,7 +575,7 @@
+             Ok(NavigationOutcome::Download(loader)) => (Some(loader.clone()), Some("net::ERR_ABORTED".into()), true),
+             Err(error) => (None, Some(error.message().to_owned()), false),
+         };
+-        if let Some(desktop) = &mut self.desktop && result.is_ok() {
++        if let Some(desktop) = &mut browser.borrow_mut().desktop && result.is_ok() {
+             if is_download { desktop.changed(&frame_id); } else { desktop.navigated(&frame_id); }
+         }
+         let reply = NavigationResult { frame_id, loader_id, error_text, is_download };
+@@ -580,70 +593,90 @@
+         result
+     }
+
+-    async fn run(mut self, endpoint: Option<&Endpoint>, scripts: Receiver<background::HostCall>) -> io::Result<()> {
++    async fn run(self, endpoint: Option<&Endpoint>, scripts: Receiver<background::HostCall>) -> io::Result<()> {
+         if let Some(endpoint) = endpoint { endpoint.navigate_initial_pages()?; }
+         let Some(PageCommand::Navigate(initial)) = self.requests.recv().await else {
+             return Err(io::Error::other("missing startup page"));
+         };
+-        match self.navigate(initial).await {
++        let browser = RefCell::new(self);
++        match Self::navigate(&browser, initial).await {
+             Ok(()) => {}
+             Err(NavigationFailure::Stopped) => return Ok(()),
+             Err(NavigationFailure::Failed(reason)) => return Err(io::Error::other(reason)),
+         }
+-        let interval = Duration::from_millis(if self.desktop.is_some() { 16 } else { 50 });
++        let interval = Duration::from_millis(if browser.borrow().desktop.is_some() { 16 } else { 50 });
+         if let Some(endpoint) = endpoint { eprintln!("DevTools listening on {}", endpoint.browser_url()); }
+-        for extension in &self.extensions {
++        for extension in &browser.borrow().extensions {
+             if !extension.withheld.is_empty() {
+                 eprintln!("manganese: {} withheld permissions: {}", extension.id, extension.withheld.join(", "));
+             }
+         }
+         let mut documents = offscreen::Documents::default();
+         let mut last_notification = 0;
++        let mut active: Vec<Active<'_>> = Vec::new();
++        // Endpoint commands retain their NavigationAdmission through completion, including time in this queue.
++        let mut waiting = std::collections::VecDeque::<NavigationCommand>::new();
+         loop {
+             interrupt::checkpoint()?;
+             documents.pump();
+-            self.desktop_requests(endpoint.is_none());
+-            self.events.dismiss_background_popups();
+-            if let Some(desktop) = &mut self.desktop
+-                && !desktop.pump(&mut self.tabs, &self.events, &self.requests)? {
+-                return Ok(());
++            while active.len() < MAX_PAGES {
++                let Some(index) = waiting.iter().position(|command|
++                    !active.iter().any(|item| item.frame == command.target_id())) else { break; };
++                let command = waiting.remove(index).expect("selected queued navigation");
++                active.push(Active {
++                    frame: command.target_id().to_owned(),
++                    load: Box::pin(Self::navigate(&browser, command)),
++                });
+             }
+-            match next(&self.requests, &mut self.tabs, &scripts, interval).await {
++            {
++                let state = &mut *browser.borrow_mut();
++                state.desktop_requests(endpoint.is_none());
++                state.events.dismiss_background_popups();
++                if let Some(desktop) = &mut state.desktop
++                    && !desktop.pump(&mut state.tabs, &state.events, &state.requests)? {
++                    return Ok(());
++                }
++            }
++            let event = next(&browser, &mut active, &scripts, interval).await;
++            let state = &mut *browser.borrow_mut();
++            match event {
++                Event::Finished(index, result) => {
++                    active.swap_remove(index);
++                    if let Err(NavigationFailure::Failed(reason)) = result {
++                        eprintln!("manganese: navigation failed: {reason}");
++                    }
++                }
+                 Event::Host(call) => {
+                     if call.reply.is_closed() { continue; }
+                     match call.action {
+                         background::HostAction::Inject { tab, script } => {
+-                            let _ = self.inject(&call.extension, tab, &script, call.reply);
++                            let _ = state.inject(&call.extension, tab, &script, call.reply);
+                         }
+                         background::HostAction::Notify(notice) => {
+-                            let result = self.notify(&call.extension, notice, &mut last_notification);
++                            let result = state.notify(&call.extension, notice, &mut last_notification);
+                             let _ = call.reply.try_send(result.unwrap_or_default());
+                         }
+                         background::HostAction::Offscreen(request) => {
+-                            let _ = documents.handle(&mut self, &call.extension, request,
++                            let _ = documents.handle(state, &call.extension, request,
+                                 call.reply, endpoint.is_none());
+                         }
+                     }
+                 }
+                 Event::Page(None) => return Ok(()),
+                 Event::Page(Some(PageCommand::StopLoading(stop))) => { stop.respond(); }
+-                Event::Page(Some(PageCommand::Navigate(command))) => {
+-                    if let Err(NavigationFailure::Failed(reason)) = self.navigate(command).await {
+-                        eprintln!("manganese: navigation failed: {reason}");
+-                    }
+-                }
++                Event::Page(Some(PageCommand::Navigate(command))) => waiting.push_back(command),
+                 Event::Renderer(index, Some(action)) => {
+-                    if let Err(error) = self.tabs[index].act(action, &self.events)
++                    if let Err(error) = state.tabs[index].act(action, &state.events)
+                         && !(error.kind() == io::ErrorKind::ConnectionAborted
+-                            && (self.requests.is_shutdown() || self.tabs[index].document.is_closed())) {
++                            && (state.requests.is_shutdown() || state.tabs[index].document.is_closed())) {
+                         eprintln!("manganese: failed to advance the page: {error}");
+                     }
+-                    if let Some(desktop) = &mut self.desktop {
+-                        desktop.changed(&self.tabs[index].frame);
++                    if let Some(desktop) = &mut state.desktop {
++                        desktop.changed(&state.tabs[index].frame);
+                     }
+-                    self.tabs.rotate_left(index + 1);
++                    state.tabs.rotate_left(index + 1);
+                 }
+-                Event::Renderer(index, None) => { self.tabs.swap_remove(index); }
++                Event::Renderer(index, None) => { state.tabs.swap_remove(index); }
+                 Event::Checkpoint => {}
+             }
+         }

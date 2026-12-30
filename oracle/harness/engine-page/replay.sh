@@ -246,19 +246,19 @@ if [ "$variant" = static ]; then
         Libraries/LibMediaClient/Rust/src/ffi.rs \
         Libraries/LibWeb/FileAPI/BlobURLStore.cpp Libraries/LibWeb/CSS/StyleSheetImport.cpp \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp \
-        Libraries/LibCore/MimeData.cpp; do
+        Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/RelativeTimeFormat.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in blob-local file-types embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message window-clients frame suffix caption margin-trim trim-layout detached-import; do
+    for change in blob-local file-types embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message window-clients frame suffix caption margin-trim trim-layout detached-import relative-parts; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     cat "$images/message_port.rs" "$patches/worker-port.rs" >"$root/$images/message_port.rs"
     cat "$patches/service-message.rs" >>"$root/$bindings/service_worker/messages.rs"
     cat "$patches/offscreen-clients.rs" >>"$root/$bindings/service_worker/clients.rs"
     cat "$patches/offscreen-receive.rs" >>"$root/$bindings/service_worker/service_worker_container.rs"
-    sha256sum "$patches/detached-import.patch"
+    sha256sum "$patches/detached-import.patch" "$patches/relative-parts.patch"
     sha256sum "$patches/worker-port.rs" "$patches/service-message.rs" "$patches/offscreen-clients.rs" "$patches/offscreen-receive.rs"
     if [ -d "$out/inputs" ]; then
         for dir in "$root/AK" "$root/Meta" "$root/Services" "$root"/Libraries/* "$root"/Libraries/LibWeb/*; do

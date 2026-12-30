@@ -1,7 +1,8 @@
 use std::error::Error;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -340,6 +341,143 @@ fn crawler_captures_independent_pages_and_releases_them() -> Result<()> {
 #[test]
 fn crawler_tracks_requests_across_instrumented_pages() -> Result<()> {
     crawl(BrowserInstrumentation::InstrumentedCapture)
+}
+
+#[test]
+fn concurrent_tabs_keep_request_and_fragment_ownership_after_cancellation() -> Result<()> {
+    check_tab_ownership(NavigationOverlap::Independent)
+}
+
+#[test]
+fn simultaneously_started_tab_navigations_both_reach_the_server() -> Result<()> {
+    check_tab_ownership(NavigationOverlap::Required)
+}
+
+#[derive(Clone, Copy)]
+enum NavigationOverlap { Independent, Required }
+
+fn check_tab_ownership(overlap: NavigationOverlap) -> Result<()> {
+    let (held, requests) = mpsc::sync_channel(1);
+    let arrivals = Arc::new((Mutex::new(std::collections::BTreeSet::new()), Condvar::new()));
+    let fixture_arrivals = Arc::clone(&arrivals);
+    let server = LocalHttpServer::bind_handler(move |request: &Request| match request.target.as_str() {
+        "/first" | "/second" => {
+            if matches!(overlap, NavigationOverlap::Required) {
+                let (paths, changed) = &*arrivals;
+                let mut paths = paths.lock().expect("fixture arrivals");
+                paths.insert(request.target.clone());
+                changed.notify_all();
+                let (paths, _) = changed.wait_timeout_while(paths, Duration::from_secs(5), |paths| paths.len() < 2).expect("arrival wait");
+                if paths.len() < 2 {
+                    eprintln!("concurrent navigation timed out after {paths:?}");
+                    return Response::not_found();
+                }
+            }
+            match request.target.as_str() {
+                "/first" => Response::ok("text/html", "<!doctype html><title>First</title><p>first body</p>"),
+                _ => Response::ok("text/html", "<!doctype html><title>Second</title><p>second body</p>"),
+            }
+        }
+        "/held" => {
+            let (release, response) = mpsc::sync_channel(1);
+            if held.send(release).is_err() { return Response::not_found(); }
+            response.recv_timeout(Duration::from_secs(8)).unwrap_or_else(|_| Response::not_found())
+        }
+        _ => Response::not_found(),
+    });
+    if matches!(overlap, NavigationOverlap::Required) {
+        std::thread::scope(|scope| -> Result<()> {
+            let first = scope.spawn(|| fixture_request(&server, "/first"));
+            let second = scope.spawn(|| fixture_request(&server, "/second"));
+            assert!(first.join().map_err(|_| "first fixture client panicked")??.contains("first body"));
+            assert!(second.join().map_err(|_| "second fixture client panicked")??.contains("second body"));
+            Ok(())
+        })?;
+        fixture_arrivals.0.lock().expect("fixture arrivals").clear();
+    }
+    let (mut browser, url) = Browser::launch()?;
+    async_io::block_on(async {
+        let session = CrawlerSession::connect_external_with_instrumentation(
+            url, false, BrowserInstrumentation::Passive,
+        ).await?;
+        let first = session.new_tab(TabOptions::default()).await?;
+        let second = session.new_tab(TabOptions::default()).await?;
+        let (first_sent, first_events) = mpsc::sync_channel(8);
+        let (second_sent, second_events) = mpsc::sync_channel(8);
+        let (request_sent, request_events) = mpsc::sync_channel(8);
+        let (failure_sent, failure_events) = mpsc::sync_channel(8);
+        let _first_response = first.add_handler("Network.responseReceived", Box::new(move |event| {
+            if let Err(error) = first_sent.try_send(event) { eprintln!("unexpected first response {error}"); }
+        }));
+        let _second_response = second.add_handler("Network.responseReceived", Box::new(move |event| {
+            if let Err(error) = second_sent.try_send(event) { eprintln!("unexpected second response {error}"); }
+        }));
+        let _request = first.add_handler("Network.requestWillBeSent", Box::new(move |event| {
+            if let Err(error) = request_sent.try_send(event) { eprintln!("unexpected request {error}"); }
+        }));
+        let _failure = first.add_handler("Network.loadingFailed", Box::new(move |event| {
+            if let Err(error) = failure_sent.try_send(event) { eprintln!("unexpected failure {error}"); }
+        }));
+        let first_url = format!("{}#alpha", server.url("/first"));
+        let second_url = format!("{}#beta", server.url("/second"));
+        for result in shadowdriver::rt::join_all([(first.clone(), first_url), (second.clone(), second_url)]
+            .into_iter().map(|(tab, url)| async move { tab.navigate(&url, "complete", Duration::from_secs(5)).await })).await {
+            result?;
+        }
+        let first_event = first_events.recv_timeout(Duration::from_secs(5))?;
+        let second_event = second_events.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(text(field(field(&first_event, "response")?, "url")?)?, server.url("/first"));
+        assert_eq!(text(field(field(&second_event, "response")?, "url")?)?, server.url("/second"));
+        let first_id = text(field(&first_event, "requestId")?)?;
+        let second_id = text(field(&second_event, "requestId")?)?;
+        assert_ne!(first_id, second_id);
+        assert_eq!(first.response_body(first_id, 4096).await?, b"<!doctype html><title>First</title><p>first body</p>");
+        assert_eq!(second.response_body(second_id, 4096).await?, b"<!doctype html><title>Second</title><p>second body</p>");
+        assert!(first.response_body(second_id, 4096).await.is_err());
+        assert!(second.response_body(first_id, 4096).await.is_err());
+        assert_eq!(text(&first.evaluate("document.title + '|' + location.hash + '|' + document.body.textContent").await?)?, "First|#alpha|first body");
+        assert_eq!(text(&second.evaluate("document.title + '|' + location.hash + '|' + document.body.textContent").await?)?, "Second|#beta|second body");
+        first.evaluate("fetch('/held').catch(() => {}); 'started'").await?;
+        let release = requests.recv_timeout(Duration::from_secs(5))?;
+        let mut held_id = None;
+        for _ in 0..8 {
+            let event = request_events.recv_timeout(Duration::from_secs(5))?;
+            if text(field(field(&event, "request")?, "url")?)? == server.url("/held") {
+                held_id = Some(text(field(&event, "requestId")?)?.to_owned());
+                break;
+            }
+        }
+        let held_id = held_id.ok_or("missing held request")?;
+        first.navigate("data:text/html,<title>Replacement</title>", "complete", Duration::from_secs(5)).await?;
+        let failed = failure_events.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(text(field(&failed, "requestId")?)?, held_id);
+        assert!(matches!(field(&failed, "canceled")?, Value::Bool(true)));
+        release.send(Response::ok("text/plain", "late"))?;
+        assert_eq!(text(&first.evaluate("document.title").await?)?, "Replacement");
+        assert_eq!(text(&second.evaluate("document.title + '|' + location.hash + '|' + document.body.textContent").await?)?, "Second|#beta|second body");
+        first.close().await?;
+        assert_eq!(text(&second.evaluate("document.title + location.hash").await?)?, "Second#beta");
+        assert_eq!(second.response_body(second_id, 4096).await?, b"<!doctype html><title>Second</title><p>second body</p>");
+        second.close().await?;
+        browser.sample(0)?;
+        session.command("Browser.close", json::from_str("{}")?).await?;
+        session.close(false).await;
+        browser.exited()?;
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    Ok(())
+}
+
+fn fixture_request(server: &LocalHttpServer, path: &str) -> std::io::Result<String> {
+    let address = server.url(path);
+    let address = address.strip_prefix("http://").ok_or_else(|| std::io::Error::other("fixture URL is not HTTP"))?;
+    let authority = address.split('/').next().ok_or_else(|| std::io::Error::other("missing fixture authority"))?;
+    let mut stream = std::net::TcpStream::connect(authority)?;
+    stream.set_read_timeout(Some(Duration::from_secs(7)))?;
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
 }
 
 fn order_server() -> (LocalHttpServer, mpsc::Receiver<mpsc::SyncSender<Response>>) {

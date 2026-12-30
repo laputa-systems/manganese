@@ -24,6 +24,8 @@ class TestCase(StrEnum):
 class Journey(TestCase):
     PASSIVE = 'crawler_captures_independent_pages_and_releases_them'
     INSTRUMENTED = 'crawler_tracks_requests_across_instrumented_pages'
+    OWNERSHIP = 'concurrent_tabs_keep_request_and_fragment_ownership_after_cancellation'
+    OVERLAP = 'simultaneously_started_tab_navigations_both_reach_the_server'
     RENDER = 'render::concurrent_render_pool'
 
 

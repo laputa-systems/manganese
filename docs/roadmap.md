@@ -142,6 +142,24 @@ This is the single plan for this repository: all current and future work, and th
   cross-site renders, so the SDK's detach assertion still failed.
   Verify `SHA256SUMS` in `~/.local/share/manganese/sdk-8b83347f`.
 
+  **Concurrent navigation replay.** Published Crabc stalled after the
+  first request when two tabs had to reach the server before either
+  could receive a response. The browser now polls independent document
+  loads concurrently and keeps pending renderer requests on their tabs
+  at capacity. Run `pool.py` with the pinned Rust crawler in separate
+  384 MiB groups for each linkage. Both candidates passed the five
+  crawler cases, 99 journeys and 178 protected contracts per profile.
+  Run `sdk_transfer.py` with the same test executable to verify exact
+  uploads, attachment refusal and a second transfer after reconnect.
+
+  The same replay includes the relative-time grouping fix. Both
+  interpreters passed `check.sh --static-page`. Musl matched 12,928 of
+  21,850 page observations, including 545 of 786 explicit en-US cases.
+  Crabc lost the renderer after holdout twice. The published control
+  also hit the memory limit. Verify `SHA256SUMS` in
+  `~/.local/share/manganese/navigation-dfc1af8f`. These local builds
+  leave the published executable and consumer pins unchanged.
+
   The unchanged
   extensions `a5b5f69e` distribution failed before DevTools readiness.
   The older fixture also rejected its manifest digest. Preserve both

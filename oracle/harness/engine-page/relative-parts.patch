@@ -1,0 +1,16 @@
+Copyright (c) 2022-2025, Tim Flynn <trflynn89@ladybird.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibUnicode/RelativeTimeFormat.cpp
++++ b/Libraries/LibUnicode/RelativeTimeFormat.cpp
+@@ -167,9 +167,8 @@
+                     create_partition(position.getField(), start, separator.start, true);
+                     create_partition(separator.field, separator.start, separator.end, true);
+
+                     start = separator.end;
+-                    break;
+                 }
+             }
+
+             create_partition(position.getField(), start, position.getLimit(), true);
