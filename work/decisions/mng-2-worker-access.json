@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "id": "MNG-2/worker-access",
+  "repo": "laputa-systems/manganese",
+  "kind": "action",
+  "question": "How should the approved worker route regain access for the P0 profile, attachment and review lanes?",
+  "options": [
+    {
+      "id": "restore",
+      "label": "Restore the existing approved worker entitlement and verify it with a read-only admission."
+    },
+    {
+      "id": "hold",
+      "label": "Keep both assignments on hold pending fleet provider recovery."
+    }
+  ],
+  "reason": "The approved worker and scout routes returned HTTP 403 before editing. The bridge classified each as a terminal refusal and selected no fallback.",
+  "risk": "The profile and attachment gates remain blocked. Renewing a paid entitlement requires owner authority.",
+  "recommendation": "restore",
+  "blocked": [
+    {
+      "repo": "laputa-systems/manganese",
+      "id": "MNG-2"
+    },
+    {
+      "repo": "laputa-systems/manganese",
+      "id": "MNG-4"
+    }
+  ],
+  "evidence": [
+    {
+      "ref": "P0 worker and scout admission returned HTTP 403, no changed paths or commits",
+      "revision": "424c3d6e1fed336d7b9c8dc816e9b3c79c75509e",
+      "status": "ready"
+    }
+  ],
+  "prerequisites": [],
+  "answers": [],
+  "fulfillment": []
+}
