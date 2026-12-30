@@ -4,6 +4,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 import subprocess
 import sys
+from threading import Lock
 
 import crawler
 import pool
@@ -16,12 +17,29 @@ class Transfer(crawler.TestCase):
     RECONNECT = 'transfer::reconnect_and_transfer'
 
 
+Post = tuple[str, dict[str, str], bytes]
+
+
+class Uploads(SimpleQueue[Post]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lock = Lock()
+        self.overflow = False
+
+    def put(self, item: Post, block: bool = True, timeout: float | None = None) -> None:
+        with self.lock:
+            if self.qsize() >= 2:
+                self.overflow = True
+                return
+            super().put(item)
+
+
 def main() -> None:
     parser = crawler.options(__doc__, 'Use a private 384 MiB agent-admit leaf and the --build-only binary.',
                              Path(__file__), Path(pool.__file__), Path(uploads.__file__))
     parser.add_argument('--browser', type=Path, default=pool.CRABC, help='static browser executable (default: Crabc replay)')
     args = crawler.parse(parser)
-    posts: SimpleQueue[tuple[str, dict[str, str], bytes]] = SimpleQueue()
+    posts = Uploads()
     assets = {'/menu': ('text/html', uploads.PAGE), '/file': ('application/octet-stream', bytes(range(256)))}
     disposition = {'/file': 'attachment; filename="receipt.bin"'}
     with renderer_pool.delegated() as pages, application(
@@ -48,7 +66,7 @@ def main() -> None:
             if path != '/upload' or headers.get('content-type') != 'application/octet-stream' or body != uploads.PAYLOAD:
                 raise ValueError(f'unexpected upload to {path} with {len(body)} bytes')
         paths = [requests.get_nowait()[0] for _ in range(requests.qsize())]
-        if not posts.empty() or paths != ['/menu', '/upload', '/file', '/file', '/menu', '/upload', '/file']:
+        if posts.overflow or not posts.empty() or paths != ['/menu', '/upload', '/file', '/file', '/menu', '/upload', '/file']:
             raise ValueError(f'unexpected requests {paths}')
         print('Two exact uploads and downloads, occupied destination preserved, no residual page groups.')
 
