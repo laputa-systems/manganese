@@ -93,7 +93,9 @@ if [ "$mode" = build ] || [ "$mode" = release ] || [ "$mode" = suite ]; then
     else
         patch -s --batch --forward -F0 "$stage/source/tests/support/http.rs" <"$probe/listener.patch"
         cp "$probe/crawler.rs" "$stage/source/tests/manganese.rs"
+        printf '\n#[path = "manganese/transfer.rs"]\nmod transfer;\n' >>"$stage/source/tests/manganese.rs"
         mkdir "$stage/source/tests/manganese"
+        cp "$probe/transfer.rs" "$stage/source/tests/manganese/transfer.rs"
         cp "$probe/render.rs" "$stage/source/tests/manganese/render.rs"
         cp "$probe/../../engine-host/hosts.rs" "$stage/source/tests/manganese/hosts.rs"
         set -- --test manganese
