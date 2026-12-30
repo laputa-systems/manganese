@@ -2607,9 +2607,11 @@ the ten-tab crawler and the broader managed launch suite.
 
 ### Managed SDK tests
 
-Use the [static browser](#static-browser), the same pinned Git
-checkout and the same static Rust flags. Build all five upstream
-Rust test targets without Python packages, wheels or the extension.
+Use the [static browser](#static-browser) and set `SHADOWDRIVER_SOURCE`
+to a Git checkout containing `5ff073fa129a0fa27729bc8f694cf089ac72459a`.
+The runner stages that workspace intact because removing a member
+changes Cargo's lockfile. It verifies the upstream lockfile and builds
+only the Rust SDK test targets offline. No Python or Node client runs.
 The runner prints an absolute suite directory under this checkout.
 Keep it with its source and fixtures for the duration of the run.
 Each suite builds in a fresh target directory because the tests
@@ -2686,6 +2688,10 @@ including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. Keep this group red.
 
+With SDK `5ff073fa` the published Crabc browser at `4efaac42` reproduced
+the same four failures as the earlier native run below. The separate
+Linux controls passed 4/4. The Hydrogen column records the earlier pin.
+
 | SDK group at `401a3c99` | Static with Vanadium `3d90456e` | Hydrogen r2 |
 |---|---:|---:|
 | `chromium_tabs` | 2/2 | 2/2 |
@@ -2740,10 +2746,11 @@ pass does not close these obligations.
 
 Run `run_managed_group consumer` and repeat the Hydrogen command
 with `group=consumer`. The [four Linux checks](../native-shadowdriver/linux/consumer.rs)
-use the same SDK and fixtures as the five groups above. The suite also
-needs the Grab policy and script from Shadowdriver
-`31e59198392509062b42a9a7efaf37a7398b8cd9`. Both browsers passed
-these checks. Keep their results separate from the 23 pinned tests.
+use the same SDK and fixtures as the five groups above. The Grab policy
+and reveal script come from that same checkout. Their contents match
+the earlier control at `31e59198392509062b42a9a7efaf37a7398b8cd9`,
+which passed on both browsers. Keep these results separate from the
+23 pinned tests.
 
 * `chromium_persistence` requests native compatibility on Linux.
   `ensure_chromium` rejects this macOS mode before launch. Check
