@@ -1,5 +1,8 @@
+import json
 import os
 from pathlib import Path
+import pty
+import shlex
 import signal
 import subprocess
 import sys
@@ -8,6 +11,7 @@ import unittest
 
 import run
 import check_hydrogen
+import link_trace
 
 
 class Hydrogen(unittest.TestCase):
@@ -116,9 +120,79 @@ class Replay(unittest.TestCase):
 
 
 class LinkTrace(unittest.TestCase):
-    def test_inventory_preserves_members_duplicates_and_missing_containers(self):
-        import link_trace
+    def test_cli_help_and_documented_example(self):
+        command = [sys.executable, '-B', link_trace.__file__]
+        bare = subprocess.run(command, capture_output=True, text=True, check=True)
+        self.assertEqual(bare.stderr, '')
+        for flag in ('-h', '--help'):
+            result = subprocess.run([*command, flag], capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, bare.stdout)
+            self.assertEqual(result.stderr, '')
+        positions = [bare.stdout.index(section) for section in
+                     ('usage:', 'positional arguments:', 'options:', 'Example:', 'Maintained by Joshua Li:')]
+        self.assertEqual(positions, sorted(positions))
+        example = shlex.split(bare.stdout.split('Example:\n', 1)[1].splitlines()[0])
+        self.assertEqual(example[:3], ['python3', '-B', 'oracle/harness/engine-closure/link_trace.py'])
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'manganese-crabc').write_bytes(b'browser')
+            (root / 'browser-crabc.trace').write_text('trace: /absent.o\n')
+            result = subprocess.run([sys.executable, '-B', link_trace.__file__, *example[3:]], cwd=root,
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stderr, '')
+            output = json.loads(result.stdout)
+            self.assertEqual(output['observations'], 1)
+            self.assertEqual(output['inputs'][0]['container'], '/absent.o')
+            self.assertNotIn('Maintained by Joshua Li:', result.stdout)
 
+    def test_cli_version_and_terminal_footer(self):
+        command = [sys.executable, '-B', link_trace.__file__]
+        redirected = subprocess.run([*command, '--version'], capture_output=True, text=True, check=True)
+        self.assertRegex(redirected.stdout, r'^link_trace.py 1 \(source sha256 [0-9a-f]{12}\)\n$')
+        self.assertEqual(redirected.stderr, '')
+        short = subprocess.run([*command, '-v'], capture_output=True, text=True, check=True)
+        self.assertEqual(short.stdout, redirected.stdout)
+        master, slave = pty.openpty()
+        try:
+            process = subprocess.run([*command, '--version'], stdout=slave, stderr=subprocess.PIPE, timeout=10)
+            os.close(slave)
+            slave = -1
+            output = os.read(master, 8192).decode().replace('\r\n', '\n')
+            self.assertEqual(process.returncode, 0)
+            self.assertEqual(process.stderr, b'')
+            self.assertEqual(output, redirected.stdout + link_trace.capture.FOOTER + '\n')
+        finally:
+            os.close(master)
+            if slave != -1:
+                os.close(slave)
+
+    def test_cli_errors_use_stderr_and_distinct_exit_codes(self):
+        command = [sys.executable, '-B', link_trace.__file__]
+        for args in (['--unknown'], ['only-one'], ['a', 'b', 'extra']):
+            with self.subTest(args=args):
+                result = subprocess.run([*command, *args], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('link_trace.py: error:', result.stderr)
+                self.assertIn('link_trace.py -h', result.stderr)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary, trace = root / 'browser', root / 'trace'
+            binary.write_bytes(b'browser')
+            for text in ('', 'invalid\n'):
+                trace.write_text(text)
+                result = subprocess.run([*command, str(binary), str(trace)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('link_trace.py:', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+            result = subprocess.run([*command, str(root / 'missing'), str(trace)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, '')
+            self.assertIn('missing', result.stderr)
+            self.assertNotIn('Traceback', result.stderr)
+
+    def test_inventory_preserves_members_duplicates_and_missing_containers(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             binary = root / 'browser'
@@ -139,8 +213,6 @@ class LinkTrace(unittest.TestCase):
             ])
 
     def test_refuses_empty_and_malformed_traces(self):
-        import link_trace
-
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             binary = root / 'browser'
