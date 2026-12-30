@@ -1,6 +1,6 @@
 --- a/crates/manganese/src/devtools.rs
 +++ b/crates/manganese/src/devtools.rs
-@@ -293,39 +293,35 @@
+@@ -293,39 +293,38 @@
              }
          }
      }
@@ -53,11 +53,14 @@
 +            }
 +        }
 +        for (index, tab) in browser.borrow_mut().tabs.iter_mut().enumerate() {
-+            if tab.navigation.is_some() && active.iter().any(|item| item.frame == tab.frame) { continue; }
++            // Renderer requests lack an endpoint admission permit. Leave them on the tab until a slot is free.
++            if tab.navigation.is_some() && (active.len() == MAX_PAGES || active.iter().any(|item| item.frame == tab.frame)) {
++                continue;
++            }
              if let Some(command) = tab.navigation.take() {
                  return Poll::Ready(Event::Page(Some(PageCommand::Navigate(command))));
              }
-@@ -386,44 +382,46 @@
+@@ -386,44 +385,46 @@
  }
 
  impl Browser {
@@ -116,7 +119,7 @@
          } else {
              None
          };
-@@ -437,23 +435,35 @@
+@@ -437,23 +438,35 @@
              PageIdentity::resolve(command.user_agent_override().as_deref())
          }.map_err(str::to_owned)?;
          let (url, path, html, chain) = if network {
@@ -161,7 +164,7 @@
                          .map_err(|error| error.to_string())?;
                      drop(nav);
                      return Ok(NavigationOutcome::Download(loader));
-@@ -461,9 +471,9 @@
+@@ -461,9 +474,9 @@
              };
              target.referrer = source.as_ref().map(|_| nav.referer(&document, &load.url));
              observation = Some(nav);
@@ -173,7 +176,7 @@
                      if active.contains(&injection.id) {
                          injection.append(&load.url, &mut scripts, &mut mailbox);
                      }
-@@ -476,7 +486,7 @@
+@@ -476,7 +489,7 @@
              (url, path, load.body, load.chain)
          } else if source.is_none() && requested.starts_with("chrome-extension://") {
              let active = command.enabled_extensions().map_err(|_| NavigationFailure::Stopped)?;
@@ -182,7 +185,7 @@
                  .find_map(|item| item.document(requested, &mut mailbox)).ok_or_else(|| "net::ERR_BLOCKED_BY_CLIENT".to_owned())?;
              scripts.insert(0, (None, runtime));
              target.document = crate::browser::Document::Extension(package);
-@@ -486,7 +496,7 @@
+@@ -486,7 +499,7 @@
              let url = url_parser::Url::parse(requested).map_err(|_| "net::ERR_INVALID_URL".to_owned())?;
              (url.as_str().to_owned(), "/".into(), body, None)
          };
@@ -191,7 +194,7 @@
              .map_err(|error| error.message().1.into_owned())?;
          let settings = overrides.selected();
          let (mut page, _) = Page::load(&url, path, &html, Some((target, identity.navigator, &settings)), &scripts)
-@@ -494,22 +504,22 @@
+@@ -494,22 +507,22 @@
          let ready = monotonic_timestamp();
          let title = page.title().map_err(|error| error.to_string())?;
          if let (Some(_), Some(index)) = (&source, existing) {
@@ -219,7 +222,7 @@
          );
          let mut tab = Tab {
              agent: command.user_agent_override(),
-@@ -520,10 +530,10 @@
+@@ -520,10 +533,10 @@
              socket: crate::network::socket::PageSocket::default(),
              dedicated: crate::network::dedicated::Dedicated::default(), evaluations: Vec::new(),
              commands: Box::pin(recv), context, exception_id: 0, unique: UniqueContextId::random(), runtime: Vec::new(),
@@ -232,7 +235,7 @@
              tab.runtime = old.runtime.into_iter().filter(RendererClient::is_active).collect();
              tab.dom.inherit(old.dom);
              for client in &tab.runtime {
-@@ -531,24 +541,24 @@
+@@ -531,24 +544,24 @@
              }
          }
          let session = Session::Page(frame.into());
@@ -263,7 +266,7 @@
              if command.stop_signal().requested() || command.target_lifetime().is_closed() {
                  NavigationFailure::Stopped
              } else {
-@@ -562,7 +572,7 @@
+@@ -562,7 +575,7 @@
              Ok(NavigationOutcome::Download(loader)) => (Some(loader.clone()), Some("net::ERR_ABORTED".into()), true),
              Err(error) => (None, Some(error.message().to_owned()), false),
          };
@@ -272,7 +275,7 @@
              if is_download { desktop.changed(&frame_id); } else { desktop.navigated(&frame_id); }
          }
          let reply = NavigationResult { frame_id, loader_id, error_text, is_download };
-@@ -580,70 +590,89 @@
+@@ -580,70 +593,90 @@
          result
      }
 
@@ -301,6 +304,7 @@
          let mut documents = offscreen::Documents::default();
          let mut last_notification = 0;
 +        let mut active: Vec<Active<'_>> = Vec::new();
++        // Endpoint commands retain their NavigationAdmission through completion, including time in this queue.
 +        let mut waiting = std::collections::VecDeque::<NavigationCommand>::new();
          loop {
              interrupt::checkpoint()?;
