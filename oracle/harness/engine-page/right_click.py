@@ -15,7 +15,7 @@ from journey import (
     peer_address, peer_click, peer_ctrl, peer_key, prepare_loopback, presented_png, quit_window, renderer_pool,
     screenshot_png, text, wait_color, window_process, worker_session,
 )
-from settings import ASSETS, IDENTITY, POPUP, button_center, install_full, press
+from settings import ASSETS, IDENTITY, POPUP, button_center, install_current, install_full, press
 
 DASHBOARD = {
     'features/chatgpt/dashboard.css': '9269039b50dd060111339915bf7d831d02488884b8a3097e12d6bd4a5483eb4c',
@@ -314,7 +314,7 @@ Rerun from the beginning after interruption.
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--browser', type=Path, help='combined static Manganese executable')
     target.add_argument('--hydrogen', type=Path, help='pinned Hydrogen r2 executable')
-    parser.add_argument('--suite', type=Path, required=True, help='production dist/extension-suite from extensions 7e3cbdc')
+    parser.add_argument('--suite', type=Path, required=True, help='production dist/extension-suite from extensions 7e3cbdc unless the selected mode names another pin')
     parser.add_argument('--tinyland', type=Path, help='drive the browser through native Wayland input')
     return parser
 
@@ -323,6 +323,7 @@ def main() -> None:
     parser = suite_parser(__file__, __doc__, ' --full --organizer --chats')
     parser.add_argument('--organizer', action='store_true', help='open the installed ChatGPT Organizer twice offline')
     parser.add_argument('--full', action='store_true', help='install the complete suite instead of just Allow Right-Click')
+    parser.add_argument('--current', action='store_true', help='verify and launch the unmodified extensions a5b5f69e suite')
     parser.add_argument('--chats', action='store_true', help='serve three local read-only Organizer chats with --full --organizer')
     if not sys.argv[1:]:
         parser.print_help()
@@ -332,11 +333,23 @@ def main() -> None:
         parser.error('--tinyland requires --browser')
     if args.chats and not (args.full and args.organizer):
         parser.error('--chats requires --full --organizer')
+    if args.current and (not args.browser or args.full or args.organizer or args.chats or args.tinyland):
+        parser.error('--current requires --browser and cannot be combined with legacy or Tinyland checks')
     prepare_loopback()
     with tempfile.TemporaryDirectory() as directory:
         profile = Path(directory) / 'profile'
         profile.mkdir(mode=0o700)
         root = Path(directory).resolve() / 'extension-files'
+        if args.current:
+            install_current(args.suite.resolve(strict=True), root)
+            print('verified complete extensions a5b5f69e suite', flush=True)
+            with renderer_pool.delegated(), connected(args.browser, profile, extensions=(root,)) as client:
+                expected = {'id': IDENTITY, 'name': 'dl', 'version': '0.1.0', 'path': str(root), 'enabled': True}
+                observed = client.send('Extensions.getExtensions').get('extensions')
+                if observed != [expected]:
+                    raise ValueError(f'wrong installed suite inventory: {observed!r}')
+                print('current suite installed', flush=True)
+            return
         package(args.suite.resolve(strict=True), root, args.full, args.organizer)
         check = (partial(exercise_organizer, full=args.full, chats=args.chats) if args.organizer else
                  partial(exercise, full=args.full, hydrogen=bool(args.hydrogen)))

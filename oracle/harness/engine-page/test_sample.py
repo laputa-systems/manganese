@@ -438,6 +438,32 @@ class SampleTests(unittest.TestCase):
                     if process.poll() is None:
                         process.kill()
 
+    def test_current_suite_checks_every_path_and_byte(self) -> None:
+        import settings
+
+        digest = hashlib.sha256(b'original').hexdigest()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(settings, 'CURRENT_SUITE', {'chunks/test.js': digest}):
+            root = Path(tmp)
+            suite = root / 'suite'
+            asset = suite / 'chunks/test.js'
+            asset.parent.mkdir(parents=True)
+            asset.write_bytes(b'original')
+            settings.install_current(suite, root / 'clean')
+            self.assertEqual((root / 'clean/chunks/test.js').read_bytes(), b'original')
+            (suite / 'extra').touch()
+            with self.assertRaisesRegex(ValueError, 'extra'):
+                settings.install_current(suite, root / 'extra')
+            (suite / 'extra').unlink()
+            asset.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'asset differs'):
+                settings.install_current(suite, root / 'changed')
+            asset.unlink()
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                settings.install_current(suite, root / 'missing')
+            asset.symlink_to(root / 'clean/chunks/test.js')
+            with self.assertRaisesRegex(ValueError, 'invalid current suite path'):
+                settings.install_current(suite, root / 'linked')
+
     def test_hacker_news_recording_must_match_before_launch(self) -> None:
         import hacker_news
         with tempfile.TemporaryDirectory() as tmp:

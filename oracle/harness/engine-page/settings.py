@@ -31,6 +31,55 @@ POPUP = {
 }
 IDENTITY = 'iollcidiekkhoepdpmghaihbjccfkhla'
 
+CURRENT_SUITE = {
+    'chunks/settings-BF64ZqpB.js': '6b7a85e276d439f83dc9407acdfa1467305a3ca9f140e95ded3c2ff59f0cb74e',
+    'defuddle_wasm_bg.wasm': 'cd17c75f15ca92202d6ec58feac128f4d7ef5df3c3ec0341dbf0e6850e97d3a2',
+    'features/chatgpt/dashboard.css': '7e525b2c8f7ecf23dd52abbc41c10be25ae87250b8e8182fb724fa1bc98670e2',
+    'features/chatgpt/dashboard.html': '8959e1ea3bf1e689f020ff4fd56c656c63c47b237898e721f71a1309085417a0',
+    'features/chatgpt/dashboard.js': 'c46cbed0c18f5c24c981bdcb166b28ded587504e6adf7d51d6dfba23292cf003',
+    'features/onefile/offscreen.html': 'beb5dec980c83079d28ffb6736fb2cfd7f507958f248096594fc17f4b68557d0',
+    'features/onefile/offscreen.js': '524e4472da724e188eb12e876954503c0c063958265286841fdbcfd976c27e64',
+    'icons/128.png': '6d851c0d44b3fd734c025e8b405ee035114065275c7bda249bbbcde40bbbd1e0',
+    'icons/16.png': '19619610a174b163e419f39cf3f1e3106fcda5156a2e2dea1433a0145b8ce266',
+    'icons/32.png': 'b56024db02571d9267d6a0cf2743150478777268c3e95da3db899af4fcf9e1fd',
+    'icons/48.png': 'e2377d73ba37b39bee5778ed360b9a8d24a9ac5bdf9bf47fe511ea4289466b51',
+    'icons/icon.svg': '3e99d7ebc5d52d2fcc68bdc52d5876da275ca48c50a2a0ce11670da284981adc',
+    'inject/allow-right-click/core.js': 'e47da93903280c1906eed6676548520b1c6f972507705ea4e8ef7370f6598995',
+    'inject/allow-right-click/listen/isolated.js': '1812988a1c70b8e938f5df68343ff6c06ac7a95584c8752b12dcb3252a5a45d2',
+    'inject/allow-right-click/listen/main.js': 'f4e3bdbc18833886992eec48a209da3b1c29989fb2538700bcecb41474234a30',
+    'inject/allow-right-click/mouse.js': '708fe2a9391fab386fee41eaa7170870dc66f7f8e0a028a7807668cfe00702ea',
+    'inject/allow-right-click/styles.js': '00889fb4324cbda8a33c55a3a34ac340686b7b2c9c504f4023c21268fe5e30f8',
+    'inject/allow-right-click/user-select/isolated.js': 'a5be9c9c1536bf480bae7e4140e74f41aa28930d8205ddcedecdd1c44f264f3a',
+    'inject/allow-right-click/user-select/main.js': '5e37da42b055f473a549efbf80b7adc219c5a6d84855148abddf7ced92945e1a',
+    'inject/onefile/capture.js': 'fe886f112fb5b9a2752beba7595ff31c414d193bc88dd69735f394bbcfdb198a',
+    'inject/onefile/loader.js': 'a2439ef822314d3c9d9e2a19e40189c08f2f44fdabe0d8671471333cb501a2b5',
+    'manifest.json': '9a4ebbc264677503cd9449ee5f39929549e588ee960359fecc3414940c30307a',
+    'options.css': '7a10fd4b0e1ccb23e44c943d751087640eb8d11f31b4b3790eeb8dd98d5a6f7f',
+    'options.html': '9fa06d4408ef15cb65a9b2e76097e708129a4a42aa5312a7492d2e365e2e4962',
+    'options.js': '378554b0f0271b4d1082339b7155ce19568112fe4f3915859e5cf946f30c9f4e',
+    'popup.css': 'cf9b822d0f14d2aed9ea2e5cc0a52143bac62dc45f3c04d5616a1bd35e5129f8',
+    'popup.html': '800bd3b9a9b17b185c4265f7e8cddfc41afa22faea430076f5236f72c87e9b4e',
+    'popup.js': '05f537009c2a16c3f9e628e3c8dfdd743ade14a9ddba9ad4495763a00b3d77d5',
+    'rules/youtube-headers.json': '0b036680c3deceb80f9fc7231920c46b0f131fce8208fac987e20b03fe58b0f0',
+    'service-worker.js': 'a03601a18fe027394102cd64824c0a2bb09300ceaec5c8b8f5a0259951be2b4a',
+}
+
+
+def install_current(suite: Path, root: Path) -> None:
+    shutil.copytree(suite, root, symlinks=True)
+    directories = {parent.as_posix() for name in CURRENT_SUITE for parent in Path(name).parents if parent != Path('.')}
+    expected = set(CURRENT_SUITE) | directories
+    actual = {path.relative_to(root).as_posix() for path in root.rglob('*')}
+    if actual != expected:
+        raise ValueError(f'current suite paths differ: missing {sorted(expected - actual)}, extra {sorted(actual - expected)}')
+    for name in expected:
+        path = root / name
+        if path.is_symlink() or (not path.is_dir() if name in directories else not path.is_file()):
+            raise ValueError(f'invalid current suite path: {name}')
+    for name, digest in CURRENT_SUITE.items():
+        if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f'current suite asset differs: {name}')
+
 
 def install_full(suite: Path, root: Path) -> None:
     shutil.copytree(suite, root, ignore=shutil.ignore_patterns('_metadata'))
