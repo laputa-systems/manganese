@@ -87,7 +87,28 @@ This is the single plan for this repository: all current and future work, and th
   with XSH linker `9fd9ac28` and Rust `nightly-2026-11-09`. The
   x86-64 ELF has PIE set and no dynamic dependencies. Its SHA-256 is
   `b61a784d6e32ba45d6670c19f3512706203af8239a9ed6d94765a0d612b15e7d`.
-  Warm replay alone does not attest a clean build from that tree.
+  A fresh checkout of `7bd951ff` on Threadripper with the pinned
+  system-allocator donor and its vcpkg cache produced SHA-256
+  `1c302bc1c86c5b06df91b47b4679c5b932541e02ba96233185e55bdebf0785db`.
+  **Byte reproduction failed.** Both executables report
+  `7bd951ffb358`. The 15,353 Crabc extraction records agree after
+  normalizing checkout, staging and Cargo output paths. Both `.text`
+  and `.rodata` differ. Generated Rust paths identify each checkout.
+  Both binaries also contain OpenSSL paths from an older vcpkg stage.
+  Treat path dependence as one confirmed source of differences.
+  Neither build attests the original working tree or qualifies for use.
+
+  From the recovery store run `sha256sum -c replay/SHA256SUMS` to
+  check the second binary, tool versions, source trees, generated
+  manifests, native input hashes, traces and logs. For the baseline
+  use a clean checkout with `TMPDIR=$PWD/.work/tmp`, set
+  `LADYBIRD_ROOT` to the qualified donor, `PROBE` to the pinned
+  Vanadium `tools/libweb-probe`, `CRABC_STATIC` to the verified
+  archive and `XSH_SOURCE` to a checkout containing the linker.
+  The donor uses CPython 3.13.18. Run
+  `agent-admit --memory-max 8G --wait 5m -- cpu-slot run --cpus 4 -- sh oracle/harness/engine-page/replay.sh --static-crabc-browser`.
+  For MNG-6 require stable source paths and independent cache inputs
+  before comparing the corrected binaries byte for byte.
   Run builds and qualification inside `agent-admit` and `cpu-slot`.
   The last paired baseline is [Manganese `2a65c175`](https://github.com/laputa-systems/manganese/commit/2a65c1750e127b0c49139a3545e631fb6fb35fee)
   with [Vanadium `3d90456e`](https://github.com/laputa-systems/vanadium/commit/3d90456efb029a6797590586ec12d0733c253003).
