@@ -1,4 +1,7 @@
 .workspace.dependencies."web-protocol".git as $source |
 select($source | type == "string" and length > 0) |
 select(.patch[$source] == null) |
+# Cross-unit promotion in kbvm gives local symbols unstable LLVM suffixes.
+select(.profile.release.package.kbvm == null) |
+.profile.release.package.kbvm = {"codegen-units":1} |
 .patch[$source] = {"web-protocol":{path:$protocol}}
