@@ -2659,7 +2659,7 @@ the ten-tab crawler and the broader managed launch suite.
 ### Managed SDK tests
 
 Use the [static browser](#static-browser) and set `SHADOWDRIVER_SOURCE`
-to a Git checkout containing `5ff073fa129a0fa27729bc8f694cf089ac72459a`.
+to a Git checkout containing `8b83347f1351b48a37b3bd5016d5b2be3e1d07fa`.
 The runner stages that workspace intact because removing a member
 changes Cargo's lockfile. It verifies the upstream lockfile and builds
 only the Rust SDK test targets offline. No Python or Node client runs.
@@ -2692,9 +2692,10 @@ the staged path and the process name. The only [patch](../native-shadowdriver/li
 selects the supported headless arguments for this runner, including
 on reconnect. It requires the sandbox and refuses extensions.
 For `BrowserNative` it adds [`--user-agent-policy=native-only`](../../../docs/development.md#native-browser).
-The SDK compares the process arguments across reconnects. On the
-default Linux launcher both identity modes had identical arguments,
-so the SDK could reuse the wrong browser.
+The default Linux launcher uses the same arguments for both identity
+modes. The SDK now checks the managed PID and mode in `browser-identity`
+alongside the live executable and arguments. Close warm browsers from
+older SDK versions before reconnecting. The profile can be reused.
 
 The client needs Alpine's `/bin/ps` from procps and its shared
 libraries to find a live owner without the PID file. The runner
@@ -2726,18 +2727,22 @@ under `$HOME/.s` to the scratch directory works.
 
 The runner checks the exit status and the pinned Rust toolchain's
 JSON test report. A successful process with zero matching tests
-is a failure. On the static browser the two tab checks and the
-persistent close and reconnect test passed. The latter checks the
-same port, process and metadata across reconnect, then verifies
-shutdown. Only Hydrogen missed the identity mismatch case. The SDK
-rejected the macOS compatibility test on Linux for both browsers.
+is a failure. At `8b83347f`, `chromium_persistence` passed 4/4 on both
+Hydrogen r2 and published Crabc `6dca7b73`. Both identity orders reject
+missing or stale metadata, a mode from another process and a change
+of mode on a warm process. An explicit external connection still
+reports unverified launch policy. On Linux the compatibility test
+requires the macOS-only option to fail before profile creation, then
+checks a supported launch and reconnect. The positive macOS launch
+still requires its own platform run.
 
 Use `--browser "$TMPDIR/target/x86_64-unknown-linux-musl/release/manganese"`
 with `--target chromium_persistence` to check the `make native-release`
-control. With the new launch policy this passed three of four,
+control. At the previous pin this passed three of four,
 including the missing and stale metadata cases, both identity orders
 and the explicit external connection. The SDK rejects the macOS
-compatibility option on Linux. Keep this group red.
+compatibility option on Linux. This separate control has not been
+requalified with the current SDK.
 
 With SDK `5ff073fa` the published Crabc browser at `4efaac42` reproduced
 the same four failures as the earlier native run below. The separate

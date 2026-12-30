@@ -46,7 +46,7 @@ case $mode in
             test -x "$MANGANESE" || { echo 'build make native first' >&2; exit 1; }
         fi ;;
 esac
-revision=5ff073fa129a0fa27729bc8f694cf089ac72459a
+revision=8b83347f1351b48a37b3bd5016d5b2be3e1d07fa
 if [ "$mode" = suite ]; then
     mkdir -p "$CARGO_TARGET_DIR"
     stage=$(mktemp -d "$CARGO_TARGET_DIR/suite.XXXXXXXX")
