@@ -121,9 +121,9 @@ This is the single plan for this repository: all current and future work, and th
   ```sh
   set -eu
   store="$HOME/.local/share/manganese/path-4efaac42"
-  (cd "$store" && sha256sum -cs SHA256SUMS)
-  (cd "$store/cache" && sha256sum -cs ../ports.sha256)
-  (cd "$store/toolchain" && sha256sum -cs SHA256SUMS)
+  (cd "$store" && sha256sum -c SHA256SUMS)
+  (cd "$store/cache" && sha256sum -c ../ports.sha256)
+  (cd "$store/toolchain" && sha256sum -c SHA256SUMS)
   rebuild="$PWD/oracle/harness/engine-closure/rebuild.sh"
   published="$HOME/.local/share/manganese/store/sha256/6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba"
   for root in replay-a replay-second; do
@@ -369,8 +369,8 @@ This is the single plan for this repository: all current and future work, and th
 
   Repeat the Tinyland journey and installed proof with the local Crabc
   build. In `~/.local/share/manganese/frame-ba11c46f`, run
-  `sha256sum -cs SHA256SUMS && sha256sum -cs host.sha256` and
-  `(cd image && sha256sum -cs SHA256SUMS)`. Both static browsers passed
+  `sha256sum -c SHA256SUMS && sha256sum -c host.sha256` and
+  `(cd image && sha256sum -c SHA256SUMS)`. Both static browsers passed
   12 paired TodoMVC frames, 102 journeys and 178 protected contracts.
   The opt-in artifact pins and production defaults are unchanged.
 
