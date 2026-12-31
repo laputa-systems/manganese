@@ -185,6 +185,12 @@ def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | 
     presented_png(output, after_copy)
     if screenshot_png(client, page) != after_copy:
         raise ValueError('dismissing the copy notification changed the page capture')
+    # The installed worker schedules removal of its page overlay after a successful copy.
+    # Starting another copy earlier lets the first timer remove the second overlay.
+    wait_for(client, page, "String(document.querySelector('youtube-transcript-progress') === null)", 'true')
+    if screenshot_png(client, page) != underlying:
+        raise ValueError('the completed copy did not restore the original video page')
+    presented_png(output, underlying)
     print('cancelled an isolated write, then copied exact SRT bytes to a second Wayland client', flush=True)
     peer_command(runtime, b'\x08' + len(marker).to_bytes(2, 'little') + marker)
     text(client, page, copy)

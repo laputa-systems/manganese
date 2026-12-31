@@ -2315,7 +2315,10 @@ for the unmodified `dist/extension-suite` from extensions
 `a5b5f69efcd90f696fd86ac4b342ebaf99777c0f`. Run the headless probe
 on isolated loopback under the delegated browser limits. It checks
 the exact tree and all 30 digests before startup, then queries the
-installed inventory. The published Crabc browser rejects this manifest
+installed inventory. Only the exact optional declaration
+`["https://*/*"]` is recognized. The loader reports it as withheld
+and adds nothing to the script or request hosts. This does not
+implement consent or revocation. The published Crabc browser rejects this manifest
 before DevTools starts. A matching distribution gives no credit for
 the seven component workflows.
 
@@ -2327,8 +2330,11 @@ and checks a fixed list of eight names recorded with Node v26.14.0.
 Reproduce that control with `node run/list.cjs "$SUITE/defuddle_wasm_bg.wasm"`
 in `~/.local/share/manganese/worker-policy-5689132`. The test
 also requires the script and object violation events and visible
-fallback content. This leaves the full installed worker to the
-[transcript test](#reading-a-video-transcript).
+fallback content. It then installs the unchanged suite, requests
+subtitles over its normal external interface and uses the debugger
+to run the same export in that worker. This checks the worker's
+package access and execution policy. The Tansu save workflow still
+needs its own test.
 
 The browser passes the manifest's Wasm decision to `lb_run_extension`
 before the preload runs. Tag 86 restricts scripts to self. Tag 158
@@ -2506,7 +2512,10 @@ Wayland client reads the selection through a pipe. Compare every
 byte, including the timestamps, UTF-8 and final newline.
 
 Wait for the success notification to replace the prompt. Dismiss
-it and compare the video page with the presented frame. Start
+it and compare the video page with the presented frame. Wait for
+the extension to remove its progress overlay and compare both
+frames with the original video. The first copy schedules removal
+after 1.8 seconds and could otherwise remove the next overlay. Start
 another copy and close the worker while the prompt is visible.
 Require the prompt to disappear, the request to reject and a late
 approval to leave the second client's marker intact. After the

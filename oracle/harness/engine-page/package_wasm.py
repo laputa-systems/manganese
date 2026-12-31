@@ -1,4 +1,4 @@
-"""Check installed worker CSP with the pinned suite's binary in a reduced package."""
+"""Check the installed suite's module worker and repeat with two reduced policy controls."""
 
 import argparse
 import hashlib
@@ -8,19 +8,21 @@ import subprocess
 import sys
 import tempfile
 
-from journey import capture, extension_path_id, prepare_loopback, renderer_pool, unpacked
+from journey import capture, extension_path_id, prepare_loopback, renderer_pool, text, unpacked, worker_session
 from right_click import wait_for
-from settings import CURRENT_SUITE
+from settings import CURRENT_SUITE, IDENTITY, install_current
+from transcript import SUBTITLES, video
 
-WORKER = """
-async function probe() {
+GRANTED = ['EvalError', 'allowed', 'application/wasm', 1153610,
+           'hackernews\nsubstack\nreddit\ngithub\ngmail\nchatgpt\nmastodon\ntwitter']
+PROBE = """
+async function probe(url) {
     const denied = callback => {
         try { callback(); } catch (e) { return e.name; }
         return 'allowed';
     };
     const stringCode = denied(() => eval('1 + 1'));
     const wasm = denied(() => new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])));
-    const url = new URL('defuddle_wasm_bg.wasm', import.meta.url);
     let response;
     try { response = await fetch(url); }
     catch (error) { return [stringCode, wasm, error.name]; }
@@ -38,8 +40,10 @@ async function probe() {
     api.__wbindgen_add_to_stack_pointer(16);
     return [stringCode, wasm, response.headers.get('Content-Type'), bytes.byteLength, names];
 }
+"""
+WORKER = PROBE + """
 chrome.runtime.onMessage.addListener((_, sender, reply) => {
-    probe().then(reply, error => reply(String(error)));
+    probe(new URL('defuddle_wasm_bg.wasm', import.meta.url)).then(reply, error => reply(String(error)));
     return true;
 });
 """
@@ -56,10 +60,7 @@ def check(browser: Path, root: Path, grant: bool) -> None:
     url = f'chrome-extension://{extension_path_id(root)}/test.html'
     with unpacked(browser, root) as client, capture.visit(client, url) as page:
         result = client.evaluate(page, 'chrome.runtime.sendMessage({})', timeout=15)
-        expected = ['EvalError', 'CompileError', 'TypeError']
-        if grant:
-            expected = ['EvalError', 'allowed', 'application/wasm', 1153610,
-                        'hackernews\nsubstack\nreddit\ngithub\ngmail\nchatgpt\nmastodon\ntwitter']
+        expected = GRANTED if grant else ['EvalError', 'CompileError', 'TypeError']
         if result != expected:
             raise ValueError(f'{sources}: expected {expected!r}, got {result!r}')
         print(sources, result, flush=True)
@@ -68,6 +69,20 @@ def check(browser: Path, root: Path, grant: bool) -> None:
             document.getElementById('fallback').offsetWidth > 0
         ])""", '[[["object-src","data"],["script-src-elem","https://example.test/remote.js"]],true,true]')
         print('blocked remote script and embedded document, displayed object fallback', flush=True)
+
+
+def installed(browser: Path, root: Path) -> None:
+    with unpacked(browser, root) as client, capture.visit(client, 'data:text/html,blank') as page:
+        video(client, page, None)
+        command = f"chrome.runtime.sendMessage('{IDENTITY}', {{action:'getSubtitle'}})"
+        if client.evaluate(page, command, timeout=16) != {'transcript': SUBTITLES}:
+            raise ValueError('the installed worker did not return the expected subtitles')
+        _, worker = worker_session(client, IDENTITY)
+        text(client, worker, "globalThis.moduleResult = 'pending'; (" + PROBE + """)(
+            chrome.runtime.getURL('defuddle_wasm_bg.wasm')
+        ).then(value => moduleResult = JSON.stringify(value), error => moduleResult = String(error)); 'started'""")
+        wait_for(client, worker, 'moduleResult', json.dumps(GRANTED, separators=(',', ':')))
+        print('installed suite worker returned subtitles and ran the packaged extractor list', flush=True)
 
 
 def main() -> None:
@@ -112,6 +127,8 @@ Ctrl-C requests cleanup (130). A second Ctrl-C forces exit. Restart from the beg
         (root / 'worker.js').write_text(WORKER, encoding='utf-8')
         for grant in (False, True):
             check(args.browser.resolve(strict=True), root, grant)
+        install_current(args.suite.resolve(strict=True), root / 'suite')
+        installed(args.browser.resolve(strict=True), root / 'suite')
 
 
 if __name__ == '__main__':

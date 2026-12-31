@@ -555,6 +555,11 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     }
                 }
                 "declarative_net_request" if ruleset.is_none() => ruleset = Some(rules::resource(&mut tokens)?),
+                "optional_host_permissions" if metadata.insert(field.clone()) => {
+                    let hosts = strings(&mut tokens)?;
+                    if hosts != ["https://*/*"] { return Err(invalid()); }
+                    withheld.extend(hosts);
+                }
                 "host_permissions" if request_hosts.is_empty() => {
                     request_hosts = strings(&mut tokens)?.iter().map(|s| pattern(s)).collect::<io::Result<_>>()?;
                 }
@@ -804,6 +809,23 @@ mod tests {
         assert_eq!(observer.scripts[0].request_hosts.len(), 1);
         assert!(read("scripting", "http").is_err());
         assert!(read("activeTab", "https").is_err());
+        let optional = |origins: &str| {
+            let manifest = format!(r#"{{"manifest_version":3,"name":"Orders","version":"1",
+                "action":{{"default_popup":"popup.html"}},
+                "background":{{"service_worker":"worker.js","type":"module"}},
+                "permissions":["scripting","webRequest"],"host_permissions":["https://a.test/*"],
+                "optional_host_permissions":{origins}}}"#);
+            fs::write(root.join("manifest.json"), manifest).unwrap();
+            read_extensions(std::iter::once(root.as_path()), true)
+        };
+        let pending = optional(r#"["https://*/*"]"#).unwrap();
+        assert_eq!(pending.scripts[0].withheld, ["https://*/*"]);
+        assert_eq!(pending.inventory[0].script_origins, scripts.inventory[0].script_origins);
+        assert_eq!(pending.scripts[0].request_hosts, observer.scripts[0].request_hosts);
+        assert!(!pending.inventory[0].active_tab);
+        for unsupported in [r#"["http://*/*"]"#, r#"["https://*/*","https://*/*"]"#, "[]"] {
+            assert!(optional(unsupported).is_err());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
