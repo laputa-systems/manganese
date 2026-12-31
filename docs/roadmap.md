@@ -312,9 +312,25 @@ This is the single plan for this repository: all current and future work, and th
   passed on Hydrogen and both native runtimes at `6640163c`. All six
   recorded paths loaded. Tinyland clicks hid both replies, brought the
   sibling into view and restored the original comment pixels on reopening.
-  A deliberately missing request failed the replay. The logo remains
-  blank and native screenshot capture rejected the page. Repeat the
+  A deliberately missing request failed the replay. The logo was blank
+  in that build and native screenshot capture rejected the page. Repeat the
   interaction signed in with the owner at O1.
+
+  **Desktop images.** At `d18929ca` with Vanadium `139089d3`, both
+  static browsers matched the [eight Tinyland image fixtures](../oracle/harness/engine-page/README.md#same-origin-png-jpeg-and-webp-files)
+  and the XML-declared SVG variant. Hydrogen r2 decoded both canvas
+  exports with the expected dimensions and alpha. Both browsers rejected
+  external SVG resources, unrelated XML, a mismatched media type and a
+  truncated GIF. The Crabc executable measured 193,347,208 bytes.
+
+  Before the layout fix both browsers skipped the stylesheet image on
+  Hacker News. The initial layout now drains those requests before
+  commit ends. Both browsers served all six paths, rendered the logo
+  and vote arrows, restored the full expanded frame, and passed 102
+  journeys and 178 protected contracts. Verify `SHA256SUMS` in
+  `~/.local/share/manganese/images-2eda1a35` and its `before-layout`
+  directory. The [AVIF hold](../work/decisions/mng-64-avif.json)
+  keeps MNG-64 open. No AVIF decoder work resumed.
 
   **Fragment history.** Run the [navigation check](../oracle/harness/engine-page/README.md#same-document-history)
   on Hydrogen r2 and both static browsers at `46d256ca` with Vanadium
