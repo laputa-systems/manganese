@@ -176,7 +176,7 @@ This is the single plan for this repository: all current and future work, and th
   did not run. Dialog, popup and both frame checks remain red.
   Both guests repainted after trusted input in both display modes.
   Only Hydrogen finished the 1280 by 720 form workflow. Both Manganese
-  runs stopped at `Accessibility.getFullAXTree`. Keep MNG-25–27 open.
+  runs stopped at `Accessibility.getFullAXTree` on that baseline.
   Check `~/.local/share/manganese/clients-9d3905b5/SHA256SUMS` for
   the filtered receipts on Threadripper.
 
@@ -187,9 +187,26 @@ This is the single plan for this repository: all current and future work, and th
   178 protected documents each, including the focused Ctrl+A journey
   with canceled and accepted keydown. The isolated Crabc guest still
   failed both browser-use forms. The separate `browser_harness`
-  helper uses `SelectAll`, a native key code, Backspace and split
-  character phases. Replay that sequence before repeating the guest
-  check. Receipts are in `~/.local/share/manganese/select-cdac7023`.
+  helper uses `SelectAll`, Backspace and split character phases.
+  Receipts are in `~/.local/share/manganese/select-cdac7023`.
+
+  **Reactor capture passed.** At `5cf192c4`, Crabc `2615f82e` and
+  musl `9460432c` passed 101 browser journeys and all 178 protected
+  contracts each. In the isolated Crabc guest and Hydrogen, both
+  headed and headless, every pixel matched both 800 by 600 references
+  before and after trusted input. All four bctl Shadowdriver runs
+  found Name, submitted Ada Lovelace and captured a 1280 by 720 PNG.
+  Verify `~/.local/share/manganese/accessible-2615f82e/SHA256SUMS`
+  on Threadripper. Apply its `candidate-image.patch` to a separate
+  bctl `812462e7d` checkout to replay the candidate. No opt-in or
+  default appliance image was promoted.
+
+  MNG-25 and MNG-26 remain open. Both browser-use modes read the
+  computed controls. The running helper omitted the native virtual
+  key code and failed at the initial shifted letter. Agent-browser
+  reported an unknown method for `Accessibility.enable`. The named
+  control journey uses content quads. A separate `DOM.getBoxModel`
+  call for the same button returned unsupported on both native builds.
 
   **Reactor files.** The [transfer test](../oracle/harness/engine-page/reactor_transfer.py)
   is red on the Manganese upload. With bctl `2a94f7ec3` both guests
