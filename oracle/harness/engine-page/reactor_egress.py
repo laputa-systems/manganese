@@ -1,6 +1,8 @@
 """Verify bctl host name resolution, policy denial and relay loss inside both Reactor appliances."""
 import argparse
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
 from enum import Enum, auto
 import json
 import os
@@ -29,8 +31,17 @@ def supervisor_record(line: str, port: int) -> RelayRecord | None:
     return None
 
 
-def trial(binary: Path, root: Path, image: Image) -> None:
-    name = 'egress-' + image.value
+@dataclass(frozen=True)
+class Guest:
+    name: str
+    files: Path
+    endpoint: str = field(repr=False)
+
+
+@contextmanager
+def guest(binary: Path, root: Path, image: Image, *, grant_input_bin: bool = False,
+          keep_session: bool = False) -> Iterator[Guest]:
+    name = 'guest-' + image.value
 
     def call(verb: str, *flags: str) -> dict[str, object]:
         result = subprocess.run([binary, verb, name, *flags, '--json'], capture_output=True, timeout=180)
@@ -42,6 +53,8 @@ def trial(binary: Path, root: Path, image: Image) -> None:
         return response
 
     flags = ['--image', image.value, '--adblock', 'off'] if image is Image.NATIVE else []
+    if grant_input_bin:
+        flags.append('--grant-input-bin')
     cleanup = [('down',), ('rm',)]
     try:
         sessions = call('up', '--profile', name, '--headless', '--allow-private', '100.96.0.1/32', *flags).get('sessions')
@@ -57,8 +70,9 @@ def trial(binary: Path, root: Path, image: Image) -> None:
         if not host or not host.endswith('.localhost') or not host.removesuffix('.localhost').isalnum():
             raise ValueError('invalid CDP host')
         (root / 'hosts').write_text(f'127.0.0.1 localhost {host} denied.test\n100.96.0.1 orders.test\n', encoding='ascii')
-        with closing(journey.capture.Cdp.connect(endpoint)) as client:
-            port = routes(client, root, image)
+        yield Guest(name, root / 'files' / name, endpoint)
+        if keep_session:
+            cleanup.remove(('rm',))
     finally:
         primary = sys.exception()
         failures = []
@@ -70,7 +84,12 @@ def trial(binary: Path, root: Path, image: Image) -> None:
                 print(f'{name} cleanup {command[0]}: {error}', file=sys.stderr)
         if failures and primary is None:
             raise RuntimeError(f'{name} cleanup failed') from failures[0]
-    log, = (root / 'logs').glob(f'bctl-{name}-*/supervisor.log')
+
+
+def trial(binary: Path, root: Path, image: Image) -> None:
+    with guest(binary, root, image) as session, closing(journey.capture.Cdp.connect(session.endpoint)) as client:
+        port = routes(client, root, image)
+    log, = (root / 'logs').glob(f'bctl-guest-{image.value}-*/supervisor.log')
     lines = log.read_text(encoding='utf-8').splitlines()
     records = set()
     for line in lines:
@@ -115,10 +134,10 @@ def routes(client: journey.capture.Cdp, root: Path, image: Image) -> int:
     return port
 
 
-def main() -> None:
-    parser = journey.capture.Parser(description=__doc__, allow_abbrev=False,
+def arguments(script: Path, description: str | None) -> argparse.Namespace:
+    parser = journey.capture.Parser(description=description, allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""Use checkout TMPDIR on Threadripper.
-agent-admit --memory-max 4G -- cpu-slot run --cpus 3 -- unshare -Urnm python3 -B oracle/harness/engine-page/reactor_egress.py BCTL RUNTIME IMAGES
+agent-admit --memory-max 4G -- cpu-slot run --cpus 3 -- unshare -Urnm python3 -B oracle/harness/engine-page/{script.name} BCTL RUNTIME IMAGES
 The fixture uses a private bctl home, temporary image copies and loopback only.
 Exit 1 on failure and 2 for invalid arguments. Ctrl-C cancels the trial (130).
 Discard partial results and repeat from the beginning.
@@ -126,16 +145,21 @@ Discard partial results and repeat from the beginning.
     parser.add_argument('binary', type=Path, help='bctl executable')
     parser.add_argument('runtime', type=Path, help='directory containing nanos-krun')
     parser.add_argument('images', type=Path, help='directory with both built image triples')
-    version = f'%(prog)s 1 (source sha256 {digest(Path(__file__))[:12]})'
+    version = f'%(prog)s 1 (source sha256 {digest(script)[:12]})'
     parser.add_argument('-v', '--version', action='version',
                         version=version + ('\n' + journey.capture.FOOTER if sys.stdout.isatty() else ''))
     if not sys.argv[1:]:
         parser.print_help()
-        return
+        parser.exit()
     args = parser.parse_args()
     if not os.getenv('TMPDIR') or not os.getenv('CPU_SLOT_COUNT'):
         parser.error('set TMPDIR to checkout scratch and use cpu-slot')
     journey.prepare_loopback()
+    return args
+
+
+def main() -> None:
+    args = arguments(Path(__file__), __doc__)
     binary = args.binary.resolve(strict=True)
     with appliance(binary, args.runtime.resolve(strict=True), args.images.resolve(strict=True)) as root:
         for image in Image:
