@@ -4,12 +4,52 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
+- **Three parallel milestones (2026-12-31).** Prioritize the next
+  Laputa desktop trial. Use the same tickets and acceptance witnesses
+  for all three milestones. A beta result applies only to the tested
+  image, profile and workflows.
+
+  **Practical beta.** Start with an opt-in Crabc build under Tinyland
+  on amd64. Use an isolated, disposable profile and signed-out or
+  recorded pages. Exercise a real task from launch through restart
+  and rollback on one image. First reproduce the Hacker News interaction
+  (MNG-75), open a repository file and go back (MNG-72), and recover
+  committed state after interruption (MNG-70). Exercise the installed
+  suite from the desktop without a debugger (MNG-44, 46, 48–56 and
+  69). Verify denial and revocation before relying on optional access.
+  Record the exact build, site, failed action and smallest reproducer
+  in the owning ticket. Prioritize defects that interrupt these tasks.
+
+  Before use on live sites, require independent review of the exact
+  beta build's confinement, origin and permission boundaries, profile
+  isolation, network behavior and recovery. Run negative controls and
+  resolve any correctness or safety failures affecting those workflows.
+  Keep signed-in journeys with the owner at O1. The installed opt-in
+  pin predates the recent desktop and extension work. Recheck it or
+  qualify a new candidate before attributing those results to an image.
+
+  **Fleet convergence.** Preserve the Shadowdriver result and rerun
+  affected controls on changes. Continue bctl, deployment and rollback
+  independently. Give the ARM64 lane first call on the next available
+  build capacity alongside desktop work. Start with MNG-130 and reuse
+  the offline Crabc preflight. Keep host tools separate from target
+  archives. Qualify the same ARM64 binary at 4 KiB and 16 KiB, with
+  explicit allocator and GC checks, before claiming Aurora support.
+
+  **Engine maturity.** Keep the full web ledger, native dependency
+  reduction and upstream maintenance moving. Unrelated conformance
+  failures stay open without blocking a bounded beta trial. Preserve
+  the MNG-15 performance and compiler prerequisites, MNG-16 final
+  security review and R1 through R2 release gates. No beta result
+  promotes a build or changes a production default.
+
 - **Native closure resumed 2026-12-30.** Use the fleet `todo` from
   usr `ebdeed509a97552264487afc0cd2e502b67e9253` or a compatible
   successor. Run `todo check`, `todo ready` and `todo show ID`
   from the checkout. The [typed tickets](../work/tickets/) define
   prerequisites and acceptance. The coordinator assigns exclusive
-  branches from ready packets, with P0 first and numeric ID as a
+  branches from ready packets, with P0 first, then the milestone
+  priorities above and numeric ID as a
   tie-breaker. Packets do not grant a claim. Preserve the admitted
   case IDs in every profile. Missing, incorrect, unsupported, timed
   out, crashed and unexecuted cases remain open. After two attempts
