@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from typing import TypedDict
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
@@ -66,10 +67,19 @@ def inventory(binary: Path, trace: Path, *, live: bool = True) -> Inventory:
 
 
 def retained(binary: Path, trace: Path, directory: Path, *, verify: bool) -> Inventory:
+    if verify:
+        return snapshots(binary, trace, directory, verify=True)
+    if directory.exists() or directory.is_symlink():
+        raise FileExistsError(f'input directory already exists: {directory}')
+    with TemporaryDirectory(dir=directory.parent) as staging:
+        result = snapshots(binary, trace, Path(staging), verify=False)
+        Path(staging).rename(directory)
+        return result
+
+
+def snapshots(binary: Path, trace: Path, directory: Path, *, verify: bool) -> Inventory:
     result = inventory(binary, trace, live=False)
     manifest = directory / 'manifest.json'
-    if not verify:
-        directory.mkdir(mode=0o700)
     files: dict[str, str] = {}
 
     def snapshot(name: str) -> Path:

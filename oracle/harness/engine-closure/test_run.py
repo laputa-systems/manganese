@@ -222,8 +222,15 @@ class LinkTrace(unittest.TestCase):
                 obj.write_bytes(data)
                 subprocess.run(['llvm-ar', 'qc', archive, obj], check=True)
             subprocess.run(['llvm-ar', 'rcsT', thin, obj], check=True)
+            trace.write_text(f'trace: {archive}(a.o)\n')
+            before = set(root.iterdir())
+            with self.assertRaisesRegex(ValueError, 'unresolved archive member'):
+                link_trace.retained(binary, trace, store, verify=False)
+            self.assertEqual(set(root.iterdir()), before)
             trace.write_text(f'trace: {archive}(a.o)\n' * 2 + f'trace: {thin}({obj})\n')
             saved = link_trace.retained(binary, trace, store, verify=False)
+            with self.assertRaises(FileExistsError):
+                link_trace.retained(binary, trace, store, verify=False)
             manifest = json.loads((store / 'manifest.json').read_text())
             self.assertEqual(manifest['archive_positions'][str(archive)]['a.o'], [1, 2])
             self.assertEqual(set(manifest['sha256']), {str(obj), str(archive), str(thin)})
