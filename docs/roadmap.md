@@ -28,6 +28,26 @@ This is the single plan for this repository: all current and future work, and th
   pin predates the recent desktop and extension work. Recheck it or
   qualify a new candidate before attributing those results to an image.
 
+  **Fleet dependency gate.** Block promotion of a browser containing
+  OpenSSL under [STUF-148](https://github.com/laputa-systems/stuff/blob/main/work/tickets/STUF-148.json).
+  The published `6dca7b73` executable defines `EVP_DigestInit_ex`,
+  `EVP_PKEY_new` and `OSSL_PROVIDER_load`. Check the full published
+  digest below and run `llvm-nm -j --defined-only "$published"` to
+  reproduce. The network transport already uses Rustls and Graviola.
+  Ladybird's Rust LibCrypto calls OpenSSL behind its own interface.
+  Replace that backend with the fleet provider, retain the public
+  engine interfaces and compare the existing WebCrypto and certificate
+  tests. Require a clean link inventory as well as behavior checks.
+  A stripped symbol table cannot establish absence.
+
+  For Unicode, evaluate the standalone [node-build ICU4X producer](https://github.com/laputa-systems/node-build/tree/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x)
+  at the LibUnicode boundary. Start with UTF-16 normalization and case
+  mapping. Check lone surrogates, locale tailoring and exact persona
+  output against H07 before changing a consumer. Keep segmentation
+  separate because the producer documents dictionary differences.
+  The ARM64 donor results below measure the inherited implementation.
+  They do not approve those dependencies for distribution.
+
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback
   independently. Give the ARM64 lane first call on the next available
@@ -880,8 +900,9 @@ This is the single plan for this repository: all current and future work, and th
   [package inventory](../oracle/harness/engine-closure/native.tsv)
   matches 15 vcpkg archives contributing 1,935 retained path/member
   pairs to the `96427caf` development executable. It records the
-  package's SPDX fields and upstream locations. All uses remain
-  unreviewed. MNG-125 still needs the other inputs, license decisions
+  package's SPDX fields and upstream locations. OpenSSL is blocked
+  under STUF-148. Other uses remain unreviewed.
+  MNG-125 still needs the other inputs, license decisions
   and the corresponding proof for the published build.
 
   On Threadripper, set `TMPDIR` to checkout scratch and `store` to

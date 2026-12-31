@@ -63,8 +63,12 @@ while read -r port abi; do
             select(all(.[]; type=="string" and length>0 and .!="NOASSERTION" and .!="NONE")) | @tsv
         ' "$stage/spdx")
         package=$(sha256sum <"$zip")
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tunreviewed\n' \
-            "$archive" "$count" "$hash" "$metadata" "$abi" "${notice%% *}" "${package%% *}" "$binary"
+        approval=unreviewed
+        if [ "$port" = openssl ]; then
+            approval=blocked-STUF-148
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$archive" "$count" "$hash" "$metadata" "$abi" "${notice%% *}" "${package%% *}" "$binary" "$approval"
     done <"$stage/expected"
 done <"$stage/packages" >"$stage/matches"
 cut -f1 "$stage/expected" | LC_ALL=C sort >"$stage/wanted"
