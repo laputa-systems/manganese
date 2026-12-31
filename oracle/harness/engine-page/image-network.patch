@@ -12,7 +12,7 @@
              Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
 +            Self::Image => 4 << 20,
          }
-@@ -205,3 +206,33 @@
+@@ -205,3 +206,18 @@
 +fn has_mime(head: &HttpResponseHeaders, expected: &[u8]) -> bool {
 +    head.normalized_header(b"Content-Type").is_some_and(|value| {
 +        let mime = value.split(|&c| c == b';').next().unwrap_or_default();
@@ -20,24 +20,9 @@
 +    })
 +}
 +
-+enum ImageFormat { Png, Jpeg, Webp }
-+
-+impl ImageFormat {
-+    fn from_mime(mime: &[u8]) -> Option<Self> {
-+        if mime.eq_ignore_ascii_case(b"image/png") { return Some(Self::Png); }
-+        if mime.eq_ignore_ascii_case(b"image/jpeg") { return Some(Self::Jpeg); }
-+        if mime.eq_ignore_ascii_case(b"image/webp") { return Some(Self::Webp); }
-+        None
-+    }
-+
-+    fn matches(self, body: &[u8]) -> bool {
-+        match self {
-+            Self::Png => body.starts_with(b"\x89PNG\r\n\x1a\n"),
-+            Self::Jpeg => body.starts_with(&[0xff, 0xd8, 0xff]),
-+            Self::Webp => body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WEBP"),
-+        }
-+    }
-+}
++#[path = "../../../oracle/harness/engine-page/image_format.rs"]
++mod image_format;
++pub(crate) use image_format::ImageFormat;
 +
 -fn delivery(head: &HttpResponseHeaders, kind: Kind) -> io::Result<()> {
 +fn delivery(head: &HttpResponseHeaders, kind: Kind, body: &[u8]) -> io::Result<()> {
@@ -57,7 +42,7 @@
 -        Kind::Document => mime.eq_ignore_ascii_case(b"text/html"),
 +        Kind::Document | Kind::ChildDocument => mime.eq_ignore_ascii_case(b"text/html"),
          Kind::Style => mime.eq_ignore_ascii_case(b"text/css"),
-+        Kind::Image => ImageFormat::from_mime(mime).is_some_and(|format| format.matches(body)),
++        Kind::Image => ImageFormat::accepts(mime, body),
          Kind::Script => mime.eq_ignore_ascii_case(b"text/javascript") || mime.eq_ignore_ascii_case(b"application/javascript"),
 @@ -258,4 +264,6 @@
 -        delivery(&response.head, navigation.kind())?;
@@ -216,7 +201,7 @@
 +        Kind::Document | Kind::ChildDocument => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
          Kind::Script | Kind::Xhr => "*/*",
          Kind::Style => "text/css,*/*;q=0.1",
-+        Kind::Image => "image/png, image/jpeg, image/webp",
++        Kind::Image => "image/png, image/jpeg, image/webp, image/gif, image/bmp, image/x-icon, image/jxl, image/svg+xml",
      });
 @@ -58,2 +59,4 @@
              Kind::Style => ("same-origin", "no-cors", "style"),

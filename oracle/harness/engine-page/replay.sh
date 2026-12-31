@@ -219,6 +219,8 @@ if [ "$variant" = static ]; then
     sha256sum "$patches/navigator.patch"
     cat "$images/decoded_image_data.rs" "$probe/local-image.rs" >"$root/$images/decoded_image_data.rs"
     cp "$images/shared_resource_request.rs" "$root/$images/"
+    mkdir -p "$root/Libraries/LibWeb/HTML"
+    cp Libraries/LibWeb/HTML/SharedResourceRequest.cpp "$root/Libraries/LibWeb/HTML/"
     cp Libraries/LibWeb/Rust/src/html/bitmap_image.rs "$root/${keys%/*}/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/image.patch"
     sha256sum "$probe/local-image.rs" "$patches/image.patch"

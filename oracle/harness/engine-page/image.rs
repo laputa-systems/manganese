@@ -1,4 +1,5 @@
-//! Single-frame PNG, JPEG and WebP images for the embedded software renderer.
+//! Single-frame images for the embedded software renderer.
+use crate::network::ImageFormat;
 use std::os::fd::IntoRawFd;
 
 use img_png::{ColorType, Decoder, Event};
@@ -12,8 +13,36 @@ pub(super) fn pixel_count(width: u32, height: u32) -> Option<usize> {
 }
 
 fn rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) { return super::jpeg::rgba(bytes); }
-    if bytes.starts_with(b"RIFF") { return super::webp::rgba(bytes); }
+    match ImageFormat::detect(bytes)? {
+        ImageFormat::Jpeg => return super::jpeg::rgba(bytes),
+        ImageFormat::Webp => return super::webp::rgba(bytes),
+        ImageFormat::Gif => {
+            let decoder = img_gif::Decoder::new(bytes).ok()?;
+            let (width, height) = (decoder.width, decoder.height);
+            let mut pixels = vec![0; pixel_count(width, height)? * 4];
+            let status = decoder.decode_frame(bytes, 0, &mut pixels, width as usize * 4, img_gif::Blend::Src);
+            if status != img_gif::Status::Complete { return None; }
+            for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
+            return Some((width, height, pixels));
+        }
+        ImageFormat::Bmp => return bitmap(bytes, bmp_ico::Format::Bmp),
+        ImageFormat::Icon => return bitmap(bytes, bmp_ico::Format::IcoOrCur),
+        ImageFormat::Jxl => {
+            let image = mn_jxl::decode(bytes).ok()?;
+            let (width, height) = (u32::try_from(image.width).ok()?, u32::try_from(image.height).ok()?);
+            let count = pixel_count(width, height)?;
+            let [frame] = image.frames.as_slice() else { return None; };
+            if frame.partial || frame.rgba.len() != count * 4 { return None; }
+            return Some((width, height, image.srgb(frame).ok()?));
+        }
+        ImageFormat::Svg => {
+            let image = svg::raster(std::str::from_utf8(bytes).ok()?, MAX_PIXELS)?;
+            let mut pixels = image.premultiplied_rgba;
+            unpremultiply(&mut pixels);
+            return Some((image.width, image.height, pixels));
+        }
+        ImageFormat::Png => {}
+    }
     let mut decoder = Decoder::new(16 << 20);
     decoder.push(bytes).ok()?;
     decoder.finish();
@@ -49,7 +78,28 @@ fn rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, out))
 }
 
-/// Decode one PNG, JPEG or WebP. Return -1 without changing the outputs on failure.
+fn bitmap(bytes: &[u8], format: bmp_ico::Format) -> Option<(u32, u32, Vec<u8>)> {
+    let limits = bmp_ico::Limits { input_bytes: MAX_INPUT, frame_pixels: MAX_PIXELS as u64, frames: 1 };
+    let mut decoder = bmp_ico::Decoder::new(format, limits);
+    let status = decoder.feed(bytes, bmp_ico::Reception::Complete).ok()?;
+    if status.failed { return None; }
+    let [frame] = status.frames else { return None; };
+    let bmp_ico::Size { width, height } = frame.size;
+    if frame.bgra.len() != pixel_count(width, height)? * 4 { return None; }
+    let mut pixels = frame.bgra.clone();
+    for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
+    unpremultiply(&mut pixels);
+    Some((width, height, pixels))
+}
+
+fn unpremultiply(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let [r, g, b, a] = *pixel;
+        *pixel = [super::webp::straight(r, a), super::webp::straight(g, a), super::webp::straight(b, a), a];
+    }
+}
+
+/// Decode one still image. Return -1 without changing the outputs on failure.
 ///
 /// # Safety
 ///
@@ -106,6 +156,40 @@ mod tests {
     }
 
     const SAMPLE: &[u8] = include_bytes!("../../probes/capability/fixtures/sample.jpg");
+
+    #[test]
+    fn still_images_require_agreeing_types_and_complete_frames() {
+        for (mime, data) in [
+            ("image/gif", include_bytes!("../../probes/capability/fixtures/sample.gif").as_slice()),
+            ("image/bmp", include_bytes!("../../probes/capability/fixtures/sample.bmp").as_slice()),
+            ("image/x-icon", include_bytes!("../../probes/capability/fixtures/sample.ico").as_slice()),
+            ("image/jxl", include_bytes!("../../probes/capability/fixtures/sample.jxl").as_slice()),
+            ("image/svg+xml", include_bytes!("../../probes/capability/fixtures/sample.svg").as_slice()),
+        ] {
+            assert!(ImageFormat::accepts(mime.as_bytes(), data));
+            assert!(!ImageFormat::accepts(b"image/png", data));
+            assert!(!ImageFormat::accepts(mime.as_bytes(), SAMPLE));
+            assert!(rgba(&data[..6]).is_none(), "{mime}");
+            let (width, height, pixels) = rgba(data).unwrap_or_else(|| panic!("{mime}"));
+            assert_eq!((width, height), (2, 2));
+            let expected = if mime == "image/jxl" {
+                vec![255, 0, 11, 255, 255, 0, 11, 255, 255, 0, 11, 255, 255, 0, 10, 255]
+            } else { [255, 0, 0, 255].repeat(4) };
+            assert_eq!(pixels, expected, "{mime}");
+        }
+    }
+
+    #[test]
+    fn refuse_external_svg_and_truncated_gif() {
+        assert!(!ImageFormat::accepts(b"image/svg+xml", b"<?xml version='1.0'?><root/>"));
+        assert!(!ImageFormat::accepts(b"image/svg+xml", b"<svg-data/>"));
+        assert!(!ImageFormat::accepts(b"image/svg+xml", b"<?xml version='1.0'"));
+        assert!(ImageFormat::accepts(b"image/svg+xml", b"\xef\xbb\xbf<?xml version='1.0'?>\n<svg/>"));
+        let gif = include_bytes!("../../probes/capability/fixtures/sample.gif");
+        assert!(rgba(&gif[..gif.len() - 1]).is_none());
+        assert!(rgba(br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="other.png"/></svg>"#).is_none());
+        assert!(rgba(br#"<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048"/>"#).is_none());
+    }
 
     #[test]
     fn baseline_jpeg_uses_straight_rgba_in_a_private_pixel_file() {

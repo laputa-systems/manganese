@@ -35,9 +35,9 @@
  }
 
  fn has_mime(head: &HttpResponseHeaders, expected: &[u8]) -> bool {
-@@ -321,21 +326,21 @@
-     }
- }
+@@ -306,21 +311,21 @@
+ mod image_format;
+ pub(crate) use image_format::ImageFormat;
 
 -fn delivery(head: &HttpResponseHeaders, kind: Kind, body: &[u8]) -> io::Result<()> {
 -    check_policy(head)?;
