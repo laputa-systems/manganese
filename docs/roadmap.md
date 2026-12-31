@@ -346,6 +346,21 @@ This is the single plan for this repository: all current and future work, and th
   transformed-resource coverage and redistribution records, including
   the JPEG profile and Chromium preload list.
 
+  **Native package provenance.** At `60512033`, the
+  [package inventory](../oracle/harness/engine-closure/native.tsv)
+  matches 15 vcpkg archives contributing 1,935 retained path/member
+  pairs to the `96427caf` development executable. It records the
+  package's SPDX fields and upstream locations. All uses remain
+  unreviewed. MNG-125 still needs the other inputs, license decisions
+  and the corresponding proof for the published build.
+
+  On Threadripper, set `TMPDIR` to checkout scratch and `store` to
+  `$HOME/.local/share/manganese`. Verify `SHA256SUMS` inside
+  `$store/provenance-96427caf`. From the checkout root run
+  `agent-admit --memory-max 2G -- cpu-slot run --cpus 1 -- sh oracle/harness/engine-closure/native.sh "$store/sections-03daee75" "$store/provenance-96427caf/package-abis.log" "$store/provenance-96427caf/cache"`
+  and compare stdout with the inventory. Removing the OpenSSL entry
+  from a copy of the log must fail on `libcrypto.a` before printing rows.
+
   **Extension commands.** Vanadium `79c82b8f` delivers a named command
   with the selected tab and window. Crabc `d6a6be9b` and musl
   `55305f1c` passed the Tinyland `extension-tabs` test, all 100
