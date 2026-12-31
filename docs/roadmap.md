@@ -180,6 +180,17 @@ This is the single plan for this repository: all current and future work, and th
   Check `~/.local/share/manganese/clients-9d3905b5/SHA256SUMS` for
   the filtered receipts on Threadripper.
 
+  **Focused editing.** The opt-in build pairs Vanadium `f93ba7f4`
+  with the matching renderer. Both ends must handle the new
+  `KeyboardInput` variants before the browser sends phases 5 and 6.
+  Crabc `cdac7023` and musl `393b49f7` passed 100 journeys and all
+  178 protected documents each, including the focused Ctrl+A journey
+  with canceled and accepted keydown. The isolated Crabc guest still
+  failed both browser-use forms. The separate `browser_harness`
+  helper uses `SelectAll`, a native key code, Backspace and split
+  character phases. Replay that sequence before repeating the guest
+  check. Receipts are in `~/.local/share/manganese/select-cdac7023`.
+
   **Reactor files.** The [transfer test](../oracle/harness/engine-page/reactor_transfer.py)
   is red on the Manganese upload. With bctl `2a94f7ec3` both guests
   canceled an attachment, removed all temporary files and saved the

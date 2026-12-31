@@ -17,24 +17,38 @@ pub(super) fn insert(params: Option<&[u8]>) -> Result<KeyboardInput> {
 }
 
 pub(super) fn event(params: Option<&[u8]>) -> Result<KeyboardInput> {
-    use FieldKind::{Array, Bool, Int, String as Text};
+    use FieldKind::{ArrayOf, Bool, Int, String as Text};
     let [kind, key, code, text, unmodified, windows, native, modifiers, repeat, keypad, system, location, commands] =
         super::fields(params, [
             super::required("type", Text), super::required("key", Text), super::optional("code", Text),
             super::optional("text", Text), super::optional("unmodifiedText", Text),
             super::optional("windowsVirtualKeyCode", Int), super::optional("nativeVirtualKeyCode", Int),
             super::optional("modifiers", Int), super::optional("autoRepeat", Bool), super::optional("isKeypad", Bool),
-            super::optional("isSystemKey", Bool), super::optional("location", Int), super::optional("commands", Array),
+            super::optional("isSystemKey", Bool), super::optional("location", Int), super::optional("commands", ArrayOf(&Text)),
         ])?;
-    if [modifiers, location].into_iter().flatten().any(|v| v != FieldValue::Int(0))
+    if location.is_some_and(|v| v != FieldValue::Int(0))
         || [repeat, keypad, system].into_iter().flatten().any(|v| v != FieldValue::Bool(false))
-        || commands.is_some()
     {
         return Err(Error::Unavailable("Unsupported key options".into()));
     }
     let (Some(FieldValue::String(kind)), Some(FieldValue::String(name))) = (kind, key) else {
         return Err(Error::Invalid("Missing keyboard event fields".into()));
     };
+    if modifiers == Some(FieldValue::Int(2))
+        && name == "a" && matches!(&code, Some(FieldValue::String(c)) if c == "KeyA")
+        && windows == Some(FieldValue::Int(65)) && native.is_none() && text.is_none() && unmodified.is_none()
+    {
+        match (kind.as_str(), &commands) {
+            ("rawKeyDown", Some(FieldValue::List(items)))
+                if matches!(items.as_slice(), [FieldValue::String(command)] if command == "selectAll") =>
+                    return Ok(KeyboardInput::SelectAllDown),
+            ("keyUp", None) => return Ok(KeyboardInput::SelectAllUp),
+            _ => {}
+        }
+    }
+    if commands.is_some() || modifiers.is_some_and(|v| v != FieldValue::Int(0)) {
+        return Err(Error::Unavailable("Unsupported key options".into()));
+    }
     let (key, expected) = match name.as_bytes() {
         b"Enter" => ('\r', "Enter".into()),
         b" " => (' ', "Space".into()),

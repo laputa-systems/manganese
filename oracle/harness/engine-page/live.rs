@@ -301,6 +301,8 @@ impl Host {
                     KeyboardInput::Down(c) => (2, c, None),
                     KeyboardInput::Character(c) => (3, c, None),
                     KeyboardInput::Up(c) => (4, c, None),
+                    KeyboardInput::SelectAllDown => (5, 'a', None),
+                    KeyboardInput::SelectAllUp => (6, 'a', None),
                 };
                 let key = u8::try_from(key).map_err(|_| Failure::Unsupported)?;
                 let (data, len) = units.as_ref().map_or((std::ptr::null(), 0), |text| (text.as_ptr(), text.len()));
