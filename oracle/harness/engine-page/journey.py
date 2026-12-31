@@ -61,6 +61,7 @@ class Case(StrEnum):
     TURNS = 'turns'
     GEOMETRY = 'geometry'
     MARGINS = 'margins'
+    ACCESSIBLE_CONTROLS = "accessible-controls"
     KEYBOARD = 'keyboard'
     INSERT = 'insert'
     IMAGE = 'image'
@@ -1415,6 +1416,31 @@ def keyboard(client: capture.Cdp) -> None:
         client.send('Input.insertText', {'text': 'Ada'}, session=page)
         if text(client, page, 'field.value') != 'Ada':
             raise ValueError('select-all did not replace the previous value')
+        text(client, page, """window.shiftEvents=[];
+            for(const type of ['keydown','keypress','keyup'])
+                field.addEventListener(type,e=>shiftEvents.push([e.type,e.key,e.shiftKey,e.isTrusted]));
+            'ready'""")
+        def dispatch(kind: str, **params: object) -> None:
+            client.send('Input.dispatchKeyEvent', dict(type=kind, **params), session=page)
+
+        dispatch('rawKeyDown', **chord, nativeVirtualKeyCode=65, commands=['SelectAll'])
+        dispatch('keyUp', **chord, nativeVirtualKeyCode=65)
+        for phase in ('keyDown', 'keyUp'):
+            dispatch(phase, key='Backspace', code='Backspace', modifiers=0, windowsVirtualKeyCode=8, nativeVirtualKeyCode=8)
+        if text(client, page, 'field.value') != '':
+            raise ValueError('Backspace did not clear the selected value')
+        for key in 'Ada default':
+            vk = ord(key.upper())
+            stroke = dict(key=key, code='Space' if key == ' ' else 'Key' + key.upper(),
+                          modifiers=8 if key.isupper() else 0, windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk)
+            dispatch('keyDown', **stroke)
+            dispatch('char', **stroke, text=key)
+            dispatch('keyUp', **stroke)
+        if text(client, page, 'field.value') != 'Ada default':
+            raise ValueError('split character sequence lost or duplicated text')
+        if json.loads(text(client, page, "JSON.stringify(shiftEvents.filter(e=>e[2]))")) != [
+                [kind, 'A', True, True] for kind in ('keydown', 'keypress', 'keyup')]:
+            raise ValueError('expected one trusted shifted letter')
         print('trusted keys, Unicode insertion, cancellation and invalid input checked', flush=True)
         content = text(client, page, """(() => {
             field.blur();
@@ -4910,7 +4936,39 @@ def connected(browser: Native, profile: Path | None = None, *, extensions: tuple
         print('closed')
 
 
+def accessible_controls(client: capture.Cdp) -> None:
+    html = b"""<!doctype html><title>Controls</title><link rel=icon href=data:,>
+    <label for=field>Name</label><input id=field>
+    <button id=submit onclick="if(event.isTrusted)this.innerText='Sent'">Submit</button>
+    <button hidden>Hidden</button>"""
+    with application('', assets={'/menu': ('text/html', html)}) as (url, _, _, _), capture.visit(client, url) as page:
+        def tree(**options: object) -> list[dict]:
+            return client.send('Accessibility.getFullAXTree', options, session=page)['nodes']
+
+        def named(nodes: list[dict], role: str, name: str) -> dict:
+            match, = [node for node in nodes if node.get('role', {}).get('value') == role
+                      and node.get('name', {}).get('value') == name and not node['ignored']]
+            return match
+
+        nodes = tree()
+        if nodes[0]['role']['value'] != 'RootWebArea' or any(n.get('name', {}).get('value') == 'Hidden' for n in nodes):
+            raise ValueError('incorrect document role or hidden button exposed')
+        field = named(nodes, 'textbox', 'Name')
+        submit = named(nodes, 'button', 'Submit')
+        for node, tag in ((field, 'INPUT'), (submit, 'BUTTON')):
+            result = client.send('DOM.describeNode', {'backendNodeId': node['backendDOMNodeId']}, session=page)
+            if result['node']['nodeName'] != tag:
+                raise ValueError('accessibility node bound to the wrong control')
+        box, = client.send('DOM.getContentQuads', {'backendNodeId': submit['backendDOMNodeId']}, session=page)['quads']
+        click(client, page, (box[0] + box[4]) / 2, (box[1] + box[5]) / 2)
+        sent = named(tree(), 'button', 'Sent')
+        if sent['backendDOMNodeId'] != submit['backendDOMNodeId']:
+            raise ValueError('renaming the button changed its backend identity')
+        print('computed label, hidden exclusion, backend identity and trusted activation checked', flush=True)
+
+
 CONTROL_CASES = {
+    Case.ACCESSIBLE_CONTROLS: accessible_controls,
     Case.DETACHED_IMPORT: detached_import,
     Case.OFFLINE_AUDIO: offline_audio,
     Case.REALTIME_AUDIO: realtime_audio,

@@ -303,6 +303,9 @@ impl Host {
                     KeyboardInput::Up(c) => (4, c, None),
                     KeyboardInput::SelectAllDown => (5, 'a', None),
                     KeyboardInput::SelectAllUp => (6, 'a', None),
+                    KeyboardInput::ShiftRawDown(c) => (1, c, None),
+                    KeyboardInput::ShiftCharacter(c) => (3, c, None),
+                    KeyboardInput::ShiftUp(c) => (4, c, None),
                 };
                 let key = u8::try_from(key).map_err(|_| Failure::Unsupported)?;
                 let (data, len) = units.as_ref().map_or((std::ptr::null(), 0), |text| (text.as_ptr(), text.len()));
@@ -351,6 +354,8 @@ impl Host {
                 viewport::gutters(&mut rgba, width, height, metrics);
                 Ok((frame, Some(rgba)))
             }
+            #[cfg(feature = "embedded")]
+            (ToPage::Accessibility { id }, None) => self.accessibility(id),
             #[cfg(feature = "embedded")]
             (ToPage::LocalFrames { id }, None) => {
                 // SAFETY: this host owns the current page and no script can reenter the visitor.

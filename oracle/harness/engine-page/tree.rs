@@ -8,6 +8,10 @@ use web_protocol::{Changes, Failure, FromPage, MAX_DOM, MAX_HEAP_BYTES, MAX_LIST
 use super::{Host, Reply};
 use super::super::Span;
 
+#[cfg(feature = "embedded")]
+#[path = "accessible.rs"]
+mod accessible;
+
 #[repr(C)]
 struct Record {
     id: i64,

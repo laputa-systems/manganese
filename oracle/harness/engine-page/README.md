@@ -3547,7 +3547,13 @@ Only the private build applies [the dispatch patch](keyboard.patch).
 unmodified lowercase ASCII letters, digits, Space and Enter. Supply
 matching text on `char` or `keyDown`. Only use one of these paths
 per stroke. Send `keyUp` to finish a stroke. The split path starts
-with `rawKeyDown`. Modifiers, shortcuts, repeat and IME remain open.
+with `rawKeyDown`. The pinned form helper instead sends a textless
+`keyDown` with the physical code and both virtual key codes, then
+`char` and `keyUp`. It uses Shift for uppercase ASCII letters.
+Backspace has only down and up phases. Ctrl+A requires `KeyA`,
+virtual key 65, modifier 2 and exactly one `selectAll` or `SelectAll`
+command on raw keydown. Release it without commands. General
+modifiers, other shortcuts, repeat and IME remain open.
 
 The `keyboard` journey requires separate trusted keydown, keypress
 and keyup, one edit per character phase and a trusted Unicode edit.
@@ -3555,6 +3561,28 @@ Canceling beforeinput prevents a third edit. Inconsistent requests
 fail before dispatch. Space scrolls while held and the browser
 observes one scrollend after release. At `bea13f23` the first
 key request returned CDP error -32601.
+
+### Computed accessibility
+
+The embedded browser asks LibWeb for the current document's computed
+roles, names and descriptions. The renderer maps light DOM entries
+to its snapshot keys. The browser validates preorder and resolves
+keys against the same document's backend IDs. Unknown or duplicate
+keys fail the request. The existing value size and node limits apply.
+Use `--case accessible-controls` with Hydrogen r2 and both browser
+builds. The fixture checks a label, a hidden button and the identity
+of a button renamed by trusted input. This covers the top document's
+`Accessibility.getFullAXTree`. Subframe traversal, partial trees and
+accessibility notifications require separate checks.
+
+The private build overrides the unpublished `web-protocol` crate and
+builds both processes with the same [Vanadium revision](vanadium.rev).
+External exhaustive matches must handle `ToPage::Accessibility`,
+`KeyboardInput::SelectAllDown`, `SelectAllUp`, `ShiftRawDown`,
+`ShiftCharacter` and `ShiftUp` when adopting that revision. Keep
+the normal workspace's Cargo pin independent of this build.
+
+### Text insertion
 
 The `insert` journey compares an empty text insertion at a caret
 with one over selected content. At a caret Hydrogen accepts the
