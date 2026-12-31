@@ -1010,11 +1010,22 @@ without a network connection. This does not qualify TLS handshakes.
 The amd64 page and interpreter manifests, triplets and install commands
 matched the previous versions.
 
-Six of eight archive hashes matched the earlier separate builds. The
-exceptions were libcrypto and zlib. The separate libcrypto contains the
-build time, compiler flags and absolute installation directories. The
-earlier zlib run used different C flags. Repeat with fixed inputs and
-vary checkout paths independently before claiming reproducibility.
+Two runs with the same flags and different scratch paths reproduced
+seven archives, including zlib. Only libcrypto and the linked executable
+differed. OpenSSL embeds the time, compiler flags and installation paths.
+For the ARM64 port builds only, pass the pinned Ladybird commit time
+through vcpkg as `SOURCE_DATE_EPOCH` and expose the disposable stage at
+`/mnt` inside bubblewrap. The host mount table stays unchanged. The
+embedded module paths are build paths. This probe does not load modules
+or establish a shipping provider policy.
+
+Repeat the command in two clean Manganese checkouts with separate
+`TMPDIR` values and the same external Ladybird checkout. Compare the
+eight archive digests by basename and the final executable digest.
+All nine matched on Threadripper. The executable SHA-256 was
+`7b36bca1dc019cac6c57058426e8033970d73194aa455f52bc03863c6ac33606`.
+Verify `SHA256SUMS` in `~/.local/share/manganese/arm64-stable-beac1d15`
+for the two logs and archived libcrypto copies.
 This leaves ICU, HarfBuzz, Skia, their dependencies and the
 Ladybird target objects unqualified. QEMU user mode does not test
 Aurora's 16 KiB pages.

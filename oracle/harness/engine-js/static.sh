@@ -16,6 +16,7 @@ install_static_ports() {
     root=$1
     stage=$2
     port_triplet=$3
+    shift 3
     baseline=$(jaq -er '."builtin-baseline"' "$root/vcpkg.json")
     export VCPKG_ROOT="$root/Build/vcpkg"
     actual=$(git -C "$VCPKG_ROOT" rev-parse HEAD)
@@ -34,9 +35,11 @@ install_static_ports() {
     export VCPKG_KEEP_ENV_VARS="CMAKE_BUILD_PARALLEL_LEVEL;CARGO_BUILD_JOBS;TMPDIR"
     export VCPKG_MAX_CONCURRENCY="$CPU_SLOT_COUNT" VCPKG_DISABLE_METRICS=1 VCPKG_FORCE_SYSTEM_BINARIES=1
     export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 MAKEFLAGS="-j$CPU_SLOT_COUNT"
-    if [ "$port_triplet" = arm64-linux ]; then export VCPKG_BINARY_SOURCES=clear; fi
+    if [ "$port_triplet" = arm64-linux ]; then
+        export VCPKG_BINARY_SOURCES=clear VCPKG_KEEP_ENV_VARS="$VCPKG_KEEP_ENV_VARS;SOURCE_DATE_EPOCH"
+    fi
     run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
-        --bind "$root/Build" "$root/Build" --bind "$TMPDIR" "$TMPDIR" \
+        --bind "$root/Build" "$root/Build" --bind "$TMPDIR" "$TMPDIR" "$@" \
         --overlay-src /usr --overlay-src "$root/Build/tools/root/usr" --ro-overlay /usr --chdir "$stage" -- \
         timeout -k 30 5000 "$VCPKG_ROOT/vcpkg" install --triplet="$port_triplet" --host-triplet=x64-linux \
         --overlay-triplets="$stage/triplets" --overlay-ports="$root/Meta/CMake/vcpkg/overlay-ports" \

@@ -15,6 +15,12 @@ jaq -e '.dependencies |= map(select(.=="brotli" or .=="openssl" or .=="simdutf" 
     select((.dependencies | sort) == ["brotli","openssl","simdutf","zlib","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
 # Brotli links -lm. Crabc includes math in libc.
 ln -s libc.a "$lib/libm.a"
+# OpenSSL records the build time, compiler options and installation paths.
+SOURCE_DATE_EPOCH=$(git -C "$root" log -1 --format=%ct)
+export SOURCE_DATE_EPOCH
+sandbox=/mnt
+cross_lib=$sandbox/sysroot/usr/lib
+cross_headers=$sandbox/${headers#"$wpt_stage"/}
 cat >"$stage/arm.cmake" <<EOF
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
@@ -22,19 +28,19 @@ set(CMAKE_C_COMPILER /usr/bin/clang)
 set(CMAKE_CXX_COMPILER /usr/bin/clang++)
 set(CMAKE_C_COMPILER_TARGET $target)
 set(CMAKE_CXX_COMPILER_TARGET $target)
-set(CMAKE_SYSROOT "$sysroot")
-set(CMAKE_C_FLAGS_INIT "--target=$target --sysroot=$sysroot -idirafter $wpt_stage/uapi/usr/include -fPIC")
-set(CMAKE_ASM_FLAGS_INIT "--target=$target --sysroot=$sysroot")
-set(CMAKE_CXX_FLAGS_INIT "-nostdinc++ -isystem $headers -isystem $headers/aarch64-alpine-linux-musl")
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-nostdlib -static-pie -fuse-ld=lld -Wl,-z,max-page-size=16384 $lib/rcrt1.o $lib/crti.o")
-set(CMAKE_C_STANDARD_LIBRARIES_INIT "$lib/libc.a $lib/libcrabc-builtins.a $wpt_stage/unwind/libcrabc-unwind.a $lib/crtn.o")
-set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "$lib/libstdc++.a $lib/libc.a $lib/libcrabc-builtins.a $wpt_stage/unwind/libcrabc-unwind.a $lib/crtn.o")
+set(CMAKE_SYSROOT "$sandbox/sysroot")
+set(CMAKE_C_FLAGS_INIT "--target=$target --sysroot=$sandbox/sysroot -idirafter $sandbox/uapi/usr/include -fPIC")
+set(CMAKE_ASM_FLAGS_INIT "--target=$target --sysroot=$sandbox/sysroot")
+set(CMAKE_CXX_FLAGS_INIT "-nostdinc++ -isystem $cross_headers -isystem $cross_headers/aarch64-alpine-linux-musl")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-nostdlib -static-pie -fuse-ld=lld -Wl,-z,max-page-size=16384 $cross_lib/rcrt1.o $cross_lib/crti.o")
+set(CMAKE_C_STANDARD_LIBRARIES_INIT "$cross_lib/libc.a $cross_lib/libcrabc-builtins.a $sandbox/unwind/libcrabc-unwind.a $cross_lib/crtn.o")
+set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "$cross_lib/libstdc++.a $cross_lib/libc.a $cross_lib/libcrabc-builtins.a $sandbox/unwind/libcrabc-unwind.a $cross_lib/crtn.o")
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 EOF
 printf '%s\n' "include(\"$root/Meta/CMake/vcpkg/base-triplets/arm64-linux.cmake\")" \
-    "set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE \"$stage/arm.cmake\")" 'set(VCPKG_BUILD_TYPE release)' 'set(VCPKG_LIBRARY_LINKAGE static)' >"$stage/triplets/arm64-linux.cmake"
-install_static_ports "$root" "$stage" arm64-linux
-ports=$stage/ports/arm64-linux
+    "set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE \"$sandbox/vcpkg/arm.cmake\")" 'set(VCPKG_BUILD_TYPE release)' 'set(VCPKG_LIBRARY_LINKAGE static)' >"$stage/triplets/arm64-linux.cmake"
+install_static_ports "$root" "$sandbox/vcpkg" arm64-linux --bind "$wpt_stage" "$sandbox"
+ports=$wpt_stage/vcpkg/ports/arm64-linux
 for archive in "$ports"/lib/*.a; do
     check_arm64_object "$archive"
     sha256sum "$archive"

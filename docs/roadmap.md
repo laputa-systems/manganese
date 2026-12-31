@@ -36,6 +36,13 @@ This is the single plan for this repository: all current and future work, and th
   archives. Qualify the same ARM64 binary at 4 KiB and 16 KiB, with
   explicit allocator and GC checks, before claiming Aurora support.
 
+  The [ARM64 dependency probe](../oracle/harness/engine-page/README.md#arm64-dependency-probe)
+  now runs Brotli, OpenSSL client setup, simdutf, zlib and zmij together
+  under qemu-aarch64. Eight archive hashes and the linked probe matched
+  across two Manganese checkout paths with Ladybird fixed. Continue
+  MNG-130 with ICU host tools and target libraries, then HarfBuzz and
+  Skia. The browser and 16 KiB execution remain open.
+
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance
   failures stay open without blocking a bounded beta trial. Preserve
