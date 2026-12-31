@@ -103,6 +103,36 @@ same 21 local tests as the warm build. It kept 449,872,447 of 525,242,079
 regular file bytes. Removing eight unused helper executables saved
 46,174,792 bytes. The surviving LibWeb alone is 94,100,944 bytes.
 
+## Embedded browser resources
+
+Use the browser and generated atlas from the same build, together with the
+Manganese and Ladybird sources used to produce it. For musl, use `host` and
+`manganese` in place of `host-crabc` and `manganese-crabc`. Run on Threadripper
+under `agent-admit` and `cpu-slot`.
+
+```sh
+page="$PWD/.work/tmp/engine-static/page"
+set -- "$page/host-crabc"/x*/release/build/manganese/*/out/address.gray
+test "$#" = 1 && test -f "$1" || exit 1
+set -- "$page/manganese-crabc" "$LADYBIRD_ROOT" "$1"
+tool=oracle/harness/engine-closure/resources.py
+python3 -B "$tool" "$@" >"$TMPDIR/resources.json" || exit 1
+python3 -B "$tool" "$@" --verify "$TMPDIR/resources.json"
+```
+
+Keep the report digest independently. The report binds the browser digest to
+the first exact file offset, size, digest and notice source of each resource.
+Replay rejects changes to the executable, source bytes, generated atlas or
+extension script set. As a negative control, replace one byte in a copy of
+the atlas and pass the copy as the third argument.
+
+The storage candidates contained the same 21 resources across Crabc and musl.
+These include two fonts, four user agent stylesheets, the address glyph atlas,
+the public suffix list, the JPEG profile and twelve extension scripts. The
+[JPEG profile provenance](../../../docs/media-licensing.md) remains unresolved.
+Byte matches alone cannot establish attribution of compiled tables, ICU data
+or other transformed resources, or prove that all shipped assets were found.
+
 ## Reproduce
 
 Use a clean checkout with the existing [test-web build](../wpt/README.md#local-browser-contracts)

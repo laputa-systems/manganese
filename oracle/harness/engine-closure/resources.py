@@ -1,0 +1,93 @@
+"""Locate known embedded browser resources by exact byte content."""
+
+import argparse
+from collections.abc import Iterator
+import hashlib
+import json
+import mmap
+from pathlib import Path
+import sys
+from typing import TypedDict
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
+import capture
+
+
+PAGE = Path(__file__).resolve().parents[1] / 'engine-page'
+
+
+class Match(TypedDict):
+    source: str
+    notice: str
+    size: int
+    sha256: str
+    offset: int
+
+
+def assets(ladybird: Path, atlas: Path) -> Iterator[tuple[str, str, Path]]:
+    fonts = 'oracle/harness/engine-page/README.md'
+    for font in ('SerenitySans-Regular.ttf', 'NotoEmoji.ttf'):
+        path = Path('Base/res/fonts') / font
+        yield f'ladybird/{path}', fonts, ladybird / path
+    for sheet in ('CSS/Default.css', 'CSS/QuirksMode.css', 'MathML/Default.css', 'SVG/Default.css'):
+        path = Path('Libraries/LibWeb') / sheet
+        yield f'ladybird/{path}', 'oracle/harness/engine-js/LICENSE.ladybird', ladybird / path
+    yield 'address.gray', f'{fonts} (SerenitySans via address_font.rs)', atlas
+    suffixes = 'crates/url/src/effective_tld_names.dat'
+    yield suffixes, f'{suffixes} (MPL-2.0)', capture.ROOT / suffixes
+    profile = 'crates/jpeg-encode/data/srgb-icc.bin'
+    yield profile, 'docs/media-licensing.md (unresolved)', capture.ROOT / profile
+    for script in sorted(PAGE.glob('extension-*.js')):
+        yield str(script.relative_to(capture.ROOT)), 'Manganese source', script
+
+
+def locate(binary: mmap.mmap, source: str, notice: str, path: Path) -> Match:
+    data = path.read_bytes()
+    if not data:
+        raise ValueError(f'empty resource: {source}')
+    if source == 'address.gray' and len(data) != 95 * 481:
+        raise ValueError('expected 95 advance bytes and 95 grayscale cells of 20 by 24 pixels')
+    offset = binary.find(data)
+    if offset < 0:
+        raise ValueError(f'resource missing or changed: {source}')
+    return Match(source=source, notice=notice, size=len(data),
+                 sha256=hashlib.sha256(data).hexdigest(), offset=offset)
+
+
+def main() -> None:
+    parser = capture.Parser(description=__doc__, allow_abbrev=False,
+                            formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""Example:
+  python3 -B oracle/harness/engine-closure/resources.py manganese-crabc "$LADYBIRD_ROOT" "$ATLAS"
+
+Use address.gray from the corresponding host build. Offsets are the first byte
+match in the file. This inventory does not prove license clearance or coverage
+of transformed assets. Use --verify with a previously saved JSON report.
+
+Ctrl-C discards the result and exits by SIGINT (130 in a shell). A second Ctrl-C forces exit.
+
+{capture.FOOTER}""")
+    revision = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+    version = f'%(prog)s 1 (source sha256 {revision})'
+    parser.add_argument('-v', '--version', action='version',
+                        version=version + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
+    parser.add_argument('binary', type=Path, help='static browser executable')
+    parser.add_argument('ladybird', type=Path, help='Ladybird source tree used by the build')
+    parser.add_argument('atlas', type=Path, help='generated address.gray from the host build')
+    parser.add_argument('--verify', type=Path, help='compare with this saved inventory')
+    if not sys.argv[1:]:
+        parser.print_help()
+        return
+    args = parser.parse_args()
+    with args.binary.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+        matches = [locate(binary, *asset) for asset in assets(args.ladybird, args.atlas)]
+        report = json.dumps({'binary_sha256': hashlib.sha256(binary).hexdigest(), 'resources': matches}, indent=2)
+    if args.verify and args.verify.read_text() != report + '\n':
+        raise ValueError('resource inventory differs from saved report')
+    print(report)
+
+
+if __name__ == '__main__':
+    try:
+        capture.run_interruptible(main, force_on_second=True)
+    except (OSError, ValueError) as error:
+        sys.exit(f'resources.py: {error}')

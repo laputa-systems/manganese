@@ -1,4 +1,5 @@
 import json
+import mmap
 import os
 from pathlib import Path
 import pty
@@ -12,6 +13,23 @@ import unittest
 import run
 import check_hydrogen
 import link_trace
+import resources
+
+
+class EmbeddedResources(unittest.TestCase):
+    def test_changed_atlas(self) -> None:
+        with TemporaryDirectory() as directory:
+            atlas = Path(directory) / 'address.gray'
+            image = Path(directory) / 'browser'
+            data = bytes(95 * 481)
+            atlas.write_bytes(data)
+            image.write_bytes(b'prefix' + data + b'suffix')
+            with image.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+                match = resources.locate(binary, atlas.name, 'fixture', atlas)
+                self.assertEqual(match['offset'], len(b'prefix'))
+                atlas.write_bytes(b'\xff' + data[1:])
+                with self.assertRaisesRegex(ValueError, 'resource missing or changed: address.gray'):
+                    resources.locate(binary, atlas.name, 'fixture', atlas)
 
 
 class Hydrogen(unittest.TestCase):
