@@ -4,6 +4,24 @@ set -eu
 : "${TMPDIR:?set TMPDIR to the checkout scratch directory}"
 host=$(hostname)
 test "$host" = threadripper
+if [ "${1:-}" = --passes ]; then
+    shift
+    if [ "$#" != 3 ]; then
+        echo 'usage: check.sh --passes CONTROL MUSL CRABC' >&2
+        exit 2
+    fi
+    # Ordered path#mode rows derived from the pinned suite, including the final count.
+    expected=3ad7dfac0fed6db70bd30b248750f95c62c89124ee6547bb4b094cf1d339ba2e
+    for report do
+        actual=$(sha256sum <"$report")
+        if [ "${actual%% *}" != "$expected" ]; then
+            echo "unexpected Test262 pass report: $report" >&2
+            exit 1
+        fi
+    done
+    echo 'All 93004 Test262 IDs and modes passed on the control and both candidates.'
+    exit 0
+fi
 test -x "$TMPDIR/engine-js"
 . oracle/harness/wpt/linux/jobs.sh
 wpt_stage=$(mktemp -d "$TMPDIR/libjs-test.XXXXXXXX")

@@ -334,6 +334,55 @@ agent-admit --memory-max 384M --wait 30m -- cpu-slot run --cpus 1 -- \
     "$out/control.log" "$out/views-a.log" "$out/views-b.log"
 ```
 
+## Compare every admitted Test262 ID
+
+Use Vanadium [`f93d5d1b`](https://github.com/laputa-systems/vanadium/commit/f93d5d1bd4f2ff2018391b1b3ceb4d4ef8eaace5)
+for `climb run --passes`. In the page-linked shell environment run
+the control interpreter and each candidate through the same grader.
+Keep the original ten-second deadline and save each complete report
+without filtering diagnostics.
+
+```sh
+agent-admit --memory-max 2G --wait 45m -- cpu-slot run --cpus 2 -- \
+    unshare -Urnp --mount-proc --kill-child prlimit --core=0:0 -- \
+    target/debug/climb run --passes --engine "$SHELL_UNDER_TEST" \
+    --jobs 2 --failures 93004 >"$REPORT" 2>&1
+```
+
+From Manganese, run the following with checkout `TMPDIR` set.
+
+```sh
+agent-admit --memory-max 512M --wait 10m -- cpu-slot run --cpus 1 -- \
+    sh oracle/harness/engine-js/check.sh --passes "$CONTROL" "$MUSL" "$CRABC"
+```
+
+The expected SHA-256 covers every line, including the final summary.
+A timeout followed by a successful retry still changes the report.
+Reconstruct the expected bytes independently from Vanadium's
+`.work/cache/cases-*.txt` for this suite. Check the header against
+`conformance/suite.tsv`. The Git blob ID of the remaining list after
+the blank line must match the suite digest. Expand the comma-separated
+modes of each path, including raw mode, and require 93,004 distinct IDs.
+
+```sh
+set -eu
+export LC_ALL=C
+head -10 "$CACHE" >"$TMPDIR/summary.tsv"
+cmp conformance/suite.tsv "$TMPDIR/summary.tsv"
+tail -n +12 "$CACHE" >"$TMPDIR/suite.tsv"
+digest=$(git hash-object --no-filters "$TMPDIR/suite.tsv")
+test "$digest" = 533c9ab6d560baa65dc67b5ec4f9072306fd5a6c
+jaq --from tsv -r '.[0] as $path | .[1] | split(",")[] | $path + "#" + . + ": pass"' \
+    "$TMPDIR/suite.tsv" >"$TMPDIR/modes"
+sort -u "$TMPDIR/modes" >"$TMPDIR/expected"
+for list in "$TMPDIR/modes" "$TMPDIR/expected"; do
+    count=$(wc -l <"$list")
+    test "$count" -eq 93004
+done
+printf '93004 cases: 93004 pass\n' >>"$TMPDIR/expected"
+sha256sum "$TMPDIR/expected"
+```
+
 ## Sparse arrays and JSON length
 
 The [large-array diagnostic](large-arrays.js) runs under the existing

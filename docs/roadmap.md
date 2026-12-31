@@ -494,6 +494,16 @@ This is the single plan for this repository: all current and future work, and th
   Verify `SHA256SUMS` under `~/.local/share/manganese/dom-dca61281`
   for both previews and the before and after rows.
 
+  **Admitted Test262 cases (MNG-109).** The page-linked musl control
+  from the sanitized font preview and both `3f6bb19b` interpreters
+  each passed 93,004/93,004. Use [the identity comparison](../oracle/harness/engine-js/README.md#compare-every-admitted-test262-id)
+  with Vanadium `f93d5d1b`. All three full reports matched the
+  independently expanded suite byte for byte. The checker rejected
+  a dropped case, duplicate, rename, timeout and successful retry.
+  Verify `SHA256SUMS` in `~/.local/share/manganese/test262-3f6bb19b`
+  and the interpreter binaries in the array receipt below. This
+  result excludes deferred Intl, mjsunit and browser workloads.
+
   **Large arrays (MNG-111).** The unmodified diagnostic timed out
   in both page-linked interpreters on the sanitized font preview.
   The sparse setup and push completed. Concatenation and empty
