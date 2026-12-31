@@ -3576,9 +3576,20 @@ of a button renamed by trusted input. This covers the top document's
 `Accessibility.getFullAXTree`. Subframe traversal, partial trees and
 accessibility notifications require separate checks.
 
+`DOM.resolveNode` takes one frontend or backend ID for the current
+document. It binds the corresponding snapshot index in the main realm,
+using the session's ordinary Runtime object quota and release rules.
+`DOM.getBoxModel` reads committed element boxes in viewport CSS pixels.
+The rectangles are axis aligned and omit elements without a committed
+box. Rotated corners and fragmented inline geometry are outside this
+check. The journey compares a resolved input with the page's own node,
+checks group release, verifies all four edges of a styled block and
+requires a hidden control to have no box. The submit button's border
+must also agree with its independent content quad before activation.
+
 The private build overrides the unpublished `web-protocol` crate and
 builds both processes with the same [Vanadium revision](vanadium.rev).
-External exhaustive matches must handle `ToPage::Accessibility`,
+External exhaustive matches must handle `ToPage::Accessibility`, `ToPage::ResolveNode`,
 `KeyboardInput::SelectAllDown`, `SelectAllUp`, `ShiftRawDown`,
 `ShiftCharacter` and `ShiftUp` when adopting that revision. Keep
 the normal workspace's Cargo pin independent of this build.

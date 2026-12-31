@@ -52,6 +52,8 @@ unsafe extern "C" {
     unsafe fn lb_serialize(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     #[cfg(feature = "local-page")]
     unsafe fn lb_query(page: *mut c_void, scope: u32, selector: *const u16, length: usize, node: &mut u32) -> c_int;
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_resolve_node(page: *mut c_void, node: u32, id: u64) -> c_int;
     #[cfg(not(feature = "local-page"))]
     unsafe fn lb_eval(page: *mut c_void, source: *const u8, length: usize,
         output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
@@ -292,6 +294,16 @@ impl Host {
             (request @ (ToPage::Viewport { .. } | ToPage::Scroll { .. } | ToPage::Reveal { .. }
                 | ToPage::Wheel { .. } | ToPage::ContentQuads { .. } | ToPage::Capture { .. }), None) =>
                 self.geometry(request),
+            #[cfg(feature = "embedded")]
+            (request @ ToPage::Boxes { .. }, None) => self.geometry(request),
+            #[cfg(feature = "embedded")]
+            (ToPage::ResolveNode { id, node }, None) => {
+                // SAFETY: the owning thread borrows the live page exclusively.
+                let status = unsafe { lb_resolve_node(self.page, node, id.get()) };
+                if status == 6 { return Err(Failure::Limit); }
+                check(status, 0, 0)?;
+                Ok((FromPage::Retained { id, kind: web_protocol::ObjectKind::Node }, None))
+            }
             #[cfg(feature = "embedded")]
             (ToPage::Keyboard { id, input }, None) => {
                 use web_protocol::KeyboardInput;

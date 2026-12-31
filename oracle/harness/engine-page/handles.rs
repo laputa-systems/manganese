@@ -42,22 +42,41 @@ impl Tab {
         Ok(())
     }
 
+    fn retain_node(&mut self, node: u32, params: Option<&[u8]>, client: RendererClient) -> Result<String> {
+        let [context, group] = fields(params, [
+            optional("executionContextId", FieldKind::Int), optional("objectGroup", FieldKind::String),
+        ])?;
+        if context.is_some() && context != Some(FieldValue::Int(self.context)) {
+            return Err(Error::Unavailable("Cannot find context with specified id".into()));
+        }
+        let options = EvaluationOptions { by_value: false, awaited: false, group: object_group(group)? };
+        self.check_capacity(&options)?;
+        let object = self.page.resolve_node(node)?;
+        let value = self.retain_remote(object, ObjectKind::Node, client, options.group);
+        Ok(format!(r#"{{"object":{value}}}"#))
+    }
+
+    fn retain_remote(&mut self, object: NonZeroU64, kind: ObjectKind, client: RendererClient, group: Option<String>) -> String {
+        let fields = match kind {
+            ObjectKind::Object => r#""type":"object""#,
+            ObjectKind::Function => r#""type":"function""#,
+            ObjectKind::Array => r#""type":"object","subtype":"array""#,
+            ObjectKind::Node => r#""type":"object","subtype":"node""#,
+            ObjectKind::Promise => r#""type":"object","subtype":"promise""#,
+        };
+        let id = RandomIds.target_id();
+        let reply = format!(r#"{{{fields},"objectId":"{id}"}}"#);
+        self.objects.push(RemoteObject { id, client, group, object });
+        reply
+    }
+
     fn inspected(&mut self, value: Evaluation, options: EvaluationOptions, client: RendererClient) -> Result<Dispatch> {
         let EvaluationOptions { by_value, awaited, group } = options;
         match value {
             Evaluation::Pending(evaluation) => Ok(Dispatch::Await { evaluation, by_value }),
             Evaluation::Retained(object, kind) if !by_value && !awaited => {
-                let fields = match kind {
-                    ObjectKind::Object => r#""type":"object""#,
-                    ObjectKind::Function => r#""type":"function""#,
-                    ObjectKind::Array => r#""type":"object","subtype":"array""#,
-                    ObjectKind::Node => r#""type":"object","subtype":"node""#,
-                    ObjectKind::Promise => r#""type":"object","subtype":"promise""#,
-                };
-                let id = RandomIds.target_id();
-                let reply = format!(r#"{{"result":{{{fields},"objectId":"{id}"}}}}"#);
-                self.objects.push(RemoteObject { id, client, group, object });
-                Ok(Dispatch::Ready(reply))
+                let value = self.retain_remote(object, kind, client, group);
+                Ok(Dispatch::Ready(format!(r#"{{"result":{value}}}"#)))
             }
             value => self.evaluation_result(value, by_value, awaited).map(Dispatch::Ready),
         }

@@ -26,6 +26,21 @@ struct Bounds {
 
 type EmitRect = unsafe extern "C" fn(*mut c_void, f64, f64, f64, f64) -> bool;
 
+#[cfg(feature = "embedded")]
+type EmitBox = unsafe extern "C" fn(*mut c_void, u32, &Bounds, &Bounds, &Bounds, &Bounds) -> bool;
+
+#[cfg(feature = "embedded")]
+unsafe extern "C" fn push_box(context: *mut c_void, node: u32, content: &Bounds, padding: &Bounds, border: &Bounds, margin: &Bounds) -> bool {
+    // SAFETY: lb_boxes borrows the vector exclusively and lends each rectangle for this callback.
+    let boxes = unsafe { &mut *context.cast::<Vec<web_protocol::BoxModel>>() };
+    if node as usize >= web_protocol::MAX_NODES || boxes.len() >= web_protocol::MAX_NODES - 1 || boxes.try_reserve(1).is_err() {
+        return false;
+    }
+    let rect = |b: &Bounds| Rect { x: b.x, y: b.y, width: b.width, height: b.height };
+    boxes.push(web_protocol::BoxModel { node, content: rect(content), padding: rect(padding), border: rect(border), margin: rect(margin) });
+    true
+}
+
 /// # Safety
 /// The context must point to a live, aligned Vec<Rect> exclusively
 /// borrowed for the duration of this synchronous callback.
@@ -51,6 +66,8 @@ fn viewport_reply(request: &ToPage, metrics: ViewportMetrics) -> Result<Reply, F
 }
 
 unsafe extern "C" {
+    #[cfg(feature = "embedded")]
+    unsafe fn lb_boxes(page: *mut c_void, context: *mut c_void, emit: EmitBox) -> c_int;
     unsafe fn lb_fragments(page: *mut c_void, node: u32, context: *mut c_void, emit: EmitRect) -> c_int;
     unsafe fn lb_scroll(page: *mut c_void, x: u32, y: u32) -> c_int;
     unsafe fn lb_wheel(page: *mut c_void, x: f64, y: f64, delta_x: f64, delta_y: f64, point: &mut FramePoint) -> c_int;
@@ -99,6 +116,15 @@ impl Host {
                 let x = reveal(m.x, m.client_width, b.x, b.width);
                 let y = reveal(m.y, m.client_height, b.y, b.height);
                 self.scroll(width, height, x, y)?
+            }
+            #[cfg(feature = "embedded")]
+            ToPage::Boxes { width, height, .. } => {
+                self.viewport(width, height)?;
+                let mut boxes = Vec::<web_protocol::BoxModel>::new();
+                // SAFETY: the active page and vector are exclusive for the synchronous traversal.
+                check(unsafe { lb_boxes(self.page, (&raw mut boxes).cast(), push_box) }, 0, 0)?;
+                let data = web_protocol::encode_boxes(&boxes).map_err(|_| Failure::Limit)?;
+                return Ok((FromPage::Boxes { id, bytes: data.len() as u32 }, Some(data)));
             }
             ToPage::ContentQuads { width, height, node, .. } => {
                 self.viewport(width, height)?;

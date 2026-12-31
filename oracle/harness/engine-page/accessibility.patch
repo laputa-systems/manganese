@@ -1,6 +1,15 @@
 --- a/crates/manganese/src/browser.rs
 +++ b/crates/manganese/src/browser.rs
-@@ -499,2 +499,11 @@
+@@ -499,2 +499,20 @@
++    pub(crate) fn resolve_node(&mut self, node: u32) -> io::Result<NonZeroU64> {
++        let id = self.process.next;
++        let (reply, _) = self.process.call(ToPage::ResolveNode { id, node }, None)?;
++        match reply {
++            FromPage::Retained { kind: web_protocol::ObjectKind::Node, .. } => Ok(id),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
 +    pub(crate) fn accessibility(&mut self) -> io::Result<web_protocol::InspectorValue> {
 +        let request = ToPage::Accessibility { id: self.process.next };
 +        let (reply, data) = self.process.call(request, None)?;
@@ -19,7 +28,14 @@
 +mod accessibility;
  mod changes;
  mod geometry;
-@@ -382,2 +384,11 @@
+@@ -21,1 +23,1 @@
+-enum Inspection { Describe, Children, Query, FileInput, Attributes, OuterHtml, Geometry(Geometry) }
++enum Inspection { Describe, Resolve, Children, Query, FileInput, Attributes, OuterHtml, Geometry(Geometry) }
+@@ -32,2 +34,3 @@
+             "DOM.describeNode" => Self::Inspect(Inspection::Describe),
++            "DOM.resolveNode" => Self::Inspect(Inspection::Resolve),
+             "DOM.requestChildNodes" => Self::Inspect(Inspection::Children),
+@@ -382,2 +385,11 @@
          self.dom.sessions.retain(|session| session.client.is_active());
 +        if method == "Accessibility.enable" {
 +            fields(params, [])?;
@@ -31,3 +47,10 @@
 +            return self.accessibility_tree(params);
 +        }
          let inspection = match Command::parse(method)? {
+@@ -434,2 +446,6 @@
+         match inspection {
++            Inspection::Resolve => {
++                let index = tree.node(session, params)?;
++                self.retain_node(index as u32, params, client.clone())
++            }
+             Inspection::Describe => {

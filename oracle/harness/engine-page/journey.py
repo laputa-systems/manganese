@@ -4954,7 +4954,9 @@ def accessible_controls(client: capture.Cdp) -> None:
     html = b"""<!doctype html><title>Controls</title><link rel=icon href=data:,>
     <label for=field>Name</label><input id=field>
     <button id=submit onclick="if(event.isTrusted)this.innerText='Sent'">Submit</button>
-    <button hidden>Hidden</button>"""
+    <button hidden>Hidden</button>
+    <div id=measure style="position:absolute;left:10px;top:100px;width:50px;height:20px;
+        margin:7px;border:2px solid;padding:3px"></div>"""
     with application('', assets={'/menu': ('text/html', html)}) as (url, _, _, _), capture.visit(client, url) as page:
         def tree(**options: object) -> list[dict]:
             return client.send('Accessibility.getFullAXTree', options, session=page)['nodes']
@@ -4974,11 +4976,56 @@ def accessible_controls(client: capture.Cdp) -> None:
             result = client.send('DOM.describeNode', {'backendNodeId': node['backendDOMNodeId']}, session=page)
             if result['node']['nodeName'] != tag:
                 raise ValueError('accessibility node bound to the wrong control')
+        text(client, page, "document.body.prepend(document.createElement('span')); 'inserted'")
+        obj = client.send('DOM.resolveNode', {'backendNodeId': field['backendDOMNodeId'],
+                                             'objectGroup': 'controls'}, session=page)['object']
+        call = {'objectId': obj['objectId'], 'returnByValue': True,
+                'functionDeclaration': 'function(){return this===document.getElementById("field")}'}
+        if obj.get('subtype') != 'node' or client.send('Runtime.callFunctionOn', call, session=page)['result'].get('value') is not True:
+            raise ValueError('resolved node is not the live input')
+        client.send('Runtime.releaseObjectGroup', {'objectGroup': 'controls'}, session=page)
+        try:
+            client.send('Runtime.callFunctionOn', call, session=page)
+        except CdpError as error:
+            if error.error.get('code') != -32000:
+                raise
+        else:
+            raise ValueError('resolved node survived group release')
+        root = client.send('DOM.getDocument', session=page)['root']['nodeId']
+        target = client.send('DOM.querySelector', {'nodeId': root, 'selector': '#measure'}, session=page)['nodeId']
+        model = client.send('DOM.getBoxModel', {'nodeId': target}, session=page)['model']
+        for edge, inset in (('margin', 0), ('border', 7), ('padding', 9), ('content', 12)):
+            left, top, right, bottom = 10 + inset, 100 + inset, 84 - inset, 144 - inset
+            if model[edge] != [left, top, right, top, right, bottom, left, bottom]:
+                raise ValueError(f'incorrect {edge} box {model}')
+        hidden = client.send('DOM.querySelector', {'nodeId': root, 'selector': '[hidden]'}, session=page)['nodeId']
+        try:
+            client.send('DOM.getBoxModel', {'nodeId': hidden}, session=page)
+        except CdpError as error:
+            if error.error.get('code') != -32000:
+                raise
+        else:
+            raise ValueError('hidden control returned a layout box')
         box, = client.send('DOM.getContentQuads', {'backendNodeId': submit['backendDOMNodeId']}, session=page)['quads']
+        button = client.send('DOM.getBoxModel', {'backendNodeId': submit['backendDOMNodeId']}, session=page)['model']
+        if button['border'] != box:
+            raise ValueError(f'button border differs from click quad {button} {box}')
         click(client, page, (box[0] + box[4]) / 2, (box[1] + box[5]) / 2)
         sent = named(tree(), 'button', 'Sent')
         if sent['backendDOMNodeId'] != submit['backendDOMNodeId'] or sent['nodeId'] != submit['nodeId']:
             raise ValueError('renaming the button changed its backend identity')
+        text(client, page, "window.original=document.getElementById('field'); original.remove(); 'removed'")
+        try:
+            detached = client.send('DOM.resolveNode', {'backendNodeId': field['backendDOMNodeId']}, session=page)['object']
+        except CdpError as error:
+            if error.error.get('code') != -32000:
+                raise
+        else:
+            identity = {'objectId': detached['objectId'], 'returnByValue': True,
+                        'functionDeclaration': 'function(){return this===window.original && !this.isConnected}'}
+            if client.send('Runtime.callFunctionOn', identity, session=page)['result'].get('value') is not True:
+                raise ValueError('removed backend node resolved to another control')
+            client.send('Runtime.releaseObject', {'objectId': detached['objectId']}, session=page)
         print('computed label, hidden exclusion, backend identity and trusted activation checked', flush=True)
 
 
