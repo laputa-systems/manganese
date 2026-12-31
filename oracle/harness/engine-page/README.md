@@ -4363,3 +4363,22 @@ The original bctl Shadowdriver workflow must then locate Name,
 submit Ada Lovelace and return a 1280 by 720 PNG. This diagnostic
 uses bctl's pinned driver. The frozen Shadowdriver qualification runs
 separately.
+
+### Reactor session accounting
+
+In a separate bctl `812462e7d` checkout, apply the candidate image
+patch from the corresponding browser receipt. Apply
+[`reactor-session.patch`](reactor-session.patch) with
+`patch --batch -F0 -p1` before building the native guest. This test
+patch only reads the guest cgroup files around browser shutdown. Do
+not publish the instrumented image. Leave the kernel and browser
+unchanged. Keep both image triples in the rollback fixture directory.
+
+Substitute `reactor_session.py` in the rollback command. Each boot
+serves a distinct title and touches an 8 MiB renderer buffer. The
+test leaves that target open until bctl stops the guest. It checks
+the 384 MiB session and 256 MiB pool limits, no swap, nonzero charges,
+monotonic peaks, empty membership after stop, VM exit by pidfd and
+an empty bctl session list. The second boot must serve a new page.
+Guest charges may outlast membership until VM exit. This checks a
+bounded workload, not exhaustion of the session or renderer pool.

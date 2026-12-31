@@ -1,0 +1,29 @@
+diff --git a/guest/appliance/src/headless.rs b/guest/appliance/src/headless.rs
+index 3d5c2a411..0c21967ac 100644
+--- a/guest/appliance/src/headless.rs
++++ b/guest/appliance/src/headless.rs
+@@ -155,3 +155,9 @@ fn run_mode(persistent: bool, interactive: Option<(bctl_guest_control::Viewport,
+     input_ready.store(false, Ordering::Release);
++    if !hydrogen {
++        if let Err(error) = session_sample("live") { eprintln!("session sample failed: {error}"); }
++    }
+     let stopped = stop_browser(&mut child, headed);
++    if !hydrogen {
++        if let Err(error) = session_sample("stopped") { eprintln!("session sample failed: {error}"); }
++    }
+     let group_stopped = if headed { stop_group(&mut child) } else { Ok(()) };
+@@ -171,1 +177,14 @@ fn run_mode(persistent: bool, interactive: Option<(bctl_guest_control::Viewport,
++fn session_sample(phase: &str) -> Result<(), String> {
++    let root = std::path::Path::new("/sys/fs/cgroup/browser");
++    for (name, path) in [("session", root.to_owned()), ("manager", root.join("manager")), ("pool", root.join("renderers"))] {
++        let read = |file: &str| fs::read_to_string(path.join(file)).map_err(|e| format!("{name}/{file}: {e}"));
++        let events = read("cgroup.events")?;
++        let population = events.lines().find_map(|line| line.strip_prefix("populated ")).ok_or("missing population")?;
++        eprintln!("session-sample {phase} {name} {} {} {} {} {population}",
++            read("memory.max")?.trim(), read("memory.swap.max")?.trim(),
++            read("memory.current")?.trim(), read("memory.peak")?.trim());
++    }
++    Ok(())
++}
++
+ trait HalfClose: Read + Write {
