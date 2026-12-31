@@ -1,0 +1,38 @@
+//! Decode one complete, bounded PNG to straight RGBA.
+use img_png::{ColorType, Decoder, Event};
+
+pub(super) fn decode(bytes: &[u8], pixel_count: impl FnOnce(u32, u32) -> Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = Decoder::new(16 << 20);
+    decoder.push(bytes).ok()?;
+    decoder.finish();
+    let Event::Header(header) = decoder.next_event().ok()? else { return None; };
+    let (width, height) = (header.width, header.height);
+    let pixels = pixel_count(width, height)?;
+    if header.interlaced || header.animation_control.is_some() || header.frame_control.is_some()
+        || header.icc_profile.is_some() {
+        return None;
+    }
+    let gray = matches!(header.color_type, ColorType::Grayscale | ColorType::GrayscaleAlpha);
+    let alpha = header.trns.is_some() || matches!(header.color_type, ColorType::Rgba | ColorType::GrayscaleAlpha);
+    let channels = if gray { 1 } else { 3 } + usize::from(alpha);
+    let mut out = Vec::new();
+    out.try_reserve_exact(4 * pixels).ok()?;
+    for _ in 0..height {
+        let Event::Row { data, .. } = decoder.next_event().ok()? else { return None; };
+        if data.len() != width as usize * channels { return None; }
+        for pixel in data.chunks_exact(channels) {
+            match *pixel {
+                [y] => out.extend_from_slice(&[y, y, y, 255]),
+                [y, a] => out.extend_from_slice(&[y, y, y, a]),
+                [r, g, b] => out.extend_from_slice(&[r, g, b, 255]),
+                [r, g, b, a] => out.extend_from_slice(&[r, g, b, a]),
+                _ => return None,
+            }
+        }
+    }
+    if !matches!(decoder.next_event().ok()?, Event::FrameEnd)
+        || !matches!(decoder.next_event().ok()?, Event::Complete) {
+        return None;
+    }
+    Some((width, height, out))
+}

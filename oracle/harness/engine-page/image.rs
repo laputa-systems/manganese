@@ -2,7 +2,8 @@
 use crate::network::ImageFormat;
 use std::os::fd::IntoRawFd;
 
-use img_png::{ColorType, Decoder, Event};
+#[path = "still_png.rs"]
+mod still_png;
 
 const MAX_INPUT: usize = 4 << 20;
 const MAX_PIXELS: usize = 2 << 20;
@@ -41,41 +42,8 @@ fn rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             unpremultiply(&mut pixels);
             return Some((image.width, image.height, pixels));
         }
-        ImageFormat::Png => {}
+        ImageFormat::Png => still_png::decode(bytes, pixel_count),
     }
-    let mut decoder = Decoder::new(16 << 20);
-    decoder.push(bytes).ok()?;
-    decoder.finish();
-    let Event::Header(header) = decoder.next_event().ok()? else { return None; };
-    let (width, height) = (header.width, header.height);
-    let pixels = pixel_count(width, height)?;
-    if header.interlaced || header.animation_control.is_some() || header.frame_control.is_some()
-        || header.icc_profile.is_some() {
-        return None;
-    }
-    let gray = matches!(header.color_type, ColorType::Grayscale | ColorType::GrayscaleAlpha);
-    let alpha = header.trns.is_some() || matches!(header.color_type, ColorType::Rgba | ColorType::GrayscaleAlpha);
-    let channels = if gray { 1 } else { 3 } + usize::from(alpha);
-    let mut out = Vec::new();
-    out.try_reserve_exact(4 * pixels).ok()?;
-    for _ in 0..height {
-        let Event::Row { data, .. } = decoder.next_event().ok()? else { return None; };
-        if data.len() != width as usize * channels { return None; }
-        for pixel in data.chunks_exact(channels) {
-            match *pixel {
-                [y] => out.extend_from_slice(&[y, y, y, 255]),
-                [y, a] => out.extend_from_slice(&[y, y, y, a]),
-                [r, g, b] => out.extend_from_slice(&[r, g, b, 255]),
-                [r, g, b, a] => out.extend_from_slice(&[r, g, b, a]),
-                _ => return None,
-            }
-        }
-    }
-    if !matches!(decoder.next_event().ok()?, Event::FrameEnd)
-        || !matches!(decoder.next_event().ok()?, Event::Complete) {
-        return None;
-    }
-    Some((width, height, out))
 }
 
 fn bitmap(bytes: &[u8], format: bmp_ico::Format) -> Option<(u32, u32, Vec<u8>)> {
@@ -128,7 +96,7 @@ pub(super) extern "C" fn blank(size: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use img_png::BitDepth;
+    use img_png::{BitDepth, ColorType};
 
     /// # Safety
     /// Every nonnegative descriptor must be open and transferred to this call exactly once.

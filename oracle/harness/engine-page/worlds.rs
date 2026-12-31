@@ -52,8 +52,8 @@ impl Tab {
             let selector = "iframe, frame".encode_utf16().collect::<Vec<_>>();
             if self.page.query_selector(0, &selector).ok()?.is_some() { return None; }
         }
-        let result = if matches!(script, web_protocol::ExtensionScript::MainFile(_)) {
-            self.page.evaluate(&source.encode_utf16().collect::<Vec<_>>(), true, false, None)
+        let (slot, result) = if matches!(script, web_protocol::ExtensionScript::MainFile(_)) {
+            (None, self.page.evaluate(&source.encode_utf16().collect::<Vec<_>>(), true, false, None))
         } else {
             let slot = match self.mailbox.world(route) {
                 Some(slot) => slot,
@@ -65,11 +65,11 @@ impl Tab {
                     slot
                 }
             };
-            self.page.evaluate_extension(slot, source)
+            (Some(slot), self.page.evaluate_extension(slot, source))
         };
         match result {
             Ok(Evaluation::Pending(evaluation)) => {
-                self.evaluations.push(Awaited { evaluation, recipient: Recipient::Extension(reply) });
+                self.evaluations.push(Awaited { evaluation, recipient: Recipient::Extension { slot, reply } });
                 self.poll_requests(events).ok()
             }
             value => {
