@@ -49,7 +49,7 @@ class StaticPage(RelayPage):
         self.wfile.write(data)
 
 
-def pixels(encoded: str) -> bytearray:
+def pixels(encoded: str, *, viewport: tuple[int, int] = (640, 480)) -> bytearray:
     png = base64.b64decode(encoded, validate=True)
     if not png.startswith(SIGNATURE):
         raise ValueError('invalid screenshot signature')
@@ -62,14 +62,16 @@ def pixels(encoded: str) -> bytearray:
         offset += 12 + size
         if kind == b'IHDR':
             width, height, bits, color, method, filtering, interlace = struct.unpack('>IIBBBBB', body)
-            if (width, height, bits, method, filtering, interlace) != (640, 480, 8, 0, 0, 0):
+            if (width, height, bits, method, filtering, interlace) != (*viewport, 8, 0, 0, 0):
                 raise ValueError(f'unexpected viewport or PNG mode {body!r}')
             channels = {2: 3, 6: 4}[color]
         elif kind == b'IDAT':
             packed.extend(body)
-    data = zlib.decompress(packed)
     stride = width * channels
-    if len(data) != (stride + 1) * height:
+    expected = (stride + 1) * height
+    decoder = zlib.decompressobj()
+    data = decoder.decompress(packed, expected + 1)
+    if not decoder.eof or decoder.unused_data or len(data) != expected:
         raise ValueError('truncated screenshot')
     prior = bytearray(stride)
     result = bytearray()

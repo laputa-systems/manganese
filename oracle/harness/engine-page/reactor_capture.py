@@ -3,7 +3,10 @@
 Set BCTL_FORM to the bctl-proof form example, BCTL_SOURCE to its checkout
 and put the pinned xsh executable on PATH.
 """
+import base64
 from contextlib import closing
+from enum import StrEnum
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +19,35 @@ import journey
 from reactor_egress import Guest, arguments, guest
 from reactor_rollback import Image, appliance
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'blink-embed'))
+from static_renderer import pixels
+
+
+class Stage(StrEnum):
+    METRICS = 'Emulation.setDeviceMetricsOverride'
+    NAVIGATE = 'navigate'
+    TREE = 'Accessibility.getFullAXTree'
+    EVALUATE = 'evaluate'
+    TEXT = 'Input.insertText'
+    MOUSE = 'Input.dispatchMouseEvent'
+    SCREENSHOT = 'Page.captureScreenshot'
+    VERSION = 'Browser.getVersion'
+    UNKNOWN = 'unknown step'
+
+    @classmethod
+    def diagnostic(cls, stderr: str) -> 'Stage':
+        return next((step for step in cls if f'Shadowdriver failed during {step}' in stderr), cls.UNKNOWN)
+
+
+def tile(client: journey.capture.Cdp, tab: str, color: bytes) -> str:
+    png = journey.screenshot_png(client, tab)
+    actual = pixels(base64.b64encode(png).decode('ascii'), viewport=(800, 600))
+    white = b'\xff' * 4
+    expected = (color * 120 + white * 680) * 96 + white * (800 * 504)
+    if actual != expected:
+        raise ValueError(f'800x600 frame differs from the {color.hex()} tile on white')
+    return hashlib.sha256(png).hexdigest()
+
 
 def frames(client: journey.capture.Cdp) -> None:
     html = b"""<!doctype html><link rel=icon href=data:,>
@@ -23,9 +55,9 @@ def frames(client: journey.capture.Cdp) -> None:
     <div id=tile onclick="if(event.isTrusted)this.style.background='blue'"></div>"""
     with journey.application('', assets={'/menu': ('text/html', html)}) as (url, _, _, _):
         with journey.capture.visit(client, url.replace('127.0.0.1', '100.96.0.1')) as tab:
-            red = journey.screenshot(client, tab)
+            red = tile(client, tab, b'\xff\0\0\xff')
             journey.click(client, tab, 40, 40)
-            blue = journey.screenshot(client, tab)
+            blue = tile(client, tab, b'\0\0\xff\xff')
             if red == blue or journey.text(client, tab, 'tile.style.background') != 'blue':
                 raise ValueError('trusted click did not repaint the tile')
             journey.text(client, tab, """document.body.innerHTML =
@@ -48,13 +80,7 @@ def workflow(session: Guest, root: Path, source: Path, driver: Path) -> None:
                    f'http://100.96.0.1:{port}', shot]
         result = subprocess.run(command, input=session.endpoint + '\n', text=True, capture_output=True, timeout=140)
         if result.returncode:
-            stages = ('Emulation.setDeviceMetricsOverride', 'navigate', 'Accessibility.getFullAXTree',
-                      'evaluate', 'Input.insertText', 'Input.dispatchMouseEvent', 'Page.captureScreenshot',
-                      'Browser.getVersion')
-            stage = next((name for name in stages if f'Shadowdriver failed during {name}' in result.stderr), None)
-            if not stage:
-                stage = next((msg for msg in ('missing accessible Name textbox', 'form submission did not complete',
-                                               'browser cleanup failed') if msg in result.stderr), 'unknown step')
+            stage = Stage.diagnostic(result.stderr)
             raise RuntimeError(f'form workflow exited {result.returncode} at {stage}')
         reply = json.loads(result.stdout)
         with shot.open('rb') as image:

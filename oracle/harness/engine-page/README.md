@@ -4316,8 +4316,10 @@ For `reactor_capture.py`, export `BCTL_SOURCE=$BCTL`, put XSH
 `7ba9a973` on PATH and set `BCTL_FORM` to the absolute path of
 the example built with `cargo build --locked -p bctl-proof --example form`
 in that checkout. Allow 1000 seconds. Each headed and headless guest
-must match both 800 by 600 reference frames before and after a trusted
-click. The original bctl Shadowdriver workflow must then locate Name,
+must paint a 120 by 96 red tile on white and turn it blue after a
+trusted click. Compare all 800 by 600 decoded pixels with those
+colors and both captures with the corresponding static frames.
+The original bctl Shadowdriver workflow must then locate Name,
 submit Ada Lovelace and return a 1280 by 720 PNG. This diagnostic
 uses bctl's pinned driver. The frozen Shadowdriver qualification runs
 separately.
