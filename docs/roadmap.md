@@ -164,6 +164,22 @@ This is the single plan for this repository: all current and future work, and th
   changed since the navigation replay. These builds qualify behavior
   only and leave the published pins unchanged.
 
+  **Reactor clients and capture.** Replay the [paired guest checks](../oracle/harness/engine-page/README.md#reactor-clients-and-capture)
+  with bctl's client selector at `9d3905b5e` and the published
+  `6dca7b73` browser. Hydrogen passed 29 browser-use checks and
+  18 agent-browser checks. Manganese passed 4 and 10 respectively.
+  Neither browser-use mode submitted Ada on Manganese. The client
+  reported unsupported key options and requires a Chrome product
+  prefix. Preserve the actual browser identity and the assertion.
+  Agent-browser submitted Lin by selector but found no Name or Submit
+  reference. Six checks failed and the two actions requiring references
+  did not run. Dialog, popup and both frame checks remain red.
+  Both guests repainted after trusted input in both display modes.
+  Only Hydrogen finished the 1280 by 720 form workflow. Both Manganese
+  runs stopped at `Accessibility.getFullAXTree`. Keep MNG-25–27 open.
+  Check `~/.local/share/manganese/clients-9d3905b5/SHA256SUMS` for
+  the filtered receipts on Threadripper.
+
   **Reactor files.** The [transfer test](../oracle/harness/engine-page/reactor_transfer.py)
   is red on the Manganese upload. With bctl `2a94f7ec3` both guests
   canceled an attachment, removed all temporary files and saved the

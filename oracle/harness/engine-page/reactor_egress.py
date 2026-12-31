@@ -40,7 +40,7 @@ class Guest:
 
 @contextmanager
 def guest(binary: Path, root: Path, image: Image, *, grant_input_bin: bool = False,
-          keep_session: bool = False) -> Iterator[Guest]:
+          keep_session: bool = False, headed: bool = False) -> Iterator[Guest]:
     name = 'guest-' + image.value
 
     def call(verb: str, *flags: str) -> dict[str, object]:
@@ -57,7 +57,8 @@ def guest(binary: Path, root: Path, image: Image, *, grant_input_bin: bool = Fal
         flags.append('--grant-input-bin')
     cleanup = [('down',), ('rm',)]
     try:
-        sessions = call('up', '--profile', name, '--headless', '--allow-private', '100.96.0.1/32', *flags).get('sessions')
+        mode = '--headed' if headed else '--headless'
+        sessions = call('up', '--profile', name, mode, '--allow-private', '100.96.0.1/32', *flags).get('sessions')
         if not isinstance(sessions, list) or len(sessions) != 1 or not isinstance(sessions[0], dict):
             raise ValueError('expected one guest')
         if sessions[0].get('state') != 'ready' or sessions[0].get('image') != image:

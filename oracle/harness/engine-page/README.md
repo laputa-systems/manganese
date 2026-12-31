@@ -4288,3 +4288,36 @@ on Hydrogen measured outer gaps of 9 and 12 CSS pixels with trimming,
 returned 33 and 42 throughout. It now matches all three states
 and preserves the seven-pixel sibling gap. This leaves fragmentation,
 other writing modes and the three uncaptured pairs unqualified.
+
+### Reactor clients and capture
+
+Use the rollback setup at bctl `812462e7d` for both images, the host
+and the runtime. Export `BCTL_INTEROP` pointing at bctl `9d3905b5e`
+for its client selector. Install uv and lsof and use the client setup
+in that checkout's `tests/interop/run.sh` through the agent-browser
+version check. To prepare only the clients from this revision, run
+the following in that checkout with a private `TMPDIR`.
+
+```sh
+head -n 45 tests/interop/run.sh >"$TMPDIR/prepare.sh"
+BCTL_RUNTIME=nanos agent-admit --memory-max 2G --wait 45m -- cpu-slot run --cpus 2 -- \
+    sh -c '. "$1"' "$PWD/tests/interop/run.sh" "$TMPDIR/prepare.sh"
+```
+
+From Manganese, substitute `browser_use.py` or `agent_browser.py`
+in the rollback command and allow 1500 seconds. The fixture runs
+locally. The browser-use client executes fixed cells in default and
+ultrafast modes. Agent-browser first submits Lin by selector, then
+uses snapshot references for Name and Submit to post Robin. Require
+the fixture record and the updated snapshot. Each script runs both
+guests and returns failure if either client exits unsuccessfully.
+
+For `reactor_capture.py`, export `BCTL_SOURCE=$BCTL`, put XSH
+`7ba9a973` on PATH and set `BCTL_FORM` to the absolute path of
+the example built with `cargo build --locked -p bctl-proof --example form`
+in that checkout. Allow 1000 seconds. Each headed and headless guest
+must match both 800 by 600 reference frames before and after a trusted
+click. The original bctl Shadowdriver workflow must then locate Name,
+submit Ada Lovelace and return a 1280 by 720 PNG. This diagnostic
+uses bctl's pinned driver. The frozen Shadowdriver qualification runs
+separately.
