@@ -261,6 +261,7 @@ if [ "$variant" = static ]; then
         "$tokenizer/parser.rs" "$tokenizer/parser/test_host.rs" "$dom/html_serialization.rs" \
         Libraries/LibWeb/DOM/ProcessingInstruction.idl "$bindings/dom/processing_instruction.rs" "$dom/bindings.rs" \
         "$bindings/ui_events/mouse_event.rs" "$dom/dispatch.rs" "$bindings/html/dom_parser.rs" \
+        "$bindings/html/navigable_scrolling/mod.rs" \
         Libraries/LibWeb/Rust/src/css/element_states.rs Libraries/LibWeb/Rust/src/html/radio_button_group.rs \
         Libraries/LibWeb/Rust/src/html/option.rs \
         Libraries/LibWeb/Rust/src/css/style/scope_sheets.rs "$dom/element_steps.rs" Libraries/LibWeb/Rust/src/html/meta.rs \

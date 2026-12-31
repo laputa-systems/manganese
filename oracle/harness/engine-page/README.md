@@ -359,6 +359,14 @@ Hydrogen r2 keeps the last offset in that control. For nested forms
 compare capture, target and bubbling listeners independently. Submit
 and reset stop before an ancestor form. Change still bubbles through.
 
+For layout clamping, run the full `dom/events` canary and inspect
+`scrolling/scrollend-event-fired-after-layout-clamping.html`. Set
+`scrollTop` to 100, wait for the compositor commit, then shrink the
+content to zero height. Expect `scroll` and `scrollend` at 100 and
+again at 0. The compositor offset report can arrive after the first
+sequence ended. Start a new sequence only if one is needed and use the
+normal completion check, which also accounts for ongoing gestures.
+
 The XML parser replaces lone surrogates with U+FFFD and preserves
 paired code units. The reduced serializer control follows the
 [attribute serialization algorithm](https://w3c.github.io/DOM-Parsing/#dfn-xml-serialization-of-the-attributes)

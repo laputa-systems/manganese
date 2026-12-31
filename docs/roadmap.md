@@ -444,6 +444,17 @@ This is the single plan for this repository: all current and future work, and th
   This covers a local Tinyland seat and a top-level file input.
   Multiple files, directories and a new installed image remain open.
 
+  **Layout clamping (MNG-87, open).** After the first scroll ends,
+  shrinking the box now emits both scroll and scrollend at the clamped
+  position. The [event replay](../oracle/harness/engine-page/README.md)
+  used the integrated preview below plus the layout change. Compare
+  `dom/events` rows in `~/.local/share/manganese/dom-559f805f/scroll`
+  with `integrated` and verify each directory's `SHA256SUMS`. Only
+  the layout case changed in each profile on musl and Crabc, bringing
+  both to 652/690. Three unsupported documents and the interrupted
+  smooth scroll case remain. Both builds passed all 16 reduced checks,
+  102 browser journeys and 178 protected contracts.
+
   **DOM event and XML replay (MNG-87 and MNG-91, open).** Rebuild
   `3c7d83cd` as below. Both integrated previews used `559f805f` with
   the subpixel correction applied before commit. Run the reduced

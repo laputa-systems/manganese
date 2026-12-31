@@ -1,3 +1,18 @@
+diff --git a/Libraries/LibWeb/Bindings/Rust/src/html/navigable_scrolling/mod.rs b/Libraries/LibWeb/Bindings/Rust/src/html/navigable_scrolling/mod.rs
+index 42dfc714..41ad78da 100644
+--- a/Libraries/LibWeb/Bindings/Rust/src/html/navigable_scrolling/mod.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/html/navigable_scrolling/mod.rs
+@@ -1107,6 +1107,10 @@ impl NavigableScrolling {
+     }
+
+     fn did_store_scroll_offset(&self, id: StableId, request: CompositorScrollRequest) {
++        // Layout can clamp a box after its last scroll sequence ended.
++        if request == CompositorScrollRequest::OffsetReport && self.begin_scroll_sequence(id) {
++            self.note_scroll_sequences_may_have_completed();
++        }
+         self.note_scroll_sequence_moved(id);
+         if request == CompositorScrollRequest::None || !self.has_compositor_context() {
+             return;
 diff --git a/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs b/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
 index 5d53836f..6a47f103 100644
 --- a/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
