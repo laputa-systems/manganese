@@ -161,6 +161,41 @@ the public suffix list, the JPEG profile and twelve extension scripts. The
 Byte matches alone cannot establish attribution of compiled tables, ICU data
 or other transformed resources, or prove that all shipped assets were found.
 
+To check compiled resources too, collect these inputs from the static
+replay before it removes its staging directory. Set `stage` to that
+replay's `replay.*` directory, `source` to the checkout used to build
+the browser and `inputs` to a new inventory directory. Use the same
+three positional arguments and tool as above. The optional source
+checkout supplies the extension scripts, suffix list and JPEG profile.
+
+```sh
+set -e
+mkdir "$inputs"
+ports="$stage/vcpkg/ports/x64-linux"
+llvm-ar p "$ports/lib/libicudata.a" icudt78l_dat.o >"$inputs/icudt78l_dat.o"
+cp "$ports/share/icu/copyright" "$inputs/icu-copyright"
+cp "$stage/objects/Libraries/LibHTTP/CMakeFiles/LibHTTP.dir/HSTSPreloadData.cpp.o" "$inputs/"
+cp "$LADYBIRD_ROOT/Build/release/Libraries/LibHTTP/HSTSPreloadData.cpp" "$inputs/"
+cp "$LADYBIRD_ROOT/Build/caches/HSTSPreload/transport_security_state_static.json" "$inputs/"
+set -- "$@" --source "$source" --compiled "$inputs"
+python3 -B "$tool" "$@" >"$inputs/report.json"
+python3 -B "$tool" "$@" --verify "$inputs/report.json"
+```
+
+The checker extracts three exact sections with `llvm-objcopy`. It binds
+the two input objects, the generated preload source, Chromium list and
+ICU notices to the report. A fresh inventory requires independent input
+review. Replay compares the hashes with the saved report.
+
+For the published `4efaac42` Crabc file, these sections contribute
+27,687,488 bytes of ICU data, 1,410,416 bytes of HSTS names and 392,276
+bytes of offsets. Verify the 24 matches in
+`~/.local/share/manganese/assets-4efaac42/report.json` on Threadripper.
+The inputs came from a clean replay at that revision. The original
+build's temporary objects were discarded. This inventory still leaves
+other generated tables and redistribution of the profile and preload
+list unresolved.
+
 ## Reproduce
 
 Use a clean checkout with the existing [test-web build](../wpt/README.md#local-browser-contracts)

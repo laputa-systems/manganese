@@ -18,6 +18,27 @@ import sections
 
 
 class EmbeddedResources(unittest.TestCase):
+    def test_compiled_resources(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, body in [
+                ('icudt78l_dat.o', 'const char icu[] = "unicode";'),
+                ('HSTSPreloadData.cpp.o',
+                 'const char hosts[] __attribute__((section(".rodata._ZN4HTTPL20s_hsts_preload_namesE"))) = "names";'
+                 'const char indices[] __attribute__((section(".rodata._ZN4HTTPL22s_hsts_preload_offsetsE"))) = "offsets";'),
+            ]:
+                subprocess.run(['clang', '-x', 'c', '-c', '-', '-o', root / name], input=body, text=True, check=True)
+            with mmap.mmap(-1, 64) as binary:
+                binary.write(b'prefix:unicode\0names\0offsets\0')
+                matches = list(resources.compiled_assets(binary, root))
+                self.assertEqual([item['offset'] for item in matches], [7, 15, 21])
+                binary[21] = ord('x')
+                with self.assertRaisesRegex(ValueError, 'resource missing or changed: .*preload_offsets'):
+                    list(resources.compiled_assets(binary, root))
+                (root / 'icudt78l_dat.o').unlink()
+                with self.assertRaises(FileNotFoundError):
+                    list(resources.compiled_assets(binary, root))
+
     def test_changed_atlas(self) -> None:
         with TemporaryDirectory() as directory:
             atlas = Path(directory) / 'address.gray'
