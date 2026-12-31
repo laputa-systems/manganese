@@ -1,6 +1,7 @@
 """Verify bctl host name resolution, policy denial and relay loss inside both Reactor appliances."""
 import argparse
 from contextlib import closing
+from enum import Enum, auto
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,21 @@ from urllib.parse import urlsplit
 
 import journey
 from reactor_rollback import Image, appliance, digest
+
+
+class RelayRecord(Enum):
+    TRANSFER = auto()
+    LOOPBACK_REFUSAL = auto()
+
+
+def supervisor_record(line: str, port: int) -> RelayRecord | None:
+    # bctl 812462e7d emits relay records only in the supervisor log.
+    prefix = 'bctl-nanos-vm: egress to '
+    if re.fullmatch(prefix + rf'orders\.test:{port}: [1-9]\d* bytes sent, [1-9]\d* received', line):
+        return RelayRecord.TRANSFER
+    if line == prefix + f'Name("denied.test", {port}) refused: 127.0.0.1 is not a public address':
+        return RelayRecord.LOOPBACK_REFUSAL
+    return None
 
 
 def trial(binary: Path, root: Path, image: Image) -> None:
@@ -26,8 +42,9 @@ def trial(binary: Path, root: Path, image: Image) -> None:
         return response
 
     flags = ['--image', image.value, '--adblock', 'off'] if image is Image.NATIVE else []
-    sessions = call('up', '--profile', name, '--headless', '--allow-private', '100.96.0.1/32', *flags).get('sessions')
+    cleanup = [('down',), ('rm',)]
     try:
+        sessions = call('up', '--profile', name, '--headless', '--allow-private', '100.96.0.1/32', *flags).get('sessions')
         if not isinstance(sessions, list) or len(sessions) != 1 or not isinstance(sessions[0], dict):
             raise ValueError('expected one guest')
         if sessions[0].get('state') != 'ready' or sessions[0].get('image') != image:
@@ -35,26 +52,32 @@ def trial(binary: Path, root: Path, image: Image) -> None:
         endpoint = call('cdp-url').get('url')
         if not isinstance(endpoint, str):
             raise ValueError('missing CDP endpoint')
-        try:
-            host = urlsplit(endpoint).hostname
-            if not host or not host.endswith('.localhost') or not host.removesuffix('.localhost').isalnum():
-                raise ValueError('invalid CDP host')
-            (root / 'hosts').write_text(f'127.0.0.1 localhost {host} denied.test\n100.96.0.1 orders.test\n', encoding='ascii')
-            with closing(journey.capture.Cdp.connect(endpoint)) as client:
-                port = routes(client, root, image)
-        finally:
-            call('cdp-revoke', '--url', endpoint)
+        cleanup.insert(0, ('cdp-revoke', '--url', endpoint))
+        host = urlsplit(endpoint).hostname
+        if not host or not host.endswith('.localhost') or not host.removesuffix('.localhost').isalnum():
+            raise ValueError('invalid CDP host')
+        (root / 'hosts').write_text(f'127.0.0.1 localhost {host} denied.test\n100.96.0.1 orders.test\n', encoding='ascii')
+        with closing(journey.capture.Cdp.connect(endpoint)) as client:
+            port = routes(client, root, image)
     finally:
-        call('down')
-        call('rm')
+        primary = sys.exception()
+        failures = []
+        for command in cleanup:
+            try:
+                call(*command)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                failures.append(error)
+                print(f'{name} cleanup {command[0]}: {error}', file=sys.stderr)
+        if failures and primary is None:
+            raise RuntimeError(f'{name} cleanup failed') from failures[0]
     log, = (root / 'logs').glob(f'bctl-{name}-*/supervisor.log')
     lines = log.read_text(encoding='utf-8').splitlines()
-    accepted = re.compile(rf'bctl-nanos-vm: egress to orders\.test:{port}: [1-9]\d* bytes sent, [1-9]\d* received')
-    refused = f'bctl-nanos-vm: egress to Name("denied.test", {port}) refused: 127.0.0.1 is not a public address'
+    records = set()
     for line in lines:
-        if 'orders.test' in line or 'denied.test' in line:
+        if record := supervisor_record(line, port):
+            records.add(record)
             print(image, line, flush=True)
-    if not any(accepted.fullmatch(line) for line in lines) or refused not in lines:
+    if records != set(RelayRecord):
         raise ValueError(f'missing host resolution or denial evidence for {image}')
 
 
