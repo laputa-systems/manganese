@@ -31,12 +31,23 @@ if [ "$target" = browser ]; then
 #!/bin/sh
 set -eu
 dir=${0%/*}
-"$dir/crabc-linker.sh" "$@"
+if [ -n "${MANGANESE_LINK_INPUTS:-}" ]; then
+    # The pinned driver admits no map arguments. Request diagnostics only
+    # at its final mold invocation and leave its argument checks intact.
+    (
+        mold() {
+            command mold --Map "$dir/browser.map" --print-gc-sections="$dir/browser.gc" "$@"
+        }
+        . "$dir/crabc-linker.sh"
+    )
+else
+    "$dir/crabc-linker.sh" "$@"
+fi
 while [ "$#" -ge 2 ]; do
     if [ "$1" = -o ]; then
         mv "$2.crabc-link-trace" "$dir/browser.trace"
         if [ -n "${MANGANESE_LINK_INPUTS:-}" ]; then
-            python3 -B "$MANGANESE_LINK_TRACE" --retain "$MANGANESE_LINK_INPUTS" \
+            python3 -B "$MANGANESE_LINK_TRACE" --sections --retain "$MANGANESE_LINK_INPUTS" \
                 "$2" "$dir/browser.trace" >/dev/null
         fi
         exit 0

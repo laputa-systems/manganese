@@ -15,6 +15,7 @@ from typing import TypedDict
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
 import capture
+import sections
 
 
 class Input(TypedDict):
@@ -66,12 +67,15 @@ def inventory(binary: Path, trace: Path, *, live: bool = True) -> Inventory:
             'observations': sum(counts.values()), 'inputs': inputs}
 
 
-def retained(binary: Path, trace: Path, directory: Path, *, verify: bool) -> Inventory:
+def retained(binary: Path, trace: Path, directory: Path, *, verify: bool, diagnostics: bool = False) -> Inventory:
     if verify:
         return snapshots(binary, trace, directory, verify=True)
     if directory.exists() or directory.is_symlink():
         raise FileExistsError(f'input directory already exists: {directory}')
     with TemporaryDirectory(dir=directory.parent) as staging:
+        if diagnostics:
+            for name in ('browser.map', 'browser.gc'):
+                shutil.copyfile(trace.with_name(name), Path(staging) / name)
         result = snapshots(binary, trace, Path(staging), verify=False)
         Path(staging).rename(directory)
         return result
@@ -117,7 +121,11 @@ def snapshots(binary: Path, trace: Path, directory: Path, *, verify: bool) -> In
             if not Path(member).is_absolute():
                 raise ValueError(f'expected an absolute thin archive member: {member}')
             snapshot(member)
-    receipt = json.dumps({'inventory': result, 'sha256': files, 'archive_positions': positions}, sort_keys=True)
+    record: dict[str, object] = {'inventory': result, 'sha256': files, 'archive_positions': positions}
+    sidecars = (directory / 'browser.map', directory / 'browser.gc')
+    if any(path.exists() for path in sidecars):
+        record['diagnostics'] = {path.name: sha256(path) for path in sidecars}
+    receipt = json.dumps(record, sort_keys=True)
     if verify:
         if manifest.read_text() != receipt:
             raise ValueError('link inputs differ from the recorded manifest')
@@ -150,13 +158,22 @@ Redirect stdout to a disposable file and retain it only after a successful exit.
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--retain', type=Path, metavar='DIR', help='save live link inputs to a new directory')
     mode.add_argument('--verify', type=Path, metavar='DIR', help='check saved inputs against their manifest')
+    parser.add_argument('--sections', action='store_true',
+                        help='retain the adjacent browser.map and browser.gc or report their verified ELF contributions')
     if not sys.argv[1:]:
         parser.print_help()
         return
     args = parser.parse_args()
     directory = args.retain or args.verify
-    result = (retained(args.binary, args.trace, directory, verify=args.verify is not None)
+    if args.sections and not directory:
+        parser.error('--sections requires --retain or --verify')
+    result = (retained(args.binary, args.trace, directory, verify=args.verify is not None, diagnostics=args.sections)
               if directory else inventory(args.binary, args.trace))
+    if args.sections and args.verify:
+        names = {item['container'] + (f"({item['member']})" if item['member'] else '') for item in result['inputs']}
+        report = sections.account(args.binary, directory, names)
+        print(json.dumps({'manifest_sha256': sha256(directory / 'manifest.json'), **report}, indent=2))
+        return
     print(json.dumps(result, indent=2))
 
 

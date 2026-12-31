@@ -14,6 +14,7 @@ import run
 import check_hydrogen
 import link_trace
 import resources
+import sections
 
 
 class EmbeddedResources(unittest.TestCase):
@@ -138,6 +139,42 @@ class Replay(unittest.TestCase):
 
 
 class LinkTrace(unittest.TestCase):
+    def test_section_accounting(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary, trace, store = root / 'browser', root / 'trace', root / 'inputs'
+            archive, lazy = root / 'test.a', root / 'lazy.a'
+            for name in ('keep', 'discard', 'unused'):
+                source = f'#![no_std]\n#[unsafe(no_mangle)] pub fn {name}() {{}}'
+                subprocess.run(['rustc', '--edition=2024', '--crate-type=lib', '--emit=obj',
+                                '-Cpanic=abort', '-o', root / f'{name}.o', '-'],
+                               input=source, text=True, check=True)
+            subprocess.run(['llvm-ar', 'rcs', archive, root / 'keep.o', root / 'discard.o'], check=True)
+            subprocess.run(['llvm-ar', 'rcsT', lazy, root / 'unused.o'], check=True)
+            link_map = root / 'browser.map'
+            with trace.open('wb') as output:
+                subprocess.run(['mold', '-static', '-pie', '-e', 'keep', '--gc-sections', '--trace',
+                                '--Map', link_map, f'--print-gc-sections={root}/browser.gc', '-o', binary,
+                                '--whole-archive', archive, '--no-whole-archive', lazy], stdout=output, check=True)
+            link_trace.retained(binary, trace, store, verify=False, diagnostics=True)
+            link_trace.retained(binary, trace, store, verify=True)
+            keep, discard, unused = f'{archive}(keep.o)', f'{archive}(discard.o)', f'{lazy}({root}/unused.o)'
+            names = {keep, discard, unused}
+            report = sections.account(binary, store, names)
+            self.assertEqual(report['retained'], {keep: {'.text': sections.allocated(binary)['.text'].size}})
+            self.assertEqual(report['discarded_only'], [discard])
+            self.assertEqual(report['trace_only'], [unused])
+            with self.assertRaisesRegex(ValueError, 'unknown input'):
+                sections.account(binary, store, names - {keep})
+            (store / 'browser.map').write_text(link_map.read_text().replace(' .text\n', ' .other\n'))
+            with self.assertRaisesRegex(ValueError, 'unexpected allocated output'):
+                sections.account(binary, store, names)
+            (store / 'browser.map').write_text(link_map.read_text().split(' .text\n')[0].rsplit('\n', 1)[0] + '\n')
+            with self.assertRaisesRegex(ValueError, 'missing allocated'):
+                sections.account(binary, store, names)
+            with self.assertRaisesRegex(ValueError, 'differ'):
+                link_trace.retained(binary, trace, store, verify=True)
+
     def test_cli_help_and_documented_example(self):
         command = [sys.executable, '-B', link_trace.__file__]
         bare = subprocess.run(command, capture_output=True, text=True, check=True)
