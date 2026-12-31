@@ -106,3 +106,61 @@ def renderer_groups(root: Path, previous: Path) -> Iterator[Path]:
         (pages / 'cgroup.subtree_control').write_text('+memory')
         stack.callback(drain, pages)
         yield pages
+
+
+def pressure_client(pages: Path, browser: Path) -> None:
+    import journey
+    import pool
+
+    with journey.connected(browser) as client:
+        initial = set(pages.glob('page-*'))
+        if len(initial) != 1:
+            raise ValueError('expected one initial page')
+        with journey.capture.visit(client, 'data:text/html,<title>Sibling</title>') as sibling:
+            before = {path: pool.inspect(path) for path in pages.glob('page-*')}
+            if len(before) != 2 or not initial <= before.keys():
+                raise ValueError('expected the initial page and one sibling')
+            with journey.capture.visit(client, 'data:text/html,<title>Pressure</title>') as tab:
+                new = set(pages.glob('page-*')) - before.keys()
+                if len(new) != 1:
+                    raise ValueError('expected exactly one additional renderer')
+                victim = new.pop()
+                pid = pool.inspect(victim)
+                for size in (2, 8, 24):
+                    expression = f'String(new Uint8Array({size}*1024*1024).fill(7).at(-1))'
+                    if journey.text(client, tab, expression) != '7' or pool.inspect(victim) != pid:
+                        raise ValueError(f'failed to fill {size} MiB before exhaustion')
+                if any(counters(path / 'memory.events.local')['max'] for path in (*before, victim)):
+                    raise ValueError('a page reached its limit before pressure')
+                with (victim / 'memory.events.local').open() as events:
+                    pool.exhaust(client, tab, 60)
+                    events.seek(0)
+                    victim_events = {key: int(count) for key, count in
+                                     (line.split() for line in events.read().splitlines())}
+                sibling_events = {path.name: counters(path / 'memory.events.local') for path in before}
+                print('victim events', victim_events, 'surviving page events', sibling_events, flush=True)
+                if not victim_events['max'] or victim_events['oom_group_kill'] != 1:
+                    raise ValueError('the pressured renderer did not hit its own limit')
+                if any(event['max'] or event['oom_kill'] for event in sibling_events.values()):
+                    raise ValueError('a surviving page hit its limit')
+                if counters(pages / 'memory.events.local')['max'] or counters(pages.parent / 'memory.events.local')['max']:
+                    raise ValueError('an aggregate limit was reached')
+                if journey.text(client, sibling, "document.title+'|'+(40+2)") != 'Sibling|42':
+                    raise ValueError('the sibling stopped responding')
+        deadline = time.monotonic() + 2
+        while set(pages.glob('page-*')) != initial:
+            if time.monotonic() >= deadline:
+                raise ValueError('closing the tabs did not release their renderer groups')
+            time.sleep(0.01)
+
+
+def pressure(browser: Path) -> None:
+    import journey
+
+    journey.prepare_loopback()
+    with delegated() as pages:
+        pressure_client(pages, browser)
+        wait_empty(pages)
+        if list(pages.glob('page-*')):
+            raise ValueError('renderer groups remained after closing the tabs')
+        print('host renderer pressure, sibling response and tab cleanup passed', flush=True)
