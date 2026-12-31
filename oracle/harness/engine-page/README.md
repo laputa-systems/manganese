@@ -3342,8 +3342,12 @@ PNG images. The page receives a sealed binary attachment. Style sheets
 and scripts still require UTF-8.
 The [renderer](image.rs) uses the existing Rust codecs. Allow one
 frame up to 4 MiB encoded, 8,192 pixels per side and 2,097,152
-pixels total. For noninterlaced PNG it expands palettes and packed
-samples to 8-bit channels. [JPEG](jpeg.rs) accepts single-scan,
+pixels total. For PNG the page and extension decoders use the same
+pinned `png` 0.18.1 library as `img-png`. Its full-frame reader
+reassembles Adam7 passes and expands palettes and packed samples to
+8-bit channels. Expand narrow pixels backwards in the RGBA buffer
+to avoid allocating a second frame. Reject animation and require
+the complete trailer before returning pixels. [JPEG](jpeg.rs) accepts single-scan,
 8-bit grayscale, RGB or YCbCr input. Reject APP1 and APP2 before
 decoding, including EXIF orientation and ICC profiles.
 [WebP](webp.rs) uses the Rust codec already in the image workspace.

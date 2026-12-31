@@ -1,39 +1,40 @@
 //! Decode one complete, bounded PNG to straight RGBA.
-use img_png::{ColorType, Decoder, Event};
+use png_codec::{BitDepth, ColorType, Decoder, Limits, Transformations};
+use std::io::Cursor;
 
 pub(super) fn decode(bytes: &[u8], pixel_count: impl FnOnce(u32, u32) -> Option<usize>) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = Decoder::new(16 << 20);
-    decoder.push(bytes).ok()?;
-    decoder.finish();
-    let Event::Header(header) = decoder.next_event().ok()? else { return None; };
+    const LIMIT: usize = 16 << 20;
+    if bytes.len() > LIMIT { return None; }
+    let mut decoder = Decoder::new_with_limits(Cursor::new(bytes), Limits { bytes: LIMIT });
+    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let header = reader.info();
     let (width, height) = (header.width, header.height);
     let pixels = pixel_count(width, height)?;
-    if header.interlaced || header.animation_control.is_some() || header.frame_control.is_some() {
-        return None;
-    }
+    if header.animation_control.is_some() || header.frame_control.is_some() { return None; }
     let gray = matches!(header.color_type, ColorType::Grayscale | ColorType::GrayscaleAlpha);
-    let alpha = header.trns.is_some() || matches!(header.color_type, ColorType::Rgba | ColorType::GrayscaleAlpha);
-    let channels = if gray { 1 } else { 3 } + usize::from(alpha);
     let mut out = Vec::new();
     out.try_reserve_exact(4 * pixels).ok()?;
-    for _ in 0..height {
-        let Event::Row { data, .. } = decoder.next_event().ok()? else { return None; };
-        if data.len() != width as usize * channels { return None; }
-        for pixel in data.chunks_exact(channels) {
-            match *pixel {
-                [y] => out.extend_from_slice(&[y, y, y, 255]),
-                [y, a] => out.extend_from_slice(&[y, y, y, a]),
-                [r, g, b] => out.extend_from_slice(&[r, g, b, 255]),
-                [r, g, b, a] => out.extend_from_slice(&[r, g, b, a]),
-                _ => return None,
-            }
-        }
-    }
-    if !matches!(decoder.next_event().ok()?, Event::FrameEnd)
-        || !matches!(decoder.next_event().ok()?, Event::Complete) {
+    out.resize(4 * pixels, 0);
+    let frame = reader.next_frame(&mut out).ok()?;
+    reader.finish().ok()?;
+    if (frame.width, frame.height, frame.bit_depth) != (width, height, BitDepth::Eight) {
         return None;
     }
-    if let Some(icc) = header.icc_profile.as_deref() {
+    let channels = frame.color_type.samples();
+    if channels < 4 {
+        // Expand backwards so unread samples stay intact in the same buffer.
+        for i in (0..pixels).rev() {
+            let rgba = match out[i * channels..][..channels] {
+                [y] => [y, y, y, 255],
+                [y, a] => [y, y, y, a],
+                [r, g, b] => [r, g, b, 255],
+                _ => return None,
+            };
+            out[4 * i..][..4].copy_from_slice(&rgba);
+        }
+    }
+    if let Some(icc) = reader.info().icc_profile.as_deref() {
         to_srgb(icc, gray, &mut out)?;
     }
     Some((width, height, out))

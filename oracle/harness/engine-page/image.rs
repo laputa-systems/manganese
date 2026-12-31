@@ -279,6 +279,20 @@ mod tests {
     }
 
     #[test]
+    fn adam7_passes_reassemble_in_scanline_order() {
+        let gray = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3,
+            0, 0, 0, 3, 8, 0, 0, 0, 1, 4, 68, 218, 245, 0, 0, 0, 26, 73, 68, 65,
+            84, 120, 1, 1, 15, 0, 240, 255, 0, 1, 0, 3, 0, 7, 9, 0, 2, 0, 8, 0,
+            4, 5, 6, 1, 42, 0, 46, 85, 92, 235, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+            66, 96, 130,
+        ];
+        let pixels: Vec<_> = (1..=9).flat_map(|y| [y, y, y, 255]).collect();
+        assert_eq!(rgba(&gray), Some((3, 3, pixels)));
+        assert!(rgba(&gray[..gray.len() - 1]).is_none());
+    }
+
+    #[test]
     fn bounds_include_large_flat_frames() {
         let pixels = vec![180; 96 * 96 * 4];
         let encoded = img_png::encode(96, 96, ColorType::Rgba, BitDepth::Eight, &pixels, img_png::Compression::Low).unwrap();

@@ -494,6 +494,31 @@ This is the single plan for this repository: all current and future work, and th
   Verify `SHA256SUMS` under `~/.local/share/manganese/dom-dca61281`
   for both previews and the before and after rows.
 
+  **Interlaced PNG and CSS replay (open).** With the full-frame
+  decoder on `4c349545`, repeat the background and color canaries
+  below. Both background-position negative percentage comparisons
+  now pass. They share the interlaced `100x100-blue-and-orange.png`.
+  Backgrounds reached 172/361 on both profiles with zero unsupported
+  documents. Color stayed at 225/229 with byte-identical rows.
+  The shared build passed 110 selected Rust tests. Both linkages
+  passed the desktop image controls, 102 browser journeys
+  and 178 protected contracts. Verify `SHA256SUMS` in
+  `~/.local/share/manganese/png-4c349545`.
+
+  **Grid, transforms and vector backgrounds.** The preceding
+  `9bbdc7bf` preview with sanitized fonts completed both profiles
+  on musl and Crabc. Run the same CSS canaries with `css/css-grid`
+  (1,497 documents, 1,106/1,197 required) and `css/css-transforms`
+  (553 documents, 524/552 required). All 4,100 rows matched between
+  runtimes. See `web-more/SHA256SUMS` under the CSS receipt below.
+
+  Of 201 background mismatches, 172 were in `background-size`.
+  In `vector/background-size-vector-001.html` the musl capture
+  included 32 blended pixels across the boundary between two
+  solid fills. Case 008 also had the wrong height. Hydrogen r2
+  matched the references for 001, 008 and 014, and differed on
+  003. Keep the last comparison separate from the scaling failures.
+
   **Sanitized fonts and CSS images (open).** Repeat the CSS canaries
   below with the browser changes on `9bbdc7bf` and Vanadium
   `f4302e26`. Use `replay.sh --static-crabc-browser` for both linkages.
