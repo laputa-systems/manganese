@@ -2557,7 +2557,9 @@ checks. The VM and the production appliance remain unqualified.
 
 ### bctl guest and host
 
-Use the Linux fixture from bctl's `integrate/manganese-native` branch.
+Use the Linux fixture from bctl's `test/manganese-host-name` branch
+at `f307741690f8ef94579e2deb561bff14f005e114`. Its guest and policy
+match `integrate/manganese-native` at `812462e7d`.
 Set `BCTL` to the checkout, `BCTL_GUEST` to the image's bctl-guest
 executable, `CLIENT` to the absolute integration test path printed by
 `cargo test --release --locked -p bctl --test manganese --no-run`
@@ -2578,7 +2580,11 @@ and negative browser and sandbox reports, starts a real Shadowdriver
 session, reads a stored receipt across two launches and waits for an
 empty renderer pool. bctl's host policy allows only the fixture's
 guest alias among private addresses. The same server addressed by
-loopback must be denied. The fixture replaces the guest vsock hop
+loopback IP and by `localhost` must be denied. The log must identify
+the name and the host's resolved loopback address. After the relay
+client exits, a new navigation must fail with a proxy connection
+error. Only the permitted request may reach the server on each boot.
+The fixture replaces the guest vsock hop
 with a Unix socket pair and leaves the actual guest command, browser
 and host policy in the path. VM readiness is a separate test.
 

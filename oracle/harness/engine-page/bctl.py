@@ -36,12 +36,25 @@ def run(entry: journey.Native, client: Path, profile: Path, port: int, restart: 
             environment = dict(os.environ, BCTL_ORDER_PORT=str(port), BCTL_ORDER_RESTART=str(restart).lower())
             result = subprocess.run(
                 [client, '--ignored', '--exact', 'browser_reaches_only_the_authorized_host_route', '--nocapture'],
-                check=True, env=environment, timeout=50, stdout=subprocess.PIPE, text=True,
+                env=environment, timeout=50, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
+            print(result.stdout, end='', flush=True)
+            result.check_returncode()
             marker = f'verified host relay, origin, receipt and denial on restart={str(restart).lower()}'
             if result.stdout.splitlines().count(marker) != 1:
                 raise ValueError(f'bctl client did not verify this launch: {result.stdout}')
-            print(marker, flush=True)
+            prefix = f'bctl-nanos-vm: egress to Name("localhost", {port}) refused: '
+            reasons = [line.removeprefix(prefix) for line in result.stdout.splitlines() if line.startswith(prefix)]
+            if reasons not in (['127.0.0.1 is not a public address'], ['::1 is not a public address']):
+                raise ValueError(f'expected one host resolution and loopback refusal, got {reasons!r}')
+            # Only the integration client owns the relay listener. It has exited.
+            try:
+                with journey.capture.visit(cdp, f'http://127.0.0.1:{port}/relay-stopped'):
+                    raise ValueError('guest reached the origin with the host relay stopped')
+            except journey.capture.NavigationError as error:
+                if error.reason != 'net::ERR_PROXY_CONNECTION_FAILED' or error.cleanup_failed:
+                    raise
+            print('stopped host relay refused navigation', flush=True)
         except BaseException:
             try:
                 shutdown()
