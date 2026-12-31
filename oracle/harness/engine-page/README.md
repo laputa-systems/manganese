@@ -973,6 +973,20 @@ MNG-130 open until the target donor passes and an amd64 donor fails.
 
 Keep the runtime inputs above and set `LADYBIRD_ROOT` to the clean
 system-allocator donor with its pinned vcpkg checkout and source downloads.
+OpenSSL requires Linux UAPI headers including `linux/mman.h`. Fetch
+Alpine's signed AArch64 package once. The probe checks its hash and
+searches its headers after Crabc's headers in temporary storage. It
+does not install anything on the host or add a runtime library.
+
+```sh
+apk fetch --arch aarch64 --keys-dir /usr/share/apk/keys/aarch64 \
+    --no-cache --repositories-file /dev/null \
+    -X https://dl-cdn.alpinelinux.org/alpine/v3.24/main \
+    --output "$TMPDIR" 'linux-headers=7.0.0-r1'
+export ARM64_LINUX_HEADERS="$TMPDIR/linux-headers-7.0.0-r1.apk"
+apk verify --keys-dir /usr/share/apk/keys/aarch64 "$ARM64_LINUX_HEADERS"
+```
+
 Run on Threadripper with two reserved CPUs and networking disabled.
 
 ```sh
@@ -980,19 +994,28 @@ agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
     unshare -Urn sh oracle/harness/engine-page/replay.sh --check-arm64-ports
 ```
 
-The probe rebuilds Brotli, simdutf, zlib and zmij from the page manifest
+The probe rebuilds Brotli, OpenSSL, simdutf, zlib and zmij from the page manifest
 without reading or writing the vcpkg binary cache. Host tools use x64-linux.
 The arm64-linux triplet uses Clang with the extracted Crabc sysroot.
 Brotli requests `-lm`, so only the temporary sysroot exposes Crabc's
 libc as libm. Drop that link if the runtime supplies libm.
 
-All 52 members of the six static archives passed the AArch64 ELF checks.
+All 1,200 members of the eight static archives passed the AArch64 ELF checks.
 Adding the host's `/usr/lib/crt1.o` to a copy of the target zlib archive
-made the same check fail. A static PIE linked against the six archives
+made the same check fail. A static PIE linked against the eight archives
 passed Brotli and zlib round trips, valid and invalid UTF-8 checks and
-double formatting under qemu-aarch64. The amd64 page and interpreter
-manifests, triplets and install commands matched the previous versions.
-This leaves ICU, HarfBuzz, OpenSSL, Skia, their dependencies and the
+double formatting under qemu-aarch64. It also verified the OpenSSL
+header and library versions match and created and released a TLS client
+without a network connection. This does not qualify TLS handshakes.
+The amd64 page and interpreter manifests, triplets and install commands
+matched the previous versions.
+
+Six of eight archive hashes matched the earlier separate builds. The
+exceptions were libcrypto and zlib. The separate libcrypto contains the
+build time, compiler flags and absolute installation directories. The
+earlier zlib run used different C flags. Repeat with fixed inputs and
+vary checkout paths independently before claiming reproducibility.
+This leaves ICU, HarfBuzz, Skia, their dependencies and the
 Ladybird target objects unqualified. QEMU user mode does not test
 Aurora's 16 KiB pages.
 

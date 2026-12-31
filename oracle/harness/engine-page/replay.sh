@@ -30,8 +30,9 @@ case "$#:${1:-}" in
         echo 'release-68c0a7d5c889d92267567d6aec0bfbe660ef5e1c. Check the target runtime and'
         echo 'C++ inputs with ARM64_LIBSTDCXX set to the pinned libstdc++-dev APK. Run the'
         echo 'static C++ probe under qemu-aarch64. This excludes the Ladybird donor and browser.'
-        echo 'Use --check-arm64-ports with the same inputs and LADYBIRD_ROOT to also build'
-        echo 'and exercise Brotli, zlib, simdutf and zmij offline. This excludes the remaining ports.'
+        echo 'For --check-arm64-ports also set LADYBIRD_ROOT and point ARM64_LINUX_HEADERS'
+        echo 'to the pinned aarch64 linux-headers APK.'
+        echo 'Build and exercise Brotli, OpenSSL, zlib, simdutf and zmij offline. Other ports are excluded.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;
