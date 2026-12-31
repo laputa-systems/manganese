@@ -83,7 +83,15 @@ def pressure(pages: Path, host: Path) -> None:
                     raise ValueError(f'failed to fill {size} MiB before exhaustion')
             if counters(victim / 'memory.events')['max']:
                 raise ValueError('a routine collection hit the page limit')
-            exhaust(client, tab, 60)
+            with (victim / 'memory.events.local').open() as local:
+                exhaust(client, tab, 60)
+                victim_events = renderer_pool.parse_counters(local.read())
+            siblings = {path.name: counters(path / 'memory.events.local') for path in before}
+            print('victim events', victim_events, 'surviving page events', siblings, flush=True)
+            if not victim_events['max'] or victim_events['oom_group_kill'] != 1:
+                raise ValueError('the pressured renderer did not hit its own limit')
+            if any(event['max'] or event['oom_kill'] for event in siblings.values()):
+                raise ValueError('a surviving page hit its limit')
             if journey.text(client, sibling, "document.title+'|'+(40+2)") != 'Sibling|42':
                 raise ValueError('a sibling stopped responding')
         events = counters(pages / 'memory.events')
@@ -686,6 +694,9 @@ def main() -> None:
             remote_lifetime(pages, host)
         admission(pages, host, args.linkage)
         pressure(pages, host)
+        wait_empty(pages)
+        if list(pages.glob('page-*')):
+            raise ValueError('renderer groups remained after closing the pressure fixture')
         print('one renderer reaped, siblings intact, replacement loaded', flush=True)
         browser_death(pages, host)
         if counters(pages.parent / 'memory.events.local')['max']:
