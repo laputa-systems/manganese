@@ -2659,7 +2659,7 @@ the ten-tab crawler and the broader managed launch suite.
 ### Managed SDK tests
 
 Use the [static browser](#static-browser) and set `SHADOWDRIVER_SOURCE`
-to a Git checkout containing `8b83347f1351b48a37b3bd5016d5b2be3e1d07fa`.
+to a Git checkout containing `9f2e4a138a26def6f3537c2a94ed51e0175f96b8`.
 The runner stages that workspace intact because removing a member
 changes Cargo's lockfile. It verifies the upstream lockfile and builds
 only the Rust SDK test targets offline. No Python or Node client runs.
@@ -2744,6 +2744,17 @@ and the explicit external connection. The SDK rejects the macOS
 compatibility option on Linux. This separate control has not been
 requalified with the current SDK.
 
+With SDK `9f2e4a13`, published Crabc passed 22/23 tests and all four
+separate Linux controls. All 15 original capture test names passed on
+both Crabc and Hydrogen r2. The two corrected cases now terminate the
+owned browser before testing pool recovery and install the actual Grab
+hook before testing finalization. Both also exercise the negative cases.
+
+Hydrogen r2 passed `shd56_detach`. Crabc still failed its root detach
+assertion after 12 successful renders. The [trace comparison](sdk_detach.py)
+records the distinct target lifetimes. Keep that failure visible alongside
+the independent retry and exhaustion check below.
+
 With SDK `5ff073fa` the published Crabc browser at `4efaac42` reproduced
 the same four failures as the earlier native run below. The separate
 Linux controls passed 4/4. The Hydrogen column records the earlier pin.
@@ -2780,7 +2791,7 @@ uses cross-origin frames and page-initiated navigation. The
 now let all 12 combined renders finish inside the private root. The
 run still failed because it never detached the root session. The
 document-start isolation test now passes with [a new page](#page-initiated-document-navigation).
-Pool relaunch and reveal finalization failed on both browsers.
+Pool relaunch and reveal finalization failed on both browsers at that pin.
 The [image policy check](#pausing-image-requests) now passes for
 unapproved HTTP egress. The [service worker](#worker-requests-and-service-registrations)
 also passed the explicit prefix check. Its blocked request never
@@ -2826,8 +2837,8 @@ which passed on both browsers. Keep these results separate from the
   different closed tab IDs, five checkout requests and a successful
   subsequent render in the original browser generation. This tests a
   deliberate close. Keep the separate frame-promotion case in the suite.
-* The finalization test expects a Grab marker without supplying a
-  hook. At this SDK revision generic readiness leaves the page alone.
+* Before `9f2e4a13` the finalization test expected a Grab marker without
+  supplying a hook. Generic readiness leaves the page alone.
   Render the same URL with and without Grab's `offline_reveal_hook`.
   Check the hook report, revealed content, carousel, closed modal
   and readiness counts.

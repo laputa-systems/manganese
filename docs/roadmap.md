@@ -134,16 +134,26 @@ This is the single plan for this repository: all current and future work, and th
   `result.log` against the three supervisor logs.
 
   **Current consumer results.** The [managed suite](../oracle/harness/engine-page/README.md#managed-sdk-tests)
-  advanced from 19/23 at Shadowdriver `5ff073fa` to 20/23 at `8b83347f`
-  on published Crabc. Managed reconnect passed 4/4 on Crabc and Hydrogen.
-  Both passed four separate Linux controls and the same 13/15 capture
-  cases. Explicit pool shutdown and an absent Grab hook account for the
-  two capture failures. Crabc retained the root session in all twelve
-  cross-site renders, so the SDK's detach assertion still failed.
-  Verify `SHA256SUMS` in `~/.local/share/manganese/sdk-8b83347f`.
+  advanced from 19/23 at Shadowdriver `5ff073fa` through 20/23 at
+  `8b83347f` to 22/23 at `9f2e4a13` on published Crabc. Both Crabc and
+  Hydrogen r2 passed the original 15 capture cases and four separate
+  Linux controls. The pool test distinguishes process loss from terminal
+  shutdown. The reveal test checks plain rendering and Grab's actual
+  hook. The two stylesheet origins start 64 threads each. The web
+  canary's 128-task leaf failed that fixture. The specified 384-task
+  SDK leaf peaked at 146 without a limit event.
 
-  **Local frame teardown.** MNG-9 is ready for coordinator review.
-  Keep it open while the three managed assertions above remain unresolved.
+  Hydrogen passed the unchanged promotion test. Crabc retained its root
+  during all twelve successful cross-site renders, so the SDK's detach
+  assertion still failed. The independent close test forced real detaches
+  on both browsers and verified retry, exhaustion and generation reuse.
+  Replay `sdk_detach.py hydrogen31.jsonl events31.jsonl` on the earlier
+  `sdk-8b83347f` traces to compare session lifetimes. Verify `SHA256SUMS`
+  in `~/.local/share/manganese/sdk-9f2e4a13` for the new runs, including
+  both static suite builds, transfer and target checks.
+
+  **Local frame teardown.** Keep local child removal and root promotion
+  as separate checks.
   Use the suite from `oracle/harness/native-shadowdriver/linux/run.sh --build-suite`
   with `sdk_targets.py SUITE --browser BROWSER` under the same isolation
   as the crawler. The staged SDK test addresses a worker session through
@@ -153,6 +163,12 @@ This is the single plan for this repository: all current and future work, and th
   `~/.local/share/manganese/frame-db8136ac`. The vcpkg compiler hash
   changed since the navigation replay. These builds qualify behavior
   only and leave the published pins unchanged.
+
+  **Asset inventory.** The [resource check](../oracle/harness/engine-closure/README.md#embedded-browser-resources)
+  found the same 21 byte-exact inputs in both storage candidates. Check
+  `~/.local/share/manganese/assets-2737f357` for reports and both rejection
+  controls. MNG-126 still needs complete transformed-resource coverage and
+  redistribution records, including the JPEG profile.
 
   **Extension storage and native link inventory.** Crabc `96427caf`
   and musl `2153b6fa` passed all 99 journeys and 178 protected contracts
