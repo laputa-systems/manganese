@@ -201,12 +201,19 @@ This is the single plan for this repository: all current and future work, and th
   bctl `812462e7d` checkout to replay the candidate. No opt-in or
   default appliance image was promoted.
 
-  MNG-25 and MNG-26 remain open. Both browser-use modes read the
-  computed controls. The running helper omitted the native virtual
-  key code and failed at the initial shifted letter. Agent-browser
-  reported an unknown method for `Accessibility.enable`. The named
-  control journey uses content quads. A separate `DOM.getBoxModel`
-  call for the same button returned unsupported on both native builds.
+  **Client progress at `38446009`.** Both native builds passed all
+  101 journeys and 178 protected documents. Crabc `a55fd05d` repeated
+  the four capture passes. On Reactor both browser-use modes read
+  computed controls and the fixture recorded `Ada default` and
+  `Ada ultrafast`. The helper omits the optional native key code.
+  Browser-use passed 11/29 and agent-browser 12/18, against 29/29
+  and 18/18 on Hydrogen. Agent-browser obtained Name and Submit
+  references after enabling accessibility. Filling by reference
+  requires `DOM.resolveNode`. Clicking requires `DOM.getBoxModel`.
+  The named-control journey exercises content quads independently.
+  Keep MNG-25 and MNG-26 open for the original client checks.
+  See `~/.local/share/manganese/enable-a55fd05d` for both binaries,
+  the temporary bctl candidate patch and checksum-verified receipts.
 
   **Reactor files.** The [transfer test](../oracle/harness/engine-page/reactor_transfer.py)
   is red on the Manganese upload. With bctl `2a94f7ec3` both guests
