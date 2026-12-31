@@ -444,6 +444,27 @@ This is the single plan for this repository: all current and future work, and th
   This covers a local Tinyland seat and a top-level file input.
   Multiple files, directories and a new installed image remain open.
 
+  **DOM event and XML replay (MNG-87 and MNG-91, open).** Rebuild
+  `3c7d83cd` as below. Both integrated previews used `559f805f` with
+  the subpixel correction applied before commit. Run the reduced
+  [DOM probes](../oracle/harness/engine-page/README.md) and repeat the
+  four canaries for nodes, forms, events and DOM parsing. On each
+  runtime all 1,432 rows matched the respective earlier previews,
+  including the large select failure. All 16 reduced checks, 102
+  journeys and 178 protected contracts passed on musl and Crabc.
+  Verify `SHA256SUMS` separately in `preview` and `integrated` under
+  `~/.local/share/manganese/dom-559f805f`.
+
+  Compared to the baselines below, event dispatch recovered eight
+  nested form cases and one mouse offset case per profile (651/690).
+  The three unsupported documents and both scroll misses remain.
+  The first preview lost pointer fractions at the layout boundary.
+  The corrected probe agrees with Ladybird on fractional coordinates.
+  Hydrogen rounds the mouse values to 1 and 0 where Ladybird floors
+  to 0 and −1, and its attached pointer fractions differ in precision.
+  XML parsing recovered the lone surrogate case (1,768/1,845). The
+  two URL documents and the serializer prefix disagreement remain.
+
   **DOM moves and preferred styles (MNG-79 and MNG-81, open).**
   Repeat the DOM integration checks below on `dca61281`. The musl
   and Crabc previews were built on `887b3cde` with the engine changes
