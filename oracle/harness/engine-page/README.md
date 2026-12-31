@@ -336,6 +336,16 @@ use the same character data replacement operation as direct writes,
 so live ranges follow replacements and clones retain their own text.
 Run [dom-nodes.py](../wpt/dom-nodes.py) with `--ladybird` for the
 pinned donor and Hydrogen controls or `--browser` for a static browser.
+The same probe moves a checked radio across a shadow boundary,
+changes its group, returns a selected option to a single select and
+chooses an alternate stylesheet through a `default-style` pragma.
+Compare both selector matches and computed opacity. When the checked
+radio leaves by name, Hydrogen r2 reports an indeterminate peer but
+keeps the old opacity. The probe requires the style to follow the
+[selector](https://html.spec.whatwg.org/multipage/semantics-other.html#selector-indeterminate).
+The [pragma](https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-default-style)
+takes effect in post-connection order, between the two script
+observations in the document fragment test.
 Then run `sample.py --canary --area dom/nodes` on each linkage and
 compare the two profiles with the frozen ledger.
 
