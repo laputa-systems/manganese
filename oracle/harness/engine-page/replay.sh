@@ -207,7 +207,7 @@ if [ "$variant" = static ]; then
     sha256sum "$patches/jpeg.patch"
     js=Libraries/LibJS/Rust/src
     for file in runtime/string_prototype.rs runtime/bound_function.rs runtime/data_view_prototype.rs \
-        runtime/array_prototype.rs runtime/json_object.rs \
+        runtime/array_prototype.rs runtime/json_object.rs runtime/math_object.rs \
         interpreter/slow_paths/mod.rs interpreter/vm.rs; do
         mkdir -p "$root/$js/${file%/*}"
         cp "$js/$file" "$root/$js/$file"
@@ -216,6 +216,7 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-js/text-imports.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-js/view-extents.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-js/large-arrays.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-js/hypot.patch"
     dom=Libraries/LibWeb/Rust/src/dom
     mkdir -p "$root/$dom"
     sha256sum "$probe/snapshot.rs" "$probe/listener-count.patch"

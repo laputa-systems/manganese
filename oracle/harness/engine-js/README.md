@@ -407,3 +407,18 @@ minimum exceeds the LibJS string limit, serialization throws `RangeError`
 before reading any index. This implementation limit is observable with a
 proxy. The probe checks both the ordinary access order and the early error
 against Hydrogen.
+
+## Multi-argument Math.hypot
+
+The [page overlay](hypot.patch) keeps the two-argument implementation.
+For longer inputs it divides by the largest magnitude before squaring
+and uses compensated summation. This avoids rounding the running length
+after every term. The existing conversion, infinity and NaN checks still
+run before this calculation.
+
+Run [the diagnostic](hypot.js) with `check.sh --static-page` and in the
+`runtime` journey. The 32 small squares contribute exactly 2⁻⁴⁹ to
+the squared norm. Its square root rounds to four steps above 1 in
+either input order. The same check exercises subnormal and large inputs.
+Run `climb mjsunit mjsunit/es6/math-hypot.js` in the page-linked shell
+environment above for the independent fractal test.

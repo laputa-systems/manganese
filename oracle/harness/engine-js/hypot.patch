@@ -1,0 +1,38 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See LICENSE.ladybird.
+
+--- a/Libraries/LibJS/Rust/src/runtime/math_object.rs
++++ b/Libraries/LibJS/Rust/src/runtime/math_object.rs
+@@ -1219,9 +1219,23 @@
+-    // NB: hypot() scales its inputs and maps zeros to +0, which covers steps 5.b to 7. NaN has to be checked first,
+-    //     since a partial result that overflows to infinity would win over it.
+-    match coerced {
+-        [] => 0.0,
+-        [first, rest @ ..] => rest
+-            .iter()
+-            .fold(first.abs(), |result, &number| math::hypot(result, number)),
+-    }
++    match coerced {
++        [] => return 0.0,
++        [x] => return x.abs(),
++        [x, y] => return math::hypot(*x, *y),
++        _ => {}
++    }
++    let scale = coerced.iter().copied().map(f64::abs).fold(0.0, f64::max);
++    if scale == 0.0 {
++        return 0.0;
++    }
++
++    // Scale before squaring and compensate for low bits lost when adding small terms.
++    let mut sum = 0.0;
++    let mut correction = 0.0;
++    for &number in coerced {
++        let scaled = number / scale;
++        let term = scaled * scaled - correction;
++        let next = sum + term;
++        correction = (next - sum) - term;
++        sum = next;
++    }
++    scale * sum.sqrt()
+ }
