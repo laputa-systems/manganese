@@ -1111,6 +1111,18 @@ request from a message handler and check the result and late cookie.
 In `worker-burst` check delivery of 16 messages, refusal of 17 and
 delivery from a new worker after that refusal.
 
+Run [worker_navigation.py](worker_navigation.py) with `--browser`
+and the native executable under `cpu-slot run --cpus 2 -- agent-admit
+--memory-max 384M --pids-max 128 -- unshare -Urn python3 -B`. For
+Hydrogen r2 use `--hydrogen` with the verified launcher, 2 GiB and
+a short scratch path. Both workers must echo three messages in order.
+Hold the first worker's fetch across `location.replace` and wait for
+the original target's destruction before sending its response.
+Only a fresh fetch by the second worker may commit the HttpOnly cookie.
+On Linux also require native worker PIDs and renderer groups to retire.
+An ordinary history-preserving navigation did not destroy the Hydrogen
+worker within six seconds. This test covers replacement only.
+
 For `service-request`, pause a `service_worker` target. Enable Fetch in
 its own session, resume it and check install, activation, `clients.claim`
 and an exchange over a transferred port. Only the first of its two
