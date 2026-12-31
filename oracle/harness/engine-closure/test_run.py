@@ -212,6 +212,32 @@ class LinkTrace(unittest.TestCase):
                 {'container': str(missing), 'member': None, 'observations': 1, 'container_present': False},
             ])
 
+    def test_retained_inputs_survive_cleanup_and_reject_drift(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary, trace, store = root / 'browser', root / 'trace', root / 'inputs'
+            binary.write_bytes(b'browser')
+            obj, archive, thin = root / 'a.o', root / 'lib.a', root / 'thin.a'
+            for data in (b'one', b'two'):
+                obj.write_bytes(data)
+                subprocess.run(['llvm-ar', 'qc', archive, obj], check=True)
+            subprocess.run(['llvm-ar', 'rcsT', thin, obj], check=True)
+            trace.write_text(f'trace: {archive}(a.o)\n' * 2 + f'trace: {thin}({obj})\n')
+            saved = link_trace.retained(binary, trace, store, verify=False)
+            manifest = json.loads((store / 'manifest.json').read_text())
+            self.assertEqual(manifest['archive_positions'][str(archive)]['a.o'], [1, 2])
+            self.assertEqual(set(manifest['sha256']), {str(obj), str(archive), str(thin)})
+            for path in (obj, archive, thin):
+                path.unlink()
+            self.assertEqual(link_trace.retained(binary, trace, store, verify=True), saved)
+            member = next(path for path in store.iterdir() if path.read_bytes() == b'two')
+            member.write_bytes(b'new')
+            with self.assertRaisesRegex(ValueError, 'differ'):
+                link_trace.retained(binary, trace, store, verify=True)
+            member.unlink()
+            with self.assertRaises(FileNotFoundError):
+                link_trace.retained(binary, trace, store, verify=True)
+
     def test_refuses_empty_and_malformed_traces(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

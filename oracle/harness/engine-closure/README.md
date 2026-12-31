@@ -69,6 +69,26 @@ not prove the trace was produced by that binary. Capture and authenticate
 that association separately. Paths and presence reflect the original
 host and can change; retain output only after a successful exit.
 
+For a new Crabc browser link, set
+`MANGANESE_LINK_INPUTS="$TMPDIR/link-inputs"` in the environment of
+`replay.sh --static-crabc-browser`. Use a fresh absolute path under
+the checkout's writable scratch directory. The linker wrapper saves
+each file before rustc removes its objects. It records the one-based
+positions of same-named archive members and snapshots external objects
+from thin archives. Repeated observations of a unique member share
+one position. Verify the final executable after the build finishes.
+
+```sh
+agent-admit --memory-max 2G --wait 10m -- cpu-slot run --cpus 2 -- \
+  python3 -B oracle/harness/engine-closure/link_trace.py \
+  --verify "$TMPDIR/link-inputs" "$page/manganese-crabc" "$page/browser-crabc.trace"
+```
+
+Verification reads only the snapshots, executable and trace. In this
+mode `container_present` refers to the snapshot. Keep the full directory
+with the binary and trace outside scratch and record the SHA-256 of
+`manifest.json` independently. Discard incomplete captures.
+
 For the published x86-64 `mng6-4efaac42/c` trial, the supplied binary
 digest was `6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba`.
 The trace had 15,338 observations and 15,336 distinct path/member pairs;
