@@ -5865,14 +5865,19 @@ def worker_settings(browser: Native | capture.Cdp) -> None:
     }
     script = """
 const area = chrome.storage?.local;
-const initial = area?.get({book: 'empty'});
+const initial = (async () => {
+    if (!area) return;
+    await area.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'});
+    return area.get({book: 'empty'});
+})();
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (!area) { sendResponse('no permission'); return; }
     (async () => {
+        const saved = await initial;
         const before = (await area.get({book: 'empty'})).book;
         await area.set({book: request.title, page: request.number});
-        sendResponse([(await initial).book, before, self instanceof ServiceWorkerGlobalScope]);
-    })();
+        sendResponse([saved.book, before, self instanceof ServiceWorkerGlobalScope]);
+    })().catch(error => sendResponse(String(error)));
     return true;
 });
 """
@@ -5881,6 +5886,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const first = await change('茶', 3);
         const area = chrome.storage?.local;
         if (!area) return [first, typeof area];
+        if (typeof first === 'string') return first;
+        await area.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'});
+        for (const options of [null, {}, {accessLevel: 'UNKNOWN'}]) {
+            try { await area.setAccessLevel(options); } catch { continue; }
+            throw new Error('accepted an invalid storage access level');
+        }
         const received = await area.get(['book', 'page']);
         await area.set({book: 'options'});
         const second = await change('π', 8);
@@ -5977,6 +5988,23 @@ def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) 
         const tabId = request.tabId ?? sender.tab?.id;
         async function apply() {
             const target = {tabId};
+            if (request.storage) {
+                const area = chrome.storage.local;
+                await area.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'});
+                await area.set({order: 42});
+                try {
+                    await area.setAccessLevel({accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS'});
+                    return 'expanded access';
+                } catch {}
+                const [probe] = await chrome.scripting.executeScript({
+                    target, world: 'ISOLATED', func: async () => {
+                        if (!chrome.storage?.local) return 'unavailable';
+                        try { await chrome.storage.local.get('order'); } catch { return 'blocked'; }
+                        return 'readable';
+                    }
+                });
+                return [(await area.get('order')).order, probe.result];
+            }
             if (request.all) {
                 const frames = await chrome.scripting.executeScript({target: {tabId, allFrames: true}, files: ['order.js']});
                 return frames.length;
@@ -6038,6 +6066,8 @@ def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) 
             (root / name).write_text(source, encoding='utf-8')
         for grant in (False, True):
             permissions = ['activeTab', 'scripting'] if grant else ['scripting']
+            if grant and isinstance(browser, Native):
+                permissions.append('storage')
             (root / 'manifest.json').write_text(json.dumps({**manifest, 'permissions': permissions}), encoding='utf-8')
             with unpacked(browser, root) as client, capture.visit(client, url) as page:
                 if grant and isinstance(browser, Native):
@@ -6055,6 +6085,13 @@ def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) 
                 if isinstance(browser, Native):
                     extension_world_limit(client, page, injected=grant)
                 if grant and isinstance(browser, Native):
+                    result = client.send('Runtime.evaluate', {
+                        'expression': """chrome.tabs.query({active:true, currentWindow:true}).then(
+                            ([tab]) => chrome.runtime.sendMessage({tabId: tab.id, storage: true})).then(JSON.stringify)""",
+                        'returnByValue': True, 'awaitPromise': True,
+                    }, session=session, timeout=10)
+                    if result['result'].get('value') != '[42,"unavailable"]':
+                        raise ValueError(f'isolated world storage policy changed: {result!r}')
                     if text(client, page, "document.body.append(document.createElement('iframe')); String(document.querySelectorAll('iframe').length)") != '1':
                         raise ValueError('missing frame for allFrames control')
                     result = client.send('Runtime.evaluate', {

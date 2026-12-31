@@ -35,6 +35,14 @@ send => {
 
     chrome.storage = {
         local: {
+            async setAccessLevel(options) {
+                // The browser only grants local storage to the package's pages and worker.
+                if (arguments.length !== 1 || !options || typeof options !== 'object' || isArray(options))
+                    throw new Invalid('Expected storage access options');
+                const fields = keys(options);
+                if (fields.length !== 1 || fields[0] !== 'accessLevel' || options.accessLevel !== 'TRUSTED_CONTEXTS')
+                    throw new Invalid('Expected TRUSTED_CONTEXTS for local storage');
+            },
             async get(selection) {
                 if (arguments.length !== 1 || selection === null)
                     throw new Invalid('Expected a key, key list or defaults');

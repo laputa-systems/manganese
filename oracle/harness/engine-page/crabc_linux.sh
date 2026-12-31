@@ -26,6 +26,7 @@ if [ "$target" = browser ]; then
     # Cargo can move the binary away from rustc's temporary link directory.
     # Preserve the trace beside the pinned linker before rustc cleans up.
     linker=$out/trace-browser.sh
+    export MANGANESE_LINK_TRACE="$PWD/oracle/harness/engine-closure/link_trace.py"
     cat >"$linker" <<'EOF'
 #!/bin/sh
 set -eu
@@ -34,6 +35,10 @@ dir=${0%/*}
 while [ "$#" -ge 2 ]; do
     if [ "$1" = -o ]; then
         mv "$2.crabc-link-trace" "$dir/browser.trace"
+        if [ -n "${MANGANESE_LINK_INPUTS:-}" ]; then
+            python3 -B "$MANGANESE_LINK_TRACE" --retain "$MANGANESE_LINK_INPUTS" \
+                "$2" "$dir/browser.trace" >/dev/null
+        fi
         exit 0
     fi
     shift

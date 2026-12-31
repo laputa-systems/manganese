@@ -154,6 +154,20 @@ This is the single plan for this repository: all current and future work, and th
   changed since the navigation replay. These builds qualify behavior
   only and leave the published pins unchanged.
 
+  **Extension storage and native link inventory.** Crabc `96427caf`
+  and musl `2153b6fa` passed all 99 journeys and 178 protected contracts
+  per profile. The worker and options page can request the browser's
+  existing trusted-only policy. A wider grant fails. Run the
+  `worker-settings`, `extension-scripting` and `extension-storage`
+  cases in `journey.py`. The complete Tansu installation remains open.
+
+  Verify `SHA256SUMS` in `~/.local/share/manganese/storage-96427caf`
+  and [replay the link inventory](../oracle/harness/engine-closure/README.md#crabc-browser-link-trace-inventory)
+  with `--verify inputs`. All 15,338 trace observations resolved after
+  build cleanup. The Crabc linker reports archive extractions. The
+  existing section map belongs to the separate musl link. MNG-123
+  still needs section evidence for the matching Crabc executable.
+
   **Concurrent navigation replay.** Published Crabc stalled after the
   first request when two tabs had to reach the server before either
   could receive a response. The browser now polls independent document
