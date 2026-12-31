@@ -1,0 +1,87 @@
+diff --git a/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs b/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
+index 5d53836f..686593b9 100644
+--- a/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
+@@ -13,6 +13,7 @@ use core::ffi::c_void;
+ use core::mem::offset_of;
+
+ use ak::Utf16String;
++use libcompositing_rust::css_pixels::{CssPixelPoint, CssPixels};
+ use libjs_rust::api::{Gc, Realm, Trace, Vm};
+ use libweb_rust::dom::bindings::{self as dom_bindings, EventCell};
+ use libweb_rust::dom::direct_getters::{Field, FieldKind, flag16};
+@@ -305,12 +306,34 @@ impl MouseEvent {
+         self.client_y(cx)
+     }
+
+-    pub(crate) fn offset_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
+-        Ok(self.coordinate(self.data.get().offset_x))
++    fn dispatched_offset(&self, cx: &BrandedCallContext<'_>) -> Option<CssPixelPoint> {
++        let event = self.event().core();
++        if !event.dispatch() || event.is_trusted() {
++            return None;
++        }
++        let target = dom_bindings::target_of_event(cx, event)?;
++        // SAFETY: The event keeps its target alive during dispatch.
++        let node = dom_bindings::event_target_as_node(cx, unsafe { target.as_ref() })?;
++        let document = dom_bindings::node_document(cx, node.cell());
++        if !libweb_rust::html::pointer_input::update_layout(cx, document.cell()) {
++            return None;
++        }
++        let data = self.data.get();
++        let point = CssPixelPoint::new(
++            CssPixels::nearest_value_for(data.client_x),
++            CssPixels::nearest_value_for(data.client_y),
++        );
++        libweb_rust::dom::cssom_view::with_mouse_event_geometry(cx, document.cell(), |geometry| {
++            geometry.offset(node.cell(), point)
++        })
+     }
+
+-    pub(crate) fn offset_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
+-        Ok(self.coordinate(self.data.get().offset_y))
++    pub(crate) fn offset_x(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
++        Ok(self.coordinate(self.dispatched_offset(cx).map_or(self.data.get().offset_x, |p| p.x.to_double())))
++    }
++
++    pub(crate) fn offset_y(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
++        Ok(self.coordinate(self.dispatched_offset(cx).map_or(self.data.get().offset_y, |p| p.y.to_double())))
+     }
+
+     pub(crate) fn ctrl_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+diff --git a/Libraries/LibWeb/Rust/src/dom/dispatch.rs b/Libraries/LibWeb/Rust/src/dom/dispatch.rs
+index a4c25284..8f57ba82 100644
+--- a/Libraries/LibWeb/Rust/src/dom/dispatch.rs
++++ b/Libraries/LibWeb/Rust/src/dom/dispatch.rs
+@@ -1279,6 +1279,8 @@ pub(crate) fn dispatch(
+         // OPTIMIZATION: Check for listeners as we reach each ancestor. Always invoke at targets, since even an
+         //               empty invocation there can change the target that survives dispatch.
+         let can_skip_empty_ancestors = can_skip_empty_captures && event_related_target.is_none();
++        let form_event = types.event_type == ak::fly_string_raw!("submit")
++            || types.event_type == ak::fly_string_raw!("reset");
+         let mut item_index = 0;
+         let mut target_item = 0;
+         while let Some(item) = event.core().path().item(item_index) {
+@@ -1295,13 +1297,15 @@ pub(crate) fn dispatch(
+                     continue;
+                 }
+
+-                if can_skip_empty_ancestors {
+-                    // SAFETY: The event's path keeps the invocation target alive.
+-                    let invocation_target = unsafe { item.invocation_target() };
+-                    if !invocation_target.core().may_have_listeners(types.bits, false) {
+-                        item_index += 1;
+-                        continue;
+-                    }
++                // SAFETY: The event's path keeps the invocation target alive.
++                let invocation_target = unsafe { item.invocation_target() };
++                // INTEROP: Submit and reset bubble up to, but not into, an ancestor form.
++                if form_event && invocation_target.as_node().is_some_and(|node| node.class_id() == NodeClassId::HTMLFormElement) {
++                    event.core().set_stop_propagation();
++                }
++                if can_skip_empty_ancestors && !invocation_target.core().may_have_listeners(types.bits, false) {
++                    item_index += 1;
++                    continue;
+                 }
+
+                 // 2. Set event's eventPhase attribute to BUBBLING_PHASE.

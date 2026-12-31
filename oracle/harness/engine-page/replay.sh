@@ -260,6 +260,7 @@ if [ "$variant" = static ]; then
     for file in "$tokenizer/token.rs" "$tokenizer/token_dump.rs" "$tokenizer/tokenizer.rs" \
         "$tokenizer/parser.rs" "$tokenizer/parser/test_host.rs" "$dom/html_serialization.rs" \
         Libraries/LibWeb/DOM/ProcessingInstruction.idl "$bindings/dom/processing_instruction.rs" "$dom/bindings.rs" \
+        "$bindings/ui_events/mouse_event.rs" "$dom/dispatch.rs" \
         Libraries/LibWeb/Rust/src/css/element_states.rs Libraries/LibWeb/Rust/src/html/radio_button_group.rs \
         Libraries/LibWeb/Rust/src/html/option.rs \
         Libraries/LibWeb/Rust/src/css/style/scope_sheets.rs "$dom/element_steps.rs" Libraries/LibWeb/Rust/src/html/meta.rs \
@@ -306,6 +307,8 @@ if [ "$variant" = static ]; then
     sha256sum "$patches/html-syntax-parsing.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-nodes.patch"
     sha256sum "$patches/dom-nodes.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-events.patch"
+    sha256sum "$patches/dom-events.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/nested-wheel.patch"
     sha256sum "$patches/nested-wheel.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
