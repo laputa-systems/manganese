@@ -356,6 +356,21 @@ This is the single plan for this repository: all current and future work, and th
   in that build and native screenshot capture rejected the page. Repeat the
   interaction signed in with the owner at O1.
 
+  **Extension notifications and clipboard (MNG-47, partial).**
+  Run [transcript.py](../oracle/harness/engine-page/README.md#reading-a-video-transcript)
+  on Tinyland and headless. The musl integration preview of `0adf4db5`
+  with `e1b57dba` passed with the earlier `7e3cbdc` suite. Its banner
+  matched the independent libpng crop. A second Wayland client read
+  the exact subtitles after approval and kept its selection after
+  denial and late approval following worker termination. Headless
+  refused the copy. The previous Crabc picker build failed the icon
+  check and retained the prompt in an isolated termination check.
+  With `--current`, Hydrogen r2 ran the `a5b5f69e` worker but the
+  preview rejected the unpacked extension before DevTools opened.
+  Repeat with that distribution after MNG-46. Verify the controls
+  and preview with `sha256sum -c SHA256SUMS` in
+  `~/.local/share/manganese/notification-0adf4db5`.
+
   **Desktop text input (MNG-60).** Manganese `6b0a9cfd` uses
   Vanadium [`0bf516e`](https://github.com/laputa-systems/vanadium/commit/0bf516ec218c7cd05d5a6a1d7819312cc80b5b59)
   for focused selection and cancellable paste. The private page

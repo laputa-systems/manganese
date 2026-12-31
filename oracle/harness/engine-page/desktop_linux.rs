@@ -51,6 +51,7 @@ pub(super) struct Desktop {
 }
 
 struct Banner {
+    icon: Option<std::rc::Rc<crate::extensions::NotificationIcon>>,
     title: String,
     message: String,
     expires: Instant,
@@ -58,7 +59,7 @@ struct Banner {
 }
 
 enum Confirmation {
-    Copy(CopyRequest),
+    Copy { request: CopyRequest, recipient: smol::channel::WeakSender<String> },
     Upload(address::Upload),
     Save { loader: String, offer: Offer, receipt: Option<ArchiveReply> },
 }
@@ -75,9 +76,24 @@ impl Banner {
                 else { [248, 248, 248, 255] };
             for pixel in row.chunks_exact_mut(4) { pixel.copy_from_slice(&color); }
         }
+        let mut left = 14;
+        if let Some(icon) = &self.icon {
+            left = 56;
+            for (y, row) in area.chunks_exact_mut(stride).skip(26).take(32).enumerate() {
+                for (x, pixel) in row.chunks_exact_mut(4).skip(12).take(32).enumerate() {
+                    let sample = |coordinate| (2 * coordinate + 1) * icon.size / 64;
+                    let source = (sample(y) * icon.size + sample(x)) * 4;
+                    let rgba = &icon.rgba[source..source + 4];
+                    let a = u16::from(rgba[3]);
+                    for (channel, value) in pixel[..3].iter_mut().zip(rgba[..3].iter().rev()) {
+                        *channel = ((u16::from(*value) * a + u16::from(*channel) * (255 - a) + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
         for (rows, line) in area.chunks_mut(42 * stride).zip([&self.title, &self.message]) {
             let text: Vec<_> = line.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c as u8 } else { b'?' }).collect();
-            address::draw_text(rows, width, &text);
+            address::draw_text(rows, width, left, &text);
         }
     }
 }
@@ -104,7 +120,8 @@ impl super::Browser {
                     else { continue; };
                 let title = format!("Clipboard request from {}", extension.id);
                 let message = format!("Ctrl+Shift+C to copy {} bytes    Esc to cancel", request.text.len());
-                let _ = desktop.prompt(tab, title, message, Confirmation::Copy(request));
+                let Some(recipient) = tab.copy_recipient(request.slot) else { continue; };
+                let _ = desktop.prompt(tab, title, message, Confirmation::Copy { request, recipient });
             } else if let Some(offer) = download && let Some(name) = offer.label() {
                 let _ = desktop.prompt(tab, format!("Download {name}"),
                     "Ctrl+Shift+S to save in Downloads    Esc to cancel".into(),
@@ -132,11 +149,12 @@ impl super::Browser {
 
     pub(super) fn notify(&mut self, package: &str, notice: web_protocol::BasicNotification, last: &mut u64) -> Option<String> {
         let extension = self.extensions.iter().find(|entry| entry.id == package)?;
-        if !extension.notification_icons.contains(&notice.icon_url) { return None; }
+        let icon = extension.notification_icons.iter().find(|icon| icon.url == notice.icon_url)?;
         let id = last.checked_add(1)?;
         if let Some(desktop) = &mut self.desktop {
             if desktop.awaiting_confirmation() { return None; }
             desktop.banner = Some(Banner {
+                icon: Some(icon.clone()),
                 title: format!("Extension {package}  |  {}", notice.title),
                 message: notice.message,
                 expires: Instant::now() + Duration::from_secs(5),
@@ -291,7 +309,7 @@ impl Desktop {
             return None;
         }
         self.banner = Some(Banner {
-            title, message, confirmation: Some(action),
+            icon: None, title, message, confirmation: Some(action),
             expires: Instant::now() + Duration::from_secs(7),
         });
         // Accept a shortcut only after the compositor presents the prompt.
@@ -317,7 +335,7 @@ impl Desktop {
         let Some(banner) = self.banner.as_ref() else { return false; };
         let Some(action) = &banner.confirmation else { return false; };
         let confirm = match (action, key.modifiers & !(2 | 16), key.keysyms.as_slice()) {
-            (Confirmation::Copy(_), 5, [0x43 | 0x63]) | (Confirmation::Save { .. }, 5, [0x53 | 0x73]) => true,
+            (Confirmation::Copy { .. }, 5, [0x43 | 0x63]) | (Confirmation::Save { .. }, 5, [0x53 | 0x73]) => true,
             (Confirmation::Upload(_), 5, [0x55 | 0x75]) => true,
             (_, _, [0xff1b]) => false,
             _ => return false,
@@ -331,12 +349,13 @@ impl Desktop {
                 Some(Confirmation::Upload(upload)) => {
                     if !upload.select(tab, &message) {
                         self.banner = Some(Banner {
-                            title: "Upload failed".into(), message: "Check the file and focused input".into(),
+                            icon: None, title: "Upload failed".into(), message: "Check the file and focused input".into(),
                             confirmation: None, expires: Instant::now() + Duration::from_secs(5),
                         });
                     }
                 }
-                Some(Confirmation::Copy(request)) if !request.answer.is_closed() => {
+                Some(Confirmation::Copy { request, recipient }) if !request.answer.is_closed()
+                    && recipient.upgrade().is_some_and(|reply| !reply.is_closed()) => {
                     let copied = self.clipboard.copy(&mut self.window, *serial, &request.text);
                     let _ = request.answer.try_send(copied);
                 }
@@ -353,7 +372,7 @@ impl Desktop {
                         None => ("Download failed", "Cannot save the file in Downloads".into()),
                     };
                     self.banner = Some(Banner {
-                        title: title.into(), message, confirmation: None,
+                        icon: None, title: title.into(), message, confirmation: None,
                         expires: Instant::now() + Duration::from_secs(5),
                     });
                 }
@@ -388,7 +407,8 @@ impl Desktop {
     pub(super) fn pump(&mut self, tabs: &mut [Tab], publisher: &EventPublisher,
                        requests: &super::NavigationReceiver) -> io::Result<bool> {
         if self.banner.as_ref().is_some_and(|banner| Instant::now() >= banner.expires
-            || matches!(&banner.confirmation, Some(Confirmation::Copy(request)) if request.answer.is_closed())
+            || matches!(&banner.confirmation, Some(Confirmation::Copy { request, recipient })
+                if request.answer.is_closed() || recipient.upgrade().is_none_or(|reply| reply.is_closed()))
             || matches!(&banner.confirmation, Some(Confirmation::Save { receipt: Some(reply), .. }) if !reply.open())) {
             self.banner = None;
             self.dirty = true;
@@ -698,7 +718,7 @@ mod tests {
 
     #[test]
     fn notification_text_and_background_stay_inside_the_banner() {
-        let banner = Banner { title: "Extension".into(), message: "Tea π".into(), expires: Instant::now(), confirmation: None };
+        let banner = Banner { icon: None, title: "Extension".into(), message: "Tea π".into(), expires: Instant::now(), confirmation: None };
         for (w, h) in [(1, 1), (17, 45), (42, 84), (127, 115)] {
             let mut pixels = vec![0; w * h * 4];
             banner.paint(&mut pixels, w, h as u32);

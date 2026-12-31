@@ -12,6 +12,9 @@ use std::rc::Rc;
 use url_parser::Url;
 use web_protocol::{MAX_PRELOADS, MAX_SCRIPT, WorldSlot};
 
+#[path = "still_png.rs"]
+mod still_png;
+
 #[path = "request-rules.rs"]
 mod rules;
 pub(crate) use rules::HeaderRule;
@@ -29,12 +32,18 @@ fn extension_id(identity: &[u8]) -> String {
     hash.as_ref()[..16].iter().flat_map(|b| [char::from(b'a' + (b >> 4)), char::from(b'a' + (b & 15))]).collect()
 }
 
+pub(crate) struct NotificationIcon {
+    pub(crate) url: String,
+    pub(crate) size: usize,
+    pub(crate) rgba: Vec<u8>,
+}
+
 pub(crate) struct Injection {
     pub(crate) id: String,
     pub(crate) withheld: Vec<String>,
     pub(crate) offscreen: Option<String>,
     pub(crate) downloads: bool,
-    pub(crate) notification_icons: Vec<String>,
+    pub(crate) notification_icons: Vec<Rc<NotificationIcon>>,
     clipboard_write: bool,
     groups: Vec<ContentScript>,
     external: Vec<Url>,
@@ -358,7 +367,7 @@ fn module_worker(tokens: &mut Tokenizer<'_>) -> io::Result<String> {
     Ok(path)
 }
 
-fn icons(tokens: &mut Tokenizer<'_>, dir: &File) -> io::Result<Vec<String>> {
+fn icons(tokens: &mut Tokenizer<'_>, dir: &File) -> io::Result<Vec<NotificationIcon>> {
     begin(tokens, Token::MapStart)?;
     let mut paths = Vec::new();
     let mut sizes = std::collections::HashSet::new();
@@ -370,13 +379,14 @@ fn icons(tokens: &mut Tokenizer<'_>, dir: &File) -> io::Result<Vec<String>> {
             || !path.ends_with(".png") {
             return Err(invalid());
         }
-        let mut header = [0; 24];
-        package_file(dir, &path)?.read_exact(&mut header)?;
-        if &header[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
-            || header[16..20] != size.to_be_bytes() || header[20..24] != size.to_be_bytes() {
-            return Err(invalid());
-        }
-        paths.push(path);
+        const MAX_ICON_BYTES: usize = 256 << 10;
+        let mut bytes = Vec::new();
+        package_file(dir, &path)?.take(MAX_ICON_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_ICON_BYTES { return Err(invalid()); }
+        let (_, _, rgba) = still_png::decode(&bytes, |width, height| {
+            (width == size && height == size).then_some((size * size) as usize)
+        }).ok_or_else(invalid)?;
+        paths.push(NotificationIcon { url: path, size: size as usize, rgba });
     }
     tokens.next();
     if paths.is_empty() { return Err(invalid()); }
@@ -584,8 +594,8 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             && let Some(index) = withheld.iter().position(|permission| permission == "notifications")
         {
             withheld.remove(index);
-            for path in &mut notification_icons {
-                *path = format!("chrome-extension://{id}/{path}");
+            for icon in &mut notification_icons {
+                icon.url = format!("chrome-extension://{id}/{}", icon.url);
             }
         } else {
             notification_icons.clear();
@@ -668,6 +678,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             id: id.clone(), enabled, path: canonical, name: name.ok_or_else(invalid)?,
             version: number.filter(|value| version(value)).ok_or_else(invalid)?,
         });
+        let notification_icons = notification_icons.into_iter().map(Rc::new).collect();
         scripts.push(Injection { id, withheld, offscreen, downloads, notification_icons, clipboard_write, groups, external, request_hosts, rule, runtime, package, route, scripting });
     }
     Ok(Loaded { inventory, scripts, workers })
@@ -787,7 +798,9 @@ mod tests {
         let root = root.canonicalize().unwrap();
         fs::write(root.join("popup.html"), "orders").unwrap();
         fs::write(root.join("worker.js"), "export {};").unwrap();
-        fs::write(root.join("cup.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x10").unwrap();
+        let pixels = [11, 22, 33, 128].repeat(16 * 16);
+        let png = crate::png(16, 16, &pixels).unwrap();
+        fs::write(root.join("cup.png"), &png).unwrap();
         let install = |permission: bool, worker: bool, icon: bool| {
             let mut fields = Vec::from([
                 r#""manifest_version":3,"name":"Orders","version":"1""#,
@@ -800,7 +813,10 @@ mod tests {
             read_extensions(std::iter::once(root.as_path()), true).unwrap().scripts.remove(0)
         };
         let enabled = install(true, true, true);
-        assert_eq!(enabled.notification_icons, [format!("chrome-extension://{}/cup.png", enabled.id)]);
+        let [icon] = &enabled.notification_icons[..] else { panic!("expected one notification icon"); };
+        assert_eq!(icon.url, format!("chrome-extension://{}/cup.png", enabled.id));
+        assert_eq!(icon.size, 16);
+        assert_eq!(icon.rgba, pixels);
         assert!(enabled.withheld.is_empty());
         let denied = install(false, true, true);
         assert!(denied.notification_icons.is_empty() && denied.withheld.is_empty());
@@ -808,6 +824,10 @@ mod tests {
             assert!(other.notification_icons.is_empty());
             assert_eq!(other.withheld, ["notifications"]);
         }
+        install(true, true, true);
+        fs::write(root.join("cup.png"), &png[..24]).unwrap();
+        assert!(read_extensions(std::iter::once(root.as_path()), true).is_err());
+        assert_eq!(icon.rgba, pixels);
         fs::remove_dir_all(root).unwrap();
     }
 

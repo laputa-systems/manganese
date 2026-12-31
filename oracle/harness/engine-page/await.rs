@@ -10,19 +10,30 @@ pub(super) struct Awaited {
 
 enum Recipient {
     Inspector { by_value: bool, command: RendererCommand },
-    Extension(smol::channel::Sender<String>),
+    Extension { slot: Option<WorldSlot>, reply: smol::channel::Sender<String> },
 }
 
 impl Recipient {
     fn detached(&self) -> bool {
         match self {
             Self::Inspector { command, .. } => !command.client().is_active(),
-            Self::Extension(reply) => reply.is_closed(),
+            Self::Extension { reply, .. } => reply.is_closed(),
         }
     }
 }
 
 impl Tab {
+    pub(super) fn copy_recipient(&self, slot: WorldSlot) -> Option<smol::channel::WeakSender<String>> {
+        let mut owners = self.evaluations.iter().filter_map(|pending| match &pending.recipient {
+            Recipient::Extension { slot: Some(world), reply } if *world == slot => Some(reply),
+            _ => None,
+        });
+        let reply = owners.next()?;
+        // A clipboard request identifies its world but not a particular concurrent injection.
+        if reply.is_closed() || owners.next().is_some() { return None; }
+        Some(reply.downgrade())
+    }
+
     pub(super) fn has_detached_evaluation(&self) -> bool {
         self.evaluations.iter().any(|pending| pending.recipient.detached())
     }
@@ -47,7 +58,7 @@ impl Tab {
                     let reply = self.evaluation_result(value, by_value, true);
                     Self::finish_command(command, reply);
                 }
-                Recipient::Extension(reply) => Self::finish_script(value, reply),
+                Recipient::Extension { reply, .. } => Self::finish_script(value, reply),
             }
         }
         Ok(())

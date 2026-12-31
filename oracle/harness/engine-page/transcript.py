@@ -1,5 +1,6 @@
 """Read a local video transcript with the installed extension and no popup."""
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -12,7 +13,7 @@ from journey import (
     renderer_pool, screenshot_png, text, wait_for_navigation, worker_session,
 )
 from right_click import package, suite_parser, wait_for
-from settings import IDENTITY
+from settings import IDENTITY, install_current
 from thread_archive import respond
 
 
@@ -44,15 +45,22 @@ Pour the tea π.
 ERROR = 'Open a YouTube watch page with a valid video ID.'
 
 
-def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, *, native: bool) -> None:
+def check_icon(area: bytes) -> None:
+    # libpng 1.6.59 decoded the pinned icons/128.png. Sample the centre
+    # of each 4x4 block and composite over the two opaque banner colours.
+    pixels = b''.join(area[(y * 800 + 12) * 4:(y * 800 + 44) * 4] for y in range(26, 58))
+    if hashlib.sha256(pixels).hexdigest() != '9fd17ac31b757bcb802217eb50a708518ca9ce9ebdabe1d8dabc36e0f18a25d7':
+        raise ValueError('notification did not display the packaged 128px icon')
+
+
+def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, worker: str | None) -> None:
     url = 'https://www.youtube.com/'
     client.send('Fetch.enable', {'patterns': [{'urlPattern': url}]}, session=page)
     navigation = enqueue(client, page, 'Page.navigate', {'url': url})
     respond(client, url, 'text/html; charset=utf-8', '<!doctype html><title>No video</title><body>Menu', page)
     wait_for_navigation(client, page, navigation)
     wait_for(client, page, 'document.title', 'No video')
-    if native:
-        _, worker = worker_session(client, IDENTITY)
+    if worker:
         if desktop:
             before = screenshot_png(client, page)
             presented_png(desktop[1], before)
@@ -78,6 +86,7 @@ def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, *,
         wait_for(client, worker, 'noticeState', 'string:1')
         if desktop:
             reference = banner(desktop[1])
+            check_icon(reference)
             if screenshot_png(client, page) != before:
                 raise ValueError('browser notification changed the page screenshot')
             peer_click(desktop[0], 502, 564)
@@ -86,7 +95,7 @@ def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, *,
     result = client.evaluate(page, f"chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})", timeout=16)
     if result != {'error': ERROR}:
         raise ValueError(f'unexpected transcript error: {result!r}')
-    if native:
+    if worker:
         if desktop and banner(desktop[1]) != reference:
             raise ValueError('installed notification differs from the expected title and message')
         started = time.monotonic()
@@ -95,7 +104,7 @@ def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, *,
             .then(id=>noticeState=typeof id+':'+id, error=>noticeState=String(error)); 'started'""")
         wait_for(client, worker, 'noticeState', 'string:3')
         if desktop:
-            banner(desktop[1], previous=reference)
+            check_icon(banner(desktop[1], previous=reference))
             presented_png(desktop[1], before, timeout=8)
             if time.monotonic() - started < 5:
                 raise ValueError('replacement notification expired early')
@@ -116,9 +125,9 @@ def video(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None) -> 
         presented_png(desktop[1], screenshot_png(client, page))
 
 
-def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, tools: Path | None) -> None:
+def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, tools: Path | None,
+                   target: str, worker: str) -> None:
     video(client, page, desktop)
-    _, worker = worker_session(client, IDENTITY)
     marker = b'original selection'
     if desktop:
         peer_command(desktop[0], b'\x08' + len(marker).to_bytes(2, 'little') + marker)
@@ -160,9 +169,10 @@ def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | 
     if subprocess.check_output([tools / 'selection', runtime], timeout=6) != marker:
         raise ValueError('cancelling copy changed the clipboard')
     presented_png(output, screenshot_png(client, page))
-    text(client, page, f"""window.copied = 'pending';
+    copy = f"""window.copied = 'pending';
         chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})
-          .then(value=>copied=JSON.stringify(value),error=>copied=String(error)); 'ready'""")
+          .then(value=>copied=JSON.stringify(value),error=>copied='rejected:'+error.name); 'ready'"""
+    text(client, page, copy)
     confirmation = banner(output, previous=prompt)
     peer_ctrl(runtime, 46, shift=True)
     wait_for(client, page, 'copied', '{"label":"SRT subtitles copied!"}')
@@ -176,6 +186,22 @@ def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | 
     if screenshot_png(client, page) != after_copy:
         raise ValueError('dismissing the copy notification changed the page capture')
     print('cancelled an isolated write, then copied exact SRT bytes to a second Wayland client', flush=True)
+    peer_command(runtime, b'\x08' + len(marker).to_bytes(2, 'little') + marker)
+    text(client, page, copy)
+    if banner(output) != confirmation:
+        raise ValueError('expected a second copy prompt')
+    if not client.send('Target.closeTarget', {'targetId': target})['success']:
+        raise ValueError('worker did not stop with a pending copy')
+    if client.wait_event('Target.detachedFromTarget', timeout=6).get('sessionId') != worker:
+        raise ValueError('wrong session detached when retiring the worker')
+    if any(item['targetId'] == target for item in client.send('Target.getTargets')['targetInfos']):
+        raise ValueError('retired worker still listed')
+    presented_png(output, screenshot_png(client, page))
+    peer_ctrl(runtime, 46, shift=True)
+    if subprocess.check_output([tools / 'selection', runtime], timeout=6) != marker:
+        raise ValueError('late approval copied text for a retired worker')
+    wait_for(client, page, 'copied', 'rejected:Error')
+    print('worker termination cancelled a pending write and rejected late approval', flush=True)
 
 
 def blank_tab(client: capture.Cdp) -> str:
@@ -201,10 +227,12 @@ def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> Non
                 if result != expected:
                     raise ValueError(f'unexpected result for {message!r}: {result!r}')
             print('installed worker refused the wrong tab and returned exact Markdown and SRT captions', flush=True)
-            notify(client, page, desktop, native=isinstance(browser, Path))
             if isinstance(browser, Path):
-                copy_subtitles(client, page, desktop, tools)
+                target, worker = worker_session(client, IDENTITY)
+                notify(client, page, desktop, worker)
+                copy_subtitles(client, page, desktop, tools, target, worker)
             else:
+                notify(client, page, desktop, None)
                 video(client, page, desktop)
                 result = client.evaluate(page, f"chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})", timeout=16)
                 if result != {'label': 'SRT subtitles copied!'}:
@@ -220,6 +248,7 @@ def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> Non
 
 def main() -> None:
     parser = suite_parser(__file__, __doc__, '')
+    parser.add_argument('--current', action='store_true', help='verify and run the unmodified extensions a5b5f69e suite')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -229,7 +258,10 @@ def main() -> None:
     prepare_loopback()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve() / 'suite'
-        package(args.suite.resolve(strict=True), root, full=True, organizer=False)
+        if args.current:
+            install_current(args.suite.resolve(strict=True), root)
+        else:
+            package(args.suite.resolve(strict=True), root, full=True, organizer=False)
         if args.hydrogen:
             print('Hydrogen r2', capture.verify_browser(args.hydrogen), flush=True)
             profile = root.parent / 'profile'

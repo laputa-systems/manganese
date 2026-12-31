@@ -173,7 +173,7 @@ impl Address {
         if self.picking() && pixels.len() >= 88 * width * 4 {
             let label = &mut pixels[44 * width * 4..88 * width * 4];
             label.fill(255);
-            draw_text(label, width, b"Upload file    Absolute path    Enter to review    Esc to cancel");
+            draw_text(label, width, 14, b"Upload file    Absolute path    Enter to review    Esc to cancel");
         }
         for (y, row) in pixels.chunks_exact_mut(width * 4).take(44).enumerate() {
             for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
@@ -195,7 +195,7 @@ impl Address {
                 offset = next;
             }
         }
-        draw_text(pixels, width, &text[start..]);
+        draw_text(pixels, width, 14, &text[start..]);
         if !self.selected && offset + 16 < width {
             let column = (offset + 16) * 4;
             for row in pixels.chunks_exact_mut(width * 4).skip(12).take(20) {
@@ -207,7 +207,7 @@ impl Address {
 
 pub(super) fn unavailable(width: usize, height: usize) -> Vec<u8> {
     let mut pixels = [245, 241, 237, 255].repeat(width * height);
-    draw_text(&mut pixels, width, b"Cannot display this page. Try reloading or use Ctrl+L to navigate.");
+    draw_text(&mut pixels, width, 14, b"Cannot display this page. Try reloading or use Ctrl+L to navigate.");
     pixels
 }
 
@@ -216,8 +216,7 @@ pub(super) fn fits(width: usize, text: &str) -> bool {
         && 34 + text.bytes().map(|c| usize::from(glyph(c)[0])).sum::<usize>() < width
 }
 
-pub(super) fn draw_text(pixels: &mut [u8], width: usize, text: &[u8]) {
-    let mut x = 14;
+pub(super) fn draw_text(pixels: &mut [u8], width: usize, mut x: usize, text: &[u8]) {
     for &c in text {
         if x + 20 >= width { break; }
         let glyph = glyph(c);

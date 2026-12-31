@@ -2322,9 +2322,9 @@ the seven component workflows.
 The following checks use the earlier distribution at `7e3cbdc`.
 The [loader](extensions_linux.rs) reads the suite's descriptive
 fields, checks its minimum major against the browser product and
-checks the size and PNG header of each declared icon. It accepts
-the package's extension-page script and object policy. The renderer
-keeps its stricter built-in policy. Icons are not displayed yet.
+decodes each declared PNG (at most 256 KiB) at its declared size.
+It accepts the package's extension-page script and object policy. The renderer
+keeps its stricter built-in policy. Notifications use the decoded snapshot.
 
 Run [right_click.py](right_click.py) with `--full`, then with
 `--full --organizer`. Run [settings.py](settings.py) with
@@ -2427,8 +2427,10 @@ remains open.
 ### Reading a video transcript
 
 Run [transcript.py](transcript.py) with the full `--suite` path,
-`--browser` and optionally `--tinyland`. Use `--hydrogen` in place of
-`--browser` for the r2 control. Serve a local two-line transcript
+`--browser` and optionally `--tinyland`. Add `--current` to check
+and install the exact `a5b5f69e` distribution instead of `7e3cbdc`.
+Use `--hydrogen` in place of `--browser` for the r2 control.
+Serve a local two-line transcript
 through a paused HTTPS navigation. The document asks the installed
 worker for Markdown and SRT over the external messaging interface.
 No popup opens. A request naming another tab must fail. Compare the
@@ -2462,9 +2464,14 @@ icon against that worker's manifest and assigns a string ID.
 Unsupported types, malformed lines and unlisted icons must
 fail without consuming an ID.
 
-The browser shows one text banner with the package ID. It uses
-the address field's glyphs and clips at the window edge. The
-icon is checked but not painted. Headless mode validates and
+The browser shows one banner with the package ID and a 32×32 icon.
+It uses the address field's glyphs and clips at the window edge.
+To reproduce the expected icon crop, decode `icons/128.png` to RGBA
+with libpng. Sample pixel (2, 2) in each 4×4 block. Composite over
+RGB (216, 235, 247) in the upper half and (248, 248, 248) below,
+rounding each channel to the nearest byte. Hash the opaque RGBA
+rows from top to bottom. Compare with the presented frame at (12, 26).
+Headless mode validates and
 acknowledges the request without opening a window. No system
 notification service is involved.
 
@@ -2479,7 +2486,10 @@ Wayland client reads the selection through a pipe. Compare every
 byte, including the timestamps, UTF-8 and final newline.
 
 Wait for the success notification to replace the prompt. Dismiss
-it and compare the video page with the presented frame. After the
+it and compare the video page with the presented frame. Start
+another copy and close the worker while the prompt is visible.
+Require the prompt to disappear, the request to reject and a late
+approval to leave the second client's marker intact. After the
 transcript tab closes, require the original blank tab on screen
 before sending `Browser.close`. Otherwise Tinyland can exit while
 the remote host is still reading the final update. Keep treating
@@ -2490,8 +2500,10 @@ script can request a plain text write on an HTTPS page. The
 browser checks the world against that installation and accepts
 only the foreground document. A single prompt shows the extension
 ID and byte count. The keyboard shortcut requires a presented
-frame. An unanswered request expires after seven seconds. Closing
-the document drops its reply channel. Headless mode refuses the
+frame. An unanswered request expires after seven seconds. The
+prompt requires a unique pending injection in that world and holds
+a weak reference to its reply channel. Losing the recipient cancels
+approval. Closing the document drops its reply channel. Headless mode refuses the
 write. No clipboard read is granted.
 
 The text must fit in a single 4,096-byte pipe write. Only tab, CR
