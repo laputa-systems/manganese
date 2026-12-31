@@ -5615,9 +5615,16 @@ def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:
             wait_color(output, bytes.fromhex('ffffffff'))
             after = tabs()
             created = after.keys() - before.keys()
-            if len(created) != 1 or after[created.pop()] != 'about:blank' or not before.items() <= after.items():
+            target = created.pop() if len(created) == 1 else None
+            if target is None or after[target] != 'about:blank' or not before.items() <= after.items():
                 raise ValueError(f'Ctrl+T changed the wrong targets: {before!r} -> {after!r}')
+            # The compositor also shows white while the new renderer starts.
+            blank = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+            text(client, blank, "document.documentElement.style.background = '#763e8a'")
+            visible(blank, '763e8a')
             peer_ctrl(runtime, 17, ctrl_up_first=True)
+            if client.wait_event('Target.detachedFromTarget', timeout=10).get('sessionId') != blank:
+                raise ValueError('Ctrl+W detached the wrong session')
             visible(two, colors['/third'])
             peer_key(runtime, 1)
             peer_click(runtime, 50, 40)
