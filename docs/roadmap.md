@@ -264,6 +264,18 @@ This is the single plan for this repository: all current and future work, and th
   `~/.local/share/manganese/rollback-7dc249b7` for the image, kernel,
   runtime, host and profile digests. Keep Hydrogen as the default.
 
+  **Session accounting at `1e94260a`.** The
+  [Reactor session test](../oracle/harness/engine-page/README.md#reactor-session-accounting)
+  passed three pairs of boots on the isolated Crabc `91c3caa4`
+  image. Both titles and touched buffers were checked on every pair.
+  Each guest reported 384 MiB and 256 MiB ceilings with no swap.
+  The highest session peak was 124,178,432 bytes. Empty membership
+  preceded libkrun exit and removal from bctl. The guest still
+  accounted for some memory between browser stop and VM exit.
+  Verify `~/.local/share/manganese/session-be23a9a0/SHA256SUMS`.
+  Apply its candidate patch, session patch and additional pressure
+  counter patch in that order to bctl `812462e7d`. This closes MNG-21.
+
   **Shared renderer budget.** Run
   [the seven-page trial](../oracle/harness/engine-page/reactor_pool.py)
   under the same 384 MiB session cap. Crabc `96427caf` and musl
