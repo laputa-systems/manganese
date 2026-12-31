@@ -1656,6 +1656,21 @@ Worker imports and direct network access remain unavailable.
 [Website senders](#messages-from-websites) have a separate route.
 [Named ports](#internal-extension-ports) have a separate lifetime.
 
+With the `alarms` permission, a background worker can use
+[`chrome.alarms.get`, `create` and `onAlarm`](extension-alarms.js).
+The browser holds up to 16 named schedules per extension in memory.
+Creating the same name replaces its schedule. A name must be nonempty
+and fit in 512 UTF-8 bytes. Supply `delayInMinutes` and optionally
+`periodInMinutes`. Each interval must represent a whole number of
+milliseconds from 30,000 through 4,294,967,295.
+
+Use `--case worker-alarms` to check the missing grant and a repeating
+alarm replaced before the worker goes idle. Only the replacement
+should reach the second worker. The scheduler tests advance the clock
+through multiple periods and verify that missed occurrences coalesce.
+An occurrence is consumed before worker startup. A startup failure
+does not retry it. Closing the browser drops all schedules.
+
 Use `--case extension-worker` against Manganese and Hydrogen r2.
 Two tabs must receive four matching replies from one service worker
 with no page-world exposure. With direct Ladybird use

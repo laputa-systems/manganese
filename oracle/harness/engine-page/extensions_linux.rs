@@ -452,6 +452,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let mut popup = None;
         let mut action_title = None;
         let mut storage = false;
+        let mut alarms = false;
         let mut active_tab = false;
         let mut permissions = false;
         let mut scripting = false;
@@ -484,6 +485,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                             "declarativeNetRequestWithHostAccess" if !modify_headers => modify_headers = true,
                             "webRequest" if !web_request => web_request = true,
                             "storage" if !storage => storage = true,
+                            "alarms" if !alarms => alarms = true,
                             "activeTab" if !active_tab => active_tab = true,
                             "scripting" if !scripting => scripting = true,
                             "offscreen" if !offscreen => offscreen = true,
@@ -534,6 +536,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let rule = ruleset.map(|path| HeaderRule::read(&dir, &path, &request_hosts)).transpose()?;
         if !web_request { request_hosts.clear(); }
         if storage && (pages.is_empty() || !groups.is_empty()) { return Err(invalid()); }
+        if alarms && background.is_none() { return Err(invalid()); }
         if active_tab && popup.is_none() { return Err(invalid()); }
         if downloads && !offscreen { return Err(invalid()); }
         if (scripting || offscreen) && (background.is_none() || pages.is_empty()) { return Err(invalid()); }
@@ -574,6 +577,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                 (offscreen, include_str!("extension-offscreen.js")),
                 (downloads, include_str!("extension-downloads.js")),
                 (!notification_icons.is_empty(), include_str!("extension-notifications.js")),
+                (alarms, include_str!("extension-alarms.js")),
             ] {
                 preload.push(',');
                 preload.push_str(if enabled { install } else { "undefined" });
@@ -581,7 +585,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
             preload.push(')');
             let source = read(&dir, &path, package_bytes.min(MAX_SCRIPT))?;
             package_bytes = package_bytes.checked_sub(preload.len() + source.len()).ok_or_else(invalid)?;
-            let (route, worker) = Background::module(&id, &path, preload, &source, settings, package.clone(), &request_hosts)?;
+            let (route, worker) = Background::module(&id, &path, preload, &source, settings, package.clone(), &request_hosts, alarms)?;
             workers.push(worker);
             Some(route)
         } else { None };

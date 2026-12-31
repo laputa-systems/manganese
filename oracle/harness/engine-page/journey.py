@@ -81,6 +81,7 @@ class Case(StrEnum):
     EXTENSION_OPTIONS = 'extension-options'
     EXTENSION_POPUP = 'extension-popup'
     WORKER_SETTINGS = 'worker-settings'
+    WORKER_ALARMS = 'worker-alarms'
     EXTENSION_SCRIPTING = 'extension-scripting'
     EXTENSION_SENDER = 'extension-sender'
     EXTENSION_BROADCAST = 'extension-broadcast'
@@ -5858,6 +5859,81 @@ def open_popup(client: capture.Cdp, identity: str, url: str, title: str | None =
     return target, session
 
 
+def worker_alarms(browser: Native) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Scheduled imports', 'version': '1', 'options_page': 'imports.html',
+        'background': {'type': 'module', 'service_worker': 'schedule.js'},
+    }
+    script = """
+const area = chrome.storage.local;
+const generation = area.get({starts: 0}).then(async ({starts}) => {
+    await area.set({starts: starts + 1});
+    return starts + 1;
+});
+const key = 'tansu/imports';
+chrome.alarms?.onAlarm.addListener(async alarm => {
+    const start = await generation;
+    const {events} = await area.get({events: []});
+    await area.set({events: [...events, {alarm, start}]});
+});
+chrome.runtime.onMessage.addListener((_, sender, respond) => {
+    if (!chrome.alarms) { respond('denied'); return; }
+    (async () => {
+        if ((await generation) !== 1 || await chrome.alarms.get(key)) throw new Error('dirty schedule');
+        await chrome.alarms.create(key, {delayInMinutes: 0.5, periodInMinutes: 1});
+        const first = await chrome.alarms.get(key);
+        // The replacement must fire after the browser's 30 second worker idle deadline.
+        await chrome.alarms.create(key, {delayInMinutes: 0.55, periodInMinutes: 1});
+        const next = await chrome.alarms.get(key);
+        respond([first, next]);
+    })().catch(error => respond(String(error)));
+    return true;
+});
+"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / 'imports.html').write_text('<title>Imports</title>', encoding='utf-8')
+        (root / 'schedule.js').write_text(script, encoding='utf-8')
+        for permissions in (['storage'], ['storage', 'alarms']):
+            (root / 'manifest.json').write_text(json.dumps(dict(manifest, permissions=permissions)), encoding='utf-8')
+            with unpacked(browser, root) as client, capture.visit(client, f'chrome-extension://{extension_path_id(root)}/imports.html') as page:
+                def evaluate(expression: str) -> object:
+                    result = client.send('Runtime.evaluate', {
+                        'expression': expression + '.then(JSON.stringify)', 'returnByValue': True, 'awaitPromise': True,
+                    }, session=page, timeout=10)
+                    value = result['result'].get('value')
+                    if not isinstance(value, str):
+                        raise ValueError(f'worker did not answer: {result!r}')
+                    return json.loads(value)
+
+                started = time.monotonic()
+                schedule = evaluate('chrome.runtime.sendMessage({})')
+                if 'alarms' not in permissions:
+                    if schedule != 'denied':
+                        raise ValueError(f'unexpected alarm access: {schedule!r}')
+                    continue
+                if not isinstance(schedule, list) or len(schedule) != 2:
+                    raise ValueError(f'expected two schedules: {schedule!r}')
+                first, replacement = schedule
+                if (replacement['scheduledTime'] - first['scheduledTime'] < 3000 or
+                        any(item['name'] != 'tansu/imports' or item['periodInMinutes'] != 1 for item in schedule)):
+                    raise ValueError(f'bad replacement: {schedule!r}')
+                while True:
+                    receipt = evaluate('chrome.storage.local.get(["starts", "events"])')
+                    if isinstance(receipt, dict) and receipt.get('events'):
+                        break
+                    if time.monotonic() - started > 45:
+                        raise TimeoutError(f'alarm failed to restart the worker: {receipt!r}')
+                    time.sleep(.25)
+                expected = {'starts': 2, 'events': [{'alarm': replacement, 'start': 2}]}
+                if receipt != expected or time.monotonic() - started < 33:
+                    raise ValueError(f'early or incorrect alarm: {receipt!r}')
+                time.sleep(.5)
+                if evaluate('chrome.storage.local.get(["starts", "events"])') != expected:
+                    raise ValueError('duplicate alarm delivery')
+    print('named alarm woke a fresh worker exactly once after replacement', flush=True)
+
+
 def worker_settings(browser: Native | capture.Cdp) -> None:
     manifest = {
         'manifest_version': 3, 'name': 'Reading list', 'version': '1', 'options_page': 'library.html',
@@ -7697,6 +7773,9 @@ def run(browser: Native, case: Case) -> None:
         return
     if case is Case.WORKER_SETTINGS:
         worker_settings(browser)
+        return
+    if case is Case.WORKER_ALARMS:
+        worker_alarms(browser)
         return
     if case is Case.EXTENSION_SCRIPTING:
         extension_scripting(browser)

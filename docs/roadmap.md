@@ -170,6 +170,15 @@ This is the single plan for this repository: all current and future work, and th
   controls. MNG-126 still needs complete transformed-resource coverage and
   redistribution records, including the JPEG profile.
 
+  **Extension alarms.** Vanadium `40145143` adds worker-only requests
+  and alarm delivery. Crabc `7f3c8a68` and musl `c2ef30b7` passed all
+  100 journeys and the 178 protected contracts in both profiles.
+  Check `SHA256SUMS` in `~/.local/share/manganese/alarms-7f3c8a68`.
+  The [worker check](../oracle/harness/engine-page/extension-worker.rs)
+  covers named replacement and periodic delivery. The schedule survives
+  worker shutdown for the lifetime of the browser. The full installed
+  suite and artifact promotion remain open.
+
   **Extension storage and native link inventory.** Crabc `96427caf`
   and musl `2153b6fa` passed all 99 journeys and 178 protected contracts
   per profile. The worker and options page can request the browser's

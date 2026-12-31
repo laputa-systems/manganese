@@ -1,7 +1,7 @@
 // Event objects adapted from LibWeb/WebExtensions/ExtensionAPI.js at Ladybird 1f8ec02e.
 // Copyright (c) 2026-present, the Ladybird developers.
 // SPDX-License-Identifier: BSD-2-Clause. See ../engine-js/LICENSE.ladybird.
-(createPorts, installStorage, installScripting, installAction, installWebRequest, installOffscreen, installDownloads, installNotifications) => (storage, _query, _options, post) => {
+(createPorts, installStorage, installScripting, installAction, installWebRequest, installOffscreen, installDownloads, installNotifications, installAlarms) => (storage, _query, _options, post) => {
     const pending = new Map();
     let next = 0;
     function request(tab, kind, text) {
@@ -23,6 +23,7 @@
     const {parse, stringify} = JSON;
     const id = chrome.runtime.id;
     const {open: connect, receive, event, deliver} = createPorts(post, 0);
+    const fired = installAlarms?.(request, event);
     const connections = new Set();
     chrome.runtime.onConnect = event(connections);
     function sender(tab) {
@@ -82,6 +83,10 @@
         else post(0, serial, value);
     }
     return (serial, json, tab, result, status, detail) => {
+        if (status === 'alarm') {
+            fired(json);
+            return;
+        }
         if (status === 'sent') {
             sent(tab, json);
             return;
@@ -121,6 +126,7 @@
             pending.delete(serial);
             if (!json && item.kind === 19) item.reject(new Error('Download refused'));
             else if (!json && item.kind === 20) item.reject(new Error('Notification refused'));
+            else if (!json && (item.kind === 22 || item.kind === 23)) item.reject(new Error('Alarm request refused'));
             else if (!json) item.reject(new Error(item.kind === 5 ?
                 'Could not establish connection. Receiving end does not exist.' : 'Operation not permitted for this tab'));
             else {
