@@ -373,7 +373,14 @@ This is the single plan for this repository: all current and future work, and th
   (MNG-44), worker recovery (MNG-46) and the Tansu save flow remain open.
 
   **Extension notifications and clipboard (MNG-47, partial).**
-  The same `2382a550` preview passed the current suite on Tinyland
+  At `887b3cde` the earlier suite's pending-copy frame check still
+  varied after worker termination. Tinyland differed from the browser
+  in 38 bytes on musl and 50 on Crabc in two runs. Both also passed
+  unchanged. Keep the failed runs in `dom-887b3cde/run/approved47-*`
+  alongside the passing current suite. Check the progress indicator's
+  animation before treating this comparison as stable.
+
+  The earlier `2382a550` preview passed the current suite on Tinyland
   and headless. The first copy schedules progress overlay removal.
   Waiting for the original video frame before the second copy fixed
   an intermittent comparison against the previous overlay. All three
@@ -434,7 +441,22 @@ This is the single plan for this repository: all current and future work, and th
   This covers a local Tinyland seat and a top-level file input.
   Multiple files, directories and a new installed image remain open.
 
-  **DOM nodes baseline (MNG-79, open).** On the same two executables,
+  **DOM nodes integration (MNG-79, open).** Rebuild `887b3cde` with
+  Vanadium `00127c5c` using `replay.sh --static-crabc-browser`. For each
+  executable run `oracle/harness/wpt/dom-nodes.py --browser PATH` and
+  repeat the canary below. Both profiles on both runtimes reached
+  8,455/8,459 required cases with 278 observations. All 508 document
+  rows matched between runtimes. Compared with each separate preview,
+  only the other change's documents differed. Processing instruction
+  attributes added 649 passes and Windows-1252 labels added 18. The
+  browser still refuses the unsupported response policy. Default style
+  insertion, radio group moves and selected option moves each miss one
+  case. Both builds passed 102 journeys and 178 protected contracts.
+  Verify `SHA256SUMS` inside `~/.local/share/manganese/dom-887b3cde`
+  for the executables, comparison rows, desktop and extension runs.
+  The separate controls are in `dom-3172693b` alongside that directory.
+
+  **DOM nodes baseline (MNG-79, open).** On the earlier picker builds,
   `sample.py --canary --area dom/nodes` matched all 508 result rows
   between runtimes. Each fresh profile counted 7,788 of 8,459 required
   cases across 254 documents, with 278 observations. Four processing
@@ -442,7 +464,7 @@ This is the single plan for this repository: all current and future work, and th
   windows-1252 documents were unsupported (18 cases), the response
   policy blocked `moveBefore/nonce.html` (one), and three cases failed
   across script insertion, radio groups and option groups. Verify
-  `dom-nodes/SHA256SUMS` inside the receipt's `dom-nodes` directory.
+  `SHA256SUMS` inside `~/.local/share/manganese/picker-48ff467f/dom-nodes`.
 
   **Desktop frame input (MNG-59).** Manganese `ba11c46f` with
   Vanadium `139089d3` lets a local child scroll after its wheel
