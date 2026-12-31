@@ -68,6 +68,7 @@ class Case(StrEnum):
     PNG = 'png'
     JPEG_IMAGE = 'jpeg-image'
     WEBP = 'webp'
+    INSTRUCTION_FILTERS = 'instruction-filters'
     CANVAS = 'canvas'
     JPEG = 'jpeg'
     CHILD = 'child'
@@ -3591,6 +3592,27 @@ SAMPLE_JPEG = Path(__file__).resolve().parents[2] / 'probes/capability/fixtures/
 SAMPLE_WEBP = SAMPLE_JPEG.with_suffix('.webp')
 
 
+def instruction_filters(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        observed = text(client, page, """(() => {
+            const div = document.createElement('div');
+            const groups = [];
+            for (const sanitizer of [
+                {processingInstructions:['keep'], comments:false},
+                {removeProcessingInstructions:['drop'], comments:true},
+                {processingInstructions:[], comments:true},
+                {removeProcessingInstructions:[], comments:false},
+            ]) {
+                div.setHTMLUnsafe('<?keep data?><?drop bad?><!--ok-->', {sanitizer});
+                groups.push([...div.childNodes].map(n => [n.nodeType,n.nodeName,n.data].join(':')).join(','));
+            }
+            return groups.join('|');
+        })()""")
+        if observed != '7:keep:data|7:keep:data,8:#comment:ok|8:#comment:ok|7:keep:data,7:drop:bad':
+            raise ValueError(f'unexpected processing instruction or comment filter: {observed}')
+        print('instruction filters', observed, flush=True)
+
+
 def webp(client: capture.Cdp) -> None:
     painted_resource(client, Case.WEBP)
     with editing(client) as page:
@@ -5040,6 +5062,7 @@ CONTROL_CASES = {
     Case.DECODE_AUDIO: decode_audio,
     Case.JPEG_IMAGE: lambda client: painted_resource(client, Case.JPEG_IMAGE),
     Case.WEBP: webp,
+    Case.INSTRUCTION_FILTERS: instruction_filters,
     Case.PROMISES: promises,
     Case.TAB_TARGETS: tab_targets,
     Case.ISOLATED_WORLD: isolated_world,

@@ -330,8 +330,11 @@ parent outside the parser stack. Resolve that parent's contents from
 the live DOM before inserting fostered children.
 
 Run `sample.py --canary --area html/syntax/parsing` with the pinned
-Vanadium checkout and each static browser. The [tokenizer](html-syntax-parsing.patch)
-also tests chunk boundaries and truncated input.
+Vanadium checkout and each static browser. Run `journey.py --case instruction-filters`
+with the same browsers and Hydrogen to check allow and remove lists
+independently of comments. The `incomplete` journey also rejects a
+non-ASCII document declaring a conflicting single-byte encoding.
+The tokenizer tests cover chunk boundaries and truncated input.
 
 The combined build handles the initial blank document,
 a fresh opaque `data:text/html,` document, credential-free HTTP
