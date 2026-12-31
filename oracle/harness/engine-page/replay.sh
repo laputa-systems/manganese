@@ -27,7 +27,8 @@ case "$#:${1:-}" in
         echo 'Use --static-crabc-browser with the newer Crabc archive to also link the browser.'
         echo 'Use --check-arm64-runtime with CRABC_STATIC pointing to the ARM64 archive from'
         echo 'release-68c0a7d5c889d92267567d6aec0bfbe660ef5e1c. Check the target runtime and'
-        echo 'compiler objects only. This does not build the Ladybird dependency donor or browser.'
+        echo 'C++ inputs with ARM64_LIBSTDCXX set to the pinned libstdc++-dev APK. Run the'
+        echo 'static C++ probe under qemu-aarch64. This excludes the Ladybird donor and browser.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;
@@ -44,6 +45,7 @@ project=$PWD
 patches="$project/oracle/harness/engine-page"
 if [ "$variant" = arm64-runtime ]; then
     : "${CRABC_STATIC:?set CRABC_STATIC to crabc-static-aarch64-unknown-linux-musl.tar.xz}"
+    : "${ARM64_LIBSTDCXX:?set ARM64_LIBSTDCXX to Alpine aarch64 libstdc++-dev-15.2.0-r5.apk}"
     test "$scratch" = "$project/.work/tmp" || fail 'use this checkout for the ARM64 check'
     wpt_stage=$(mktemp -d "$TMPDIR/arm64.XXXXXXXX")
     digest=e1485cdb1f4b4d5ba46057520ad57aedffcbc3b4df3677729064b1189d339d1f
@@ -53,14 +55,21 @@ if [ "$variant" = arm64-runtime ]; then
     printf '%s  /usr/bin/clang++\n' dd8489eae7279a6eb8f6a99dd3beaea9764eabcebec289dc5914d15a4943dfce | sha256sum -c -
     sysroot=$wpt_stage/sysroot
     target=aarch64-unknown-linux-musl
-    printf '%s\n' '#include <stdint.h>' 'static_assert(sizeof(uintptr_t) == 8);' >"$wpt_stage/probe.cpp"
+    cp "$ARM64_LIBSTDCXX" "$wpt_stage/cxx.apk"
+    printf '%s  %s\n' 8385c811d93b64ee1877005a5473cde8ebabe82d346301f2b153ff8cb6a71510 "$wpt_stage/cxx.apk" \
+        47d5c268f4626c7021ab4fa422b35bc81fda9ddbb6825345656dc516c51ce2d5 /usr/bin/ld.lld | sha256sum -c -
+    run_job tar -xzf "$wpt_stage/cxx.apk" -C "$sysroot" usr/include/c++ usr/lib/libstdc++.a
+    headers=$sysroot/usr/include/c++/15.2.0
+    printf '%s\n' '#include <vector>' \
+        'int main(int argc, char**) { std::vector<int> v(argc, 42); return v.back() != 42; }' >"$wpt_stage/probe.cpp"
     run_job /usr/bin/clang++ --target="$target" --sysroot="$sysroot" -std=c++20 -march=armv8-a \
-        -c "$wpt_stage/probe.cpp" -o "$wpt_stage/cxx.o"
+        -nostdinc++ -isystem "$headers" -isystem "$headers/aarch64-alpine-linux-musl" \
+        -fPIE -fno-exceptions -fno-rtti -c "$wpt_stage/probe.cpp" -o "$wpt_stage/cxx.o"
     printf '%s\n' '#![no_std]' 'pub fn width() -> usize { core::mem::size_of::<usize>() }' >"$wpt_stage/probe.rs"
     run_job rustc --target "$target" --crate-type=lib --emit=obj "$wpt_stage/probe.rs" -o "$wpt_stage/rust.o"
     lib=$sysroot/usr/lib
     for file in "$lib"/crt1.o "$lib"/Scrt1.o "$lib"/rcrt1.o "$lib"/crti.o "$lib"/crtn.o \
-        "$lib"/libc.a "$lib"/libcrabc-builtins.a "$wpt_stage"/unwind/libcrabc-unwind.a "$wpt_stage"/cxx.o "$wpt_stage"/rust.o; do
+        "$lib"/libstdc++.a "$lib"/libc.a "$lib"/libcrabc-builtins.a "$wpt_stage"/unwind/libcrabc-unwind.a "$wpt_stage"/cxx.o "$wpt_stage"/rust.o; do
         count=1
         case "$file" in
             *.a) llvm-ar t "$file" >"$wpt_stage/members"; count=$(wc -l <"$wpt_stage/members") ;;
@@ -75,7 +84,12 @@ if [ "$variant" = arm64-runtime ]; then
         ' "$wpt_stage/headers" || fail "expected only ARM64 objects in $file"
         printf '%s %s AArch64 objects\n' "${file##*/}" "$count"
     done
-    sha256sum /usr/bin/clang++ "$wpt_stage/runtime.tar.xz"
+    run_job /usr/bin/ld.lld -m aarch64elf -static -pie -z max-page-size=16384 --gc-sections \
+        -o "$wpt_stage/probe" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/cxx.o" "$lib/libstdc++.a" \
+        "$lib/libc.a" "$lib/libcrabc-builtins.a" "$wpt_stage/unwind/libcrabc-unwind.a" "$lib/crtn.o"
+    run_job prlimit --core=0:0 -- timeout -k 2 15 /usr/bin/qemu-aarch64 "$wpt_stage/probe"
+    sha256sum /usr/bin/clang++ /usr/bin/ld.lld /usr/bin/qemu-aarch64 "$wpt_stage/runtime.tar.xz" \
+        "$wpt_stage/cxx.apk" "$wpt_stage/probe"
     rustc -vV
     exit 0
 fi

@@ -933,6 +933,31 @@ checks with accepted and forbidden inputs. Run the [standalone
 suite](../engine-wasm/interpreter.sh) separately to check dependency
 features and lockfile provenance in the isolated Wasm workspace.
 
+### ARM64 runtime preflight
+
+On Threadripper use the AArch64 Crabc static archive from
+`release-68c0a7d5c889d92267567d6aec0bfbe660ef5e1c`. Set `CRABC_STATIC`
+to that file. Acquire the C++ headers and static library together from
+Alpine 3.24 main without installing target packages on the host.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+apk fetch --arch aarch64 --keys-dir /usr/share/apk/keys/aarch64 \
+    --no-cache --repositories-file /dev/null \
+    -X https://dl-cdn.alpinelinux.org/alpine/v3.24/main \
+    --output "$TMPDIR" 'libstdc++-dev=15.2.0-r5'
+export ARM64_LIBSTDCXX="$TMPDIR/libstdc++-dev-15.2.0-r5.apk"
+agent-admit --memory-max 1G --wait 30m -- cpu-slot run --cpus 2 -- \
+    unshare -Urn sh oracle/harness/engine-page/replay.sh --check-arm64-runtime
+```
+
+The offline step now requires the pinned APK. The C++ probe allocates
+a vector with target headers and links only explicit target objects.
+The host linker sets 16 KiB segment alignment. QEMU user mode exercises
+startup, allocation and exit. This does not test guest page sizes,
+the Ladybird dependency archives, the collector or a browser. Keep
+MNG-130 open until the target donor passes and an amd64 donor fails.
+
 ### Rehearsing an upstream update
 
 The December 27 rehearsal compared the [pin](../wpt/ladybird.rev) with
