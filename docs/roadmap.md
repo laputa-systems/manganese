@@ -308,6 +308,14 @@ This is the single plan for this repository: all current and future work, and th
   after load and did not report worker destruction within six seconds
   in a separate trial. MNG-116 covers replacement only.
 
+  **Storage isolation.** [Reopen the same profile](../oracle/harness/engine-page/storage_reopen.py)
+  three times with fixed origins and extension identities. Verify shared
+  same-origin data, independent origins and extension areas, then reject
+  an over-quota replacement without losing the previous value. Free space
+  and persist the same replacement. All three Hydrogen and three musl runs
+  and all twelve Crabc runs passed at `15f34b0f`. One earlier Crabc read
+  threw a JavaScript exception that did not recur. Its cause remains unknown.
+
   **Asset inventory.** The [resource check](../oracle/harness/engine-closure/README.md#embedded-browser-resources)
   found the same 21 byte-exact inputs in both storage candidates. Check
   `~/.local/share/manganese/assets-2737f357` for reports and both rejection
