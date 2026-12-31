@@ -369,6 +369,15 @@ This is the single plan for this repository: all current and future work, and th
   the system en_US.UTF-8 Compose table. This leaves IME preedit
   and installed-image composition unqualified.
 
+  Both static builds preserved the 21-byte selection, cancelled
+  the first paste without editing and kept the previous clipboard
+  on password and empty copies. Dead acute plus `e` committed one
+  `é`. After dead acute plus `q` cancelled, `b` entered normally.
+  Each build also passed 102 journeys, 178 protected documents per
+  profile, 12 paired frames and the file picker and download checks.
+  Verify the executables, controls and logs with `sha256sum -c host.sha256`
+  in `~/.local/share/manganese/text-6b0a9cfd`.
+
   **Desktop file selection (MNG-62).** Manganese `48ff467f` with
   Vanadium `139089d3` adds a [one-file picker](../oracle/harness/engine-page/README.md#file-selection-and-the-shadowdriver-transfer).
   Run `uploads.py --limits delegated --browser BROWSER --tinyland TOOLS`
