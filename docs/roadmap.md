@@ -356,6 +356,19 @@ This is the single plan for this repository: all current and future work, and th
   in that build and native screenshot capture rejected the page. Repeat the
   interaction signed in with the owner at O1.
 
+  **Desktop text input (MNG-60).** Manganese `6b0a9cfd` uses
+  Vanadium [`0bf516e`](https://github.com/laputa-systems/vanadium/commit/0bf516ec218c7cd05d5a6a1d7819312cc80b5b59)
+  for focused selection and cancellable paste. The private page
+  protocol adds copy request 156, text reply 157 and paste phase 10.
+  Update both endpoints together. The [seat test](../oracle/harness/engine-page/README.md#tinyland-window)
+  drives the keys through Tinyland and reads the selection from a
+  second Wayland client. The previous Crabc build `ba11c46f` sent
+  no paste event and inserted plain `e` after dead acute.
+  The stock Tinyland US layout does not supply a dead key. The
+  composition check changes a private copy of its XKB data and uses
+  the system en_US.UTF-8 Compose table. This leaves IME preedit
+  and installed-image composition unqualified.
+
   **Desktop file selection (MNG-62).** Manganese `48ff467f` with
   Vanadium `139089d3` adds a [one-file picker](../oracle/harness/engine-page/README.md#file-selection-and-the-shadowdriver-transfer).
   Run `uploads.py --limits delegated --browser BROWSER --tinyland TOOLS`

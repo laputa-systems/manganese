@@ -1362,9 +1362,24 @@ browser navigation queue. The browser connects to
 by the compositor. It handles configure, frame and buffer callbacks
 alongside the page commands. The selected page fills the window. The compositor supplies pointer events, wheel movement
 and an XKB keymap. Printable keys can include a consumed Shift.
-The browser owns [tab shortcuts](#desktop-tab-selection), the address
-clipboard and [download prompts](#document-blob-downloads). Input
-method support remains open.
+The browser owns [tab shortcuts](#desktop-tab-selection), the seat
+clipboard and [download prompts](#document-blob-downloads).
+
+For a focused page, Ctrl+A selects all and Ctrl+C copies plain text.
+An empty selection, a password field or a selection over 4096 UTF-8
+bytes leaves the previous clipboard alone. Ctrl+V requests up to
+4096 bytes from the seat. The browser allows one second for the
+transfer and checks the loader and focused top-level control again
+before dispatching a cancellable paste. Changing tabs, leaving the
+window, pressing another key, clicking or changing the selection
+offer cancels a pending read. The page has no direct clipboard grant.
+
+When installed, the system table at
+`/usr/share/X11/locale/en_US.UTF-8/Compose` supplies XCompose rules.
+The seat must provide a matching dead key or compose key. The pinned
+Tinyland US layout has neither. Composed page text is inserted as
+one edit. A cancelled sequence inserts nothing. IME preedit and
+candidate windows remain open.
 
 After [building the static browser](#reproduce-on-threadripper), use
 the XKB data from the [client setup](../../launch/contract/shadowdriver/README.md)
@@ -1387,7 +1402,16 @@ agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 3 -- sh -ec '
 ' sh "$tools"
 run_page_trial "$p/journey.py" --limits delegated --browser "$browser" \
     --tinyland "$tools" "$VANADIUM/.work/src/js-benchmarks/TinySpeedo"
+run_page_trial "$p/desktop_text.py" --browser "$browser" --tinyland "$tools"
 ```
+
+The [text trial](desktop_text.py) needs `TINYLAND_XKB_ROOT` and the
+system Compose table. It reads back Unicode using a second Wayland
+client, checks cancellation and protected fields, then maps the US
+apostrophe key to dead acute in a private copy of the keyboard data.
+It checks both a successful composition and an invalid sequence
+followed by ordinary typing. CDP observes the page. All input arrives
+from the seat.
 
 The remote host uses `MANGANESE_PEER_DESKTOP` for explicit input
 through Tinyland. It accepts commands on a private socket. First,

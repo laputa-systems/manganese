@@ -58,6 +58,8 @@ unsafe extern "C" {
     unsafe fn lb_eval(page: *mut c_void, source: *const u8, length: usize,
         output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_selection(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_keyboard(page: *mut c_void, phase: u8, key: u8, units: *const u16, length: usize) -> c_int;
     unsafe fn lb_mouse(page: *mut c_void, x: f64, y: f64, action: u32, click_count: u32, point: &mut FramePoint) -> c_int;
     #[cfg(feature = "pixels")]
@@ -305,10 +307,23 @@ impl Host {
                 Ok((FromPage::Retained { id, kind: web_protocol::ObjectKind::Node }, None))
             }
             #[cfg(feature = "embedded")]
+            (ToPage::CopySelection { id }, None) => {
+                let mut output = vec![0; web_protocol::MAX_INSERT_TEXT];
+                let mut written = 0;
+                // SAFETY: the exclusive page and output buffer are live through the synchronous copy.
+                let status = unsafe { lb_selection(self.page, output.as_mut_ptr(), output.len(), &mut written) };
+                if status == 3 { return Err(Failure::Unsupported); }
+                check(status, written, output.len())?;
+                output.truncate(written);
+                let text = String::from_utf8(output).map_err(|_| Failure::Internal)?;
+                Ok((FromPage::SelectionText { id, text }, None))
+            }
+            #[cfg(feature = "embedded")]
             (ToPage::Keyboard { id, input }, None) => {
                 use web_protocol::KeyboardInput;
                 let (phase, key, units) = match input {
                     KeyboardInput::Text(text) => (0, '\0', Some(text.encode_utf16().collect::<Vec<_>>())),
+                    KeyboardInput::Paste(text) => (7, '\0', Some(text.encode_utf16().collect::<Vec<_>>())),
                     KeyboardInput::RawDown(c) => (1, c, None),
                     KeyboardInput::Down(c) => (2, c, None),
                     KeyboardInput::Character(c) => (3, c, None),

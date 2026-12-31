@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use devtools_endpoint::endpoint::{DesktopNavigation, TabCommand};
 use devtools_endpoint::registry::TabSelection;
-use input_xkb::{Key, Keyboard, Transition};
+use input_xkb::{Composition, Key, Keyboard, Transition};
 use ozone_wayland::{Axis, Event, Surface, Window};
 use web_protocol::{KeyboardInput, MouseAction, MouseInput, WheelInput};
 
@@ -35,6 +35,7 @@ pub(super) struct Desktop {
     shortcuts: Vec<u32>,
     address: Option<Address>,
     clipboard: Clipboard,
+    paste: Option<PagePaste>,
     playback: Option<alsa::Output>,
     banner: Option<Banner>,
     banner_press: bool,
@@ -178,6 +179,20 @@ fn shortcut(key: &Key) -> Option<TabCommand> {
     Some(command)
 }
 
+struct PagePaste {
+    loader: String,
+    key: std::num::NonZeroU32,
+    reader: clipboard::Paste,
+}
+
+fn focused_key(tab: &mut Tab, selector: &str) -> Option<std::num::NonZeroU32> {
+    let selector: Vec<_> = selector.encode_utf16().collect();
+    let index = tab.page.query_selector(0, &selector).ok()??;
+    Some(tab.page.snapshot().ok()?.get(index as usize)?.key)
+}
+
+const PASTE_TARGET: &str = ":focus:not(iframe):not(frame)";
+
 fn key_input(key: Key) -> Option<KeyboardInput> {
     let ch = match key.keysyms.as_slice() {
         [0xff0d] if key.modifiers == 0 => '\r',
@@ -254,8 +269,14 @@ impl Desktop {
             path = dir.join(path);
         }
         let window = Window::connect(UnixStream::connect(path)?).map_err(wayland)?;
+        let mut keyboard = Keyboard::default();
+        match std::fs::read("/usr/share/X11/locale/en_US.UTF-8/Compose") {
+            Ok(rules) => keyboard.set_compose_table(&rules)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         Ok(Self {
-            window, keyboard: Keyboard::default(), shortcuts: Vec::new(), address: None, clipboard: Clipboard::default(),
+            window, keyboard, shortcuts: Vec::new(), address: None, clipboard: Clipboard::default(), paste: None,
             playback: playback.map(alsa::Output::new),
             banner: None, banner_press: false, pointer: None, target: None, focus: Focus::Hidden,
             unavailable: false, size: None, dirty: false, sequence: 0, waiting: None, buffers: Vec::new(),
@@ -344,6 +365,7 @@ impl Desktop {
 
     pub(super) fn navigated(&mut self, frame: &str) {
         if self.target.as_deref() == Some(frame) {
+            self.paste = None;
             self.cancel_confirmation();
             self.address = None;
             self.focus = Focus::Hidden;
@@ -372,6 +394,7 @@ impl Desktop {
             self.dirty = true;
         }
         if publisher.sync_foreground(&mut self.target) {
+            self.paste = None;
             self.cancel_confirmation();
             self.address = None;
             self.focus = Focus::Hidden;
@@ -384,6 +407,11 @@ impl Desktop {
         let mut switched = false;
         let batch: Vec<_> = self.window.poll_events().map_err(wayland)?.collect();
         for event in batch {
+            if matches!(event, Event::KeyboardLeave { .. } | Event::Selection { .. }
+                | Event::PointerButton { pressed: true, .. } | Event::Key { pressed: true, .. })
+            {
+                self.paste = None;
+            }
             if matches!(event, Event::KeyboardLeave { .. }) {
                 self.cancel_confirmation();
                 if self.address.as_ref().is_some_and(Address::picking) {
@@ -406,6 +434,18 @@ impl Desktop {
                     if key.transition == Transition::Released { self.shortcuts.swap_remove(index); }
                     continue;
                 }
+                if key.composition != Composition::None {
+                    self.shortcuts.push(key.evdev);
+                    if key.composition == Composition::Composed && key.remaining_modifiers == 0
+                        && !key.text.is_empty() && key.text.len() <= web_protocol::MAX_INSERT_TEXT
+                        && !key.text.chars().any(char::is_control)
+                        && self.focus == Focus::Visible && self.address.is_none() && !self.unavailable
+                        && !self.awaiting_confirmation() && let Some(tab) = current.as_deref_mut()
+                    {
+                        input |= page_reply(tab.page.keyboard(KeyboardInput::Text(key.text.clone())), tab, requests)?.is_some();
+                    }
+                    continue;
+                }
                 if self.focus == Focus::Visible && let Some(tab) = current.as_deref_mut() {
                     if self.respond(key, &event, tab) { continue; }
                     if let Some(address) = &mut self.address {
@@ -424,6 +464,34 @@ impl Desktop {
                                 }
                             } else if address.dismissed(key, tab, publisher) { self.address = None; }
                             self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if let Event::Key { serial, pressed: true, .. } = event
+                        && key.modifiers & !(2 | 16) == 4 && !self.unavailable
+                        && !self.awaiting_confirmation() && tab.navigation.is_none()
+                        && let [code @ (0x41 | 0x61 | 0x43 | 0x63 | 0x56 | 0x76)] = key.keysyms.as_slice()
+                    {
+                        self.shortcuts.push(key.evdev);
+                        match *code {
+                            0x41 | 0x61 => {
+                                for action in [KeyboardInput::SelectAllDown, KeyboardInput::SelectAllUp] {
+                                    input |= page_reply(tab.page.keyboard(action), tab, requests)?.is_some();
+                                }
+                            }
+                            0x43 | 0x63 => match page_reply(tab.page.copy_selection(), tab, requests) {
+                                Ok(Some(text)) => { self.clipboard.copy(&mut self.window, serial, &text); }
+                                Ok(None) => return Ok(true),
+                                Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+                                Err(error) => return Err(error),
+                            },
+                            _ => {
+                                if let Some(key) = focused_key(tab, PASTE_TARGET)
+                                    && let Some(reader) = self.clipboard.paste(&mut self.window)
+                                {
+                                    self.paste = Some(PagePaste { loader: tab.loader.clone(), key, reader });
+                                }
+                            }
                         }
                         continue;
                     }
@@ -553,6 +621,19 @@ impl Desktop {
             }
         }
         if let Some(address) = &mut self.address { self.dirty |= address.poll_paste(); }
+        if let Some(mut paste) = self.paste.take()
+            && self.focus == Focus::Visible && !self.unavailable && self.address.is_none()
+            && !self.awaiting_confirmation() && let Some(tab) = current.as_deref_mut()
+            && tab.navigation.is_none() && tab.loader == paste.loader
+        {
+            match paste.reader.poll() {
+                Ok(None) => self.paste = Some(paste),
+                Ok(Some(text)) if focused_key(tab, PASTE_TARGET) == Some(paste.key) => {
+                    input |= page_reply(tab.page.keyboard(KeyboardInput::Paste(text.to_owned())), tab, requests)?.is_some();
+                }
+                _ => {}
+            }
+        }
         if input && let Some(tab) = current.as_deref_mut() {
             self.dirty = true;
             if page_reply(tab.poll_requests(publisher), tab, requests)?.is_none() { return Ok(true); }
