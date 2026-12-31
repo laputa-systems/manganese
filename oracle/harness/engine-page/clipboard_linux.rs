@@ -1,4 +1,4 @@
-//! Plain text exchange for the browser's address editor.
+//! Plain text exchange for the address editor and the focused page.
 
 use std::fs::File;
 use std::io::{self, PipeReader, Read, Write};

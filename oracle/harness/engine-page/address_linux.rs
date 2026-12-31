@@ -22,9 +22,7 @@ pub(super) struct Upload {
 }
 
 fn focused_file(tab: &mut Tab) -> Option<std::num::NonZeroU32> {
-    let selector: Vec<_> = "input[type=file]:enabled:focus".encode_utf16().collect();
-    let index = tab.page.query_selector(0, &selector).ok()??;
-    Some(tab.page.snapshot().ok()?.get(index as usize)?.key)
+    super::focused_key(tab, "input[type=file]:enabled:focus")
 }
 
 impl Upload {

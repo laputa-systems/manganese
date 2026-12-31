@@ -1,9 +1,17 @@
 --- a/crates/manganese/src/browser.rs
 +++ b/crates/manganese/src/browser.rs
-@@ -197,6 +197,14 @@
+@@ -197,6 +197,22 @@
          Ok(())
      }
 
++    pub fn copy_selection(&mut self) -> io::Result<String> {
++        let (reply, _) = self.process.call(ToPage::CopySelection { id: self.process.next }, None)?;
++        match reply {
++            FromPage::SelectionText { text, .. } => Ok(text),
++            _ => Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++
 +    pub fn keyboard(&mut self, input: web_protocol::KeyboardInput) -> io::Result<()> {
 +        let (reply, _) = self.process.call(ToPage::Keyboard { id: self.process.next, input }, None)?;
 +        match reply {
