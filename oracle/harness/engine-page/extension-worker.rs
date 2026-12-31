@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use devtools_endpoint::endpoint::EventPublisher;
 use devtools_endpoint::registry::{ActionUpdate, TabChange, TabObserver};
@@ -25,6 +25,74 @@ use super::{MAX_QUEUED, Turn, invalid};
 
 const IDLE: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Alarm {
+    name: String,
+    scheduled_ms: u64,
+    period_ms: u32,
+}
+
+#[derive(Default)]
+struct Alarms(Vec<Alarm>);
+
+impl Alarms {
+    fn create(&mut self, granted: bool, now: u64, name: String, delay_ms: u32, period_ms: u32) -> io::Result<()> {
+        if !granted || name.is_empty() || name.len() > 512 || delay_ms < 30_000
+            || (period_ms != 0 && period_ms < 30_000) { return Err(invalid()); }
+        let scheduled_ms = now.checked_add(u64::from(delay_ms)).ok_or_else(invalid)?;
+        let alarm = Alarm { name, scheduled_ms, period_ms };
+        if let Some(entry) = self.0.iter_mut().find(|entry| entry.name == alarm.name) {
+            *entry = alarm;
+        } else {
+            if self.0.len() >= MAX_QUEUED { return Err(invalid()); }
+            self.0.push(alarm);
+        }
+        Ok(())
+    }
+
+    fn get(&self, granted: bool, name: &str) -> io::Result<Option<&Alarm>> {
+        if !granted || name.is_empty() || name.len() > 512 { return Err(invalid()); }
+        Ok(self.0.iter().find(|alarm| alarm.name == name))
+    }
+
+    fn next(&self) -> Option<u64> {
+        self.0.iter().map(|alarm| alarm.scheduled_ms).min()
+    }
+
+    fn take_due(&mut self, granted: bool, now: u64) -> Option<Alarm> {
+        if !granted { return None; }
+        let index = self.0.iter().enumerate().filter(|(_, alarm)| alarm.scheduled_ms <= now)
+            .min_by_key(|(_, alarm)| alarm.scheduled_ms)?.0;
+        let fired = self.0[index].clone();
+        if fired.period_ms == 0 {
+            self.0.swap_remove(index);
+        } else {
+            let period = u64::from(fired.period_ms);
+            let next = (now - fired.scheduled_ms).checked_div(period)?.checked_add(1)?
+                .checked_mul(period)?.checked_add(fired.scheduled_ms);
+            if let Some(next) = next { self.0[index].scheduled_ms = next; }
+            else { self.0.swap_remove(index); }
+        }
+        Some(fired)
+    }
+}
+
+fn alarm_now() -> io::Result<u64> {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| invalid())?
+        .as_millis().try_into().map_err(|_| invalid())
+}
+
+pub(crate) fn alarm_json(label: &str, scheduled_ms: u64, period_ms: u32) -> String {
+    let mut name = String::new();
+    devtools_endpoint::json::protocol_string(label, &mut name);
+    if period_ms == 0 {
+        format!("{{\"name\":{name},\"scheduledTime\":{scheduled_ms}}}")
+    } else {
+        format!("{{\"name\":{name},\"scheduledTime\":{scheduled_ms},\"periodInMinutes\":{}}}",
+            f64::from(period_ms) / 60_000.)
+    }
+}
 
 #[derive(Debug, Eq, PartialEq)]
 enum Caller {
@@ -57,6 +125,7 @@ impl WorkerAsset {
 }
 
 enum Delivery {
+    Alarm(Alarm),
     Inspect(devtools_endpoint::endpoint::RendererCommand),
     ClientReply(Vec<u8>),
     Fetched { serial: NonZeroU64, asset: Option<WorkerAsset> },
@@ -338,7 +407,8 @@ impl Mailbox {
             Payload::DocumentReply(json) if slot.is_none() => {
                 self.document.as_mut().ok_or_else(invalid)?.reply(serial, json)?;
             }
-            Payload::Unanswered | Payload::DocumentReply(_) | Payload::Broadcast(_) => return Err(invalid()),
+            Payload::Unanswered | Payload::DocumentReply(_) | Payload::Broadcast(_)
+            | Payload::AlarmGet(_) | Payload::AlarmCreate { .. } => return Err(invalid()),
             Payload::WriteClipboard(text) => {
                 let slot = slot.ok_or_else(invalid)?;
                 if self.replies.len() >= MAX_QUEUED || serial.get() <= *last { return Err(invalid()); }
@@ -448,12 +518,14 @@ pub(crate) struct Background {
     calls: Receiver<Delivery>,
     settings: Option<StorageKey>,
     package: Option<Rc<crate::extensions::ExtensionPackage>>,
+    alarm_grant: bool,
+    alarms: RefCell<Alarms>,
 }
 
 impl Background {
     pub(crate) fn module(extension: &str, path: &str, mut preload: String, source: &str,
         settings: Option<StorageKey>, package: Option<Rc<crate::extensions::ExtensionPackage>>,
-        hosts: &[url_parser::Url]) -> io::Result<(Route, Self)> {
+        hosts: &[url_parser::Url], alarms: bool) -> io::Result<(Route, Self)> {
         let preload_bytes = preload.len().try_into().map_err(|_| invalid())?;
         if source.is_empty() || preload.len() + source.len() > web_protocol::MAX_SCRIPT {
             return Err(invalid());
@@ -462,14 +534,35 @@ impl Background {
         let (sender, calls) = channel::bounded(MAX_QUEUED);
         let address = format!("chrome-extension://{extension}/{path}");
         let json_origins = hosts.iter().filter(|url| url.scheme() == "https").map(url_parser::Url::origin).collect();
-        Ok((Route(sender), Self { extension: extension.to_owned(), json_origins, address, preload_bytes, body: preload.into_bytes(), calls, settings, package }))
+        Ok((Route(sender), Self { extension: extension.to_owned(), json_origins, address, preload_bytes, body: preload.into_bytes(), calls, settings, package, alarm_grant: alarms, alarms: RefCell::default() }))
+    }
+
+    async fn alarm_due(&self) -> io::Result<Delivery> {
+        loop {
+            let next = self.alarms.borrow().next();
+            let Some(next) = next else { return std::future::pending().await };
+            let now = alarm_now()?;
+            Timer::after(Duration::from_millis(next.saturating_sub(now))).await;
+            let now = alarm_now()?;
+            if let Some(alarm) = self.alarms.borrow_mut().take_due(self.alarm_grant, now) {
+                return Ok(Delivery::Alarm(alarm));
+            }
+        }
     }
 
     async fn serve(self, storage: &RefCell<Storage>, scripts: &Sender<HostCall>, events: &EventPublisher) -> io::Result<()> {
         let area = self.settings.as_ref().map(|key| ExtensionArea { key, storage });
-        while let Ok(first) = self.calls.recv().await {
+        loop {
+            let call = async {
+                match self.calls.recv().await {
+                    Ok(delivery) => Ok(delivery),
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            let first = or(call, self.alarm_due()).await?;
             match &first {
                 Delivery::Reset | Delivery::Port { .. } => continue,
+                Delivery::Alarm(_) if !self.alarm_grant || !events.extension_enabled(&self.extension) => continue,
                 Delivery::Message(call) if call.reply.is_closed() => continue,
                 Delivery::Connect { port, .. } if port.is_closed() => continue,
                 _ => {}
@@ -478,7 +571,6 @@ impl Background {
                 eprintln!("manganese: extension worker stopped: {error}");
             }
         }
-        std::future::pending().await
     }
 
     async fn sync_client(&self, worker: &mut Agent<'_>, window: &mut Weak<ClientWindow>) -> io::Result<()> {
@@ -512,7 +604,9 @@ impl Background {
         let (replies, incoming) = channel::bounded(MAX_QUEUED);
         let mut window = Weak::new();
         self.sync_client(&mut worker, &mut window).await?;
-        worker.send(first).await?;
+        if !matches!(first, Delivery::Alarm(_)) || (self.alarm_grant && events.extension_enabled(&self.extension)) {
+            worker.send(first).await?;
+        }
         let mut last_request = 0;
         let mut answers: Vec<Answer<'_>> = Vec::new();
         let mut budget = crate::packet::Budget::new();
@@ -534,7 +628,7 @@ impl Background {
             if let FromPage::InjectScript { serial, .. } | FromPage::TabAction { serial, .. }
                 | FromPage::ManageTabs { serial, .. } | FromPage::Offscreen { serial, .. }
                 | FromPage::Notify { serial, .. }
-                | FromPage::ExtensionMessage { message: ExtensionMessage { serial, payload: Payload::Broadcast(_), .. }, .. } = &message
+                | FromPage::ExtensionMessage { message: ExtensionMessage { serial, payload: Payload::Broadcast(_) | Payload::AlarmGet(_) | Payload::AlarmCreate { .. }, .. }, .. } = &message
             {
                 if serial.get() <= last_request { return Err(invalid()); }
                 last_request = serial.get();
@@ -597,6 +691,23 @@ impl Background {
                     worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
                     continue;
                 }
+                FromPage::ExtensionMessage { message: ExtensionMessage { slot: None, serial, payload: Payload::AlarmGet(name) }, .. } => {
+                    let granted = self.alarm_grant && events.extension_enabled(&self.extension);
+                    let json = match self.alarms.borrow().get(granted, &name) {
+                        Ok(Some(alarm)) => alarm_json(&alarm.name, alarm.scheduled_ms, alarm.period_ms),
+                        Ok(None) => "null".into(),
+                        Err(_) => String::new(),
+                    };
+                    worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
+                    continue;
+                }
+                FromPage::ExtensionMessage { message: ExtensionMessage { slot: None, serial, payload: Payload::AlarmCreate { name, delay_ms, period_ms } }, .. } => {
+                    let granted = self.alarm_grant && events.extension_enabled(&self.extension);
+                    let result = self.alarms.borrow_mut().create(granted, alarm_now()?, name, delay_ms, period_ms);
+                    let json = if result.is_ok() { "null".into() } else { String::new() };
+                    worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
+                    continue;
+                }
                 FromPage::ExtensionMessage { message: ExtensionMessage { slot: None, serial, payload: Payload::Broadcast(json) }, .. } => {
                     if answers.len() >= MAX_QUEUED { return Err(invalid()); }
                     let answer = self.package.as_ref().map(|p| p.listeners.broadcast(serial, json));
@@ -630,10 +741,13 @@ impl Background {
                 Poll::Pending
             });
             let call = or(client_reply(&incoming), async { self.calls.recv().await.ok() });
+            let alarm = async { self.alarm_due().await.map(Some) };
             let inspect = async { std::future::poll_fn(|cx| target.poll(cx)).await.map(Delivery::Inspect) };
-            if let Some(call) = or(answer, or(timer, or(call, inspect))).await {
+            let ordinary = async { Ok(or(answer, or(timer, or(call, inspect))).await) };
+            if let Some(call) = or(alarm, ordinary).await? {
                 match call {
                     Delivery::Reset => return Ok(()),
+                    Delivery::Alarm(_) if !self.alarm_grant || !events.extension_enabled(&self.extension) => {},
                     Delivery::Inspect(command) => {
                         if !command.client().is_active() { continue; }
                         if let Some((evaluation, script)) = crate::devtools::WorkerEvaluation::start(command, target.unique()) {
@@ -775,6 +889,10 @@ impl<'a> Agent<'a> {
                 let reply = self.turn(ToPage::SentHeaders { id: self.next, tab, details }, None).await?;
                 if !matches!(reply, FromPage::Completed { .. }) { return Err(invalid()); }
             }
+            Delivery::Alarm(Alarm { name, scheduled_ms, period_ms }) => {
+                let reply = self.turn(ToPage::AlarmFired { id: self.next, name, scheduled_ms, period_ms }, None).await?;
+                if !matches!(reply, FromPage::Completed { .. }) { return Err(invalid()); }
+            }
             Delivery::Tab { tab, window, event } => {
                 let reply = self.turn(ToPage::ExtensionTab { id: self.next, tab, window, event }, None).await?;
                 if !matches!(reply, FromPage::Completed { .. }) { return Err(invalid()); }
@@ -794,7 +912,8 @@ impl<'a> Agent<'a> {
                 let (_, _, reply) = self.pending.swap_remove(index);
                 let _ = reply.try_send(payload);
             }
-            Payload::Connect(_) | Payload::Broadcast(_) | Payload::DocumentReply(_) | Payload::WriteClipboard(_) => return Err(invalid()),
+            Payload::Connect(_) | Payload::Broadcast(_) | Payload::DocumentReply(_) | Payload::WriteClipboard(_)
+            | Payload::AlarmGet(_) | Payload::AlarmCreate { .. } => return Err(invalid()),
             Payload::Post(json) => {
                 let index = self.ports.iter().position(|p| p.0 == serial).ok_or_else(invalid)?;
                 if self.ports[index].1.try_send(json).is_err() {
@@ -817,9 +936,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alarms_replace_repeat_and_require_a_grant() {
+        let mut alarms = Alarms::default();
+        assert!(alarms.create(false, 1_000, "tansu/imports".into(), 30_000, 60_000).is_err());
+        assert!(alarms.get(false, "tansu/imports").is_err());
+        assert_eq!(alarms.next(), None);
+        alarms.create(true, 1_000, "tansu/imports".into(), 30_000, 60_000).unwrap();
+        assert_eq!(alarms.get(true, "tansu/imports").unwrap().unwrap().scheduled_ms, 31_000);
+        assert_eq!(alarms.take_due(true, 30_999), None);
+        assert_eq!(alarms.take_due(false, 31_000), None);
+        let first = alarms.take_due(true, 31_000).unwrap();
+        assert_eq!((first.name.as_str(), first.scheduled_ms, first.period_ms), ("tansu/imports", 31_000, 60_000));
+        assert_eq!(alarms.take_due(true, 31_000), None);
+        assert_eq!(alarms.next(), Some(91_000));
+        alarms.create(true, 40_000, "tansu/imports".into(), 30_000, 60_000).unwrap();
+        assert_eq!(alarms.next(), Some(70_000));
+        let replacement = alarms.take_due(true, 70_000).unwrap();
+        assert_eq!(replacement.scheduled_ms, 70_000);
+        assert_eq!(alarms.take_due(true, 129_999), None);
+        assert_eq!(alarms.take_due(true, 130_000).unwrap().scheduled_ms, 130_000);
+        assert_eq!(alarms.take_due(true, 310_000).unwrap().scheduled_ms, 190_000);
+        assert_eq!(alarms.next(), Some(370_000));
+        assert_eq!(alarm_json(&replacement.name, replacement.scheduled_ms, replacement.period_ms),
+            r#"{"name":"tansu/imports","scheduledTime":70000,"periodInMinutes":1}"#);
+        alarms.create(true, 1_000, "once".into(), 30_000, 0).unwrap();
+        assert_eq!(alarms.take_due(true, 31_000).unwrap().name, "once");
+        assert!(alarms.get(true, "once").unwrap().is_none());
+        assert!(alarms.create(true, 0, "bad".into(), 29_999, 60_000).is_err());
+        assert!(alarms.create(true, 0, "bad".into(), 30_000, 29_999).is_err());
+    }
+
+    #[test]
+    fn waiting_for_an_alarm_releases_the_schedule_when_cancelled() {
+        let (_, background) = Background::module("orders", "worker.js", String::new(), "0", None, None, &[], true).unwrap();
+        assert!(smol::block_on(smol::future::poll_once(background.alarm_due())).is_none());
+        background.alarms.borrow_mut().create(true, 1_000, "orders".into(), 30_000, 0).unwrap();
+        assert_eq!(background.alarms.borrow().next(), Some(31_000));
+    }
+
+    #[test]
     fn manifest_reads_are_scoped_to_exact_https_origins() {
         let hosts = ["https://api.example/*", "http://local.example/*"].map(|host| url_parser::Url::parse(host).unwrap());
-        let (_, worker) = Background::module("orders", "worker.js", String::new(), "0", None, None, &hosts).unwrap();
+        let (_, worker) = Background::module("orders", "worker.js", String::new(), "0", None, None, &hosts, false).unwrap();
         let may_read = |url| worker.json_origins.contains(&url_parser::Url::parse(url).unwrap().origin());
         assert!(may_read("https://api.example/v0/item/23.json"));
         for address in ["http://api.example/", "https://api.example.other/", "https://api.example:8443/",

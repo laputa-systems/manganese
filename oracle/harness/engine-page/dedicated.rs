@@ -36,6 +36,7 @@ unsafe extern "C" {
     unsafe fn lb_run_service(address: Span, environment: Span, source: Span, module: bool) -> *mut c_void;
     unsafe fn lb_run_extension(address: Span, preload: Span, source: Span) -> *mut c_void;
     unsafe fn lb_notify_headers(tab: u32, details: Span) -> bool;
+    unsafe fn lb_notify_alarm(details: Span) -> bool;
     unsafe fn lb_notify_tab(tab: u32, window: u32, event: c_int) -> bool;
     unsafe fn lb_external_message(serial: u32, tab: u32, url: Span, json: Span) -> bool;
     unsafe fn lb_extension_request(serial: u32, tab: u32, text: Span, kind: c_int) -> bool;
@@ -278,6 +279,8 @@ pub(super) fn extension_kind(payload: &ExtensionPayload) -> c_int {
         ExtensionPayload::Broadcast(_) => 5,
         ExtensionPayload::DocumentReply(_) => 6,
         ExtensionPayload::WriteClipboard(_) => 21,
+        ExtensionPayload::AlarmGet(_) => 22,
+        ExtensionPayload::AlarmCreate { .. } => 23,
         ExtensionPayload::Unanswered => 4,
         ExtensionPayload::Disconnect => 3,
     }
@@ -365,6 +368,14 @@ pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure
         5 if !text.is_empty() && slot.is_none() => ExtensionPayload::Broadcast(text.to_owned()),
         6 if slot.is_none() => ExtensionPayload::DocumentReply(text.to_owned()),
         21 if slot.is_some() && !text.is_empty() => ExtensionPayload::WriteClipboard(text.to_owned()),
+        22 if slot.is_none() && !text.is_empty() => ExtensionPayload::AlarmGet(text.into()),
+        23 if slot.is_none() => {
+            let mut fields = text.splitn(3, '\n');
+            let delay_ms = fields.next().and_then(|n| n.parse().ok()).ok_or(Failure::Internal)?;
+            let period_ms = fields.next().and_then(|n| n.parse().ok()).ok_or(Failure::Internal)?;
+            let name = fields.next().ok_or(Failure::Internal)?.to_owned();
+            ExtensionPayload::AlarmCreate { name, delay_ms, period_ms }
+        }
         4 if text.is_empty() && slot.is_none() => ExtensionPayload::Unanswered,
         3 if text.is_empty() => ExtensionPayload::Disconnect,
         _ => return Err(Failure::Internal),
@@ -449,7 +460,7 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
         let id = command.id();
         if id <= last { return Err(invalid()); }
         last = id;
-        if extension && !matches!(command, ToPage::EvaluateByValue { .. } | ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::SentHeaders { .. } | ToPage::DispatchExternal { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }
+        if extension && !matches!(command, ToPage::EvaluateByValue { .. } | ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::SentHeaders { .. } | ToPage::AlarmFired { .. } | ToPage::DispatchExternal { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }
             | ToPage::CheckRequest { .. } | ToPage::Response { .. } | ToPage::NetworkError { .. }
             | ToPage::SetOffscreenClient { .. } | ToPage::Worker { event: WorkerEvent::Message(_), .. }) {
             return Err(invalid());
@@ -526,6 +537,12 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
             ToPage::ExtensionResult { serial, json, .. } if extension => {
                 // SAFETY: the worker copies the borrowed reply before running the Promise callback.
                 if !unsafe { lb_extension_result(serial.get(), span(json.as_bytes())) } { return Err(invalid()); }
+                FromPage::Completed { id }
+            }
+            ToPage::AlarmFired { name, scheduled_ms, period_ms, .. } if extension => {
+                let details = crate::network::dedicated::background::alarm_json(&name, scheduled_ms, period_ms);
+                // SAFETY: the active service borrows the bounded event only during this call.
+                if !unsafe { lb_notify_alarm(span(details.as_bytes())) } { return Err(invalid()); }
                 FromPage::Completed { id }
             }
             ToPage::SentHeaders { tab, details, .. } if extension => {
