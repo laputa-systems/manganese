@@ -1,0 +1,233 @@
+diff --git a/Libraries/LibWeb/Bindings/Rust/src/dom/processing_instruction.rs b/Libraries/LibWeb/Bindings/Rust/src/dom/processing_instruction.rs
+index 56968e09..be5d24cb 100644
+--- a/Libraries/LibWeb/Bindings/Rust/src/dom/processing_instruction.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/dom/processing_instruction.rs
+@@ -9,6 +9,7 @@
+
+ use ak::Utf16String;
+ use libweb_rust::dom::bindings as dom_bindings;
++use dom_bindings::ProcessingInstructionChange;
+
+ use crate::bindings::WebIdlResult;
+ use crate::bindings::dom_node::DomNode;
+@@ -18,3 +19,36 @@ use crate::bindings::world::BrandedCallContext;
+ pub(crate) fn target(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+     Ok(dom_bindings::processing_instruction_target(cx, this.cell()).into())
+ }
++
++pub(crate) fn has_attributes(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
++    Ok(!dom_bindings::processing_instruction_attributes(cx, this.cell()).is_empty())
++}
++
++pub(crate) fn get_attribute_names(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
++    Ok(dom_bindings::processing_instruction_attributes(cx, this.cell()).into_iter().map(|(name, _)| name).collect())
++}
++
++pub(crate) fn get_attribute(this: &DomNode, cx: &BrandedCallContext<'_>, name: Utf16String) -> WebIdlResult<Option<Utf16String>> {
++    Ok(dom_bindings::processing_instruction_attributes(cx, this.cell()).into_iter().find(|(key, _)| key == &name).map(|(_, value)| value))
++}
++
++pub(crate) fn has_attribute(this: &DomNode, cx: &BrandedCallContext<'_>, name: Utf16String) -> WebIdlResult<bool> {
++    Ok(get_attribute(this, cx, name)?.is_some())
++}
++
++pub(crate) fn set_attribute(this: &DomNode, cx: &BrandedCallContext<'_>, name: Utf16String, value: Utf16String) -> WebIdlResult<()> {
++    if dom_bindings::processing_instruction_change(cx, this.cell(), &name, ProcessingInstructionChange::Set(&value)).is_none() {
++        return Err(crate::bindings::dom_node::dom_exception("InvalidCharacterError", "Invalid processing instruction attribute"));
++    }
++    Ok(())
++}
++
++pub(crate) fn remove_attribute(this: &DomNode, cx: &BrandedCallContext<'_>, name: Utf16String) -> WebIdlResult<()> {
++    let _ = dom_bindings::processing_instruction_change(cx, this.cell(), &name, ProcessingInstructionChange::Remove);
++    Ok(())
++}
++
++pub(crate) fn toggle_attribute(this: &DomNode, cx: &BrandedCallContext<'_>, name: Utf16String, force: Option<bool>) -> WebIdlResult<bool> {
++    dom_bindings::processing_instruction_change(cx, this.cell(), &name, ProcessingInstructionChange::Toggle(force))
++        .ok_or_else(|| crate::bindings::dom_node::dom_exception("InvalidCharacterError", "Invalid processing instruction attribute"))
++}
+diff --git a/Libraries/LibWeb/DOM/ProcessingInstruction.idl b/Libraries/LibWeb/DOM/ProcessingInstruction.idl
+index 5e49d475..fea207a6 100644
+--- a/Libraries/LibWeb/DOM/ProcessingInstruction.idl
++++ b/Libraries/LibWeb/DOM/ProcessingInstruction.idl
+@@ -2,4 +2,11 @@
+ [Exposed=Window]
+ interface ProcessingInstruction : CharacterData {
+     readonly attribute DOMString target;
++    boolean hasAttributes();
++    sequence<DOMString> getAttributeNames();
++    DOMString? getAttribute(DOMString name);
++    boolean hasAttribute(DOMString name);
++    undefined setAttribute(DOMString name, DOMString value);
++    undefined removeAttribute(DOMString name);
++    boolean toggleAttribute(DOMString name, optional boolean force);
+ };
+diff --git a/Libraries/LibWeb/Rust/src/dom/bindings.rs b/Libraries/LibWeb/Rust/src/dom/bindings.rs
+index 603347c2..4fb24221 100644
+--- a/Libraries/LibWeb/Rust/src/dom/bindings.rs
++++ b/Libraries/LibWeb/Rust/src/dom/bindings.rs
+@@ -3365,6 +3365,54 @@ pub fn processing_instruction_target(cx: impl OnMainThread, this: &NodeCell) ->
+         .to_fly_string()
+ }
+
++pub fn processing_instruction_attributes(cx: impl OnMainThread, this: &NodeCell) -> Vec<(ak::Utf16String, ak::Utf16String)> {
++    let (main_thread, node) = main_thread_and_node(cx, this);
++    let data = node.read(&main_thread).data().to_utf16_string();
++    let units = super::strings::code_units(data.as_units()).1.collect::<Vec<_>>();
++    super::processing_instruction::parse(&units).into_iter().map(|(name, value)| {
++        (ak::Utf16String::from_utf16(&name), ak::Utf16String::from_utf16(&value))
++    }).collect()
++}
++
++pub enum ProcessingInstructionChange<'a> {
++    Set(&'a ak::Utf16String),
++    Remove,
++    Toggle(Option<bool>),
++}
++
++pub fn processing_instruction_change(
++    cx: impl OnMainThread,
++    this: &NodeCell,
++    name: &ak::Utf16String,
++    change: ProcessingInstructionChange<'_>,
++) -> Option<bool> {
++    use ProcessingInstructionChange::{Remove, Set, Toggle};
++    let (mut main_thread, node) = main_thread_and_node(cx, this);
++    let name = super::strings::code_units(name.as_units()).1.collect::<Vec<_>>();
++    if !matches!(change, Remove) && !super::processing_instruction::valid_name(&name) { return None; }
++    let data = node.read(&main_thread).data().to_utf16_string();
++    let units = super::strings::code_units(data.as_units()).1.collect::<Vec<_>>();
++    let mut attrs = super::processing_instruction::parse(&units);
++    let position = attrs.iter().position(|(existing, _)| *existing == name);
++    let present = match (position, change) {
++        (index, Set(value)) => {
++            let units = super::strings::code_units(value.as_units()).1.collect::<Vec<_>>();
++            if !super::processing_instruction::valid_value(&units) { return None; }
++            if let Some(index) = index { attrs[index].1 = units; } else { attrs.push((name, units)); }
++            true
++        }
++        (Some(_), Toggle(Some(true))) => return Some(true),
++        (None, Remove | Toggle(Some(false))) => return Some(false),
++        (None, Toggle(_)) => { attrs.push((name, Vec::new())); true }
++        (Some(index), Remove | Toggle(_)) => { attrs.remove(index); false }
++    };
++    let next = super::processing_instruction::serialize(&attrs);
++    let length = node.read(&main_thread).length();
++    let replaced = character_data_replace_data(&mut main_thread, node, 0, length, next.as_units(), Some(BorrowedString::of(&next)));
++    assert!(replaced);
++    Some(present)
++}
++
+ /// A string of a doctype that an attribute of DocumentType returns.
+ #[derive(Clone, Copy)]
+ pub enum DocumentTypeString {
+diff --git a/Libraries/LibWeb/Rust/src/dom/mod.rs b/Libraries/LibWeb/Rust/src/dom/mod.rs
+index 1c051ea9..4c0a0977 100644
+--- a/Libraries/LibWeb/Rust/src/dom/mod.rs
++++ b/Libraries/LibWeb/Rust/src/dom/mod.rs
+@@ -67,6 +67,7 @@ pub mod node_objects;
+ pub mod node_ref;
+ pub mod observer_geometry;
+ pub mod pre_insert;
++mod processing_instruction;
+ pub mod prefix;
+ pub mod pseudo_element;
+ pub mod qualified_name;
+diff --git a/Libraries/LibWeb/Rust/src/dom/processing_instruction.rs b/Libraries/LibWeb/Rust/src/dom/processing_instruction.rs
+new file mode 100644
+index 00000000..06782deb
+--- /dev/null
++++ b/Libraries/LibWeb/Rust/src/dom/processing_instruction.rs
+@@ -0,0 +1,91 @@
++use ak::{Utf16String, Utf16StringUnits};
++use super::qualified_name::is_valid_name;
++
++type Attribute = (Vec<u16>, Vec<u16>);
++
++fn xml_char(c: char) -> bool {
++    matches!(c as u32, 0x9 | 0xa | 0xd | 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
++}
++
++pub(super) fn valid_value(value: &[u16]) -> bool {
++    char::decode_utf16(value.iter().copied()).all(|c| c.is_ok_and(xml_char))
++}
++
++pub(super) fn valid_name(name: &[u16]) -> bool {
++    is_valid_name(Utf16StringUnits::Utf16(name))
++}
++
++fn space(c: u16) -> bool { matches!(c, 0x20 | 0x9 | 0xa | 0xd) }
++
++fn reference(units: &[u16]) -> Option<Vec<u16>> {
++    let ascii: String = units.iter().map(|&u| char::from_u32(u32::from(u))).collect::<Option<_>>()?;
++    let character = match ascii.as_str() {
++        "amp" => '&', "lt" => '<', "gt" => '>', "apos" => '\'', "quot" => '"',
++        value if value.starts_with("#x") && value.len() > 2 && value[2..].bytes().all(|c| c.is_ascii_hexdigit()) => char::from_u32(u32::from_str_radix(&value[2..], 16).ok()?)?,
++        value if value.starts_with('#') && value.len() > 1 && value[1..].bytes().all(|c| c.is_ascii_digit()) => char::from_u32(value[1..].parse().ok()?)?,
++        _ => return None,
++    };
++    if !xml_char(character) { return None; }
++    let mut buffer = [0; 2];
++    Some(character.encode_utf16(&mut buffer).to_vec())
++}
++
++pub(super) fn parse(data: &[u16]) -> Vec<Attribute> {
++    fn inner(data: &[u16]) -> Option<Vec<Attribute>> {
++        if !valid_value(data) { return None; }
++        let mut attrs: Vec<Attribute> = Vec::new();
++        let mut names = std::collections::BTreeSet::new();
++        let mut i = 0;
++        while i < data.len() && space(data[i]) { i += 1; }
++        while i < data.len() {
++            let start = i;
++            while i < data.len() && !space(data[i]) && data[i] != b'=' as u16 { i += 1; }
++            let name = &data[start..i];
++            if !valid_name(name) || !names.insert(name) { return None; }
++            while i < data.len() && space(data[i]) { i += 1; }
++            if data.get(i) != Some(&(b'=' as u16)) { return None; }
++            i += 1;
++            while i < data.len() && space(data[i]) { i += 1; }
++            let quote = *data.get(i)?;
++            if quote != b'\'' as u16 && quote != b'"' as u16 { return None; }
++            i += 1;
++            let mut value = Vec::new();
++            while i < data.len() && data[i] != quote {
++                match data[i] {
++                    0x3c => return None,
++                    0x26 => {
++                        i += 1;
++                        let start = i;
++                        while i < data.len() && data[i] != b';' as u16 { i += 1; }
++                        if i == data.len() { return None; }
++                        value.extend(reference(&data[start..i])?);
++                    }
++                    unit => value.push(unit),
++                }
++                i += 1;
++            }
++            if data.get(i) != Some(&quote) { return None; }
++            i += 1;
++            attrs.push((name.to_vec(), value));
++            if i < data.len() && !space(data[i]) { return None; }
++            while i < data.len() && space(data[i]) { i += 1; }
++        }
++        Some(attrs)
++    }
++    inner(data).unwrap_or_default()
++}
++
++pub(super) fn serialize(attrs: &[Attribute]) -> Utf16String {
++    let mut out = Vec::new();
++    for (name, value) in attrs {
++        if !out.is_empty() { out.push(b' ' as u16); }
++        out.extend(name);
++        out.extend([b'=' as u16, b'"' as u16]);
++        for &unit in value {
++            let escape = match unit { 0x26 => Some("&amp;"), 0x22 => Some("&quot;"), 0x3c => Some("&lt;"), 0x3e => Some("&gt;"), _ => None };
++            if let Some(escape) = escape { out.extend(escape.encode_utf16()); } else { out.push(unit); }
++        }
++        out.push(b'"' as u16);
++    }
++    Utf16String::from_utf16(&out)
++}
