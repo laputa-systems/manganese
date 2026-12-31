@@ -1,23 +1,15 @@
 #!/bin/sh
 set -eu
 : "${root:?}" "${patches:?}"
-: "${ARM64_LINUX_HEADERS:?set ARM64_LINUX_HEADERS to Alpine aarch64 linux-headers-7.0.0-r1.apk}"
 . oracle/harness/engine-js/static.sh
 : "${wpt_stage:?}" "${lib:?}" "${headers:?}" "${target:?}" "${sysroot:?}"
-cp "$ARM64_LINUX_HEADERS" "$wpt_stage/linux.apk"
-printf '%s  %s\n' d61656e81116040ebac0bc8d9046a3ba97f01a00ee085809103576e8a437468f "$wpt_stage/linux.apk" | sha256sum -c -
-mkdir "$wpt_stage/uapi"
-run_job tar -xzf "$wpt_stage/linux.apk" -C "$wpt_stage/uapi" usr/include
 stage=$wpt_stage/vcpkg
 mkdir -p "$stage/triplets"
 jaq -ef "$patches/ports.jaq" "$root/vcpkg.json" >"$stage/all.json"
-jaq -e '.dependencies |= map(select(.=="brotli" or .=="openssl" or .=="simdutf" or .=="zlib" or .=="zmij")) |
-    select((.dependencies | sort) == ["brotli","openssl","simdutf","zlib","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
+jaq -e '.dependencies |= map(select(.=="brotli" or .=="simdutf" or .=="zlib" or .=="zmij")) |
+    select((.dependencies | sort) == ["brotli","simdutf","zlib","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
 # Brotli links -lm. Crabc includes math in libc.
 ln -s libc.a "$lib/libm.a"
-# OpenSSL records the build time, compiler options and installation paths.
-SOURCE_DATE_EPOCH=$(git -C "$root" log -1 --format=%ct)
-export SOURCE_DATE_EPOCH
 sandbox=/mnt
 cross_lib=$sandbox/sysroot/usr/lib
 cross_headers=$sandbox/${headers#"$wpt_stage"/}
@@ -29,7 +21,7 @@ set(CMAKE_CXX_COMPILER /usr/bin/clang++)
 set(CMAKE_C_COMPILER_TARGET $target)
 set(CMAKE_CXX_COMPILER_TARGET $target)
 set(CMAKE_SYSROOT "$sandbox/sysroot")
-set(CMAKE_C_FLAGS_INIT "--target=$target --sysroot=$sandbox/sysroot -idirafter $sandbox/uapi/usr/include -fPIC")
+set(CMAKE_C_FLAGS_INIT "--target=$target --sysroot=$sandbox/sysroot -fPIC")
 set(CMAKE_ASM_FLAGS_INIT "--target=$target --sysroot=$sandbox/sysroot")
 set(CMAKE_CXX_FLAGS_INIT "-nostdinc++ -isystem $cross_headers -isystem $cross_headers/aarch64-alpine-linux-musl")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-nostdlib -static-pie -fuse-ld=lld -Wl,-z,max-page-size=16384 $cross_lib/rcrt1.o $cross_lib/crti.o")
@@ -49,7 +41,7 @@ cat >"$wpt_stage/ports.cpp" <<'EOF'
 #include <brotli/decode.h>
 #include <brotli/encode.h>
 #include <cstring>
-#include <openssl/ssl.h>
+extern "C" bool check_client_hello();
 #include <simdutf.h>
 #include <zlib.h>
 #include <zmij.h>
@@ -74,22 +66,23 @@ int main() {
         || uncompress(plain, &restored, packed, compressed) != Z_OK
         || restored != sizeof(text) || std::memcmp(plain, text, restored))
         return 4;
-    if (OpenSSL_version_num() != OPENSSL_VERSION_NUMBER)
-        return 5;
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx)
-        return 6;
-    SSL *ssl = SSL_new(ctx);
-    SSL_CTX_free(ctx);
-    if (!ssl)
-        return 7;
-    SSL_free(ssl);
+    return check_client_hello() ? 0 : 5;
 }
 EOF
 run_job /usr/bin/clang++ --target="$target" --sysroot="$sysroot" -std=c++20 -march=armv8-a \
     -nostdinc++ -isystem "$headers" -isystem "$headers/aarch64-alpine-linux-musl" -I"$ports/include" \
     -fPIE -fno-exceptions -fno-rtti -c "$wpt_stage/ports.cpp" -o "$wpt_stage/ports.o"
+export CARGO_TARGET_DIR="$wpt_stage/cargo" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+export RUSTFLAGS="--remap-path-prefix=$PWD=. --remap-path-prefix=$wpt_stage=/mnt -Cpanic=abort"
+run_job cargo build --offline --locked --target "$target" -j "$CPU_SLOT_COUNT" -p tls-client --example arm64_tls
+tls=$CARGO_TARGET_DIR/$target/debug/examples/libarm64_tls.a
+check_arm64_object "$tls"
 run_job /usr/bin/ld.lld -m aarch64elf -static -pie -z max-page-size=16384 --gc-sections \
-    -o "$wpt_stage/ports" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/ports.o" "$ports"/lib/*.a \
+    -o "$wpt_stage/ports" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/ports.o" "$ports"/lib/*.a "$tls" \
     "$lib/libstdc++.a" "$lib/libc.a" "$lib/libcrabc-builtins.a" "$wpt_stage/unwind/libcrabc-unwind.a" "$lib/crtn.o"
+llvm-nm -j --defined-only "$wpt_stage/ports" >"$wpt_stage/symbols"
+rg -qx check_client_hello "$wpt_stage/symbols" || fail 'missing fleet TLS client'
+if rg '^(EVP_|OPENSSL_|OSSL_|SSL_CTX_|u_init_[0-9]|icudt[0-9])' "$wpt_stage/symbols"; then
+    fail 'unexpected OpenSSL or ICU4C symbol in ARM64 probe'
+fi
 sha256sum "$wpt_stage/ports"

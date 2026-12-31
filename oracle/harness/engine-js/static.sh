@@ -36,7 +36,7 @@ install_static_ports() {
     export VCPKG_MAX_CONCURRENCY="$CPU_SLOT_COUNT" VCPKG_DISABLE_METRICS=1 VCPKG_FORCE_SYSTEM_BINARIES=1
     export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 MAKEFLAGS="-j$CPU_SLOT_COUNT"
     if [ "$port_triplet" = arm64-linux ]; then
-        export VCPKG_BINARY_SOURCES=clear VCPKG_KEEP_ENV_VARS="$VCPKG_KEEP_ENV_VARS;SOURCE_DATE_EPOCH"
+        export VCPKG_BINARY_SOURCES=clear
     fi
     run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
         --bind "$root/Build" "$root/Build" --bind "$TMPDIR" "$TMPDIR" "$@" \

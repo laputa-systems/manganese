@@ -13,3 +13,8 @@ rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "7
 
 [dev-dependencies]
 ml-dsa = { version = "=0.1.2", default-features = false }
+
+[[example]]
+name = "arm64_tls"
+path = "../../oracle/harness/engine-page/arm64_tls.rs"
+crate-type = ["staticlib"]

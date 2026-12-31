@@ -58,12 +58,11 @@ This is the single plan for this repository: all current and future work, and th
   explicit allocator and GC checks, before claiming Aurora support.
 
   The [ARM64 dependency probe](../oracle/harness/engine-page/README.md#arm64-dependency-probe)
-  now runs Brotli, OpenSSL client setup, simdutf, zlib and zmij together
-  in the ARM64 Linux VM on Sentry macOS. Keep ARM64 emulation there.
-  Eight archive hashes and the linked probe matched
-  across two Manganese checkout paths with Ladybird fixed. Continue
-  MNG-130 with ICU host tools and target libraries, then HarfBuzz and
-  Skia. The browser and 16 KiB execution remain open.
+  now runs Brotli, simdutf, zlib, zmij and the browser's Rustls/Graviola
+  ClientHello in the ARM64 Linux VM on Sentry macOS. Keep ARM64 emulation
+  there. The linked probe matched across two Manganese checkout paths
+  with Ladybird fixed. Continue MNG-130 with ICU4X, HarfBuzz and Skia.
+  The browser and 16 KiB execution remain open.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance

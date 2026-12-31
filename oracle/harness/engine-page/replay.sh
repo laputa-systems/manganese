@@ -31,9 +31,8 @@ case "$#:${1:-}" in
         echo 'C++ inputs with ARM64_LIBSTDCXX set to the pinned libstdc++-dev APK. Run the'
         echo 'static C++ probe over SSH in the ARM64 Linux VM on Sentry macOS. Cross-builds run'
         echo 'offline on Threadripper. Leave SSH available to the outer command.'
-        echo 'For --check-arm64-ports also set LADYBIRD_ROOT and point ARM64_LINUX_HEADERS'
-        echo 'to the pinned aarch64 linux-headers APK.'
-        echo 'Build and exercise Brotli, OpenSSL, zlib, simdutf and zmij offline. Other ports are excluded.'
+        echo 'For --check-arm64-ports also set LADYBIRD_ROOT and cache the locked Cargo inputs.'
+        echo 'Exercise Brotli, zlib, simdutf, zmij and the Rustls/Graviola TLS client offline.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;

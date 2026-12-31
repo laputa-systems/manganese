@@ -980,64 +980,39 @@ MNG-130 open until the target donor passes and an amd64 donor fails.
 
 ### ARM64 dependency probe
 
-Keep the runtime inputs above and set `LADYBIRD_ROOT` to the clean
-system-allocator donor with its pinned vcpkg checkout and source downloads.
-OpenSSL requires Linux UAPI headers including `linux/mman.h`. Fetch
-Alpine's signed AArch64 package once. The probe checks its hash and
-searches its headers after Crabc's headers in temporary storage. It
-does not install anything on the host or add a runtime library.
+Use the same runtime inputs and Sentry SSH setup as above. Set
+`LADYBIRD_ROOT` to the pinned system-allocator checkout. Populate the
+vcpkg source downloads and locked Cargo cache before going offline.
+The probe builds the browser's `tls-client` example with Rustls and
+Graviola. It no longer needs OpenSSL or a Linux headers APK.
 
 ```sh
-apk fetch --arch aarch64 --keys-dir /usr/share/apk/keys/aarch64 \
-    --no-cache --repositories-file /dev/null \
-    -X https://dl-cdn.alpinelinux.org/alpine/v3.24/main \
-    --output "$TMPDIR" 'linux-headers=7.0.0-r1'
-export ARM64_LINUX_HEADERS="$TMPDIR/linux-headers-7.0.0-r1.apk"
-apk verify --keys-dir /usr/share/apk/keys/aarch64 "$ARM64_LINUX_HEADERS"
-```
-
-Use the same SSH setup as the runtime check and reserve two build CPUs.
-
-```sh
-agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
+agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 2 -- \
     sh oracle/harness/engine-page/replay.sh --check-arm64-ports
 ```
 
-The probe rebuilds Brotli, OpenSSL, simdutf, zlib and zmij from the page manifest
-without reading or writing the vcpkg binary cache. Host tools use x64-linux.
-The arm64-linux triplet uses Clang with the extracted Crabc sysroot.
-Brotli requests `-lm`, so only the temporary sysroot exposes Crabc's
-libc as libm. Drop that link if the runtime supplies libm.
+The cross-build uses the extracted Crabc sysroot. Brotli requests
+`-lm`, so only this temporary sysroot exposes Crabc's libc as libm.
+Drop the link if the runtime supplies libm. Build the four ports from
+source with the vcpkg binary cache disabled and the stage mounted at
+`/mnt` inside bubblewrap. Check every archive member before linking and
+inspect the resulting ELF for the client entry point and known OpenSSL
+and ICU4C symbols. This symbol check supplements the input inventory.
 
-All 1,200 members of the eight static archives passed the AArch64 ELF checks.
-Adding the host's `/usr/lib/crt1.o` to a copy of the target zlib archive
-made the same check fail. A static PIE linked against the eight archives
-passed Brotli and zlib round trips, valid and invalid UTF-8 checks and
-double formatting in the Sentry VM. It also verified the OpenSSL
-header and library versions match and created and released a TLS client
-without a network connection. This does not qualify TLS handshakes.
-The amd64 page and interpreter manifests, triplets and install commands
-matched the previous versions.
+The Sentry Linux VM runs the static PIE without network access. It
+checks Brotli and zlib round trips, valid and invalid UTF-8, double
+formatting and a ClientHello with the expected handshake length, TLS
+legacy version, host and HTTP/2 offer. This does not test a server
+handshake, certificate verification or Aurora's 16 KiB pages.
 
-Two runs with the same flags and different scratch paths reproduced
-seven archives, including zlib. Only libcrypto and the linked executable
-differed. OpenSSL embeds the time, compiler flags and installation paths.
-For the ARM64 port builds only, pass the pinned Ladybird commit time
-through vcpkg as `SOURCE_DATE_EPOCH` and expose the disposable stage at
-`/mnt` inside bubblewrap. The host mount table stays unchanged. The
-embedded module paths are build paths. This probe does not load modules
-or establish a shipping provider policy.
-
-Repeat the command in two clean Manganese checkouts with separate
-`TMPDIR` values and the same external Ladybird checkout. Compare the
-eight archive digests by basename and the final executable digest.
-All nine matched on Threadripper. The executable SHA-256 was
-`7b36bca1dc019cac6c57058426e8033970d73194aa455f52bc03863c6ac33606`.
-Verify `SHA256SUMS` in `~/.local/share/manganese/arm64-stable-beac1d15`
-for the two logs and archived libcrypto copies.
-This leaves ICU, HarfBuzz, Skia, their dependencies and the
-Ladybird target objects unqualified. The Ctrs VM does not test
-Aurora's 16 KiB pages.
+Two Manganese checkout paths with a fixed Ladybird donor produced the
+same executable SHA-256
+`d4e863910727fea7e0102039736b9958c329469615a86023d802ba97f83625f2`.
+The six C/C++ archives contained 52 AArch64 objects and the Rust
+archive contained 632. The earlier five-port probe at `1b7f359b`
+used OpenSSL. Its two logs remain in
+`~/.local/share/manganese/arm64-stable-beac1d15`.
+The full browser still needs separate verification.
 
 ### Rehearsing an upstream update
 
