@@ -2473,13 +2473,15 @@ cpu-slot run --cpus 2 --timeout 750s -- agent-admit --memory-max 384M \
 
 Append `--tinyland "$tools"` to the native command with the desktop
 tools and `TINYLAND_XKB_ROOT` used by the journey suite. Tinyland sends
-both clicks. Compare rows 100 through 583 of its 800×600 RGBA output
-with the reviewed comment pixels. The expanded frame shows replies
+both clicks. Compare the entire 800×600 RGBA output with the reviewed
+frames, including the logo and story vote arrow. The expanded frame shows replies
 from dhouston and BrandonM. Collapsing moves brett immediately below
 the first comment. Reopening must restore the original pixels. Inspect
-both states again before changing either digest. These checks exclude
-the header, where the native logo is blank. Native CDP screenshot
-capture rejected this page during development.
+both states again before changing either digest. With SVG decoding,
+the only changed pixels in the comment rows were inside three 8×8
+vote arrows when expanded and five when collapsed. The story vote
+arrow at (18, 50) also appears in both states.
+Native CDP screenshot capture rejected this page during development.
 
 At O1, repeat the two clicks with the owner signed in on the live
 thread, check that the replies return and that the next thread and
@@ -3161,8 +3163,8 @@ remain open.
 
 The static page uses the document's resource channel for images.
 The browser checks origin, method, path, a successful HTTP status
-and a media type of `image/png`, `image/jpeg` or `image/webp`. Match the declared
-format to its signature before forwarding any bytes. A missing or
+and the [media type and signature](image_format.rs) for PNG, JPEG,
+WebP, GIF, BMP, ICO, JPEG XL or SVG before forwarding bytes. A missing or
 mismatched signature fails. Extension workers still accept only
 PNG images. The page receives a sealed binary attachment. Style sheets
 and scripts still require UTF-8.
@@ -3177,6 +3179,26 @@ Check the RIFF length, require a still image without metadata, apply
 the same pixel budget before decode and compare decoded dimensions
 with the header. Animated, progressive and color-managed images
 remain unsupported.
+
+The static browser reuses the workspace GIF, bitmap, icon, JPEG XL and
+SVG codecs. The [GIF overlay](gif-bounds.patch) rejects a second frame,
+a missing trailer and LZW expansion past the destination. For an embedded
+SVG image the static build uses the [isolated renderer callback](image.patch)
+instead of opening another document. The [rasterizer](../../../crates/svg/src/raster.rs)
+requires an SVG root, caps XML at 128 KiB and 4,096 nodes, limits each
+side to 2,048 pixels and disables external resources. This route does
+not implement live SVG documents or animation.
+
+Run `desktop_images.py --browser PATH --tinyland DIR --hydrogen PATH`
+under `cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 -- unshare -Urn python3 -B`
+with the pinned keyboard data and a short checkout scratch path in
+`TMPDIR`. Each image needs a new background marker and the four expected
+pixels in the 800 by 600 Tinyland capture. Hydrogen r2 independently
+decodes the eight inputs and the browser's PNG and WebP canvas exports.
+The browser must reject an SVG with an external image, unrelated XML,
+a mismatched MIME type and a truncated GIF without additional requests.
+This witness covers only the eight retained files. AVIF remains paused.
+
 A local size-sealed file holds the straight RGBA pixels. LibCore needs a writable mapping, so the file stays inside
 the renderer. Files sent across the page socket keep the write seal.
 

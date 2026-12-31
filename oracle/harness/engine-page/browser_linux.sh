@@ -24,6 +24,9 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/emulation.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/await.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/fragment.patch"
 set --
+gif=vendor/img/codecs/gif/src/lib.rs
+patch -s --batch --forward -F0 -o "$wpt_stage/gif.rs" "$gif" <"$harness/gif-bounds.patch"
+set -- "$@" --ro-bind "$wpt_stage/gif.rs" "$PWD/$gif"
 mkdir -p "$wpt_stage/crates/devtools-endpoint/tests" "$wpt_stage/crates/manganese/src/devtools/inspector"
 for path in crates/devtools-endpoint/src/fetch_interception.rs crates/devtools-endpoint/tests/endpoint.rs \
     crates/manganese/src/devtools/inspector/dom.rs; do
@@ -115,6 +118,10 @@ jaq -se --to toml '
     (.[1] | del(.dependencies."js-engine", .dependencies."font-match", .dependencies."web-font") |
         .dependencies."img-jpeg" = {path: "../../vendor/img/codecs/jpeg"} |
         .dependencies.webpkit = {path: "../../vendor/img/codecs/webpkit"} |
+        .dependencies."img-gif" = {path: "../../vendor/img/codecs/gif"} |
+        .dependencies."bmp-ico" = {path: "../bmp-ico"} |
+        .dependencies."mn-jxl" = {path: "../jxl"} |
+        .dependencies.svg = {path: "../svg"} |
         .dependencies.graviola = (."dev-dependencies"."rustls-graviola" | del(.features)) |
         .dependencies.websocket = {path: "../websocket"} |
         .dependencies."socks-egress" = {path: "../socks-egress"} |
@@ -130,7 +137,7 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","webpkit","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket","socks-egress","percent-encoding"]
+            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","webpkit","img-gif","bmp-ico","mn-jxl","svg","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket","socks-egress","percent-encoding"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"

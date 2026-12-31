@@ -40,3 +40,44 @@ See ../engine-js/LICENSE.ladybird.
 +    let keeps_encoded_data = frame.is_none()
 +        || frame_is_reduced
 +        || (encoded_data.size() != 0 && natural_size_in_bytes >= MINIMUM_DISCARDABLE_FRAME_SIZE);
+--- a/Libraries/LibWeb/HTML/SharedResourceRequest.cpp
++++ b/Libraries/LibWeb/HTML/SharedResourceRequest.cpp
+@@ -26,3 +26,2 @@
+ #include <LibWeb/Painting/PaintFacts.h>
+-#include <LibWeb/SVG/SVGDecodedImageData.h>
+ #include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
+@@ -218,30 +217,9 @@
+
+-void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, IsSVGImage is_svg_image, ByteBuffer data, bool image_data_is_cors_cross_origin)
++void SharedResourceRequest::handle_successful_fetch(URL::URL const&, IsSVGImage is_svg_image, ByteBuffer data, bool image_data_is_cors_cross_origin)
+ {
+     begin_rendering_pending_operation(rendering_pending_operation_token(*this), document(), RenderingPendingReason::ImageDecodes);
+-    // AD-HOC: At this point, things gets very ad-hoc.
+-    // FIXME: Bring this closer to spec.
+-
+-    if (is_svg_image == IsSVGImage::Yes) {
++    // The embedded page decodes self-contained SVG images through the bounded still-image callback.
++    if (is_svg_image == IsSVGImage::Yes)
+         facts().resource->image_mime_type = "image/svg+xml"_string;
+-
+-        // NB: The decode waits for the image's document to load completely, which it may never do, and its promise keeps
+-        //     both handlers. So they hold this request weakly: its document keeps it alive for as long as it is needed.
+-        SVG::decode_svg_image(document().page(), url_string, data)
+-            ->when_resolved([weak_this = GC::Weak { *this }, image_data_is_cors_cross_origin](auto& image_data) {
+-                auto self = weak_this.ptr();
+-                if (!self)
+-                    return;
+-                web_rust_shared_resource_request_did_load(self.ptr(), image_data.ptr(), image_data_is_cors_cross_origin);
+-            })
+-            .when_rejected([weak_this = GC::Weak { *this }](Error&) {
+-                if (auto self = weak_this.ptr())
+-                    self->handle_failed_fetch();
+-            });
+-        return;
+-    }
+-
+-    // NB: The image's own bytes are a better source than the server's claim, which is often missing or wrong. Formats
+-    //     that sniffing does not know keep the claimed type.
+-    if (auto sniffed_type = MimeSniff::Resource::sniff(data, { .sniffing_context = MimeSniff::SniffingContext::Image }); sniffed_type.is_image())
++    else if (auto sniffed_type = MimeSniff::Resource::sniff(data, { .sniffing_context = MimeSniff::SniffingContext::Image }); sniffed_type.is_image())
+         facts().resource->image_mime_type = sniffed_type.essence();

@@ -1,0 +1,37 @@
+--- a/lib.rs
++++ b/lib.rs
+@@ -187,4 +187,5 @@
+             match marker {
+                 0x2c => {
++                    if seen_frame { return Err(Status::Error(Error::BadHeader)); }
+                     let Some(x) = le16(data, position).map(u32::from) else { break 'scan };
+                     let Some(y) = le16(data, position + 2).map(u32::from) else { break 'scan };
+@@ -304,5 +305,5 @@
+             }
+         }
+-        if !seen_frame && !seen_trailer {
++        if !seen_frame || !seen_trailer {
+             return Err(Status::ShortRead);
+         }
+@@ -353,5 +354,5 @@
+         position = frame.data_start;
+         let _ = position;
+-        let lzw = lzw(&compressed, frame.minimum_code_size);
++        let lzw = lzw(&compressed, frame.minimum_code_size, destination.len() / 4);
+         let bad_code = lzw.bad_code;
+         let indices = lzw.indices;
+@@ -443,5 +444,5 @@
+ }
+
+-fn lzw(data: &[u8], minimum: u8) -> LzwOutput {
++fn lzw(data: &[u8], minimum: u8, limit: usize) -> LzwOutput {
+     let clear = 1usize << minimum;
+     let end = clear + 1;
+@@ -487,4 +488,7 @@
+             return LzwOutput { indices: output, truncated: false, bad_code: true };
+         };
++        if value.len() > limit - output.len() {
++            return LzwOutput { indices: output, truncated: false, bad_code: true };
++        }
+         output.extend_from_slice(&value);
+         if save < 4096 {

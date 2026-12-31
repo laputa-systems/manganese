@@ -31,21 +31,20 @@ STATE = """(() => {
 })()"""
 
 
-EXPANDED = 'eff9436730f1ab5967d1405bddf22e50eaadc3cb9fbbc4cf2886f0fbece50cf0'
-COLLAPSED = '2abdf67a7203ad16de991aba0af5b860db3698820a3914d9a1fd9fe170d0beb6'
+EXPANDED = '051ca4e341f91374aeadf94681e4008b5dd5278489367c2c302d4f3f802de0b5'
+COLLAPSED = '0102a57b85da2055c2fc9aa0b65ef0a9b1069d317c73fe86466f8b85ddcac7cf'
 
 
 def wait_for_frame(output: Path, expected: str) -> None:
     deadline = time.monotonic() + 4
     while True:
         pixels = (output / 'frame.rgba').read_bytes()
-        stride = 800 * 4
-        observed = sha256(pixels[100 * stride:584 * stride]).hexdigest()
-        if len(pixels) == 600 * stride and observed == expected:
-            print('Tinyland comments', observed, flush=True)
+        observed = sha256(pixels).hexdigest()
+        if len(pixels) == 800 * 600 * 4 and observed == expected:
+            print('Tinyland frame', observed, flush=True)
             return
         if time.monotonic() >= deadline:
-            raise ValueError(f'Tinyland comments {observed} in {len(pixels)} bytes, expected {expected}')
+            raise ValueError(f'Tinyland frame {observed} in {len(pixels)} bytes, expected {expected}')
         time.sleep(.025)
 
 

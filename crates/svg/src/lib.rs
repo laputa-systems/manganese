@@ -2,6 +2,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod raster;
+pub use raster::raster;
+
 pub const MAX_INPUT: usize = 128 * 1024;
 pub const MAX_SIDE: u32 = 2048;
 

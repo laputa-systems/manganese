@@ -17,7 +17,7 @@ pub(super) fn rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     (pixels.len() == count * 4).then_some((width, height, pixels))
 }
 
-fn straight(channel: u8, alpha: u8) -> u8 {
+pub(super) fn straight(channel: u8, alpha: u8) -> u8 {
     let alpha = u16::from(alpha);
     if alpha == 0 { return 0; }
     ((u16::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
