@@ -1,0 +1,172 @@
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -282,4 +282,5 @@ impl TargetLifetime {
+ pub struct CommittedDocument {
+     url: String,
++    entries: Vec<i32>,
+     replaced: Receiver<()>,
+     target: TargetLifetime,
+@@ -335,11 +336,22 @@ impl NavigationCommand {
+     }
+
+-    /// Only a fresh navigation on the live target can push a fragment.
+-    pub fn can_push_fragment(&self, document: &CommittedDocument, url: &str) -> bool {
+-        matches!(self.kind, crate::registry::NavigationKind::New)
+-            && !document.is_closed() && self.target_lifetime().same_target(&document.target)
+-            && url.split_once('#').is_some_and(|(base, _)| {
+-                !base.is_empty() && document.url.split('#').next() == Some(base)
+-            })
++    /// Only entries committed on this loader can traverse without a new document.
++    pub fn same_document(&self, document: &CommittedDocument, url: &str) -> bool {
++        use crate::registry::NavigationKind;
++        !document.is_closed() && self.target_lifetime().same_target(&document.target)
++            && !url.is_empty() && url.split('#').next() == document.url.split('#').next()
++            && match self.kind {
++                NavigationKind::New | NavigationKind::Page { .. } => url.contains('#'),
++                NavigationKind::Traverse(id) => document.entries.contains(&id) && self.url == url,
++                _ => false,
++            }
++    }
++
++    /// Record a change already completed by the page, without fetching the URL.
++    pub fn record_fragment(&self, document: &mut CommittedDocument) -> bool {
++        if !matches!(self.kind, crate::registry::NavigationKind::Page { .. }) { return false; }
++        let committed = self.commit_fragment(document, &self.url);
++        if !committed { document.replaced.close(); }
++        committed
+     }
+
+@@ -351,15 +363,23 @@ impl NavigationCommand {
+     /// Returns the page error. Input refusal and a page veto leave the old
+     /// document live. Retire an unconfirmed document before reuse.
+-    pub fn push_fragment(&self, document: &mut CommittedDocument, url: &str, apply: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
++    pub fn apply_fragment(&self, document: &mut CommittedDocument, url: &str, apply: impl FnOnce(Option<i32>) -> io::Result<()>) -> io::Result<bool> {
+         let Some(registry) = self.registry.upgrade() else { return Ok(false); };
+-        {
++        let delta = {
+             let targets = registry.lock().expect("the target registry is not poisoned");
+-            if !self.can_push_fragment(document, url) || self.stop.requested()
+-                || !targets.get(&self.target_id).is_some_and(|target| target.url == document.url)
+-            {
++            let Some(target) = targets.get(&self.target_id) else { return Ok(false); };
++            if !self.same_document(document, url) || self.stop.requested() || target.url != document.url {
+                 return Ok(false);
+             }
+-        }
+-        if let Err(error) = apply() {
++            if let crate::registry::NavigationKind::Traverse(id) = self.kind {
++                let history = &target.history;
++                let Some(index) = history.entries.iter().position(|entry| entry.id == id && entry.url == url)
++                    else { return Ok(false); };
++                if index == history.current { return Ok(false); }
++                Some(index as i32 - history.current as i32)
++            } else {
++                None
++            }
++        };
++        if let Err(error) = apply(delta) {
+             if !matches!(error.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported | io::ErrorKind::Interrupted) {
+                 document.replaced.close();
+@@ -375,5 +395,5 @@ impl NavigationCommand {
+         let Some(registry) = self.registry.upgrade() else { return false; };
+         let mut registry = registry.lock().expect("the target registry is not poisoned");
+-        if !self.can_push_fragment(document, url) { return false; }
++        if !self.same_document(document, url) { return false; }
+         let Some(previous) = registry.get(&self.target_id) else { return false; };
+         if previous.url != document.url { return false; }
+@@ -384,4 +404,7 @@ impl NavigationCommand {
+         ) else { return false; };
+         document.url = url.to_owned();
++        document.entries.retain(|id| target.history.entries.iter().any(|entry| entry.id == *id));
++        let current = target.history.entries[target.history.current].id;
++        if !document.entries.contains(&current) { document.entries.push(current); }
+         if target.set_title(title) || changed { registry.publish_changed(&self.target_id); }
+         true
+@@ -464,5 +487,6 @@ impl NavigationCommand {
+         });
+         let (replaced, sinks) = target.lifecycle.replace(&self.target_id, loader, commands);
+-        let document = CommittedDocument { url: target.url.clone(), replaced, target: self.target_lifetime() };
++        let entries = vec![target.history.entries[target.history.current].id];
++        let document = CommittedDocument { url: target.url.clone(), entries, replaced, target: self.target_lifetime() };
+         if loading { registry.notify_tab(&self.target_id, TabChange::Loading); }
+         if changed { registry.publish_changed(&self.target_id); }
+@@ -929,5 +953,5 @@ impl EventPublisher {
+         if target.is_closed() { return None; }
+         let replaced = page.lifecycle.document_lifetime(loader_id)?;
+-        Some(CommittedDocument { url: page.url.clone(), replaced, target })
++        Some(CommittedDocument { url: page.url.clone(), entries: Vec::new(), replaced, target })
+     }
+
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -150,4 +150,5 @@ pub enum PageRequest {
+     Transfer { serial: NonZeroU64, method: crate::network::ResourceMethod, reference: String },
+     Navigate { mode: web_protocol::NavigationMode, url: url_parser::Url },
++    Fragment { mode: web_protocol::NavigationMode, address: String },
+ }
+
+@@ -365,4 +366,11 @@ impl Page {
+                 Ok(Some(PageRequest::Navigate { mode, url }))
+             }
++            FromPage::FragmentChanged { mode, address, .. } => {
++                let url = url_parser::Url::parse(&address).map_err(|_| io::ErrorKind::InvalidData)?;
++                if url.as_str() != address || url.fragment().is_none() {
++                    return Err(io::ErrorKind::InvalidData.into());
++                }
++                Ok(Some(PageRequest::Fragment { mode, address }))
++            }
+             FromPage::NavigateUrl { mode, address, .. } => {
+                 let base = self.base().ok_or(io::ErrorKind::PermissionDenied)?;
+@@ -455,7 +463,10 @@ impl Page {
+     }
+
+-    pub fn navigate_fragment(&mut self, url: &str) -> io::Result<()> {
++    pub fn navigate_fragment(&mut self, url: &str, delta: Option<i32>) -> io::Result<()> {
+         let bytes = u32::try_from(url.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+-        let request = ToPage::NavigateFragment { id: self.process.next, bytes };
++        let request = match delta {
++            Some(delta) => ToPage::TraverseFragment { id: self.process.next, bytes, delta },
++            None => ToPage::NavigateFragment { id: self.process.next, bytes },
++        };
+         request.address_text(url.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+         match self.process.call(request, Some(url.as_bytes()))? {
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -86,5 +86,5 @@ impl Tab {
+             r#"{{"method":"Page.frameStartedLoading","params":{{"frameId":"{frame}"}}}}"#,
+         ));
+-        let push = command.push_fragment(&mut self.document, url, || self.page.navigate_fragment(url));
++        let push = command.apply_fragment(&mut self.document, url, |delta| self.page.navigate_fragment(url, delta));
+         let result = push.map_err(|error| match error.kind() {
+             io::ErrorKind::Interrupted => NavigationFailure::Stopped,
+@@ -183,4 +183,21 @@ impl Tab {
+                     continue;
+                 }
++                PageRequest::Fragment { mode, address } => {
++                    let history = match mode {
++                        web_protocol::NavigationMode::Push => devtools_endpoint::registry::PageHistory::Push,
++                        web_protocol::NavigationMode::Replace => devtools_endpoint::registry::PageHistory::Replace,
++                    };
++                    let command = events.page_navigation(&self.frame, &self.document, address, history)
++                        .ok_or(io::ErrorKind::ConnectionAborted)?;
++                    if !command.record_fragment(&mut self.document) {
++                        return Err(io::ErrorKind::InvalidData.into());
++                    }
++                    let frame = &self.frame;
++                    let address = inspector::quote(self.document.url());
++                    events.publish_page(&Session::Page(frame.clone()), &format!(
++                        r#"{{"method":"Page.navigatedWithinDocument","params":{{"frameId":"{frame}","url":{address},"navigationType":"fragment"}}}}"#,
++                    ));
++                    continue;
++                }
+                 PageRequest::Navigate { mode, url } => {
+                     let history = match mode {
+@@ -396,7 +413,6 @@ impl Browser {
+         if command.target_lifetime().is_closed() || stop.requested() { return Err(NavigationFailure::Stopped); }
+         if let Some(index) = existing
+-            && command.url().contains('#')
+             && let Ok(url) = url_parser::Url::parse(command.url())
+-            && command.can_push_fragment(&state.tabs[index].document, url.as_str())
++            && command.same_document(&state.tabs[index].document, url.as_str())
+         {
+             state.tabs[index].navigate_fragment(command, &events, url.as_str())?;

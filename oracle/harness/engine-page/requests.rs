@@ -44,6 +44,8 @@ unsafe extern "C" {
     #[cfg(feature = "embedded")]
     unsafe fn lb_navigate_fragment(page: *mut c_void, address: *const u8, length: usize) -> c_int;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_traverse_fragment(page: *mut c_void, address: *const u8, length: usize, delta: i32) -> c_int;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_take_navigation(page: *mut c_void, mode: &mut u32, path: *mut u8,
         capacity: usize, written: &mut usize) -> c_int;
     unsafe fn lb_title(page: *mut c_void, output: *mut u8, capacity: usize, written: &mut usize) -> c_int;
@@ -247,6 +249,8 @@ impl Host {
             2 => FromPage::Navigate { id, mode: Replace, reference: value },
             3 => FromPage::NavigateUrl { id, mode: Push, address: value },
             4 => FromPage::NavigateUrl { id, mode: Replace, address: value },
+            5 => FromPage::FragmentChanged { id, mode: Push, address: value },
+            6 => FromPage::FragmentChanged { id, mode: Replace, address: value },
             _ => return Err(Failure::Internal),
         }))
     }
@@ -260,10 +264,16 @@ impl Host {
                 FromPage::Emulated { id }
             }
             #[cfg(feature = "embedded")]
-            (command @ ToPage::NavigateFragment { .. }, Some(data)) => {
+            (command @ (ToPage::NavigateFragment { .. } | ToPage::TraverseFragment { .. }), Some(data)) => {
                 let address = command.address_text(&data).map_err(|_| Failure::Internal)?;
                 // SAFETY: the open page owns the current thread and borrows this URL only for this call.
-                match unsafe { lb_navigate_fragment(self.page, address.as_ptr(), address.len()) } {
+                let result = unsafe {
+                    match command {
+                        ToPage::TraverseFragment { delta, .. } => lb_traverse_fragment(self.page, address.as_ptr(), address.len(), delta),
+                        _ => lb_navigate_fragment(self.page, address.as_ptr(), address.len()),
+                    }
+                };
+                match result {
                     0 => FromPage::FragmentNavigated { id },
                     1 => return Err(Failure::Unsupported),
                     2 => return Err(Failure::Interrupted),

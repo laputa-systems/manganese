@@ -1849,6 +1849,28 @@ read them back, clear one, navigate and test an unknown tab. Run
 `--background-badge` with the direct host for its background page.
 Hydrogen r2 and the direct host agree on these transitions.
 
+### Same-document history
+
+The page reports a committed script fragment change separately from
+a request to fetch a document. The browser records the change against
+the live page. Back and Forward pass the signed distance and expected
+address to that page. It checks the destination before traversing.
+An entry from a discarded document cannot reuse the live page solely
+because the URLs match.
+
+Run [history_traversal.py](history_traversal.py) under `cpu-slot` with
+`--hydrogen` and the frozen r2 launcher, then with `--browser` and each
+linked executable. Both `location.hash` and `Page.navigate` must create
+one entry. Back and Forward must preserve its ID, the loader and a
+reference to a DOM node. Each step gets one fragment notification and
+one hash change without another GET. This covers browser traversal,
+not script-driven traversal or joint history across frames.
+
+The same check holds a response until a redirect wins after
+`Page.stopLoading`. The new loader must still own the visible document
+after the server releases the response. The canceled URL and its cookie
+must be absent from history and cookie storage.
+
 ### Keyboard history navigation
 
 Alt+Left and Alt+Right move through the selected tab's history.
