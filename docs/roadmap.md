@@ -78,6 +78,34 @@ This is the single plan for this repository: all current and future work, and th
   | MNG-13 | MNG-121–129 | Provenance and reproducible amd64 closure |
   | MNG-14 | MNG-130–139 | ARM64 closure, both page sizes and Reactor comparison |
 
+  **Upstream refresh and desktop control (`003200ab`).** A source
+  rehearsal applied 49/49 embedded donor patches at `1f8ec02e` and
+  43/49 at `495196aa`. The [direct host](../oracle/harness/engine-host/README.md)
+  applied 3/3 at both. The four [previous conflicts](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
+  remained. Two more affected audio decode callbacks and mouse event
+  geometry. The newer donor was neither built nor qualified. MNG-128
+  establishes repeatability at the pin only.
+
+  Reproduce on clean source trees with `patch -p1 --batch --forward -F0`
+  in static replay order. Include the 42 engine-page patches targeting
+  Ladybird, no-js-jit under LibJS/Rust/src, three engine-js patches,
+  the Wasm interpreter and Vanadium `f4302e26` listener-count and client.
+  Compare engine-host driver, fetch and webview separately. The 117
+  engine-page patch files include 70 targeting `crates/`. Neither
+  count measures integration effort. At the next refresh compare the
+  fixes that can be dropped, the builds, generated bindings, affected
+  journeys and remaining deployment work on each host. Start by testing
+  upstream weak-token cleanup without the local patch.
+
+  Replaying [Hacker News](../oracle/harness/engine-page/README.md#browsing-a-signed-out-hacker-news-thread)
+  with the published `6dca7b73` missed the first Tinyland frame. Without
+  Tinyland the replies stayed expanded after the click. Development
+  Crabc `38da71d2` passed the Tinyland frames and both interactions.
+  Hydrogen r2 passed the interaction. This compares executables on
+  Threadripper. Repeat on the installed Laputa image before making a
+  beta claim. Verify `~/.local/share/manganese/host-cost-003200ab/SHA256SUMS`
+  for the source replay script, ordered input hashes, results and site logs.
+
   **Recovery.** Threadripper holds the independent recovery store in
   `~/.local/share/manganese/reclaim-2026-12-29/`. From that directory,
   run `sha256sum -c SHA256SUMS` and
