@@ -920,6 +920,17 @@ This is the single plan for this repository: all current and future work, and th
   `~/.local/share/manganese/web-96427caf/full` for the invocation,
   individual rows, area counts and all four disagreements.
 
+  The later HTML parsing replay at `ce6f15da` with Vanadium
+  `79288814` passed 2,388/2,388 required checks across 35 documents
+  in each fresh profile on both Crabc and musl. One observation
+  remains separate. This resolves the eight parsing discrepancies
+  only. The browser accepts the two additional legacy declarations
+  on ASCII input and still rejects conflicting network encodings.
+  Hydrogen matched all four processing instruction filter outcomes.
+  Both candidates passed 102 journeys and 178 protected contracts.
+  Verify the 22 entries in `SHA256SUMS` in
+  `~/.local/share/manganese/parsing-28b82acf`.
+
   The separate `isolated` replay in the same store sampled the
   renderer's local counters during navigation. On Crabc, the large
   select, table spans and ElementInternals cases each reached the
