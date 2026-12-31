@@ -3548,8 +3548,9 @@ unmodified lowercase ASCII letters, digits, Space and Enter. Supply
 matching text on `char` or `keyDown`. Only use one of these paths
 per stroke. Send `keyUp` to finish a stroke. The split path starts
 with `rawKeyDown`. The pinned form helper instead sends a textless
-`keyDown` with the physical code and both virtual key codes, then
+`keyDown` with the physical code and Windows virtual key code, then
 `char` and `keyUp`. It uses Shift for uppercase ASCII letters.
+When supplied, the native virtual key code must match for split input.
 Backspace has only down and up phases. Ctrl+A requires `KeyA`,
 virtual key 65, modifier 2 and exactly one `selectAll` or `SelectAll`
 command on raw keydown. Release it without commands. General

@@ -64,7 +64,8 @@ pub(super) fn event(params: Option<&[u8]>) -> Result<KeyboardInput> {
         return Err(Error::Unavailable("Unsupported key options".into()));
     }
     let physical = FieldValue::Int(key.to_ascii_uppercase() as i32);
-    let split = code.is_some() && windows.as_ref() == Some(&physical) && native.as_ref() == Some(&physical);
+    let split = code.is_some() && windows.as_ref() == Some(&physical)
+        && native.as_ref().is_none_or(|value| value == &physical);
     let (input, types_text) = match kind.as_str() {
         "keyDown" if key == '\x08' => (KeyboardInput::Down(key), false),
         "keyUp" if key == '\x08' => (KeyboardInput::Up(key), false),

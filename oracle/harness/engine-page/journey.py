@@ -1432,7 +1432,7 @@ def keyboard(client: capture.Cdp) -> None:
         for key in 'Ada default':
             vk = ord(key.upper())
             stroke = dict(key=key, code='Space' if key == ' ' else 'Key' + key.upper(),
-                          modifiers=8 if key.isupper() else 0, windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk)
+                          modifiers=8 if key.isupper() else 0, windowsVirtualKeyCode=vk)
             dispatch('keyDown', **stroke)
             dispatch('char', **stroke, text=key)
             dispatch('keyUp', **stroke)
@@ -1441,6 +1441,20 @@ def keyboard(client: capture.Cdp) -> None:
         if json.loads(text(client, page, "JSON.stringify(shiftEvents.filter(e=>e[2]))")) != [
                 [kind, 'A', True, True] for kind in ('keydown', 'keypress', 'keyup')]:
             raise ValueError('expected one trusted shifted letter')
+        for native in (66, 65):
+            stroke = dict(key='A', code='KeyA', modifiers=8, windowsVirtualKeyCode=65, nativeVirtualKeyCode=native)
+            try:
+                dispatch('keyDown', **stroke)
+            except CdpError as error:
+                if native != 66 or error.error.get('code') != -32000:
+                    raise
+                continue
+            if native != 65:
+                raise ValueError('accepted inconsistent shifted key codes')
+            dispatch('char', **stroke, text='A')
+            dispatch('keyUp', **stroke)
+        if text(client, page, 'field.value') != 'Ada defaultA':
+            raise ValueError('shifted key with native code did not insert exactly once')
         print('trusted keys, Unicode insertion, cancellation and invalid input checked', flush=True)
         content = text(client, page, """(() => {
             field.blur();
@@ -4950,6 +4964,7 @@ def accessible_controls(client: capture.Cdp) -> None:
                       and node.get('name', {}).get('value') == name and not node['ignored']]
             return match
 
+        client.send('Accessibility.enable', session=page)
         nodes = tree()
         if nodes[0]['role']['value'] != 'RootWebArea' or any(n.get('name', {}).get('value') == 'Hidden' for n in nodes):
             raise ValueError('incorrect document role or hidden button exposed')
@@ -4962,7 +4977,7 @@ def accessible_controls(client: capture.Cdp) -> None:
         box, = client.send('DOM.getContentQuads', {'backendNodeId': submit['backendDOMNodeId']}, session=page)['quads']
         click(client, page, (box[0] + box[4]) / 2, (box[1] + box[5]) / 2)
         sent = named(tree(), 'button', 'Sent')
-        if sent['backendDOMNodeId'] != submit['backendDOMNodeId']:
+        if sent['backendDOMNodeId'] != submit['backendDOMNodeId'] or sent['nodeId'] != submit['nodeId']:
             raise ValueError('renaming the button changed its backend identity')
         print('computed label, hidden exclusion, backend identity and trusted activation checked', flush=True)
 
