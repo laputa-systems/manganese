@@ -4381,4 +4381,13 @@ the 384 MiB session and 256 MiB pool limits, no swap, nonzero charges,
 monotonic peaks, empty membership after stop, VM exit by pidfd and
 an empty bctl session list. The second boot must serve a new page.
 Guest charges may outlast membership until VM exit. This checks a
-bounded workload, not exhaustion of the session or renderer pool.
+bounded workload. Run the pressure trials separately.
+
+Apply [`reactor-pressure.patch`](reactor-pressure.patch) after the
+session patch, using the same command, and rebuild the diagnostic
+guest. Substitute `reactor_pressure.py` in the rollback command.
+The guest supervisor samples the pool and every page before stopping
+the browser, while the failed target still owns its empty group.
+It samples again after browser exit. The individual trial requires
+one 64 MiB victim, two responsive siblings without limit events,
+a pool peak below 256 MiB and no remaining page directories.

@@ -1,0 +1,22 @@
+--- a/guest/appliance/src/headless.rs
++++ b/guest/appliance/src/headless.rs
+@@ -178,2 +178,19 @@
+     let root = std::path::Path::new("/sys/fs/cgroup/browser");
++    let pool = root.join("renderers");
++    let mut groups = vec![pool.clone()];
++    for item in fs::read_dir(&pool).map_err(|e| e.to_string())? {
++        let entry = item.map_err(|e| e.to_string())?;
++        if entry.file_name().as_encoded_bytes().starts_with(b"page-") {
++            groups.push(entry.path());
++        }
++    }
++    for path in &groups {
++        let name = path.file_name().and_then(|s| s.to_str()).ok_or("missing group name")?;
++        let read = |file: &str| fs::read_to_string(path.join(file)).map_err(|e| format!("{name}/{file}: {e}"));
++        eprintln!("pressure {phase} {name} {} {} {} {} {} {}",
++            read("memory.max")?.trim(), read("memory.swap.max")?.trim(), read("memory.oom.group")?.trim(),
++            read("memory.peak")?.trim(), read("cgroup.events")?.replace('\n', " ").trim(),
++            read("memory.events")?.replace('\n', " ").trim());
++    }
++    eprintln!("leaves {phase} {}", groups.len() - 1);
+     for (name, path) in [("session", root.to_owned()), ("manager", root.join("manager")), ("pool", root.join("renderers"))] {
