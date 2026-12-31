@@ -2323,7 +2323,9 @@ Run [package_wasm.py](package_wasm.py) with `--suite` pointing to
 `a5b5f69e` and `--browser` pointing to the static binary under
 the delegated journey limits. The reduced package uses the suite's
 exact `defuddle_wasm_bg.wasm`. Its module worker calls `list_extractors`
-and compares all eight names with an independent Node run. The test
+and checks a fixed list of eight names recorded with Node v26.14.0.
+Reproduce that control with `node run/list.cjs "$SUITE/defuddle_wasm_bg.wasm"`
+in `~/.local/share/manganese/worker-policy-5689132`. The test
 also requires the script and object violation events and visible
 fallback content. This leaves the full installed worker to the
 [transcript test](#reading-a-video-transcript).

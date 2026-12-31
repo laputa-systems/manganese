@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 
 from journey import capture, extension_path_id, prepare_loopback, renderer_pool, unpacked
@@ -69,9 +71,24 @@ def check(browser: Path, root: Path, grant: bool) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--browser', required=True, type=Path)
-    parser.add_argument('--suite', required=True, type=Path)
+    parser = capture.Parser(description=__doc__, allow_abbrev=False,
+                            formatter_class=argparse.RawDescriptionHelpFormatter,
+                            epilog=f"""Example on Threadripper inside the delegated 384 MiB loopback harness
+  %(prog)s --browser ./manganese --suite ./dist/extension-suite
+
+Use checkout scratch for TMPDIR. Exit 1 on failure, 2 for invalid arguments.
+Ctrl-C requests cleanup (130). A second Ctrl-C forces exit. Restart from the beginning.
+
+{capture.FOOTER}""")
+    revision = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+    version = f'%(prog)s 1 (source sha256 {revision})'
+    parser.add_argument('-v', '--version', action='version',
+                        version=version + ('\n' + capture.FOOTER if sys.stdout.isatty() else ''))
+    parser.add_argument('--browser', required=True, type=Path, help='combined static Manganese executable')
+    parser.add_argument('--suite', required=True, type=Path, help='extensions a5b5f69e dist/extension-suite')
+    if not sys.argv[1:]:
+        parser.print_help()
+        return
     args = parser.parse_args()
     prepare_loopback()
     name = 'defuddle_wasm_bg.wasm'
@@ -98,4 +115,7 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    capture.run_interruptible(main, force_on_second=True)
+    try:
+        capture.run_interruptible(main, force_on_second=True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f'package_wasm.py: {error}')
