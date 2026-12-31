@@ -313,7 +313,27 @@ an installed callback the upstream bindings keep their normal behavior.
 
 Direct fixtures require an explicit UTF-8 label. The request adapter
 also accepts unlabeled UTF-8 for browser navigation. Both reject
-malformed bytes. The combined build handles the initial blank document,
+malformed UTF-8. The static request adapter also honors Windows-1250
+and ISO-8859-15 metadata on ASCII documents. Those bytes have the
+same meaning under all three decoders. The network contract still
+requires UTF-8 bytes and does not pass a transport encoding to the
+renderer. Reject non-ASCII input carrying either legacy label until
+that boundary carries the encoding and original bytes together.
+The direct facade checks both decoders on non-ASCII bytes.
+
+The [HTML parser](html-syntax-parsing.patch) carries processing
+instructions through tokenization, tree construction and serialization.
+Invalid or reserved targets become comments. The sanitizer checks its
+processing instruction target list separately from comment handling.
+During foster parenting, a table moved by script can have a template
+parent outside the parser stack. Resolve that parent's contents from
+the live DOM before inserting fostered children.
+
+Run `sample.py --canary --area html/syntax/parsing` with the pinned
+Vanadium checkout and each static browser. The [tokenizer](html-syntax-parsing.patch)
+also tests chunk boundaries and truncated input.
+
+The combined build handles the initial blank document,
 a fresh opaque `data:text/html,` document, credential-free HTTP
 URLs on `127.0.0.1` or `localhost` and up to four bodyless same-origin
 GETs through the browser. XHR and Fetch use paths with an optional

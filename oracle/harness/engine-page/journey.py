@@ -302,6 +302,8 @@ def application(
                 content, body = 'text/html', MENU
             elif self.path == '/encoding':
                 content, body = 'text/html', b'<!doctype html><meta charset=windows-1252><p>legacy</p>'
+            elif self.path == '/encoding-conflict':
+                content, body = 'text/html', b'<!doctype html><meta charset=windows-1250><p>caf\xc3\xa9</p>'
             elif self.path == '/startup':
                 content, body = 'text/html', b"<!doctype html><script>trace += 'I'</script>"
             elif self.path == '/geometry':
@@ -3908,7 +3910,8 @@ def require_incomplete(client: capture.Cdp, page: str) -> None:
 def incomplete(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, requests, _, _):
         root = menu.removesuffix('/menu')
-        for path in ['/encoding', '/frame']:
+        rejected = ['/encoding', '/encoding-conflict', '/frame']
+        for path in rejected:
             try:
                 with capture.visit(client, root + path):
                     raise ValueError(f'unexpected navigation success for {path}')
@@ -3921,7 +3924,7 @@ def incomplete(client: capture.Cdp) -> None:
                 raise ValueError('lost page after failed capture')
         with capture.visit(client, root + '/replacement') as page:
             screenshot(client, page)
-        for path in ['/encoding', '/frame', '/background', '/replacement']:
+        for path in [*rejected, '/background', '/replacement']:
             if requests.get(timeout=2)[0] != path:
                 raise ValueError(f'expected {path} without a separate image request')
         if not requests.empty():

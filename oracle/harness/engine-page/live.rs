@@ -388,7 +388,7 @@ impl Host {
         }
     }
 
-    pub(super) fn serve(mut self, socket: &io::Stdin, commit: ToPage, html: &[u8]) -> io::Result<()> {
+    pub(super) fn serve(mut self, socket: &io::Stdin, commit: ToPage, html: &[u8], encoding: super::DocumentEncoding) -> io::Result<()> {
         let id = commit.id();
         {
             #[cfg(feature = "local-page")]
@@ -396,9 +396,12 @@ impl Host {
             // SAFETY: initialize succeeded, the sealed fixture remains readable
             // for this one open and the returned handle is released by Drop.
             #[cfg(not(feature = "requests"))]
-            { self.page = unsafe { lb_open(html.as_ptr(), html.len()) }; }
+            {
+                let super::DocumentEncoding::Utf8 = encoding;
+                self.page = unsafe { lb_open(html.as_ptr(), html.len()) };
+            }
             #[cfg(feature = "requests")]
-            self.open(html);
+            self.open(html, encoding);
         }
         let mut last = id;
         let mut reply = if self.page.is_null() { Err(Failure::Internal) } else {
