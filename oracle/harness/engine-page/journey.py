@@ -1390,6 +1390,31 @@ def keyboard(client: capture.Cdp) -> None:
         client.send('Input.insertText', {'text': limit}, session=page)
         if text(client, page, 'field.value') != 'aé🌱' + limit:
             raise ValueError('insertion at the UTF-8 limit was lost or truncated')
+        chord = dict(key='a', code='KeyA', windowsVirtualKeyCode=65, modifiers=2)
+        for invalid in (['copy'], ['selectAll', 'selectAll'], []):
+            try:
+                client.send('Input.dispatchKeyEvent', dict(chord, type='rawKeyDown', commands=invalid), session=page)
+            except CdpError as error:
+                if error.error.get('code') != -32000:
+                    raise
+            else:
+                raise ValueError('accepted unsupported editing commands')
+        text(client, page, """window.chordEvents=[];
+            field.value='seed'; field.setSelectionRange(1,1);
+            for (const type of ['keydown','keypress','keyup'])
+                field.addEventListener(type,e=>chordEvents.push([e.type,e.key,e.ctrlKey,e.isTrusted]));
+            field.addEventListener('keydown',e=>e.preventDefault(),{once:true}); 'ready'""")
+        for expected in ('1,1', '0,4'):
+            client.send('Input.dispatchKeyEvent', dict(chord, type='rawKeyDown', commands=['selectAll']), session=page)
+            client.send('Input.dispatchKeyEvent', dict(chord, type='keyUp'), session=page)
+            if text(client, page, "[field.selectionStart,field.selectionEnd].join(',')") != expected:
+                raise ValueError('select-all did not respect canceled keydown')
+        if json.loads(text(client, page, 'JSON.stringify(chordEvents)')) != [
+                ['keydown', 'a', True, True], ['keyup', 'a', True, True]] * 2:
+            raise ValueError('unexpected select-all key events')
+        client.send('Input.insertText', {'text': 'Ada'}, session=page)
+        if text(client, page, 'field.value') != 'Ada':
+            raise ValueError('select-all did not replace the previous value')
         print('trusted keys, Unicode insertion, cancellation and invalid input checked', flush=True)
         content = text(client, page, """(() => {
             field.blur();
