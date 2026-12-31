@@ -202,6 +202,14 @@ def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | 
         raise ValueError('wrong session detached when retiring the worker')
     if any(item['targetId'] == target for item in client.send('Target.getTargets')['targetInfos']):
         raise ValueError('retired worker still listed')
+    # The retired worker leaves a pulsing ellipsis. Hold its animation while
+    # comparing the browser screenshot with a separately presented frame.
+    wait_for(client, page, """(() => {
+        const status = document.querySelector('youtube-transcript-progress').shadowRoot.querySelector('.current .status');
+        const [pulse] = status.getAnimations();
+        pulse.pause();
+        return String(!pulse.pending && pulse.playState === 'paused');
+    })()""", 'true')
     presented_png(output, screenshot_png(client, page))
     peer_ctrl(runtime, 46, shift=True)
     if subprocess.check_output([tools / 'selection', runtime], timeout=6) != marker:

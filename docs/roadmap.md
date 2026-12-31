@@ -376,9 +376,12 @@ This is the single plan for this repository: all current and future work, and th
   At `887b3cde` the earlier suite's pending-copy frame check still
   varied after worker termination. Tinyland differed from the browser
   in 38 bytes on musl and 50 on Crabc in two runs. Both also passed
-  unchanged. Keep the failed runs in `dom-887b3cde/run/approved47-*`
-  alongside the passing current suite. Check the progress indicator's
-  animation before treating this comparison as stable.
+  unchanged. A diagnostic replay located the difference inside the
+  pulsing ellipsis left on the page. Pausing that animation after
+  worker termination let the full frame comparison pass three times
+  per suite on each runtime. The earlier failures remain in
+  `dom-887b3cde/run/approved47-*`. Verify the diagnostic and 12 repeats
+  with `sha256sum -c SHA256SUMS` in `dom-887b3cde/pulse`.
 
   The earlier `2382a550` preview passed the current suite on Tinyland
   and headless. The first copy schedules progress overlay removal.

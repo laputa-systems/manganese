@@ -2527,6 +2527,10 @@ the extension to remove its progress overlay and compare both
 frames with the original video. The first copy schedules removal
 after 1.8 seconds and could otherwise remove the next overlay. Start
 another copy and close the worker while the prompt is visible.
+Once the worker has detached, pause the progress indicator's pulse
+and wait for the pause to take effect. The extension leaves that
+animation running after termination. Compare the entire presented
+frame with the browser screenshot, including the stationary indicator.
 Require the prompt to disappear, the request to reject and a late
 approval to leave the second client's marker intact. After the
 transcript tab closes, require the original blank tab on screen
