@@ -33,6 +33,7 @@ import loupe
 import local
 import renderer_pool
 import socket_fixture
+import wasm_page
 from cdp import CdpError
 from resources_linux import prepare_loopback
 
@@ -128,6 +129,7 @@ class Case(StrEnum):
     SERVICE_REQUEST = 'service-request'
     SERVICE_RETRY = 'service-retry'
     SERVICE_MODULE = 'service-module'
+    WASM_PAGE = 'wasm-page'
     MEDIA = 'media'
     DETACHED_IMPORT = 'detached-import'
     OFFLINE_AUDIO = 'offline-audio'
@@ -200,7 +202,7 @@ def expect_paths(requests: SimpleQueue[tuple[str, str]], *paths: str) -> None:
 
 @contextmanager
 def application(
-    answer: str, *, image_origin: str | None = None, assets: dict[str, tuple[str, bytes]] | None = None,
+    answer: str | bytes, *, image_origin: str | None = None, assets: dict[str, tuple[str, bytes]] | None = None,
     redirects: dict[str, str] | None = None, sockets: socket_fixture.Peer | None = None,
     posts: SimpleQueue[tuple[str, dict[str, str], bytes]] | None = None,
     observed: SimpleQueue[tuple[str, dict[str, str]]] | None = None,
@@ -408,7 +410,10 @@ def application(
                 if not release.wait(timeout=10):
                     self.send_error(504)
                     return
-                content, body = 'text/plain', answer.encode()
+                if isinstance(answer, bytes):
+                    content, body = 'application/wasm', answer
+                else:
+                    content, body = 'text/plain', answer.encode()
             else:
                 self.send_error(404)
                 return
@@ -2550,6 +2555,44 @@ def orders(browser: Native) -> None:
                     or requests.get(timeout=5)[0] != '/order' or not requests.empty()):
                 raise ValueError('saved receipt or its pixels changed across restart')
         print('saved order', expected, before, after, flush=True)
+
+
+def wasm_navigation(client: capture.Cdp) -> None:
+    assets = {
+        '/menu': ('text/html', b'<!doctype html><link rel=icon href=data:,><title>Old</title>'),
+        '/fresh': ('text/html', b'<!doctype html><link rel=icon href=data:,><title>Fresh</title>'),
+        '/module.wasm': ('application/wasm', wasm_page.MODULE),
+        '/wrong-type': ('application/octet-stream', wasm_page.MODULE),
+    }
+    with application(wasm_page.MODULE, assets=assets) as (url, requests, release, delivered):
+        with capture.visit(client, url) as page:
+            def check(path: str, title: str) -> None:
+                if text(client, page, 'document.title') != title:
+                    raise ValueError(f'expected {title} document')
+                actual = client.evaluate(page, wasm_page.CHECK, timeout=6)
+                expected = f'{len(title)}|' * 4 + 'CompileError|LinkError|TypeError|'
+                if actual != expected:
+                    raise ValueError(f'wrong Wasm results in {title}: {actual!r}')
+                expect_paths(requests, path, '/module.wasm', '/module.wasm', '/wrong-type')
+
+            check('/menu', 'Old')
+            text(client, page, wasm_page.PENDING + "; 'pending'")
+            expect_paths(requests, '/next')
+            client.events.clear()
+            text(client, page, "location.replace('/fresh'); 'replacing'")
+            client.wait_event('Page.loadEventFired', session=page, timeout=6)
+            if delivered.is_set() or text(client, page, 'document.title') != 'Fresh':
+                raise ValueError('replacement must precede the Wasm response')
+            release.set()
+            if not delivered.wait(timeout=5):
+                raise TimeoutError('missing stale response')
+            check('/fresh', 'Fresh')
+            if client.evaluate(page, wasm_page.PENDING, timeout=6) != 'compiled':
+                raise ValueError('live Wasm response failed')
+            expect_paths(requests, '/next', '/callback')
+            if text(client, page, "sessionStorage.getItem('late')") != 'Fresh' or not requests.empty():
+                raise ValueError('wrong Wasm completion after navigation')
+    print('Wasm imports, streaming and document replacement checked', flush=True)
 
 
 def runtime(client: capture.Cdp) -> None:
@@ -5120,6 +5163,7 @@ CONTROL_CASES = {
     Case.SERVICE_REQUEST: service_request,
     Case.SERVICE_RETRY: service_retry,
     Case.SERVICE_MODULE: service_module,
+    Case.WASM_PAGE: wasm_navigation,
 }
 
 
@@ -5136,6 +5180,7 @@ A second Ctrl-C forces exit. Restart from the beginning.
     modules = (Path(__file__), Path(todos.__file__), Path(loupe.__file__), Path(socket_fixture.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, LARGE_ARRAYS, MARGIN_CASES,
                Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
                local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py',
+               Path(wasm_page.__file__),
                local.HERE.parent / 'session-storage/restore.py')
     revision = hashlib.sha256(b''.join(module.read_bytes() for module in modules)).hexdigest()[:12]
     version = f'%(prog)s 1 (source sha256 {revision})'

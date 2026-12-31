@@ -933,6 +933,17 @@ checks with accepted and forbidden inputs. Run the [standalone
 suite](../engine-wasm/interpreter.sh) separately to check dependency
 features and lockfile provenance in the isolated Wasm workspace.
 
+Run `journey.py --case wasm-page` with `--hydrogen` under shared limits
+and with `--browser` under delegated limits. A [module](wasm_page.py)
+re-exports an imported function that reads the current document title
+length. Check four instantiation paths and the exception classes for
+truncation, an absent function and the wrong media type. Replace the
+document during a held streaming compile. Release its response only
+after the replacement loads. Both fulfillment and rejection would
+write the old title to session storage and request `/callback`.
+Check that neither occurs, then require exactly one completion from
+the same operation in the live document.
+
 ### ARM64 runtime preflight
 
 On Threadripper use the AArch64 Crabc static archive from
