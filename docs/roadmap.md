@@ -436,6 +436,45 @@ This is the single plan for this repository: all current and future work, and th
   transformed-resource coverage and redistribution records, including
   the JPEG profile and Chromium preload list.
 
+  **Offline donor refresh (MNG-128).** On Threadripper, a clean
+  Manganese `b452126d` rebuilt both browsers twice without a network
+  interface to the host. The [refresh driver](../oracle/harness/engine-closure/refresh.sh)
+  reuses the prepared system-allocator Ladybird `1f8ec02e` donor,
+  its offline inputs and clean Vanadium `139089d3`. The first pass
+  starts with empty browser targets and a private Kache. The repeat
+  keeps them, reapplies all overlays without fuzz and runs the original
+  facade checks again. This measures a repeat replay with unchanged
+  sources. It excludes fetching or building the initial donor.
+
+  | Pass | Wall seconds | User CPU seconds | System CPU seconds |
+  |---|---:|---:|---:|
+  | Fresh | 1645.73 | 5187.08 | 339.05 |
+  | Repeat | 586.66 | 1892.44 | 125.36 |
+
+  These are observations on a busy four-CPU allocation. The replay
+  uses the LLVM control (rustc `5b7b37aef`, LLVM 23.1.5) and Kache
+  2.0.0-rc.3. Strict Forge qualification remains separate. The Crabc
+  archive SHA-256 was `313290822e228acd2decb339f97a7a994ba26d592451bac9305b561eda9db912`.
+  Both passes ran the lifetime and frame checks and 168 + 2 GC tests.
+  Each repeat executable matched its fresh counterpart byte for byte.
+  The musl and Crabc outputs each passed 102 journeys, 178 protected
+  contracts in both profiles, downloads and the occupied-file check.
+
+  Export the static build inputs above with `VANADIUM` at this newer
+  pin. From main, choose a new worktree name and run the following.
+  Then use the [static browser checks](../oracle/harness/engine-page/README.md#static-browser)
+  on both executables in `.work/tmp/engine-static/page` in that worktree.
+  Verify the saved logs and binaries with `sha256sum -c SHA256SUMS` in
+  `~/.local/share/manganese/refresh-b452126d`.
+
+  ```sh
+  set -eu
+  refresh="$PWD/oracle/harness/engine-closure/refresh.sh"
+  git worktree add --detach .work/wt/refresh-test b452126d412579cc7dcdc1969d5b42b91c8510ef
+  cd .work/wt/refresh-test
+  agent-admit --memory-max 8G --wait 120m -- cpu-slot run --cpus 4 -- sh "$refresh"
+  ```
+
   **Native package provenance.** At `60512033`, the
   [package inventory](../oracle/harness/engine-closure/native.tsv)
   matches 15 vcpkg archives contributing 1,935 retained path/member
