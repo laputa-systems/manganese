@@ -92,7 +92,47 @@ This is the single plan for this repository: all current and future work, and th
   distinct Kache stores, namespaces and daemon sockets for each run.
   The embedded release profile uses one codegen unit for kbvm because
   cross-unit promotion varied LLVM symbol names at `d73bf908`.
-  Reproduction across checkout paths remains open.
+
+  **Cross-checkout replay (MNG-121).** Two more offline builds at
+  `verified121-c` and `relocated-121-verification` matched one another
+  and the published executable byte for byte. This relocates Manganese.
+  The donor and the external Vanadium package path stay fixed. Cargo
+  includes the external source path in its package identity.
+
+  The first two relocated controls changed the sizes of `.eh_frame`,
+  `.rodata.str1.1`, `.strtab` and `.symtab`. One also changed
+  `.relro_padding`. Normalizing LLVM suffixes removed 32,929 symbol
+  differences. Four generated Rust filenames embedded the build root.
+  Remapping only the donor's temporary path at rustc invocation avoids
+  changing Cargo's output directory hash. With that mapping and the
+  original Vanadium path, only `.rodata.str1.1` still differed in size
+  (−22 bytes). Alpine Clang 23.1.8-r1 selected different vcpkg archives.
+  OpenSSL embedded different `engines-3` and `ossl-modules` paths.
+  The [replay](../oracle/harness/engine-closure/rebuild.sh) mounts
+  Clang 23.1.7-r0 privately and checks the 22 archived port inputs.
+
+  On Threadripper, export the same `LADYBIRD_ROOT`, `CRABC_STATIC`,
+  `SHADOWDRIVER_SOURCE` and `XSH_SOURCE` as for the static build. Set
+  `VANADIUM` to a clean standalone clone at `3d90456e`. Verify the
+  retained inputs and run from current main with two fresh names.
+  The donor's `Build/caches/vcpkg-binary-cache` must contain the files
+  listed in `ports.sha256`, also retained under `cache/`.
+
+  ```sh
+  set -eu
+  store="$HOME/.local/share/manganese/path-4efaac42"
+  (cd "$store" && sha256sum -cs SHA256SUMS)
+  (cd "$store/cache" && sha256sum -cs ../ports.sha256)
+  (cd "$store/toolchain" && sha256sum -cs SHA256SUMS)
+  rebuild="$PWD/oracle/harness/engine-closure/rebuild.sh"
+  published="$HOME/.local/share/manganese/store/sha256/6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba"
+  for root in replay-a replay-second; do
+      git worktree add --detach ".work/wt/$root" 4efaac4206ac866ae243c4457af348ae0d20662a
+      (cd ".work/wt/$root" && agent-admit --memory-max 8G --wait 120m -- cpu-slot run --cpus 4 -- sh "$rebuild" "$published")
+  done
+  file=.work/tmp/engine-static/page/manganese-crabc
+  cmp ".work/wt/replay-a/$file" ".work/wt/replay-second/$file"
+  ```
 
   Crabc and musl each passed 99 browser journeys and 178 documents
   in both sample profiles with unchanged ordered IDs. On bctl
