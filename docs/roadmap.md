@@ -523,6 +523,14 @@ This is the single plan for this repository: all current and future work, and th
   journey, passed all 102 journeys and retained 178 protected contracts.
   Verify `SHA256SUMS` in `~/.local/share/manganese/arrays-300b306f`.
 
+  **V8 scripts (MNG-112, open).** Run `climb mjsunit` with the same
+  interpreter environment and `--failures 10000` without a selector.
+  The unmodified musl control passed 588/628. Both patched shells
+  passed 591/628 and their complete reports were identical. Only the
+  three timeouts changed to passes. The command still exits 1 with
+  37 failures and 9,073 deferred files. Verify `mjsunit/SHA256SUMS`
+  in the array receipt above.
+
   **Interlaced PNG and CSS replay (open).** With the full-frame
   decoder on `4c349545`, repeat the background and color canaries
   below. Both background-position negative percentage comparisons
