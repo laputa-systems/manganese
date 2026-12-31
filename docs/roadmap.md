@@ -299,6 +299,15 @@ This is the single plan for this repository: all current and future work, and th
   especially `individual19-?.log` and `aggregate20b-?.log`.
   MNG-19 and MNG-20 passed independent review.
 
+  **Dedicated worker replacement at `22a9a03b`.** Run
+  [the navigation trial](../oracle/harness/engine-page/worker_navigation.py)
+  with Hydrogen r2, Crabc `91c3caa4` and musl `8f4f45f7`. All
+  three passed three times with a held request across `location.replace`.
+  Verify `~/.local/share/manganese/worker-22a9a03b/SHA256SUMS`.
+  With ordinary history navigation Hydrogen committed the late cookie
+  after load and did not report worker destruction within six seconds
+  in a separate trial. MNG-116 covers replacement only.
+
   **Asset inventory.** The [resource check](../oracle/harness/engine-closure/README.md#embedded-browser-resources)
   found the same 21 byte-exact inputs in both storage candidates. Check
   `~/.local/share/manganese/assets-2737f357` for reports and both rejection
