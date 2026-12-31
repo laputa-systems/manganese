@@ -333,3 +333,28 @@ agent-admit --memory-max 384M --wait 30m -- cpu-slot run --cpus 1 -- \
     sh oracle/harness/engine-js/compare.sh --complete \
     "$out/control.log" "$out/views-a.log" "$out/views-b.log"
 ```
+
+## Sparse arrays and JSON length
+
+The [large-array diagnostic](large-arrays.js) runs under the existing
+ten-second shell deadline in `check.sh --static-page`. Run
+`journey.py --case runtime` with the same page build and check for
+`large arrays checked`. For the independent V8 cases use
+[the pinned grader](https://github.com/laputa-systems/vanadium/blob/1a8b35f9/docs/shell.md#v8-scripts)
+with `climb mjsunit mjsunit/array-concat.js mjsunit/array-join.js mjsunit/es6/proxies-json.js`
+and the page-linked shell environment above. Keep these outcomes separate
+from the language corpus.
+
+The [interpreter overlay](large-arrays.patch) skips absent indices during
+concatenation only for a fresh output array and a source chain where neither
+lookup nor copying can run script. It collects at most 16,384 keys, including
+inherited indices. Reading each distinct key through the receiver preserves
+shadowing. Getters, proxy prototypes and custom result objects take the
+ordinary path. An empty separator can join an array of holes immediately
+after separator conversion if the prototype chain still has no indexed values.
+
+A JSON array of length *n* needs at least *2n + 1* code units. If that
+minimum exceeds the LibJS string limit, serialization throws `RangeError`
+before reading any index. This implementation limit is observable with a
+proxy. The probe checks both the ordinary access order and the early error
+against Hydrogen.

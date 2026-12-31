@@ -1,0 +1,88 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See LICENSE.ladybird.
+
+--- a/Libraries/LibJS/Rust/src/runtime/array_prototype.rs
++++ b/Libraries/LibJS/Rust/src/runtime/array_prototype.rs
+@@ -404,4 +404,16 @@
+                 }
+
++                if matches!(result, ArraySpeciesResult::Fresh(_))
++                    && n + length <= u64::from(u32::MAX)
++                    && let Some(indices) = sparse_concat_indices(obj)
++                {
++                    for k in indices {
++                        let value = obj.get(vm, &property_key(u64::from(k)))?;
++                        new_array.create_data_property_or_throw(vm, &property_key(n + u64::from(k)), value)?;
++                    }
++                    n += length;
++                    return Ok(());
++                }
++
+                 let mut k: u64 = 0;
+                 while k < length {
+@@ -729,4 +741,13 @@
+         let separator = separator.as_ref().map_or(Utf16View::Ascii(b","), Utf16View::of_string);
+
++        if separator.length_in_code_units() == 0
++            && let Some(array) = this_object.downcast::<Array>()
++            && array.indexed_storage_kind() == IndexedStorageKind::Holey
++            && array.indexed_real_size() == 0
++            && array.default_prototype_chain_intact()
++        {
++            return Ok(Value::from_string(vm.empty_string()));
++        }
++
+         if let Some(result) = join_primitive_elements(this_object, length, separator) {
+             return Ok(Value::from_string(PrimitiveString::create(vm, result)));
+@@ -1997,4 +2018,38 @@
+ }
+
++/// Missing indices stay absent only while neither prototype lookup nor copying
++/// an element can run user code. The caller writes to an unexposed fresh Array.
++fn sparse_concat_indices(object: Gc<Object>) -> Option<Vec<u32>> {
++    let source = object.downcast::<Array>()?;
++    let length = source.indexed_array_like_size();
++    if source.indexed_storage_kind() != IndexedStorageKind::Dictionary && source.indexed_packed_element_count() == length {
++        return None;
++    }
++
++    let mut next = Some(object);
++    let mut indices = Vec::new();
++    while let Some(layer) = next {
++        if layer.downcast::<Array>().is_none() && layer != source.realm().object_prototype() {
++            return None;
++        }
++        // Keep the temporary index list within 64 KiB even for a dense prototype.
++        if layer.indexed_real_size() > 16_384 - indices.len() {
++            return None;
++        }
++        for index in layer.indexed_indices() {
++            if index < length {
++                if layer.indexed_get(index)?.value.is_accessor() {
++                    return None;
++                }
++                indices.push(index);
++            }
++        }
++        next = layer.prototype();
++    }
++    indices.sort_unstable();
++    indices.dedup();
++    Some(indices)
++}
++
+ /// Whether concat can copy the elements of `array` directly into its result.
+ fn can_spread_in_concat(vm: &Vm, array: &Array, concat_spreadable_key: &PropertyKey) -> bool {
+--- a/Libraries/LibJS/Rust/src/runtime/json_object.rs
++++ b/Libraries/LibJS/Rust/src/runtime/json_object.rs
+@@ -2031,4 +2031,10 @@
+         };
+
++        // At least one code unit per element, length - 1 commas and two brackets.
++        // V8 rejects an impossible result before invoking any indexed proxy traps.
++        if length > (MAX_STRING_LENGTH as u64 - 1) / 2 {
++            return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
++        }
++
+         state.builder.append_ascii("[");

@@ -494,6 +494,25 @@ This is the single plan for this repository: all current and future work, and th
   Verify `SHA256SUMS` under `~/.local/share/manganese/dom-dca61281`
   for both previews and the before and after rows.
 
+  **Large arrays (MNG-111).** The unmodified diagnostic timed out
+  in both page-linked interpreters on the sanitized font preview.
+  The sparse setup and push completed. Concatenation and empty
+  separator join each reached ten seconds in isolation. The bounded
+  JSON probe failed its access-order check. Hydrogen r2 returned
+  `large arrays checked`.
+
+  Apply the [recovered LibJS changes](../oracle/harness/engine-js/README.md#sparse-arrays-and-json-length)
+  to the `300b306f` inputs. The trial was built on `4c349545` with
+  the same interlaced PNG change. Both shells passed the original
+  script at the unchanged deadline. The three corresponding V8
+  mjsunit cases went from three timeouts to three passes per shell.
+  Separately, all 313 admitted Test262 cases under
+  `built-ins/Array/prototype/concat`, `built-ins/Array/prototype/join`
+  and `built-ins/JSON/stringify` passed. Use Vanadium `1a8b35f9` for
+  these focused runs. Both browsers matched Hydrogen in the runtime
+  journey, passed all 102 journeys and retained 178 protected contracts.
+  Verify `SHA256SUMS` in `~/.local/share/manganese/arrays-300b306f`.
+
   **Interlaced PNG and CSS replay (open).** With the full-frame
   decoder on `4c349545`, repeat the background and color canaries
   below. Both background-position negative percentage comparisons

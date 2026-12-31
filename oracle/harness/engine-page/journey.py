@@ -39,6 +39,7 @@ from resources_linux import prepare_loopback
 
 MARGIN_CASES = Path(__file__).with_name('margin-cases.js')
 VIEW_EXTENTS = Path(__file__).resolve().parents[1] / 'engine-js' / 'view-extents.js'
+LARGE_ARRAYS = VIEW_EXTENTS.with_name('large-arrays.js')
 
 
 class Case(StrEnum):
@@ -2575,6 +2576,10 @@ def runtime(client: capture.Cdp) -> None:
         if extent != 'view extents checked':
             raise ValueError(f'wrong DataView result {extent!r}')
         print(extent, flush=True)
+        arrays = text(client, page, LARGE_ARRAYS.read_text(encoding='utf-8'))
+        if arrays != 'large arrays checked':
+            raise ValueError(f'wrong large array result {arrays!r}')
+        print(arrays, flush=True)
         entropy = text(client, page, """(() => {
             const buffer = new Uint8Array(35).fill(91);
             const middle = buffer.subarray(1, 34);
@@ -5128,7 +5133,7 @@ Ctrl-C stops the run, closes the browser group and exits by SIGINT (130 in a she
 A second Ctrl-C forces exit. Restart from the beginning.
 
 {capture.FOOTER}""")
-    modules = (Path(__file__), Path(todos.__file__), Path(loupe.__file__), Path(socket_fixture.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, MARGIN_CASES,
+    modules = (Path(__file__), Path(todos.__file__), Path(loupe.__file__), Path(socket_fixture.__file__), Path(__file__).with_name('order.html'), VIEW_EXTENTS, LARGE_ARRAYS, MARGIN_CASES,
                Path(renderer_pool.__file__), Path(local.__file__), local.HERE / 'local.json', Path(capture.__file__),
                local.HERE / 'resources_linux.py', capture.ROOT / 'oracle/launch/cdp.py',
                local.HERE.parent / 'session-storage/restore.py')
