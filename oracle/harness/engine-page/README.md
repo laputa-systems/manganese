@@ -2410,7 +2410,8 @@ selection and the script receives no Wayland object.
 copy is in `~/.local/share/manganese/signed-out/hn-8863`. The script
 pins each response by digest, including the query-bearing script and
 stylesheet. A new live page may differ. Keep the original HTML and
-resource URLs intact. No extension or live account is involved.
+resource URLs intact. Fail if any recorded path goes unrequested or an
+unexpected path appears. No extension or live account is involved.
 
 Use the short Chromium profile path from
 [the worker control](#worker-requests-and-service-registrations) for
@@ -2424,6 +2425,20 @@ agent-admit --memory-max 1450M --wait 10m -- cpu-slot run --cpus 1 -- \
 cpu-slot run --cpus 2 --timeout 750s -- agent-admit --memory-max 384M \
     --pids-max 128 --wait 10m -- unshare -Urn python3 -B "$replay" "$recording" --browser "$BROWSER"
 ```
+
+Append `--tinyland "$tools"` to the native command with the desktop
+tools and `TINYLAND_XKB_ROOT` used by the journey suite. Tinyland sends
+both clicks. Compare rows 100 through 583 of its 800×600 RGBA output
+with the reviewed comment pixels. The expanded frame shows replies
+from dhouston and BrandonM. Collapsing moves brett immediately below
+the first comment. Reopening must restore the original pixels. Inspect
+both states again before changing either digest. These checks exclude
+the header, where the native logo is blank. Native CDP screenshot
+capture rejected this page during development.
+
+At O1, repeat the two clicks with the owner signed in on the live
+thread, check that the replies return and that the next thread and
+signed-in identity persist. The recording cannot establish that result.
 
 Require the login link and all 71 comment rows. Click the first
 thread toggle twice. Both replies must disappear and return while

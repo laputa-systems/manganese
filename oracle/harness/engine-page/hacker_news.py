@@ -6,8 +6,12 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 
-from journey import application, capture, click, connected, prepare_loopback, renderer_pool, text
+from journey import (
+    application, capture, click, connected, desktop_session, peer_click, prepare_loopback,
+    renderer_pool, text,
+)
 from right_click import wait_for
 
 
@@ -27,21 +31,51 @@ STATE = """(() => {
 })()"""
 
 
-def exercise(client: capture.Cdp, assets: dict[str, tuple[str, bytes]]) -> None:
-    with application('', assets=assets) as (menu, *_), capture.visit(client, menu.removesuffix('/menu') + ITEM) as page:
+EXPANDED = 'eff9436730f1ab5967d1405bddf22e50eaadc3cb9fbbc4cf2886f0fbece50cf0'
+COLLAPSED = '2abdf67a7203ad16de991aba0af5b860db3698820a3914d9a1fd9fe170d0beb6'
+
+
+def wait_for_frame(output: Path, expected: str) -> None:
+    deadline = time.monotonic() + 4
+    while True:
+        pixels = (output / 'frame.rgba').read_bytes()
+        stride = 800 * 4
+        observed = sha256(pixels[100 * stride:584 * stride]).hexdigest()
+        if len(pixels) == 600 * stride and observed == expected:
+            print('Tinyland comments', observed, flush=True)
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError(f'Tinyland comments {observed} in {len(pixels)} bytes, expected {expected}')
+        time.sleep(.025)
+
+
+def exercise(client: capture.Cdp, assets: dict[str, tuple[str, bytes]], desktop: tuple[Path, Path] | None = None) -> None:
+    with application('', assets=assets) as (menu, requests, *_), capture.visit(client, menu.removesuffix('/menu') + ITEM) as page:
         wait_for(client, page, "document.querySelector('a[href^=\"login?\"]').textContent", 'login')
         wait_for(client, page, "String(document.querySelectorAll('tr.comtr').length)", '71')
         expanded = '[–],true,true,true'
         wait_for(client, page, STATE, expanded)
-        for expected in ('[3 more],false,false,true', expanded):
+        print('signed out, 71 comments', expanded, flush=True)
+        if desktop:
+            wait_for_frame(desktop[1], EXPANDED)
+        for expected, frame in (('[3 more],false,false,true', COLLAPSED), (expanded, EXPANDED)):
             point = text(client, page, """(() => {
                 const r = document.querySelector('a.togg').getBoundingClientRect();
                 return [r.left + r.width / 2, r.top + r.height / 2].join(',');
             })()""")
             x, y = point.split(',')
-            click(client, page, float(x), float(y))
+            if desktop:
+                peer_click(desktop[0], round(float(x)), round(float(y)))
+            else:
+                click(client, page, float(x), float(y))
             wait_for(client, page, STATE, expected)
+            if desktop:
+                wait_for_frame(desktop[1], frame)
             print(expected, flush=True)
+    paths = {requests.get_nowait()[0] for _ in range(requests.qsize())}
+    if paths != RECORDING.keys():
+        raise ValueError(f'missing {RECORDING.keys() - paths}, unexpected {paths - RECORDING.keys()}')
+    print('all six recorded paths served', flush=True)
 
 
 def recording(directory: Path) -> dict[str, tuple[str, bytes]]:
@@ -70,10 +104,13 @@ Discard partial results and restart from the beginning.
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--browser', type=Path, help='Manganese with delegated renderer limits')
     target.add_argument('--hydrogen', type=Path, help='frozen Hydrogen r2 launcher with shared limits')
+    parser.add_argument('--tinyland', type=Path, help='run the native desktop with compositor input and frame checks')
     if not sys.argv[1:]:
         parser.print_help()
         return
     args = parser.parse_args()
+    if args.hydrogen and args.tinyland:
+        parser.error('--tinyland requires --browser')
     if not os.getenv('TMPDIR') or not os.getenv('CPU_SLOT_COUNT'):
         parser.error('run under cpu-slot with TMPDIR set to checkout scratch')
     assets = recording(args.recording)
@@ -82,6 +119,9 @@ Discard partial results and restart from the beginning.
         print('Hydrogen r2', capture.verify_browser(args.hydrogen), flush=True)
         with tempfile.TemporaryDirectory() as profile:
             capture.replay(args.hydrogen, Path(profile), '', ['thread'], lambda client, _: exercise(client, assets))
+    elif args.tinyland:
+        with renderer_pool.delegated(), desktop_session(args.browser.resolve(strict=True), args.tinyland.resolve(strict=True)) as (client, runtime, output):
+            exercise(client, assets, (runtime, output))
     else:
         with renderer_pool.delegated(), connected(args.browser.resolve(strict=True)) as client:
             exercise(client, assets)
