@@ -215,6 +215,8 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
         2 => Destination::Image,
         #[cfg(feature = "embedded")]
         3 => Destination::ChildDocument,
+        #[cfg(feature = "embedded")]
+        4 => Destination::Font,
         _ => return None,
     };
     CURRENT.with(|slot| {
@@ -230,7 +232,7 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
         #[cfg(feature = "embedded")]
         let reference = match destination {
             // Fetched carries a path only. The request serial identifies the complete reference.
-            Destination::ChildDocument | Destination::Style | Destination::ClassicScript =>
+            Destination::ChildDocument | Destination::Style | Destination::ClassicScript | Destination::Font =>
                 reference.split_once('?').map_or(reference, |(path, _)| path),
             Destination::Image => reference,
         };

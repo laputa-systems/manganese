@@ -494,6 +494,50 @@ This is the single plan for this repository: all current and future work, and th
   Verify `SHA256SUMS` under `~/.local/share/manganese/dom-dca61281`
   for both previews and the before and after rows.
 
+  **Same-origin TrueType preview (MNG-100, MNG-101 and MNG-105).**
+  Build the private browser using `replay.sh --static-crabc-browser`
+  with Vanadium `543f7c8d`. The preview used `e526b59f` with the layout
+  clamp and font changes. The first attempt fetched all 21,768 bytes
+  of Ahem but LibCore requested a memory file without the required
+  non-executable seal. The page now retains the bytes locally. The
+  [font comparison](../oracle/harness/engine-page/README.md#same-origin-truetype-fonts)
+  went from 37 px and a failed face to 128 px and a loaded face,
+  matching Hydrogen and Ladybird with and without a query string.
+
+  Against the CSS baselines below, all 43 incomplete documents in
+  these three areas rendered. Seven now match. The rest still
+  differ, including two SVG text cases. Neither runtime lost a pass.
+  Both profiles on each reached 221/229 for color, 45/50 for display
+  and 43/97 for position. Both browsers passed 16 reduced DOM checks,
+  102 journeys and 178 protected contracts. Verify `SHA256SUMS` under
+  `font-first` and `font-memory` in `~/.local/share/manganese/dom-559f805f`.
+  These numbers precede the separate OpenType sanitizer check.
+
+  **CSS baselines (open).** Run the same canary command as the web
+  engine baselines below on the `3c7d83cd` integrated preview. Prefix
+  each area with `css/css-`. All 2,358 rows matched between musl and
+  Crabc across both profiles. Verify the individual rows and
+  `SHA256SUMS` in `css`, `css-backgrounds` and `css-layout` under
+  `~/.local/share/manganese/dom-559f805f`. Counts are per profile.
+  Incomplete documents include observations and earn no credit.
+
+  | Ticket | Area | Documents | Required passes | Observations | Incomplete |
+  | --- | --- | ---: | ---: | ---: | ---: |
+  | MNG-97 | backgrounds | 373 | 110/361 | 12 | 19 |
+  | MNG-99 | cascade | 15 | 14/15 | 0 | 0 |
+  | MNG-100 | color | 241 | 220/229 | 12 | 1 |
+  | MNG-101 | display | 52 | 43/50 | 2 | 4 |
+  | MNG-104 | multicol | 115 | 63/111 | 4 | 12 |
+  | MNG-105 | position | 98 | 39/97 | 1 | 38 |
+  | MNG-106 | sizing | 182 | 157/178 | 4 | 12 |
+  | MNG-107 | tables | 103 | 72/96 | 7 | 10 |
+
+  The only cascade miss uses `:visited`. The pinned engine returns
+  false for that selector. Preserve this privacy behavior. Four color
+  documents with tagged or untagged images were unsupported. All four
+  incomplete display documents reported a failed Ahem face. The
+  backgrounds run also had 220 unsupported documents.
+
   **Web engine baselines (open).** On both `887b3cde` browsers run
   `sample.py --canary --area AREA --limits delegated --browser PATH --engine VANADIUM`
   with one CPU, 384 MiB and 128 PIDs in a private loopback namespace.

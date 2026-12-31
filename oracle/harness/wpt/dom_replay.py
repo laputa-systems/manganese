@@ -1,5 +1,6 @@
 """Run reduced DOM comparisons on the frozen reference and the candidate browsers."""
 import argparse
+from collections.abc import Callable
 import hashlib
 import json
 import os
@@ -21,11 +22,13 @@ class Case(NamedTuple):
     markup: str = ''
 
 
-def compare(browser: Path | None, source: Path | None, cases: list[Case]) -> None:
+def compare(browser: Path | None, source: Path | None, cases: list[Case], prepare: Callable[[Path], None] | None) -> None:
     local.prepare_loopback()
     with local.workspace() as root:
         pages = root / 'pages'
         pages.mkdir()
+        if prepare:
+            prepare(pages)
         expected, required = local.write_pages(pages, [
             dict(name=case.name, markup=case.markup, read=case.read, expected=case.expected, required=True)
             for case in cases
@@ -48,7 +51,7 @@ def compare(browser: Path | None, source: Path | None, cases: list[Case]) -> Non
             print(json.dumps(dict(case=name, expected=expected[name], hydrogen=reference[name], ladybird=direct[name])))
 
 
-def main(description: str, cases: list[Case]) -> None:
+def main(description: str, cases: list[Case], prepare: Callable[[Path], None] | None) -> None:
     parser = capture.Parser(description=description, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
                             epilog=f"""On Threadripper, set TMPDIR to checkout scratch. Use a private loopback namespace.
 Run under agent-admit and cpu-slot. Use 3 GiB for the references:
@@ -73,11 +76,11 @@ A second Ctrl-C forces exit. Rerun with fresh profiles.
     args = parser.parse_args()
     if not os.getenv('TMPDIR') or not os.getenv('CPU_SLOT_COUNT'):
         parser.error('set TMPDIR to checkout scratch and run under cpu-slot')
-    compare(args.browser and args.browser.resolve(strict=True), args.ladybird and args.ladybird.resolve(strict=True), cases)
+    compare(args.browser and args.browser.resolve(strict=True), args.ladybird and args.ladybird.resolve(strict=True), cases, prepare)
 
 
-def run(description: str, cases: list[Case]) -> None:
+def run(description: str, cases: list[Case], *, prepare: Callable[[Path], None] | None = None) -> None:
     try:
-        capture.run_interruptible(lambda: main(description, cases), force_on_second=True)
+        capture.run_interruptible(lambda: main(description, cases, prepare), force_on_second=True)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(f'{Path(sys.argv[0]).name}: {error}')

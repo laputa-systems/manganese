@@ -46,6 +46,7 @@ for test in navigation smoke requests scroll pixels; do
         check navigation --frame
         check navigation --child-form
         check navigation --missing-image
+        check navigation --font
         check navigation --scripts
         check navigation --tree-wide
         code=0

@@ -1339,6 +1339,36 @@ native JPEG archive and writer. The previous archive contributed
 two with 23,597 bytes of text. These counts exclude common dependencies.
 
 
+### Same-origin TrueType fonts
+
+During document commit the static browser accepts an HTTP(S) font
+through [Vanadium's font callback](https://github.com/laputa-systems/vanadium/blob/543f7c8d759f1ccbd92daeb0cc401a728d694284/tools/libweb-probe/requests.md#truetype-fonts).
+The callback uses kind 4, page protocol destination 5 and network
+request code 11. DevTools reports `Font`. The path and query go to the
+browser under the current document's authority. The reply carries
+only the path and the matching serial. A different origin never
+reaches the font callback.
+
+The [browser overlay](css-css-display.patch) requires status 200,
+`font/ttf` and the TrueType signature. Encoded and delivered bytes
+are each bounded at 4 MiB. The font decoder checks the actual data.
+Redirects, attachments and other font formats are unsupported.
+The browser does not grant new access to workers or extension assets.
+
+The renderer requires non-executable memory files. LibCore's default
+anonymous file for web fonts lacks that seal. The static build
+[retains a private copy](embedded-fonts.patch) of the TrueType bytes
+in the typeface backing instead. Skia keeps a reference when glyphs
+outlive the face. The IPC encoder refuses this local backing.
+
+Set `AHEM_TTF` to `$VANADIUM/.work/src/wpt/fonts/Ahem.ttf` and run
+[css-css-display.py](../wpt/css-css-display.py) with the same
+`--ladybird` and `--browser` controls as the DOM probes. The harness
+checks the font digest. Four lowercase i glyphs at 32 px must span
+128 px, with the face reporting `loaded`, both with and without a
+query string. Then run the complete `css/css-display` canary.
+The screenshot check still rejects a failed font.
+
 ### Child navigation and CSS images
 
 The static facade creates LibWeb's resource loader before style

@@ -1,0 +1,198 @@
+diff --git orig/crates/devtools-endpoint/src/fetch_interception.rs new/crates/devtools-endpoint/src/fetch_interception.rs
+index a3b70f04..916520ba 100644
+--- orig/crates/devtools-endpoint/src/fetch_interception.rs
++++ new/crates/devtools-endpoint/src/fetch_interception.rs
+@@ -110,16 +110,16 @@ pub enum DocumentDecision {
+
+ /// Resource types that the browser can pause at the request stage.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum FetchResource { Document, Stylesheet, Script, Image, Xhr }
++pub enum FetchResource { Document, Stylesheet, Script, Image, Font, Xhr }
+
+ impl FetchResource {
+-    pub(crate) const SUPPORTED: [Self; 5] = [Self::Document, Self::Stylesheet, Self::Script, Self::Image, Self::Xhr];
++    pub(crate) const SUPPORTED: [Self; 6] = [Self::Document, Self::Stylesheet, Self::Script, Self::Image, Self::Font, Self::Xhr];
+
+     /// Name shared by the Network and Fetch domains.
+     pub const fn protocol_name(self) -> &'static str {
+         match self {
+             Self::Document => "Document", Self::Stylesheet => "Stylesheet", Self::Script => "Script",
+-            Self::Image => "Image", Self::Xhr => "XHR",
++            Self::Image => "Image", Self::Font => "Font", Self::Xhr => "XHR",
+         }
+     }
+ }
+diff --git orig/crates/manganese/src/network/h2.rs new/crates/manganese/src/network/h2.rs
+index ad7ef1a2..f38ec957 100644
+--- orig/crates/manganese/src/network/h2.rs
++++ new/crates/manganese/src/network/h2.rs
+@@ -17,7 +17,7 @@ fn request(info: &RequestInfo, kind: Kind) -> io::Result<(http::Request<()>, Req
+         builder = builder.header(name.as_slice(), value.as_slice());
+     }
+     let (urgency, priority) = match kind {
+-        Kind::Document | Kind::ChildDocument | Kind::Style => ("u=0, i", RequestPriority::Highest),
++        Kind::Document | Kind::ChildDocument | Kind::Style | Kind::Font => ("u=0, i", RequestPriority::Highest),
+         Kind::Script | Kind::Image | Kind::Xhr => ("u=1, i", RequestPriority::Medium),
+     };
+     let request = builder.header("priority", urgency).body(())
+diff --git orig/crates/manganese/src/network/navigation.rs new/crates/manganese/src/network/navigation.rs
+index 7b2fed8f..ce630146 100644
+--- orig/crates/manganese/src/network/navigation.rs
++++ new/crates/manganese/src/network/navigation.rs
+@@ -223,6 +223,7 @@ impl<'a> Navigation<'a> {
+             Kind::Script => FetchResource::Script,
+             Kind::Style => FetchResource::Stylesheet,
+             Kind::Image => FetchResource::Image,
++            Kind::Font => FetchResource::Font,
+         }
+     }
+
+diff --git orig/crates/manganese/src/network/transport.rs new/crates/manganese/src/network/transport.rs
+index 14f361a5..207a8235 100644
+--- orig/crates/manganese/src/network/transport.rs
++++ new/crates/manganese/src/network/transport.rs
+@@ -73,16 +73,18 @@ pub(super) fn headers(kind: Kind, url: &RequestUrl, agent: &super::AgentHeaders,
+     add("User-Agent", agent.agent());
+     add("Accept", match kind {
+         Kind::Document | Kind::ChildDocument => "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+-        Kind::Script | Kind::Xhr => "*/*",
++        Kind::Script | Kind::Font | Kind::Xhr => "*/*",
+         Kind::Style => "text/css,*/*;q=0.1",
+         Kind::Image => "image/png, image/jpeg, image/webp, image/gif, image/bmp, image/x-icon, image/jxl, image/svg+xml",
+     });
++    if kind == Kind::Font { add("Origin", &request_origin(url)); }
+     if trustworthy {
+         let (mode, destination) = match kind {
+             Kind::Document => ("navigate", "document"),
+             Kind::Xhr => ("cors", "empty"),
+             Kind::Style => ("no-cors", "style"),
+             Kind::Image => ("no-cors", "image"),
++            Kind::Font => ("cors", "font"),
+             Kind::ChildDocument => ("navigate", "iframe"),
+             Kind::Script => ("no-cors", "script"),
+         };
+diff --git orig/crates/manganese/src/network/wire.rs new/crates/manganese/src/network/wire.rs
+index 6edbe208..6bc2bb65 100644
+--- orig/crates/manganese/src/network/wire.rs
++++ new/crates/manganese/src/network/wire.rs
+@@ -131,6 +131,7 @@ pub(super) fn start(socket: &impl AsFd, turn: Turn, request: &Request) -> io::Re
+     }
+     let code = match request.kind {
+         Kind::Document => 1, Kind::Script => 2, Kind::Style => 3, Kind::Xhr => 4, Kind::Image => 6, Kind::ChildDocument => 7,
++        Kind::Font => 11,
+     };
+     send(socket, turn, REQUEST_TAG | code, &data)
+ }
+@@ -170,6 +171,7 @@ fn parse_request(code: u8, data: &[u8]) -> io::Result<Request> {
+         4 => Kind::Xhr,
+         6 => Kind::Image,
+         7 => Kind::ChildDocument,
++        11 => Kind::Font,
+         _ => return Err(invalid()),
+     };
+     let (load, mut fields) = data.split_first().ok_or_else(invalid)?;
+@@ -637,6 +639,25 @@ mod tests {
+         reply_limits(Kind::ChildDocument, b"text/html", web_protocol::MAX_HTML);
+     }
+
++    #[test]
++    fn font_reply_checks_status_type_signature_and_both_sizes() {
++        use super::super::delivery;
++        reply_limits(Kind::Font, b"font/ttf", 4 << 20);
++        let prefix = &[0, 1, 0, 0, 255];
++        for (status, mime, bytes, accepted) in [
++            ("200 OK", "font/ttf", prefix.as_slice(), true),
++            ("200 OK", "image/png", prefix, false),
++            ("200 OK", "font/ttf", b"wOFF", false),
++            ("206 Partial Content", "font/ttf", prefix, false),
++            ("302 Found", "font/ttf", prefix, false),
++            ("404 Not Found", "font/ttf", prefix, false),
++        ] {
++            let response = format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\n\r\n");
++            let head = HttpResponseHeaders::try_to_create(response.as_bytes()).unwrap();
++            assert_eq!(delivery(&head, Kind::Font, bytes).is_ok(), accepted, "{response}");
++        }
++    }
++
+     #[test]
+     fn image_reply_bounds_encoded_and_delivered_bytes_independently() {
+         reply_limits(Kind::Image, b"image/png", 4 << 20);
+@@ -679,7 +700,7 @@ mod tests {
+             let response = format!("HTTP/1.1 200 OK\r\n{line}\r\n\r\n");
+             let head = HttpResponseHeaders::try_to_create(response.as_bytes()).unwrap();
+             assert_eq!(super::super::request_format(&head, Kind::Xhr), Some(expected), "{line}");
+-            for kind in [Kind::Document, Kind::ChildDocument, Kind::Style, Kind::Script, Kind::Image] {
++            for kind in [Kind::Document, Kind::ChildDocument, Kind::Style, Kind::Script, Kind::Image, Kind::Font] {
+                 assert_eq!(super::super::request_format(&head, kind), None);
+             }
+         }
+diff --git orig/crates/manganese/src/network.rs new/crates/manganese/src/network.rs
+index ba8a1f9b..b4443294 100644
+--- orig/crates/manganese/src/network.rs
++++ new/crates/manganese/src/network.rs
+@@ -30,7 +30,7 @@ pub use session::{Document, Session};
+ pub use transport::run;
+
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+-enum Kind { Document, ChildDocument, Script, Style, Image, Xhr }
++enum Kind { Document, ChildDocument, Script, Style, Image, Font, Xhr }
+
+ pub(crate) enum ResourceMethod {
+     Get(web_protocol::RequestKind),
+@@ -54,7 +54,7 @@ impl Kind {
+         match self {
+             Self::Document | Self::ChildDocument => MAX_HTML,
+             Self::Script | Self::Style | Self::Xhr => MAX_RESOURCE,
+-            Self::Image => 4 << 20,
++            Self::Image | Self::Font => 4 << 20,
+         }
+     }
+ }
+@@ -317,6 +317,9 @@ fn delivery(head: &HttpResponseHeaders, kind: Kind, body: &[u8]) -> io::Result<O
+         || head.has_header(b"X-Frame-Options") || head.has_header(b"Refresh")) {
+         return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported frame response"));
+     }
++    if kind == Kind::Font && head.response_code() != 200 {
++        return Err(io::Error::other("Unsupported font response"));
++    }
+     if http1::redirect::is_redirect_status(head.response_code()) { return Ok(None); }
+     if kind == Kind::Xhr && matches!(head.response_code(), 204 | 205) { return Ok(None); }
+     if matches!(head.response_code(), 204 | 205 | 206 | 300..=399)
+@@ -334,6 +337,7 @@ fn delivery(head: &HttpResponseHeaders, kind: Kind, body: &[u8]) -> io::Result<O
+         Kind::Document | Kind::ChildDocument => mime.eq_ignore_ascii_case(b"text/html"),
+         Kind::Style => mime.eq_ignore_ascii_case(b"text/css"),
+         Kind::Image => ImageFormat::accepts(mime, body),
++        Kind::Font => mime.eq_ignore_ascii_case(b"font/ttf") && body.starts_with(&[0, 1, 0, 0]),
+         Kind::Script => mime.eq_ignore_ascii_case(b"text/javascript") || mime.eq_ignore_ascii_case(b"application/javascript"),
+     };
+     if kind == Kind::Script && !valid {
+@@ -414,7 +418,7 @@ async fn redirects(
+             } else {
+                 request_format(&response.head, navigation.kind())
+             };
+-            if attachment.is_none() && navigation.kind() != Kind::Image && request_format != Some(web_protocol::ResponseFormat::Wasm) {
++            if attachment.is_none() && !matches!(navigation.kind(), Kind::Image | Kind::Font) && request_format != Some(web_protocol::ResponseFormat::Wasm) {
+                 str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
+             }
+             navigation.attachment = attachment;
+@@ -533,6 +537,7 @@ pub(crate) fn resource(
+         web_protocol::Destination::ClassicScript => Kind::Script,
+         web_protocol::Destination::Style => Kind::Style,
+         web_protocol::Destination::Image => Kind::Image,
++        web_protocol::Destination::Font => Kind::Font,
+         web_protocol::Destination::ChildDocument => Kind::ChildDocument,
+     };
+     let url = base.url.join(reference).map_err(|_| io::ErrorKind::InvalidInput)?;
+diff --git orig/crates/manganese/src/resources.rs new/crates/manganese/src/resources.rs
+index a2f9c856..48198653 100644
+--- orig/crates/manganese/src/resources.rs
++++ new/crates/manganese/src/resources.rs
+@@ -30,7 +30,7 @@ pub fn load(reference: &str, destination: Destination) -> Result<Vec<u8>, FetchF
+     let mime = data.mime_type();
+     let allowed = match destination {
+         Destination::Style => mime.matches("text", "css"),
+-        Destination::Image | Destination::ChildDocument => false,
++        Destination::Image | Destination::Font | Destination::ChildDocument => false,
+         Destination::ClassicScript => mime.matches("text", "javascript") || mime.matches("application", "javascript"),
+     };
+     if !allowed { return Err(FetchFailure::Unsupported); }
