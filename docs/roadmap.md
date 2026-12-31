@@ -308,6 +308,14 @@ This is the single plan for this repository: all current and future work, and th
   after load and did not report worker destruction within six seconds
   in a separate trial. MNG-116 covers replacement only.
 
+  **Signed-out desktop.** [Hacker News item 8863](../oracle/harness/engine-page/README.md#browsing-a-signed-out-hacker-news-thread)
+  passed on Hydrogen and both native runtimes at `6640163c`. All six
+  recorded paths loaded. Tinyland clicks hid both replies, brought the
+  sibling into view and restored the original comment pixels on reopening.
+  A deliberately missing request failed the replay. The logo remains
+  blank and native screenshot capture rejected the page. Repeat the
+  interaction signed in with the owner at O1.
+
   **Storage isolation.** [Reopen the same profile](../oracle/harness/engine-page/storage_reopen.py)
   three times with fixed origins and extension identities. Verify shared
   same-origin data, independent origins and extension areas, then reject
