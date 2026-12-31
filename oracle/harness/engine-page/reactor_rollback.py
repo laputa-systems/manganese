@@ -79,8 +79,10 @@ def exercise(binary: Path, home: Path, url: str) -> None:
     def call(verb: str, *flags: str, mismatch: bool = False) -> dict[str, object]:
         result = subprocess.run([binary, verb, *flags, '--json'], capture_output=True, timeout=180)
         if mismatch:
-            if result.returncode != 1 or b'different format' not in result.stdout + result.stderr:
-                raise ValueError(f'expected profile format refusal, got exit {result.returncode}, {result.stdout[:250]!r}')
+            reply = json.loads(result.stdout)
+            error = reply.get('error') if isinstance(reply, dict) else None
+            if result.returncode != 1 or not isinstance(error, dict) or error.get('code') != 'START_FAILED':
+                raise ValueError(f'expected START_FAILED, got exit {result.returncode}, {result.stdout[:250]!r}')
             return {}
         if result.returncode:
             raise RuntimeError(f'bctl {verb} failed: {result.stderr[:250]!r} {result.stdout[:250]!r}')
@@ -96,7 +98,7 @@ def exercise(binary: Path, home: Path, url: str) -> None:
         return rows
 
     def boot(image: Image, profile: Image) -> None:
-        name = 'seed' if expected[profile] == 'empty' else 'rollback'
+        name = 'seed' if profile not in seeded else 'rollback'
         flags = ['--image', image.value, '--adblock', 'off'] if image is Image.NATIVE else []
         mismatch = image is not profile
         try:
@@ -119,15 +121,18 @@ def exercise(binary: Path, home: Path, url: str) -> None:
                     raise ValueError('unexpected bctl CDP hostname')
                 (home / 'hosts').write_text(f'127.0.0.1 localhost {host}\n', encoding='ascii')
                 with closing(journey.capture.Cdp.connect(endpoint)) as client, journey.capture.visit(client, url) as page:
-                    read = "localStorage.getItem('browser') || 'empty'"
+                    read = "(localStorage.getItem('browser') || 'empty') + '|' + document.cookie"
                     actual = journey.text(client, page, read)
-                    if actual != expected[image]:
-                        raise ValueError(f'{image} expected {expected[image]}, found {actual!r}')
-                    if actual == 'empty':
-                        script = f"localStorage.setItem('browser', '{image}'); " + read
-                        if journey.text(client, page, script) != image:
+                    marker = f'{image}|backend={image}'
+                    expected_marker = 'empty|' if image not in seeded else marker
+                    if actual != expected_marker:
+                        raise ValueError(f'{image} expected {expected_marker}, found {actual!r}')
+                    if actual == 'empty|':
+                        script = (f"localStorage.setItem('browser', '{image}'); "
+                                  f"document.cookie = 'backend={image}; Max-Age=86400; SameSite=Lax; Path=/'; " + read)
+                        if journey.text(client, page, script) != marker:
                             raise ValueError(f'{image} did not save the marker')
-                        expected[image] = image.value
+                        seeded.add(image)
                     print(image, 'read', actual, flush=True)
             finally:
                 call('cdp-revoke', name, '--url', endpoint)
@@ -138,7 +143,7 @@ def exercise(binary: Path, home: Path, url: str) -> None:
             if sessions(call('status')):
                 raise ValueError('session retained after removal')
 
-    expected = dict.fromkeys(Image, 'empty')
+    seeded: set[Image] = set()
     previous: dict[Image, str] = {}
     for image, profile in [
         (Image.CONTROL, Image.CONTROL), (Image.NATIVE, Image.NATIVE),
@@ -148,7 +153,7 @@ def exercise(binary: Path, home: Path, url: str) -> None:
         boot(image, profile)
         for owner in Image:
             disk = owner.disk(home)
-            if expected[owner] == 'empty':
+            if owner not in seeded:
                 if disk.exists():
                     raise ValueError(f'{owner} disk created before first boot')
                 continue
