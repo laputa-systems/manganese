@@ -444,6 +444,23 @@ This is the single plan for this repository: all current and future work, and th
   This covers a local Tinyland seat and a top-level file input.
   Multiple files, directories and a new installed image remain open.
 
+  **Web engine baselines (open).** On both `887b3cde` browsers run
+  `sample.py --canary --area AREA --limits delegated --browser PATH --engine VANADIUM`
+  with one CPU, 384 MiB and 128 PIDs in a private loopback namespace.
+  Each count below applies to each of two fresh profiles. Compare
+  `base<ID>-*.rows` and verify `SHA256SUMS` under
+  `~/.local/share/manganese/dom-887b3cde/canaries`. Of 550 document
+  rows, 548 matched between runtimes. Only the table limit failure
+  differed. No missed or incomplete document earns credit.
+
+  | Ticket | Area | Documents | Required passes | Observations | Remaining failures |
+  | --- | --- | ---: | ---: | ---: | --- |
+  | MNG-82 | html/semantics/tabular-data | 32 | 157/163 | 0 | `span-limits.html` timed out on musl and disconnected on Crabc. The Crabc run recorded two memory group kills. |
+  | MNG-87 | dom/events | 85 | 642/690 | 0 | Three unsupported documents, nested form activation, mouse offsets and two scroll cases |
+  | MNG-89 | dom/ranges | 60 | 44,492/44,651 | 0 | All misses in tentative OpaqueRange documents |
+  | MNG-91 | domparsing | 64 | 1,767/1,845 | 1,298 | Two unsupported URL documents and one failure each for XML parser errors and serialization |
+  | MNG-94 | resize-observer | 34 | 59/75 | 5 | Incomplete `change-layout-in-error.html`, two event loop, one scrollbar and twelve SVG failures |
+
   **DOM nodes integration (MNG-79, open).** Rebuild `887b3cde` with
   Vanadium `00127c5c` using `replay.sh --static-crabc-browser`. For each
   executable run `oracle/harness/wpt/dom-nodes.py --browser PATH` and
