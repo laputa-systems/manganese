@@ -17,11 +17,12 @@ case "$#:${1-}" in
     *) usage >&2; exit 2 ;;
 esac
 test "$(hostname)" = threadripper || { echo 'expected Threadripper' >&2; exit 1; }
-stage=$(mktemp -d "${TMPDIR:?use checkout scratch}/native.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-python3 -B "$(dirname "$0")/link_trace.py" --verify "$1/inputs" --sections \
+here=$(dirname "$0")
+# shellcheck source=oracle/harness/wpt/linux/jobs.sh
+. "$here/../wpt/linux/jobs.sh"
+wpt_stage=$(mktemp -d "${TMPDIR:?use checkout scratch}/native.XXXXXXXX")
+stage=$wpt_stage
+run_job python3 -B "$here/link_trace.py" --verify "$1/inputs" --sections \
     "$1/manganese-crabc" "$1/browser.trace" >"$stage/report"
 # The dollar references belong to jaq.
 # shellcheck disable=SC2016
