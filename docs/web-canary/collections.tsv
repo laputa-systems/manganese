@@ -1,0 +1,12 @@
+profile	area	path	outcome	score	details	sha256
+both	dom/collections	dom/collections/HTMLCollection-as-prototype.html	complete	2/2	{"PASS": 2}	122f8a2a2cf7c391c2c4cde4ae7a53e2ef4feae337c8dd4774d30ea9693a9a6c
+both	dom/collections	dom/collections/HTMLCollection-delete.html	complete	4/4	{"PASS": 4}	79237c09117e5a1709c3a47cfa28f560c61ddf96acd2257070c537138a74cf03
+both	dom/collections	dom/collections/HTMLCollection-detached-root-gc.html	complete	5/5	{"PASS": 5}	22bc75760268d12a627a110bdf2b1e6eaa74e666049075e2df246a3d6deb85ab
+both	dom/collections	dom/collections/HTMLCollection-empty-name.html	complete	7/7	{"PASS": 7}	a16f197cd27651e603402e5bcfe05c431ade3d08f38875822e89e21804750410
+both	dom/collections	dom/collections/HTMLCollection-iterator.html	complete	6/6	{"PASS": 6}	123020fd3941c5288faf32effec182c0c932d2557ab82bd138fb886859234f26
+both	dom/collections	dom/collections/HTMLCollection-live-item-removal.html	complete	2/2	{"PASS": 2}	cec2c4e82a3365865f61a4f5b18493f0344a4b517a1c28d85ab8fbdb5bc3f0cb
+both	dom/collections	dom/collections/HTMLCollection-own-props.html	complete	8/8	{"PASS": 8}	f0261b5a7b99541fb53286736e7b3eef2287a9c5708afd2ce563ba70a23f8113
+both	dom/collections	dom/collections/HTMLCollection-supported-property-indices.html	complete	7/7	{"PASS": 7}	30b39e53b72539e6bdca1330039d26233384af1b25e7a7d9bf1e10979f547e63
+both	dom/collections	dom/collections/HTMLCollection-supported-property-names.html	complete	6/6	{"PASS": 6}	af390a1e6c9ffaa79b1679d4953ab3d4d7af77d37de8a52d637089606c637a75
+both	dom/collections	dom/collections/domstringmap-supported-property-names.html	complete	5/5	{"PASS": 5}	e4885a3b29adaa1cbab9de9884b575b305765ec1b280490fa33ba80039d6721e
+both	dom/collections	dom/collections/namednodemap-supported-property-names.html	complete	3/3	{"PASS": 3}	49acc13eacc7d7eac093ecc036d7a0a0dac090c2e9258218f41762129bcf34b8
