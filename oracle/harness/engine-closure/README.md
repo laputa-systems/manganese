@@ -356,6 +356,54 @@ sandbox qualification, real media support or the page protocol. Other
 pages, fonts, optional drivers and dynamic loading paths may require
 omitted files. The [embedded worker](../engine-page/README.md) runs a different workload.
 
+## ICU4X and Ladybird text mapping
+
+Use [node-build's standalone producer](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/docs/ICU4X.md)
+without building Node. On Threadripper start in Manganese with the repository
+Rust toolchain on PATH. The fetch verifies the locked Unicode, CLDR and crate
+inputs. The producer then builds offline.
+
+```sh
+set -eu
+n=$(cd ../node-build && pwd)
+target=x86_64-unknown-linux-musl
+(
+    cd "$n"
+    test "$(git rev-parse HEAD)" = e4ffde3047a8540d67a456f207b3c7a9e8c8caf6
+    test -z "$(git status --porcelain)"
+    export TMPDIR="$PWD/.work/tmp"
+    mkdir -p "$TMPDIR"
+    agent-admit --memory-max 3G -- cpu-slot run --cpus 2 -- \
+        sh bootstrap/buildlib-tasks build.xsh fetch --icu4x --target "$target"
+    agent-admit --memory-max 3G -- cpu-slot run --cpus 2 -- \
+        sh bootstrap/buildlib-tasks build.xsh icu4x-archive --jobs 2 --target "$target"
+)
+export TMPDIR="$PWD/.work/tmp"
+mkdir -p "$TMPDIR"
+export NORMALIZATION_TEST="$TMPDIR/NormalizationTest.txt"
+ucd="$n/build/cache/icu4x/ucd-2066d1909b2ea93916ce092da1c0ee4808ea3ef8407c94b4f14f5b7eb263d28e.zip"
+unzip -p "$ucd" NormalizationTest.txt >"$NORMALIZATION_TEST"
+printf '%s  %s\n' 5019ffd530751a741900c849c0e010332f142a3612234639bd200b82138a87db "$NORMALIZATION_TEST" | sha256sum -c -
+lib="$n/build/$target/icu4x"
+sha256sum "$lib/libnode_icu4x.a"
+agent-admit --memory-max 2G -- cpu-slot run --cpus 2 -- rustc --edition=2024 \
+    --test oracle/harness/engine-closure/icu4x.rs -L "native=$lib" -o "$TMPDIR/icu4x-test"
+agent-admit --memory-max 512M -- cpu-slot run --cpus 1 -- "$TMPDIR/icu4x-test" --test-threads=1
+```
+
+Archive `b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d`
+passed all 20,034 Unicode 17 rows with all five input columns in all four
+forms, isolated surrogate boundaries and six casing examples.
+Ladybird's `LibJS/Rust/src/unicode.rs` assigns 0–3 to NFD, NFC, NFKD,
+NFKC. The producer expects 1, 0, 3, 2 respectively. Passing Ladybird's
+ordinals directly in a control copy failed both normalization tests.
+
+This tests the archive in isolation. The producer may materialize the
+whole normalized result even for a length query. Preserve the output
+limit check in Ladybird's `LibUnicode/Normalize.cpp` before integrating
+it. Casing also needs edit offsets for layout. Keep ICU4C until each
+consumer meets its memory limits and the browser persona checks.
+
 ## Source reduction
 
 Rebuild a separate warm checkout at the same pin with the normal

@@ -41,9 +41,10 @@ This is the single plan for this repository: all current and future work, and th
   A stripped symbol table cannot establish absence.
 
   For Unicode, evaluate the standalone [node-build ICU4X producer](https://github.com/laputa-systems/node-build/tree/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x)
-  at the LibUnicode boundary. Start with UTF-16 normalization and case
-  mapping. Check lone surrogates, locale tailoring and exact persona
-  output against H07 before changing a consumer. Keep segmentation
+  at the LibUnicode boundary. The [archive check](../oracle/harness/engine-closure/README.md#icu4x-and-ladybird-text-mapping)
+  passed Unicode 17 normalization, isolated surrogates and selected
+  casing examples on amd64. Preserve output bounds and check exact
+  persona output against H07 before changing a consumer. Keep segmentation
   separate because the producer documents dictionary differences.
   The ARM64 donor results below measure the inherited implementation.
   They do not approve those dependencies for distribution.
