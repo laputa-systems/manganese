@@ -444,6 +444,24 @@ This is the single plan for this repository: all current and future work, and th
   This covers a local Tinyland seat and a top-level file input.
   Multiple files, directories and a new installed image remain open.
 
+  **DOM moves and preferred styles (MNG-79 and MNG-81, open).**
+  Repeat the DOM integration checks below on `dca61281`. The musl
+  and Crabc previews were built on `887b3cde` with the engine changes
+  before commit. Each passed all eight reduced checks, 102 journeys
+  and 178 protected contracts. Both fresh profiles reached 8,458 of
+  8,459 required DOM cases with 278 observations. Six of 508 rows
+  changed, the same three repairs per profile. Only `moveBefore/nonce.html`
+  remains. The network service still rejects the unsupported response
+  policy before the document loads.
+
+  For `--area html/semantics/forms`, all 626 rows were byte-identical
+  before and after on each runtime. Each profile had 3,683/3,760
+  required passes across 313 documents. The Crabc runs failed with
+  a renderer loss in `options-length-too-large.html` on each profile.
+  Musl timed out on that document. No credit for either outcome.
+  Verify `SHA256SUMS` under `~/.local/share/manganese/dom-dca61281`
+  for both previews and the before and after rows.
+
   **Web engine baselines (open).** On both `887b3cde` browsers run
   `sample.py --canary --area AREA --limits delegated --browser PATH --engine VANADIUM`
   with one CPU, 384 MiB and 128 PIDs in a private loopback namespace.

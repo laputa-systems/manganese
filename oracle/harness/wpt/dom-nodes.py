@@ -1,4 +1,4 @@
-"""Compare processing instruction attributes with the pinned engines."""
+"""Compare processing instructions, form moves and preferred styles with the pinned engines."""
 import argparse
 import hashlib
 import json
@@ -16,6 +16,25 @@ import renderer_pool
 def compare(browser: Path | None, source: Path | None) -> None:
     local.prepare_loopback()
     cases = [
+        ('radio-style', """(() => {
+            const style = document.head.appendChild(document.createElement('style'));
+            style.textContent = 'input { opacity: 1 } input:indeterminate { opacity: 0.5 }';
+            const a = document.createElement('input');
+            a.type = 'radio';
+            a.name = 'group';
+            const b = a.cloneNode();
+            document.body.append(a, b);
+            const read = () => [a.matches(':indeterminate'), getComputedStyle(a).opacity].join(',');
+            const log = [read()];
+            b.checked = true;
+            log.push(read());
+            b.name = 'other';
+            log.push(read());
+            b.name = 'group';
+            log.push(read());
+            b.checked = false;
+            return [...log, read()].join('|');
+        })()""", 'true,0.5|false,1|true,0.5|false,1|true,0.5'),
         ('interface', "typeof ProcessingInstruction.prototype.getAttribute", 'function'),
         ('parse', """(() => {
             const pi = document.createProcessingInstruction('t', "A='&amp;' a='&#x1F331;'");
@@ -36,14 +55,50 @@ def compare(browser: Path | None, source: Path | None) -> None:
             pi.data = 'a="next"';
             return [before, clone.data, pi.getAttribute('a'), observer.takeRecords().length].join('|');
         })()""", """a='x'|a="&lt;&amp;&gt;"|next|2"""),
+        ('radio-move', """(() => {
+            const host = document.body.appendChild(document.createElement('div'));
+            const shadow = host.attachShadow({mode:'open'});
+            const a = document.createElement('input');
+            a.type = 'radio';
+            a.name = 'group';
+            const b = a.cloneNode();
+            document.body.append(a, b);
+            b.checked = true;
+            const read = () => [a.matches(':indeterminate'), b.matches(':indeterminate')].join(',');
+            const before = read();
+            shadow.moveBefore(b, null);
+            const moved = read();
+            document.body.moveBefore(b, a);
+            return [before, moved, read()].join('|');
+        })()""", 'false,false|true,false|false,false'),
+        ('option-move', """(() => {
+            const select = document.body.appendChild(document.createElement('select'));
+            select.innerHTML = '<option selected>A<option>C';
+            const [a, c] = select.options;
+            document.body.moveBefore(a, null);
+            const outside = [a.selected, c.selected];
+            select.moveBefore(a, c);
+            return [outside, [a.selected, c.selected], select.value].join('|');
+        })()""", 'true,true|true,false|A'),
     ]
     with local.workspace() as root:
         pages = root / 'pages'
         pages.mkdir()
-        expected, required = local.write_pages(pages, [
+        fixtures = [
             dict(name=name, markup='', read=expression, expected=value, required=True)
             for name, expression, value in cases
-        ])
+        ]
+        fixtures.append(dict(name='default-style', required=True, expected='block|none',
+            markup='<link rel="alternate stylesheet" title="second" href="data:text/css,body{display:none}">',
+            read="""(() => {
+            const meta = document.createElement('meta');
+            meta.httpEquiv = 'default-style';
+            meta.content = 'second';
+            const before = getComputedStyle(document.body).display;
+            document.head.append(meta);
+            return [before, getComputedStyle(document.body).display].join('|');
+        })()"""))
+        expected, required = local.write_pages(pages, fixtures)
         names = sorted(expected)
         if browser:
             print('Manganese', local.digest(browser))

@@ -260,6 +260,9 @@ if [ "$variant" = static ]; then
     for file in "$tokenizer/token.rs" "$tokenizer/token_dump.rs" "$tokenizer/tokenizer.rs" \
         "$tokenizer/parser.rs" "$tokenizer/parser/test_host.rs" "$dom/html_serialization.rs" \
         Libraries/LibWeb/DOM/ProcessingInstruction.idl "$bindings/dom/processing_instruction.rs" "$dom/bindings.rs" \
+        Libraries/LibWeb/Rust/src/css/element_states.rs Libraries/LibWeb/Rust/src/html/radio_button_group.rs \
+        Libraries/LibWeb/Rust/src/html/option.rs \
+        Libraries/LibWeb/Rust/src/css/style/scope_sheets.rs "$dom/element_steps.rs" Libraries/LibWeb/Rust/src/html/meta.rs \
         Libraries/LibWeb/Rust/src/html/parser.rs "$bindings/loader/source_highlighter.rs" \
         "$bindings/page/pointers/legacy_mouse.rs" "$bindings/page/pointers/wheel.rs" \
         Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \

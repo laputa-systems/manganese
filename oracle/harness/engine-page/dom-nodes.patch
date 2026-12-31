@@ -63,6 +63,76 @@ index 5e49d475..fea207a6 100644
 +    undefined removeAttribute(DOMString name);
 +    boolean toggleAttribute(DOMString name, optional boolean force);
  };
+diff --git a/Libraries/LibWeb/Rust/src/css/element_states.rs b/Libraries/LibWeb/Rust/src/css/element_states.rs
+index 2cce5067..8245ff97 100644
+--- a/Libraries/LibWeb/Rust/src/css/element_states.rs
++++ b/Libraries/LibWeb/Rust/src/css/element_states.rs
+@@ -109,9 +109,11 @@ fn cpp_state(element: NodeRef, fact: StateFact) -> bool {
+ fn matches_indeterminate(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+     // The :indeterminate pseudo-class must match any element falling into one of the following categories:
+     // - input elements whose type attribute is in the Checkbox state and whose indeterminateness is true
+-    // FIXME: - input elements whose type attribute is in the Radio Button state and whose radio button group contains
+-    //          no input elements whose checkedness state is true.
+     if is(element, NodeClassId::HTMLInputElement) {
++        if type_state(element) == INPUT_TYPE_STATE_RADIO_BUTTON {
++            return !text_control_core(&element).has(INPUT_CHECKED)
++                && crate::html::radio_button_group::checked_element_in_group(main_thread, element).is_none();
++        }
+         // https://whatpr.org/html-attr-input-switch/9546/semantics-other.html#selector-indeterminate
+         // input elements whose type attribute is in the Checkbox state, whose switch attribute is not set
+         return type_state(element) == INPUT_TYPE_STATE_CHECKBOX
+diff --git a/Libraries/LibWeb/Rust/src/css/style/scope_sheets.rs b/Libraries/LibWeb/Rust/src/css/style/scope_sheets.rs
+index db57e94b..54fafcb1 100644
+--- a/Libraries/LibWeb/Rust/src/css/style/scope_sheets.rs
++++ b/Libraries/LibWeb/Rust/src/css/style/scope_sheets.rs
+@@ -28,7 +28,7 @@ use crate::dom::entry_node::EntryNode;
+ use crate::dom::node::NodeCell;
+ use crate::dom::node_ref::NodeRef;
+ use crate::dom::queries::{DOCUMENT_POSITION_FOLLOWING, compare_document_position};
+-use crate::dom::strings::{StringField, equals_ignoring_ascii_case};
++use crate::dom::strings::{StringField, units_equal};
+ use crate::dom::trace::WrappableMember;
+ use crate::html::base::is_in_a_document_tree;
+ use crate::html::presentational_hints::attribute;
+@@ -616,6 +616,20 @@ fn remove_sheet(scope: NodeRef, sheet: &NativeStyleSheet, record: RecordInEngine
+     entry
+ }
+
++pub(crate) fn change_preferred_set(cx: impl OnMainThread, scope: NodeRef, name: ak::Utf16String) {
++    let preferred = &data_of(scope).preferred_css_style_sheet_set_name;
++    if preferred.borrow().as_ref() == Some(&name) {
++        return;
++    }
++    *preferred.borrow_mut() = Some(name.clone());
++    for_each_sheet(scope, FfiScopeSheets::List, &mut |sheet| {
++        let title = &sheet.engine.title;
++        if !title.is_empty() {
++            sheet_input::set_disabled(cx, sheet, !units_equal(title.units(), name.as_units()));
++        }
++    });
++}
++
+ // https://www.w3.org/TR/cssom/#add-a-css-style-sheet
+ fn add_a_css_style_sheet(cx: impl OnMainThread, scope: NodeRef, entry: ScopeSheet, record: RecordInEngine) {
+     let sheet = &*entry.0.clone();
+@@ -634,7 +648,7 @@ fn add_a_css_style_sheet(cx: impl OnMainThread, scope: NodeRef, entry: ScopeShee
+     let alternate = sheet.flag(NativeStyleSheetFlag::Alternate);
+     let preferred = &data_of(scope).preferred_css_style_sheet_set_name;
+     if !title.is_empty() && !alternate && preferred.borrow().is_none() {
+-        *preferred.borrow_mut() = Some(title.to_utf16_string());
++        change_preferred_set(cx, scope, title.to_utf16_string());
+     }
+
+     // 4. If any of the following is true, then unset the disabled flag and return:
+@@ -651,7 +665,7 @@ fn add_a_css_style_sheet(cx: impl OnMainThread, scope: NodeRef, entry: ScopeShee
+         preferred
+             .borrow()
+             .as_ref()
+-            .is_some_and(|preferred| equals_ignoring_ascii_case(title.units(), preferred.as_units()))
++            .is_some_and(|preferred| units_equal(title.units(), preferred.as_units()))
+     };
+     if (title.is_empty() && !alternate) || (!title.is_empty() && matches_preferred()) {
+         sheet_input::set_disabled(cx, sheet, false);
 diff --git a/Libraries/LibWeb/Rust/src/dom/bindings.rs b/Libraries/LibWeb/Rust/src/dom/bindings.rs
 index 603347c2..4fb24221 100644
 --- a/Libraries/LibWeb/Rust/src/dom/bindings.rs
@@ -122,6 +192,18 @@ index 603347c2..4fb24221 100644
  /// A string of a doctype that an attribute of DocumentType returns.
  #[derive(Clone, Copy)]
  pub enum DocumentTypeString {
+diff --git a/Libraries/LibWeb/Rust/src/dom/element_steps.rs b/Libraries/LibWeb/Rust/src/dom/element_steps.rs
+index 8a565fdf..0f330c3b 100644
+--- a/Libraries/LibWeb/Rust/src/dom/element_steps.rs
++++ b/Libraries/LibWeb/Rust/src/dom/element_steps.rs
+@@ -724,6 +724,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
+         ElementSteps::NONE
+             .with_attribute_change_steps(meta::attribute_change_steps)
+             .with_insertion_steps(meta::insertion_steps)
++            .with_post_connection_steps(meta::post_connection_steps)
+             .with_removing_steps(meta::removing_steps),
+     ),
+     (
 diff --git a/Libraries/LibWeb/Rust/src/dom/mod.rs b/Libraries/LibWeb/Rust/src/dom/mod.rs
 index 1c051ea9..4c0a0977 100644
 --- a/Libraries/LibWeb/Rust/src/dom/mod.rs
@@ -231,3 +313,156 @@ index 00000000..06782deb
 +    }
 +    Utf16String::from_utf16(&out)
 +}
+diff --git a/Libraries/LibWeb/Rust/src/html/meta.rs b/Libraries/LibWeb/Rust/src/html/meta.rs
+index 4a397c77..7b7d41e7 100644
+--- a/Libraries/LibWeb/Rust/src/html/meta.rs
++++ b/Libraries/LibWeb/Rust/src/html/meta.rs
+@@ -161,6 +161,21 @@ fn content_language_candidate(input: Utf16StringUnits<'_>) -> Option<ak::Utf16St
+     (!candidate.is_empty()).then_some(candidate)
+ }
+
++fn pragma(main_thread: &MainThread<'_>, meta: NodeRef) -> Option<HttpEquivAttributeState> {
++    attribute_in_no_namespace(as_element(main_thread, meta), ak::fly_string_raw!("http-equiv"))
++        .and_then(|value| HttpEquivAttributeState::from_units(value.units()))
++}
++
++pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, meta: NodeRef) {
++    if is_in_a_document_tree(meta) && pragma(main_thread, meta) == Some(HttpEquivAttributeState::DefaultStyle)
++        && let Some(name) = content_attribute(main_thread, meta).filter(|name| !name.is_empty())
++    {
++        // SAFETY: The post-connection steps hold the document's main thread token.
++        let cx = unsafe { crate::dom::bindings::OnMainThreadByContract::new() };
++        crate::css::style::scope_sheets::change_preferred_set(cx, meta.document(), name);
++    }
++}
++
+ /// The insertion steps of a meta element.
+ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
+     update_metadata(main_thread, inserted_node, None);
+@@ -173,12 +188,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
+         return;
+     }
+
+-    let http_equiv = {
+-        let element = as_element(main_thread, inserted_node);
+-        attribute_in_no_namespace(element, ak::fly_string_raw!("http-equiv"))
+-            .and_then(|http_equiv| HttpEquivAttributeState::from_units(http_equiv.units()))
+-    };
+-    let Some(http_equiv) = http_equiv else {
++    let Some(http_equiv) = pragma(main_thread, inserted_node) else {
+         return;
+     };
+
+@@ -266,9 +276,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
+             // NB: The document's policy container takes steps 3 to 5.
+             hooks::enforce_meta_content_security_policy(main_thread, inserted_node.document(), &input);
+         }
+-        HttpEquivAttributeState::DefaultStyle => {
+-            // FIXME: Implement the Default style state.
+-        }
++        HttpEquivAttributeState::DefaultStyle => {}
+     }
+ }
+
+diff --git a/Libraries/LibWeb/Rust/src/html/option.rs b/Libraries/LibWeb/Rust/src/html/option.rs
+index 86f9d689..d440507a 100644
+--- a/Libraries/LibWeb/Rust/src/html/option.rs
++++ b/Libraries/LibWeb/Rust/src/html/option.rs
+@@ -649,6 +649,12 @@ pub(crate) fn moving_steps(
+ ) {
+     // The option HTML element moving steps, given movedNode, isSubtreeRoot, and oldAncestor are to run update an
+     // option's nearest ancestor select given movedNode.
++    if selectedness(moved_node)
++        && let Some(select) = nearest_ancestor_select(moved_node)
++        && Some(select) != cached_nearest_ancestor_select(moved_node)
++    {
++        set_selectedness(main_thread, moved_node, true);
++    }
+     update_an_options_nearest_ancestor_select(main_thread, moved_node);
+ }
+
+diff --git a/Libraries/LibWeb/Rust/src/html/radio_button_group.rs b/Libraries/LibWeb/Rust/src/html/radio_button_group.rs
+index 91270cf3..70dcbee5 100644
+--- a/Libraries/LibWeb/Rust/src/html/radio_button_group.rs
++++ b/Libraries/LibWeb/Rust/src/html/radio_button_group.rs
+@@ -21,6 +21,9 @@ use std::collections::HashSet;
+ use libgc_api::Trace;
+
+ use crate::css::state_invalidation::invalidate_after_validity_change;
++use crate::css::state_invalidation::record_current_state;
++use crate::css::style::bridge::FfiStateFact;
++use crate::css::style::dom_inputs::record_element_state_changed;
+ use crate::dom::element::as_element;
+ use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
+ use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
+@@ -100,6 +103,19 @@ struct RadioButtonGroup {
+     suffering_from_being_missing: bool,
+ }
+
++impl RadioButtonGroup {
++    fn replace_checked(&mut self, next: Option<NodePointer>) -> Option<NodePointer> {
++        let previous = self.checked_button;
++        self.checked_button = next;
++        if previous.is_none() != next.is_none() {
++            for &member in &self.members {
++                record_element_state_changed(node(member), FfiStateFact::Indeterminate, next.is_none());
++            }
++        }
++        previous
++    }
++}
++
+ /// The radio button groups of a scope, by the raw identity of their name.
+ type RadioButtonGroups = RefCell<HashMap<usize, RadioButtonGroup>>;
+
+@@ -284,6 +300,7 @@ pub(crate) fn update_radio_button_group_registration(main_thread: &mut MainThrea
+         add_button(main_thread, scope, input);
+     }
+
++    record_current_state(main_thread, input, FfiStateFact::Indeterminate);
+     invalidate_after_validity_change(main_thread, input);
+ }
+
+@@ -329,7 +346,7 @@ fn remove_button(main_thread: &mut MainThread<'_>, scope: NodeRef, input: NodeRe
+             group.required_count -= 1;
+         }
+         if group.checked_button == Some(input.pointer()) {
+-            group.checked_button = None;
++            group.replace_checked(None);
+         }
+         if group.members.is_empty() {
+             groups.remove(&name);
+@@ -350,7 +367,7 @@ fn checked_state_changed(main_thread: &mut MainThread<'_>, scope: NodeRef, input
+             .get_mut(&name)
+             .expect("a registered radio button is in its group");
+         if group.checked_button == Some(input.pointer()) {
+-            group.checked_button = None;
++            group.replace_checked(None);
+         }
+     }
+     update_group_suffering_from_being_missing(main_thread, groups, name);
+@@ -382,12 +399,10 @@ fn set_checked_button(main_thread: &mut MainThread<'_>, groups: &RadioButtonGrou
+         let group = groups
+             .get_mut(&name)
+             .expect("a registered radio button is in its group");
+-        let old_checked_button = group.checked_button;
+-        if old_checked_button == Some(input.pointer()) {
++        if group.checked_button == Some(input.pointer()) {
+             return;
+         }
+-        group.checked_button = Some(input.pointer());
+-        old_checked_button
++        group.replace_checked(Some(input.pointer()))
+     };
+
+     if let Some(old_checked_button) = old_checked_button {
+@@ -476,6 +491,9 @@ pub(crate) fn checked_element_in_group(main_thread: &MainThread<'_>, input: Node
+             .expect("a registered radio button is in its group");
+         return group.checked_button.map(node);
+     }
++    if name_attribute(main_thread, input).is_none_or(|name| name.is_empty()) {
++        return None;
++    }
+     let mut checked_element = None;
+     for_each_input_in_inclusive_subtree(input.root(), |element| {
+         if is_checked(element) && is_in_same_radio_button_group(main_thread, input, element) {
