@@ -3,7 +3,7 @@ set -eu
 : "${root:?}" "${patches:?}"
 : "${ARM64_LINUX_HEADERS:?set ARM64_LINUX_HEADERS to Alpine aarch64 linux-headers-7.0.0-r1.apk}"
 . oracle/harness/engine-js/static.sh
-. oracle/harness/engine-page/arm64_linux.sh
+: "${wpt_stage:?}" "${lib:?}" "${headers:?}" "${target:?}" "${sysroot:?}"
 cp "$ARM64_LINUX_HEADERS" "$wpt_stage/linux.apk"
 printf '%s  %s\n' d61656e81116040ebac0bc8d9046a3ba97f01a00ee085809103576e8a437468f "$wpt_stage/linux.apk" | sha256sum -c -
 mkdir "$wpt_stage/uapi"
@@ -92,5 +92,4 @@ run_job /usr/bin/clang++ --target="$target" --sysroot="$sysroot" -std=c++20 -mar
 run_job /usr/bin/ld.lld -m aarch64elf -static -pie -z max-page-size=16384 --gc-sections \
     -o "$wpt_stage/ports" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/ports.o" "$ports"/lib/*.a \
     "$lib/libstdc++.a" "$lib/libc.a" "$lib/libcrabc-builtins.a" "$wpt_stage/unwind/libcrabc-unwind.a" "$lib/crtn.o"
-run_job prlimit --core=0:0 -- timeout -k 2 15 /usr/bin/qemu-aarch64 "$wpt_stage/ports"
 sha256sum "$wpt_stage/ports"

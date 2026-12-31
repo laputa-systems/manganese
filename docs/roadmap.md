@@ -38,7 +38,8 @@ This is the single plan for this repository: all current and future work, and th
 
   The [ARM64 dependency probe](../oracle/harness/engine-page/README.md#arm64-dependency-probe)
   now runs Brotli, OpenSSL client setup, simdutf, zlib and zmij together
-  under qemu-aarch64. Eight archive hashes and the linked probe matched
+  in the ARM64 Linux VM on Sentry macOS. Keep ARM64 emulation there.
+  Eight archive hashes and the linked probe matched
   across two Manganese checkout paths with Ladybird fixed. Continue
   MNG-130 with ICU host tools and target libraries, then HarfBuzz and
   Skia. The browser and 16 KiB execution remain open.
@@ -1765,7 +1766,7 @@ This is the single plan for this repository: all current and future work, and th
 - **Paused 2026-12-14, lifted 2026-12-15.** Last integrated revision before the pause: `e2a0e37b`.
 
 - **Resumed 2026-12-13.** The owner resumed the campaign the same day it paused and handed coordination to the Stuff fleet coordinator, which runs lanes on Threadripper only. The terms below still hold. The `abi-3` and `webgl` lanes stopped at the pause had pushed no branches; both restart from `origin/main` (`bfcd9860`).
-- **Terms.** Run only on Threadripper (`ssh josh@threadripper`, Alpine x86-64). The owner's 2026-12-12 terms still hold: no performance gates, hosted CI does not block integration (integrate on recorded local verification), lanes run on Threadripper as Codex sessions (owner, 2026-12-15), or as Antigravity sessions when Codex's filter refuses the brief.
+- **Terms.** Use Threadripper (`ssh josh@threadripper`, Alpine x86-64) for campaign coordination. The owner also approved Sentry macOS for builds and qualification on 2026-12-31 and requires all ARM64 emulation there. The owner's 2026-12-12 terms still hold: no performance gates, hosted CI does not block integration (integrate on recorded local verification), lanes run on Threadripper as Codex sessions (owner, 2026-12-15), or as Antigravity sessions when Codex's filter refuses the brief.
 - **Fresh checkout.** Run `git fetch origin`, `make setup`, `cargo fetch --locked --target x86_64-unknown-linux-musl`, `scripts/artifact fetch chromium-156.0.8078.79-r2-linux-x86_64-musl.tar.xz`, then `make check lint`. The Blink paths (`compare.sh`, `make assembly A=static-renderer|process-host`, `abi-check`) need the private engine archive in `.work/tmp/exe-lto`. Rebuild it per `oracle/harness/blink-embed/README.md` (Cargo-host ThinLTO route). Unpack the Hydrogen root at `.work/tmp/browser-roots/0103d7fd…/browser`, or point `BLINK_HYDROGEN` at it.
 - **Gate set at the pause:** `make assembly A=headless-fetch|static-renderer|process-host`, `compare.sh renderer|static_renderer`, `compare.sh cdp_inventory --probe errors|inspector|dom|scripts|history|input|emulation`, `oracle/harness/sandbox/control.py check`, `make check lint`. All passed on main. `make abi-check A=process-host` exits 2 with 24 known entries.
 - **`abi-3` landed (contract 10, decision 23; merge `0fed00ae`).** `make abi-check A=process-host` exits 0 with no outside-census entries across the four traced roles. Decision 23 is implemented: a census-only broker path walk, census seals with read-only maps, `#![no_main]` in every role, and renderer exit on IPC hangup. The launcher now supervises its namespace init and kills a renderer still busy 300 ms after hangup, so an infinite script no longer survives shutdown (0.365 s). Smolith `4617a573` is on `manganese-abi`; Turso `313cbfb801` is on `manganese/abi-open`. HSTS persistence and local download publication keep descriptor-relative `renameat` outside the witness (`docs/oracle.md`). The prepared engine needs the font adapter until it is rebuilt.

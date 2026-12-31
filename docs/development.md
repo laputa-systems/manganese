@@ -2,6 +2,14 @@
 
 A campaign host is an isolated Alpine Linux x86_64 machine. The campaign target is `x86_64-unknown-linux-musl`, and the source oracle builds only on x86_64. Docker must be able to run privileged containers. The release build contract permits offline Cargo to link pinned static artifacts for retained Blink and V8 after independent rebuild and provenance verification. The approved input inventory and release build are still outstanding. [Requirements](requirements.md)
 
+## ARM64 execution
+
+Use Sentry macOS for ARM64 emulation. The [runtime and dependency
+checks](../oracle/harness/engine-page/README.md#arm64-runtime-preflight)
+cross-compile offline on Threadripper and run the Linux executables in
+the ARM64 Ctrs VM on Sentry. Leave SSH available to the outer command.
+If Sentry is unavailable, stop the ARM64 run.
+
 ## Set up a host
 
 ```sh

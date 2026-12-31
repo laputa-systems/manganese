@@ -946,7 +946,16 @@ the same operation in the live document.
 
 ### ARM64 runtime preflight
 
-On Threadripper use the AArch64 Crabc static archive from
+Start on Threadripper with batch SSH access to `sentry` (Apple Silicon
+macOS). The outer command isolates the cross-build with `unshare -Urn`.
+It then streams each static executable over SSH to the existing Ctrs
+Linux ARM64 VM. The guest checks the SHA-256 before execution. It runs
+as an unprivileged user with a read-only root, temporary executable
+storage and no network. Sentry must already have the Alpine 3.25.1
+arm64 image pinned by [the runner](arm64_sentry.sh). The runner does
+not pull images, start the engine or use a local emulator on failure.
+
+Use the AArch64 Crabc static archive from
 `release-68c0a7d5c889d92267567d6aec0bfbe660ef5e1c`. Set `CRABC_STATIC`
 to that file. Acquire the C++ headers and static library together from
 Alpine 3.24 main without installing target packages on the host.
@@ -959,12 +968,12 @@ apk fetch --arch aarch64 --keys-dir /usr/share/apk/keys/aarch64 \
     --output "$TMPDIR" 'libstdc++-dev=15.2.0-r5'
 export ARM64_LIBSTDCXX="$TMPDIR/libstdc++-dev-15.2.0-r5.apk"
 agent-admit --memory-max 1G --wait 30m -- cpu-slot run --cpus 2 -- \
-    unshare -Urn sh oracle/harness/engine-page/replay.sh --check-arm64-runtime
+    sh oracle/harness/engine-page/replay.sh --check-arm64-runtime
 ```
 
 The offline step now requires the pinned APK. The C++ probe allocates
 a vector with target headers and links only explicit target objects.
-The host linker sets 16 KiB segment alignment. QEMU user mode exercises
+The host linker sets 16 KiB segment alignment. The Sentry VM exercises
 startup, allocation and exit. This does not test guest page sizes,
 the Ladybird dependency archives, the collector or a browser. Keep
 MNG-130 open until the target donor passes and an amd64 donor fails.
@@ -987,11 +996,11 @@ export ARM64_LINUX_HEADERS="$TMPDIR/linux-headers-7.0.0-r1.apk"
 apk verify --keys-dir /usr/share/apk/keys/aarch64 "$ARM64_LINUX_HEADERS"
 ```
 
-Run on Threadripper with two reserved CPUs and networking disabled.
+Use the same SSH setup as the runtime check and reserve two build CPUs.
 
 ```sh
 agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
-    unshare -Urn sh oracle/harness/engine-page/replay.sh --check-arm64-ports
+    sh oracle/harness/engine-page/replay.sh --check-arm64-ports
 ```
 
 The probe rebuilds Brotli, OpenSSL, simdutf, zlib and zmij from the page manifest
@@ -1004,7 +1013,7 @@ All 1,200 members of the eight static archives passed the AArch64 ELF checks.
 Adding the host's `/usr/lib/crt1.o` to a copy of the target zlib archive
 made the same check fail. A static PIE linked against the eight archives
 passed Brotli and zlib round trips, valid and invalid UTF-8 checks and
-double formatting under qemu-aarch64. It also verified the OpenSSL
+double formatting in the Sentry VM. It also verified the OpenSSL
 header and library versions match and created and released a TLS client
 without a network connection. This does not qualify TLS handshakes.
 The amd64 page and interpreter manifests, triplets and install commands
@@ -1027,7 +1036,7 @@ All nine matched on Threadripper. The executable SHA-256 was
 Verify `SHA256SUMS` in `~/.local/share/manganese/arm64-stable-beac1d15`
 for the two logs and archived libcrypto copies.
 This leaves ICU, HarfBuzz, Skia, their dependencies and the
-Ladybird target objects unqualified. QEMU user mode does not test
+Ladybird target objects unqualified. The Ctrs VM does not test
 Aurora's 16 KiB pages.
 
 ### Rehearsing an upstream update

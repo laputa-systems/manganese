@@ -29,7 +29,8 @@ case "$#:${1:-}" in
         echo 'Use --check-arm64-runtime with CRABC_STATIC pointing to the ARM64 archive from'
         echo 'release-68c0a7d5c889d92267567d6aec0bfbe660ef5e1c. Check the target runtime and'
         echo 'C++ inputs with ARM64_LIBSTDCXX set to the pinned libstdc++-dev APK. Run the'
-        echo 'static C++ probe under qemu-aarch64. This excludes the Ladybird donor and browser.'
+        echo 'static C++ probe over SSH in the ARM64 Linux VM on Sentry macOS. Cross-builds run'
+        echo 'offline on Threadripper. Leave SSH available to the outer command.'
         echo 'For --check-arm64-ports also set LADYBIRD_ROOT and point ARM64_LINUX_HEADERS'
         echo 'to the pinned aarch64 linux-headers APK.'
         echo 'Build and exercise Brotli, OpenSSL, zlib, simdutf and zmij offline. Other ports are excluded.'
@@ -49,7 +50,7 @@ project=$PWD
 patches="$project/oracle/harness/engine-page"
 if [ "$variant" = arm64-runtime ]; then
     test "$scratch" = "$project/.work/tmp" || fail 'use this checkout for the ARM64 check'
-    . "$patches/arm64_linux.sh"
+    . "$patches/arm64_sentry.sh"
     exit 0
 fi
 : "${LADYBIRD_ROOT:?build with ladybird.sh --system-allocator first}"
@@ -98,7 +99,7 @@ if [ "$variant" = arm64-ports ]; then
     case "$TMPDIR$PWD" in *[!a-zA-Z0-9_./+-]*) fail 'use simple scratch paths' ;; esac
     root=$PWD
     cd "$project"
-    . "$patches/arm64_ports.sh"
+    . "$patches/arm64_sentry.sh"
     exit 0
 fi
 if [ "$variant" = static ]; then
