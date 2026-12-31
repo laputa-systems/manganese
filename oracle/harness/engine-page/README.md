@@ -4391,3 +4391,19 @@ the browser, while the failed target still owns its empty group.
 It samples again after browser exit. The individual trial requires
 one 64 MiB victim, two responsive siblings without limit events,
 a pool peak below 256 MiB and no remaining page directories.
+
+Use `reactor_aggregate.py` with that same diagnostic guest. Leave
+the initial page, which bears shared startup charges, idle while
+six more pages retain 4 MiB buffers in turn. Reactor reports
+hierarchical memory events. Require a 256 MiB pool peak, no
+individual limit events and a matching empty leaf for every kill.
+The second boot repeats pressure and closes the six targets before
+creating a replacement. CDP can acknowledge target removal before
+renderer cleanup. During the two-second cleanup window, only the
+specific insufficient-resources refusal with an unchanged target
+list permits another attempt. Report each run's refusal count.
+The fresh target must evaluate JavaScript and leave just the initial
+page group after closing. Browser shutdown must remove that group.
+Run `python3 -B oracle/harness/engine-page/test_reactor_aggregate.py`
+to check admission refusals, unrelated errors, registry changes and
+the cleanup deadline independently of guest scheduling.
