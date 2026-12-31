@@ -13,7 +13,7 @@ from journey import (
     renderer_pool, screenshot_png, text, wait_for_navigation, worker_session,
 )
 from right_click import package, suite_parser, wait_for
-from settings import IDENTITY
+from settings import IDENTITY, install_current
 from thread_archive import respond
 
 
@@ -248,6 +248,7 @@ def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> Non
 
 def main() -> None:
     parser = suite_parser(__file__, __doc__, '')
+    parser.add_argument('--current', action='store_true', help='verify and run the unmodified extensions a5b5f69e suite')
     if not sys.argv[1:]:
         parser.print_help()
         return
@@ -257,7 +258,10 @@ def main() -> None:
     prepare_loopback()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve() / 'suite'
-        package(args.suite.resolve(strict=True), root, full=True, organizer=False)
+        if args.current:
+            install_current(args.suite.resolve(strict=True), root)
+        else:
+            package(args.suite.resolve(strict=True), root, full=True, organizer=False)
         if args.hydrogen:
             print('Hydrogen r2', capture.verify_browser(args.hydrogen), flush=True)
             profile = root.parent / 'profile'
