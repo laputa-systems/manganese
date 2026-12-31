@@ -259,6 +259,7 @@ if [ "$variant" = static ]; then
     tokenizer=Libraries/LibWeb/HTML/Parser/Rust/src
     for file in "$tokenizer/token.rs" "$tokenizer/token_dump.rs" "$tokenizer/tokenizer.rs" \
         "$tokenizer/parser.rs" "$tokenizer/parser/test_host.rs" "$dom/html_serialization.rs" \
+        Libraries/LibWeb/DOM/ProcessingInstruction.idl "$bindings/dom/processing_instruction.rs" "$dom/bindings.rs" \
         Libraries/LibWeb/Rust/src/html/parser.rs "$bindings/loader/source_highlighter.rs" \
         "$bindings/page/pointers/legacy_mouse.rs" "$bindings/page/pointers/wheel.rs" \
         Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
@@ -300,6 +301,8 @@ if [ "$variant" = static ]; then
     done
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"
     sha256sum "$patches/html-syntax-parsing.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-nodes.patch"
+    sha256sum "$patches/dom-nodes.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/nested-wheel.patch"
     sha256sum "$patches/nested-wheel.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"

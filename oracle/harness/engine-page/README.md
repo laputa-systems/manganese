@@ -329,6 +329,16 @@ During foster parenting, a table moved by script can have a template
 parent outside the parser stack. Resolve that parent's contents from
 the live DOM before inserting fostered children.
 
+The [DOM overlay](dom-nodes.patch) exposes processing instruction
+pseudo-attributes. It parses the current character data on each read.
+Malformed lists and duplicate names yield no attributes. Mutations
+use the same character data replacement operation as direct writes,
+so live ranges follow replacements and clones retain their own text.
+Run [dom-nodes.py](../wpt/dom-nodes.py) with `--ladybird` for the
+pinned donor and Hydrogen controls or `--browser` for a static browser.
+Then run `sample.py --canary --area dom/nodes` on each linkage and
+compare the two profiles with the frozen ledger.
+
 Run `sample.py --canary --area html/syntax/parsing` with the pinned
 Vanadium checkout and each static browser. Run `journey.py --case instruction-filters`
 with the same browsers and Hydrogen to check allow and remove lists
