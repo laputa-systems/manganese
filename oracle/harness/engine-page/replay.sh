@@ -254,7 +254,11 @@ if [ "$variant" = static ]; then
     mkdir -p "$root/$projection/writer"
     cp "$patches/publication_depth.rs" "$root/$projection/writer/"
     sha256sum "$patches/publication_depth.rs"
-    for file in Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
+    tokenizer=Libraries/LibWeb/HTML/Parser/Rust/src
+    for file in "$tokenizer/token.rs" "$tokenizer/token_dump.rs" "$tokenizer/tokenizer.rs" \
+        "$tokenizer/parser.rs" "$tokenizer/parser/test_host.rs" "$dom/html_serialization.rs" \
+        Libraries/LibWeb/Rust/src/html/parser.rs "$bindings/loader/source_highlighter.rs" \
+        Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
         Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
         AK/Rust/src/lib.rs AK/Rust/src/region.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
@@ -291,6 +295,8 @@ if [ "$variant" = static ]; then
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"
+    sha256sum "$patches/html-syntax-parsing.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
     for change in blob-local file-types embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message window-clients frame suffix caption margin-trim trim-layout detached-import relative-parts; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"

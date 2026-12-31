@@ -47,12 +47,26 @@ fn prescan(bytes: &[u8]) -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(name, len) })
 }
 
-fn accepts(html: &[u8]) -> bool {
-    let utf8 = match prescan(html) {
-        Some(label) => label == b"UTF-8",
-        None => cfg!(feature = "requests"),
-    };
-    utf8 && std::str::from_utf8(html).is_ok()
+#[repr(u8)]
+enum DocumentEncoding {
+    Utf8 = 0,
+    #[cfg(all(feature = "requests", feature = "embedded"))]
+    Windows1250 = 1,
+    #[cfg(all(feature = "requests", feature = "embedded"))]
+    Iso8859_15 = 2,
+}
+
+fn document_encoding(html: &[u8]) -> Option<DocumentEncoding> {
+    match prescan(html) {
+        Some(b"UTF-8") => {}
+        None if cfg!(feature = "requests") => {}
+        #[cfg(all(feature = "requests", feature = "embedded"))]
+        Some(b"windows-1250") if html.is_ascii() => return Some(DocumentEncoding::Windows1250),
+        #[cfg(all(feature = "requests", feature = "embedded"))]
+        Some(b"ISO-8859-15") if html.is_ascii() => return Some(DocumentEncoding::Iso8859_15),
+        _ => return None,
+    }
+    std::str::from_utf8(html).ok().map(|_| DocumentEncoding::Utf8)
 }
 
 #[cfg(feature = "embedded")]
@@ -150,20 +164,22 @@ pub(crate) fn run_page(root: Root) -> io::Result<()> {
     };
     let bare = b"<p>no label";
     if prescan(bare).is_some() || prescan(b"<meta charset=utf-8>") != Some(b"UTF-8")
-        || accepts(bare) != cfg!(feature = "requests") || accepts(b"<meta charset=windows-1252>")
-        || accepts(b"<meta charset=utf-8>\xff") {
+        || document_encoding(bare).is_some() != cfg!(feature = "requests")
+        || document_encoding(b"<meta charset=windows-1252>").is_some()
+        || document_encoding(b"<meta charset=utf-8>\xff").is_some() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    if !accepts(&html) {
+    let Some(encoding) = document_encoding(&html) else {
         #[cfg(feature = "live")]
         drop(host);
         let reply = FromPage::Failed { id: request.id(), reason: web_protocol::Failure::Unsupported };
         return packet::reply(&socket, &reply, None);
-    }
+    };
     #[cfg(feature = "live")]
-    { host.serve(&socket, request, &html) }
+    { host.serve(&socket, request, &html, encoding) }
     #[cfg(not(feature = "live"))]
     {
+        let _ = encoding;
         let id = request.id();
         packet::reply(&socket, &FromPage::Failed { id, reason: web_protocol::Failure::Unsupported }, None)?;
         match packet::request(&socket)? {

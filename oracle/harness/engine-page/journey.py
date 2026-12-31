@@ -68,6 +68,7 @@ class Case(StrEnum):
     PNG = 'png'
     JPEG_IMAGE = 'jpeg-image'
     WEBP = 'webp'
+    INSTRUCTION_FILTERS = 'instruction-filters'
     CANVAS = 'canvas'
     JPEG = 'jpeg'
     CHILD = 'child'
@@ -302,6 +303,8 @@ def application(
                 content, body = 'text/html', MENU
             elif self.path == '/encoding':
                 content, body = 'text/html', b'<!doctype html><meta charset=windows-1252><p>legacy</p>'
+            elif self.path == '/encoding-conflict':
+                content, body = 'text/html', b'<!doctype html><meta charset=windows-1250><p>caf\xc3\xa9</p>'
             elif self.path == '/startup':
                 content, body = 'text/html', b"<!doctype html><script>trace += 'I'</script>"
             elif self.path == '/geometry':
@@ -3589,6 +3592,27 @@ SAMPLE_JPEG = Path(__file__).resolve().parents[2] / 'probes/capability/fixtures/
 SAMPLE_WEBP = SAMPLE_JPEG.with_suffix('.webp')
 
 
+def instruction_filters(client: capture.Cdp) -> None:
+    with editing(client) as page:
+        observed = text(client, page, """(() => {
+            const div = document.createElement('div');
+            const groups = [];
+            for (const sanitizer of [
+                {processingInstructions:['keep'], comments:false},
+                {removeProcessingInstructions:['drop'], comments:true},
+                {processingInstructions:[], comments:true},
+                {removeProcessingInstructions:[], comments:false},
+            ]) {
+                div.setHTMLUnsafe('<?keep data?><?drop bad?><!--ok-->', {sanitizer});
+                groups.push([...div.childNodes].map(n => [n.nodeType,n.nodeName,n.data].join(':')).join(','));
+            }
+            return groups.join('|');
+        })()""")
+        if observed != '7:keep:data|7:keep:data,8:#comment:ok|8:#comment:ok|7:keep:data,7:drop:bad':
+            raise ValueError(f'unexpected processing instruction or comment filter: {observed}')
+        print('instruction filters', observed, flush=True)
+
+
 def webp(client: capture.Cdp) -> None:
     painted_resource(client, Case.WEBP)
     with editing(client) as page:
@@ -3908,7 +3932,8 @@ def require_incomplete(client: capture.Cdp, page: str) -> None:
 def incomplete(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, requests, _, _):
         root = menu.removesuffix('/menu')
-        for path in ['/encoding', '/frame']:
+        rejected = ['/encoding', '/encoding-conflict', '/frame']
+        for path in rejected:
             try:
                 with capture.visit(client, root + path):
                     raise ValueError(f'unexpected navigation success for {path}')
@@ -3921,7 +3946,7 @@ def incomplete(client: capture.Cdp) -> None:
                 raise ValueError('lost page after failed capture')
         with capture.visit(client, root + '/replacement') as page:
             screenshot(client, page)
-        for path in ['/encoding', '/frame', '/background', '/replacement']:
+        for path in [*rejected, '/background', '/replacement']:
             if requests.get(timeout=2)[0] != path:
                 raise ValueError(f'expected {path} without a separate image request')
         if not requests.empty():
@@ -5037,6 +5062,7 @@ CONTROL_CASES = {
     Case.DECODE_AUDIO: decode_audio,
     Case.JPEG_IMAGE: lambda client: painted_resource(client, Case.JPEG_IMAGE),
     Case.WEBP: webp,
+    Case.INSTRUCTION_FILTERS: instruction_filters,
     Case.PROMISES: promises,
     Case.TAB_TARGETS: tab_targets,
     Case.ISOLATED_WORLD: isolated_world,

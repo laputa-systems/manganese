@@ -16,7 +16,7 @@ struct Preload {
 }
 
 unsafe extern "C" {
-    unsafe fn lb_open_with_scripts(html: *const u8, length: usize, scripts: *const Preload, count: usize) -> *mut c_void;
+    unsafe fn lb_open_encoded(html: *const u8, length: usize, scripts: *const Preload, count: usize, encoding: u8) -> *mut c_void;
     unsafe fn lb_execute(page: *mut c_void, script: Span) -> c_int;
     #[cfg(feature = "embedded")]
     unsafe fn lb_read_extension_blob(page: *mut c_void, address: Span, sink: *mut c_void,
@@ -219,7 +219,7 @@ impl Host {
         }
     }
 
-    pub(super) fn open(&mut self, html: &[u8]) {
+    pub(super) fn open(&mut self, html: &[u8], encoding: super::super::DocumentEncoding) {
         let scripts = std::mem::take(&mut self.preloads);
         let mut spans = Vec::new();
         if self.external_messages {
@@ -232,7 +232,7 @@ impl Host {
         }));
         // SAFETY: the sealed HTML, scripts and span array remain readable for this one
         // synchronous open. The facade copies sources and Drop releases the live page.
-        self.page = unsafe { lb_open_with_scripts(html.as_ptr(), html.len(), spans.as_ptr(), spans.len()) };
+        self.page = unsafe { lb_open_encoded(html.as_ptr(), html.len(), spans.as_ptr(), spans.len(), encoding as u8) };
     }
 
     #[cfg(feature = "embedded")]

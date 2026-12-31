@@ -1,0 +1,475 @@
+--- a/Libraries/LibWeb/HTML/Parser/Rust/src/token.rs
++++ b/Libraries/LibWeb/HTML/Parser/Rust/src/token.rs
+@@ -491,4 +491,5 @@
+     Character = 5,
+     EndOfFile = 6,
++    ProcessingInstruction = 7,
+ }
+
+@@ -508,4 +509,5 @@
+     },
+     Comment(CodeUnits),
++    ProcessingInstruction { target: CodeUnits, data: CodeUnits },
+     Doctype(Box<DoctypeData>),
+ }
+--- a/Libraries/LibWeb/HTML/Parser/Rust/src/tokenizer.rs
++++ b/Libraries/LibWeb/HTML/Parser/Rust/src/tokenizer.rs
+@@ -107,4 +107,8 @@
+     DecimalCharacterReference,
+     NumericCharacterReferenceEnd,
++    InstructionTarget,
++    AfterInstructionTarget,
++    InstructionData,
++    InstructionQuestion,
+ }
+
+@@ -206,4 +210,8 @@
+             value if value == Self::DecimalCharacterReference as u8 => Self::DecimalCharacterReference,
+             value if value == Self::NumericCharacterReferenceEnd as u8 => Self::NumericCharacterReferenceEnd,
++            value if value == Self::InstructionTarget as u8 => Self::InstructionTarget,
++            value if value == Self::AfterInstructionTarget as u8 => Self::AfterInstructionTarget,
++            value if value == Self::InstructionData as u8 => Self::InstructionData,
++            value if value == Self::InstructionQuestion as u8 => Self::InstructionQuestion,
+             _ => return None,
+         })
+@@ -1404,10 +1412,7 @@
+                     }
+                     Some(0x3F) => {
+-                        // FIXME: Set the temporary buffer to the empty string. Switch to the processing instruction open state.
+-                        // NB: Until processing instructions are supported, retain the bogus-comment fallback.
+                         self.create_new_token(TokenType::Comment);
+-                        // NB: The comment starts at the "<" of the "<?" that was just consumed.
+                         self.current_token.start_offset = SourceOffset::new(self.current_offset - 2);
+-                        self.reconsume(State::BogusComment);
++                        self.state = State::InstructionTarget;
+                         continue;
+                     }
+@@ -1815,4 +1820,60 @@
+
+                 // 13.2.5.41 Bogus comment state
++                // https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-open-state
++                State::InstructionTarget => {
++                    let Some(c) = current_input_character else {
++                        self.emit_eof();
++                        return self.take_queued_token(out);
++                    };
++                    let name = self.current_builder.as_slice();
++                    if is_ascii_alpha(c) || c == 0x5F || (!name.is_empty() && (is_ascii_digit(c) || c == 0x2D)) {
++                        self.current_builder.push_ascii(c as u8);
++                        continue;
++                    }
++                    if name.is_empty() || !(is_whitespace(c) || matches!(c, 0x3F | 0x3E))
++                        || name.eq_ignore_ascii_case("xml") || name.eq_ignore_ascii_case("xml-stylesheet")
++                    {
++                        let invalid = self.consume_current_builder();
++                        self.current_builder.push_ascii(b'?');
++                        self.current_builder.push_slice(invalid.as_slice());
++                        self.reconsume(State::BogusComment);
++                        continue;
++                    }
++                    self.current_token.token_type = TokenType::ProcessingInstruction;
++                    self.current_token.payload = TokenPayload::ProcessingInstruction {
++                        target: self.consume_current_builder(),
++                        data: CodeUnits::new(),
++                    };
++                    self.reconsume(State::AfterInstructionTarget);
++                    continue;
++                }
++                State::AfterInstructionTarget | State::InstructionData | State::InstructionQuestion => {
++                    let Some(c) = current_input_character else {
++                        self.emit_eof();
++                        return self.take_queued_token(out);
++                    };
++                    if c == 0x3E {
++                        let content = self.consume_current_builder();
++                        let TokenPayload::ProcessingInstruction { data, .. } = &mut self.current_token.payload else {
++                            unreachable!();
++                        };
++                        *data = content;
++                        self.state = State::Data;
++                        return self.emit_current_token_direct(out);
++                    }
++                    if self.state == State::AfterInstructionTarget && is_whitespace(c) {
++                        continue;
++                    }
++                    if self.state == State::InstructionQuestion {
++                        self.current_builder.push_ascii(b'?');
++                    }
++                    if c == 0x3F {
++                        self.state = State::InstructionQuestion;
++                    } else {
++                        self.current_builder.push_code_point(if c == 0 { 0xFFFD } else { c });
++                        self.state = State::InstructionData;
++                    }
++                    continue;
++                }
+                 State::BogusComment => match current_input_character {
+                     Some(0x3E) => {
+@@ -3702,4 +3763,39 @@
+     }
+
++    #[test]
++    fn instruction_at_every_input_boundary() {
++        for (input, expected) in [
++            ("<?_Ab-2\r\n  first??next??>", Some(("_Ab-2", "first??next?"))),
++            ("<?x a\0b>", Some(("x", "a\u{fffd}b"))),
++            ("<?x?>", Some(("x", ""))),
++            ("<?x data?", None),
++            ("<?", None),
++        ] {
++            for split in 0..=input.len() {
++                let (first, second) = input.split_at(split);
++                let mut tokenizer = HtmlTokenizer::new(Utf16View::Utf16(&code_units(first)));
++                let tokens = tokens_of_two_chunks(&mut tokenizer, second);
++                let mut content = tokens.iter().filter(|token| token.token_type != TokenType::EndOfFile);
++                if let Some((name, value)) = expected {
++                    let TokenPayload::ProcessingInstruction { target, data } = &content.next().unwrap().payload else {
++                        panic!("instruction expected for {input:?} at {split}");
++                    };
++                    assert_eq!(target, name);
++                    assert_eq!(data, value, "{input:?} at {split}");
++                }
++                assert!(content.next().is_none());
++            }
++        }
++    }
++
++    #[test]
++    fn invalid_instruction_targets_preserve_the_comment() {
++        for input in ["?xml?", "?XmL-StyLesHeEt x?", "?a=b", "?-", "?3", "??"] {
++            let mut tokenizer = HtmlTokenizer::new(Utf16View::Utf16(&code_units("<")));
++            let tokens = tokens_of_two_chunks(&mut tokenizer, &format!("{input}>"));
++            assert!(matches!(&tokens[0].payload, TokenPayload::Comment(data) if data == input));
++        }
++    }
++
+     #[test]
+     fn parser_keeps_input_that_leads_up_to_a_comment() {
+--- a/Libraries/LibWeb/HTML/Parser/Rust/src/token_dump.rs
++++ b/Libraries/LibWeb/HTML/Parser/Rust/src/token_dump.rs
+@@ -148,4 +148,10 @@
+             }
+         }
++        TokenPayload::ProcessingInstruction { target, data } => writeln!(
++            output,
++            "ProcessingInstruction \"{}\" \"{}\" @{}:{}-{}:{}",
++            text(target.as_slice()), text(data.as_slice()),
++            start.line, start.column, end.line, end.column
++        ),
+         TokenPayload::Comment(data) => writeln!(
+             output,
+--- a/Libraries/LibWeb/HTML/Parser/Rust/src/parser.rs
++++ b/Libraries/LibWeb/HTML/Parser/Rust/src/parser.rs
+@@ -192,4 +192,5 @@
+         fn(&mut HostParser<'_>, name: Utf16View<'_>, public_id: Utf16View<'_>, system_id: Utf16View<'_>) -> TreeNode,
+     pub create_comment: fn(&mut HostParser<'_>, data: Utf16View<'_>) -> TreeNode,
++    pub create_instruction: fn(&mut HostParser<'_>, target: Utf16View<'_>, data: Utf16View<'_>) -> Option<TreeNode>,
+     pub insert_text: fn(&mut HostParser<'_>, location: AdjustedInsertionLocation, text: TreeText<'_>),
+     pub add_missing_attribute: fn(&mut HostParser<'_>, element: TreeNode, local_name: &HtmlName, value: Utf16View<'_>),
+@@ -199,4 +200,5 @@
+     pub mark_script_already_started: fn(&mut HostParser<'_>, element: TreeNode),
+     pub parent_node: fn(&HostParser<'_>, node: TreeNode) -> Option<TreeNode>,
++    pub template_contents_of: fn(&HostParser<'_>, node: TreeNode) -> Option<TreeNode>,
+     pub element_cannot_be_inserted: fn(&HostParser<'_>, target_parent: TreeNode, element: TreeNode) -> bool,
+     pub node_index: fn(&HostParser<'_>, node: TreeNode) -> usize,
+@@ -927,7 +929,7 @@
+
+         // -> A comment token
+-        if token.token_type == TokenType::Comment {
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
+             let document = self.document_node();
+-            self.append_comment_to_node(document, token.comment_data());
++            self.append_comment_or_instruction(document, token);
+             return;
+         }
+@@ -1002,7 +1004,7 @@
+         }
+
+-        if token.token_type == TokenType::Comment {
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
+             let document = self.document_node();
+-            self.append_comment_to_node(document, token.comment_data());
++            self.append_comment_or_instruction(document, token);
+             return;
+         }
+@@ -1057,6 +1059,6 @@
+         }
+
+-        if token.token_type == TokenType::Comment {
+-            self.insert_comment(token.comment_data(), None);
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
++            self.insert_comment_or_instruction(token, None);
+             return;
+         }
+@@ -1100,7 +1102,7 @@
+
+         // -> A comment token
+-        if token.token_type == TokenType::Comment {
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
+             // Insert a comment.
+-            self.insert_comment(token.comment_data(), None);
++            self.insert_comment_or_instruction(token, None);
+             return;
+         }
+@@ -1279,5 +1281,5 @@
+
+         if token.is_parser_whitespace()
+-            || token.token_type == TokenType::Comment
++            || matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction)
+             || token.is_start_tag_one_of(tag_set!["basefont", "bgsound", "link", "meta", "noframes", "style"])
+         {
+@@ -1312,6 +1314,6 @@
+         }
+
+-        if token.token_type == TokenType::Comment {
+-            self.insert_comment(token.comment_data(), None);
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
++            self.insert_comment_or_instruction(token, None);
+             return;
+         }
+@@ -1414,6 +1416,6 @@
+         }
+
+-        if token.token_type == TokenType::Comment {
+-            self.insert_comment(token.comment_data(), None);
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
++            self.insert_comment_or_instruction(token, None);
+             return;
+         }
+@@ -2134,7 +2136,7 @@
+
+         // -> A comment token
+-        if token.token_type == TokenType::Comment {
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
+             // Insert a comment.
+-            self.insert_comment(token.comment_data(), None);
++            self.insert_comment_or_instruction(token, None);
+             return;
+         }
+@@ -2228,7 +2230,7 @@
+
+         // -> A comment token
+-        if token.token_type == TokenType::Comment {
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
+             // Insert a comment.
+-            self.insert_comment(token.comment_data(), None);
++            self.insert_comment_or_instruction(token, None);
+             return;
+         }
+@@ -2296,6 +2298,6 @@
+         }
+
+-        if token.token_type == TokenType::Comment {
+-            self.insert_comment(token.comment_data(), None);
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
++            self.insert_comment_or_instruction(token, None);
+             return;
+         }
+@@ -2471,6 +2473,6 @@
+         }
+
+-        if token.token_type == TokenType::Comment {
+-            self.insert_comment(token.comment_data(), None);
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
++            self.insert_comment_or_instruction(token, None);
+             return;
+         }
+@@ -2854,5 +2856,5 @@
+         // -> A DOCTYPE token
+         if token.token_type == TokenType::Character
+-            || token.token_type == TokenType::Comment
++            || matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction)
+             || token.token_type == TokenType::Doctype
+         {
+@@ -2980,8 +2982,8 @@
+
+         // -> A comment token
+-        if token.token_type == TokenType::Comment {
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
+             // Insert a comment as the last child of the first element in the stack of open elements (the html element).
+             if let Some(html) = self.stack_of_open_elements.first() {
+-                self.append_comment_to_node(html.handle, token.comment_data());
++                self.append_comment_or_instruction(html.handle, token);
+             }
+             return;
+@@ -3036,8 +3038,8 @@
+     fn handle_after_after_body(&mut self, token: &mut Token) {
+         // -> A comment token
+-        if token.token_type == TokenType::Comment {
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
+             // Insert a comment as the last child of the Document object.
+             let document = self.document_node();
+-            self.append_comment_to_node(document, token.comment_data());
++            self.append_comment_or_instruction(document, token);
+             return;
+         }
+@@ -3074,8 +3076,8 @@
+     fn handle_after_after_frameset(&mut self, token: &mut Token) {
+         // -> A comment token
+-        if token.token_type == TokenType::Comment {
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
+             // Insert a comment as the last child of the Document object.
+             let document = self.document_node();
+-            self.append_comment_to_node(document, token.comment_data());
++            self.append_comment_or_instruction(document, token);
+             return;
+         }
+@@ -3140,7 +3142,7 @@
+
+         // -> A comment token
+-        if token.token_type == TokenType::Comment {
++        if matches!(token.token_type, TokenType::Comment | TokenType::ProcessingInstruction) {
+             // Insert a comment.
+-            self.insert_comment(token.comment_data(), None);
++            self.insert_comment_or_instruction(token, None);
+             return;
+         }
+@@ -4050,31 +4052,29 @@
+
+     // https://html.spec.whatwg.org/multipage/parsing.html#insert-a-comment
+-    fn insert_comment(&mut self, data: Utf16View<'_>, insertion_location: Option<AdjustedInsertionLocation>) {
+-        // 1. If the parser's parser sanitizer configuration is non-null and the parser's parser sanitizer configuration
+-        //    does not allow comments, then return.
+-        if self.sanitizing && !self.sanitizer_allows_comments {
++    fn insert_comment_or_instruction(&mut self, token: &Token, insertion_location: Option<AdjustedInsertionLocation>) {
++        if token.token_type == TokenType::Comment && self.sanitizing && !self.sanitizer_allows_comments {
+             return;
+         }
+-
+-        // 2. Let data be the data given in the comment token being processed.
+         self.flush_character_insertions();
+-
+-        // 3. Let (targetParent, referenceChild) be the adjusted insertion location given insertionLocation.
+         let insertion_location = self.limit_nesting_depth(self.adjusted_insertion_location(insertion_location));
+-
+-        // 4. Let comment be the result of creating a comment node given targetParent's node document and data.
+-        // NB: The host creates the comment in the parser document; insertion adopts it into targetParent's document.
+-        let comment = self.create_comment(data);
+-
+-        // 5. Insert comment into targetParent before referenceChild.
+-        self.insert_node_at_insertion_location(insertion_location, comment);
++        let node = match &token.payload {
++            TokenPayload::Comment(data) => self.create_comment(data.as_slice()),
++            TokenPayload::ProcessingInstruction { target, data } => {
++                let Some(node) = (self.dom.create_instruction)(&mut self.host, target.as_slice(), data.as_slice()) else {
++                    return;
++                };
++                node
++            }
++            _ => unreachable!(),
++        };
++        self.insert_node_at_insertion_location(insertion_location, node);
+     }
+
+-    fn append_comment_to_node(&mut self, parent: TreeNode, data: Utf16View<'_>) {
++    fn append_comment_or_instruction(&mut self, parent: TreeNode, token: &Token) {
+         let insertion_location = AdjustedInsertionLocation {
+             parent,
+             offset: APPEND_CHILD_OFFSET,
+         };
+-        self.insert_comment(data, Some(insertion_location));
++        self.insert_comment_or_instruction(token, Some(insertion_location));
+     }
+
+@@ -4520,4 +4520,5 @@
+                 .find(|node| node.handle == parent)
+                 .and_then(|node| node.template_content)
++                .or_else(|| (self.dom.template_contents_of)(&self.host, parent))
+         };
+         if let Some(template_content) = template_content {
+@@ -5770,5 +5771,4 @@
+     fn is_end_tag_one_of(&self, names: &TagSet) -> bool;
+     fn is_parser_whitespace(&self) -> bool;
+-    fn comment_data(&self) -> Utf16View<'_>;
+     fn doctype_data(&self) -> &crate::token::DoctypeData;
+     fn attribute(&self, name: KnownName) -> Option<Utf16View<'_>>;
+@@ -5812,11 +5812,4 @@
+     }
+
+-    fn comment_data(&self) -> Utf16View<'_> {
+-        let TokenPayload::Comment(data) = &self.payload else {
+-            return Utf16View::Latin1(&[]);
+-        };
+-        data.as_slice()
+-    }
+-
+     fn doctype_data(&self) -> &crate::token::DoctypeData {
+         let TokenPayload::Doctype(data) = &self.payload else {
+--- a/Libraries/LibWeb/HTML/Parser/Rust/src/parser/test_host.rs
++++ b/Libraries/LibWeb/HTML/Parser/Rust/src/parser/test_host.rs
+@@ -34,4 +34,5 @@
+     Text(String),
+     Comment,
++    ProcessingInstruction,
+ }
+
+@@ -234,4 +235,9 @@
+     create_document_type: TestHost::create_document_type,
+     create_comment: TestHost::create_comment,
++    create_instruction: |_, _, _| Some(handle(with_fake_dom(|dom| dom.create_node(FakeNodeKind::ProcessingInstruction)))),
++    template_contents_of: |_, node| {
++        let content = with_fake_dom(|dom| dom.node(id(node)).template_content);
++        (content != 0).then(|| handle(content))
++    },
+     insert_text: TestHost::insert_text,
+     add_missing_attribute: TestHost::add_missing_attribute,
+--- a/Libraries/LibWeb/Rust/src/html/parser.rs
++++ b/Libraries/LibWeb/Rust/src/html/parser.rs
+@@ -751,4 +751,21 @@
+ }
+
++fn create_instruction(host: &mut HostParser<'_>, target: Utf16View<'_>, data: Utf16View<'_>) -> Option<TreeNode> {
++    let (parser, main_thread) = ParserRun::of_mut(host);
++    if let Some(config) = parser.sanitizer_configuration.get() {
++        let name = ak::Utf16String::from(target);
++        let allowed = match &config.processing_instructions {
++            Some(list) => list.contains(&name),
++            None => !config.remove_processing_instructions.as_ref().is_some_and(|list| list.contains(&name)),
++        };
++        if !allowed {
++            return None;
++        }
++    }
++    Some(tree_node(node_objects::create_processing_instruction(
++        main_thread, parser.document(), data.into(), fly_string_from_view(target),
++    )))
++}
++
+ fn append_child(host: &mut HostParser<'_>, parent: TreeNode, child: TreeNode) {
+     let (_, main_thread) = ParserRun::of_mut(host);
+@@ -1097,4 +1114,9 @@
+     create_document_type,
+     create_comment,
++    create_instruction,
++    template_contents_of: |_, node| {
++        let parent = node_of(node);
++        (parent.class_id() == NodeClassId::HTMLTemplateElement).then(|| tree_node(template_contents(parent)))
++    },
+     insert_text,
+     add_missing_attribute,
+--- a/Libraries/LibWeb/Rust/src/dom/html_serialization.rs
++++ b/Libraries/LibWeb/Rust/src/dom/html_serialization.rs
+@@ -383,5 +383,4 @@
+                 // Append "<?", followed by the value of current node's target, U+0020 SPACE, the value of current
+                 // node's data, and "?>".
+-                // FIXME: Use "?>" as the processing instruction terminator.
+                 append_ascii(self.markup, "<?");
+                 let target = current_node
+@@ -393,5 +392,5 @@
+                 append_ascii(self.markup, " ");
+                 push_units(self.markup, current_node.read(self.main_thread).data().units());
+-                append_ascii(self.markup, ">");
++                append_ascii(self.markup, "?>");
+             }
+             // -> If current node is a DocumentType
+--- a/Libraries/LibWeb/Bindings/Rust/src/loader/source_highlighter.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/loader/source_highlighter.rs
+@@ -232,5 +232,7 @@
+                 }
+             }
+-            TokenPayload::Comment(_) => spans.push(range_between(token.start_offset, token.end_offset), "comment"),
++            TokenPayload::Comment(_) | TokenPayload::ProcessingInstruction { .. } => {
++                spans.push(range_between(token.start_offset, token.end_offset), "comment")
++            }
+             TokenPayload::None if token.token_type == TokenType::EndOfFile => break,
+             // FIXME: Give the doctype a style.
