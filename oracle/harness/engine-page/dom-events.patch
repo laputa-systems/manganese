@@ -1,5 +1,5 @@
 diff --git a/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs b/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
-index 5d53836f..686593b9 100644
+index 5d53836f..6a47f103 100644
 --- a/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
 @@ -13,6 +13,7 @@ use core::ffi::c_void;
@@ -10,13 +10,13 @@ index 5d53836f..686593b9 100644
  use libjs_rust::api::{Gc, Realm, Trace, Vm};
  use libweb_rust::dom::bindings::{self as dom_bindings, EventCell};
  use libweb_rust::dom::direct_getters::{Field, FieldKind, flag16};
-@@ -305,12 +306,34 @@ impl MouseEvent {
+@@ -305,12 +306,40 @@ impl MouseEvent {
          self.client_y(cx)
      }
 
 -    pub(crate) fn offset_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
 -        Ok(self.coordinate(self.data.get().offset_x))
-+    fn dispatched_offset(&self, cx: &BrandedCallContext<'_>) -> Option<CssPixelPoint> {
++    fn dispatched_offset(&self, cx: &BrandedCallContext<'_>) -> Option<(f64, f64)> {
 +        let event = self.event().core();
 +        if !event.dispatch() || event.is_trusted() {
 +            return None;
@@ -33,19 +33,25 @@ index 5d53836f..686593b9 100644
 +            CssPixels::nearest_value_for(data.client_x),
 +            CssPixels::nearest_value_for(data.client_y),
 +        );
-+        libweb_rust::dom::cssom_view::with_mouse_event_geometry(cx, document.cell(), |geometry| {
++        let offset = libweb_rust::dom::cssom_view::with_mouse_event_geometry(cx, document.cell(), |geometry| {
 +            geometry.offset(node.cell(), point)
-+        })
++        })?;
++        // Layout uses fixed-point pixels. Apply its displacement to the original
++        // coordinates so subpixel input survives until the WebIDL getter.
++        Some((
++            data.client_x + (offset.x.to_double() - point.x.to_double()),
++            data.client_y + (offset.y.to_double() - point.y.to_double()),
++        ))
      }
 
 -    pub(crate) fn offset_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
 -        Ok(self.coordinate(self.data.get().offset_y))
 +    pub(crate) fn offset_x(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
-+        Ok(self.coordinate(self.dispatched_offset(cx).map_or(self.data.get().offset_x, |p| p.x.to_double())))
++        Ok(self.coordinate(self.dispatched_offset(cx).map_or(self.data.get().offset_x, |(x, _)| x)))
 +    }
 +
 +    pub(crate) fn offset_y(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
-+        Ok(self.coordinate(self.dispatched_offset(cx).map_or(self.data.get().offset_y, |p| p.y.to_double())))
++        Ok(self.coordinate(self.dispatched_offset(cx).map_or(self.data.get().offset_y, |(_, y)| y)))
      }
 
      pub(crate) fn ctrl_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {

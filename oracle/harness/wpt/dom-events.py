@@ -5,6 +5,21 @@ from dom_replay import Case, run
 
 if __name__ == '__main__':
     cases = [
+        Case('fractional-offset', """(() => {
+            const node = document.createElement('div');
+            node.style.cssText = 'position:absolute;left:0;top:0;width:10px;height:10px';
+            const values = [];
+            node.addEventListener('pointermove', e => values.push(e.offsetX, e.offsetY));
+            node.addEventListener('mousemove', e => values.push(e.offsetX, e.offsetY));
+            const fire = () => {
+                node.dispatchEvent(new PointerEvent('pointermove', {clientX:0.001, clientY:-0.001}));
+                node.dispatchEvent(new MouseEvent('mousemove', {clientX:0.999, clientY:-0.001}));
+            };
+            fire();
+            document.body.append(node);
+            fire();
+            return values.join(',');
+        })()""", '0.001,-0.001,0,-1,0.001,-0.001,0,-1'),
         Case('event-offset', """(() => {
             document.body.style.margin = '0';
             const event = new MouseEvent('click', {clientX:50, clientY:60, bubbles:true});
