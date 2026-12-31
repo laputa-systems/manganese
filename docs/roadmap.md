@@ -164,6 +164,16 @@ This is the single plan for this repository: all current and future work, and th
   changed since the navigation replay. These builds qualify behavior
   only and leave the published pins unchanged.
 
+  **Shared renderer budget.** Run
+  [the seven-page trial](../oracle/harness/engine-page/reactor_pool.py)
+  under the same 384 MiB session cap. Crabc `96427caf` and musl
+  `2153b6fa` each passed three consecutive Linux runs with the
+  256 MiB pool unchanged. Every page peaked below 64 MiB. The pool
+  recorded local OOM events, the affected children recorded group
+  kills and a new page evaluated JavaScript after cleanup.
+  Check `~/.local/share/manganese/aggregate-96427caf`. MNG-20 still
+  requires the Reactor guest.
+
   **Asset inventory.** The [resource check](../oracle/harness/engine-closure/README.md#embedded-browser-resources)
   found the same 21 byte-exact inputs in both storage candidates. Check
   `~/.local/share/manganese/assets-2737f357` for reports and both rejection
@@ -724,6 +734,26 @@ This is the single plan for this repository: all current and future work, and th
   DOM parsing documents with 1,763/1,845 required cases and no
   missing resource. Keep the four losses open. Check both custom
   element documents, large select and table spans under the same limits.
+
+  The full Crabc `96427caf` replay against Vanadium `1a8b35f`
+  and WPT `ce7ec4ba` failed. Each profile ran 5,547 documents and
+  completed five areas. The first passed 174,673/177,296 required
+  cases (87.88% equal-weight mean) with four disconnects. The second
+  passed 174,671 (87.84%) with six. Each timed out five times. The
+  two dynamic markup counter documents exchanged timeout and
+  incomplete outcomes. Two CSS references passed only in the first
+  profile. Verify `SHA256SUMS` in
+  `~/.local/share/manganese/web-96427caf/full` for the invocation,
+  individual rows, area counts and all four disagreements.
+
+  The separate `isolated` replay in the same store sampled the
+  renderer's local counters during navigation. On Crabc, the large
+  select, table spans and ElementInternals cases each reached the
+  64 MiB page cap and recorded a group kill. The cyclic adoption
+  case disconnected without a recorded OOM. On musl the first two
+  and the cyclic case timed out during navigation. ElementInternals
+  recorded a group kill. Neither pool hit its shared limit. These
+  diagnostics give no credit toward the full run.
 
   The embedded browser also compares [whole areas](../oracle/harness/engine-page/README.md#whole-web-areas)
   in two fresh profiles. At `f98f2160` it passed 55/55 required cases
