@@ -1,0 +1,25 @@
+--- a/crates/devtools-endpoint/src/endpoint.rs
++++ b/crates/devtools-endpoint/src/endpoint.rs
+@@ -618,2 +618,16 @@
+ impl EventPublisher {
++    /// Dispatch a trusted Ctrl+Shift+S to the first enabled package claiming it.
++    pub fn save_command(&self, frame: &str, document: &CommittedDocument) -> bool {
++        let Some(handler) = self.0.upgrade() else { return false; };
++        let registry = handler.registry();
++        let Some(page) = registry.selected_page(registry.active_window()) else { return false; };
++        let displayed = &document.target.0;
++        if document.is_closed() || page.id != frame || !page.closed().same_channel(displayed)
++            || registry.caller_popup(displayed).is_some() { return false; }
++        let Ok(Some(tab)) = page.extension_tab() else { return false; };
++        let Some(window) = u32::try_from(page.window_id()).ok().and_then(std::num::NonZeroU32::new) else { return false; };
++        registry.extensions.iter().any(|info| info.enabled
++            && info.observer.as_ref().is_some_and(|route| route.save_command(tab, window)))
++    }
++
+     /// A replaced page, an action popup or a full navigation queue refuses the command.
+--- a/crates/devtools-endpoint/src/registry.rs
++++ b/crates/devtools-endpoint/src/registry.rs
+@@ -294,2 +294,3 @@
+ pub trait TabObserver: Send + Sync {
++    fn save_command(&self, tab: std::num::NonZeroU32, window: std::num::NonZeroU32) -> bool;
+     fn notify(&self, tab: std::num::NonZeroU32, window: std::num::NonZeroU32, change: TabChange);

@@ -126,6 +126,7 @@ impl WorkerAsset {
 
 enum Delivery {
     Alarm(Alarm),
+    Command { tab: NonZeroU32, window: NonZeroU32, name: String },
     Inspect(devtools_endpoint::endpoint::RendererCommand),
     ClientReply(Vec<u8>),
     Fetched { serial: NonZeroU64, asset: Option<WorkerAsset> },
@@ -139,9 +140,16 @@ enum Delivery {
 }
 
 #[derive(Clone)]
-pub(crate) struct Route(Sender<Delivery>);
+pub(crate) struct Route(Sender<Delivery>, Option<String>);
 
 impl TabObserver for Route {
+    fn save_command(&self, tab: NonZeroU32, window: NonZeroU32) -> bool {
+        let Some(name) = &self.1 else { return false; };
+        // A full queue must not hand the shortcut to another installed package.
+        let _ = self.0.try_send(Delivery::Command { tab, window, name: name.clone() });
+        true
+    }
+
     fn notify(&self, tab: NonZeroU32, window: NonZeroU32, change: TabChange) {
         let event = match change {
             TabChange::Loading => TabEvent::Loading,
@@ -525,7 +533,7 @@ pub(crate) struct Background {
 impl Background {
     pub(crate) fn module(extension: &str, path: &str, mut preload: String, source: &str,
         settings: Option<StorageKey>, package: Option<Rc<crate::extensions::ExtensionPackage>>,
-        hosts: &[url_parser::Url], alarms: bool) -> io::Result<(Route, Self)> {
+        hosts: &[url_parser::Url], alarms: bool, command: Option<String>) -> io::Result<(Route, Self)> {
         let preload_bytes = preload.len().try_into().map_err(|_| invalid())?;
         if source.is_empty() || preload.len() + source.len() > web_protocol::MAX_SCRIPT {
             return Err(invalid());
@@ -534,7 +542,7 @@ impl Background {
         let (sender, calls) = channel::bounded(MAX_QUEUED);
         let address = format!("chrome-extension://{extension}/{path}");
         let json_origins = hosts.iter().filter(|url| url.scheme() == "https").map(url_parser::Url::origin).collect();
-        Ok((Route(sender), Self { extension: extension.to_owned(), json_origins, address, preload_bytes, body: preload.into_bytes(), calls, settings, package, alarm_grant: alarms, alarms: RefCell::default() }))
+        Ok((Route(sender, command), Self { extension: extension.to_owned(), json_origins, address, preload_bytes, body: preload.into_bytes(), calls, settings, package, alarm_grant: alarms, alarms: RefCell::default() }))
     }
 
     async fn alarm_due(&self) -> io::Result<Delivery> {
@@ -562,7 +570,7 @@ impl Background {
             let first = or(call, self.alarm_due()).await?;
             match &first {
                 Delivery::Reset | Delivery::Port { .. } => continue,
-                Delivery::Alarm(_) if !self.alarm_grant || !events.extension_enabled(&self.extension) => continue,
+                delivery if !self.granted(delivery, events) => continue,
                 Delivery::Message(call) if call.reply.is_closed() => continue,
                 Delivery::Connect { port, .. } if port.is_closed() => continue,
                 _ => {}
@@ -598,13 +606,21 @@ impl Background {
         or(async { let _ = stopped.recv().await; Ok(()) }, self.drive(worker, target, first, scripts, events)).await
     }
 
+    fn granted(&self, delivery: &Delivery, events: &EventPublisher) -> bool {
+        match delivery {
+            Delivery::Alarm(_) => self.alarm_grant && events.extension_enabled(&self.extension),
+            Delivery::Command { .. } => events.extension_enabled(&self.extension),
+            _ => true,
+        }
+    }
+
     async fn drive(&self, mut worker: Agent<'_>, mut target: super::Registration, first: Delivery,
                    scripts: &Sender<HostCall>, events: &EventPublisher) -> io::Result<()> {
         let mut exception_id = 0;
         let (replies, incoming) = channel::bounded(MAX_QUEUED);
         let mut window = Weak::new();
         self.sync_client(&mut worker, &mut window).await?;
-        if !matches!(first, Delivery::Alarm(_)) || (self.alarm_grant && events.extension_enabled(&self.extension)) {
+        if self.granted(&first, events) {
             worker.send(first).await?;
         }
         let mut last_request = 0;
@@ -747,7 +763,7 @@ impl Background {
             if let Some(call) = or(alarm, ordinary).await? {
                 match call {
                     Delivery::Reset => return Ok(()),
-                    Delivery::Alarm(_) if !self.alarm_grant || !events.extension_enabled(&self.extension) => {},
+                    ref delivery if !self.granted(delivery, events) => {},
                     Delivery::Inspect(command) => {
                         if !command.client().is_active() { continue; }
                         if let Some((evaluation, script)) = crate::devtools::WorkerEvaluation::start(command, target.unique()) {
@@ -893,6 +909,10 @@ impl<'a> Agent<'a> {
                 let reply = self.turn(ToPage::AlarmFired { id: self.next, name, scheduled_ms, period_ms }, None).await?;
                 if !matches!(reply, FromPage::Completed { .. }) { return Err(invalid()); }
             }
+            Delivery::Command { tab, window, name } => {
+                let reply = self.turn(ToPage::ExtensionCommand { id: self.next, tab, window, name }, None).await?;
+                if !matches!(reply, FromPage::Completed { .. }) { return Err(invalid()); }
+            }
             Delivery::Tab { tab, window, event } => {
                 let reply = self.turn(ToPage::ExtensionTab { id: self.next, tab, window, event }, None).await?;
                 if !matches!(reply, FromPage::Completed { .. }) { return Err(invalid()); }
@@ -968,7 +988,7 @@ mod tests {
 
     #[test]
     fn waiting_for_an_alarm_releases_the_schedule_when_cancelled() {
-        let (_, background) = Background::module("orders", "worker.js", String::new(), "0", None, None, &[], true).unwrap();
+        let (_, background) = Background::module("orders", "worker.js", String::new(), "0", None, None, &[], true, None).unwrap();
         assert!(smol::block_on(smol::future::poll_once(background.alarm_due())).is_none());
         background.alarms.borrow_mut().create(true, 1_000, "orders".into(), 30_000, 0).unwrap();
         assert_eq!(background.alarms.borrow().next(), Some(31_000));
@@ -977,7 +997,7 @@ mod tests {
     #[test]
     fn manifest_reads_are_scoped_to_exact_https_origins() {
         let hosts = ["https://api.example/*", "http://local.example/*"].map(|host| url_parser::Url::parse(host).unwrap());
-        let (_, worker) = Background::module("orders", "worker.js", String::new(), "0", None, None, &hosts, false).unwrap();
+        let (_, worker) = Background::module("orders", "worker.js", String::new(), "0", None, None, &hosts, false, None).unwrap();
         let may_read = |url| worker.json_origins.contains(&url_parser::Url::parse(url).unwrap().origin());
         assert!(may_read("https://api.example/v0/item/23.json"));
         for address in ["http://api.example/", "https://api.example.other/", "https://api.example:8443/",
@@ -1045,7 +1065,7 @@ mod tests {
         let mut mailbox = Mailbox::default();
         let tab = NonZeroU32::new(7).unwrap();
         assert!(mailbox.from_website(message(package, 1), tab, url).is_err());
-        mailbox.allow_external(package, &Route(tx));
+        mailbox.allow_external(package, &Route(tx, None));
         assert!(mailbox.from_website(order(None, 1), tab, url).is_err());
         assert!(mailbox.from_website(message(package, 1), tab, &"a".repeat(web_protocol::MAX_EXTENSION_URL + 1)).is_err());
         assert!(mailbox.from_website(ExtensionMessage { payload: Payload::Connect(package.into()), ..order(None, 1) }, tab, url).is_err());
@@ -1068,7 +1088,7 @@ mod tests {
         let (sender, worker) = channel::bounded(1);
         let slot = WorldSlot::new(1).unwrap();
         let mut page = Mailbox::default();
-        page.bind(Some(slot), &Route(sender));
+        page.bind(Some(slot), &Route(sender, None));
         let copy = |number| ExtensionMessage {
             payload: Payload::WriteClipboard("Tea".into()), ..order(Some(slot), number)
         };
@@ -1097,7 +1117,7 @@ mod tests {
     #[test]
     fn reply_channels_are_private_to_the_injected_document_and_slot() {
         let (tx, rx) = channel::bounded(3);
-        let route = Route(tx);
+        let route = Route(tx, None);
         let slot = Some(WorldSlot::new(1).unwrap());
         let mut a = Mailbox::default();
         a.bind(slot, &route);
@@ -1127,7 +1147,7 @@ mod tests {
     #[test]
     fn independent_documents_can_reuse_the_same_local_port_number() {
         let (tx, rx) = channel::bounded(8);
-        let route = Route(tx);
+        let route = Route(tx, None);
         let mut a = Mailbox::default();
         let mut b = Mailbox::default();
         let slot = Some(WorldSlot::new(2).unwrap());
@@ -1166,7 +1186,7 @@ mod tests {
     fn rejected_connections_notify_the_document_without_retaining_ports() {
         let (tx, rx) = channel::bounded(1);
         let mut page = Mailbox::default();
-        page.bind(None, &Route(tx));
+        page.bind(None, &Route(tx, None));
         for id in 1..=2 {
             let connect = ExtensionMessage {
                 slot: None, serial: NonZeroU32::new(id).unwrap(), payload: Payload::Connect(String::new()),
@@ -1186,7 +1206,7 @@ mod tests {
     #[test]
     fn tab_events_share_message_order_and_overflow_invalidates_worker_state() {
         let (tx, rx) = channel::bounded(2);
-        let route = Route(tx);
+        let route = Route(tx, None);
         let tab = NonZeroU32::new(23).unwrap();
         let window = NonZeroU32::new(7).unwrap();
         let mut document = Mailbox::default();
@@ -1212,7 +1232,7 @@ mod tests {
         let (tx, _rx) = channel::bounded(1);
         let open = || {
             let mut page = Mailbox::default();
-            page.bind(None, &Route(tx.clone()));
+            page.bind(None, &Route(tx.clone(), None));
             documents.register(&mut page).unwrap();
             page
         };
@@ -1227,7 +1247,7 @@ mod tests {
         assert_eq!(read(&mut second), request);
         let answer = |value: &str| ExtensionMessage { payload: Payload::DocumentReply(value.into()), ..request.clone() };
         let mut stranger = Mailbox::default();
-        stranger.bind(None, &Route(tx));
+        stranger.bind(None, &Route(tx, None));
         assert!(stranger.submit(answer("42"), None).is_err());
         let mut forged = answer("99");
         forged.serial = serial;
@@ -1259,7 +1279,7 @@ mod tests {
     fn only_the_worker_can_decline_a_reply_on_a_live_request() {
         let (tx, rx) = channel::bounded(1);
         let mut page = Mailbox::default();
-        page.bind(None, &Route(tx));
+        page.bind(None, &Route(tx, None));
         let ignored = ExtensionMessage { payload: Payload::Unanswered, ..order(None, 1) };
         assert!(page.submit(ignored.clone(), None).is_err());
         page.submit(order(None, 1), None).unwrap();
@@ -1272,7 +1292,7 @@ mod tests {
     fn a_full_worker_queue_closes_only_the_unaccepted_request() {
         let (tx, rx) = channel::bounded(1);
         let mut page = Mailbox::default();
-        page.bind(None, &Route(tx));
+        page.bind(None, &Route(tx, None));
         page.submit(order(None, 1), None).unwrap();
         page.submit(order(None, 2), None).unwrap();
         let reply = smol::block_on(std::future::poll_fn(|cx| page.poll(cx)));

@@ -306,6 +306,40 @@ fn content_script(
     Ok(ContentScript { origins, scripts, world })
 }
 
+fn save_command(tokens: &mut Tokenizer<'_>) -> io::Result<String> {
+    begin(tokens, Token::MapStart)?;
+    let name = string(tokens)?;
+    if name.is_empty() || name.len() > web_protocol::MAX_EXTENSION_COMMAND_NAME
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return Err(invalid());
+    }
+    begin(tokens, Token::MapStart)?;
+    let (mut description, mut shortcut) = (false, false);
+    while tokens.token() != Token::Stop {
+        match string(tokens)?.as_str() {
+            "description" if !description && !string(tokens)?.trim().is_empty() => description = true,
+            "suggested_key" if !shortcut => {
+                begin(tokens, Token::MapStart)?;
+                let mut mac = false;
+                while tokens.token() != Token::Stop {
+                    match string(tokens)?.as_str() {
+                        "default" if !shortcut && string(tokens)? == "Ctrl+Shift+S" => shortcut = true,
+                        "mac" if !mac && string(tokens)? == "Command+Shift+S" => mac = true,
+                        _ => return Err(invalid()),
+                    }
+                }
+                tokens.next();
+                if !shortcut { return Err(invalid()); }
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    tokens.next();
+    if !shortcut || !description || tokens.token() != Token::Stop { return Err(invalid()); }
+    tokens.next();
+    Ok(name)
+}
+
 fn module_worker(tokens: &mut Tokenizer<'_>) -> io::Result<String> {
     begin(tokens, Token::MapStart)?;
     let (mut path, mut module) = (None, false);
@@ -441,6 +475,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let mut key = None;
         let mut options_page = None;
         let mut background = None;
+        let mut command = None;
         let mut external = Vec::new();
         let mut request_hosts = Vec::new();
         let mut web_request = false;
@@ -501,6 +536,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     request_hosts = strings(&mut tokens)?.iter().map(|s| pattern(s)).collect::<io::Result<_>>()?;
                 }
                 "externally_connectable" if external.is_empty() => external = external_matches(&mut tokens)?,
+                "commands" if command.is_none() => command = Some(save_command(&mut tokens)?),
                 "background" if background.is_none() => background = Some(module_worker(&mut tokens)?),
                 "action" if popup.is_none() => {
                     let (path, title) = action_popup(&mut tokens, &dir)?;
@@ -536,7 +572,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let rule = ruleset.map(|path| HeaderRule::read(&dir, &path, &request_hosts)).transpose()?;
         if !web_request { request_hosts.clear(); }
         if storage && (pages.is_empty() || !groups.is_empty()) { return Err(invalid()); }
-        if alarms && background.is_none() { return Err(invalid()); }
+        if (alarms || command.is_some()) && background.is_none() { return Err(invalid()); }
         if active_tab && popup.is_none() { return Err(invalid()); }
         if downloads && !offscreen { return Err(invalid()); }
         if (scripting || offscreen) && (background.is_none() || pages.is_empty()) { return Err(invalid()); }
@@ -582,10 +618,10 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                 preload.push(',');
                 preload.push_str(if enabled { install } else { "undefined" });
             }
-            preload.push(')');
+            preload.push_str(if command.is_some() { ",true)" } else { ",false)" });
             let source = read(&dir, &path, package_bytes.min(MAX_SCRIPT))?;
             package_bytes = package_bytes.checked_sub(preload.len() + source.len()).ok_or_else(invalid)?;
-            let (route, worker) = Background::module(&id, &path, preload, &source, settings, package.clone(), &request_hosts, alarms)?;
+            let (route, worker) = Background::module(&id, &path, preload, &source, settings, package.clone(), &request_hosts, alarms, command)?;
             workers.push(worker);
             Some(route)
         } else { None };
@@ -653,6 +689,23 @@ mod tests {
         assert!(policy(r#"{"extension_pages":"script-src 'self'; object-src 'none'"}"#).is_ok());
         assert!(policy(r#"{"extension_pages":"script-src 'self' 'unsafe-eval'"}"#).is_err());
         assert!(policy(r#"{"extension_pages":"script-src 'self'; object-src 'none'","sandbox":"none"}"#).is_err());
+    }
+
+    #[test]
+    fn require_one_declared_save_shortcut() {
+        let parse = |input: &str| {
+            let data = to_cbor(input.as_bytes()).unwrap();
+            save_command(&mut Tokenizer::new(&data))
+        };
+        let entry = r#""save-page":{"suggested_key":{"default":"Ctrl+Shift+S","mac":"Command+Shift+S"},"description":"Save"}"#;
+        let valid = format!("{{{entry}}}");
+        assert_eq!(parse(&valid).unwrap(), "save-page");
+        assert!(parse(&format!("{{{entry},{entry}}}")).is_err());
+        for invalid in [valid.replace("save-page", ""), valid.replace("save-page", "a b"),
+            valid.replace("Ctrl+Shift+S", "Ctrl+S"), valid.replace("default", "linux"),
+            valid.replace("description", "global"), valid.replace("Save", " ")] {
+            assert!(parse(&invalid).is_err());
+        }
     }
 
     #[test]

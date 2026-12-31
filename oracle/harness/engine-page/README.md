@@ -1656,6 +1656,25 @@ Worker imports and direct network access remain unavailable.
 [Website senders](#messages-from-websites) have a separate route.
 [Named ports](#internal-extension-ports) have a separate lifetime.
 
+An installed module worker can declare one named command for
+`Ctrl+Shift+S` in `commands`. Give it a description and a
+`suggested_key.default` of `Ctrl+Shift+S`. The parser also accepts
+`Command+Shift+S` as the manifest's Mac suggestion. The command
+name accepts 1 to 64 ASCII letters, digits, hyphens or underscores.
+Only a trusted desktop press on the displayed active page can fire
+`chrome.commands.onCommand`. The callback receives the name and the
+active tab's ID, window ID and active flag. This grants no URL access.
+The first enabled binding consumes the shortcut, including when
+its bounded worker queue is full. In that case the event is lost.
+
+Run `journey.py --browser "$browser" --limits delegated --window "$tools" --case extension-tabs`
+with the Tinyland tools below. The test checks for an unwanted
+worker before activation, then tests an unrelated chord, synthetic
+DOM input, duplicate listener registration and tab identity.
+In a second session without a debugger, a pending download must
+receive the shortcut first. Check the saved bytes and the rendered
+worker count before and after a second press.
+
 With the `alarms` permission, a background worker can use
 [`chrome.alarms.get`, `create` and `onAlarm`](extension-alarms.js).
 The browser holds up to 16 named schedules per extension in memory.

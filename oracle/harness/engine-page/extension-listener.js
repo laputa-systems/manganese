@@ -1,7 +1,7 @@
 // Event objects adapted from LibWeb/WebExtensions/ExtensionAPI.js at Ladybird 1f8ec02e.
 // Copyright (c) 2026-present, the Ladybird developers.
 // SPDX-License-Identifier: BSD-2-Clause. See ../engine-js/LICENSE.ladybird.
-(createPorts, installStorage, installScripting, installAction, installWebRequest, installOffscreen, installDownloads, installNotifications, installAlarms) => (storage, _query, _options, post) => {
+(createPorts, installStorage, installScripting, installAction, installWebRequest, installOffscreen, installDownloads, installNotifications, installAlarms, hasCommand) => (storage, _query, _options, post) => {
     const pending = new Map();
     let next = 0;
     function request(tab, kind, text) {
@@ -24,6 +24,8 @@
     const id = chrome.runtime.id;
     const {open: connect, receive, event, deliver} = createPorts(post, 0);
     const fired = installAlarms?.(request, event);
+    const commands = new Set();
+    if (hasCommand) chrome.commands = {onCommand: event(commands)};
     const connections = new Set();
     chrome.runtime.onConnect = event(connections);
     function sender(tab) {
@@ -83,6 +85,12 @@
         else post(0, serial, value);
     }
     return (serial, json, tab, result, status, detail) => {
+        if (status === 'command') {
+            for (const callback of [...commands]) {
+                try { callback(json, {id: tab, windowId: detail, active: true}); } catch {}
+            }
+            return;
+        }
         if (status === 'alarm') {
             fired(json);
             return;

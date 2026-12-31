@@ -407,6 +407,13 @@ impl Desktop {
                         }
                         continue;
                     }
+                    if !self.unavailable && tab.navigation.is_none() && key.transition == Transition::Pressed
+                        && key.modifiers & !(2 | 16) == 5 && matches!(key.keysyms.as_slice(), [0x53 | 0x73])
+                        && publisher.save_command(&tab.frame, &tab.document)
+                    {
+                        self.shortcuts.push(key.evdev);
+                        continue;
+                    }
                     if key.transition == Transition::Pressed && let Some(command) = navigation(key) {
                         self.shortcuts.push(key.evdev);
                         publisher.navigate_displayed(&tab.frame, &tab.document, command);

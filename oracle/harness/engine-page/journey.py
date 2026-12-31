@@ -5608,7 +5608,126 @@ def window_checkout(browser: Path, tools: Path) -> None:
         print('Tinyland followed a link, submitted a GET form and opened the receipt without CDP', flush=True)
 
 
+def extension_commands(browser: Path, tools: Path) -> None:
+    manifest = {
+        'manifest_version': 3, 'name': 'Notebook', 'version': '1',
+        'commands': {'save-to-tansu': {'suggested_key': {'default': 'Ctrl+Shift+S', 'mac': 'Command+Shift+S'},
+                                       'description': 'Save this page to Tansu'}},
+        'background': {'type': 'module', 'service_worker': 'worker.js'},
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['read.js'], 'run_at': 'document_start'}],
+    }
+    worker = """
+const seen = [];
+const record = (name, tab) => seen.push([name, tab.id, tab.windowId, tab.active]);
+chrome.commands.onCommand.addListener(record);
+chrome.commands.onCommand.addListener(record);
+chrome.runtime.onMessage.addListener((_, sender, respond) => respond([sender.tab.id, seen]));
+"""
+    content = """document.addEventListener('read', async () => {
+        document.documentElement.dataset.commands = JSON.stringify(await chrome.runtime.sendMessage('read'));
+    });
+    document.addEventListener('inspect', async () => {
+        const [, history] = await chrome.runtime.sendMessage('read');
+        document.documentElement.style.background = ['#216da6', '#99bb44'][history.length] || '#ff0000';
+    });"""
+    html = b"""<!doctype html><link rel=icon href=data:,><style>html{background:#36547b}body{margin:0}</style>
+        <button style="width:200px;height:70px" id=save>Save</button><script>
+        window.received = false;
+        onkeydown = e => {
+            if (e.isTrusted && e.key === 'x') window.received = true;
+            if (e.isTrusted && e.key === 'i') document.dispatchEvent(new Event('inspect'));
+        };
+        save.onclick = () => {
+            const link = document.createElement('a');
+            link.href = URL.createObjectURL(new Blob(['tea']));
+            link.download = 'tea.txt';
+            link.click();
+        };
+        </script>"""
+
+    def barrier(page: str) -> None:
+        text(client, page, "window.received = false; ''")
+        peer_key(runtime, 45)
+        end = time.monotonic() + 5
+        while text(client, page, 'String(window.received)') != 'true':
+            if time.monotonic() >= end:
+                raise TimeoutError('keyboard input did not reach the displayed page')
+            time.sleep(.025)
+
+    def observe(page: str, count: int) -> None:
+        barrier(page)
+        text(client, page, "delete document.documentElement.dataset.commands; document.dispatchEvent(new Event('read')); ''")
+        end = time.monotonic() + 5
+        while not (reply := text(client, page, "document.documentElement.dataset.commands || ''")):
+            if time.monotonic() >= end:
+                raise TimeoutError('missing command history')
+            time.sleep(.025)
+        tab, history = json.loads(reply)
+        window = client.send('Browser.getWindowForTarget', session=page)['windowId']
+        if type(tab) is not int or tab <= 0 or history != [['save-to-tansu', tab, window, True]] * count:
+            raise ValueError(f'unexpected command history for tab {tab} in window {window}: {history!r}')
+
+    with tempfile.TemporaryDirectory() as directory, application('', assets={'/menu': ('text/html', html)}) as (url, _, _, _):
+        home = Path(directory).resolve()
+        profile = home / 'profile'
+        profile.mkdir(mode=0o700)
+        root = profile / 'extension'
+        root.mkdir()
+        (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        (root / 'worker.js').write_text(worker, encoding='utf-8')
+        (root / 'read.js').write_text(content, encoding='utf-8')
+        with window_process(browser, tools, '--remote-debugging-port=0', f'--user-data-dir={profile}',
+                            environment={**os.environ, 'HOME': str(home)}) as (process, fd, runtime, output):
+            client = capture.Cdp(desktop_endpoint(process, fd))
+            try:
+                check_extensions(client, {})
+                with capture.visit(client, url) as disabled:
+                    wait_color(output, bytes.fromhex('36547bff'))
+                    peer_ctrl(runtime, 31, shift=True)
+                    barrier(disabled)
+                    targets = client.send('Target.getTargets')['targetInfos']
+                    if any(target['type'] == 'service_worker' for target in targets):
+                        raise ValueError('disabled shortcut started a worker')
+                client.send('Extensions.loadUnpacked', {'path': str(root)})
+                check_extensions(client, {root: 'Notebook'})
+                with capture.visit(client, url) as page:
+                    wait_color(output, bytes.fromhex('36547bff'))
+                    text(client, page, """document.dispatchEvent(new KeyboardEvent('keydown',
+                        {key:'S', code:'KeyS', ctrlKey:true, shiftKey:true, bubbles:true})); ''""")
+                    peer_ctrl(runtime, 31)
+                    peer_ctrl(runtime, 32, shift=True)
+                    observe(page, 0)
+                    peer_ctrl(runtime, 31, shift=True)
+                    observe(page, 1)
+                client.send('Browser.close')
+                if process.wait(timeout=10):
+                    raise RuntimeError('failed command session shutdown')
+            finally:
+                client.close()
+        with window_process(browser, tools, f'--load-extension={root}',
+                            environment={**os.environ, 'HOME': str(home)}) as (process, fd, runtime, output):
+            wait_color(output, bytes.fromhex('ffffffff'))
+            peer_ctrl(runtime, 38)
+            peer_address(runtime, url)
+            peer_key(runtime, 28)
+            wait_color(output, bytes.fromhex('36547bff'))
+            peer_click(runtime, 60, 30)
+            prompt = banner(output)
+            peer_ctrl(runtime, 31, shift=True)
+            banner(output, previous=prompt)
+            if (home / 'Downloads/tea.txt').read_bytes() != b'tea':
+                raise ValueError('shortcut did not confirm the offered download')
+            peer_key(runtime, 23)
+            wait_color(output, bytes.fromhex('216da6ff'))
+            peer_ctrl(runtime, 31, shift=True)
+            peer_key(runtime, 23)
+            wait_color(output, bytes.fromhex('99bb44ff'))
+            quit_window(process, fd, runtime)
+    print('Tinyland delivered one declared command to the active tab and honored download confirmation', flush=True)
+
+
 def desktop(browser: Path, tools: Path, source: Path) -> None:
+    extension_commands(browser, tools)
     window_order(browser, tools)
     window_checkout(browser, tools)
     assets = {
@@ -7818,6 +7937,8 @@ def run(browser: Native, case: Case) -> None:
         return
     if case is Case.EXTENSION_TABS:
         extension_tabs(browser)
+        if isinstance(browser, Window):
+            extension_commands(browser.binary, browser.tools)
         return
     if case is Case.EXTENSION_WORKER:
         extension_worker(browser)

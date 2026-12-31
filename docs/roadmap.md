@@ -180,6 +180,14 @@ This is the single plan for this repository: all current and future work, and th
   controls. MNG-126 still needs complete transformed-resource coverage and
   redistribution records, including the JPEG profile.
 
+  **Extension commands.** Vanadium `79c82b8f` delivers a named command
+  with the selected tab and window. Crabc `d6a6be9b` and musl
+  `55305f1c` passed the Tinyland `extension-tabs` test, all 100
+  journeys and the 178 protected contracts in both profiles.
+  Check `~/.local/share/manganese/commands-d6a6be9b`. The declared
+  Ctrl+Shift+S binding respects the standalone download prompt.
+  Full suite startup, site consent and packaged Wasm remain open.
+
   **Extension alarms.** Vanadium `40145143` adds worker-only requests
   and alarm delivery. Crabc `7f3c8a68` and musl `c2ef30b7` passed all
   100 journeys and the 178 protected contracts in both profiles.

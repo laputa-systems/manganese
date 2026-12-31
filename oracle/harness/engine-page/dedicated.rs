@@ -36,6 +36,7 @@ unsafe extern "C" {
     unsafe fn lb_run_service(address: Span, environment: Span, source: Span, module: bool) -> *mut c_void;
     unsafe fn lb_run_extension(address: Span, preload: Span, source: Span) -> *mut c_void;
     unsafe fn lb_notify_headers(tab: u32, details: Span) -> bool;
+    unsafe fn lb_notify_command(tab: u32, window: u32, name: Span) -> bool;
     unsafe fn lb_notify_alarm(details: Span) -> bool;
     unsafe fn lb_notify_tab(tab: u32, window: u32, event: c_int) -> bool;
     unsafe fn lb_external_message(serial: u32, tab: u32, url: Span, json: Span) -> bool;
@@ -460,7 +461,7 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
         let id = command.id();
         if id <= last { return Err(invalid()); }
         last = id;
-        if extension && !matches!(command, ToPage::EvaluateByValue { .. } | ToPage::TakeRequest { .. } | ToPage::ExtensionTab { .. } | ToPage::SentHeaders { .. } | ToPage::AlarmFired { .. } | ToPage::DispatchExternal { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }
+        if extension && !matches!(command, ToPage::EvaluateByValue { .. } | ToPage::TakeRequest { .. } | ToPage::ExtensionCommand { .. } | ToPage::ExtensionTab { .. } | ToPage::SentHeaders { .. } | ToPage::AlarmFired { .. } | ToPage::DispatchExternal { .. } | ToPage::DispatchExtension { .. } | ToPage::ExtensionResult { .. }
             | ToPage::CheckRequest { .. } | ToPage::Response { .. } | ToPage::NetworkError { .. }
             | ToPage::SetOffscreenClient { .. } | ToPage::Worker { event: WorkerEvent::Message(_), .. }) {
             return Err(invalid());
@@ -527,6 +528,11 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
                 };
                 // SAFETY: LibWeb copies both fields before this turn ends.
                 if !unsafe { lb_set_offscreen_client(span(name), span(url)) } { return Err(invalid()); }
+                FromPage::Completed { id }
+            }
+            ToPage::ExtensionCommand { tab, window, name, .. } if extension => {
+                // SAFETY: the active worker copies the validated name during this call.
+                if !unsafe { lb_notify_command(tab.get(), window.get(), span(name.as_bytes())) } { return Err(invalid()); }
                 FromPage::Completed { id }
             }
             ToPage::ExtensionTab { tab, window, event, .. } if extension => {
