@@ -283,8 +283,21 @@ This is the single plan for this repository: all current and future work, and th
   256 MiB pool unchanged. Every page peaked below 64 MiB. The pool
   recorded local OOM events, the affected children recorded group
   kills and a new page evaluated JavaScript after cleanup.
-  Check `~/.local/share/manganese/aggregate-96427caf`. MNG-20 still
-  requires the Reactor guest.
+  Check `~/.local/share/manganese/aggregate-96427caf`.
+
+  **Reactor pressure at `e01d8045`.** The diagnostic guest above
+  passed three [individual trials](../oracle/harness/engine-page/reactor_pressure.py)
+  and three [aggregate pairs](../oracle/harness/engine-page/reactor_aggregate.py).
+  A single 64 MiB victim left two siblings responsive. In the shared
+  trial seven pages reached 256 MiB together. Each stayed below
+  64 MiB and every pool kill matched an empty leaf. A second boot
+  repeated pressure, closed the six extra targets and evaluated
+  JavaScript in a fresh one. Browser exit removed all leaves.
+  An earlier replacement raced cleanup. All final runs admitted it
+  immediately. The refusal path has a separate deterministic test.
+  Verify `~/.local/share/manganese/pressure-be23a9a0/SHA256SUMS`,
+  especially `individual19-?.log` and `aggregate20b-?.log`.
+  MNG-19 and MNG-20 passed independent review.
 
   **Asset inventory.** The [resource check](../oracle/harness/engine-closure/README.md#embedded-browser-resources)
   found the same 21 byte-exact inputs in both storage candidates. Check
