@@ -108,6 +108,7 @@ struct Call {
 
 pub(super) enum WorkerAsset {
     Script(Vec<u8>),
+    Wasm(Vec<u8>),
     Json(Vec<u8>),
     Png(url_parser::Origin, Vec<u8>),
 }
@@ -117,9 +118,10 @@ impl WorkerAsset {
         use web_protocol::ResponseFormat;
         match self {
             Self::Script(bytes) => Some((ResponseFormat::Text, bytes)),
+            Self::Wasm(bytes) if events.extension_enabled(extension) => Some((ResponseFormat::Wasm, bytes)),
             Self::Png(origin, bytes) if events.granted_origin(extension, &origin) => Some((ResponseFormat::Png, bytes)),
             Self::Json(bytes) if events.extension_enabled(extension) => Some((ResponseFormat::Json, bytes)),
-            Self::Png(..) | Self::Json(_) => None,
+            Self::Png(..) | Self::Json(_) | Self::Wasm(_) => None,
         }
     }
 }
@@ -594,6 +596,7 @@ impl Background {
 
     async fn run(&self, first: Delivery, area: Option<ExtensionArea<'_>>, scripts: &Sender<HostCall>, events: &EventPublisher) -> io::Result<()> {
         let event = WorkerEvent::RunExtension {
+            allow_wasm: self.package.as_ref().is_some_and(|package| package.allow_wasm),
             address: self.address.clone(), preload_bytes: self.preload_bytes, bytes: self.body.len() as u32,
         };
         let worker = or(
@@ -659,8 +662,12 @@ impl Background {
                     let worker_id = target.id().to_owned();
                     answers.push(Box::pin(async move {
                         let asset = if !intercept_only && reference.starts_with('/') {
-                            self.package.as_ref().and_then(|package| package.worker_script(&reference))
-                                .map(|bytes| WorkerAsset::Script(bytes.to_vec()))
+                            self.package.as_ref().and_then(|package| package.worker_asset(&reference))
+                                .map(|bytes| if reference.ends_with(".wasm") {
+                                    WorkerAsset::Wasm(bytes.to_vec())
+                                } else {
+                                    WorkerAsset::Script(bytes.to_vec())
+                                })
                         } else {
                             let fetch = super::extension_asset(events, &self.extension, &worker_id,
                                 &reference, &self.json_origins, intercept_only, deadline);

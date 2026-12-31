@@ -34,7 +34,7 @@ unsafe extern "C" {
     unsafe fn lb_update_service(state: c_int) -> c_int;
     unsafe fn lb_initialize_service() -> c_int;
     unsafe fn lb_run_service(address: Span, environment: Span, source: Span, module: bool) -> *mut c_void;
-    unsafe fn lb_run_extension(address: Span, preload: Span, source: Span) -> *mut c_void;
+    unsafe fn lb_run_extension(address: Span, preload: Span, source: Span, allow_wasm: bool) -> *mut c_void;
     unsafe fn lb_notify_headers(tab: u32, details: Span) -> bool;
     unsafe fn lb_notify_command(tab: u32, window: u32, name: Span) -> bool;
     unsafe fn lb_notify_alarm(details: Span) -> bool;
@@ -425,12 +425,12 @@ pub(crate) fn run(role: child::Role) -> io::Result<()> {
         Some(super::live::services::Turn::begin(&start)?)
     } else { None };
     let raw = match event {
-        WorkerEvent::RunExtension { address, preload_bytes, .. } if service => {
+        WorkerEvent::RunExtension { address, preload_bytes, allow_wasm, .. } if service => {
             // SAFETY: empty spans select the extension scope without exposing a client during startup.
             if !unsafe { lb_set_offscreen_client(span(&[]), span(&[])) } { return Err(invalid()); }
             let (preload, module) = body.split_at_checked(*preload_bytes as usize).ok_or_else(invalid)?;
             // SAFETY: the browser-supplied spans live throughout bootstrap. The service scope roots its relay.
-            unsafe { lb_run_extension(span(address.as_bytes()), span(preload), span(module)) }
+            unsafe { lb_run_extension(span(address.as_bytes()), span(preload), span(module), *allow_wasm) }
         }
         WorkerEvent::Run { address, kind, environment, .. } => {
             let url = span(address.as_bytes());

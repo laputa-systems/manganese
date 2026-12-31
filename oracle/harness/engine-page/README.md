@@ -2319,6 +2319,24 @@ installed inventory. The published Crabc browser rejects this manifest
 before DevTools starts. A matching distribution gives no credit for
 the seven component workflows.
 
+Run [package_wasm.py](package_wasm.py) with `--suite` pointing to
+`a5b5f69e` and `--browser` pointing to the static binary under
+the delegated journey limits. The reduced package uses the suite's
+exact `defuddle_wasm_bg.wasm`. Its module worker calls `list_extractors`
+and compares all eight names with an independent Node run. The test
+also requires the script and object violation events and visible
+fallback content. This leaves the full installed worker to the
+[transcript test](#reading-a-video-transcript).
+
+The browser passes the manifest's Wasm decision to `lb_run_extension`
+before the preload runs. Tag 86 restricts scripts to self. Tag 158
+adds only `wasm-unsafe-eval`. Neither permits string evaluation.
+Only a package with a worker, a document and the exact Wasm policy
+can expose root-level Wasm files to that worker. The loader snapshots
+them within the existing package budget. The browser checks that
+the package remains enabled before replying with `application/wasm`.
+Package documents keep their stricter built-in policy.
+
 The following checks use the earlier distribution at `7e3cbdc`.
 The [loader](extensions_linux.rs) reads the suite's descriptive
 fields, checks its minimum major against the browser product and

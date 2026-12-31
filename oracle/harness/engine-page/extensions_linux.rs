@@ -56,6 +56,7 @@ pub(crate) struct Injection {
 }
 
 pub(crate) struct ExtensionPackage {
+    pub(crate) allow_wasm: bool,
     pub(crate) id: String,
     pub(crate) storage: Option<profile_local_storage::StorageKey>,
     pub(crate) listeners: Documents,
@@ -65,7 +66,7 @@ pub(crate) struct ExtensionPackage {
 
 impl ExtensionPackage {
     fn read(dir: &File, id: &str, pages: &[&str], budget: &mut usize, scripting: bool,
-            storage: Option<profile_local_storage::StorageKey>) -> io::Result<Self> {
+            storage: Option<profile_local_storage::StorageKey>, allow_wasm: bool) -> io::Result<Self> {
         // Package only local documents and parser assets. After startup
         // neither a URL nor a renderer message can name a filesystem object.
         let filename = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
@@ -107,17 +108,25 @@ impl ExtensionPackage {
                     document(&root, &prefix, file, budget)?;
                     continue;
                 }
-                if !(file.ends_with(".js") || (!injection && file.ends_with(".css"))) { continue; }
-                let body = read(&root, file, *budget)?.into_bytes();
+                let body = if allow_wasm && prefix.is_empty() && file.ends_with(".wasm") {
+                    let mut bytes = Vec::new();
+                    package_file(&root, file)?.take(*budget as u64 + 1).read_to_end(&mut bytes)?;
+                    if bytes.len() > *budget { return Err(invalid()); }
+                    bytes
+                } else if file.ends_with(".js") || (!injection && file.ends_with(".css")) {
+                    read(&root, file, *budget)?.into_bytes()
+                } else {
+                    continue;
+                };
                 *budget -= body.len();
                 if assets.insert(format!("{prefix}/{file}"), body).is_some() { return Err(invalid()); }
             }
         }
-        Ok(Self { id: id.to_owned(), pages: documents, assets, storage, listeners: Documents::default() })
+        Ok(Self { id: id.to_owned(), pages: documents, assets, storage, allow_wasm, listeners: Documents::default() })
     }
 
-    pub(crate) fn worker_script(&self, path: &str) -> Option<&[u8]> {
-        if !path.ends_with(".js") { return None; }
+    pub(crate) fn worker_asset(&self, path: &str) -> Option<&[u8]> {
+        if !(path.ends_with(".js") || (self.allow_wasm && path.ends_with(".wasm"))) { return None; }
         self.assets.get(path).map(Vec::as_slice)
     }
 
@@ -393,15 +402,18 @@ fn icons(tokens: &mut Tokenizer<'_>, dir: &File) -> io::Result<Vec<NotificationI
     Ok(paths)
 }
 
-fn extension_policy(tokens: &mut Tokenizer<'_>) -> io::Result<()> {
+fn extension_policy(tokens: &mut Tokenizer<'_>) -> io::Result<bool> {
     begin(tokens, Token::MapStart)?;
     // The page process applies the stricter built-in policy to every package document.
-    if string(tokens)? != "extension_pages" || string(tokens)? != "script-src 'self'; object-src 'none'"
-        || tokens.token() != Token::Stop {
-        return Err(invalid());
-    }
+    if string(tokens)? != "extension_pages" { return Err(invalid()); }
+    let allow_wasm = match string(tokens)?.as_str() {
+        "script-src 'self'; object-src 'none'" => false,
+        "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'" => true,
+        _ => return Err(invalid()),
+    };
+    if tokens.token() != Token::Stop { return Err(invalid()); }
     tokens.next();
-    Ok(())
+    Ok(allow_wasm)
 }
 
 fn supported_major(value: &str) -> bool {
@@ -498,6 +510,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let mut action_title = None;
         let mut storage = false;
         let mut alarms = false;
+        let mut allow_wasm = false;
         let mut active_tab = false;
         let mut permissions = false;
         let mut scripting = false;
@@ -512,7 +525,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     if !supported_major(&string(&mut tokens)?) { return Err(invalid()); }
                 }
                 "icons" if metadata.insert(field.clone()) => notification_icons = icons(&mut tokens, &dir)?,
-                "content_security_policy" if metadata.insert(field.clone()) => extension_policy(&mut tokens)?,
+                "content_security_policy" if metadata.insert(field.clone()) => allow_wasm = extension_policy(&mut tokens)?,
                 "manifest_version" if !mv3 && tokens.token() == Token::Int32(3) => {
                     tokens.next();
                     mv3 = true;
@@ -569,6 +582,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         }
         let pages: Vec<_> = options_page.iter().chain(&popup).map(String::as_str).collect();
         if !mv3 || (groups.is_empty() && pages.is_empty() && external.is_empty()) { return Err(invalid()); }
+        if allow_wasm && (pages.is_empty() || background.is_none()) { return Err(invalid()); }
         if (!external.is_empty() || web_request) && background.is_none() { return Err(invalid()); }
         let script_origins: Vec<_> = request_hosts.iter()
             .filter(|url| scripting && url.scheme() == "https")
@@ -603,7 +617,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let package = if pages.is_empty() { None } else {
             let area = storage.then(|| profile_local_storage::StorageKey::extension_local(
                 &id, &extension_id(identity))).transpose().map_err(|_| invalid())?;
-            Some(Rc::new(ExtensionPackage::read(&dir, &id, &pages, &mut package_bytes, scripting, area)?))
+            Some(Rc::new(ExtensionPackage::read(&dir, &id, &pages, &mut package_bytes, scripting, area, allow_wasm)?))
         };
         let isolated = groups.iter().any(|group| group.world.is_some());
         let route = if let Some(path) = background {
@@ -697,7 +711,10 @@ mod tests {
             let data = to_cbor(input.as_bytes()).unwrap();
             extension_policy(&mut Tokenizer::new(&data))
         };
-        assert!(policy(r#"{"extension_pages":"script-src 'self'; object-src 'none'"}"#).is_ok());
+        assert!(!policy(r#"{"extension_pages":"script-src 'self'; object-src 'none'"}"#).unwrap());
+        assert!(policy(r#"{"extension_pages":"script-src 'self' 'wasm-unsafe-eval'; object-src 'none'"}"#).unwrap());
+        assert!(policy(r#"{"extension_pages":"script-src 'self' 'unsafe-eval'; object-src 'none'"}"#).is_err());
+        assert!(policy(r#"{"extension_pages":"script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"}"#).is_err());
         assert!(policy(r#"{"extension_pages":"script-src 'self' 'unsafe-eval'"}"#).is_err());
         assert!(policy(r#"{"extension_pages":"script-src 'self'; object-src 'none'","sandbox":"none"}"#).is_err());
     }
@@ -879,11 +896,20 @@ mod tests {
         fs::write(feature.join("dashboard.css"), "css").unwrap();
         let directory = File::open(&root).unwrap();
         let id = "a".repeat(32);
-        let read = |bytes: &mut usize| ExtensionPackage::read(&directory, &id, &["popup.html"], bytes, false, None);
+        fs::write(root.join("tool.wasm"), [0, 255, 42]).unwrap();
+        let read = |bytes: &mut usize| ExtensionPackage::read(&directory, &id, &["popup.html"], bytes, false, None, false);
         assert!(read(&mut 15).is_err());
         let mut bytes = 16;
         let package = read(&mut bytes).unwrap();
         assert_eq!(bytes, 0);
+        assert!(package.worker_asset("/tool.wasm").is_none());
+        let granted = |bytes: &mut usize| ExtensionPackage::read(&directory, &id, &["popup.html"], bytes, false, None, true);
+        assert!(granted(&mut 18).is_err());
+        let snapshot = granted(&mut 19).unwrap();
+        fs::write(root.join("tool.wasm"), [1]).unwrap();
+        assert_eq!(snapshot.worker_asset("/tool.wasm"), Some([0, 255, 42].as_slice()));
+        assert!(snapshot.worker_asset("/tool.wasm?q").is_none());
+        assert!(snapshot.resource("/tool.wasm", ClassicScript).is_err());
         fs::write(feature.join("dashboard.html"), "changed").unwrap();
         std::os::unix::fs::symlink("../../secret.html", feature.join("link.html")).unwrap();
         assert!(read(&mut 100).is_err());
@@ -900,6 +926,7 @@ mod tests {
     fn packaged_resources_require_the_declared_type_and_exact_name() {
         use web_protocol::Destination::{ChildDocument, ClassicScript, Image, Style};
         let page = ExtensionPackage {
+            allow_wasm: false,
             id: "a".repeat(32), storage: None,
             pages: Default::default(), listeners: Documents::default(),
             assets: [("/options.js".into(), vec![1]), ("/options.css".into(), vec![2]),
@@ -908,9 +935,9 @@ mod tests {
         assert_eq!(page.resource("/options.js", ClassicScript).unwrap().body, [1]);
         assert_eq!(page.resource("/options.css", Style).unwrap().body, [2]);
         assert!(page.resource("/inject/controls.js", ClassicScript).is_err());
-        assert_eq!(page.worker_script("/inject/controls.js"), Some([3].as_slice()));
+        assert_eq!(page.worker_asset("/inject/controls.js"), Some([3].as_slice()));
         for name in ["/inject/../options.js", "/options.css", "/options.js?q", "/missing.js", "//other/options.js"] {
-            assert!(page.worker_script(name).is_none());
+            assert!(page.worker_asset(name).is_none());
         }
         for destination in [Image, Style, ChildDocument] {
             assert!(page.resource("/options.js", destination).is_err());

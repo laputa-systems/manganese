@@ -1,0 +1,101 @@
+"""Check installed worker CSP with the pinned suite's binary in a reduced package."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+
+from journey import capture, extension_path_id, prepare_loopback, renderer_pool, unpacked
+from right_click import wait_for
+from settings import CURRENT_SUITE
+
+WORKER = """
+async function probe() {
+    const denied = callback => {
+        try { callback(); } catch (e) { return e.name; }
+        return 'allowed';
+    };
+    const stringCode = denied(() => eval('1 + 1'));
+    const wasm = denied(() => new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])));
+    const url = new URL('defuddle_wasm_bg.wasm', import.meta.url);
+    let response;
+    try { response = await fetch(url); }
+    catch (error) { return [stringCode, wasm, error.name]; }
+    const bytes = await response.arrayBuffer();
+    const unexpected = () => { throw Error('unexpected Wasm import'); };
+    const {instance} = await WebAssembly.instantiate(bytes, {'./defuddle_wasm_bg.js': {
+        __wbindgen_init_externref_table: unexpected,
+        __wbindgen_generic_0000000000000001: unexpected
+    }});
+    const api = instance.exports;
+    const frame = api.__wbindgen_add_to_stack_pointer(-16);
+    api.list_extractors(frame);
+    const [start, size] = new Uint32Array(api.memory.buffer, frame, 2);
+    const names = new TextDecoder().decode(new Uint8Array(api.memory.buffer, start, size));
+    api.__wbindgen_add_to_stack_pointer(16);
+    return [stringCode, wasm, response.headers.get('Content-Type'), bytes.byteLength, names];
+}
+chrome.runtime.onMessage.addListener((_, sender, reply) => {
+    probe().then(reply, error => reply(String(error)));
+    return true;
+});
+"""
+
+
+def check(browser: Path, root: Path, grant: bool) -> None:
+    sources = "'self' 'wasm-unsafe-eval'" if grant else "'self'"
+    manifest = {
+        'manifest_version': 3, 'name': 'Packaged module', 'version': '1', 'options_page': 'test.html',
+        'background': {'type': 'module', 'service_worker': 'worker.js'},
+        'content_security_policy': {'extension_pages': f"script-src {sources}; object-src 'none'"},
+    }
+    (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    url = f'chrome-extension://{extension_path_id(root)}/test.html'
+    with unpacked(browser, root) as client, capture.visit(client, url) as page:
+        result = client.evaluate(page, 'chrome.runtime.sendMessage({})', timeout=15)
+        expected = ['EvalError', 'CompileError', 'TypeError']
+        if grant:
+            expected = ['EvalError', 'allowed', 'application/wasm', 1153610,
+                        'hackernews\nsubstack\nreddit\ngithub\ngmail\nchatgpt\nmastodon\ntwitter']
+        if result != expected:
+            raise ValueError(f'{sources}: expected {expected!r}, got {result!r}')
+        print(sources, result, flush=True)
+        wait_for(client, page, """JSON.stringify([
+            blocked.sort(), document.querySelector('object').contentDocument === null,
+            document.getElementById('fallback').offsetWidth > 0
+        ])""", '[[["object-src","data"],["script-src-elem","https://example.test/remote.js"]],true,true]')
+        print('blocked remote script and embedded document, displayed object fallback', flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--browser', required=True, type=Path)
+    parser.add_argument('--suite', required=True, type=Path)
+    args = parser.parse_args()
+    prepare_loopback()
+    name = 'defuddle_wasm_bg.wasm'
+    module = (args.suite / name).read_bytes()
+    if hashlib.sha256(module).hexdigest() != CURRENT_SUITE[name]:
+        raise ValueError('unexpected suite module')
+    with tempfile.TemporaryDirectory() as directory, renderer_pool.delegated():
+        root = Path(directory).resolve()
+        (root / name).write_bytes(module)
+        (root / 'test.html').write_text("""
+            <script src="observe.js"></script>
+            <script src="https://example.test/remote.js"></script>
+            <object data="data:text/html,loaded" type="text/html"><span id="fallback">blocked</span></object>
+        """, encoding='utf-8')
+        (root / 'observe.js').write_text("""
+            globalThis.blocked = [];
+            document.addEventListener('securitypolicyviolation', event => {
+                blocked.push([event.effectiveDirective, event.blockedURI]);
+            });
+        """, encoding='utf-8')
+        (root / 'worker.js').write_text(WORKER, encoding='utf-8')
+        for grant in (False, True):
+            check(args.browser.resolve(strict=True), root, grant)
+
+
+if __name__ == '__main__':
+    capture.run_interruptible(main, force_on_second=True)
