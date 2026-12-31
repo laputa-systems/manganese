@@ -5,6 +5,17 @@ set -eu
 static_ports() {
     root=$1
     stage=$3
+    mkdir -p "$stage/triplets"
+    jaq -ef "$2" "$root/vcpkg.json" >"$stage/vcpkg.json"
+    printf '%s\n' "include(\"$root/Meta/CMake/vcpkg/base-triplets/x64-linux.cmake\")" \
+        'set(VCPKG_BUILD_TYPE release)' 'set(VCPKG_LIBRARY_LINKAGE static)' >"$stage/triplets/x64-linux.cmake"
+    install_static_ports "$root" "$stage" x64-linux
+}
+
+install_static_ports() {
+    root=$1
+    stage=$2
+    port_triplet=$3
     baseline=$(jaq -er '."builtin-baseline"' "$root/vcpkg.json")
     export VCPKG_ROOT="$root/Build/vcpkg"
     actual=$(git -C "$VCPKG_ROOT" rev-parse HEAD)
@@ -23,14 +34,11 @@ static_ports() {
     export VCPKG_KEEP_ENV_VARS="CMAKE_BUILD_PARALLEL_LEVEL;CARGO_BUILD_JOBS;TMPDIR"
     export VCPKG_MAX_CONCURRENCY="$CPU_SLOT_COUNT" VCPKG_DISABLE_METRICS=1 VCPKG_FORCE_SYSTEM_BINARIES=1
     export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 MAKEFLAGS="-j$CPU_SLOT_COUNT"
-    mkdir -p "$stage/triplets"
-    jaq -ef "$2" "$root/vcpkg.json" >"$stage/vcpkg.json"
-    printf '%s\n' "include(\"$root/Meta/CMake/vcpkg/base-triplets/x64-linux.cmake\")" \
-        'set(VCPKG_BUILD_TYPE release)' 'set(VCPKG_LIBRARY_LINKAGE static)' >"$stage/triplets/x64-linux.cmake"
+    if [ "$port_triplet" = arm64-linux ]; then export VCPKG_BINARY_SOURCES=clear; fi
     run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
         --bind "$root/Build" "$root/Build" --bind "$TMPDIR" "$TMPDIR" \
         --overlay-src /usr --overlay-src "$root/Build/tools/root/usr" --ro-overlay /usr --chdir "$stage" -- \
-        timeout -k 30 5000 "$VCPKG_ROOT/vcpkg" install --triplet=x64-linux --host-triplet=x64-linux \
+        timeout -k 30 5000 "$VCPKG_ROOT/vcpkg" install --triplet="$port_triplet" --host-triplet=x64-linux \
         --overlay-triplets="$stage/triplets" --overlay-ports="$root/Meta/CMake/vcpkg/overlay-ports" \
         --x-install-root="$stage/ports" --x-buildtrees-root="$stage/trees" --x-packages-root="$stage/packages" \
         --no-print-usage --clean-buildtrees-after-build --clean-packages-after-build

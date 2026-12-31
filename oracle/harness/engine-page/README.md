@@ -969,6 +969,33 @@ startup, allocation and exit. This does not test guest page sizes,
 the Ladybird dependency archives, the collector or a browser. Keep
 MNG-130 open until the target donor passes and an amd64 donor fails.
 
+### ARM64 dependency probe
+
+Keep the runtime inputs above and set `LADYBIRD_ROOT` to the clean
+system-allocator donor with its pinned vcpkg checkout and source downloads.
+Run on Threadripper with two reserved CPUs and networking disabled.
+
+```sh
+agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
+    unshare -Urn sh oracle/harness/engine-page/replay.sh --check-arm64-ports
+```
+
+The probe rebuilds Brotli, simdutf, zlib and zmij from the page manifest
+without reading or writing the vcpkg binary cache. Host tools use x64-linux.
+The arm64-linux triplet uses Clang with the extracted Crabc sysroot.
+Brotli requests `-lm`, so only the temporary sysroot exposes Crabc's
+libc as libm. Drop that link if the runtime supplies libm.
+
+All 52 members of the six static archives passed the AArch64 ELF checks.
+Adding the host's `/usr/lib/crt1.o` to a copy of the target zlib archive
+made the same check fail. A static PIE linked against the six archives
+passed Brotli and zlib round trips, valid and invalid UTF-8 checks and
+double formatting under qemu-aarch64. The amd64 page and interpreter
+manifests, triplets and install commands matched the previous versions.
+This leaves ICU, HarfBuzz, OpenSSL, Skia, their dependencies and the
+Ladybird target objects unqualified. QEMU user mode does not test
+Aurora's 16 KiB pages.
+
 ### Rehearsing an upstream update
 
 The December 27 rehearsal compared the [pin](../wpt/ladybird.rev) with

@@ -16,6 +16,7 @@ case "$#:${1:-}" in
     1:--static-crabc) variant=static; runtime=crabc ;;
     1:--static-crabc-browser) variant=static; runtime=crabc-browser ;;
     1:--check-arm64-runtime) variant=arm64-runtime ;;
+    1:--check-arm64-ports) variant=arm64-ports ;;
     1:-h|1:--help)
         echo 'With no arguments build local recording, replay, page services and single-thread collection.'
         echo 'Use --requests to build only the cookie site change.'
@@ -29,6 +30,8 @@ case "$#:${1:-}" in
         echo 'release-68c0a7d5c889d92267567d6aec0bfbe660ef5e1c. Check the target runtime and'
         echo 'C++ inputs with ARM64_LIBSTDCXX set to the pinned libstdc++-dev APK. Run the'
         echo 'static C++ probe under qemu-aarch64. This excludes the Ladybird donor and browser.'
+        echo 'Use --check-arm64-ports with the same inputs and LADYBIRD_ROOT to also build'
+        echo 'and exercise Brotli, zlib, simdutf and zmij offline. This excludes the remaining ports.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;
@@ -56,7 +59,7 @@ if [ "$variant" = static ]; then
     host_cargo=${CARGO_HOME:-$HOME/.cargo}
     channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 fi
-if [ "$variant" != requests ]; then
+if [ "$variant" != requests ] && [ "$variant" != arm64-ports ]; then
     : "${PROBE:?set PROBE to the Vanadium facade directory}"
     probe=$(realpath "$PROBE")
     source=$(realpath "$probe/local.rs")
@@ -89,6 +92,14 @@ if [ "$revision" != "$pin" ] || [ "$build" != "$pin" ] || [ -n "$changes" ]; the
     fail "expected clean Ladybird $pin"
 fi
 rg -qx 'ENABLE_LADYBIRD_ALLOCATOR:BOOL=OFF' Build/release/CMakeCache.txt || fail 'expected system allocator'
+if [ "$variant" = arm64-ports ]; then
+    test "$scratch" = "$project/.work/tmp" || fail 'use this checkout for the ARM64 check'
+    case "$TMPDIR$PWD" in *[!a-zA-Z0-9_./+-]*) fail 'use simple scratch paths' ;; esac
+    root=$PWD
+    cd "$project"
+    . "$patches/arm64_ports.sh"
+    exit 0
+fi
 if [ "$variant" = static ]; then
     case "$TMPDIR$PWD$probe" in *[!a-zA-Z0-9_./+-]*) fail 'use simple scratch and probe paths' ;; esac
     out="$TMPDIR/engine-static/page"
