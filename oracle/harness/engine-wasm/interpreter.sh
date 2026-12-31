@@ -49,6 +49,7 @@ jaq -e --from toml --to toml '
     .workspace.members=["Libraries/LibWasm/Engine"] | del(.workspace.exclude)
 ' "$wpt_stage/workspace.toml" >"$src/Cargo.toml"
 patch -s --batch --forward -F0 -p1 -d "$src" <oracle/harness/engine-wasm/interpreter.patch
+cat oracle/harness/engine-wasm/recovery.rs >>"$src/Libraries/LibWasm/Engine/tests/execution.rs"
 cp "$src/Cargo.lock" "$wpt_stage/upstream.lock"
 
 export CARGO_HOME="$root/Build/caches/cargo" CARGO_TARGET_DIR="$wpt_stage/target"

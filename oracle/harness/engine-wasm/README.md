@@ -117,3 +117,12 @@ nine side table and two validation tests on 2026-12-27. The fixture
 test counts once. These are upstream Engine tests in isolation.
 The static page separately checks Cargo artifacts, retained text
 and execution in the confined browser.
+
+The interpreter script appends [one local test](recovery.rs) to the
+scratch copy of the upstream execution suite to reuse its fixture
+loader and call helper. In one store, trap on unreachable code, an
+out-of-bounds access and stack exhaustion. Reject a truncated module,
+then instantiate a different module and read back a value from its
+second memory. Pass that value to the first instance and check the sum.
+This tests recovery without changing memory limits or enabling the JIT.
+Browser bindings and document replacement need separate page checks.
