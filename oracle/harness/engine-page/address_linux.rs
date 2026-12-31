@@ -6,12 +6,34 @@ use super::{EventPublisher, Tab, clipboard::{Clipboard, Paste}};
 use ozone_wayland::Window;
 
 pub(super) struct Address {
+    upload: Option<Upload>,
     text: String,
     cursor: usize,
     selected: bool,
     rejected: bool,
     paste: Option<Paste>,
     pub(super) frame: Option<Vec<u8>>,
+}
+
+pub(super) struct Upload {
+    loader: String,
+    key: std::num::NonZeroU32,
+    origin: String,
+}
+
+fn focused_file(tab: &mut Tab) -> Option<std::num::NonZeroU32> {
+    let selector: Vec<_> = "input[type=file]:enabled:focus".encode_utf16().collect();
+    let index = tab.page.query_selector(0, &selector).ok()??;
+    Some(tab.page.snapshot().ok()?.get(index as usize)?.key)
+}
+
+impl Upload {
+    pub(super) fn select(self, tab: &mut Tab, path: &str) -> bool {
+        if tab.loader != self.loader || tab.document.is_closed() || tab.navigation.is_some()
+            || focused_file(tab) != Some(self.key) { return false; }
+        let Ok((name, data)) = crate::browser::Page::read_upload(std::path::Path::new(path)) else { return false; };
+        tab.page.select_file(self.key, name, &data).is_ok()
+    }
 }
 
 fn destination(text: &str) -> Option<String> {
@@ -23,7 +45,27 @@ fn destination(text: &str) -> Option<String> {
 impl Address {
     pub(super) fn new(url: &str) -> Self {
         let text = destination(url).filter(|s| s.bytes().all(|c| (b' '..=b'~').contains(&c))).unwrap_or_default();
-        Self { cursor: text.len(), text, selected: true, rejected: false, paste: None, frame: None }
+        Self { cursor: text.len(), text, selected: true, rejected: false, paste: None, frame: None, upload: None }
+    }
+
+    pub(super) fn picker(tab: &mut Tab) -> Option<Self> {
+        let url = Url::parse(tab.document.url()).ok()?;
+        if !matches!(url.scheme(), "http" | "https") { return None; }
+        let upload = Upload {
+            loader: tab.loader.clone(), key: focused_file(tab)?, origin: url.origin().ascii_serialization(),
+        };
+        Some(Self { upload: Some(upload), selected: false, ..Self::new("") })
+    }
+
+    pub(super) fn picking(&self) -> bool { self.upload.is_some() }
+
+    pub(super) fn review(&mut self, width: usize) -> Option<(String, String, Upload)> {
+        let title = format!("Send to {}    Ctrl+Shift+U to send    Esc to cancel", self.upload.as_ref()?.origin);
+        if self.rejected || !self.text.starts_with('/') || !fits(width, &title) || !fits(width, &self.text) {
+            self.rejected = true;
+            return None;
+        }
+        Some((title, std::mem::take(&mut self.text), self.upload.take()?))
     }
 
     fn insert(&mut self, text: &str) {
@@ -130,6 +172,11 @@ impl Address {
     }
 
     pub(super) fn paint(&self, pixels: &mut [u8], width: usize) {
+        if self.picking() && pixels.len() >= 88 * width * 4 {
+            let label = &mut pixels[44 * width * 4..88 * width * 4];
+            label.fill(255);
+            draw_text(label, width, b"Upload file    Absolute path    Enter to review    Esc to cancel");
+        }
         for (y, row) in pixels.chunks_exact_mut(width * 4).take(44).enumerate() {
             for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
                 let color = if !(6..38).contains(&y) || x < 8 || x + 8 >= width {
