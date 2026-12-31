@@ -2311,6 +2311,36 @@ file. The companion `downloads.py` check reads CDP messages in wire
 order and rejects progress before the start. This local journey
 adds no clause or evidence to the frozen appliance workload.
 
+### Desktop crash recovery
+
+Run [desktop_profile.py](desktop_profile.py) on Threadripper with a short
+checkout scratch path in `TMPDIR` (a symlink under `~/.s` works). Use the
+desktop XKB and Tinyland tools from the window journeys. Each invocation
+creates a disposable profile and two local HTTP origins.
+
+```sh
+cpu-slot run --cpus 2 -- agent-admit --memory-max 2G -- unshare -Urn python3 -B oracle/harness/engine-page/desktop_profile.py --hydrogen "$r2"
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 -- unshare -Urn python3 -B oracle/harness/engine-page/desktop_profile.py --browser "$browser" --tinyland "$tools"
+```
+
+After a clean restart the first origin must recover its cookie, local
+storage, IndexedDB record with a typed Blob and cached response. A second
+transaction reads back its replacement and queues another read while
+holding a Web Lock. The harness kills that launch's process group, checks
+that a different origin sees empty stores, then verifies the original
+values and lock availability. This tests process interruption on the
+host. It does not simulate power loss or qualify a Laputa installation.
+
+Hydrogen r2 passed three times. Waiting for the replacement transaction
+to commit before interruption made the final check fail on the changed
+record and Blob. Both development builds from the Math.hypot run
+(Crabc `de07b0c5014c`, musl `c81a748e32c1`) failed on the first write.
+Ladybird's IndexedDB open algorithm reports “The databases can't be
+reached” when it cannot obtain a client. The page also lacks `caches`
+even though it reports a secure context. Check realm creation and the
+browser's storage services separately. This standalone reproduction
+remains outside the passing journey count.
+
 ### Persistent storage across origins and extensions
 
 Run [storage_reopen.py](storage_reopen.py) with the same limits and
