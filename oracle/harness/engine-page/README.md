@@ -2591,6 +2591,25 @@ checks. The VM and the production appliance remain unqualified.
 
 ### bctl guest and host
 
+For a real VM rollback check, build both amd64 Reactor image triples
+and the host at bctl `812462e7d`. Set `BCTL_BIN` to the resulting
+host executable and `BCTL` to its checkout. Set `TMPDIR` to private
+checkout scratch and make sure `$HOME/.s` exists.
+
+```sh
+agent-admit --memory-max 4G --wait 45m -- cpu-slot run --cpus 3 --timeout 480s -- \
+    unshare -Urnm python3 -B oracle/harness/engine-page/reactor_rollback.py \
+    "$BCTL_BIN" "$BCTL/.work/runtime/nanos-krun" "$BCTL/.work/images"
+```
+
+The test uses temporary sparse copies of the images, a private bctl
+home and a mount namespace for local CDP name resolution. Both
+backends start with empty storage. A wrong-format request must return
+`START_FAILED` without starting another browser. Each new session
+must read its own cookie and local storage marker at the same origin.
+Every step checks the inactive disk's
+SHA-256 after removing the session.
+
 Use the Linux fixture from bctl's `test/manganese-host-name` branch
 at `f307741690f8ef94579e2deb561bff14f005e114`. Its guest and policy
 match `integrate/manganese-native` at `812462e7d`.

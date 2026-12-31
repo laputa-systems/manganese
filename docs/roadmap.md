@@ -164,6 +164,14 @@ This is the single plan for this repository: all current and future work, and th
   changed since the navigation replay. These builds qualify behavior
   only and leave the published pins unchanged.
 
+  **Reactor rollback.** The [paired profile test](../oracle/harness/engine-page/reactor_rollback.py)
+  booted Hydrogen and the published Manganese image from bctl
+  `812462e7d`. Both refused the other profile format. New sessions
+  read their own cookies and local storage on the same origin. The
+  inactive disk digest stayed unchanged. See
+  `~/.local/share/manganese/rollback-7dc249b7` for the image, kernel,
+  runtime, host and profile digests. Keep Hydrogen as the default.
+
   **Shared renderer budget.** Run
   [the seven-page trial](../oracle/harness/engine-page/reactor_pool.py)
   under the same 384 MiB session cap. Crabc `96427caf` and musl
