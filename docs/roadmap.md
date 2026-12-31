@@ -366,8 +366,22 @@ This is the single plan for this repository: all current and future work, and th
   bytes with trusted input and change events. Cancelling the download
   preserved `saved.bin` and the next approval wrote the same payload
   to `saved (1).bin`. The separate CDP case still needs a file grant.
+  Both builds passed 12 paired TodoMVC frames, 102 journeys and all
+  178 protected contracts. On Threadripper, verify `host.sha256`
+  with `sha256sum -c host.sha256` from
+  `~/.local/share/manganese/picker-48ff467f`.
   This covers a local Tinyland seat and a top-level file input.
   Multiple files, directories and a new installed image remain open.
+
+  **DOM nodes baseline (MNG-79, open).** On the same two executables,
+  `sample.py --canary --area dom/nodes` matched all 508 result rows
+  between runtimes. Each fresh profile counted 7,788 of 8,459 required
+  cases across 254 documents, with 278 observations. Four processing
+  instruction attribute documents account for 649 failures. Two
+  windows-1252 documents were unsupported (18 cases), the response
+  policy blocked `moveBefore/nonce.html` (one), and three cases failed
+  across script insertion, radio groups and option groups. Verify
+  `dom-nodes/SHA256SUMS` inside the receipt's `dom-nodes` directory.
 
   **Desktop frame input (MNG-59).** Manganese `ba11c46f` with
   Vanadium `139089d3` lets a local child scroll after its wheel
