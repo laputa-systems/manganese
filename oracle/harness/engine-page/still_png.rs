@@ -8,8 +8,7 @@ pub(super) fn decode(bytes: &[u8], pixel_count: impl FnOnce(u32, u32) -> Option<
     let Event::Header(header) = decoder.next_event().ok()? else { return None; };
     let (width, height) = (header.width, header.height);
     let pixels = pixel_count(width, height)?;
-    if header.interlaced || header.animation_control.is_some() || header.frame_control.is_some()
-        || header.icc_profile.is_some() {
+    if header.interlaced || header.animation_control.is_some() || header.frame_control.is_some() {
         return None;
     }
     let gray = matches!(header.color_type, ColorType::Grayscale | ColorType::GrayscaleAlpha);
@@ -34,5 +33,19 @@ pub(super) fn decode(bytes: &[u8], pixel_count: impl FnOnce(u32, u32) -> Option<
         || !matches!(decoder.next_event().ok()?, Event::Complete) {
         return None;
     }
+    if let Some(icc) = header.icc_profile.as_deref() {
+        to_srgb(icc, gray, &mut out)?;
+    }
     Some((width, height, out))
+}
+
+fn to_srgb(icc: &[u8], gray: bool, pixels: &mut [u8]) -> Option<()> {
+    use color::{AlphaFormat, PixelFormat, PixelLayout, Profile, Transform};
+
+    // PNG requires a grayscale profile for grayscale samples and RGB otherwise.
+    let expected = if gray { b"GRAY" } else { b"RGB " };
+    if icc.get(16..20)? != expected { return None; }
+    let source = Profile::parse(icc).ok()?;
+    let layout = PixelLayout { format: PixelFormat::Rgba8, alpha: AlphaFormat::Unpremultiplied };
+    Transform::new(layout, &source, layout, &Profile::SRGB).ok()?.convert_in_place(pixels).ok()
 }

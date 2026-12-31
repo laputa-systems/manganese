@@ -237,6 +237,10 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
             Destination::Image => reference,
         };
         if path != reference { return None; }
+        #[cfg(feature = "embedded")]
+        let body = if destination == Destination::Font {
+            font_sanitize::sanitize_face(&body, 0).ok().filter(|font| font.len() <= 4 << 20)?
+        } else { body };
         // SAFETY: the loader supplies a non-null synchronous copy function and its exclusive slot.
         unsafe { emit(context, body.as_ptr(), body.len()) }.then_some(serial)
     })

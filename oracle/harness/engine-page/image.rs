@@ -148,6 +148,19 @@ mod tests {
     }
 
     #[test]
+    fn svg_comments_before_the_root_do_not_change_image_policy() {
+        let image = br#"<?xml version='1.0'?><!--a-->
+            <!----><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">
+                <rect width="1" height="1" fill="lime"/></svg>"#;
+        assert!(ImageFormat::accepts(b"image/svg+xml", image));
+        assert_eq!(rgba(image), Some((1, 1, vec![0, 255, 0, 255])));
+        for xml in ["<!--<svg/>-->", "<!--a--b--><svg/>", "<!--a--><root/>", "<!--<svg/>"] {
+            assert!(!ImageFormat::accepts(b"image/svg+xml", xml.as_bytes()));
+        }
+        assert!(rgba(br#"<!--a--><svg xmlns="http://www.w3.org/2000/svg"><image href="other.png"/></svg>"#).is_none());
+    }
+
+    #[test]
     fn refuse_external_svg_and_truncated_gif() {
         assert!(!ImageFormat::accepts(b"image/svg+xml", b"<?xml version='1.0'?><root/>"));
         assert!(!ImageFormat::accepts(b"image/svg+xml", b"<svg-data/>"));

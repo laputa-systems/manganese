@@ -16,11 +16,16 @@ impl ImageFormat {
                 let whitespace = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
                 let xml = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
                 let xml = &xml[xml.iter().position(|c| !whitespace(c))?..];
-                let root = if xml.starts_with(b"<?xml") && xml.get(5).is_some_and(whitespace) {
+                let mut root = if xml.starts_with(b"<?xml") && xml.get(5).is_some_and(whitespace) {
                     let end = xml.windows(2).position(|pair| pair == b"?>")?;
                     let tail = &xml[end + 2..];
                     &tail[tail.iter().position(|c| !whitespace(c))?..]
                 } else { xml };
+                while let Some(comment) = root.strip_prefix(b"<!--") {
+                    let end = comment.windows(2).position(|pair| pair == b"--")?;
+                    let tail = comment[end..].strip_prefix(b"-->")?;
+                    root = &tail[tail.iter().position(|c| !whitespace(c))?..];
+                }
                 matches!(root, [b'<', b's', b'v', b'g', b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>', ..])
                     .then_some(Self::Svg)
             }

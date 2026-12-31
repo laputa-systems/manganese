@@ -124,6 +124,8 @@ jaq -se --to toml '
         .dependencies."bmp-ico" = {path: "../bmp-ico"} |
         .dependencies."mn-jxl" = {path: "../jxl"} |
         .dependencies.svg = {path: "../svg"} |
+        .dependencies.color = {path: "../color"} |
+        .dependencies."font-sanitize" = {path: "../font-sanitize"} |
         .dependencies.graviola = (."dev-dependencies"."rustls-graviola" | del(.features)) |
         .dependencies.websocket = {path: "../websocket"} |
         .dependencies."socks-egress" = {path: "../socks-egress"} |
@@ -139,7 +141,7 @@ jaq -e --from toml --to toml '
     .package |= map(select(.name != "web-font") |
         if .name=="manganese" then
             .dependencies -= ["js-engine", "font-match", "web-font"] |
-            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","webpkit","img-gif","bmp-ico","mn-jxl","svg","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket","socks-egress","percent-encoding"]
+            .dependencies += ["web-glyph-masks","web-glyph-outlines","graviola","img-jpeg","webpkit","img-gif","bmp-ico","mn-jxl","svg","color","font-sanitize","input-xkb","ozone-wayland","rand_chacha 0.3.1","websocket","socks-egress","percent-encoding"]
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"

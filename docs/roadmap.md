@@ -494,6 +494,45 @@ This is the single plan for this repository: all current and future work, and th
   Verify `SHA256SUMS` under `~/.local/share/manganese/dom-dca61281`
   for both previews and the before and after rows.
 
+  **Sanitized fonts and CSS images (open).** Repeat the CSS canaries
+  below with the browser changes on `9bbdc7bf` and Vanadium
+  `f4302e26`. Use `replay.sh --static-crabc-browser` for both linkages.
+  The renderer rebuilds the bounded TrueType tables before use.
+  The PNG decoder converts embedded profiles to sRGB. The SVG decoder
+  accepts complete comments before the root. See the
+  [image controls](../oracle/harness/engine-page/README.md#same-origin-png-jpeg-and-webp-files).
+
+  | Area | Baseline | Required passes after changes |
+  | --- | ---: | ---: |
+  | backgrounds | 110/361 | 170/361 |
+  | color | 220/229 | 225/229 |
+  | display | 43/50 | 45/50 |
+  | multicol | 63/111 | 74/111 |
+  | position | 39/97 | 43/97 |
+  | sizing | 157/178 | 169/178 |
+  | tables | 72/96 | 82/96 |
+
+  The two runtimes matched on all 2,328 rows across two profiles.
+  Each profile gained 104 required passes without losing a pass.
+  The two unsupported backgrounds cases use the same interlaced PNG.
+  Both linkages passed 102 browser journeys, 178 protected contracts,
+  16 focused DOM cases and both Ahem probes. Run `desktop_images.py`
+  with a short socket path in `TMPDIR`. Hydrogen verified the eight
+  retained images and both canvas exports. AVIF stays on hold.
+  Verify `SHA256SUMS` in `~/.local/share/manganese/css-9bbdc7bf`.
+
+  **CSS interruptions (MNG-102, MNG-103 and MNG-108).** On the CSS
+  baseline below, two fresh profiles of flexbox on each runtime gave
+  identical results for 603 documents. Each passed 519/590 required
+  cases with 13 observations, 31 incomplete and eight unsupported.
+  Discard interrupted runs, including grid and transforms. In a
+  separate grid trace two page processes exited with status 1 after
+  `sendmsg` returned `ETOOMANYREFS`. The renderer OOM counters stayed
+  at zero. Linux compares [the user's in-flight descriptors](https://codebrowser.dev/linux/linux/net/unix/af_unix.c.html#1932)
+  with the sender's limit. The page limit stays at 12. Verify
+  `css-flexbox` and `css-loss2` through `css-loss6` under
+  `~/.local/share/manganese/dom-559f805f`. The trace is diagnostic only.
+
   **Same-origin TrueType preview (MNG-100, MNG-101 and MNG-105).**
   Build the private browser using `replay.sh --static-crabc-browser`
   with Vanadium `543f7c8d`. The preview used `e526b59f` with the layout

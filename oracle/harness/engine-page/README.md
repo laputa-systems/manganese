@@ -1351,7 +1351,9 @@ reaches the font callback.
 
 The [browser overlay](css-css-display.patch) requires status 200,
 `font/ttf` and the TrueType signature. Encoded and delivered bytes
-are each bounded at 4 MiB. The font decoder checks the actual data.
+are each bounded at 4 MiB. Before passing the face to the font decoder,
+the renderer [validates and rebuilds its OpenType tables](../../../crates/font-sanitize).
+The sanitized output must also fit in 4 MiB.
 Redirects, attachments and other font formats are unsupported.
 The browser does not grant new access to workers or extension assets.
 
@@ -3347,8 +3349,22 @@ decoding, including EXIF orientation and ICC profiles.
 [WebP](webp.rs) uses the Rust codec already in the image workspace.
 Check the RIFF length, require a still image without metadata, apply
 the same pixel budget before decode and compare decoded dimensions
-with the header. Animated, progressive and color-managed images
-remain unsupported.
+with the header. Animated, progressive and color-managed JPEG and
+WebP images remain unsupported.
+
+The [still PNG decoder](still_png.rs) converts an embedded ICC
+profile to sRGB with the same workspace [color converter](../../../crates/color)
+used for JPEG XL. Check the profile's color space against the PNG
+samples, then convert straight RGBA in place after the last complete
+frame. No profile means no conversion. Verify the swapped red and
+green channels with the tagged and untagged image cases in the
+`css/css-color` canary.
+
+The browser and static facade skip complete XML comments before an
+SVG root. A comment alone, an invalid double hyphen or a different
+root cannot select the SVG decoder. The `css/css-backgrounds` canary
+exercises commented SVGs under `background-size/vector` and tagged
+PNGs under `background-origin`.
 
 The static browser reuses the workspace GIF, bitmap, icon, JPEG XL and
 SVG codecs. The [GIF overlay](gif-bounds.patch) rejects a second frame,
