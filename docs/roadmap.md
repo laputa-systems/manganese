@@ -338,8 +338,13 @@ This is the single plan for this repository: all current and future work, and th
   **Asset inventory.** The [resource check](../oracle/harness/engine-closure/README.md#embedded-browser-resources)
   found the same 21 byte-exact inputs in both storage candidates. Check
   `~/.local/share/manganese/assets-2737f357` for reports and both rejection
-  controls. MNG-126 still needs complete transformed-resource coverage and
-  redistribution records, including the JPEG profile.
+  controls. The later check at `c7067aaa` matched 24 inputs in the
+  published `4efaac42` Crabc file, including the ICU data and both HSTS
+  tables from a fresh build. A one-byte edit to the preload names in a
+  copy failed the check. Verify `SHA256SUMS` and `DONOR.sha256` in
+  `~/.local/share/manganese/assets-4efaac42`. MNG-126 still needs complete
+  transformed-resource coverage and redistribution records, including
+  the JPEG profile and Chromium preload list.
 
   **Extension commands.** Vanadium `79c82b8f` delivers a named command
   with the selected tab and window. Crabc `d6a6be9b` and musl
