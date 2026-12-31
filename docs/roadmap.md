@@ -316,6 +316,17 @@ This is the single plan for this repository: all current and future work, and th
   blank and native screenshot capture rejected the page. Repeat the
   interaction signed in with the owner at O1.
 
+  **Fragment history.** Run the [navigation check](../oracle/harness/engine-page/README.md#same-document-history)
+  on Hydrogen r2 and both static browsers at `46d256ca` with Vanadium
+  `9df1ef2`. Both script and protocol pushes survived Back and Forward
+  with the original loader, node and entry IDs and no additional GET.
+  After cancellation, the redirect kept its new loader and document.
+  The late response left neither a cookie nor a history entry. Both
+  candidates passed 101 journeys and 178 protected contracts. Verify
+  `SHA256SUMS` in `~/.local/share/manganese/history-46d256ca` for the
+  binaries and logs, including the earlier timeout on Crabc `91c3caa4`.
+  This check covers browser traversal within one top-level document.
+
   **Storage isolation.** [Reopen the same profile](../oracle/harness/engine-page/storage_reopen.py)
   three times with fixed origins and extension identities. Verify shared
   same-origin data, independent origins and extension areas, then reject
