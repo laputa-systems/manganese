@@ -164,6 +164,14 @@ This is the single plan for this repository: all current and future work, and th
   changed since the navigation replay. These builds qualify behavior
   only and leave the published pins unchanged.
 
+  **Reactor relay.** The [guest relay test](../oracle/harness/engine-page/reactor_egress.py)
+  passed on both bctl `812462e7d` images. The host logged traffic for
+  `orders.test` and refused `denied.test` at loopback. Both browsers
+  loaded the allowed literal address before relay removal and reported
+  a connection reset afterwards. Only the two permitted requests
+  reached each origin. Verify the host and image hashes in
+  `~/.local/share/manganese/egress-d55ec850`.
+
   **Reactor rollback.** The [paired profile test](../oracle/harness/engine-page/reactor_rollback.py)
   booted Hydrogen and the published Manganese image from bctl
   `812462e7d`. Both refused the other profile format. New sessions

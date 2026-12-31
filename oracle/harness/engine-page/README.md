@@ -2610,6 +2610,15 @@ must read its own cookie and local storage marker at the same origin.
 Every step checks the inactive disk's
 SHA-256 after removing the session.
 
+For the guest relay test, run the same command with
+`reactor_egress.py`. In the private namespace only the host can
+resolve `orders.test` to the allowed host alias. Both guests must
+load the menu by name and address. The host log must show nonzero
+traffic for the name and refuse `denied.test` at loopback. Removing
+the private vsock listener path prevents new relay connections.
+Reloading the address with a fresh query must fail while CDP stays
+connected and the origin receives no more requests.
+
 Use the Linux fixture from bctl's `test/manganese-host-name` branch
 at `f307741690f8ef94579e2deb561bff14f005e114`. Its guest and policy
 match `integrate/manganese-native` at `812462e7d`.
