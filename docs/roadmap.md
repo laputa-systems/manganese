@@ -215,6 +215,27 @@ This is the single plan for this repository: all current and future work, and th
   See `~/.local/share/manganese/enable-a55fd05d` for both binaries,
   the temporary bctl candidate patch and checksum-verified receipts.
 
+  **Live control references at `31a98312`.** Vanadium `69c70efe`
+  adds a main-realm node handle and committed element boxes. Hydrogen
+  r2, Crabc `91c3caa4` and musl `8f4f45f7` passed the expanded
+  `accessible-controls` journey. Inserting a sibling preserved identity.
+  After removal Hydrogen returned the original detached input and
+  Manganese rejected the missing ID. Neither returned a different node.
+  Both native builds passed 101 journeys and 178 protected documents.
+
+  On Reactor, bctl's `9d3905b5e` agent-browser runner filled Name and
+  clicked Submit by snapshot reference on both images. The server
+  received exactly `name=Robin` and the next snapshot read `sent Robin`.
+  Manganese passed 14/18. Confirm was dismissed, the popup target was
+  absent and neither iframe click reached the server. The remote frame
+  policy accepts only loopback hosts and the fixture uses an IPv4-mapped
+  IPv6 address. Browser-use passed 12/29, including both Ada submissions.
+  The extra pass was a socket teardown check, which needs repetition.
+  Hydrogen passed 18/18 and 29/29. All four capture runs passed.
+  Verify `SHA256SUMS` in `~/.local/share/manganese/actions-91c3caa4`
+  and replay with its isolated bctl `812462e7d` image patch as above.
+  MNG-25 and MNG-26 remain open. No consumer pin changed.
+
   **Reactor files.** The [transfer test](../oracle/harness/engine-page/reactor_transfer.py)
   is red on the Manganese upload. With bctl `2a94f7ec3` both guests
   canceled an attachment, removed all temporary files and saved the

@@ -29,6 +29,9 @@ type EmitRect = unsafe extern "C" fn(*mut c_void, f64, f64, f64, f64) -> bool;
 #[cfg(feature = "embedded")]
 type EmitBox = unsafe extern "C" fn(*mut c_void, u32, &Bounds, &Bounds, &Bounds, &Bounds) -> bool;
 
+/// # Safety
+/// The caller must exclusively lend a live, aligned Vec<web_protocol::BoxModel>
+/// through context and keep all four rectangles readable throughout this call.
 #[cfg(feature = "embedded")]
 unsafe extern "C" fn push_box(context: *mut c_void, node: u32, content: &Bounds, padding: &Bounds, border: &Bounds, margin: &Bounds) -> bool {
     // SAFETY: lb_boxes borrows the vector exclusively and lends each rectangle for this callback.
