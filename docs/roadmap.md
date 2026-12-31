@@ -357,9 +357,14 @@ This is the single plan for this repository: all current and future work, and th
   Verify `SHA256SUMS` in `~/.local/share/manganese/storage-96427caf`
   and [replay the link inventory](../oracle/harness/engine-closure/README.md#crabc-browser-link-trace-inventory)
   with `--verify inputs`. All 15,338 trace observations resolved after
-  build cleanup. The Crabc linker reports archive extractions. The
-  existing section map belongs to the separate musl link. MNG-123
-  still needs section evidence for the matching Crabc executable.
+  build cleanup. The [Crabc section report](../oracle/harness/engine-closure/README.md#retained-sections-in-the-crabc-browser)
+  reproduced the executable and trace from those snapshots. A first
+  link kept debug sections and differed. Restoring the release
+  `--strip-debug` option matched both files byte for byte. Check
+  `SHA256SUMS` in `~/.local/share/manganese/sections-03daee75` and
+  run `link_trace.py --verify inputs --sections manganese-crabc browser.trace`
+  there. The map attributes 86,495,480 of 87,552,273 text bytes.
+  Source and license coverage remains open.
 
   **Concurrent navigation replay.** Published Crabc stalled after the
   first request when two tabs had to reach the server before either
