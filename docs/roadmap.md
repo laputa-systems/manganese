@@ -356,6 +356,19 @@ This is the single plan for this repository: all current and future work, and th
   in that build and native screenshot capture rejected the page. Repeat the
   interaction signed in with the owner at O1.
 
+  **Desktop file selection (MNG-62).** Manganese `48ff467f` with
+  Vanadium `139089d3` adds a [one-file picker](../oracle/harness/engine-page/README.md#file-selection-and-the-shadowdriver-transfer).
+  Run `uploads.py --limits delegated --browser BROWSER --tinyland TOOLS`
+  under the Tinyland journey limits with the pinned keyboard data.
+  The standalone window in `ba11c46f` never showed the picker.
+  On musl and Crabc, a clipped path, cancellation and a focus change
+  transferred nothing. A fresh confirmation sent exactly 150,000
+  bytes with trusted input and change events. Cancelling the download
+  preserved `saved.bin` and the next approval wrote the same payload
+  to `saved (1).bin`. The separate CDP case still needs a file grant.
+  This covers a local Tinyland seat and a top-level file input.
+  Multiple files, directories and a new installed image remain open.
+
   **Desktop frame input (MNG-59).** Manganese `ba11c46f` with
   Vanadium `139089d3` lets a local child scroll after its wheel
   listeners run when there is no page compositor. The parent host

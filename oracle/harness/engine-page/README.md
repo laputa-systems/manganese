@@ -2128,21 +2128,37 @@ gets a new serial and its own CDP events. Multipart data, navigations and worker
 
 ### File selection and the Shadowdriver transfer
 
+In a Tinyland window, focus an enabled file input in the top-level
+HTTP or HTTPS document. Press Ctrl+Shift+U to open the path editor.
+Type or paste an absolute path and press Enter. Review the origin
+and the complete path, then press Ctrl+Shift+U again to send one file
+or Escape to cancel. The prompt expires after seven seconds. The
+browser checks the loader and focused control again on confirmation.
+The path and origin must fit the banner, and the editor accepts
+printable ASCII. File selection uses the same file checks as CDP.
+The desktop confirmation grants no access to future requests.
+
 For CDP, give the browser one absolute `MANGANESE_FILE_INPUT` path.
 Without it a file read fails. `DOM.setFileInputFiles` accepts a
 node ID and that single path. The [browser](upload.patch) opens a
 regular file without following symlinks, requires one link and
 reads at most 1 MiB. The page receives the filename and sealed
 bytes. A connected file control receives a snapshot even if the
-browser's file changes later. Multiple selections, a picker and
-directory input remain open. A [LibCore change](file-types.patch)
+browser's file changes later. Multiple selections and directory
+input remain open. A [LibCore change](file-types.patch)
 keeps `application/octet-stream` for a registered `.bin` file.
 Unknown extensions keep an empty MIME type.
 
 Run `uploads.py` with `--browser` inside the same delegated budget
 and loopback setup as `journey.py`. It checks grants, invalid
 inputs, trusted events and the whole POST. Use `--hydrogen` for
-the reference. The direct host lacks `DOM.getDocument`.
+the reference. The direct host lacks `DOM.getDocument`. Add
+`--tinyland TOOLS` to the delegated browser run for the standalone
+picker and download proof before the CDP checks. The standalone
+window has no CDP listener or file grant. It must refuse a clipped
+path, cancellation and stale approval, then transfer the exact
+150,000 bytes. Download cancellation must leave the existing
+`saved.bin` alone and approval must write `saved (1).bin`.
 
 Use `downloads.py --sdk DIR` with the same browser arguments to
 exercise the [XSH client](../../launch/contract/shadowdriver/native-files.xsh).

@@ -1,4 +1,4 @@
-"""Select a local file through CDP and send it through a real document POST."""
+"""Select a local file through the desktop or CDP and verify the document POST."""
 import argparse
 from collections.abc import Callable
 from contextlib import closing
@@ -7,13 +7,15 @@ import os
 from pathlib import Path
 from queue import SimpleQueue
 import re
+import struct
 import subprocess
 import tempfile
 import time
 
 from journey import (
-    CdpError, Native, Window, application, browser_process, capture, click, connected, native_process,
-    prepare_loopback, renderer_pool, text,
+    CdpError, Native, Window, application, banner, browser_process, capture, click, connected, native_process,
+    peer_address, peer_click, peer_command, peer_ctrl, peer_key, prepare_loopback, quit_window,
+    renderer_pool, text, wait_color, window_process,
 )
 
 
@@ -26,6 +28,113 @@ PAGE = b"""<!doctype html><meta charset=utf-8><link rel=icon href=data:,>
 const control=document.querySelector('#upload'), events=[];
 for(const name of ['input','change']) control.addEventListener(name,e=>events.push(e.type+':'+e.isTrusted));
 </script>"""
+
+
+def picker(browser: Path, tools: Path, home: Path) -> None:
+    page = b"""<!doctype html><link rel=icon href=data:,>
+    <style>body{margin:0;background:#436fa3}input,a{display:block;width:300px;height:60px}</style>
+    <input type=file id=pick><a href=/file>Download</a><input id=other>
+    <script>
+    let trusted=false;
+    pick.onfocus=()=>document.body.style.background='#488451';
+    other.onfocus=()=>document.body.style.background='#604881';
+    pick.oninput=e=>trusted=e.isTrusted;
+    pick.onchange=e=>{
+      if (!trusted || !e.isTrusted || pick.files.length!==1 || pick.files[0].name!=='input.bin') return;
+      fetch('/upload',{method:'POST',body:pick.files[0]}).then(()=>document.body.style.background='#824839');
+    };
+    </script>"""
+    posts: SimpleQueue[tuple[str, dict[str, str], bytes]] = SimpleQueue()
+    assets = {'/menu': ('text/html', page), '/file': ('application/octet-stream', PAYLOAD)}
+    downloads = home / 'Downloads'
+    downloads.mkdir(mode=0o700)
+    occupied = downloads / 'saved.bin'
+    occupied.write_bytes(b'keep')
+    environment = {**os.environ, 'HOME': str(home)}
+    environment.pop('MANGANESE_FILE_INPUT', None)
+    with application('', assets=assets, posts=posts, dispositions={'/file': 'attachment; filename=saved.bin'}) as (
+        url, requests, _, _,
+    ), window_process(browser, tools, environment=environment) as (process, fd, runtime, output):
+        frame = output / 'frame.rgba'
+        file = runtime / 'input.bin'
+        file.write_bytes(PAYLOAD)
+
+        def wait_pixels(offset: int, expected: bytes) -> None:
+            end = time.monotonic() + 5
+            while frame.read_bytes()[offset:offset + len(expected)] != expected:
+                if time.monotonic() >= end:
+                    raise ValueError(f'expected desktop pixels at {offset}')
+                time.sleep(.025)
+
+        def enter_path(path: str) -> None:
+            peer_ctrl(runtime, 22, shift=True)
+            wait_pixels(0, bytes.fromhex('1f2f41ff'))
+            payload = os.fsencode(path)
+            peer_command(runtime, struct.pack('<BH', 8, len(payload)) + payload)
+            peer_ctrl(runtime, 47)
+            end = time.monotonic() + 5
+            while True:
+                pixels = frame.read_bytes()
+                if any(min(pixels[y * 3200 + 40 * 4:y * 3200 + 740 * 4:4]) < 100 for y in range(10, 34)):
+                    break
+                if time.monotonic() >= end:
+                    raise ValueError('pasted path did not appear')
+                time.sleep(.025)
+            peer_key(runtime, 28)
+
+        wait_color(output, bytes.fromhex('ffffffff'))
+        peer_ctrl(runtime, 38)
+        peer_address(runtime, url)
+        peer_key(runtime, 28)
+        wait_color(output, bytes.fromhex('436fa3ff'))
+        peer_click(runtime, 60, 30)
+        wait_color(output, bytes.fromhex('488451ff'))
+        top = frame.read_bytes()[:44 * 3200]
+        enter_path('/' + 'w' * 200)
+        wait_pixels(0, bytes.fromhex('aa2a30ff'))
+        peer_key(runtime, 1)
+        wait_pixels(0, top)
+        before = frame.read_bytes()[516 * 3200:]
+        enter_path(str(file))
+        prompt = banner(output)
+        peer_key(runtime, 1)
+        wait_pixels(516 * 3200, before)
+        enter_path(str(file))
+        if banner(output) != prompt or not posts.empty():
+            raise ValueError('cancelled selection posted bytes or changed the next prompt')
+        peer_click(runtime, 60, 150)
+        wait_color(output, bytes.fromhex('604881ff'))
+        peer_ctrl(runtime, 22, shift=True)
+        banner(output, previous=prompt)
+        peer_click(runtime, 60, 30)
+        wait_color(output, bytes.fromhex('488451ff'))
+        enter_path(str(file))
+        if banner(output) != prompt or not posts.empty():
+            raise ValueError('focus change authorized the previous upload')
+        peer_ctrl(runtime, 22, shift=True)
+        route, headers, body = posts.get(timeout=10)
+        if (route != '/upload' or headers.get('origin') != url.removesuffix('/menu') or body != PAYLOAD):
+            raise ValueError((route, len(body)))
+        wait_color(output, bytes.fromhex('824839ff'))
+        before = frame.read_bytes()[516 * 3200:]
+        peer_click(runtime, 60, 90)
+        prompt = banner(output)
+        peer_key(runtime, 1)
+        wait_pixels(516 * 3200, before)
+        if list(downloads.iterdir()) != [occupied] or occupied.read_bytes() != b'keep':
+            raise ValueError('cancel changed the occupied destination')
+        peer_click(runtime, 60, 90)
+        if banner(output) != prompt:
+            raise ValueError('download prompt changed after cancellation')
+        peer_ctrl(runtime, 31, shift=True)
+        banner(output, previous=prompt)
+        if {f.name: f.read_bytes() for f in downloads.iterdir()} != {'saved.bin': b'keep', 'saved (1).bin': PAYLOAD}:
+            raise ValueError('download clobbered the original or failed to save the next file')
+        quit_window(process, fd, runtime)
+        if ([requests.get(timeout=2)[0] for _ in range(4)] != ['/menu', '/upload', '/file', '/file']
+                or not requests.empty() or not posts.empty()):
+            raise ValueError('unexpected transfer requests')
+        print('Tinyland upload and occupied download', len(body), hashlib.sha256(body).hexdigest(), flush=True)
 
 
 def reject(operation: Callable[[], object]) -> None:
@@ -165,6 +274,8 @@ def main() -> None:
                 os.environ['MANGANESE_FILE_INPUT'] = str(file)
             browser = args.browser or args.direct
             if args.tinyland:
+                with renderer_pool.budget(args.limits):
+                    picker(browser.resolve(strict=True), args.tinyland.resolve(strict=True), Path(folder).resolve())
                 browser = Window(browser.resolve(strict=True), args.tinyland.resolve(strict=True))
             with renderer_pool.budget(args.limits), connected(browser) as client:
                 exercise(client, file, grants=bool(args.browser))

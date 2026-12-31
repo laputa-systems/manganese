@@ -58,6 +58,7 @@ struct Banner {
 
 enum Confirmation {
     Copy(CopyRequest),
+    Upload(address::Upload),
     Save { loader: String, offer: Offer, receipt: Option<ArchiveReply> },
 }
 
@@ -289,23 +290,31 @@ impl Desktop {
         }
     }
 
-    fn respond(&mut self, key: &Key, event: &Event, tab: &Tab) -> bool {
+    fn respond(&mut self, key: &Key, event: &Event, tab: &mut Tab) -> bool {
         if key.transition != Transition::Pressed { return false; }
         let Event::Key { serial, .. } = event else { return false; };
-        let Some(banner) = self.banner.as_mut() else { return false; };
+        let Some(banner) = self.banner.as_ref() else { return false; };
         let Some(action) = &banner.confirmation else { return false; };
         let confirm = match (action, key.modifiers & !(2 | 16), key.keysyms.as_slice()) {
             (Confirmation::Copy(_), 5, [0x43 | 0x63]) | (Confirmation::Save { .. }, 5, [0x53 | 0x73]) => true,
+            (Confirmation::Upload(_), 5, [0x55 | 0x75]) => true,
             (_, _, [0xff1b]) => false,
             _ => return false,
         };
         self.shortcuts.push(key.evdev);
         self.dirty = true;
-        let action = banner.confirmation.take();
         let approved = confirm && Instant::now() < banner.expires && tab.navigation.is_none();
-        self.banner = None;
+        let Some(Banner { confirmation: action, message, .. }) = self.banner.take() else { return false; };
         if approved {
             match action {
+                Some(Confirmation::Upload(upload)) => {
+                    if !upload.select(tab, &message) {
+                        self.banner = Some(Banner {
+                            title: "Upload failed".into(), message: "Check the file and focused input".into(),
+                            confirmation: None, expires: Instant::now() + Duration::from_secs(5),
+                        });
+                    }
+                }
                 Some(Confirmation::Copy(request)) if !request.answer.is_closed() => {
                     let copied = self.clipboard.copy(&mut self.window, *serial, &request.text);
                     let _ = request.answer.try_send(copied);
@@ -377,6 +386,10 @@ impl Desktop {
         for event in batch {
             if matches!(event, Event::KeyboardLeave { .. }) {
                 self.cancel_confirmation();
+                if self.address.as_ref().is_some_and(Address::picking) {
+                    self.address = None;
+                    self.dirty = true;
+                }
                 self.shortcuts.clear();
             }
             if matches!(event, Event::KeyboardLeave { .. } | Event::Selection { .. })
@@ -393,7 +406,7 @@ impl Desktop {
                     if key.transition == Transition::Released { self.shortcuts.swap_remove(index); }
                     continue;
                 }
-                if self.focus == Focus::Visible && let Some(tab) = current.as_deref() {
+                if self.focus == Focus::Visible && let Some(tab) = current.as_deref_mut() {
                     if self.respond(key, &event, tab) { continue; }
                     if let Some(address) = &mut self.address {
                         if key.transition == Transition::Pressed {
@@ -402,7 +415,27 @@ impl Desktop {
                             if let Event::Key { serial, .. } = event {
                                 address.clipboard(key, serial, &mut self.clipboard, &mut self.window);
                             }
-                            if address.dismissed(key, tab, publisher) { self.address = None; }
+                            if address.picking() && matches!(key.keysyms.as_slice(), [0xff0d | 0xff8d]) {
+                                if let Some((width, _)) = self.size
+                                    && let Some((title, path, upload)) = address.review(width as usize)
+                                {
+                                    self.address = None;
+                                    self.prompt(tab, title, path, Confirmation::Upload(upload));
+                                }
+                            } else if address.dismissed(key, tab, publisher) { self.address = None; }
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if key.transition == Transition::Pressed && key.modifiers & !(2 | 16) == 5
+                        && matches!(key.keysyms.as_slice(), [0x55 | 0x75])
+                    {
+                        self.shortcuts.push(key.evdev);
+                        if !self.unavailable && tab.navigation.is_none() && !self.awaiting_confirmation()
+                            && self.size.is_some_and(|(w, h)| w >= 600 && h >= Banner::HEIGHT * 2)
+                            && let Some(picker) = Address::picker(tab)
+                        {
+                            self.address = Some(picker);
                             self.dirty = true;
                         }
                         continue;
