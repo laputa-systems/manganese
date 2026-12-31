@@ -2477,9 +2477,11 @@ both clicks. Compare rows 100 through 583 of its 800×600 RGBA output
 with the reviewed comment pixels. The expanded frame shows replies
 from dhouston and BrandonM. Collapsing moves brett immediately below
 the first comment. Reopening must restore the original pixels. Inspect
-both states again before changing either digest. These checks exclude
-the header, where the native logo is blank. Native CDP screenshot
-capture rejected this page during development.
+both states again before changing either digest. With SVG decoding,
+the only changed pixels in the comment rows were inside three 8×8
+vote arrows when expanded and five when collapsed. The 20×20 square
+at (10, 10) must also match the reviewed header logo in both states.
+Native CDP screenshot capture rejected this page during development.
 
 At O1, repeat the two clicks with the owner signed in on the live
 thread, check that the replies return and that the next thread and
