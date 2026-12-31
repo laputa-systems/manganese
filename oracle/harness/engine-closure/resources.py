@@ -6,6 +6,7 @@ import hashlib
 import json
 import mmap
 from pathlib import Path
+import struct
 import subprocess
 import sys
 from typing import TypedDict
@@ -71,6 +72,33 @@ def compiled_assets(binary: mmap.mmap, directory: Path) -> Iterator[Match]:
         yield locate_bytes(binary, f'{name}:{section}', notice, data)
 
 
+def suffix_assets(binary: mmap.mmap, obj: Path) -> Iterator[Match]:
+    # The pinned amd64 Rust build stores two anonymous arrays in the URL codegen unit.
+    def section(index: int) -> bytes:
+        pattern = rf'^\.rodata\.\.Lanon\.[0-9a-f]+\.{index}$'
+        return subprocess.check_output(['llvm-objcopy', '--regex', '--only-section=' + pattern, '-O', 'binary',
+                                        obj.resolve(strict=True), '-'], timeout=30)
+
+    names, entries = section(0), section(1)
+    record = struct.Struct('<IHBB')
+    if not entries or len(entries) % record.size:
+        raise ValueError('missing or incomplete suffix index')
+    previous = b''
+    end = 0
+    for start, length, exact, children in record.iter_unpack(entries):
+        name = names[start:start + length]
+        if (start != end or len(name) != length or name <= previous or not name.isascii()
+                or exact > 1 or children > 1):
+            raise ValueError(f'invalid suffix record at {end}')
+        previous = name
+        end += length
+    if end != len(names):
+        raise ValueError('unindexed suffix names')
+    notice = 'crates/url/src/effective_tld_names.dat (MPL-2.0)'
+    yield locate_bytes(binary, 'SUFFIX_NAMES', notice, names)
+    yield locate_bytes(binary, 'SUFFIX_ENTRIES', notice, entries)
+
+
 def main() -> None:
     parser = capture.Parser(description=__doc__, allow_abbrev=False,
                             formatter_class=argparse.RawDescriptionHelpFormatter, epilog=f"""Example:
@@ -93,6 +121,7 @@ Ctrl-C discards the result and exits by SIGINT (130 in a shell). A second Ctrl-C
     parser.add_argument('atlas', type=Path, help='generated address.gray from the host build')
     parser.add_argument('--source', type=Path, default=capture.ROOT, help='matching Manganese source checkout')
     parser.add_argument('--compiled', type=Path, help='directory with matching ICU and HSTS inputs')
+    parser.add_argument('--suffix-object', type=Path, help='amd64 URL object containing the generated suffix index')
     parser.add_argument('--verify', type=Path, help='compare with this saved inventory')
     if not sys.argv[1:]:
         parser.print_help()
@@ -106,6 +135,9 @@ Ctrl-C discards the result and exits by SIGINT (130 in a shell). A second Ctrl-C
             inventory['input_sha256'] = {name: hashlib.sha256((args.compiled / name).read_bytes()).hexdigest()
                                          for name in ('icu-copyright', 'icudt78l_dat.o', 'HSTSPreloadData.cpp.o',
                                                       'HSTSPreloadData.cpp', 'transport_security_state_static.json')}
+        if args.suffix_object:
+            matches.extend(suffix_assets(binary, args.suffix_object))
+            inventory['suffix_object_sha256'] = hashlib.sha256(args.suffix_object.read_bytes()).hexdigest()
         report = json.dumps(inventory, indent=2)
     if args.verify and args.verify.read_text() != report + '\n':
         raise ValueError('resource inventory differs from saved report')

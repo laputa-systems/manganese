@@ -18,6 +18,30 @@ import sections
 
 
 class EmbeddedResources(unittest.TestCase):
+    def test_suffix_tables(self) -> None:
+        with TemporaryDirectory() as directory, mmap.mmap(-1, 64) as binary:
+            obj = Path(directory) / 'url.o'
+
+            def compile_index(second: int) -> None:
+                body = f"""
+                    const char names[5] __attribute__((section(".rodata..Lanon.abcdef.0"))) = "abcde";
+                    const char index_bytes[] __attribute__((section(".rodata..Lanon.abcdef.1"))) =
+                        {{0,0,0,0,2,0,1,0, {second},0,0,0,3,0,0,1}};
+                """
+                subprocess.run(['clang', '-x', 'c', '-c', '-', '-o', obj], input=body, text=True, check=True)
+
+            binary.write(b'prefix:abcde\0\0\0\0\2\0\1\0\2\0\0\0\3\0\0\1')
+            compile_index(2)
+            matches = list(resources.suffix_assets(binary, obj))
+            self.assertEqual([(m['source'], m['offset'], m['size']) for m in matches],
+                             [('SUFFIX_NAMES', 7, 5), ('SUFFIX_ENTRIES', 12, 16)])
+            binary[27] = 0
+            with self.assertRaisesRegex(ValueError, 'resource missing or changed: SUFFIX_ENTRIES'):
+                list(resources.suffix_assets(binary, obj))
+            compile_index(1)
+            with self.assertRaisesRegex(ValueError, 'invalid suffix record'):
+                list(resources.suffix_assets(binary, obj))
+
     def test_compiled_resources(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)

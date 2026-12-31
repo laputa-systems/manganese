@@ -196,6 +196,33 @@ build's temporary objects were discarded. This inventory still leaves
 other generated tables and redistribution of the profile and preload
 list unresolved.
 
+For the amd64 browser at `4efaac42`, the URL generator also turns the
+suffix list into two arrays. Keep the same arguments above and set
+`page` to the replay's `.work/tmp/engine-static/page`. Extract the Rust
+codegen unit from the standalone URL archive.
+
+```sh
+set -e
+archive="$page/host/x86_64-unknown-linux-musl/release/libmanganese_url.a"
+member=$(llvm-ar t "$archive" | rg '^manganese_url-.*[.]manganese_url[.].*-cgu[.]0[.]rcgu[.]o$')
+llvm-ar p "$archive" "$member" >"$inputs/url.o"
+python3 -B "$tool" "$@" --suffix-object "$inputs/url.o" >"$inputs/suffix.json"
+python3 -B "$tool" "$@" --suffix-object "$inputs/url.o" --verify "$inputs/suffix.json"
+```
+
+The two relocated builds produced the same object. Its first two
+anonymous read-only sections are the sorted names and 10,725 records
+from [the suffix generator](../engine-page/suffix-index.rs). This
+layout is specific to the pinned compiler and target. Each record has
+a little-endian 32-bit start, a 16-bit length and two one-byte flags.
+The checker requires consecutive ranges covering the names and matches
+both complete arrays against the browser. The names occupy 144,543
+bytes at file offset 17,341,966. The records occupy 85,800 bytes at
+17,486,512. The 26-match report and controls are in
+`~/.local/share/manganese/suffix-4efaac42`. Verify them there with
+`sha256sum -c SHA256SUMS`. This adds two matches to the original
+inventory and leaves the remaining provenance work open.
+
 ## Reproduce
 
 Use a clean checkout with the existing [test-web build](../wpt/README.md#local-browser-contracts)
