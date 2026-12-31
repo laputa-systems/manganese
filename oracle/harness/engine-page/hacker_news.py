@@ -31,24 +31,20 @@ STATE = """(() => {
 })()"""
 
 
-EXPANDED = 'a0b648f3ef52c74776f6f2dbea7d25fce6be5f09a49b74ed39bd914a199aaeb6'
-COLLAPSED = '69a8e8d52819fdd9c01a1d35f897f5540b85d94ca8012713cf55c4ed66eb9d17'
-LOGO = 'c3e5d9fc56174575ad44f6df1028f8305c82c9ad71d970d844ab8446ab503cc3'
+EXPANDED = '051ca4e341f91374aeadf94681e4008b5dd5278489367c2c302d4f3f802de0b5'
+COLLAPSED = '0102a57b85da2055c2fc9aa0b65ef0a9b1069d317c73fe86466f8b85ddcac7cf'
 
 
 def wait_for_frame(output: Path, expected: str) -> None:
     deadline = time.monotonic() + 4
     while True:
         pixels = (output / 'frame.rgba').read_bytes()
-        stride = 800 * 4
-        observed = sha256(pixels[100 * stride:584 * stride]).hexdigest()
-        logo = sha256(b''.join(pixels[y * stride + 40:y * stride + 120] for y in range(10, 30))).hexdigest()
-        if len(pixels) == 600 * stride and observed == expected and logo == LOGO:
-            print('Tinyland comments', observed, 'logo', logo, flush=True)
+        observed = sha256(pixels).hexdigest()
+        if len(pixels) == 800 * 600 * 4 and observed == expected:
+            print('Tinyland frame', observed, flush=True)
             return
         if time.monotonic() >= deadline:
-            raise ValueError(f'Tinyland comments {observed} in {len(pixels)} bytes, expected {expected}, '
-                             f'logo {logo}, expected {LOGO}')
+            raise ValueError(f'Tinyland frame {observed} in {len(pixels)} bytes, expected {expected}')
         time.sleep(.025)
 
 

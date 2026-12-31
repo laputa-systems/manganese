@@ -2473,14 +2473,14 @@ cpu-slot run --cpus 2 --timeout 750s -- agent-admit --memory-max 384M \
 
 Append `--tinyland "$tools"` to the native command with the desktop
 tools and `TINYLAND_XKB_ROOT` used by the journey suite. Tinyland sends
-both clicks. Compare rows 100 through 583 of its 800×600 RGBA output
-with the reviewed comment pixels. The expanded frame shows replies
+both clicks. Compare the entire 800×600 RGBA output with the reviewed
+frames, including the logo and story vote arrow. The expanded frame shows replies
 from dhouston and BrandonM. Collapsing moves brett immediately below
 the first comment. Reopening must restore the original pixels. Inspect
 both states again before changing either digest. With SVG decoding,
 the only changed pixels in the comment rows were inside three 8×8
-vote arrows when expanded and five when collapsed. The 20×20 square
-at (10, 10) must also match the reviewed header logo in both states.
+vote arrows when expanded and five when collapsed. The story vote
+arrow at (18, 50) also appears in both states.
 Native CDP screenshot capture rejected this page during development.
 
 At O1, repeat the two clicks with the owner signed in on the live
