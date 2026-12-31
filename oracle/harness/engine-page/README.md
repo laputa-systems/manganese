@@ -2103,6 +2103,24 @@ file. The companion `downloads.py` check reads CDP messages in wire
 order and rejects progress before the start. This local journey
 adds no clause or evidence to the frozen appliance workload.
 
+### Persistent storage across origins and extensions
+
+Run [storage_reopen.py](storage_reopen.py) with the same limits and
+launcher as [worker_navigation.py](worker_navigation.py). Each run
+keeps two loopback origins and the unpacked installation paths fixed
+for three browser starts on one private profile. The first start
+writes 19 values of 256 Ki UTF-16 units to the first origin and
+attempts an oversized replacement. The original value must survive
+both the exception and shutdown. A sibling must see it too.
+
+On the second start, deleting one value must free enough quota for
+the previously refused replacement. Clear that area and remove a
+setting from one extension. The third start checks that both removals
+persist, the unrelated origin and second extension keep their own
+values for the same key, and a package without storage permission
+still has no storage API. Native runs also check for leftover page
+groups after each browser exits.
+
 ### Tab session storage
 
 Run `journey.py --case session-storage` with Hydrogen r2, direct
