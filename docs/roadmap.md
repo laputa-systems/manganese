@@ -356,7 +356,31 @@ This is the single plan for this repository: all current and future work, and th
   in that build and native screenshot capture rejected the page. Repeat the
   interaction signed in with the owner at O1.
 
+  **Installed worker policy (MNG-45).** The musl preview of `2382a550`
+  with Vanadium [`5689132`](https://github.com/laputa-systems/vanadium/commit/5689132fb72c0db30435cf68090779c0b2cf58d5)
+  installed all 30 verified files of the `a5b5f69e` suite with
+  optional HTTPS sites withheld. The private worker bootstrap now
+  distinguishes tags 86 and 158. Rebuild both ends together.
+  [package_wasm.py](../oracle/harness/engine-page/README.md#the-installed-suite)
+  runs both reduced policy controls and the unmodified worker.
+  The worker returned subtitles over external messaging. The debugger
+  then invoked the packaged Wasm extractor list in that worker.
+  All eight names matched Node. Both controls denied string evaluation,
+  remote scripts and embedded objects. Only the granted worker compiled
+  Wasm. The preview passed 105 focused Rust tests and 102 journeys.
+  Verify `SHA256SUMS` in `~/.local/share/manganese/worker-policy-5689132`
+  and `~/.local/share/manganese/suite-2653716f`. Consent and revocation
+  (MNG-44), worker recovery (MNG-46) and the Tansu save flow remain open.
+
   **Extension notifications and clipboard (MNG-47, partial).**
+  The same `2382a550` preview passed the current suite on Tinyland
+  and headless. The first copy schedules progress overlay removal.
+  Waiting for the original video frame before the second copy fixed
+  an intermittent comparison against the previous overlay. All three
+  repeat runs and the rebuilt preview passed the second-client and
+  worker termination checks. Repeat after MNG-46.
+
+  Earlier controls and failures follow.
   Run [transcript.py](../oracle/harness/engine-page/README.md#reading-a-video-transcript)
   on Tinyland and headless. The musl integration preview of `0adf4db5`
   with `e1b57dba` passed with the earlier `7e3cbdc` suite. Its banner
@@ -367,7 +391,7 @@ This is the single plan for this repository: all current and future work, and th
   check and retained the prompt in an isolated termination check.
   With `--current`, Hydrogen r2 ran the `a5b5f69e` worker but the
   preview rejected the unpacked extension before DevTools opened.
-  Repeat with that distribution after MNG-46. Verify the controls
+  Verify the controls
   and preview with `sha256sum -c SHA256SUMS` in
   `~/.local/share/manganese/notification-0adf4db5`.
 
