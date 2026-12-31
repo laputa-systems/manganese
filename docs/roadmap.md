@@ -356,6 +356,24 @@ This is the single plan for this repository: all current and future work, and th
   in that build and native screenshot capture rejected the page. Repeat the
   interaction signed in with the owner at O1.
 
+  **Desktop frame input (MNG-59).** Manganese `ba11c46f` with
+  Vanadium `139089d3` lets a local child scroll after its wheel
+  listeners run when there is no page compositor. The parent host
+  cannot see the child's hit target. The first wheel event was
+  cancelled in both builds. On the next event, `3ab4b5df` scrolled
+  the parent by ten pixels and left the child at zero. The candidate
+  scrolled only the child. In the [installed KVM proof](https://github.com/laputa-systems/laputa/blob/52f7bef71a021a904cdd13c80589f74cd938df71/docs/TINYLAND.md#opt-in-crabc-browser),
+  the child retained its offset and reported `ac` after address editing
+  and a trip to the receipt tab. The address bar took `x` and the receipt
+  took `p`. No input reached the outer document.
+
+  Repeat the Tinyland journey and installed proof with the local Crabc
+  build. In `~/.local/share/manganese/frame-ba11c46f`, run
+  `sha256sum -cs SHA256SUMS && sha256sum -cs host.sha256` and
+  `(cd image && sha256sum -cs SHA256SUMS)`. Both static browsers passed
+  12 paired TodoMVC frames, 102 journeys and 178 protected contracts.
+  The opt-in artifact pins and production defaults are unchanged.
+
   **Desktop session restore.** Manganese `3ab4b5df` with Vanadium
   `139089d3` supports [opt-in standalone restore](../oracle/harness/engine-page/README.md#tinyland-window).
   The [Laputa proof branch](https://github.com/laputa-systems/laputa/blob/58ee9a8e80098d47dd54bc17d392add0d1e01547/docs/TINYLAND.md#opt-in-crabc-browser)

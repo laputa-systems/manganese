@@ -1,0 +1,37 @@
+--- a/Libraries/LibWeb/Bindings/Rust/src/page/pointers/legacy_mouse.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/page/pointers/legacy_mouse.rs
+@@ -41,5 +41,5 @@
+     pub(super) handles_outdated_input: bool,
+     /// Whether no navigable around that of the pointers is in this process.
+-    is_local_root: bool,
++    pub(super) is_local_root: bool,
+     /// Whether a scroll of the user's is in flight in the navigable.
+     has_user_scroll_in_flight: bool,
+--- a/Libraries/LibWeb/Bindings/Rust/src/page/pointers/wheel.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/page/pointers/wheel.rs
+@@ -513,8 +513,8 @@
+         }
+
+-        // Without a compositor nothing scrolls by the event.
+-        let (Some(gesture_mark), Some(compositor)) = (gesture_mark, &compositor) else {
++        // The embedder scrolls its own viewport but cannot see a local child's hit target.
++        if context.is_local_root && compositor.is_none() {
+             return dispatch_result;
+-        };
++        }
+         if dispatch_result == EventResult::Dropped || self.fully_active_document() != Some(document) {
+             return dispatch_result;
+@@ -537,4 +537,13 @@
+                 slot,
+             });
++        let (Some(gesture_mark), Some(compositor)) = (gesture_mark, &compositor) else {
++            if compositor.is_none()
++                && let Some(start) = scroll_chain_start
++                && scrolls.scroll_by_step(start, (input.delta_x, input.delta_y))
++            {
++                return EventResult::Handled;
++            }
++            return dispatch_result;
++        };
+         let scroll_chain = scroll_chain_start.map(ScrollBox::scroll_chain).unwrap_or_default();
+         let last_scroll_request_ids = scrolls.note_step_let_through(&scroll_chain);

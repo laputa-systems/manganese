@@ -5544,6 +5544,56 @@ def desktop_address(client: capture.Cdp, runtime: Path, output: Path) -> None:
         print('Tinyland refused a multiline offer and opened a pasted address from the peer', flush=True)
 
 
+def desktop_frame_input(client: capture.Cdp, runtime: Path, output: Path) -> None:
+    nested = b"""<!doctype html><link rel=icon href=data:,>
+        <style>body{margin:0;height:1500px}iframe{display:block;width:100%;height:500px;border:0}</style>
+        <iframe srcdoc="<!doctype html><style>body{margin:0;height:2000px;background:#457861}
+            input{width:80%;height:200px}</style><input id=edit>
+            <script>
+            window.seen=[];
+            onclick=e=>seen.push('click:'+e.isTrusted);
+            oninput=e=>seen.push('input:'+e.isTrusted+':'+edit.value);
+            addEventListener('wheel',e=>seen.push('wheel:'+e.isTrusted+':'+e.deltaY));
+            addEventListener('wheel',e=>e.preventDefault(),{passive:false,once:true});
+            </script>"></iframe>
+        <script>window.outside=[];for (const t of ['click','input','wheel'])
+            addEventListener(t,e=>outside.push(t))</script>"""
+    assets = {'/menu': ('text/html', nested)}
+    with application('', assets=assets) as (url, requests, _, _), capture.visit(client, url) as page:
+        def check(events: str, scroll: int) -> None:
+            expected = f'iframe|input|0||{scroll}|{events}'
+            deadline = time.monotonic() + 4
+            while True:
+                observed = text(client, page, """[document.activeElement.localName,
+                    frames[0].document.activeElement.localName,scrollY,outside.join(','),
+                    frames[0].scrollY,frames[0].seen.join(',')].join('|')""")
+                if observed == expected:
+                    return
+                if time.monotonic() >= deadline:
+                    raise ValueError(f'expected nested input {expected!r}, got {observed!r}')
+                time.sleep(.025)
+
+        expect_paths(requests, '/menu')
+        wait_color(output, bytes.fromhex('457861ff'))
+        peer_click(runtime, 100, 100)
+        peer_key(runtime, 30)
+        events = 'click:true,input:true:a'
+        check(events, 0)
+        peer_command(runtime, b'\x07')
+        events += ',wheel:true:10'
+        check(events, 0)
+        peer_command(runtime, b'\x07')
+        events += ',wheel:true:10'
+        check(events, 10)
+        peer_ctrl(runtime, 38)
+        peer_key(runtime, 48)
+        peer_key(runtime, 1)
+        peer_key(runtime, 46)
+        check(events + ',input:true:ac', 10)
+        presented_png(output, screenshot_png(client, page))
+        print('Tinyland nested focus, cancelled wheel, child scroll and address editing passed', flush=True)
+
+
 def desktop_tabs(client: capture.Cdp, runtime: Path, output: Path) -> None:
     def form(color: str) -> tuple[str, bytes]:
         return 'text/html', f"""<!doctype html><link rel=icon href=data:,>
@@ -6040,6 +6090,7 @@ def desktop(browser: Path, tools: Path, source: Path) -> None:
                 text(client, page, "document.documentElement.style.background = '#ade'")
         print('Tinyland closed ten active pages during repaint', flush=True)
         desktop_tabs(client, runtime, output)
+        desktop_frame_input(client, runtime, output)
         desktop_address(client, runtime, output)
         pending_frame(client, (runtime, output))
         child_budget(client, (runtime, output))
