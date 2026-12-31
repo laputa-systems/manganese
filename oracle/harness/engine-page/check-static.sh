@@ -35,6 +35,7 @@ for test in navigation smoke requests scroll pixels; do
         check navigation --opaque
         check navigation --blank-history
         check navigation --windows-1250
+        check navigation --windows-1252
         check navigation --iso-8859-15
         check navigation --extension
         check navigation --extension-route

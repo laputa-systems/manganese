@@ -313,13 +313,13 @@ an installed callback the upstream bindings keep their normal behavior.
 
 Direct fixtures require an explicit UTF-8 label. The request adapter
 also accepts unlabeled UTF-8 for browser navigation. Both reject
-malformed UTF-8. The static request adapter also honors Windows-1250
-and ISO-8859-15 metadata on ASCII documents. Those bytes have the
-same meaning under all three decoders. The network contract still
+malformed UTF-8. The static request adapter also honors Windows-1250,
+Windows-1252 and ISO-8859-15 metadata on ASCII documents. Those bytes
+have the same meaning under all four decoders. The network contract still
 requires UTF-8 bytes and does not pass a transport encoding to the
-renderer. Reject non-ASCII input carrying either legacy label until
+renderer. Reject non-ASCII input carrying any legacy label until
 that boundary carries the encoding and original bytes together.
-The direct facade checks both decoders on non-ASCII bytes.
+The direct facade checks all three legacy decoders on non-ASCII bytes.
 
 The [HTML parser](html-syntax-parsing.patch) carries processing
 instructions through tokenization, tree construction and serialization.

@@ -305,6 +305,10 @@ def application(
                 content, body = 'text/html', b'<!doctype html><meta charset=windows-1252><p>legacy</p>'
             elif self.path == '/encoding-conflict':
                 content, body = 'text/html', b'<!doctype html><meta charset=windows-1250><p>caf\xc3\xa9</p>'
+            elif self.path == '/encoding-1252-conflict':
+                content, body = 'text/html', b'<!doctype html><meta charset=windows-1252><p>caf\xc3\xa9</p>'
+            elif self.path == '/encoding-unsupported':
+                content, body = 'text/html', b'<!doctype html><meta charset=windows-1251><p>legacy</p>'
             elif self.path == '/startup':
                 content, body = 'text/html', b"<!doctype html><script>trace += 'I'</script>"
             elif self.path == '/geometry':
@@ -3932,7 +3936,11 @@ def require_incomplete(client: capture.Cdp, page: str) -> None:
 def incomplete(client: capture.Cdp) -> None:
     with application(ANSWER) as (menu, requests, _, _):
         root = menu.removesuffix('/menu')
-        rejected = ['/encoding', '/encoding-conflict', '/frame']
+        with capture.visit(client, root + '/encoding') as page:
+            result = text(client, page, "[document.characterSet, document.body.innerText.trim(), new Document().characterSet].join('|')")
+            if result != 'windows-1252|legacy|UTF-8':
+                raise ValueError(f'wrong document encoding or inherited character set: {result!r}')
+        rejected = ['/encoding-unsupported', '/encoding-conflict', '/encoding-1252-conflict', '/frame']
         for path in rejected:
             try:
                 with capture.visit(client, root + path):
@@ -3946,7 +3954,7 @@ def incomplete(client: capture.Cdp) -> None:
                 raise ValueError('lost page after failed capture')
         with capture.visit(client, root + '/replacement') as page:
             screenshot(client, page)
-        for path in [*rejected, '/background', '/replacement']:
+        for path in ['/encoding', *rejected, '/background', '/replacement']:
             if requests.get(timeout=2)[0] != path:
                 raise ValueError(f'expected {path} without a separate image request')
         if not requests.empty():

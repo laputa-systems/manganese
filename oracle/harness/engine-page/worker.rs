@@ -54,6 +54,8 @@ enum DocumentEncoding {
     Windows1250 = 1,
     #[cfg(all(feature = "requests", feature = "embedded"))]
     Iso8859_15 = 2,
+    #[cfg(all(feature = "requests", feature = "embedded"))]
+    Windows1252 = 3,
 }
 
 fn document_encoding(html: &[u8]) -> Option<DocumentEncoding> {
@@ -62,6 +64,8 @@ fn document_encoding(html: &[u8]) -> Option<DocumentEncoding> {
         None if cfg!(feature = "requests") => {}
         #[cfg(all(feature = "requests", feature = "embedded"))]
         Some(b"windows-1250") if html.is_ascii() => return Some(DocumentEncoding::Windows1250),
+        #[cfg(all(feature = "requests", feature = "embedded"))]
+        Some(b"windows-1252") if html.is_ascii() => return Some(DocumentEncoding::Windows1252),
         #[cfg(all(feature = "requests", feature = "embedded"))]
         Some(b"ISO-8859-15") if html.is_ascii() => return Some(DocumentEncoding::Iso8859_15),
         _ => return None,
@@ -165,7 +169,8 @@ pub(crate) fn run_page(root: Root) -> io::Result<()> {
     let bare = b"<p>no label";
     if prescan(bare).is_some() || prescan(b"<meta charset=utf-8>") != Some(b"UTF-8")
         || document_encoding(bare).is_some() != cfg!(feature = "requests")
-        || document_encoding(b"<meta charset=windows-1252>").is_some()
+        || document_encoding(b"<meta charset=windows-1252>").is_some() != cfg!(all(feature = "requests", feature = "embedded"))
+        || document_encoding(b"<meta charset=windows-1252>\xc3\xa9").is_some()
         || document_encoding(b"<meta charset=utf-8>\xff").is_some() {
         return Err(io::ErrorKind::InvalidData.into());
     }
