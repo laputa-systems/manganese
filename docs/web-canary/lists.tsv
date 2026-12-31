@@ -1,0 +1,6 @@
+profile	area	path	outcome	score	details	sha256
+both	dom/lists	dom/lists/DOMTokenList-Iterable.html	complete	6/6	{"PASS": 6}	c0712f76d7c083761eb3d6c8dcab2792e8b83e639cc09e1a2681235a96154664
+both	dom/lists	dom/lists/DOMTokenList-coverage-for-attributes.html	complete	174/174	{"PASS": 174}	e24a3fdb8bad669562ae68faeb13d30e6d1392ea82e2a4915e20d7cfe87504e7
+both	dom/lists	dom/lists/DOMTokenList-iteration.html	complete	6/6	{"PASS": 6}	aaae304be1978d443ac35c375a74b11655a2841aa7941c4ed1b560b09971d485
+both	dom/lists	dom/lists/DOMTokenList-stringifier.html	complete	1/1	{"PASS": 1}	a8b4dcfa535c6f66dd4d6587615b5cef903f5a7d2849ef78b6b1403d8458f75f
+both	dom/lists	dom/lists/DOMTokenList-value.html	complete	1/1	{"PASS": 1}	70b1eec9389f96fa1205017a0471e742629a5f89577fbbe62091bda249e5077c
