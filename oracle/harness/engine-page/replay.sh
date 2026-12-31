@@ -15,6 +15,7 @@ case "$#:${1:-}" in
     1:--static|1:--static-dev) variant=static ;;
     1:--static-crabc) variant=static; runtime=crabc ;;
     1:--static-crabc-browser) variant=static; runtime=crabc-browser ;;
+    1:--check-arm64-runtime) variant=arm64-runtime ;;
     1:-h|1:--help)
         echo 'With no arguments build local recording, replay, page services and single-thread collection.'
         echo 'Use --requests to build only the cookie site change.'
@@ -24,6 +25,9 @@ case "$#:${1:-}" in
         echo 'This checks the Vanadium pin and source. Use --static-dev to test local Vanadium changes.'
         echo 'Use --static-crabc with CRABC_STATIC and XSH_SOURCE to also test the Crabc interpreter.'
         echo 'Use --static-crabc-browser with the newer Crabc archive to also link the browser.'
+        echo 'Use --check-arm64-runtime with CRABC_STATIC pointing to the ARM64 archive from'
+        echo 'release-68c0a7d5c889d92267567d6aec0bfbe660ef5e1c. Check the target runtime and'
+        echo 'compiler objects only. This does not build the Ladybird dependency donor or browser.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;
@@ -32,13 +36,50 @@ esac
 host=$(hostname)
 test "$host" = threadripper || fail 'requires Threadripper'
 : "${CPU_SLOT_COUNT:?use agent-admit and cpu-slot}"
-: "${LADYBIRD_ROOT:?build with ladybird.sh --system-allocator first}"
 : "${TMPDIR:?set TMPDIR to a dedicated checkout scratch directory}"
 case $TMPDIR in /*/.work/tmp|*/.work/tmp/*) ;; *) fail 'expected checkout scratch directory' ;; esac
 scratch=$(cd -P "$TMPDIR" && pwd)
 test "$scratch" = "$TMPDIR" || fail 'use a physical TMPDIR'
 project=$PWD
 patches="$project/oracle/harness/engine-page"
+if [ "$variant" = arm64-runtime ]; then
+    : "${CRABC_STATIC:?set CRABC_STATIC to crabc-static-aarch64-unknown-linux-musl.tar.xz}"
+    test "$scratch" = "$project/.work/tmp" || fail 'use this checkout for the ARM64 check'
+    wpt_stage=$(mktemp -d "$TMPDIR/arm64.XXXXXXXX")
+    digest=e1485cdb1f4b4d5ba46057520ad57aedffcbc3b4df3677729064b1189d339d1f
+    cp "$CRABC_STATIC" "$wpt_stage/runtime.tar.xz"
+    printf '%s  %s\n' "$digest" "$wpt_stage/runtime.tar.xz" | sha256sum -c -
+    run_job tar -xJf "$wpt_stage/runtime.tar.xz" --strip-components=1 -C "$wpt_stage"
+    printf '%s  /usr/bin/clang++\n' dd8489eae7279a6eb8f6a99dd3beaea9764eabcebec289dc5914d15a4943dfce | sha256sum -c -
+    sysroot=$wpt_stage/sysroot
+    target=aarch64-unknown-linux-musl
+    printf '%s\n' '#include <stdint.h>' 'static_assert(sizeof(uintptr_t) == 8);' >"$wpt_stage/probe.cpp"
+    run_job /usr/bin/clang++ --target="$target" --sysroot="$sysroot" -std=c++20 -march=armv8-a \
+        -c "$wpt_stage/probe.cpp" -o "$wpt_stage/cxx.o"
+    printf '%s\n' '#![no_std]' 'pub fn width() -> usize { core::mem::size_of::<usize>() }' >"$wpt_stage/probe.rs"
+    run_job rustc --target "$target" --crate-type=lib --emit=obj "$wpt_stage/probe.rs" -o "$wpt_stage/rust.o"
+    lib=$sysroot/usr/lib
+    for file in "$lib"/crt1.o "$lib"/Scrt1.o "$lib"/rcrt1.o "$lib"/crti.o "$lib"/crtn.o \
+        "$lib"/libc.a "$lib"/libcrabc-builtins.a "$wpt_stage"/unwind/libcrabc-unwind.a "$wpt_stage"/cxx.o "$wpt_stage"/rust.o; do
+        count=1
+        case "$file" in
+            *.a) llvm-ar t "$file" >"$wpt_stage/members"; count=$(wc -l <"$wpt_stage/members") ;;
+        esac
+        llvm-readelf -h "$file" >"$wpt_stage/headers"
+        awk -v count="$count" '
+            /Class:/ && $2 == "ELF64" { wide++ }
+            /Data:/ && /little endian/ { little++ }
+            /Type:/ && $2 == "REL" { objects++ }
+            /Machine:/ && $2 == "AArch64" { arm++ }
+            END { exit !(count > 0 && wide == count && little == count && objects == count && arm == count) }
+        ' "$wpt_stage/headers" || fail "expected only ARM64 objects in $file"
+        printf '%s %s AArch64 objects\n' "${file##*/}" "$count"
+    done
+    sha256sum /usr/bin/clang++ "$wpt_stage/runtime.tar.xz"
+    rustc -vV
+    exit 0
+fi
+: "${LADYBIRD_ROOT:?build with ladybird.sh --system-allocator first}"
 if [ "$variant" = static ]; then
     . oracle/harness/engine-js/static.sh
     test "$TMPDIR" = "$project/.work/tmp" || fail 'use this checkout for a static build'

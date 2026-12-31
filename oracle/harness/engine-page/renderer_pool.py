@@ -32,7 +32,11 @@ def value(path: Path) -> int:
 
 
 def counters(path: Path) -> dict[str, int]:
-    return {key: int(count) for key, count in (line.split() for line in path.read_text().splitlines())}
+    return parse_counters(path.read_text())
+
+
+def parse_counters(text: str) -> dict[str, int]:
+    return {key: int(count) for key, count in (line.split() for line in text.splitlines())}
 
 
 @contextmanager
