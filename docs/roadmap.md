@@ -142,6 +142,18 @@ This is the single plan for this repository: all current and future work, and th
   cross-site renders, so the SDK's detach assertion still failed.
   Verify `SHA256SUMS` in `~/.local/share/manganese/sdk-8b83347f`.
 
+  **Local frame teardown.** MNG-9 is ready for coordinator review.
+  Keep it open while the three managed assertions above remain unresolved.
+  Use the suite from `oracle/harness/native-shadowdriver/linux/run.sh --build-suite`
+  with `sdk_targets.py SUITE --browser BROWSER` under the same isolation
+  as the crawler. The staged SDK test addresses a worker session through
+  its internal connection. Removing an observed child now emits one
+  `Page.frameDetached` and leaves the root usable. This also holds on
+  document replacement. Check the paired Crabc and musl receipts in
+  `~/.local/share/manganese/frame-db8136ac`. The vcpkg compiler hash
+  changed since the navigation replay. These builds qualify behavior
+  only and leave the published pins unchanged.
+
   **Concurrent navigation replay.** Published Crabc stalled after the
   first request when two tabs had to reach the server before either
   could receive a response. The browser now polls independent document

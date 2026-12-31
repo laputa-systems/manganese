@@ -1,0 +1,33 @@
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -130,7 +130,8 @@
+             }
+             return Err(changes);
+         }
+-        result
++        result?;
++        self.check_local_frames(events)
+     }
+
+     fn update_requests(&mut self, events: &EventPublisher) -> io::Result<()> {
+@@ -536,7 +537,8 @@
+             width: settings.width, height: settings.height, overrides, dom: inspector::Dom::new(state.nodes.clone()),
+         };
+         if let Some(index) = existing {
+-            let old = state.tabs.swap_remove(index);
++            let mut old = state.tabs.swap_remove(index);
++            old.detach_removed_frames(&state.events, &[]);
+             tab.runtime = old.runtime.into_iter().filter(RendererClient::is_active).collect();
+             tab.dom.inherit(old.dom);
+             for client in &tab.runtime {
+--- a/crates/manganese/src/devtools/inspector.rs
++++ b/crates/manganese/src/devtools/inspector.rs
+@@ -410,7 +410,7 @@
+             }
+             "HeapProfiler.collectGarbage" | "Memory.forciblyPurgeJavaScriptMemory" => self.page.collect_garbage()?,
+             "Page.createIsolatedWorld" => return self.create_isolated_world(params).map(Dispatch::Ready),
+-            "Page.getFrameTree" => return Ok(Dispatch::Ready(self.frame_tree()?)),
++            "Page.getFrameTree" => return Ok(Dispatch::Ready(self.frame_tree(events)?)),
+             "Page.getLayoutMetrics" => return self.layout_metrics().map(Dispatch::Ready),
+             "Page.captureScreenshot" => return self.screenshot(params).map(Dispatch::Ready),
+             name => return self.dom_command(&request.client(), name, params).map(Dispatch::Ready),
