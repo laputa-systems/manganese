@@ -2756,6 +2756,51 @@ The text must fit in a single 4,096-byte pipe write. Only tab, CR
 and LF may appear as control characters. The browser owns the
 selection and the script receives no Wayland object.
 
+### Browsing a signed-out GitHub repository
+
+[github.py](github.py) replays the public [octocat tree](https://github.com/octocat/Hello-World)
+and its README at their original HTTPS URLs in an isolated network
+namespace. The Threadripper recording is in
+`~/.local/share/manganese/signed-out/github-octocat`. The script pins
+the manifest digest and checks all 144 bodies by SHA-256 before launch.
+The manifest lists a digest, MIME type and URL per tab-separated row.
+The file URL has both HTML and JSON representations. The bodies are
+unchanged. Fetch supplies status 200, content types and the asset
+CDN's cross-origin allowance. This does not test live transport or
+replay the full response headers.
+
+Use the same short scratch path, checkout variables, XKB data and
+Tinyland tools as for Hacker News. Keep the signed-out recording local.
+
+```sh
+recording="$HOME/.local/share/manganese/signed-out/github-octocat"
+replay=oracle/harness/engine-page/github.py
+cpu-slot run --cpus 2 -- agent-admit --memory-max 2G --wait 10m -- \
+    unshare -Urn python3 -B "$replay" "$recording" --hydrogen "$HYDROGEN"
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 --wait 10m -- \
+    unshare -Urn python3 -B "$replay" "$recording" --browser "$BROWSER" --tinyland "$TOOLS"
+```
+
+Hydrogen r2 clicked README, exposed `Hello World!` on line one and
+returned to the same history entry. It requested 79 scripts and 23
+stylesheets. Removing the recorded file responses failed the click.
+Hydrogen blocks telemetry pings before interception. Unrecorded
+requests and failed page resources remain failures.
+
+Crabc `de07b0c5014c` and musl `c81a748e32c1` passed the visible
+interaction with Tinyland input and Alt+Left. Both produced the same
+reviewed tree, code and restored tree frames. Both still exit 1.
+Neither requested scripts or stylesheets, and all 29 image attempts
+failed with `ERR_BLOCKED_BY_CLIENT`. The [image policy](blocked-image.patch)
+refuses off-origin images even when intercepted. Keep that control intact.
+The exposed desktop lacks GitHub's styling. A separate script-only
+`history.back()` attempt on Crabc stayed on the file. The desktop shortcut
+does not establish script traversal.
+
+At O1 the owner repeats the tree, file and Back interaction while
+signed in, checking the code text, restored location and account state.
+No account or session material belongs in the recording.
+
 ### Browsing a signed-out Hacker News thread
 
 [Replay](hacker_news.py) the six recorded response bodies from
