@@ -5692,6 +5692,92 @@ def quit_window(process: subprocess.Popen[bytes], fd: int, runtime: Path) -> Non
         raise ValueError('standalone launch announced a debugging listener')
 
 
+def window_history(browser: Path, tools: Path) -> None:
+    colors = {'/first': '385490', '/next': '756432', '/other': '229848', '/last': 'ac4532', '/private': '624c80'}
+    assets = {path: ('text/html', f"""<!doctype html><link rel=icon href=data:,>
+        <script>if (location.pathname === '{path}') document.documentElement.style.background = '#{color}'</script>
+        <title>{path}</title>""".encode()) for path, color in colors.items()}
+
+    def visible(path: str) -> None:
+        wait_color(output, bytes.fromhex(colors[path] + 'ff'))
+
+    def navigate(path: str, arrow: int | None = None) -> None:
+        if arrow is None:
+            deadline = time.monotonic() + 3
+            # A new tab paints white before its first document can accept input.
+            while not (output / 'frame.rgba').read_bytes().startswith(bytes.fromhex('1f2f41ff')):
+                if time.monotonic() > deadline:
+                    raise ValueError(f'missing address field before {path}')
+                peer_ctrl(runtime, 38)
+                time.sleep(.05)
+            peer_address(runtime, url.removesuffix('/menu') + path)
+            peer_key(runtime, 28)
+        else:
+            peer_command(runtime, struct.pack('<BH', 5, 56))
+            peer_key(runtime, arrow)
+            peer_command(runtime, struct.pack('<BH', 6, 56))
+        expect_paths(requests, path)
+        visible(path)
+
+    with tempfile.TemporaryDirectory() as directory, application('', assets=assets) as (url, requests, _, _):
+        profile = f'--user-data-dir={directory}/one'
+        other = f'--user-data-dir={directory}/two'
+        restore = '--restore-last-session'
+        with window_process(browser, tools, profile, restore) as (process, fd, runtime, output):
+            wait_color(output, bytes.fromhex('ffffffff'))
+            navigate('/first')
+            navigate('/next')
+            navigate('/first', 105)
+            peer_ctrl(runtime, 20)
+            wait_color(output, bytes.fromhex('ffffffff'))
+            navigate('/other')
+            navigate('/last')
+            navigate('/other', 105)
+            navigate('/last', 106)
+            peer_ctrl(runtime, 15)
+            visible('/first')
+            quit_window(process, fd, runtime)
+        with window_process(browser, tools, other, restore) as (process, fd, runtime, output):
+            wait_color(output, bytes.fromhex('ffffffff'))
+            navigate('/private')
+            quit_window(process, fd, runtime)
+        with window_process(browser, tools, profile) as (process, fd, runtime, output):
+            wait_color(output, bytes.fromhex('ffffffff'))
+            quit_window(process, fd, runtime)
+        with window_process(browser, tools, profile, restore) as (process, fd, runtime, output):
+            expect_paths(requests, '/first', '/last')
+            visible('/first')
+            navigate('/next', 106)
+            peer_ctrl(runtime, 15)
+            visible('/last')
+            navigate('/other', 105)
+            peer_ctrl(runtime, 15)
+            visible('/next')
+            quit_window(process, fd, runtime)
+        with window_process(browser, tools, other, restore) as (process, fd, runtime, output):
+            expect_paths(requests, '/private')
+            visible('/private')
+            quit_window(process, fd, runtime)
+        sessions = Path(directory) / 'two' / 'Manganese' / 'Default' / 'Sessions'
+        saved = max(sessions.glob('Session_*'))
+        original = saved.read_bytes()
+        invalid = sessions / 'Session_999999999999999999'
+        for linked, reason in [(False, b'invalid Chromium session log'), (True, b'unexpected file in session storage')]:
+            if linked:
+                invalid.symlink_to(saved)
+            else:
+                invalid.write_bytes(b'corrupt')
+            with window_process(browser, tools, other, restore) as (process, fd, _, _):
+                if not process.wait(timeout=10) or reason not in os.pread(fd, 65536, 0):
+                    raise ValueError('bad session did not fail closed')
+            invalid.unlink()
+            if saved.read_bytes() != original:
+                raise ValueError('failed startup rewrote the saved session')
+        if not requests.empty():
+            raise ValueError('unexpected request while restoring tabs')
+    print('Tinyland restored the selected tab, Back and Forward entries in two tabs and isolated profiles without CDP', flush=True)
+
+
 def window_order(browser: Path, tools: Path) -> None:
     posts: SimpleQueue[tuple[str, dict[str, str], bytes]] = SimpleQueue()
     assets = {
@@ -5899,6 +5985,7 @@ chrome.runtime.onMessage.addListener((_, sender, respond) => respond([sender.tab
 
 def desktop(browser: Path, tools: Path, source: Path) -> None:
     extension_commands(browser, tools)
+    window_history(browser, tools)
     window_order(browser, tools)
     window_checkout(browser, tools)
     assets = {

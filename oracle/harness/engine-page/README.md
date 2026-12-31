@@ -1345,6 +1345,16 @@ Start with `--wayland` for a single [window](desktop_linux.rs)
 without a debugging listener. Use Ctrl+L to enter a URL and Ctrl+Q
 to quit. Add `--user-data-dir=DIR` to persist local storage and
 cookies.
+
+For a standalone window, pass `--restore-last-session` together with
+`--user-data-dir=DIR` on each launch to save the tab strip on clean exit
+and reload it next time. The browser stores URLs, titles, the selected
+tab and each history cursor in `DIR/Manganese/Default/Sessions`. It
+fetches the selected entry in each tab again. In-memory form values,
+scroll positions and JavaScript state do not survive a restart.
+Without the flag the window opens blank and leaves the saved tabs alone.
+Restore rejects multiple windows, debugger and appliance launches.
+
 Request `--remote-debugging-port=0` explicitly for a loopback CDP
 listener. Both forms share the page registry, renderer limits and
 browser navigation queue. The browser connects to
