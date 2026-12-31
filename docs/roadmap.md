@@ -316,6 +316,22 @@ This is the single plan for this repository: all current and future work, and th
   in that build and native screenshot capture rejected the page. Repeat the
   interaction signed in with the owner at O1.
 
+  **Desktop session restore.** Manganese `3ab4b5df` with Vanadium
+  `139089d3` supports [opt-in standalone restore](../oracle/harness/engine-page/README.md#tinyland-window).
+  The [Laputa proof branch](https://github.com/laputa-systems/laputa/blob/58ee9a8e80098d47dd54bc17d392add0d1e01547/docs/TINYLAND.md#opt-in-crabc-browser)
+  installed the local Crabc candidate on x86-64 KVM. The secondary
+  profile started empty. The primary profile reopened the receipt and
+  `/a` before QMP sent any input. Forward reached `/b`, then Ctrl+Tab
+  and Back restored the saved order in the first tab. Ghostty survived
+  all three launches. Both Crabc and musl passed the standalone profile
+  and corrupt-session controls, 12 paired TodoMVC frames, 102 browser
+  journeys and 178 protected contracts. In
+  `~/.local/share/manganese/history-3ab4b5df`, run
+  `sha256sum -c SHA256SUMS && sha256sum -c host.sha256`. Then verify
+  the disk, kernel and EFI stub with `(cd image && sha256sum -c SHA256SUMS)`.
+  The published
+  browser and both integration pins remain at `4efaac42`.
+
   **Desktop images.** At `d18929ca` with Vanadium `139089d3`, both
   static browsers matched the [eight Tinyland image fixtures](../oracle/harness/engine-page/README.md#same-origin-png-jpeg-and-webp-files)
   and the XML-declared SVG variant. Hydrogen r2 decoded both canvas
