@@ -164,6 +164,18 @@ This is the single plan for this repository: all current and future work, and th
   changed since the navigation replay. These builds qualify behavior
   only and leave the published pins unchanged.
 
+  **Reactor files.** The [transfer test](../oracle/harness/engine-page/reactor_transfer.py)
+  is red on the Manganese upload. With bctl `2a94f7ec3` both guests
+  canceled an attachment, removed all temporary files and saved the
+  150,000-byte retry. Hydrogen posted the selected bytes. Manganese
+  refused both the ungranted receipt and the explicitly granted input.
+  An instrumented guest reported a link count of zero for both regular
+  files on the virtio-fs share. The browser requires one link. Keep
+  that check and rerun after [BCTL-248](https://github.com/joshuarli/bctl/blob/897f542cc/work/tickets/BCTL-248.json).
+  Grant expiry remains untested in the VM. See
+  `~/.local/share/manganese/transfer-2a94f7ec` for logs and the
+  diagnostic guest patch. The upload branch is opt-in only.
+
   **Reactor relay.** The [guest relay test](../oracle/harness/engine-page/reactor_egress.py)
   passed on both bctl `812462e7d` images. The host logged traffic for
   `orders.test` and refused `denied.test` at loopback. Both browsers

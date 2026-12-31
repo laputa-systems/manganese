@@ -2619,6 +2619,17 @@ the private vsock listener path prevents new relay connections.
 Reloading the address with a fresh query must fail while CDP stays
 connected and the origin receives no more requests.
 
+For the file-transfer check, use bctl `feat/manganese-upload-slot`
+at `2a94f7ec3` for the host and rebuild the Manganese guest with
+the same published browser. Keep the original Hydrogen control.
+Use the rollback command above with `reactor_transfer.py`. It requires
+the canceled event under the deny policy, an empty share, the completed
+retry and exact bytes in both directions. Only the new Manganese
+session requests `--grant-input-bin`. Selection of the neighboring
+receipt must fail. Once the authorized upload succeeds, the test
+reopens the same session and requires selection of the surviving
+input file to fail without a fresh grant.
+
 Use the Linux fixture from bctl's `test/manganese-host-name` branch
 at `f307741690f8ef94579e2deb561bff14f005e114`. Its guest and policy
 match `integrate/manganese-native` at `812462e7d`.
