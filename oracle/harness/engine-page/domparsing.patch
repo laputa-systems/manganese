@@ -1,0 +1,25 @@
+diff --git a/Libraries/LibWeb/Bindings/Rust/src/html/dom_parser.rs b/Libraries/LibWeb/Bindings/Rust/src/html/dom_parser.rs
+index 4312aabd..1938c5af 100644
+--- a/Libraries/LibWeb/Bindings/Rust/src/html/dom_parser.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/html/dom_parser.rs
+@@ -10,7 +10,7 @@
+ use core::ffi::c_void;
+
+ use ak::Utf16String;
+-use libjs_rust::api::Trace;
++use libjs_rust::api::{Trace, to_well_formed};
+ use libweb_rust::dom::bindings as dom_bindings;
+
+ use crate::bindings::dom_node::{DomNode, check_validity};
+@@ -116,9 +116,9 @@ impl DOMParser {
+             // -> Otherwise
+             // 1. Create an XML parser parser, associated with document, and with XML scripting support disabled.
+             // 2. Parse compliantString using parser.
++            let xml = to_well_formed(&compliant_string);
+             // SAFETY: The document is live, and the string is lent for the call.
+-            let is_well_formed =
+-                unsafe { web_html_dom_parser_parse_xml(document.as_ptr(), compliant_string.raw_identity()) };
++            let is_well_formed = unsafe { web_html_dom_parser_parse_xml(document.as_ptr(), xml.raw_identity()) };
+
+             // 3. If the previous step resulted in an XML well-formedness or XML namespace well-formedness error, then:
+             if !is_well_formed {

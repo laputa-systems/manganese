@@ -349,14 +349,22 @@ observations in the document fragment test.
 Then run `sample.py --canary --area dom/nodes` on each linkage and
 compare the two profiles with the frozen ledger.
 
-Use the same controls with [dom-events.py](../wpt/dom-events.py),
-then run the `dom/events` canary. A dispatched synthetic mouse event uses the
+Use the same controls with [dom-events.py](../wpt/dom-events.py) and
+[domparsing.py](../wpt/domparsing.py), then run the `dom/events` and
+`domparsing` canaries. A dispatched synthetic mouse event uses the
 padding edge of `event.target` for its offsets, including when
 read by a listener on an ancestor. After dispatch the control expects
 the [page coordinate](https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx).
 Hydrogen r2 keeps the last offset in that control. For nested forms
 compare capture, target and bubbling listeners independently. Submit
 and reset stop before an ancestor form. Change still bubbles through.
+
+The XML parser replaces lone surrogates with U+FFFD and preserves
+paired code units. The reduced serializer control follows the
+[attribute serialization algorithm](https://w3c.github.io/DOM-Parsing/#dfn-xml-serialization-of-the-attributes)
+and both reference browsers. It retains the explicit unused prefix
+`p`. The frozen XMLSerializer test expects `ns1` in that case.
+Keep that disagreement visible in the canary.
 
 Run `sample.py --canary --area html/syntax/parsing` with the pinned
 Vanadium checkout and each static browser. Run `journey.py --case instruction-filters`
