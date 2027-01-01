@@ -18,6 +18,7 @@ case "$#:${1:-}" in
     1:--check-arm64-runtime) variant=arm64-runtime ;;
     1:--check-arm64-ports) variant=arm64-ports ;;
     1:--check-arm64-gc) variant=arm64-gc ;;
+    1:--check-arm64-page) variant=static; runtime=arm64-page ;;
     1:-h|1:--help)
         echo 'With no arguments build local recording, replay, page services and single-thread collection.'
         echo 'Use --requests to build only the cookie site change.'
@@ -38,6 +39,8 @@ case "$#:${1:-}" in
         echo 'Cargo inputs and pinned vcpkg downloads before running the offline build.'
         echo 'Check ports with Brotli, zlib, simdutf, zmij, shaping, Skia, ICU4X and Rustls/Graviola.'
         echo 'The GC check builds TestLibGC and verifies the full and small-cage suites in the guest.'
+        echo 'Use --check-arm64-page with the ports inputs, PROBE and the ARM64 NODE_BUILD archive.'
+        echo 'This offline preflight checks the page objects on Threadripper without running target code.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;
@@ -61,7 +64,7 @@ fi
 if [ "$variant" = static ]; then
     . oracle/harness/engine-js/static.sh
     test "$TMPDIR" = "$project/.work/tmp" || fail 'use this checkout for a static build'
-    : "${NODE_BUILD:?set NODE_BUILD to node-build with the pinned amd64 ICU4X producer}"
+    : "${NODE_BUILD:?set NODE_BUILD to node-build with the pinned target ICU4X producer}"
     node_build=$(realpath "$NODE_BUILD")
     host_path=$PATH
     host_cargo=${CARGO_HOME:-$HOME/.cargo}
@@ -111,6 +114,7 @@ fi
 if [ "$variant" = static ]; then
     case "$TMPDIR$PWD$probe" in *[!a-zA-Z0-9_./+-]*) fail 'use simple scratch and probe paths' ;; esac
     out="$TMPDIR/engine-static/page"
+    if [ "$runtime" = arm64-page ]; then out="$TMPDIR/engine-static/arm64-page"; fi
 else
     out="$TMPDIR/libweb-variant"
 fi
@@ -118,10 +122,25 @@ lock_output "$out"
 wpt_stage=$(mktemp -d "$TMPDIR/replay.XXXXXXXX")
 if [ "$variant" = static ]; then
     cp "$node_build/rust/icu4x/node-icu4x.h" "$wpt_stage/node-icu4x.h"
-    cp "$node_build/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a" "$wpt_stage/libnode_icu4x.a"
+    triple=x86_64-unknown-linux-musl
+    march=-march=x86-64-v2
+    archive_hash=b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d
+    if [ "$runtime" = arm64-page ]; then
+        triple=aarch64-unknown-linux-musl
+        march=-march=armv8-a
+        archive_hash=86d186527a6cf0ecc4219afa4c19f3278873d6687abfdf09adb26cdf6f4340a6
+    fi
+    cp "$node_build/build/$triple/icu4x/libnode_icu4x.a" "$wpt_stage/libnode_icu4x.a"
     printf '%s  %s\n' 64be4577e8a73cae0f4c8652b6432b11dd326da26344235205ffd691a48c21d0 "$wpt_stage/node-icu4x.h" \
-        b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d "$wpt_stage/libnode_icu4x.a" | sha256sum -c -
-    static_ports "$PWD" "$patches/ports.jaq" "$wpt_stage/vcpkg"
+        "$archive_hash" "$wpt_stage/libnode_icu4x.a" | sha256sum -c -
+    if [ "$runtime" = arm64-page ]; then
+        donor=$PWD
+        cd "$project"
+        run_job unshare -Urn sh "$patches/arm64_linux.sh" "$wpt_stage" arm64-page "$donor"
+        cd "$donor"
+    else
+        static_ports "$PWD" "$patches/ports.jaq" "$wpt_stage/vcpkg"
+    fi
 else
     channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 fi
@@ -176,7 +195,16 @@ fi
 if [ "$variant" = static ]; then
     # The direct host was built for Threadripper. The VM and other desktops need the donor's portable baseline.
     mkdir -p "$root/Build/release"
-    jaq -e 'map(.command |= (split(" -march=native ") | join(" -march=x86-64-v2 ")))' \
+    flags=$march
+    if [ "$runtime" = arm64-page ]; then
+        sysroot=$wpt_stage/sysroot
+        headers=$sysroot/usr/include/c++/15.2.0
+        flags="$flags --target=$triple --sysroot=$sysroot -nostdinc++ -isystem $headers -isystem $headers/aarch64-alpine-linux-musl"
+        flags="$flags -idirafter $wpt_stage/uapi/usr/include -ffile-prefix-map=$PWD=/ladybird -ffile-prefix-map=$wpt_stage=/mnt"
+    fi
+    # The flags variable belongs to jaq.
+    # shellcheck disable=SC2016
+    jaq -e --arg flags "$flags" 'map(.command |= (split(" -march=native ") | join(" " + $flags + " ")))' \
         Build/release/compile_commands.json >"$root/Build/release/compile_commands.json"
     audio=Libraries/LibWeb/WebAudio/Rust/src
     mkdir -p "$root/$audio/rendering" "$root/$bindings/web_audio"
@@ -271,6 +299,7 @@ if [ "$variant" = static ]; then
         Libraries/LibCrypto/Rust/Cargo.toml \
         Libraries/LibCrypto/Rust/src/openssl.rs Libraries/LibCrypto/Rust/src/sys.rs \
         Libraries/LibCrypto/Rust/src/key.rs Libraries/LibCrypto/Rust/src/ml.rs \
+        Libraries/LibCrypto/Rust/src/hybrid.rs Libraries/LibCrypto/Rust/src/ec.rs \
         Libraries/LibJS/Rust/Cargo.toml Libraries/LibJS/Rust/src/unicode.rs \
         Libraries/LibJS/Rust/src/runtime/finalization_registry.rs \
         Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
@@ -345,7 +374,11 @@ if [ "$variant" = static ]; then
     sha256sum "$patches/argon2.patch" "$patches/okp.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/ml-provider.patch"
     cp "$patches/ml-provider.rs" "$root/Libraries/LibCrypto/Rust/src/"
-    sha256sum "$patches/ml-provider.patch" "$patches/ml-provider.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/hybrid.patch"
+    sha256sum "$patches/ml-provider.patch" "$patches/ml-provider.rs" "$patches/hybrid.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/ec-provider.patch"
+    cp "$patches/ec-provider.rs" "$patches/page-rng.rs" "$root/Libraries/LibCrypto/Rust/src/"
+    sha256sum "$patches/ec-provider.patch" "$patches/ec-provider.rs" "$patches/page-rng.rs"
     cp "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs" "$root/Libraries/LibCrypto/Rust/src/"
     sha256sum "$patches/aes-aead.patch" "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"
@@ -380,7 +413,13 @@ if [ "$variant" = static ]; then
     cp -Rp "$root" "$wpt_stage/next"
     if [ -d "$out/inputs" ]; then mv "$out/inputs" "$wpt_stage/previous"; fi
     mv "$wpt_stage/next" "$out/inputs"
-    set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python" "$probe"
+    if [ "$runtime" = arm64-page ]; then
+        # The host stylesheet compiler still builds AK/MathFunctions.cpp.
+        set -- env -u CPLUS_INCLUDE_PATH RUSTC_WRAPPER= CXXFLAGS_x86_64_unknown_linux_musl="-isystem $1"
+    else
+        set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1"
+    fi
+    set -- "$@" sh "$patches/archives.sh" "$wpt_stage" "$out" "$patches" "$python" "$probe" "$triple" "$march"
 else
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" cmake --build Build/release --target LibWeb --parallel "$CPU_SLOT_COUNT"
 fi
@@ -391,12 +430,14 @@ if [ "$variant" = static ]; then
         --overlay-src "$CARGO_HOME/registry" --overlay-src "$host_cargo/registry" \
         --ro-overlay "$CARGO_HOME/registry" "$@"
 fi
+if [ "$runtime" = arm64-page ]; then set -- --unshare-net "$@"; fi
 run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
     --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay "$root" "$wpt_overlay_work" "$PWD" \
     --overlay-src /usr --overlay-src "$PWD/Build/tools/root/usr" --overlay-src "$PWD/Build/qt/root/usr" \
     --overlay-src "$PWD/Build/media/root/usr" --ro-overlay /usr \
     "$@"
 if [ "$variant" = static ]; then
+    if [ "$runtime" = arm64-page ]; then exit 0; fi
     cd "$project"
     unset LD_LIBRARY_PATH PKG_CONFIG_PATH CC CXX XDG_CACHE_HOME
     export PATH="$host_path" CARGO_HOME="$host_cargo"

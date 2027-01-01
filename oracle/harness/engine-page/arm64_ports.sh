@@ -65,6 +65,9 @@ if (check_arm64_object "$mixed") 2>"$wpt_stage/rejected"; then
 fi
 rg -Fx "ARM64 cross-build: expected only ARM64 objects in $mixed" "$wpt_stage/rejected" >/dev/null || fail 'unexpected mixed archive failure'
 printf 'Rejected mixed ARM64 and amd64 archive (%s)\n' "$member"
+if [ "$variant" = arm64-page ]; then
+    return
+fi
 if [ "$variant" = arm64-gc ]; then
     . "$patches/arm64_gc.sh"
     return

@@ -44,7 +44,10 @@ impl SincResampler {
             position: 0.0,
             offset: taps / 2,
             primed: false,
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
             fused: std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"),
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+            fused: false,
         })
     }
 

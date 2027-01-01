@@ -476,8 +476,43 @@ imported keys, all stored buffers, DER, context handling, public
 key use and wrong lengths. The standalone process supplies the AK
 random word from the test provider. The browser `runtime` case uses
 the real renderer. At `ef6425ce` all six runtime operations returned
-`OperationError`. Generic DER parsing, the hybrid algorithms and other
-LibCrypto users still require a separate OpenSSL inventory.
+`OperationError`.
+
+[Hybrid KEMs](../engine-page/hybrid.patch) reuse the same page random
+source, SHA3-256 and cSHAKE256 with empty name and customization for
+SHAKE256. Ladybird still owns the key derivation, wire formats and
+combiner.
+The [exchange test](hybrid.rs) runs in both the original LibCrypto
+and the replacement. Each reads the other's six fixtures, covering
+two fixed seeds for each of MLKEM768-P256, MLKEM768-X25519 and
+MLKEM1024-P384. Compare the public key and the hash of the
+decapsulated secret. Exercise stored keys, generated pairs and
+invalid lengths in both processes.
+
+[EC keys](../engine-page/ec-provider.patch) use the existing Ladybird
+interfaces, uncompressed points and stored buffers. The [adapter](../engine-page/ec-provider.rs)
+uses Graviola for P-256 and P-384 key agreement. Ladybird passes
+precomputed digests to ECDSA, while Graviola signs messages. RustCrypto
+handles those digests and the P-521 keys and agreement. EC and ML both
+use the [page generator](../engine-page/page-rng.rs) in confinement.
+The generic DER parser and the XPI verifier still use OpenSSL.
+
+The two curve packages in the donor lock stay at 0.14.0. The additional
+RustCrypto `p521` 0.14.1 crate requires `ecdsa` 0.17.1. Both use the
+Apache-2.0 or MIT license. These are the only new or changed registry
+packages in this overlay. Populate the same Cargo registry as the
+other host inputs before disconnecting.
+
+```sh
+cargo +1.98.0 info p521@0.14.1
+cargo +1.98.0 info ecdsa@0.17.1
+```
+
+The [EC checks](ec.rs) exchange the public and private encodings of
+synthetic keys, a shared secret digest and signatures over 20, 32, 48
+and 64 byte digests in both directions. Each side checks imported,
+generated and restored handles, compressed points, rejected scalar
+values, key/curve mismatches and incorrect signatures.
 
 Compare the donor and replacement providers outside confinement.
 
@@ -492,7 +527,7 @@ lib=Libraries/LibCrypto/Rust
 mkdir -p "$copy/$lib/src"
 cp Cargo.lock "$copy/"
 cp "$lib/Cargo.toml" "$copy/$lib/"
-for file in lib openssl key sys ml; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
+for file in lib openssl key sys ml hybrid ec; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
@@ -501,10 +536,14 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-aead.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/argon2.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/okp.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/ml-provider.patch"
-cp "$patches/ml-provider.rs" "$copy/$lib/src/"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/hybrid.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/ec-provider.patch"
+cp "$patches/ml-provider.rs" "$patches/ec-provider.rs" "$patches/page-rng.rs" "$copy/$lib/src/"
 mkdir -p "$copy/AK/Rust/src"
 awk '/^--- a\// { emit = ($2 == "a/AK/Rust/src/lib.rs") } emit' "$patches/page-entropy.patch" >"$copy/random.patch"
 patch --batch --forward -F0 -o "$copy/AK/Rust/src/lib.rs" AK/Rust/src/lib.rs <"$copy/random.patch"
+awk '/^--- a\// { emit = ($2 == "a/Libraries/LibCrypto/Rust/src/lib.rs") } emit' "$patches/page-entropy.patch" >"$copy/entropy.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$copy/entropy.patch"
 cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../crates/web-crypto/src/aes_gcm_parameters.rs" "$copy/$lib/src/"
 {
     echo '#[cfg(test)] mod donor { use super::*; use openssl::{octet_string_parameter, uint_parameter, utf8_parameter}; use core::ffi::c_uint;'
@@ -516,22 +555,35 @@ cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../cra
          /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp ml; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp ml provider-mode hybrid ec; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
+original=$(mktemp -d "$TMPDIR/original.XXXXXXXX")
+mkdir -p "$original/$lib/src"
+cat "$lib/src/lib.rs" "$patches/../engine-closure/provider-mode.rs" "$patches/../engine-closure/hybrid.rs" "$patches/../engine-closure/ec.rs" >"$original/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
-export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$TMPDIR/crypto-test" RUSTC_WRAPPER=
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUSTC_WRAPPER=
 export RUSTFLAGS="-Ctarget-feature=-crt-static -Lnative=$deps/lib -Clink-arg=-lcrypto"
 export LADYBIRD_LINKS_AK=1 LADYBIRD_STATIC_FLY_STRINGS="$PWD/Build/release/AK/Utf16StaticFlyStrings.rs"
 export LLVM_LIBC_INCLUDE_DIR="$deps/include/llvm-libc"
 export LADYBIRD_PYTHON="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin/python3.13"
-agent-admit --memory-max 2200M --wait 16m -- cpu-slot run --cpus 2 -- \
+compare() {
+    export CARGO_TARGET_DIR="$TMPDIR/crypto-test-$1" PROVIDER_MODE=$3 PROVIDER_VECTORS=$4
+    agent-admit --memory-max 2200M --wait 16m -- cpu-slot run --cpus 2 -- \
     bwrap --die-with-parent --unshare-user --unshare-net --ro-bind / / --proc /proc --dev /dev \
-    --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay-src "$copy" --ro-overlay "$PWD" \
+    --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay-src "$2" --ro-overlay "$PWD" \
     --ro-bind "$host_cargo/git" "$CARGO_HOME/git" \
     --overlay-src "$CARGO_HOME/registry" --overlay-src "$host_cargo/registry" --ro-overlay "$CARGO_HOME/registry" \
     --chdir "$PWD" -- cargo test -j2 --target x86_64-unknown-linux-musl --offline --locked \
     --lib --no-default-features -p libcrypto_rust
+
+}
+vectors=$(mktemp -d "$TMPDIR/vectors.XXXXXXXX")
+mkdir "$vectors/donor" "$vectors/replacement"
+compare donor "$original" write "$vectors/donor"
+compare replacement "$copy" read "$vectors/donor"
+compare replacement "$copy" write "$vectors/replacement"
+compare donor "$original" read "$vectors/replacement"
 )
 ```
 

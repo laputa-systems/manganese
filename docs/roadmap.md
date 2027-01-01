@@ -96,8 +96,11 @@ This is the single plan for this repository: all current and future work, and th
   also passed on Sentry from two checkout paths. The same static
   executable passed 168 cases and both small-cage controls. The 951
   amd64 compilation records were identical before and after the
-  selector change. MNG-130 still needs the complete donor preflight.
-  The browser and 16 KiB execution remain open.
+  selector change. The offline [ARM64 page preflight](../oracle/harness/engine-page/README.md#arm64-page-objects)
+  now compiles the same 951 C++ units, all 14 donor Rust archives,
+  the Vanadium probe and the ARM64 node-build producer. It rejects
+  amd64 and mixed inputs. Full provider closure at link, browser
+  execution and 16 KiB qualification remain open.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance

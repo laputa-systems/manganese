@@ -33,22 +33,7 @@ run_job /usr/bin/clang++ --target="$target" --sysroot="$sysroot" -std=c++20 -mar
 printf '%s\n' '#![no_std]' 'pub fn width() -> usize { core::mem::size_of::<usize>() }' >"$wpt_stage/probe.rs"
 run_job rustc --target "$target" --crate-type=lib --emit=obj "$wpt_stage/probe.rs" -o "$wpt_stage/rust.o"
 lib=$sysroot/usr/lib
-check_arm64_object() {
-    file=$1
-    count=1
-    case "$file" in
-        *.a) llvm-ar t "$file" >"$wpt_stage/members"; count=$(wc -l <"$wpt_stage/members") ;;
-    esac
-    llvm-readelf -h "$file" >"$wpt_stage/headers"
-    awk -v count="$count" '
-        /Class:/ && $2 == "ELF64" { wide++ }
-        /Data:/ && /little endian/ { little++ }
-        /Type:/ && $2 == "REL" { objects++ }
-        /Machine:/ && $2 == "AArch64" { arm++ }
-        END { exit !(count > 0 && wide == count && little == count && objects == count && arm == count) }
-    ' "$wpt_stage/headers" || fail "expected only ARM64 objects in $file"
-    printf '%s %s AArch64 objects\n' "${file##*/}" "$count"
-}
+. oracle/harness/engine-page/arm64_objects.sh
 for file in "$lib"/crt1.o "$lib"/Scrt1.o "$lib"/rcrt1.o "$lib"/crti.o "$lib"/crtn.o \
     "$lib"/libstdc++.a "$lib"/libc.a "$lib"/libcrabc-builtins.a "$wpt_stage"/unwind/libcrabc-unwind.a "$wpt_stage"/cxx.o "$wpt_stage"/rust.o; do
     check_arm64_object "$file"
@@ -61,7 +46,12 @@ sha256sum /usr/bin/clang++ /usr/bin/ld.lld "$wpt_stage/runtime.tar.xz" \
     "$wpt_stage/cxx.apk" "$wpt_stage/probe"
 rustc -vV
 mv "$wpt_stage/probe" "$output/probe"
-if [ "$variant" = arm64-ports ] || [ "$variant" = arm64-gc ]; then
-    . oracle/harness/engine-page/arm64_ports.sh
-    mv "$wpt_stage/$variant" "$output/$variant"
-fi
+case "$variant" in
+    arm64-ports|arm64-gc|arm64-page)
+        . oracle/harness/engine-page/arm64_ports.sh
+        if [ "$variant" = arm64-page ]; then
+            mv "$sysroot" "$wpt_stage/uapi" "$ports" "$output/"
+        else
+            mv "$wpt_stage/$variant" "$output/$variant"
+        fi ;;
+esac

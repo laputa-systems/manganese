@@ -1,36 +1,9 @@
 use super::{MlDsaSize, MlKemSize, ParameterSet};
 use crate::{CryptoError, SecretBytes};
-use core::convert::Infallible;
-use ml_dsa::signature::rand_core::{TryCryptoRng, TryRng};
+use crate::PageRng;
 use ml_dsa::{EncodedVerifyingKey, Keypair, MlDsa44, MlDsa65, MlDsa87, Signature, SigningKey, VerifyingKey};
 use ml_kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey, KeyExport, MlKem512, MlKem768, MlKem1024};
 use zeroize::Zeroize;
-
-// The renderer seeds its generator before entering the sandbox.
-struct PageRng;
-
-impl TryRng for PageRng {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-        let mut bytes = [0; 4];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u32::from_ne_bytes(bytes))
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-        let mut bytes = [0; 8];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u64::from_ne_bytes(bytes))
-    }
-
-    fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Infallible> {
-        ak::page_random_bytes(bytes);
-        Ok(())
-    }
-}
-
-impl TryCryptoRng for PageRng {}
 
 pub(super) enum PrivateKey {
     Dsa44(Box<SigningKey<MlDsa44>>),

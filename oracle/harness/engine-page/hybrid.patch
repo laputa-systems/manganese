@@ -1,0 +1,140 @@
+--- a/Libraries/LibCrypto/Rust/src/hybrid.rs
++++ b/Libraries/LibCrypto/Rust/src/hybrid.rs
+@@ -11,7 +11,7 @@
+ use crate::ml::{
+     mlkem_decapsulate, mlkem_encapsulate, mlkem_private_key_from_seed, mlkem_public_bytes, mlkem_read_public_key,
+ };
+-use crate::openssl;
++use crate::{CShakeKind, ShaHashKind, cshake_digest, fill_with_random, sha_digest};
+ use crate::{
+     CryptoError, EcCurve, HybridKemKind, MlKemSize, OkpCurve, okp_compute_coordinate, okp_key_from_raw,
+     okp_raw_public_key,
+@@ -131,8 +131,8 @@
+     let group = kind.group();
+
+     // seed_full = PRG(seed)
+-    let mut seed_full = SecretBytes::new(vec![0; ML_KEM_SEED_SIZE + group.seed_size()]);
+-    openssl::extendable_output(c"SHAKE256", &[seed], &mut seed_full)?;
++    let bits = u32::try_from(8 * (ML_KEM_SEED_SIZE + group.seed_size())).map_err(|_| CryptoError::Backend)?;
++    let seed_full = SecretBytes::new(cshake_digest(CShakeKind::CShake256, seed, bits, None, None)?);
+
+     // (seed_PQ, seed_T) = split(KEM_PQ.Nseed, Group_T.Nseed, seed_full)
+     let (seed_pq, seed_t) = seed_full.split_at(ML_KEM_SEED_SIZE);
+@@ -165,7 +165,7 @@
+
+     // sk_E = Group_T.RandomScalar(random(Group_T.Nseed))
+     let mut seed = SecretBytes::new(vec![0; group.seed_size()]);
+-    openssl::fill_with_random(&mut seed)?;
++    fill_with_random(&mut seed)?;
+     let sk_e = group.random_scalar(&seed)?;
+
+     // ct_T = Group_T.Exp(Group_T.g, sk_E)
+@@ -202,7 +202,7 @@
+ fn c2pri_combiner(ss_pq: &[u8], ss_t: &[u8], ct_t: &[u8], ek_t: &[u8], label: &[u8]) -> Result<Vec<u8>, CryptoError> {
+     // return KDF(concat(ss_PQ, ss_T, ct_T, ek_T, label))
+     let input = SecretBytes::new([ss_pq, ss_t, ct_t, ek_t, label].concat());
+-    openssl::digest(c"SHA3-256", &input)
++    sha_digest(ShaHashKind::Sha3_256, &input)
+ }
+
+ impl HybridKemPublicKey {
+@@ -259,7 +259,7 @@
+ pub fn hybrid_kem_generate_key_pair(kind: HybridKemKind) -> Result<KeyPair, CryptoError> {
+     // seed = random(Nseed)
+     let mut seed = SecretBytes::new(vec![0; HYBRID_KEM_SEED_SIZE]);
+-    openssl::fill_with_random(&mut seed)?;
++    fill_with_random(&mut seed)?;
+
+     // return DeriveKeyPair(seed)
+     let private_key = HybridKemPrivateKey::derive_key_pair(kind, &seed)?;
+--- a/Libraries/LibCrypto/Rust/src/openssl.rs
++++ b/Libraries/LibCrypto/Rust/src/openssl.rs
+@@ -76,6 +76,7 @@
+ );
+ owned!(PkeyContext, EVP_PKEY_CTX, EVP_PKEY_CTX_free);
+ owned!(DigestContext, EVP_MD_CTX, EVP_MD_CTX_free);
++#[cfg(test)]
+ owned!(Digest, EVP_MD, EVP_MD_free);
+ #[cfg(test)]
+ owned!(Kdf, EVP_KDF, EVP_KDF_free);
+@@ -946,6 +947,7 @@
+ }
+
+ /// The digest `name` (such as "SHA256") of `data`.
++#[cfg(test)]
+ pub(crate) fn digest(name: &CStr, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+     let mut output = vec![0; 64];
+     let mut size = 0;
+@@ -966,6 +968,7 @@
+ }
+
+ /// `output.len()` bytes of the extendable-output function `name` (such as "SHAKE128") of the parts of `data`.
++#[cfg(test)]
+ pub(crate) fn extendable_output(name: &CStr, data: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
+     // SAFETY: The name is live; a non-null result is owned.
+     let digest = Digest::new(unsafe { sys::EVP_MD_fetch(ptr::null_mut(), name.as_ptr(), ptr::null()) })?;
+@@ -1052,6 +1055,7 @@
+     })
+ }
+
++#[cfg(test)]
+ pub(crate) fn fill_with_random(bytes: &mut [u8]) -> Result<(), CryptoError> {
+     for chunk in bytes.chunks_mut(c_int::MAX as usize) {
+         // SAFETY: The chunk holds the length given.
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -22,7 +22,7 @@
+ }
+
+ #[cfg(test)]
+-opaque_types!(EVP_KDF, EVP_KDF_CTX, EVP_MAC, EVP_MAC_CTX, EVP_SIGNATURE);
++opaque_types!(EVP_KDF, EVP_KDF_CTX, EVP_MAC, EVP_MAC_CTX, EVP_SIGNATURE, EVP_MD);
+
+ opaque_types!(
+     BIO,
+@@ -43,7 +43,6 @@
+     EC_POINT,
+     EVP_CIPHER,
+     EVP_CIPHER_CTX,
+-    EVP_MD,
+     EVP_MD_CTX,
+     EVP_PKEY,
+     EVP_PKEY_CTX,
+@@ -91,6 +90,7 @@
+
+ unsafe extern "C" {
+     pub(crate) fn ERR_clear_error();
++    #[cfg(test)]
+     pub(crate) fn RAND_bytes(buffer: *mut u8, length: c_int) -> c_int;
+
+     pub(crate) fn OSSL_PARAM_construct_octet_string(key: *const c_char, buffer: *mut c_void, size: usize)
+@@ -168,6 +168,7 @@
+     ) -> *mut ECDSA_SIG;
+     pub(crate) fn i2d_ECDSA_SIG(signature: *const ECDSA_SIG, output: *mut *mut u8) -> c_int;
+
++    #[cfg(test)]
+     pub(crate) fn EVP_Q_digest(
+         library_context: *mut OSSL_LIB_CTX,
+         name: *const c_char,
+@@ -177,16 +178,21 @@
+         digest: *mut u8,
+         digest_length: *mut usize,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_MD_fetch(
+         library_context: *mut OSSL_LIB_CTX,
+         name: *const c_char,
+         properties: *const c_char,
+     ) -> *mut EVP_MD;
++    #[cfg(test)]
+     pub(crate) fn EVP_MD_free(digest: *mut EVP_MD);
+     pub(crate) fn EVP_MD_CTX_new() -> *mut EVP_MD_CTX;
+     pub(crate) fn EVP_MD_CTX_free(context: *mut EVP_MD_CTX);
++    #[cfg(test)]
+     pub(crate) fn EVP_DigestInit_ex(context: *mut EVP_MD_CTX, digest: *const EVP_MD, engine: *mut c_void) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_DigestUpdate(context: *mut EVP_MD_CTX, data: *const c_void, length: usize) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_DigestFinalXOF(context: *mut EVP_MD_CTX, output: *mut u8, length: usize) -> c_int;
+     pub(crate) fn EVP_DigestSignInit_ex(
+         context: *mut EVP_MD_CTX,

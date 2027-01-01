@@ -52,6 +52,15 @@ See ../engine-js/LICENSE.ladybird.
      wasm_runtime_tier_up => tier_up,
      wasm_runtime_allocate_exception => allocate_exception,
      wasm_runtime_throw_from_native => throw_from_native,
+@@ -434,7 +441,7 @@
+         return false;
+     }
+     // The entry trampoline keeps the frame record where native code does (see `stubs_aarch64.rs`).
+-    #[cfg(target_arch = "aarch64")]
++    #[cfg(all(target_arch = "aarch64", feature = "libwasm_jit"))]
+     if let Some(stubs) = native::STUBS.get().and_then(Option::as_ref)
+         && (stubs.entry..stubs.entry_end).contains(&(address as u64))
+     {
 @@ -444,11 +451,12 @@
  }
 

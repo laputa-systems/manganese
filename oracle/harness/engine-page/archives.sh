@@ -6,9 +6,21 @@ out=$2
 patches=$3
 python=$4
 probe=$5
+triple=$6
+march=$7
 deps="$PWD/Build/release-deps/x64-linux-dynamic"
 build="$PWD/Build/release"
+host=x86_64-unknown-linux-musl
 ports="$stage/vcpkg/ports/x64-linux"
+if [ "$triple" = aarch64-unknown-linux-musl ]; then
+    ports=$stage/arm64-linux
+    export CC_aarch64_unknown_linux_musl=/usr/bin/clang AR_aarch64_unknown_linux_musl=/usr/bin/llvm-ar
+    export CXX_aarch64_unknown_linux_musl=/usr/bin/clang++
+    export CFLAGS_aarch64_unknown_linux_musl="--target=$triple --sysroot=$stage/sysroot -idirafter $stage/uapi/usr/include -march=armv8-a"
+    headers=$stage/sysroot/usr/include/c++/15.2.0
+    export CXXFLAGS_aarch64_unknown_linux_musl="$CFLAGS_aarch64_unknown_linux_musl -nostdinc++ -isystem $headers -isystem $headers/aarch64-alpine-linux-musl"
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-Dwarnings --force-warn=deprecated -Csymbol-mangling-version=v0 -Cforce-frame-pointers=yes --remap-path-prefix=$PWD=/ladybird --remap-path-prefix=$stage=/mnt --remap-path-prefix=$out=/page"
+fi
 
 export CC_x86_64_unknown_linux_musl=/usr/bin/clang CXX_x86_64_unknown_linux_musl=/usr/bin/clang++
 export AR_x86_64_unknown_linux_musl=/usr/bin/llvm-ar
@@ -40,7 +52,7 @@ env -u LADYBIRD_LINKS_AK CARGO_BUILD_FINGERPRINT=content \
     --target=x86_64-unknown-linux-musl --target-dir "$out/style-cargo" -p liburl_rust
 
 CARGO_BUILD_FINGERPRINT=content cargo build -Zchecksum-freshness --release --lib --locked --offline \
-    --message-format=json-render-diagnostics --target=x86_64-unknown-linux-musl \
+    --message-format=json-render-diagnostics --target="$triple" \
     --target-dir "$out/static-cargo" --no-default-features \
     -p compositor_core -p libcompositing_rust -p libfetch_rust -p libgc_rust -p libgc_api_test -p libgfx_rust -p libhttp_rust \
     -p libipc_rust -p libregex_rust -p libtextcodec_rust -p libunicode_rust -p liburl_rust -p libwebcommon_rust \
@@ -53,11 +65,11 @@ jaq -ne -f "$patches/interpreter.jaq" "$stage/artifacts" >/dev/null || {
 }
 sh "$patches/css-headers.sh" "$stage" "$python"
 TMPDIR="$stage" sh "$probe/build.sh" "$PWD" --static-page
-triple=x86_64-unknown-linux-musl
+# The host Ninja graph describes the donor inputs for both targets.
 "$PWD/Build/ninja/usr/lib/ninja-build/bin/ninja" -C "$build" -t inputs LibWeb compositorservice \
-    "cargo/build/$triple/release/libcompositor_core.a" >"$stage/inputs"
+    "cargo/build/$host/release/libcompositor_core.a" >"$stage/inputs"
 rg '[.]cpp[.]o$' "$stage/inputs" >"$stage/cpp"
-rg "^cargo/[^/]+/$triple/release/[^/]+[.]a$" "$stage/inputs" >"$stage/archives"
+rg "^cargo/[^/]+/$host/release/[^/]+[.]a$" "$stage/inputs" >"$stage/archives"
 cpp_count=$(wc -l <"$stage/cpp")
 archive_count=$(wc -l <"$stage/archives")
 if [ "$cpp_count" -ne 961 ] || [ "$archive_count" -ne 14 ]; then
@@ -77,7 +89,7 @@ while IFS= read -r object; do
     esac
     printf '%s\n' "$object"
 done <"$stage/cpp" >"$stage/page-objects"
-jaq -er --arg march "-march=x86-64-v2" --arg root "$PWD" --arg ports "$ports" --rawfile page "$stage/page-objects" -f "$patches/objects.jaq" \
+jaq -er --arg march "$march" --arg root "$PWD" --arg ports "$ports" --rawfile page "$stage/page-objects" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
 test "$units" -eq 951 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
@@ -96,7 +108,7 @@ input() {
     test -f "$1" || { echo "missing $1" >&2; exit 1; }
     printf '%s\n' "$1"
 }
-builtins=$(clang -print-libgcc-file-name)
+
 rg '^(Tests/LibGC|Libraries/LibTest)/' "$stage/units" >"$stage/gc-units"
 test_count=$(wc -l <"$stage/gc-units")
 test "$test_count" -eq 23 || { echo 'unexpected LibGC test inputs' >&2; exit 1; }
@@ -117,5 +129,37 @@ test "$test_count" -eq 23 || { echo 'unexpected LibGC test inputs' >&2; exit 1; 
         input "$out/static-cargo/$triple/release/${archive##*/}"
     done <"$stage/archives"
     input "$stage/libnode_icu4x.a"
-    for file in "$ports/lib"/*.a /usr/lib/libstdc++.a "$builtins"; do input "$file"; done
+    for file in "$ports/lib"/*.a; do input "$file"; done
+    if [ "$triple" = "$host" ]; then
+        builtins=$(clang -print-libgcc-file-name)
+        input /usr/lib/libstdc++.a
+        input "$builtins"
+    fi
 } >"$stage/page.rsp"
+if [ "$triple" = aarch64-unknown-linux-musl ]; then
+    wpt_stage=$stage
+    fail() {
+        echo "ARM64 page: $*" >&2
+        exit 1
+    }
+    # shellcheck source=oracle/harness/engine-page/arm64_objects.sh
+    . "$patches/arm64_objects.sh"
+    cat "$stage/page.rsp" "$stage/gc.rsp" >"$stage/target-inputs"
+    : >"$stage/cpp.rsp"
+    while IFS= read -r file; do
+        case "$file" in
+            --start-lib|--end-lib) ;;
+            "$stage"/objects/*.cpp.o) printf '%s\n' "$file" >>"$stage/cpp.rsp" ;;
+            *.a) check_arm64_object "$file"; sha256sum "$file" ;;
+            *) fail "unexpected link input $file" ;;
+        esac
+    done <"$stage/target-inputs"
+    LC_ALL=C sort -u "$stage/cpp.rsp" >"$stage/distinct"
+    test "$(wc -l <"$stage/cpp.rsp")" -eq "$units" &&
+        test "$(wc -l <"$stage/distinct")" -eq "$units" || fail 'incomplete or duplicate C++ object list'
+    llvm-ar qc "$stage/page.a" "@$stage/cpp.rsp"
+    check_arm64_object "$stage/page.a"
+    check_arm64_object "$stage/libweb-static/lifetime.o"
+    sha256sum "$stage/page.a" "$stage/libweb-static/lifetime.o"
+    echo "ARM64 page objects verified"
+fi

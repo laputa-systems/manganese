@@ -2693,13 +2693,14 @@ def runtime(client: capture.Cdp) -> None:
                 return a.length === b.length && a.every((byte, i) => byte === b[i]);
             };
             const checks = [];
-            for (const name of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87', 'ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024']) {
+            for (const name of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87', 'ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024',
+                                'MLKEM768-P256', 'MLKEM768-X25519', 'MLKEM1024-P384']) {
                 try {
                     const signing = name.startsWith('ML-DSA');
                     const usages = signing ? ['sign', 'verify'] : ['decapsulateBits', 'encapsulateBits'];
                     const pair = await subtle.generateKey(name, true, usages);
                     const seed = await subtle.exportKey('raw-seed', pair.privateKey);
-                    if (seed.byteLength !== (signing ? 32 : 64)) return name + ': seed';
+                    if (seed.byteLength !== (name.startsWith('ML-KEM-') ? 64 : 32)) return name + ': seed';
                     const key = await subtle.importKey('raw-seed', seed, name, false, [usages[0]]);
                     const publicKey = await subtle.getPublicKey(key, [usages[1]]);
                     const raw = key => subtle.exportKey('raw-public', key);
@@ -2720,11 +2721,30 @@ def runtime(client: capture.Cdp) -> None:
                     checks.push(name + ': ' + error.name);
                 }
             }
+            for (const namedCurve of ['P-256', 'P-384', 'P-521']) {
+                try {
+                    const params = {name: 'ECDSA', hash: 'SHA-256'};
+                    const signer = await subtle.generateKey({name: 'ECDSA', namedCurve}, false, ['sign', 'verify']);
+                    const message = new Uint8Array([2, 1]);
+                    const signature = await subtle.sign(params, signer.privateKey, message);
+                    if (!await subtle.verify(params, signer.publicKey, signature, message) ||
+                        await subtle.verify(params, signer.publicKey, signature, message.slice(1))) return namedCurve + ': signature';
+                    const generate = () => subtle.generateKey({name: 'ECDH', namedCurve}, false, ['deriveBits']);
+                    const left = await generate(), right = await generate();
+                    const agree = (a, b) => subtle.deriveBits({name: 'ECDH', public: b.publicKey}, a.privateKey, null);
+                    const secret = await agree(left, right);
+                    if (!secret.byteLength || !same(secret, await agree(right, left))) return namedCurve + ': secret';
+                    checks.push(namedCurve);
+                } catch (error) {
+                    checks.push(namedCurve + ': ' + error.name);
+                }
+            }
             return checks.join('|');
         })()""", timeout=6)
-        if generated != 'ML-DSA-44|ML-DSA-65|ML-DSA-87|ML-KEM-512|ML-KEM-768|ML-KEM-1024':
-            raise ValueError(f'wrong WebCrypto module-lattice result {generated!r}')
-        print('WebCrypto module-lattice operations checked', generated, flush=True)
+        if generated != ('ML-DSA-44|ML-DSA-65|ML-DSA-87|ML-KEM-512|ML-KEM-768|ML-KEM-1024|'
+                         'MLKEM768-P256|MLKEM768-X25519|MLKEM1024-P384|P-256|P-384|P-521'):
+            raise ValueError(f'wrong WebCrypto ML or EC result {generated!r}')
+        print('WebCrypto ML and EC operations checked', generated, flush=True)
 
 
 def check(client: capture.Cdp, answer: str, cancel: bool) -> None:
