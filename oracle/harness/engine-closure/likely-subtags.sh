@@ -51,6 +51,10 @@ for patch in normalization casing locale-subtags; do
         --include=Cargo.lock --include="$u/Locale.cpp" --include="$u/ICU.cpp" "$p/$patch.patch"
 done
 cp "$d/Cargo.lock" "$d/donor.lock"
+archive=$NODE_BUILD/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a
+cp "$NODE_BUILD/rust/icu4x/node-icu4x.h" "$d/$u/"
+printf '%s  %s\n' b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d "$archive" \
+    64be4577e8a73cae0f4c8652b6432b11dd326da26344235205ffd691a48c21d0 "$d/$u/node-icu4x.h" | sha256sum -c -
 sh "$p/locale-aliases.sh" "$NODE_BUILD" >"$d/locale_aliases.rs"
 printf '%s  %s\n' 32d58604cf9badddaa5886919e962642451acad3875cffebebf0fa8232d2ca21 "$d/locale_aliases.rs" | sha256sum -c -
 sh "$p/numbering.sh" "$NODE_BUILD" >"$d/numbering_data.rs"
@@ -68,12 +72,13 @@ version = "0.1.0"
 edition = "2024"
 [lib]
 path = "lib.rs"
-crate-type = ["staticlib"]
+crate-type = ["cdylib"]
 [dependencies]
 icu_locale = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
 TOML
 
-export RUSTC_WRAPPER='' CARGO_TARGET_DIR="$d/target"
+# Keep the standalone adapter's Rust runtime separate from the node-build archive.
+export RUSTC_WRAPPER='' CARGO_TARGET_DIR="$d/target" RUSTFLAGS="-C target-feature=-crt-static"
 cargo +1.98.0 metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >"$d/metadata.json"
 for name in Cargo donor; do
     jaq --from toml -r '.package[] | select(.source) | [.name, .version, .source, .checksum] | @tsv' \
@@ -119,10 +124,26 @@ done
 for call in ulocdata_open ulocdata_getDelimiter ulocdata_close; do
     rg "${call}_" "$d/data-control.undefined"
 done
-if rg 'ulocdata_' "$d/data-replacement.undefined"; then exit 1; fi
+for call in 'Locale::canonicalize(' 'uloc_toLegacyKey_' 'uloc_toUnicodeLocaleType_'; do
+    rg -F "$call" "$d/data-control.undefined"
+done
+if rg 'ulocdata_|Locale::canonicalize\(|uloc_toLegacyKey_|uloc_toUnicodeLocaleType_' "$d/data-replacement.undefined"; then exit 1; fi
+rg ' U node_icu4x_canonicalize_locale$' "$d/data-replacement.undefined"
 rg ' U manganese_quotation_marks$' "$d/data-replacement.undefined"
 link control "$d/test.o" "$d/control.o" "$d/data-control.o"
-link replacement "$d/test.o" "$d/replacement.o" "$d/data-replacement.o" "$d/target/release/libsubtags_test.a"
+link_adapter() {
+    link "$@" "$archive" -L"$d/target/release" -Wl,-rpath,"$d/target/release" -lsubtags_test
+}
+link_adapter replacement "$d/test.o" "$d/replacement.o" "$d/data-replacement.o"
+for name in control replacement; do
+    "$d/$name" --canonical-tags >"$d/$name.canonical"
+done
+test "$(wc -l <"$d/control.canonical")" -eq 9063
+printf '%s  %s\n' 937ef6941e4aaa9e3ea16904bd9dbdd42beae477fc0ff684843345f0276a6411 "$d/control.canonical" | sha256sum -c -
+cmp "$d/control.canonical" "$d/replacement.canonical"
+# The donor expects ASCII-backed views. Its output is also the reference for UTF-16 storage.
+"$d/replacement" --canonical-wide >"$d/wide.canonical"
+cmp "$d/control.canonical" "$d/wide.canonical"
 for name in control replacement; do
     "$d/$name" --quotation-marks "$d/corpus" >"$d/$name.marks"
 done
@@ -182,14 +203,14 @@ compile "$d/$u/UnicodeKeywords.cpp" "$d/candidate.o"
 for name in original candidate; do
     llvm-nm -uC "$d/$name.o" >"$d/$name.undefined"
     if [ "$name" = candidate ]; then
-        link "$name" "$d/keywords.o" "$d/$name.o" "$d/target/release/libsubtags_test.a"
+        link_adapter "$name" "$d/keywords.o" "$d/$name.o"
     else
         link "$name" "$d/keywords.o" "$d/$name.o"
     fi
     "$d/$name" >"$d/$name.tsv"
     sha256sum "$d/$name.tsv"
 done
-link combined "$d/keywords.o" "$d/candidate.o" "$d/replacement.o" "$d/data-replacement.o" "$d/target/release/libsubtags_test.a"
+link_adapter combined "$d/keywords.o" "$d/candidate.o" "$d/replacement.o" "$d/data-replacement.o"
 "$d/combined" >"$d/combined.tsv"
 for call in 'Calendar::getKeywordValuesForLocale(' 'uloc_toUnicodeLocaleType_' 'ucurr_openISOCurrencies_' 'Collator::getKeywordValues(' 'Collator::getKeywordValuesForLocale(' 'NumberingSystem::getAvailableNames(' 'NumberingSystem::getName('; do
     rg -F "$call" "$d/original.undefined"
