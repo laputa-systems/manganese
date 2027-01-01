@@ -14,7 +14,7 @@ See ../engine-js/LICENSE.ladybird.
      // SAFETY: The context is the output buffer the caller passed, which outlives the call.
 --- a/Libraries/LibUnicode/CharacterTypes.cpp
 +++ b/Libraries/LibUnicode/CharacterTypes.cpp
-@@ -21,6 +21,21 @@
+@@ -21,6 +21,22 @@
  #include <unicode/uscript.h>
  #include <unicode/uset.h>
 
@@ -32,6 +32,7 @@ See ../engine-js/LICENSE.ladybird.
 +extern "C" bool manganese_unicode_has_script(u32, u32);
 +extern "C" u8 manganese_unicode_general_category(u32);
 +extern "C" bool manganese_unicode_binary_property(u32, u8);
++extern "C" u32 manganese_unicode_simple_fold(u32);
 +
  namespace Unicode {
 
@@ -217,7 +218,16 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  // 22.2.2.7.3 Canonicalize ( rer, ch ), https://tc39.es/ecma262/#sec-runtime-semantics-canonicalize-ch
-@@ -1085,7 +1095,7 @@
+@@ -692,7 +703,7 @@
+     //    a. If the file CaseFolding.txt of the Unicode Character Database provides a simple or common case folding mapping for ch, return the result of applying that mapping to ch.
+     //    b. Return ch.
+     if (unicode_mode)
+-        return u_foldCase(static_cast<UChar32>(code_point), U_FOLD_CASE_DEFAULT);
++        return manganese_unicode_simple_fold(code_point);
+
+     // 2. If rer.[[IgnoreCase]] is false, return ch.
+     // NOTE: This is handled by the caller.
+@@ -1085,7 +1096,7 @@
  // LibWeb's layout code mirrors the values of ICU's UCharCategory.
  extern "C" u8 unicode_layout_general_category(u32 code_point)
  {

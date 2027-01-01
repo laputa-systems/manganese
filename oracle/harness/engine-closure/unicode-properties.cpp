@@ -130,6 +130,7 @@ int main(int argc, char** argv)
     }
     auto run = [&](u32 cp) {
         auto icp = static_cast<UChar32>(cp);
+        check(cp, "canonicalize-unicode", 0, Unicode::canonicalize(cp, true), static_cast<u32>(u_foldCase(icp, U_FOLD_CASE_DEFAULT)));
         UErrorCode script_status = U_ZERO_ERROR;
         auto script = uscript_getScript(icp, &script_status);
         auto test_script = [&](u32 id) {

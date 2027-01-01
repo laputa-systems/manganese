@@ -1067,7 +1067,8 @@ and cannot qualify the full persona.
 [the ICU4X data already selected for LibJS](../engine-page/unicode-properties.rs)
 for general category, eleven binary properties, script membership,
 script extensions, CJK classification, bidi and paired brackets, line and
-grapheme breaks, joining type, vertical orientation and East Asian width.
+grapheme breaks, joining type, vertical orientation, East Asian width
+and Unicode-mode simple case folding in regular expressions.
 Like
 [node-build](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x/src/properties.rs),
 use integer code points so the surrogate range retains its category.
@@ -1109,14 +1110,19 @@ path = "lib.rs"
 crate-type = ["staticlib"]
 [dependencies]
 icu_properties = "=2.2.0"
+icu_casemap = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
 TOML
 cp "$p/unicode-properties.rs" "$d/lib.rs"
 cp "$donor/Cargo.lock" "$d/Cargo.lock"
+for patch in normalization casing; do
+    GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index --include=Cargo.lock "$p/$patch.patch"
+done
+cp "$d/Cargo.lock" "$d/patched.lock"
 export RUSTC_WRAPPER= CARGO_TARGET_DIR="$d/target"
 cargo +1.98.0 metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >"$d/metadata.json"
 for name in test donor; do
     lock=$d/Cargo.lock
-    if test "$name" = donor; then lock=$donor/Cargo.lock; fi
+    if test "$name" = donor; then lock=$d/patched.lock; fi
     jaq --from toml -r '.package[] | select(.source) | [.name, .version, .source, .checksum] | @tsv' \
         "$lock" >"$d/$name.packages"
     LC_ALL=C sort -u "$d/$name.packages" >"$d/$name.sorted"
@@ -1140,7 +1146,7 @@ for name in original replacement; do
  "$d/$name" "$d/$name.bin" > "$d/$name.log"
  cat "$d/$name.log"
  rg -x 'ICU=78.3' "$d/$name.log"
- rg -x 'checks=630591155 failures=0 negative=0' "$d/$name.log"
+ rg -x 'checks=631705272 failures=0 negative=0' "$d/$name.log"
  llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_general_category('
  llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_script('
  llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_script_extension('
@@ -1157,14 +1163,15 @@ for sym in 'Unicode::bidirectional_class(' 'Unicode::line_break_class(' 'Unicode
   llvm-nm --defined-only -C "$d/$name" | rg -F " T $sym" >/dev/null
  done
 done
+rg -q 'manganese_unicode_simple_fold$' "$d/replacement.undefined"
 rg -q 'manganese_unicode_layout_property$' "$d/replacement.undefined"
 rg -q 'manganese_unicode_paired_bracket_key$' "$d/replacement.undefined"
-for symbol in u_charDirection_ u_getBidiPairedBracket_ u_getIntPropertyValue_; do
+for symbol in u_charDirection_ u_getBidiPairedBracket_ u_getIntPropertyValue_ u_foldCase_; do
  rg -q "$symbol" "$d/original.undefined"
  if rg "$symbol" "$d/replacement.undefined"; then exit 1; fi
 done
 llvm-nm -u "$d/target/release/libproperties_test.a" 2>/dev/null > "$d/rust.undefined"
-if rg 'u_charDirection_|u_getBidiPairedBracket_|u_getIntPropertyValue_' "$d/rust.undefined"; then exit 1; fi
+if rg 'u_charDirection_|u_getBidiPairedBracket_|u_getIntPropertyValue_|u_foldCase_' "$d/rust.undefined"; then exit 1; fi
 rg -q 'manganese_unicode_general_category$' "$d/replacement.undefined"
 rg -q 'manganese_unicode_binary_property$' "$d/replacement.undefined"
 rg -q 'manganese_unicode_script$' "$d/replacement.undefined"
@@ -1182,11 +1189,11 @@ status=0
 "$d/replacement" "$d/negative.bin" --negative > "$d/negative.log" || status=$?
 test "$status" = 1
 cat "$d/negative.log"
-rg -x 'checks=630591155 failures=1 negative=1' "$d/negative.log"
+rg -x 'checks=631705272 failures=1 negative=1' "$d/negative.log"
 PROOF
 ```
 
-Both implementations passed 630,591,155 checks including every code
+Both implementations passed 631,705,272 checks including every code
 point and five out-of-range values. The script comparisons cover all
 ICU 78.3 script IDs and six invalid IDs. The record files for general
 category and binary properties both had SHA-256

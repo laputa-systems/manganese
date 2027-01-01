@@ -1,3 +1,4 @@
+use icu_casemap::CaseMapper;
 use icu_properties::{CodePointMapData, CodePointSetData};
 use icu_properties::props::{
     DefaultIgnorableCodePoint, Emoji, EmojiModifierBase, EmojiPresentation,
@@ -5,6 +6,15 @@ use icu_properties::props::{
     RegionalIndicator, Script, VariationSelector, WhiteSpace,
 };
 use icu_properties::script::ScriptWithExtensions;
+
+// ICU4C's simple default fold leaves surrogates and out-of-range values unchanged.
+// SAFETY: This uniquely named symbol is paired with the C++ declaration.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn manganese_unicode_simple_fold(code_point: u32) -> u32 {
+    char::from_u32(code_point)
+        .map(|ch| CaseMapper::new().simple_fold(ch) as u32)
+        .unwrap_or(code_point)
+}
 
 // ICU4X's GeneralCategory discriminants match ICU4C UCharCategory. get32
 // retains surrogate categories and returns Unassigned for out-of-range values.
