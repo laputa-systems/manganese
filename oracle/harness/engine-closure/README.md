@@ -453,6 +453,21 @@ Argon2, public-key operations, certificate handling, AES-GCM, AES-OCB,
 key wrapping and ChaCha20-Poly1305 still require OpenSSL. Check both
 final link inventories even when the differential tests pass.
 
+For the additional CBC and CTR comparison, import raw keys with both
+usages and lengths of 128, 192 and 256 bits. Use bytes starting at zero
+and increasing by one for each key, the 16-byte IV or counter and each
+message. Set the CTR length to 64. Compare the complete encrypted bytes
+at input lengths 0, 1, 16, 31 and 48 and decrypt each back to the input.
+Require `OperationError` for a 17-byte input with a 15-byte CBC IV or
+a zero-bit CTR length. These are deterministic test inputs only.
+
+The static browsers built at `0833e37f` matched all 51 fields from
+`58fef56c` and passed all 103 [browser journeys](../engine-page/README.md).
+The Crabc SHA-256 was `1210df6e400f3f500abe8e091b73ddf9f214ddea4b184501d4408b96d1f4188d`
+and the musl SHA-256 was `d1a7f7c465f961e6a115a5c40655b3961fea66f457cf1a7757bbb221b3233978`.
+The eight retained provider entry points had no direct OpenSSL calls.
+The full browser still links OpenSSL.
+
 ## ICU4X and Ladybird text mapping
 
 Use [node-build's standalone producer](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/docs/ICU4X.md)
