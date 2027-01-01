@@ -142,7 +142,11 @@ for call in LocaleBuilder::setRegion LocaleBuilder::setScript; do
     rg -F "$call" "$d/labels-control.undefined"
 done
 rg ' U ucurr_getName_78$' "$d/labels-control.undefined"
-if rg 'LocaleBuilder::|ucurr_' "$d/labels-replacement.undefined"; then exit 1; fi
+for call in standard_display_names dialect_display_names; do
+    rg -F "LocaleData::$call(" "$d/labels-control.undefined"
+done
+if rg 'LocaleBuilder::|ucurr_|_display_names\(' "$d/labels-replacement.undefined"; then exit 1; fi
+rg ' U node_icu4x_display_language$' "$d/labels-replacement.undefined"
 rg ' U manganese_display_locale$' "$d/labels-replacement.undefined"
 rg ' U node_icu4x_display_locale_name$' "$d/labels-replacement.undefined"
 link control "$d/test.o" "$d/control.o" "$d/data-control.o" "$d/labels-control.o"
@@ -163,6 +167,28 @@ test "$status" = 1
 test "$(rg -c '^[+-][^+-]' "$d/changed.labels")" = 2
 rg '^-en\tregion\tUS\tUnited States$' "$d/changed.labels"
 rg '^\+en\tregion\tUS\tUnited Kingdom$' "$d/changed.labels"
+unzip -p "$d/data.zip" 'cldr-localenames-full/main/*/languages.json' >"$d/languages.json"
+unzip -p "$d/data.zip" 'cldr-localenames-full/main/*/variants.json' >"$d/variants.json"
+jaq -er '.main[] | .localeDisplayNames.languages | keys[] | select(contains("-alt-") | not)' \
+    "$d/languages.json" >"$d/languages"
+jaq -er '.main[] | .localeDisplayNames.variants | keys[] | "en-" + ascii_downcase' \
+    "$d/variants.json" >"$d/variants"
+sort -u "$d/languages" >"$d/names"
+sort -u "$d/variants" >>"$d/names"
+test "$(wc -l <"$d/names")" -eq 806
+for name in control replacement; do
+    "$d/$name" --language-labels "$d/names" >"$d/$name.language"
+done
+test "$(wc -l <"$d/control.language")" -eq 1543785
+printf '%s  %s\n' f640a1e04f819e356d63ef096f036822873d43073d4fdde95e37704022ca13b2 "$d/control.language" | sha256sum -c -
+cmp "$d/control.language" "$d/replacement.language"
+"$d/replacement" --language-labels "$d/names" --negative >"$d/negative.language"
+status=0
+diff -U0 "$d/control.language" "$d/negative.language" >"$d/changed.language" || status=$?
+test "$status" = 1
+test "$(rg -c '^[+-][^+-]' "$d/changed.language")" = 2
+rg '^-en\ten-US\tEnglish \(United States\)\tAmerican English$' "$d/changed.language"
+rg '^\+en\ten-US\tEnglish \(United States\)\tEnglish \(United States\)$' "$d/changed.language"
 for name in control replacement; do
     "$d/$name" --currency-labels >"$d/$name.currency"
 done

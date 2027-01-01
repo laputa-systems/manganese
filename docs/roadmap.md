@@ -134,9 +134,11 @@ This is the single plan for this repository: all current and future work, and th
   [Display labels](../oracle/harness/engine-closure/README.md#libunicode-display-labels)
   use node-build and the quotation mark resolver. Both compiled
   controls match 1,871,054 region, script and calendar records and
-  319,272 currency triples. The replacement object drops
-  `ucurr_getName_78`. The donor still supplies language, time zone
-  and date field names, the process default and unresolved tag parsing.
+  319,272 currency triples. They also match 1,543,785 pairs of
+  standard and dialect language names. The replacement object drops
+  `ucurr_getName_78` and both display name factories. The donor
+  still supplies time zone and date field names, the process
+  default and unresolved tag parsing.
   Locale parsing, word and line segmentation and dependency review
   remain open.
 

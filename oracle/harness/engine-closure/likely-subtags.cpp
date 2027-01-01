@@ -182,6 +182,43 @@ static int record_display_labels(bool negative)
     });
 }
 
+static int record_language_labels(char const* path, bool negative)
+{
+    std::ifstream input(path);
+    std::set<std::string> codes;
+    for (std::string code; input >> code;)
+        codes.insert(code);
+    if (!input.eof() || codes.empty())
+        return 2;
+
+    std::set<std::string> installed;
+    int32_t count = 0;
+    auto* locales = icu::Locale::getAvailableLocales(count);
+    if (!check_inventory(locales, count, {}, installed))
+        return 2;
+    codes.insert(installed.begin(), installed.end());
+    codes.insert({ "und", "und-Hans", "und-Latn-US", "und-1901", "und-ZZ", "mul", "zxx", "qaa", "saz-IN",
+        "saz-Latn", "en-US-posix", "en-Latn-US", "en-GB-oxendict", "de-CH-1901", "zh-Hans-TW", "zh-Hant-CN",
+        "ru-Cyrl-RU", "yue-Hant-HK", "sr-Latn-RS", "sr-Cyrl-ME", "fr-Latn-CA", "sl-rozaj-biske", "es-Latn-419",
+        "iw", "tl", "tw", "sh", "de-1996", "iw-Hebr-IL", "cnr", "tnf", "drw", "prs", "swc", "root-PH-1901",
+        "en--US", "not a tag" });
+
+    return record_locales({
+        "und", "qaa", "sh", "az-IR", "az-Arab", "az-Arab-IR", "en-US-u-ca-gregory", "not a tag",
+        "en-Latn-US", "zh-Hans-TW", "tl", "ars", "iw", "mo", "und-ZZ", "root", "und-Latn", "x-private",
+        "ars-EG", "ars-Latn", "ARS", "ars-Arab", "ars-u-nu-latn"
+    }, [&](std::string const& tag) {
+        StringView locale { tag.data(), tag.size() };
+        for (auto const& code : codes) {
+            StringView value { code.data(), code.size() };
+            auto standard = Unicode::language_display_name(locale, value, Unicode::LanguageDisplay::Standard);
+            auto mode = negative && tag == "en" && code == "en-US" ? Unicode::LanguageDisplay::Standard : Unicode::LanguageDisplay::Dialect;
+            auto dialect = Unicode::language_display_name(locale, value, mode);
+            std::printf("%s\t%s\t%s\t%s\n", tag.c_str(), code.c_str(), text(standard).c_str(), text(dialect).c_str());
+        }
+    });
+}
+
 static int record_currency_labels(bool negative)
 {
     std::istringstream inventory { std::string(kAllCurrencies) };
@@ -348,6 +385,8 @@ int main(int argc, char** argv)
         return record_display_labels(false);
     if (argc == 3 && !std::strcmp(argv[1], "--display-labels") && !std::strcmp(argv[2], "--negative"))
         return record_display_labels(true);
+    if ((argc == 3 || negative) && !std::strcmp(argv[1], "--language-labels"))
+        return record_language_labels(argv[2], negative);
     if (argc == 2 && !std::strcmp(argv[1], "--currency-labels"))
         return record_currency_labels(false);
     if (argc == 3 && !std::strcmp(argv[1], "--currency-labels") && !std::strcmp(argv[2], "--negative"))
