@@ -74,6 +74,38 @@ static void record_calendar_fallbacks()
         record_calendars(tag);
 }
 
+static void record_numbers(std::string const& tag)
+{
+    auto locale = Utf16String::from_utf8(StringView(tag.data(), tag.size()));
+    record(tag.c_str(), "nu", Unicode::available_number_systems(locale.utf16_view()));
+}
+
+static void record_number_fallbacks(icu::Locale const* locales, int32_t count)
+{
+    for (int32_t i = 0; i < count; ++i) {
+        UErrorCode status = U_ZERO_ERROR;
+        auto tag = locales[i].toLanguageTag<std::string>(status);
+        VERIFY(U_SUCCESS(status));
+        for (auto suffix : { "-u-nu-default", "-u-nu-native", "-u-nu-traditio", "-u-nu-finance", "-u-nu-roman", "-u-nu-foobar", "-u-nu", "-u-nu-arab", "-u-nu-latn" })
+            record_numbers(tag + suffix);
+    }
+    for (auto const& system : Unicode::available_number_systems()) {
+        auto name = MUST(system.utf16_view().to_utf8());
+        record_numbers("ar-EG-u-nu-" + std::string(name.bytes_as_string_view().characters_without_null_termination(), name.byte_count()));
+    }
+    for (std::string tag : { "az-Arab-IR", "az-Cyrl-AZ", "el-polyton", "zh-cmn-Hant", "cmn", "zh-yue", "ar-aao", "zh-Hans-TW", "zh-Hant-CN", "yue-Hans-HK", "zh-HK", "bo-Tibt-IN", "yi-Hebr-UA", "iw", "iw-IL", "he", "sh", "in", "mo", "ji", "jw", "sr-Cyrl", "und", "ckb-Arab-IR", "pa-Arab-PK", "ks-Deva-IN", "ff-Adlm", "ccp-Cakm-BD", "ar-Arab-EG", "sd-Deva", "sat-Deva-IN", "ne-Deva-NP", "bn-Beng-BD" }) {
+        for (auto suffix : { "", "-u-nu-native", "-u-nu-traditio", "-u-nu-finance", "-u-nu-unknown" })
+            record_numbers(tag + suffix);
+    }
+    for (auto tag : { "zh-Hant-TW-u-nu-finance", "zh-TW-u-nu-hantfin", "ja-u-nu-jpanfin", "en-u-nu-romanlow", "fa-u-nu-true", "ar-EG-u-nu-arab-nu-latn", "ar-EG-u-nu-invalid", "ar-EG-x-u-nu-latn", "ar-EG-u-nu-arab-abc", "AR-EG-U-NU-NATIVE", "ar-u-nu-arab-rg-irzzzz", "ar-EG-u-ca-gregory-nu-latn", "ar-EG-u-nu", "und-u-nu-roman", "en-u-nu-hanidec", "x-private", "en_US", "en--US", "ab-ñ", "" })
+        record_numbers(tag);
+    std::string prefix = "ar-EG-u-nu";
+    for (int i = 0; i < 10; ++i)
+        prefix += "-abcdefgh";
+    for (auto tail : { "-abcd", "-abcde", "-abcdef", "-abcdefg", "-abcdefgh" })
+        record_numbers(prefix + tail);
+}
+
 static bool equivalent_storage(std::string const& tag)
 {
     auto compact = Utf16String::from_utf8(StringView(tag.data(), tag.size()));
@@ -118,7 +150,8 @@ int main(int argc, char** argv)
         record_locale(tag);
     record_collation_fallbacks();
     record_calendar_fallbacks();
-    for (auto tag : { "zh-yue-u-rg-thzzzz", "zh-cmn-Hant-u-rg-irzzzz", "x-private", "i-klingon", "en", "th-u-rg", "fa-u-rg-zzzzzz-sd-th10", "de-AT-u-co-phonebk", "zh-Hant-TW-u-nu-hanidec", "ar-u-nu-latn", "", "bad tag" }) {
+    record_number_fallbacks(locales, count);
+    for (auto tag : { "zh-yue-u-rg-thzzzz", "zh-cmn-Hant-u-rg-irzzzz", "x-private", "i-klingon", "en", "th-u-rg", "fa-u-rg-zzzzzz-sd-th10", "de-AT-u-co-phonebk", "zh-Hant-TW-u-nu-hanidec", "ar-u-nu-latn", "he-u-nu-traditio", "zh-Hant-TW-u-nu-finance", "ar-EG-u-nu-native", "iw-u-nu-traditio", "az-Arab-IR", "AR-EG-U-NU-NATIVE", "", "bad tag" }) {
         if (!equivalent_storage(tag))
             return 2;
     }

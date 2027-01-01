@@ -1,0 +1,32 @@
+(.[0].supplemental.numberingSystems | keys | sort) as $systems |
+(.[1].supplemental.metadata.alias.languageAlias | to_entries |
+    # ICU 78 ships resource aliases for in, iw and mo. Deprecated ji and jw have no bundles.
+    map(select(.value._reason == "deprecated" and (.key | test("^(in|iw|mo)$")) and
+        (.value._replacement | test("^[a-z]{2,3}$")))) | sort_by(.key)) as $aliases |
+.[2:] | sort_by(.[0]) |
+select(($systems | length) == 97 and all($systems[]; test("^[a-z0-9]{3,8}$"))) |
+select(($aliases | length) == 3 and length == 766 and (map(.[0]) | unique | length) == length) |
+select(all(.[]; (.[0] | test("^[a-zA-Z0-9-]+$")) and all(.[1][]; . as $id | $systems | index($id) != null))) |
+"// SPDX-License-Identifier: Unicode-3.0",
+"// Generated from CLDR numbering data, Copyright © Unicode, Inc.",
+"fn numbering_language(lang: Language) -> Language {",
+"    match lang.as_str() {",
+($aliases[] | "        \"\(.key)\" => language!(\"\(.value._replacement)\"),"),
+"        _ => lang,",
+"    }",
+"}",
+"fn numbering_name(key: &[u8]) -> Option<&'static CStr> {",
+"    match key {",
+($systems[] | "        b\"\(.)\" => Some(c\"\(.)\"),"),
+"        _ => None,",
+"    }",
+"}",
+"fn numbering_preferences(tag: &str) -> Option<[&'static CStr; 4]> {",
+"    match tag {",
+(group_by(.[1])[] |
+    (map(.[0] | @json) | join(" | ")) as $tags |
+    (.[0][1] | map("c\"\(.)\"") | join(", ")) as $pref |
+    "        \($tags) => Some([\($pref)]),"),
+"        _ => None,",
+"    }",
+"}"

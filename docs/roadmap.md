@@ -106,10 +106,11 @@ This is the single plan for this repository: all current and future work, and th
   The amd64 replay at `574537d1` passed 105 browser journeys, 178
   protected documents in each profile and all 93,004 Test262 modes
   on each runtime. The [global keyword lists](../oracle/harness/engine-closure/README.md#libunicode-global-keyword-lists)
-  and per-locale collation and calendar order match both compiled
-  Ladybird revisions with the ICU4X subtag adapter. Numbering
-  preferences, word and line segmentation and dependency review
-  remain open.
+  and locale-specific collation, calendar and numbering system order
+  match both compiled Ladybird revisions on 38,650 records. The
+  numbering adapter uses node-build's CLDR archive and ICU4X fallback.
+  Locale parsing, the installed locale inventory, word and line
+  segmentation and dependency review remain open.
 
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback

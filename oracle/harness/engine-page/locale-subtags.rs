@@ -1,8 +1,9 @@
-use icu_locale::{LanguageIdentifier, LocaleExpander};
+use icu_locale::{LanguageIdentifier, LocaleExpander, LocaleFallbacker};
 use icu_locale::subtags::{Language, Region, Script, language, region, script};
 use std::ffi::{CStr, c_char};
 
 include!("locale_aliases.rs");
+include!("numbering_data.rs");
 
 fn expand(expander: &LocaleExpander, mut id: LanguageIdentifier, minimize: bool) -> LanguageIdentifier {
     let language = id.language;
@@ -127,4 +128,81 @@ pub(crate) unsafe extern "C" fn manganese_likely_subtags(
     let Some(fields) = fields else { return false };
     *result = fields;
     true
+}
+
+type AvailableLocale = extern "C" fn(*const c_char, usize) -> bool;
+
+fn numbering_system(language: &[u8], script: &[u8], region: &[u8], keyword: &[u8], available: AvailableLocale) -> Option<&'static CStr> {
+    // ICU 78 ignores a numbers keyword that cannot fit in ULOC_KEYWORDS_CAPACITY.
+    let column = match keyword {
+        b"" | b"default" => 0,
+        b"native" => 1,
+        b"traditio" => 2,
+        b"finance" => 3,
+        value if value.len() >= 96 => 0,
+        name => return numbering_name(name),
+    };
+    let mut id = LanguageIdentifier::UNKNOWN;
+    if !language.is_empty() {
+        id.language = numbering_language(Language::try_from_utf8(language).ok()?);
+    }
+    if !region.is_empty() {
+        id.region = Some(Region::try_from_utf8(region).ok()?);
+    }
+    let lookup = |tag: &str| {
+        let row = numbering_preferences(tag)?;
+        available(tag.as_ptr().cast(), tag.len()).then_some(row[column])
+    };
+    if !script.is_empty() {
+        let script = Script::try_from_utf8(script).ok()?;
+        id.script = Some(script);
+        if let Some(value) = lookup(&id.to_string()) {
+            return Some(value);
+        }
+        // ICU tries language-region before language-script for an implied script.
+        let mut implied = id.clone();
+        implied.script = None;
+        LocaleExpander::new_extended().maximize(&mut implied);
+        if implied.script == id.script {
+            id.script = None;
+        }
+    }
+    let fallback = LocaleFallbacker::new().for_config(Default::default());
+    let mut iter = fallback.fallback_for(id.into());
+    loop {
+        if let Some(value) = lookup(&iter.get().to_string()) {
+            return Some(value);
+        }
+        if iter.get().is_unknown() {
+            return None;
+        }
+        iter.step();
+    }
+}
+
+/// Returns a static, NUL-terminated BCP 47 numbering system identifier.
+/// # Safety
+/// Inputs must be readable, unchanged NUL-terminated ASCII strings for
+/// this call. The callback must read only the indicated bytes of its
+/// borrowed tag and may neither retain it nor unwind.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn manganese_numbering_system(
+    language: *const c_char,
+    script: *const c_char,
+    region: *const c_char,
+    keyword: *const c_char,
+    available: AvailableLocale,
+) -> *const c_char {
+    // SAFETY: The caller holds the locale and its lowercase keyword for this call.
+    let result = unsafe {
+        numbering_system(
+            CStr::from_ptr(language).to_bytes(),
+            CStr::from_ptr(script).to_bytes(),
+            CStr::from_ptr(region).to_bytes(),
+            CStr::from_ptr(keyword).to_bytes(),
+            available,
+        )
+    };
+    // Ladybird retries unknown systems with the root locale.
+    result.unwrap_or(c"latn").as_ptr()
 }

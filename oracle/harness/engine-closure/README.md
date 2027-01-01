@@ -1173,8 +1173,26 @@ Advertising them would change the result.
 Keep Ladybird's exclusion of `islamic` and `islamic-rgsa` in one
 predicate for both calendar paths. The [CLDR selection](../engine-page/keyword-values.jaq)
 retains the donor's [LSM exclusion](https://unicode-org.atlassian.net/browse/ICU-21687)
-and includes only numeric numbering systems. The preferred numbering
-system still uses ICU4C.
+and includes only numeric numbering systems in the global list.
+
+For the preferred numbering system, [generate](../engine-page/numbering.sh)
+a table of 766 CLDR locale preferences and all 97 system names from
+the same node-build archive. A locale can name an algorithmic system
+such as `roman`. Keep the preferred system first and skip any duplicate
+in the numeric list. Preserve the four values for default, native,
+traditional and financial digits. Missing traditional and finance
+entries inherit native and default respectively. Unknown names select
+`latn`. ICU 78 ignores a keyword of 96 bytes or longer.
+
+Use ICU4X locale fallback with Ladybird's installed-locale check.
+For example, CLDR includes `az-Arab` but the pinned donor omits its
+resource bundle. With an explicit implied script, try the exact tag
+and then the language and region. Retain resource aliases for `in`,
+`iw` and `mo`. Replacing every deprecated two-letter language with its
+CLDR alias also changes `ji` and `jw`. Neither has a bundle in ICU 78.
+The keyword object now imports only ICU's language, script and
+region getters directly. Ladybird still owns locale parsing and its
+inventory of installed locales.
 
 For calendars, use node-build's supplemental region preferences.
 Resolve a valid `rg` override before the locale's country, a valid
@@ -1221,9 +1239,11 @@ for 906 installed locales and eight other inputs. The additional
 the 15 languages, explicit scripts, overrides, aliases and invalid
 tags. The next 16,461 records check calendar order with `rg`, `sd`,
 implicit and explicit territories, aliases and malformed inputs.
-The test also checks 12 tags with both compact and two-byte storage.
-All 30,228 records hash to
-`777b98f1809a09bcd49c6be1a38b5323b08a5d7c157fb6b4dae5d3f339bd2833`
+The final 8,422 records compare the full ordered numbering lists
+across keyword overrides, scripts, aliases, missing bundles, malformed
+tags and the keyword length boundary. The test also checks 17 tags
+with both compact and two-byte storage. All 38,650 records hash to
+`3314c5bfcd41a2be826b18dd5c6381aa776d430f42064e350112ba745d4f7f62`
 with the original code, the keyword overlay alone and the overlay
 linked with the ICU4X subtag implementation. Swapping the first two
 global collations changes exactly one row.

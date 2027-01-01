@@ -53,6 +53,8 @@ done
 cp "$d/Cargo.lock" "$d/donor.lock"
 sh "$p/locale-aliases.sh" "$NODE_BUILD" >"$d/locale_aliases.rs"
 printf '%s  %s\n' 32d58604cf9badddaa5886919e962642451acad3875cffebebf0fa8232d2ca21 "$d/locale_aliases.rs" | sha256sum -c -
+sh "$p/numbering.sh" "$NODE_BUILD" >"$d/numbering_data.rs"
+printf '%s  %s\n' 99cdec32f108a46169fb9d8bc7db14d4c97cb7f65dcb7356e058ba892ae8c6dc "$d/numbering_data.rs" | sha256sum -c -
 cp "$p/locale-subtags.rs" "$d/lib.rs"
 cat >"$d/Cargo.toml" <<'TOML'
 [workspace]
@@ -120,21 +122,29 @@ compile "$donor/$u/UnicodeKeywords.cpp" "$d/original.o"
 compile "$d/$u/UnicodeKeywords.cpp" "$d/candidate.o"
 for name in original candidate; do
     llvm-nm -uC "$d/$name.o" >"$d/$name.undefined"
-    link "$name" "$d/keywords.o" "$d/$name.o"
+    if [ "$name" = candidate ]; then
+        link "$name" "$d/keywords.o" "$d/$name.o" "$d/target/release/libsubtags_test.a"
+    else
+        link "$name" "$d/keywords.o" "$d/$name.o"
+    fi
     "$d/$name" >"$d/$name.tsv"
     sha256sum "$d/$name.tsv"
 done
 link combined "$d/keywords.o" "$d/candidate.o" "$d/replacement.o" "$d/target/release/libsubtags_test.a"
 "$d/combined" >"$d/combined.tsv"
-for call in 'Calendar::getKeywordValuesForLocale(' 'uloc_toUnicodeLocaleType_' 'ucurr_openISOCurrencies_' 'Collator::getKeywordValues(' 'Collator::getKeywordValuesForLocale(' 'NumberingSystem::getAvailableNames('; do
+for call in 'Calendar::getKeywordValuesForLocale(' 'uloc_toUnicodeLocaleType_' 'ucurr_openISOCurrencies_' 'Collator::getKeywordValues(' 'Collator::getKeywordValuesForLocale(' 'NumberingSystem::getAvailableNames(' 'NumberingSystem::getName('; do
     rg -F "$call" "$d/original.undefined"
     if rg -F "$call" "$d/candidate.undefined"; then exit 1; fi
 done
+rg ' U manganese_numbering_system$' "$d/candidate.undefined"
+if rg 'LocaleData::numbering_system|NumberingSystem::|ures_open' "$d/candidate.undefined"; then exit 1; fi
 head -n 2746 "$d/original.tsv" >"$d/inventory.tsv"
 head -n 13767 "$d/original.tsv" >"$d/collations.tsv"
+head -n 30228 "$d/original.tsv" >"$d/calendars.tsv"
 printf '%s  %s\n' 2b1ab47c031107c4a98234188b2c865a22108340484c14360dd16a8bbf9aee10 "$d/inventory.tsv" \
     d470373d7b39ea33193d21ebd76d75e12cc245e594c0fe9adf88b2579b680689 "$d/collations.tsv" \
-    777b98f1809a09bcd49c6be1a38b5323b08a5d7c157fb6b4dae5d3f339bd2833 "$d/original.tsv" | sha256sum -c -
+    777b98f1809a09bcd49c6be1a38b5323b08a5d7c157fb6b4dae5d3f339bd2833 "$d/calendars.tsv" \
+    3314c5bfcd41a2be826b18dd5c6381aa776d430f42064e350112ba745d4f7f62 "$d/original.tsv" | sha256sum -c -
 cmp "$d/original.tsv" "$d/candidate.tsv"
 cmp "$d/original.tsv" "$d/combined.tsv"
 "$d/candidate" --negative >"$d/reordered.tsv"

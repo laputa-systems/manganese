@@ -1,8 +1,10 @@
 --- a/Libraries/LibUnicode/UnicodeKeywords.cpp
 +++ b/Libraries/LibUnicode/UnicodeKeywords.cpp
-@@ -5,17 +5,14 @@
+@@ -4,18 +4,15 @@
+  * SPDX-License-Identifier: BSD-2-Clause
   */
 
++#include <AK/ByteString.h>
  #include <AK/NeverDestroyed.h>
 -#include <AK/QuickSort.h>
 -#include <AK/ScopeGuard.h>
@@ -14,18 +16,25 @@
 -#include <unicode/calendar.h>
 -#include <unicode/coll.h>
  #include <unicode/locid.h>
- #include <unicode/numsys.h>
+-#include <unicode/numsys.h>
 -#include <unicode/ucurr.h>
 +#include "keyword-values.h"
 
  namespace Unicode {
 
-@@ -43,79 +40,102 @@
+@@ -43,79 +40,113 @@
      return !StringView { value, value_length }.is_one_of("islamic"sv, "islamic-rgsa"sv);
  }
 
+-Vector<Utf16String> const& available_calendars()
 +static Vector<Utf16String> keyword_inventory(std::string_view names, bool (*accept)(char const*, size_t) = nullptr)
-+{
+ {
+-    static NeverDestroyed<Vector<Utf16String>> calendars { []() -> Vector<Utf16String> {
+-        auto calendars = available_calendars(Utf16View { "und"sv });
+-
+-        quick_sort(calendars);
+-        return calendars;
+-    }() };
 +    Vector<Utf16String> result;
 +    StringView { names.data(), names.size() }.for_each_split_view(' ', SplitBehavior::Nothing, [&](StringView name) {
 +        if (!accept || accept(name.characters_without_null_termination(), name.length()))
@@ -33,89 +42,29 @@
 +    });
 +    return result;
 +}
-+
- Vector<Utf16String> const& available_calendars()
- {
--    static NeverDestroyed<Vector<Utf16String>> calendars { []() -> Vector<Utf16String> {
--        auto calendars = available_calendars(Utf16View { "und"sv });
+
++Vector<Utf16String> const& available_calendars()
++{
 +    static NeverDestroyed<Vector<Utf16String>> calendars { keyword_inventory(kCalendarInventory, is_available_calendar) };
-+    return *calendars;
-+}
-
--        quick_sort(calendars);
--        return calendars;
--    }() };
-+static std::string_view subdivision_region(Utf16View value)
-+{
-+    if (value.length_in_code_units() < 3 || value.length_in_code_units() > 6)
-+        return {};
-+    auto prefix = value.substring_view(0, 2);
-+    // CLDR's unknown territory is not a subdivision prefix.
-+    if (prefix.equals_ignoring_ascii_case("ZZ"sv))
-+        return {};
-+    for (size_t i = 0; i < kTerritories.size(); i += 3) {
-+        auto region = kTerritories.substr(i, 2);
-+        if (prefix.equals_ignoring_ascii_case(StringView { region.data(), region.size() }))
-+            return region;
-+    }
-+    return {};
-+}
-
--    return *calendars;
-+static std::string_view preferred_calendars(Utf16View locale, icu::Locale const& parsed)
-+{
-+    Utf16View override_region;
-+    Utf16View subdivision;
-+    auto id = parse_unicode_locale_id(locale);
-+    if (!id.has_value()) {
-+        auto canonical = LocaleData::canonicalize(MUST(locale.to_utf8()));
-+        if (canonical.has_value())
-+            id = parse_unicode_locale_id(canonical->utf16_view());
-+    }
-+    if (id.has_value()) {
-+        id->for_each_extension_of_type<LocaleExtension>([&](auto const& extension) {
-+            for (auto const& keyword : extension.keywords) {
-+                // UTS 35 allows the type "true" to be omitted after a key.
-+                auto value = keyword.value.is_empty() ? Utf16View { "true"sv } : keyword.value.utf16_view();
-+                if (keyword.key.utf16_view().equals_ignoring_ascii_case("rg"sv) && override_region.is_empty())
-+                    override_region = value;
-+                if (keyword.key.utf16_view().equals_ignoring_ascii_case("sd"sv) && subdivision.is_empty())
-+                    subdivision = value;
-+            }
-+            return IterationDecision::Break;
-+        });
-+    }
-+    auto region = subdivision_region(override_region);
-+    if (region.empty())
-+        region = parsed.getCountry();
-+    if (region.empty())
-+        region = subdivision_region(subdivision);
-+    if (region.empty()) {
-+        auto expanded = add_likely_subtags(locale);
-+        if (expanded.has_value()) {
-+            auto data = LocaleData::for_locale(expanded->utf16_view());
-+            if (data.has_value())
-+                region = data->locale().getCountry();
-+        }
-+    }
-+    for (auto const& entry : kCalendarPreferences) {
-+        if (entry[0] == region)
-+            return entry[1];
-+    }
-+    return kCalendarPreferences[0][1];
+     return *calendars;
  }
 
- Vector<Utf16String> available_calendars(Utf16View locale)
+-Vector<Utf16String> available_calendars(Utf16View locale)
++static std::string_view subdivision_region(Utf16View value)
  {
 -    UErrorCode status = U_ZERO_ERROR;
 -
-     auto locale_data = LocaleData::for_locale(locale);
-     if (!locale_data.has_value())
+-    auto locale_data = LocaleData::for_locale(locale);
+-    if (!locale_data.has_value())
++    if (value.length_in_code_units() < 3 || value.length_in_code_units() > 6)
          return {};
-
+-
 -    auto keywords = adopt_own_if_nonnull(icu::Calendar::getKeywordValuesForLocale("calendar", locale_data->locale(), 0, status));
 -    if (icu_failure(status))
--        return {};
++    auto prefix = value.substring_view(0, 2);
++    // CLDR's unknown territory is not a subdivision prefix.
++    if (prefix.equals_ignoring_ascii_case("ZZ"sv))
+         return {};
 -
 -    Vector<Utf16String> result;
 -    while (true) {
@@ -130,21 +79,18 @@
 -
 -        if (auto const* bcp47_value = uloc_toUnicodeLocaleType("ca", value))
 -            result.append(Utf16String::from_ascii_without_validation(StringView { bcp47_value, strlen(bcp47_value) }.bytes()));
-+    // ICU 78 appends the remaining types in ECalType order (i18n/calendar.cpp).
-+    static NeverDestroyed<Vector<Utf16String>> fallback { keyword_inventory(
-+        "gregory japanese buddhist roc persian islamic-civil islamic hebrew chinese indian "
-+        "coptic ethiopic ethioaa iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa", is_available_calendar) };
-+    auto calendars = keyword_inventory(preferred_calendars(locale, locale_data->locale()), is_available_calendar);
-+    for (auto const& calendar : *fallback) {
-+        if (!calendars.contains_slow(calendar))
-+            calendars.append(calendar);
++    for (size_t i = 0; i < kTerritories.size(); i += 3) {
++        auto region = kTerritories.substr(i, 2);
++        if (prefix.equals_ignoring_ascii_case(StringView { region.data(), region.size() }))
++            return region;
      }
 -
 -    return result;
-+    return calendars;
++    return {};
  }
 
- Vector<Utf16String> const& available_currencies()
+-Vector<Utf16String> const& available_currencies()
++static Optional<LocaleID> locale_with_keywords(Utf16View locale)
  {
 -    static NeverDestroyed<Vector<Utf16String>> currencies { []() -> Vector<Utf16String> {
 -        UErrorCode status = U_ZERO_ERROR;
@@ -154,32 +100,96 @@
 -
 -        if (icu_failure(status))
 -            return {};
--
++    auto id = parse_unicode_locale_id(locale);
++    if (id.has_value())
++        return id;
+
 -        Vector<Utf16String> result;
--
++    auto canonical = LocaleData::canonicalize(MUST(locale.to_utf8()));
++    if (!canonical.has_value())
++        return {};
++    return parse_unicode_locale_id(canonical->utf16_view());
++}
+
 -        while (true) {
 -            i32 length = 0;
 -            char const* next = uenum_next(currencies, &length, &status);
--
++static Utf16View locale_keyword(Optional<LocaleID>& id, StringView key)
++{
++    if (!id.has_value())
++        return {};
+
 -            if (icu_failure(status))
 -                return {};
 -            if (next == nullptr)
--                break;
--
++    Utf16View result;
++    id->for_each_extension_of_type<LocaleExtension>([&](auto const& extension) {
++        for (auto const& keyword : extension.keywords) {
++            if (keyword.key.utf16_view().equals_ignoring_ascii_case(key)) {
++                // UTS 35 allows the type "true" to be omitted after a key.
++                result = keyword.value.is_empty() ? Utf16View { "true"sv } : keyword.value.utf16_view();
+                 break;
++            }
++        }
++        return IterationDecision::Break;
++    });
++    return result;
++}
+
 -            // https://unicode-org.atlassian.net/browse/ICU-21687
 -            if (StringView currency { next, static_cast<size_t>(length) }; currency != "LSM"sv)
 -                result.append(Utf16String::from_utf8(currency));
--        }
--
++static std::string_view preferred_calendars(Utf16View locale, icu::Locale const& parsed)
++{
++    auto id = locale_with_keywords(locale);
++    auto region = subdivision_region(locale_keyword(id, "rg"sv));
++    if (region.empty())
++        region = parsed.getCountry();
++    if (region.empty())
++        region = subdivision_region(locale_keyword(id, "sd"sv));
++    if (region.empty()) {
++        auto expanded = add_likely_subtags(locale);
++        if (expanded.has_value()) {
++            auto data = LocaleData::for_locale(expanded->utf16_view());
++            if (data.has_value())
++                region = data->locale().getCountry();
+         }
++    }
++    for (auto const& entry : kCalendarPreferences) {
++        if (entry[0] == region)
++            return entry[1];
++    }
++    return kCalendarPreferences[0][1];
++}
+
 -        quick_sort(result);
 -        return result;
 -    }() };
--
++Vector<Utf16String> available_calendars(Utf16View locale)
++{
++    auto locale_data = LocaleData::for_locale(locale);
++    if (!locale_data.has_value())
++        return {};
++
++    // ICU 78 appends the remaining types in ECalType order (i18n/calendar.cpp).
++    static NeverDestroyed<Vector<Utf16String>> fallback { keyword_inventory(
++        "gregory japanese buddhist roc persian islamic-civil islamic hebrew chinese indian "
++        "coptic ethiopic ethioaa iso8601 dangi islamic-umalqura islamic-tbla islamic-rgsa", is_available_calendar) };
++    auto calendars = keyword_inventory(preferred_calendars(locale, locale_data->locale()), is_available_calendar);
++    for (auto const& calendar : *fallback) {
++        if (!calendars.contains_slow(calendar))
++            calendars.append(calendar);
++    }
++    return calendars;
++}
+
++Vector<Utf16String> const& available_currencies()
++{
 +    static NeverDestroyed<Vector<Utf16String>> currencies { keyword_inventory(kAllCurrencies) };
      return *currencies;
  }
 
-@@ -144,70 +164,46 @@
+@@ -144,70 +175,46 @@
 
  Vector<Utf16String> const& available_collations()
  {
@@ -277,7 +287,7 @@
      return collations;
  }
 
-@@ -243,35 +239,7 @@
+@@ -243,38 +250,12 @@
 
  Vector<Utf16String> const& available_number_systems()
  {
@@ -313,3 +323,22 @@
 +    static NeverDestroyed<Vector<Utf16String>> number_systems { keyword_inventory(kAllNumberSystems) };
      return *number_systems;
  }
+
++extern "C" char const* manganese_numbering_system(char const*, char const*, char const*, char const*, bool (*)(char const*, size_t));
++
+ Vector<Utf16String> available_number_systems(Utf16View locale)
+ {
+     auto locale_data = LocaleData::for_locale(locale);
+@@ -283,7 +264,11 @@
+
+     Vector<Utf16String> number_systems;
+
+-    auto const* preferred_number_system = locale_data->numbering_system().getName();
++    auto id = locale_with_keywords(locale);
++    auto keyword = MUST(locale_keyword(id, "nu"sv).to_byte_string()).to_lowercase();
++    auto const& parsed = locale_data->locale();
++    auto const* preferred_number_system = manganese_numbering_system(parsed.getLanguage(), parsed.getScript(), parsed.getCountry(), keyword.characters(),
++        [](char const* tag, size_t length) { return is_locale_available(StringView { tag, length }); });
+     number_systems.append(Utf16String::from_ascii_without_validation(StringView { preferred_number_system, strlen(preferred_number_system) }.bytes()));
+
+     for (auto const& number_system : available_number_systems()) {
