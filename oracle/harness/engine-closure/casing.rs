@@ -40,3 +40,12 @@ fn utf16_boundaries_and_limits() {
     check(&[0xd801, 0xdc28, 0xdc00, 0xd801, 0xdc00], true, None, &[0xd801, 0xdc00, 0xdc00, 0xd801, 0xdc00]);
     check(&[0x49, 0x0307], false, Some("tr"), &[0x69]);
 }
+
+#[test]
+fn fold_expansion_at_the_unit_limit() {
+    let input = [0x00df, 0xd800, 0x0130];
+    let expected = [0x73, 0x73, 0xd800, 0x69, 0x0307];
+    assert_eq!(casing::fold_units(&input, 5).as_deref(), Some(expected.as_slice()));
+    assert_eq!(casing::fold_units(&input, 4), None);
+    assert_eq!(casing::fold_units(&[], 0), Some(Vec::new()));
+}

@@ -289,7 +289,8 @@ if [ "$variant" = static ]; then
         Libraries/LibMediaClient/Rust/src/ffi.rs \
         Libraries/LibWeb/FileAPI/BlobURLStore.cpp Libraries/LibWeb/CSS/StyleSheetImport.cpp \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp \
-        Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/RelativeTimeFormat.cpp; do
+        Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/Normalize.cpp Libraries/LibUnicode/Utf16String.cpp \
+        Libraries/LibUnicode/RelativeTimeFormat.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
@@ -301,6 +302,12 @@ if [ "$variant" = static ]; then
     cp "$patches/casing.rs" "$patches/greek.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/casing.patch"
     sha256sum "$patches/casing.patch" "$patches/casing.rs" "$patches/greek.rs"
+    cp "$patches/unicode-normalize.rs" "$root/Libraries/LibJS/Rust/src/unicode/unicode_normalize.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/unicode-normalize.patch"
+    sha256sum "$patches/unicode-normalize.patch" "$patches/unicode-normalize.rs"
+    cp "$patches/utf16-casing.rs" "$root/Libraries/LibJS/Rust/src/unicode/utf16_casing.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/utf16-casing.patch"
+    sha256sum "$patches/utf16-casing.patch" "$patches/utf16-casing.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/graviola.patch"
     sha256sum "$patches/graviola.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/derivation.patch"
