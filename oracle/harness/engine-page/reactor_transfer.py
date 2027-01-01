@@ -82,11 +82,30 @@ def transfer(client: journey.capture.Cdp, directory: Path, image: Image) -> None
                         if not stat.S_ISREG(os.fstat(fd).st_mode) or stream.read(len(receipt) + 1) != receipt:
                             raise ValueError('download mismatch')
                     print(image, 'download', hashlib.sha256(receipt).hexdigest(), flush=True)
-            with (directory / 'input.bin').open('xb') as stream:
-                stream.write(uploads.PAYLOAD)
+            source = directory / 'input.bin'
             if image is Image.NATIVE:
                 select(client, page, 'receipt.bin', denied=True)
-            select(client, page, 'input.bin', denied=False)
+                source.symlink_to('receipt.bin')
+                try:
+                    select(client, page, source.name, denied=True)
+                    print(image, 'symlink refused', flush=True)
+                finally:
+                    source.unlink()
+            with source.open('xb') as stream:
+                stream.write(uploads.PAYLOAD)
+            if image is Image.NATIVE:
+                alias = directory / 'alias.bin'
+                alias.hardlink_to(source)
+                try:
+                    if source.stat().st_nlink != 2:
+                        raise ValueError('upload fixture must have two links')
+                    select(client, page, source.name, denied=True)
+                    print(image, 'hard-linked source refused', flush=True)
+                finally:
+                    alias.unlink()
+                if source.stat().st_nlink != 1:
+                    raise ValueError('upload fixture must have one link')
+            select(client, page, source.name, denied=False)
             journey.click(client, page, 70, 90)
             route, _, body = posts.get(timeout=10)
             if route != '/upload' or body != uploads.PAYLOAD:

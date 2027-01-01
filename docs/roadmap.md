@@ -392,23 +392,31 @@ This is the single plan for this repository: all current and future work, and th
   and replay with its isolated bctl `812462e7d` image patch as above.
   MNG-25 and MNG-26 remain open. No consumer pin changed.
 
-  **Reactor files.** The [transfer test](../oracle/harness/engine-page/reactor_transfer.py)
-  is red on the Manganese upload. With bctl `2a94f7ec3` both guests
-  canceled an attachment, removed all temporary files and saved the
-  150,000-byte retry. Hydrogen posted the selected bytes. Manganese
-  refused both the ungranted receipt and the explicitly granted input.
-  An instrumented guest reported a link count of zero for both regular
-  files on the virtio-fs share. The browser requires one link. Keep
-  that check and rerun after [BCTL-248](https://github.com/joshuarli/bctl/blob/897f542cc/work/tickets/BCTL-248.json).
-  On 2027-01-01 the owner authorized [MNG-24/reactor-links](../work/decisions/mng-24-reactor-links.json)
-  for BCTL-248 and its required checks only. The rest of
+  **Reactor files.** The [transfer test](../oracle/harness/engine-page/README.md#bctl-guest-and-host) uses
+  the published `6dca7b73` browser, bctl `2a94f7ec3` and Hydrogen.
+  With the original kernel Manganese refused even an explicitly
+  granted, single-link input. The earlier instrumented guest reported
+  zero links on both files. See `~/.local/share/manganese/transfer-2a94f7ec`.
+
+  With [the BCTL-248 fix](https://github.com/joshuarli/bctl/commit/daa75940c8c08da9a04fc68bd54ce06473654daf)
+  applied to the [opt-in fixture](https://github.com/joshuarli/bctl/commit/376c0fe938bbb01941b9de798a48f2ad12d1c6da),
+  both browsers left an empty directory on cancellation, saved the
+  150,000-byte retry and posted the selected bytes. Manganese refused
+  the neighboring receipt, a symlink and the granted file with two
+  links. Removing the alias allowed selection. Restarting the same
+  session without a new grant refused the surviving file.
+  The browser's one-link check is unchanged. A third pass reused the
+  exact control executables for Manganese, bctl-guest and Tinyland.
+
+  Rebuild the system volume with each kernel. Two runs mixing the
+  newer modules and old kernel failed during startup and do not
+  measure file selection. Verify `SHA256SUMS` under
+  `~/.local/share/manganese/transfer-376c0fe938bb/` on Threadripper.
+  Check the separate manifest in `identical-userspace/` for the third pass.
+  The owner authorized [MNG-24/reactor-links](../work/decisions/mng-24-reactor-links.json)
+  on 2027-01-01 for BCTL-248 and its required checks only. The rest of
   [bctl remains paused](https://github.com/joshuarli/bctl/blob/ff7f38037/work/tickets/campaign-bctl.json).
-  Keep the one-link rule for selections and receipts. Recheck a normal
-  selection, a hard link, a symlink and an absent grant in the appliance
-  after the filesystem passes its Linux and guest comparisons.
-  Grant expiry remains untested in the VM. See
-  `~/.local/share/manganese/transfer-2a94f7ec` for logs and the
-  diagnostic guest patch. The upload branch is opt-in only.
+  No appliance pin or production default changed.
 
   **Reactor relay.** The [guest relay test](../oracle/harness/engine-page/reactor_egress.py)
   passed on both bctl `812462e7d` images. The host logged traffic for
