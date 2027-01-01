@@ -1036,18 +1036,53 @@ pixels. To repeat the negative control, change the expected color at
 and the runner rejected the missing receipt. The port excludes Skia's
 ICU and HarfBuzz adapters. Shaping runs directly through HarfBuzz.
 
-Two Manganese checkout paths with a fixed Ladybird donor produced
-the same executable SHA-256
+At `1b4152eb`, two Manganese checkout paths with a fixed Ladybird
+donor produced the same executable SHA-256
 `7f9244390b88a6512cf9ee9e10b54809609182e4939dc64ed7e0c452a2bc9e0c`.
 Without file prefix mapping the two links retained different temporary
 include paths. Check 2,215 entries across 111 port archives (including
 788 Skia entries), 647 Rust objects, both probe objects and the runtime
-archives. A mixed archive containing the ARM64 shaping object and an
+archives. A mixed archive containing the ARM64 C++ probe object and an
 amd64 member of the donor's compositor library must fail preflight.
 The earlier five-port probe at `1b7f359b`
 used OpenSSL. Its two logs remain in
 `~/.local/share/manganese/arm64-stable-beac1d15`.
-The full browser still needs separate verification.
+Rechecking after the casing change at `d44c3455` passed on Sentry
+with SHA-256 `b2b7e0315acf35cb28bad6f3752f684f439f572c4c5abdc5475450f0ba3b8d09`.
+All 111 port archives matched the earlier hashes. The Rust archive
+containing casing changed. The full browser needs separate verification.
+
+### ARM64 collector suite
+
+Use the inputs from the dependency probe and the system-allocator
+donor at `1f8ec02e`. Keep the Rust archives and Ninja inputs in
+sync with the donor's `TestLibGC` target. Use the pinned Manganese
+nightly and the same page table and block reclamation patches as
+the amd64 browser.
+
+```sh
+agent-admit --memory-max 2G -- cpu-slot run --cpus 4 -- \
+    sh oracle/harness/engine-page/replay.sh --check-arm64-gc
+```
+
+[The cross-build](arm64_gc.sh) checks all 173 C++ objects, 1,892
+members of four Rust archives, simdutf, zmij and the runtime.
+It compares the C++ paths against Ninja, rejects a mixed archive and
+checks the static PIE and the collector symbols in the link map.
+Replaying `objects.jaq` against the original amd64 build produced
+the same 951 compilation records. The guest uses a temporary mount
+at `/tmp` because LibCore returns that path even when `TMPDIR` is set.
+
+Require both results from the Sentry Linux VM. The normal run passed
+168 tests with minor collection verification and one marker thread.
+The second run passed both `cage_*` cases with a 16 GiB primitive
+storage cage. This is an address-space setting. Page size and the
+full browser need separate checks.
+
+Two Manganese checkout paths produced the same collector SHA-256
+`ec616cc931aa41206e9cbfb12813dc16a16b05f6a9f05045a0ef3c5f92b54f93`.
+Verify the logs on Threadripper with `sha256sum -c SHA256SUMS` under
+`~/.local/share/manganese/arm64-gc-d44c3455/`.
 
 ### Rehearsing an upstream update
 

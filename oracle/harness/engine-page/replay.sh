@@ -17,6 +17,7 @@ case "$#:${1:-}" in
     1:--static-crabc-browser) variant=static; runtime=crabc-browser ;;
     1:--check-arm64-runtime) variant=arm64-runtime ;;
     1:--check-arm64-ports) variant=arm64-ports ;;
+    1:--check-arm64-gc) variant=arm64-gc ;;
     1:-h|1:--help)
         echo 'With no arguments build local recording, replay, page services and single-thread collection.'
         echo 'Use --requests to build only the cookie site change.'
@@ -31,10 +32,11 @@ case "$#:${1:-}" in
         echo 'C++ inputs with ARM64_LIBSTDCXX set to the pinned libstdc++-dev APK. Run the'
         echo 'static C++ probe over SSH in the ARM64 Linux VM on Sentry macOS. Cross-builds run'
         echo 'offline on Threadripper. Leave SSH available to the outer command.'
-        echo 'For --check-arm64-ports also set LADYBIRD_ROOT and ARM64_LINUX_HEADERS to the'
+        echo 'For --check-arm64-ports or --check-arm64-gc set LADYBIRD_ROOT and ARM64_LINUX_HEADERS to the'
         echo 'system allocator checkout and Alpine linux-headers-7.0.0-r1.apk. Cache the locked'
         echo 'Cargo inputs and pinned vcpkg downloads before running the offline build.'
-        echo 'Exercise Brotli, zlib, simdutf, zmij and the Rustls/Graviola TLS client offline.'
+        echo 'Check ports with Brotli, zlib, simdutf, zmij, shaping, Skia, ICU4X and Rustls/Graviola.'
+        echo 'The GC check builds TestLibGC and verifies the full and small-cage suites in the guest.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
         exit 0 ;;
@@ -62,7 +64,7 @@ if [ "$variant" = static ]; then
     host_cargo=${CARGO_HOME:-$HOME/.cargo}
     channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 fi
-if [ "$variant" != requests ] && [ "$variant" != arm64-ports ]; then
+if [ "$variant" != requests ] && [ "$variant" != arm64-ports ] && [ "$variant" != arm64-gc ]; then
     : "${PROBE:?set PROBE to the Vanadium facade directory}"
     probe=$(realpath "$PROBE")
     source=$(realpath "$probe/local.rs")
@@ -95,7 +97,7 @@ if [ "$revision" != "$pin" ] || [ "$build" != "$pin" ] || [ -n "$changes" ]; the
     fail "expected clean Ladybird $pin"
 fi
 rg -qx 'ENABLE_LADYBIRD_ALLOCATOR:BOOL=OFF' Build/release/CMakeCache.txt || fail 'expected system allocator'
-if [ "$variant" = arm64-ports ]; then
+if [ "$variant" = arm64-ports ] || [ "$variant" = arm64-gc ]; then
     test "$scratch" = "$project/.work/tmp" || fail 'use this checkout for the ARM64 check'
     case "$TMPDIR$PWD" in *[!a-zA-Z0-9_./+-]*) fail 'use simple scratch paths' ;; esac
     root=$PWD

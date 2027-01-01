@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-: "${root:?}" "${patches:?}"
+: "${root:?}" "${patches:?}" "${variant:?}"
 : "${wpt_stage:?}" "${lib:?}" "${headers:?}" "${target:?}" "${sysroot:?}"
 : "${ARM64_LINUX_HEADERS:?set ARM64_LINUX_HEADERS to Alpine aarch64 linux-headers-7.0.0-r1.apk}"
 cp "$ARM64_LINUX_HEADERS" "$wpt_stage/linux.apk"
@@ -10,14 +10,19 @@ run_job tar -xzf "$wpt_stage/linux.apk" -C "$wpt_stage/uapi" usr/include
 stage=$wpt_stage/vcpkg
 mkdir -p "$stage/triplets"
 jaq -ef "$patches/ports.jaq" "$root/vcpkg.json" >"$stage/all.json"
-jaq -e '.dependencies |= map(
-        if type=="object" and .name=="harfbuzz" and .platform=="linux | bsd | windows"
-            then select((.features|sort)==["freetype","icu"]) | .features -= ["icu"]
-        elif type=="object" and .name=="skia" and .platform=="linux | bsd"
-            then select(."default-features" == false) | .features -= ["harfbuzz","icu"]
-            else select(.=="brotli" or .=="simdutf" or .=="zlib" or .=="zmij") end) |
-    select((.dependencies | map(if type=="object" then .name else . end) | sort)
-        == ["brotli","harfbuzz","simdutf","skia","zlib","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
+if [ "$variant" = arm64-gc ]; then
+    jaq -e '.dependencies |= map(select(. == "simdutf" or . == "zmij")) |
+        select((.dependencies | sort) == ["simdutf","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
+else
+    jaq -e '.dependencies |= map(
+            if type=="object" and .name=="harfbuzz" and .platform=="linux | bsd | windows"
+                then select((.features|sort)==["freetype","icu"]) | .features -= ["icu"]
+            elif type=="object" and .name=="skia" and .platform=="linux | bsd"
+                then select(."default-features" == false) | .features -= ["harfbuzz","icu"]
+                else select(.=="brotli" or .=="simdutf" or .=="zlib" or .=="zmij") end) |
+        select((.dependencies | map(if type=="object" then .name else . end) | sort)
+            == ["brotli","harfbuzz","simdutf","skia","zlib","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
+fi
 # Brotli links -lm. Crabc includes math in libc.
 ln -s libc.a "$lib/libm.a"
 sandbox=/mnt
@@ -47,6 +52,23 @@ for archive in "$ports"/lib/*.a; do
     check_arm64_object "$archive"
     sha256sum "$archive"
 done
+donor=$root/Build/release/lib/libcompositorservice.a
+llvm-ar t "$donor" >"$wpt_stage/donor.members"
+IFS= read -r member <"$wpt_stage/donor.members"
+llvm-ar p "$donor" "$member" >"$wpt_stage/amd64.o"
+llvm-readelf -h "$wpt_stage/amd64.o" >"$wpt_stage/amd64.header"
+rg -q 'Machine: +Advanced Micro Devices X86-64$' "$wpt_stage/amd64.header" || fail 'expected an amd64 control'
+mixed=$wpt_stage/mixed.a
+llvm-ar cr "$mixed" "$wpt_stage/cxx.o" "$wpt_stage/amd64.o"
+if (check_arm64_object "$mixed") 2>"$wpt_stage/rejected"; then
+    fail 'accepted an amd64 donor object alongside ARM64'
+fi
+rg -Fx "ARM64 cross-build: expected only ARM64 objects in $mixed" "$wpt_stage/rejected" >/dev/null || fail 'unexpected mixed archive failure'
+printf 'Rejected mixed ARM64 and amd64 archive (%s)\n' "$member"
+if [ "$variant" = arm64-gc ]; then
+    . "$patches/arm64_gc.sh"
+    return
+fi
 cp "$root/Base/res/fonts/SerenitySans-Regular.ttf" "$wpt_stage/"
 cat >"$wpt_stage/shape.c" <<'EOF'
 #include <harfbuzz/hb-ft.h>
@@ -166,19 +188,6 @@ run_job /usr/bin/clang++ --target="$target" --sysroot="$sysroot" -std=c++20 -mar
     -c "$wpt_stage/ports.cpp" -o "$wpt_stage/ports.o"
 check_arm64_object "$wpt_stage/shape.o"
 check_arm64_object "$wpt_stage/ports.o"
-donor=$root/Build/release/lib/libcompositorservice.a
-llvm-ar t "$donor" >"$wpt_stage/donor.members"
-IFS= read -r member <"$wpt_stage/donor.members"
-llvm-ar p "$donor" "$member" >"$wpt_stage/amd64.o"
-llvm-readelf -h "$wpt_stage/amd64.o" >"$wpt_stage/amd64.header"
-rg -q 'Machine: +Advanced Micro Devices X86-64$' "$wpt_stage/amd64.header" || fail 'expected an amd64 control'
-mixed=$wpt_stage/mixed.a
-llvm-ar cr "$mixed" "$wpt_stage/shape.o" "$wpt_stage/amd64.o"
-if (check_arm64_object "$mixed") 2>"$wpt_stage/rejected"; then
-    fail 'accepted an amd64 donor object alongside ARM64'
-fi
-rg -Fx "ARM64 cross-build: expected only ARM64 objects in $mixed" "$wpt_stage/rejected" >/dev/null || fail 'unexpected mixed archive failure'
-printf 'Rejected mixed ARM64 and amd64 archive (%s)\n' "$member"
 export CARGO_TARGET_DIR="$wpt_stage/cargo" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
 export RUSTFLAGS="--remap-path-prefix=$PWD=. --remap-path-prefix=$wpt_stage=/mnt -Cpanic=abort"
 run_job cargo build --offline --locked --target "$target" -j "$CPU_SLOT_COUNT" -p tls-client --example arm64_tls
@@ -186,18 +195,18 @@ tls=$CARGO_TARGET_DIR/$target/debug/examples/libarm64_tls.a
 check_arm64_object "$tls"
 sha256sum "$tls" "$patches/normalization.rs" "$patches/casing.rs" "$patches/greek.rs"
 run_job /usr/bin/ld.lld -m aarch64elf -static -pie -z max-page-size=16384 --gc-sections \
-    -o "$wpt_stage/ports" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/ports.o" "$wpt_stage/shape.o" \
+    -o "$wpt_stage/arm64-ports" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/ports.o" "$wpt_stage/shape.o" \
     "$ports"/lib/*.a "$tls" \
     "$lib/libstdc++.a" "$lib/libc.a" "$lib/libcrabc-builtins.a" "$wpt_stage/unwind/libcrabc-unwind.a" "$lib/crtn.o"
-require_static_pie "$wpt_stage/ports" "$wpt_stage" aarch64
-llvm-nm -j --defined-only "$wpt_stage/ports" >"$wpt_stage/symbols"
+require_static_pie "$wpt_stage/arm64-ports" "$wpt_stage" aarch64
+llvm-nm -j --defined-only "$wpt_stage/arm64-ports" >"$wpt_stage/symbols"
 for symbol in check_client_hello check_unicode FT_New_Memory_Face hb_shape _ZN8SkCanvas8drawRectERK6SkRectRK7SkPaint; do
     rg -qx "$symbol" "$wpt_stage/symbols" || fail "missing $symbol"
 done
 if rg '^(EVP_|OPENSSL_|OSSL_|SSL_CTX_|u_init_[0-9]|icudt[0-9])' "$wpt_stage/symbols"; then
     fail 'unexpected OpenSSL or ICU4C symbol in ARM64 probe'
 fi
-if rg -aFq "$wpt_stage" "$wpt_stage/ports"; then
+if rg -aFq "$wpt_stage" "$wpt_stage/arm64-ports"; then
     fail 'ARM64 probe retained its temporary build path'
 fi
-sha256sum "$wpt_stage/ports"
+sha256sum "$wpt_stage/arm64-ports"

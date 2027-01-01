@@ -77,7 +77,7 @@ while IFS= read -r object; do
     esac
     printf '%s\n' "$object"
 done <"$stage/cpp" >"$stage/page-objects"
-jaq -er --arg root "$PWD" --arg ports "$ports" --rawfile page "$stage/page-objects" -f "$patches/objects.jaq" \
+jaq -er --arg march "-march=x86-64-v2" --arg root "$PWD" --arg ports "$ports" --rawfile page "$stage/page-objects" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
 test "$units" -eq 951 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }

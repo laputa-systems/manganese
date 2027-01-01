@@ -84,8 +84,12 @@ This is the single plan for this repository: all current and future work, and th
   Keep ARM64 emulation there. Require a digest from the guest after
   execution. SSH reported success on a failed pixel control.
   Two Manganese checkout paths produced identical bytes with Ladybird
-  fixed. MNG-130 still needs the complete donor preflight. The browser
-  and 16 KiB execution remain open.
+  fixed. [Ladybird's collector](../oracle/harness/engine-page/README.md#arm64-collector-suite)
+  also passed on Sentry from two checkout paths. The same static
+  executable passed 168 cases and both small-cage controls. The 951
+  amd64 compilation records were identical before and after the
+  selector change. MNG-130 still needs the complete donor preflight.
+  The browser and 16 KiB execution remain open.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance
