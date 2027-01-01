@@ -1,0 +1,55 @@
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -620,25 +620,28 @@
+     input: &[u8],
+     additional_data: &[u8],
+ ) -> Result<Vec<u8>, CryptoError> {
+-    const KEY_SIZE: usize = 32;
+-    const NONCE_SIZE: usize = 12;
+     const TAG_SIZE: usize = 16;
+-
+-    if key.len() != KEY_SIZE {
+-        return Err(CryptoError::Invalid("ChaCha20-Poly1305 key must be 32 bytes"));
+-    }
+-    if iv.len() != NONCE_SIZE {
+-        return Err(CryptoError::Invalid("ChaCha20-Poly1305 nonce must be 12 bytes"));
++    let key = key.try_into().map_err(|_| CryptoError::Invalid("ChaCha20-Poly1305 key must be 32 bytes"))?;
++    let nonce = iv.try_into().map_err(|_| CryptoError::Invalid("ChaCha20-Poly1305 nonce must be 12 bytes"))?;
++    let cipher = graviola::aead::ChaCha20Poly1305::new(key);
++    if encrypt {
++        // Graviola requires the RFC 8439 message bound before encryption.
++        if input.len() as u64 > (1u64 << 38) - 64 {
++            return Err(CryptoError::Backend);
++        }
++        let mut output = Vec::with_capacity(input.len() + TAG_SIZE);
++        output.extend_from_slice(input);
++        let mut tag = [0; TAG_SIZE];
++        cipher.encrypt(nonce, additional_data, &mut output, &mut tag);
++        output.extend_from_slice(&tag);
++        Ok(output)
++    } else {
++        let split = input.len().checked_sub(TAG_SIZE).ok_or(CryptoError::Invalid("Ciphertext too short"))?;
++        let (ciphertext, tag) = input.split_at(split);
++        let mut output = ciphertext.to_vec();
++        cipher.decrypt(nonce, additional_data, &mut output, tag).map_err(|_| CryptoError::Backend)?;
++        Ok(output)
+     }
+-    aead(
+-        Cipher::from_static(sys::EVP_chacha20_poly1305),
+-        encrypt,
+-        key,
+-        iv,
+-        additional_data,
+-        TAG_SIZE,
+-        input,
+-    )
+ }
+
+ impl OkpCurve {
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -306,4 +306,5 @@
+     pub(crate) fn EVP_aes_192_wrap() -> *const EVP_CIPHER;
+     pub(crate) fn EVP_aes_256_wrap() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_chacha20_poly1305() -> *const EVP_CIPHER;

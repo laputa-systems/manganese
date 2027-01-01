@@ -393,6 +393,13 @@ all three key widths, padded and unpadded input, rejected inputs and
 CTR widths from 1 to 128. Only the extracted reference module retains
 the unused GCM, OCB and KW variants of its original mode enum.
 
+The [ChaCha20-Poly1305 overlay](../engine-page/chacha20-poly1305.patch)
+uses the pinned Graviola authenticated cipher. The [interoperability
+test](chacha20-poly1305.rs) compares complete records, opens each
+provider’s output with the other, and checks rejection of altered tags,
+short inputs and invalid key and nonce lengths. The browser entry point
+uses the `raw-secret` import format, a 12-byte IV and a 128-bit tag.
+
 ```sh
 (
 set -eu
@@ -408,6 +415,7 @@ for file in lib openssl key sys; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; do
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
 {
     echo '#[cfg(test)] mod donor { use super::*; use openssl::utf8_parameter;'
     awk '/^pub fn hkdf_derive_key\(/{copy=1}
@@ -416,9 +424,11 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
          /^pub fn argon2_validate_parameters\(/{copy=0}
          /^enum AesMode \{/{copy=1}
          /^pub fn aes_kw_cipher\(/{copy=0}
+         /^pub fn chacha20_poly1305_cipher\(/{copy=1}
+         /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
@@ -441,7 +451,7 @@ For each unstripped browser, inspect the retained entry points separately
 from the complete archive inventory.
 
 ```sh
-symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher)$' | paste -sd, -)
+symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher|chacha20_poly1305_cipher)$' | paste -sd, -)
 test -n "$symbols"
 llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 ```
@@ -450,7 +460,7 @@ Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
 `Runtime.evaluate` with promise resolution on each browser. Compare all
 fields with the previous build, including a rejected HMAC verification.
 Argon2, public-key operations, certificate handling, AES-GCM, AES-OCB,
-key wrapping and ChaCha20-Poly1305 still require OpenSSL. Check both
+and key wrapping still require OpenSSL. Check both
 final link inventories even when the differential tests pass.
 
 For the additional CBC and CTR comparison, import raw keys with both
