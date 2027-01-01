@@ -251,6 +251,33 @@ separator and inconsistent source tables. The reports cover these
 known resources. They leave the remaining generated data, JPEG profile
 and preload list reviews open.
 
+The `--keyword-values` option checks the five global CLDR inventories.
+Use the header in `$page/inputs/Libraries/LibUnicode/keyword-values.h`
+or regenerate it from the pinned node-build inputs. Keep the arguments
+above, including the two optional inputs for the suffix and emoji tables.
+
+```sh
+set -e
+sh oracle/harness/engine-page/keyword-values.sh "$NODE_BUILD" x86_64-unknown-linux-musl >"$inputs/keyword-values.h"
+set -- "$@" --keyword-values "$inputs/keyword-values.h"
+python3 -B "$tool" "$@" >"$inputs/with-keywords.json"
+python3 -B "$tool" "$@" --verify "$inputs/with-keywords.json"
+```
+
+The checker binds the complete generated header to its replay digest.
+It locates the five space-separated strings in each executable. The
+report counts the entries in the stored data before any runtime filters.
+For instance, the calendar list has 18 entries and the browser exposes
+16 of them. On both `7ada7af8` browsers the five lists contain 906 locale
+names, 18 calendars, 78 numbering systems, 307 currencies and 12
+collations in 7,340 bytes. Both reports cover 40 resources. The checker
+rejected a missing or changed header and a one-byte change to the
+embedded locale list in either executable. Omitting the option preserves
+the previous report. Verify the retained reports with `sha256sum -cs SHA256`
+in `~/.local/share/manganese/keywords-7ada7af8`. Header verification
+covers the input to the build. It does not locate each compiled entry
+of the region-specific preference tables or approve redistribution.
+
 ## Reproduce
 
 Use a clean checkout with the existing [test-web build](../wpt/README.md#local-browser-contracts)
@@ -1257,6 +1284,29 @@ Each pair of runs matches SHA-256
 The object check rejects any remaining `ulocdata_` call in `ICU.cpp`.
 Run the [browser journey](../engine-page/README.md) with
 `--case unicode-quotes` to check the rendered result.
+
+At `831853ad`, the [static browser replay](../engine-page/README.md)
+with `MANGANESE_LINK_INPUTS` produced these SHA-256 digests.
+
+| Runtime | Browser |
+| --- | --- |
+| Crabc | `420570b3957cd4b9e5b0ba4ff86d6a574ea4a311b579d63db7b257ffd28746d0` |
+| musl | `2de83fa9f8766d8be339c455be2da2f10c6fd641324f23941395afe3cd4720a7` |
+
+All 13 browser comparisons matched their previous results on both
+runtimes. Repeat the [page Intl comparison](../engine-page/page_intl.py)
+and the isolated prototype comparison below. Both browsers matched
+12,150 casing and normalization fields. The full run exhausted the
+Crabc renderer's memory limit. Musl matched 12,928 of 21,850 paired
+observations and 545 of 786 explicit en-US cases.
+
+The Crabc link still retained 27,687,488 bytes from `libicudata`,
+1,243,397 from `libicui18n` and 968,935 from `libicuuc`. The
+node-build ICU4X contribution was 4,215,625 bytes. Repeat the
+[resource check](resources.py) with the generated keyword lists and
+the matching browser for each runtime. Both checks recovered all 40
+resources. Each rejected a stale report, incorrect list, missing
+header and changed executable.
 
 ### LibUnicode keyword aliases
 

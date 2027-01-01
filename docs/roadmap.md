@@ -118,6 +118,11 @@ This is the single plan for this repository: all current and future work, and th
   [Quotation marks](../oracle/harness/engine-closure/README.md#libunicode-quotation-marks)
   match both controls on 785,169 tags. The browser journey compares
   automatic and explicit nested quotes across 16 languages.
+  The [amd64 replay](../oracle/harness/engine-closure/README.md#libunicode-quotation-marks)
+  at `831853ad` passed all 106 journeys, 178 protected documents
+  in both profiles and 93,004 Test262 modes on Crabc and musl.
+  Both binaries also passed the current extension header journey
+  and the resource check. The full Intl comparison remains open.
   [Likely subtags](../oracle/harness/engine-closure/README.md#libunicode-likely-subtags)
   now use Ladybird's locale serializer in place of ICU's builder.
   Both controls match for all 784,079 inputs. The separate extension
@@ -168,8 +173,10 @@ This is the single plan for this repository: all current and future work, and th
   reached the AArch64 linker on the tree based on `0c11046c`.
   All 285 unresolved symbols came from ICU4C. At `300176aa`, all
   945 page objects passed target checks and 278 symbols remained,
-  all from ICU4C. No binary reached Sentry. MNG-132 remains open
-  for the link, ISA inspection and startup of every role on Sentry.
+  all from ICU4C. At `4544237f` the count fell to 272 across the
+  same 16 files. The new variant lookup serves quotation fallback
+  and legacy variant checks. No binary reached Sentry. MNG-132
+  remains open for the link, ISA inspection and role startup.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance
@@ -1000,7 +1007,10 @@ This is the single plan for this repository: all current and future work, and th
   copy failed the check. Verify `SHA256SUMS` and `DONOR.sha256` in
   `~/.local/share/manganese/assets-4efaac42`. At `d877b4fe` each
   development browser matched [35 resources](../oracle/harness/engine-closure/README.md#embedded-browser-resources),
-  including the eight new emoji tables. MNG-126 still needs complete
+  including the eight new emoji tables. At `7ada7af8`, matching the
+  five literal CLDR lists brought the total to 40 on both runtimes.
+  The checker rejected a one-byte change to the locale list in both
+  executable copies. MNG-126 still needs complete
   transformed-resource coverage and redistribution records, including
   the JPEG profile and Chromium preload list.
 

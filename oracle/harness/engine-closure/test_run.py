@@ -1,25 +1,102 @@
+import contextlib
+import hashlib
 import io
 import json
 import mmap
 import os
-from pathlib import Path
 import pty
 import shlex
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
 import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-import run
 import check_hydrogen
 import link_trace
 import resources
+import run
 import sections
 
 
 class EmbeddedResources(unittest.TestCase):
+    def test_keyword_inventories_and_report(self) -> None:
+        names = ('kLocaleInventory', 'kCalendarInventory', 'kAllNumberSystems', 'kAllCurrencies', 'kAllCollations')
+        self.assertEqual(resources.KEYWORD_INVENTORIES, names)
+        values = [b'af en-US', b'buddhist gregory', b'arab latn', b'AED USD', b'emoji stroke']
+        header = b'\n'.join(b'constexpr std::string_view ' + name.encode() + b' = "' + data + b'";'
+                            for name, data in zip(names, values, strict=True)) + b'\n'
+        digest = hashlib.sha256(header).hexdigest()
+        with TemporaryDirectory() as directory, patch.object(resources, 'KEYWORD_VALUES_SHA256', digest):
+            root = Path(directory)
+            ladybird, source = root / 'ladybird', root / 'source'
+            for relative in ('Base/res/fonts/SerenitySans-Regular.ttf', 'Base/res/fonts/NotoEmoji.ttf',
+                             'Libraries/LibWeb/CSS/Default.css', 'Libraries/LibWeb/CSS/QuirksMode.css',
+                             'Libraries/LibWeb/MathML/Default.css', 'Libraries/LibWeb/SVG/Default.css'):
+                path = ladybird / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(relative.encode())
+            for relative in ('crates/url/src/effective_tld_names.dat', 'crates/jpeg-encode/data/srgb-icc.bin',
+                             'oracle/harness/engine-page/extension-test.js'):
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(relative.encode())
+            atlas = root / 'address.gray'
+            atlas.write_bytes(b'x' * (95 * 481))
+            image, generated, saved = root / 'browser', root / 'keyword-values.h', root / 'report.json'
+            generated.write_bytes(header)
+            image.write_bytes(b'!'.join(path.read_bytes() for _, _, path in resources.assets(ladybird, atlas, source))
+                              + b'!' + b'!'.join(values))
+            args = ['resources.py', str(image), str(ladybird), str(atlas), '--source', str(source)]
+
+            def report(extra: list[str]) -> str:
+                output = io.StringIO()
+                with patch.object(sys, 'argv', args + extra), contextlib.redirect_stdout(output):
+                    resources.main()
+                return output.getvalue()
+
+            old = json.loads(report([]))
+            self.assertEqual(set(old), {'binary_sha256', 'resources'})
+            self.assertEqual(len(old['resources']), 10)
+            result = report(['--keyword-values', str(generated)])
+            saved.write_text(result)
+            self.assertEqual(report(['--keyword-values', str(generated), '--verify', str(saved)]), result)
+            parsed = json.loads(result)
+            self.assertEqual(parsed['keyword_values_sha256'], digest)
+            self.assertEqual(parsed['resources'][:10], old['resources'])
+            for match, name, value in zip(parsed['resources'][10:], names, values, strict=True):
+                self.assertEqual(match['source'], f'keyword-values.h:{name}')
+                self.assertEqual((match['size'], match['count'], match['sha256']),
+                                 (len(value), 2, hashlib.sha256(value).hexdigest()))
+                self.assertIn('LICENSE-Unicode', match['notice'])
+            generated.write_bytes(header + b' ')
+            with self.assertRaisesRegex(ValueError, 'differs from the replay-generated input'):
+                report(['--keyword-values', str(generated)])
+            generated.unlink()
+            with self.assertRaises(FileNotFoundError):
+                report(['--keyword-values', str(generated)])
+            generated.write_bytes(header)
+            data = image.read_bytes()
+            for name, value in zip(names, values, strict=True):
+                image.write_bytes(data.replace(value, b'?' + value[1:]))
+                with self.assertRaisesRegex(ValueError, f'resource missing or changed: .*{name}'):
+                    report(['--keyword-values', str(generated)])
+            image.write_bytes(data + b'changed')
+            with self.assertRaisesRegex(ValueError, 'inventory differs'):
+                report(['--keyword-values', str(generated), '--verify', str(saved)])
+            for malformed in (header.replace(b'constexpr std::string_view kAllCurrencies', b'// missing'),
+                              header + header.splitlines()[0] + b'\n'):
+                with (
+                    patch.object(resources, 'KEYWORD_VALUES_SHA256', hashlib.sha256(malformed).hexdigest()),
+                    image.open('rb') as stream,
+                    mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as binary,
+                    self.assertRaisesRegex(ValueError, 'expected one keyword inventory'),
+                ):
+                    list(resources.keyword_assets(binary, malformed))
+
     def test_emoji_tables(self) -> None:
         def export(override: str = '') -> bytes:
             data = io.BytesIO()

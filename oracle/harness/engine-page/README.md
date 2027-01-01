@@ -1295,6 +1295,18 @@ Check `sha256sum -cs SHA256` in
 `~/.local/share/manganese/arm64-browser-0c11046c` on Threadripper.
 The preceding attempt at `83d7dee1` also needed the locale-specific
 calendar and collation queries. Neither run produced an executable.
+
+At `4544237f`, the page check counted 945 AArch64 C++ objects and
+597 AArch64 objects in node-build's ICU4X archive. The browser link
+again exited 101. All 272 unresolved symbols were ICU 78 names from
+16 source files. The sorted names hash to
+`38be960a128d3c23c2b00616cf51e21f790f8f2862f81c057d5b769cd3eda3f4`.
+Compare the sorted files in `arm64-browser-300176aa` and
+`arm64-browser-4544237f` under the same directory with `comm -3`.
+Three builder calls, three delimiter service calls and the Unicode
+keyword lookup disappeared. One new unresolved name,
+`Locale::getVariant()`, comes from `ICU.cpp` checking root quotation
+fallback and `Locale.cpp` checking legacy private-use variants.
 Keep the ticket open until the link, ISA and runtime checks pass and
 each browser role starts on Sentry.
 
