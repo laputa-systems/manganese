@@ -111,6 +111,13 @@ This is the single plan for this repository: all current and future work, and th
   numbering adapter uses node-build's CLDR archive and ICU4X fallback.
   The [locale inventory](../oracle/harness/engine-closure/README.md#libunicode-installed-locales)
   matches all 906 donor tags and 950 installed forms on both revisions.
+  [Script direction](../oracle/harness/engine-closure/README.md#libunicode-script-direction)
+  matches both controls for all 456,976 four-letter codes and 852
+  long-name checks. The [option aliases](../oracle/harness/engine-closure/README.md#libunicode-keyword-aliases)
+  match 30,030 records on both revisions using the node-build table.
+  [Quotation marks](../oracle/harness/engine-closure/README.md#libunicode-quotation-marks)
+  match both controls on 785,169 tags. The browser journey compares
+  automatic and explicit nested quotes across 16 languages.
   Locale parsing, word and line segmentation and dependency review
   remain open.
 
@@ -155,7 +162,9 @@ This is the single plan for this repository: all current and future work, and th
   tests on Sentry. Keep the allocator reservations in sync with
   the browser. The offline [ARM64 browser link](../oracle/harness/engine-page/README.md#arm64-browser-link)
   reached the AArch64 linker on the tree based on `0c11046c`.
-  All 285 unresolved symbols came from ICU4C. MNG-132 remains open
+  All 285 unresolved symbols came from ICU4C. At `300176aa`, all
+  945 page objects passed target checks and 278 symbols remained,
+  all from ICU4C. No binary reached Sentry. MNG-132 remains open
   for the link, ISA inspection and startup of every role on Sentry.
 
   **Engine maturity.** Keep the full web ledger, native dependency

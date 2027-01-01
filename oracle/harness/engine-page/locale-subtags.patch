@@ -53,18 +53,101 @@
 +mod locale_subtags;
 
  unsafe extern "C" fn allocate_text(context: *mut c_void, length: usize) -> *mut u16 {
+--- a/Libraries/LibUnicode/ICU.cpp
++++ b/Libraries/LibUnicode/ICU.cpp
+@@ -88,24 +88,16 @@
+ {
+ }
+
++extern "C" u16 const* manganese_quotation_marks(char const*, char const*, char const*, bool, bool (*)(char const*, size_t));
++
+ icu::UnicodeString const& LocaleData::quotation_mark(ULocaleDataDelimiterType mark)
+ {
+     if (!m_quotation_marks.has_value()) {
+         m_quotation_marks.emplace();
+-        UErrorCode status = U_ZERO_ERROR;
+-        icu::LocalULocaleDataPointer data { ulocdata_open(m_locale.getName(), &status) };
+-        if (icu_success(status) && status != U_USING_DEFAULT_WARNING) {
+-            for (size_t i = 0; i < m_quotation_marks->size(); ++i) {
+-                status = U_ZERO_ERROR;
+-                auto delimiter = static_cast<ULocaleDataDelimiterType>(i);
+-                auto length = ulocdata_getDelimiter(data.getAlias(), delimiter, nullptr, 0, &status);
+-                if ((icu_failure(status) && status != U_BUFFER_OVERFLOW_ERROR) || length <= 0)
+-                    continue;
+-                auto& string = (*m_quotation_marks)[i];
+-                status = U_ZERO_ERROR;
+-                ulocdata_getDelimiter(data.getAlias(), delimiter, string.getBuffer(length), length, &status);
+-                string.releaseBuffer(icu_success(status) ? length : 0);
+-            }
++        if (auto const* marks = manganese_quotation_marks(m_locale.getLanguage(), m_locale.getScript(), m_locale.getCountry(), *m_locale.getVariant(),
++                [](char const* tag, size_t length) { return is_locale_available(StringView { tag, length }); })) {
++            for (size_t i = 0; i < m_quotation_marks->size(); ++i)
++                (*m_quotation_marks)[i] = static_cast<char16_t>(marks[i]);
+         }
+     }
+     return (*m_quotation_marks)[mark];
 --- a/Libraries/LibUnicode/Locale.cpp
 +++ b/Libraries/LibUnicode/Locale.cpp
-@@ -20,6 +20,8 @@
- #include <unicode/locid.h>
- #include <unicode/uscript.h>
+@@ -12,13 +12,15 @@
+ #include <AK/QuickSort.h>
+ #include <AK/StringBuilder.h>
+ #include <AK/Utf16StringBuilder.h>
++#include <LibUnicode/CharacterTypes.h>
+ #include <LibUnicode/ICU.h>
+ #include <LibUnicode/Locale.h>
+ #include <LibUnicode/TextMapping.h>
 
-+#include "keyword-values.h"
+ #include <unicode/localebuilder.h>
+ #include <unicode/locid.h>
+-#include <unicode/uscript.h>
 +
++#include "keyword-values.h"
+
  namespace Unicode {
 
- template<typename ViewType>
-@@ -630,21 +632,12 @@
+@@ -570,26 +572,23 @@
+     return LocaleData::canonicalize(locale.ascii_bytes());
+ }
+
++extern "C" size_t manganese_keyword_alias(u8 const*, u8 const*, size_t, u8 const**);
++
+ Utf16String canonicalize_unicode_extension_values(StringView key, Utf16View value)
+ {
+-    VERIFY(value.is_ascii());
+-    auto lowercase_value = value.to_ascii_lowercase();
+-
+-    UErrorCode status = U_ZERO_ERROR;
+-
+-    icu::LocaleBuilder builder;
+-    builder.setUnicodeLocaleKeyword(icu_string_piece(key), icu_string_piece(lowercase_value.ascii_view()));
+-
+-    auto locale = builder.build(status);
+-    verify_icu_success(status);
+-
+-    auto result = locale.getUnicodeKeywordValue<StringBuilder>(icu_string_piece(key), status);
+-    verify_icu_success(status);
+-
+-    if (result.string_view() == "true"sv)
+-        return {};
+-
+-    return Utf16String::from_ascii_without_validation(result.string_view().bytes());
++    VERIFY(is_key(key) && is_type_identifier(value));
++    auto lowercase = value.to_ascii_lowercase();
++    auto bytes = lowercase.ascii_view().bytes();
++
++    u8 const* alias = nullptr;
++    auto length = manganese_keyword_alias(key.bytes().data(), bytes.data(), bytes.size(), &alias);
++    if (length)
++        bytes = { alias, length };
++    if (StringView(bytes) == "true"sv)
++        return {};
++    if (!length)
++        return lowercase;
++    return Utf16String::from_ascii_without_validation(bytes);
+ }
+
+ static Atomic<String const*> s_default_locale { nullptr };
+@@ -630,21 +629,12 @@
  static HashTable<String> const& available_locales()
  {
      static NeverDestroyed<HashTable<String>> available_locales { []() {
@@ -91,7 +174,7 @@
 
          define_locales_without_scripts(available_locales);
          return available_locales;
-@@ -673,73 +666,49 @@
+@@ -673,91 +663,87 @@
      s_default_locale.store(nullptr);
  }
 
@@ -191,3 +274,53 @@
  }
 
  Optional<bool> is_script_right_to_left(Utf16View script)
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-
+-    UScriptCode script_code = USCRIPT_INVALID_CODE;
+-    auto script_name = MUST(script.to_byte_string());
+-    auto count = uscript_getCode(script_name.characters(), &script_code, 1, &status);
+-    if (icu_failure(status) || count != 1)
+-        return {};
++    StringBuilder name;
++    bool upper = true;
++    bool locale_syntax = false;
++    for (auto ch : script) {
++        if (ch == '_' || ch == '-' || ch == ' ') {
++            locale_syntax |= ch != ' ';
++            name.append('_');
++            upper = true;
++        } else if (is_ascii_alpha(ch)) {
++            name.append(static_cast<char>(upper ? to_ascii_uppercase(ch) : to_ascii_lowercase(ch)));
++            upper = false;
++        } else {
++            return {};
++        }
++    }
+
+-    // ICU's direction predicate returns false for scripts with no direction data. Common and Inherited also do
+-    // not have a writing direction.
+-    if (script_code == USCRIPT_COMMON || script_code == USCRIPT_INHERITED || uscript_getUsage(script_code) <= USCRIPT_USAGE_UNKNOWN)
++    // uscript_getCode first tries locale syntax for separated names.
++    auto alias = name.string_view();
++    if (locale_syntax && alias.is_one_of("Inscriptional_Pahlavi"sv, "Inscriptional_Parthian"sv))
++        return {};
++    if (alias == "Root"sv || (locale_syntax && alias.is_one_of("Old_North_Arabian"sv, "Old_South_Arabian"sv)))
++        alias = "Latn"sv;
++
++    auto code = script_from_string(alias == "Signwriting"sv ? "SignWriting"sv : alias);
++    if (!code.has_value() || code->value() >= kScriptDirections.size())
++        return {};
++    switch (kScriptDirections[code->value()]) {
++    case 'R':
++        return true;
++    case 'L':
++        return false;
++    default:
+         return {};
+-
+-    return static_cast<bool>(uscript_isRightToLeft(script_code));
++    }
+ }
+
+ static void append_to_builder(StringBuilder& builder, StringView string)

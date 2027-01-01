@@ -362,7 +362,7 @@ if [ "$variant" = static ]; then
     done
     mv "$wpt_stage/node-icu4x.h" "$root/Libraries/LibUnicode/"
     sh "$patches/keyword-values.sh" "$node_build" "$triple" >"$root/Libraries/LibUnicode/keyword-values.h"
-    printf '%s  %s\n' 5578c87f38fe1a850907214b4aded16eccb171ec152471d240ee9dc52ddd690f \
+    printf '%s  %s\n' 230f29028647bce96d65f3f752ddb4c28957a4d4ede144699fba7439bce21e96 \
         "$root/Libraries/LibUnicode/keyword-values.h" | sha256sum -c -
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/keyword-values.patch"
     sha256sum "$patches/keyword-values.patch"
@@ -411,6 +411,12 @@ if [ "$variant" = static ]; then
     sh "$patches/numbering.sh" "$node_build" >"$root/Libraries/LibJS/Rust/src/unicode/numbering_data.rs"
     printf '%s  %s\n' 99cdec32f108a46169fb9d8bc7db14d4c97cb7f65dcb7356e058ba892ae8c6dc \
         "$root/Libraries/LibJS/Rust/src/unicode/numbering_data.rs" | sha256sum -c -
+    cp "$node_build/build/$triple/icu4x/locale_aliases.rs" "$root/Libraries/LibJS/Rust/src/unicode/keyword_aliases.rs"
+    printf '%s  %s\n' 790a1ab64e966c4f7ca3c968d227f0d14371a31524b54eebf6f500b81eeb1431 \
+        "$root/Libraries/LibJS/Rust/src/unicode/keyword_aliases.rs" | sha256sum -c -
+    sh "$patches/quotation.sh" "$node_build" >"$root/Libraries/LibJS/Rust/src/unicode/quotation_data.rs"
+    printf '%s  %s\n' 4b0b3aa75228f3b5c329e15668b87c8a4e77cc1b37fec0abdc515e2bd66dfd89 \
+        "$root/Libraries/LibJS/Rust/src/unicode/quotation_data.rs" | sha256sum -c -
     cp "$patches/locale-subtags.rs" "$root/Libraries/LibJS/Rust/src/unicode/locale_subtags.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/locale-subtags.patch"
     sha256sum "$patches/locale-subtags.patch" "$patches/locale-subtags.rs"

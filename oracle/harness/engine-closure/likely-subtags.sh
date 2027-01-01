@@ -41,20 +41,24 @@ jaq -ers -f "$root/engine-closure/likely-subtags.jaq" "$d/metadata" >"$d/tags"
 sort -u "$d/tags" > "$d/corpus"
 printf '%s  %s\n' 203edb7391dea8bd87c75973771c5b90741eb5376f85d3d4c923a95d171a4465 "$d/corpus" | sha256sum -c -
 mkdir -p "$d/$u"
-cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$d/$u/"
+cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$donor/$u/ICU.cpp" "$d/$u/"
 patch -s --batch --forward -F0 -d "$d" -p1 <"$p/keyword-values.patch"
 sh "$p/keyword-values.sh" "$NODE_BUILD" x86_64-unknown-linux-musl >"$d/$u/keyword-values.h"
-printf '%s  %s\n' 5578c87f38fe1a850907214b4aded16eccb171ec152471d240ee9dc52ddd690f "$d/$u/keyword-values.h" | sha256sum -c -
+printf '%s  %s\n' 230f29028647bce96d65f3f752ddb4c28957a4d4ede144699fba7439bce21e96 "$d/$u/keyword-values.h" | sha256sum -c -
 cp "$donor/Cargo.lock" "$d/Cargo.lock"
 for patch in normalization casing locale-subtags; do
     GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
-        --include=Cargo.lock --include="$u/Locale.cpp" "$p/$patch.patch"
+        --include=Cargo.lock --include="$u/Locale.cpp" --include="$u/ICU.cpp" "$p/$patch.patch"
 done
 cp "$d/Cargo.lock" "$d/donor.lock"
 sh "$p/locale-aliases.sh" "$NODE_BUILD" >"$d/locale_aliases.rs"
 printf '%s  %s\n' 32d58604cf9badddaa5886919e962642451acad3875cffebebf0fa8232d2ca21 "$d/locale_aliases.rs" | sha256sum -c -
 sh "$p/numbering.sh" "$NODE_BUILD" >"$d/numbering_data.rs"
 printf '%s  %s\n' 99cdec32f108a46169fb9d8bc7db14d4c97cb7f65dcb7356e058ba892ae8c6dc "$d/numbering_data.rs" | sha256sum -c -
+cp "$NODE_BUILD/build/x86_64-unknown-linux-musl/icu4x/locale_aliases.rs" "$d/keyword_aliases.rs"
+printf '%s  %s\n' 790a1ab64e966c4f7ca3c968d227f0d14371a31524b54eebf6f500b81eeb1431 "$d/keyword_aliases.rs" | sha256sum -c -
+sh "$p/quotation.sh" "$NODE_BUILD" >"$d/quotation_data.rs"
+printf '%s  %s\n' 4b0b3aa75228f3b5c329e15668b87c8a4e77cc1b37fec0abdc515e2bd66dfd89 "$d/quotation_data.rs" | sha256sum -c -
 cp "$p/locale-subtags.rs" "$d/lib.rs"
 cat >"$d/Cargo.toml" <<'TOML'
 [workspace]
@@ -95,21 +99,56 @@ rg 'Locale::addLikelySubtags' "$d/control.undefined"
 rg 'Locale::minimizeSubtags' "$d/control.undefined"
 rg 'Locale::getAvailableLocales' "$d/control.undefined"
 rg ' U manganese_likely_subtags$' "$d/replacement.undefined"
-if rg 'LikelySubtags|minimizeSubtags|Locale::getAvailableLocales' "$d/replacement.undefined"; then exit 1; fi
+for call in uscript_getCode uscript_getUsage uscript_isRightToLeft; do
+    rg "${call}_" "$d/control.undefined"
+done
+rg 'Unicode::script_from_string' "$d/replacement.undefined"
+if rg 'LikelySubtags|minimizeSubtags|Locale::getAvailableLocales|uscript_' "$d/replacement.undefined"; then exit 1; fi
 link() {
     name=$1
     shift
     clang++ "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
         -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
 }
-link control "$d/test.o" "$d/control.o"
-link replacement "$d/test.o" "$d/replacement.o" "$d/target/release/libsubtags_test.a"
+compile "$donor/$u/ICU.cpp" "$d/data-control.o"
+compile "$d/$u/ICU.cpp" "$d/data-replacement.o"
 for name in control replacement; do
+    llvm-nm -uC "$d/data-$name.o" >"$d/data-$name.undefined"
+done
+for call in ulocdata_open ulocdata_getDelimiter ulocdata_close; do
+    rg "${call}_" "$d/data-control.undefined"
+done
+if rg 'ulocdata_' "$d/data-replacement.undefined"; then exit 1; fi
+rg ' U manganese_quotation_marks$' "$d/data-replacement.undefined"
+link control "$d/test.o" "$d/control.o" "$d/data-control.o"
+link replacement "$d/test.o" "$d/replacement.o" "$d/data-replacement.o" "$d/target/release/libsubtags_test.a"
+for name in control replacement; do
+    "$d/$name" --quotation-marks "$d/corpus" >"$d/$name.marks"
+done
+printf '%s  %s\n' 2ba72e976b467736c1ebb622ab189be1413c2d140f92d469a75ee6b766f316d3 "$d/control.marks" | sha256sum -c -
+cmp "$d/control.marks" "$d/replacement.marks"
+unzip -p "$d/data.zip" 'cldr-bcp47/bcp47/*.json' >"$d/bcp47"
+jaq -esr -f "$root/engine-closure/keyword-aliases.jaq" "$d/bcp47" >"$d/key-values.tsv"
+printf '%s  %s\n' 130ef4ef81a17d091a47df016202d7009ab50bf256447efc27266a1799514a5c "$d/key-values.tsv" | sha256sum -c -
+for call in LocaleBuilder::setUnicodeLocaleKeyword Locale::getUnicodeKeywordValue; do
+    rg "$call" "$d/control.undefined"
+    if rg "$call" "$d/replacement.undefined"; then exit 1; fi
+done
+rg ' U manganese_keyword_alias$' "$d/replacement.undefined"
+for name in control replacement; do
+    "$d/$name" --keyword-aliases "$d/key-values.tsv" >"$d/$name.aliases"
+done
+printf '%s  %s\n' dc72ccf85d74830474e1a855b3d683600244dcbe8be136060e8fca3bb97bb07b "$d/control.aliases" | sha256sum -c -
+cmp "$d/control.aliases" "$d/replacement.aliases"
+for name in control replacement; do
+    "$d/$name" --script-directions >"$d/$name.directions"
     "$d/$name" "$d/corpus" "$d/$name.tsv"
     sha256sum "$d/$name.tsv"
 done
 printf '%s  %s\n' 34484555a6af564621f9b8465441e1c07335dffe1677db1370ea3f069e82d8d6 "$d/control.tsv" | sha256sum -c -
 cmp "$d/control.tsv" "$d/replacement.tsv"
+printf '%s  %s\n' aa7e08d44f239f697ac0fa3c0a71d727365d74f28961b400af0dfcd83a8cd515 "$d/control.directions" | sha256sum -c -
+cmp "$d/control.directions" "$d/replacement.directions"
 "$d/replacement" "$d/corpus" "$d/negative.tsv" --negative
 status=0
 diff -U0 "$d/control.tsv" "$d/negative.tsv" >"$d/changed" || status=$?
@@ -131,7 +170,7 @@ for name in original candidate; do
     "$d/$name" >"$d/$name.tsv"
     sha256sum "$d/$name.tsv"
 done
-link combined "$d/keywords.o" "$d/candidate.o" "$d/replacement.o" "$d/target/release/libsubtags_test.a"
+link combined "$d/keywords.o" "$d/candidate.o" "$d/replacement.o" "$d/data-replacement.o" "$d/target/release/libsubtags_test.a"
 "$d/combined" >"$d/combined.tsv"
 for call in 'Calendar::getKeywordValuesForLocale(' 'uloc_toUnicodeLocaleType_' 'ucurr_openISOCurrencies_' 'Collator::getKeywordValues(' 'Collator::getKeywordValuesForLocale(' 'NumberingSystem::getAvailableNames(' 'NumberingSystem::getName('; do
     rg -F "$call" "$d/original.undefined"

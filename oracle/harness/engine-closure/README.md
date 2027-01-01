@@ -1183,6 +1183,87 @@ header. The byte-sorted input tags, one per line, hash to
 `0a49d487e30a1c23aee85bb589223a5e143b5c50d5799299806f4ce599780351`.
 The replacement `Locale.cpp` no longer calls `Locale::getAvailableLocales`.
 
+### LibUnicode script direction
+
+LibJS asks for the direction of a four-letter script subtag, either
+explicit or inferred by `add_likely_subtags`. Use Ladybird's
+`script_from_string` for alias resolution. Index [CLDR direction
+data](../engine-page/keyword-values.jaq) by the same 213 script IDs
+as the [property names](../engine-page/unicode-names.jaq). Both
+inputs come from node-build. Preserve an absent direction for
+Common, Inherited and scripts with no data. `Root` resolves to Latin
+through ICU's locale lookup. The spelling `Miao` names `Plrd` and
+`Qaac` aliases `Copt`.
+
+Run the [subtag comparison](#libunicode-likely-subtags). Compare all
+456,976 four-letter codes in compact and mixed-case wide strings,
+including 180 with a defined direction. For the C++ API also check
+213 long names with original case, lowercase, spaces and hyphens.
+ICU tries locale syntax before looking up a separated name.
+`Old_North_Arabian` and `Old_South_Arabian` produce left-to-right
+there, while the two `Inscriptional_` names give no direction.
+Space-separated names resolve as scripts. The comparison covers script
+names. Arbitrary locale strings fall outside the LibJS call.
+
+The direction records from each Ladybird control hash to
+`aa7e08d44f239f697ac0fa3c0a71d727365d74f28961b400af0dfcd83a8cd515`.
+The replacement `Locale.cpp` no longer calls the three `uscript_`
+functions.
+
+### LibUnicode quotation marks
+
+CSS `quotes: auto` uses two nested pairs of marks for each language.
+[Generate the pairs](../engine-page/quotation.sh) from the same pinned
+node-build CLDR archive as the numbering systems. The 766 locale rows
+share 26 sets of four single UTF-16 units. Reject data that no longer
+fits this representation. Keep Ladybird's cache and the lifetime of
+its returned string buffers. Only the lookup changes. Parsing and the
+cached strings still use ICU4C.
+
+Use the donor's installed locale set and the 49 explicit CLDR root
+parents. For example, `az-Arab` inherits root marks. Follow [ICU 78
+fallback](https://github.com/unicode-org/icu/blob/release-78.3/icu4c/source/common/uresbund.cpp#L127-L157)
+and its [script table](https://github.com/unicode-org/icu/blob/release-78.3/icu4c/source/common/localefallback_data.h#L9-L21)
+when a region implies Latin for a language with another default
+script. For `ky-TR`, fall back through Kyrgyz. An explicit script
+still takes precedence.
+
+Run the [subtag comparison](#libunicode-likely-subtags) against each
+donor. It compares all four marks on 785,169 tags and checks that
+previously returned pointers survive cache growth and repeated lookup.
+Each pair of runs matches SHA-256
+`2ba72e976b467736c1ebb622ab189be1413c2d140f92d469a75ee6b766f316d3`.
+The object check rejects any remaining `ulocdata_` call in `ICU.cpp`.
+Run the [browser journey](../engine-page/README.md) with
+`--case unicode-quotes` to check the rendered result.
+
+### LibUnicode keyword aliases
+
+The [locale adapter](../engine-page/locale-subtags.rs) uses the
+generated `locale_aliases.rs` from node-build directly. The browser
+copies it as `keyword_aliases.rs` to keep the keyword table separate
+from the subtag aliases. Both target archives provide the same table.
+Use its 60 `u` aliases. The five `t` entries apply to transformed
+extensions. Preserve Ladybird's ASCII lowercase conversion and empty
+result for `true`. For example, `kn=yes` maps to the empty value,
+but `ca=yes` stays `yes`. Applying the full node-build locale
+canonicalizer here would drop `yes` for every key.
+
+Run the [subtag comparison](#libunicode-likely-subtags) against both
+donors. The [corpus](keyword-aliases.jaq) crosses the 29 CLDR Unicode
+keys and an unknown key with 1,001 values. Compare lowercase in
+compact storage with uppercase in wide storage. Each control and
+replacement gives the same 30,030 records, SHA-256
+`dc72ccf85d74830474e1a855b3d683600244dcbe8be136060e8fca3bb97bb07b`.
+Changing the compiled `islamicc` alias to `islamic-tbla` changes only
+that calendar record. An empty option violates the caller's contract
+and trips verification in both builds. The adapter uses Ladybird's
+key and type parsers before borrowing either input.
+
+Check that `Locale.cpp` drops `setUnicodeLocaleKeyword` and
+`getUnicodeKeywordValue`. Full locale canonicalization and the builder
+used to reassemble likely subtags still use ICU4C.
+
 ### LibUnicode global keyword lists
 
 The [keyword overlay](../engine-page/keyword-values.patch) replaces

@@ -1,0 +1,8 @@
+def valid: test("^[a-z0-9]{3,8}(-[a-z0-9]{3,8})*$");
+[.[] | .keyword.u // {} | to_entries[] | select(.key | test("^[a-z0-9][a-z]$"))] |
+([.[].key] + ["zz"] | unique) as $keys |
+([.[].value | to_entries[] | select(.key | startswith("_") | not) | .key, (.value._alias // "" | split(" ")[])] +
+    ["yes", "nope", "true", "false", "gregory", "islamicc", "etr", "ethiopic-amete-alem", "ethioaa", "imperial",
+     "primary", "tertiary", "level1", "qqq", "phonebk", "true-foo", "foo-true", "yes-yes", "yes-nope", "abc-xyz", "12345678"]
+    | map(ascii_downcase | select(valid)) | unique) as $values |
+$keys[] as $k | $values[] as $v | [$k, $v] | @tsv

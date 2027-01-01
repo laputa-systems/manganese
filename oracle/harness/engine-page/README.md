@@ -259,6 +259,11 @@ order. The nested override in Unicode 17's `BidiCharacterTest.txt`
 line 61 puts the five letters in the order `edcba`. The old browser
 put `bcd` in ascending order between the outer letters.
 
+Use `journey.py --case unicode-quotes` to compare nested `<q>` elements
+using automatic marks with explicit CSS pairs for 16 language tags.
+All 32 quotes must be visible. The screenshots must match exactly.
+Changing just the inner closing mark in English must change the image.
+
 After the combined build above, run in the Manganese checkout with
 `TMPDIR=$PWD/.work/tmp`. Use only these trusted local pages. [host.sh](host.sh)
 builds the static debug browser in a separate target directory with
