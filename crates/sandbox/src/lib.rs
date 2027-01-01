@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64")))]
-compile_error!("the sandbox requires Linux x86-64");
+#[cfg(not(all(
+    target_os = "linux", target_pointer_width = "64", target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+)))]
+compile_error!("the native sandbox requires Linux x86-64 or little-endian AArch64");
 
+// The legacy Chromium worker uses an x86-64 signal frame and broker ABI.
+#[cfg(target_arch = "x86_64")]
 mod network;
 
+#[cfg(target_arch = "x86_64")]
 pub use network::{BROKER_TRAP, PATH_DENIED, PATH_TRAPPED, STATAT_TRAP, network_worker_filter};
 
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;

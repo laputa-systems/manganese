@@ -1032,9 +1032,41 @@ created with `clone(SIGCHLD)` can change directories without changing
 the caller's directory. The x86-64 helper retains the appliance's
 `mkdir`, `rename`, `lstat` and `fork` calls. Both targets reject a
 stale parent and reading a FIFO, replace a symlink itself on rename,
-and time out a blocked open. The browser host check still stops at
-the x86-64 sandbox. This probe does not qualify another policy or
-run a browser role.
+and time out a blocked open.
+
+### ARM64 native worker policies
+
+Stage the verified fonts on Threadripper. With the file services
+inputs above, build the native sandbox tests and the browser's
+kernel test driver offline. The guest on Sentry verifies both
+digests and runs the tests as an unprivileged user.
+
+```sh
+python3 -B oracle/harness/font-match/assets.py
+export FONT_MATCH_ASSETS="$PWD/.work/tmp/font-match/assets"
+agent-admit --memory-max 4G --wait 30m -- cpu-slot run --cpus 3 -- \
+    sh oracle/harness/engine-page/replay.sh --check-arm64-sandbox
+```
+
+The six library tests include both native filters, rejection of an
+unexpected syscall ABI and the frozen x86-64 conformance model.
+The older Chromium network worker uses x86-64 signal frames and
+remains specific to that target. Native workers use the target's
+Linux syscall numbers. AArch64 uses `epoll_pwait` and
+`epoll_pwait2` and has no `epoll_wait` syscall.
+
+The guest invokes the existing kernel test once per role. It must
+exit 42 after checking denied operations and a successful read-write
+mapping. The test driver mirrors the [browser's allocator settings](pool.patch)
+before Crabc starts. Without these settings the initial address
+space exceeds the 384 MiB worker limit in the guest. Use a 128 MiB
+arena for the page and 64 MiB for the network process. Only the
+test driver's temporary filesystem grows to 96 MiB for the embedded
+fonts. The worker limits and allowed operations stay fixed.
+
+This check covers policy installation and enforcement under the
+Sentry guest kernel. Linking the full embedded browser and starting
+each role on both target kernels remain separate requirements.
 
 ### ARM64 dependency probe
 

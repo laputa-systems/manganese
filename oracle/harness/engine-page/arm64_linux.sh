@@ -50,19 +50,34 @@ sha256sum /usr/bin/clang++ /usr/bin/ld.lld "$wpt_stage/runtime.tar.xz" \
 rustc -vV
 mv "$wpt_stage/probe" "$output/probe"
 case "$variant" in
-    arm64-services)
+    arm64-services|arm64-sandbox)
+        package=${variant#arm64-}
         linker=$wpt_stage/crabc-linker.sh
         run_job sh "$patches/crabc_linker_linux.sh" "$linker"
         export XSH_CRABC="$wpt_stage" CARGO_TARGET_DIR="$wpt_stage/target" CARGO_INCREMENTAL=0
         export CARGO_BUILD_JOBS="${CPU_SLOT_COUNT:?}" CARGO_PROFILE_TEST_DEBUG=0
         # rustc otherwise selects -static -no-pie for the musl arm64 target.
         export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-Ctarget-feature=+crt-static -Crelocation-model=pie -Clinker=$linker -Clink-self-contained=no -Clink-arg=-static-pie"
-        run_job cargo test --offline --locked -p services --lib --target "$target" --no-run \
-            --message-format=json-render-diagnostics >"$wpt_stage/tests.json"
-        binary=$(jaq -ser 'map(select(.reason=="compiler-artifact" and .target.name=="services" and .profile.test)
-            | .executable | strings) | select(length==1) | .[0]' "$wpt_stage/tests.json")
-        require_static_pie "$binary" "$wpt_stage" aarch64
-        mv "$binary" "$output/arm64-services"
+        build_tests() {
+            crate=$1
+            artifact=$2
+            shift 2
+            run_job cargo test --offline --locked -p "$crate" "$@" --target "$target" --no-run \
+                --message-format=json-render-diagnostics >"$wpt_stage/tests.json"
+            # jaq resolves $name from --arg.
+            # shellcheck disable=SC2016
+            binary=$(jaq -ser --arg name "$crate" 'map(select(.reason=="compiler-artifact" and .target.name==$name and .profile.test)
+                | .executable | strings) | select(length==1) | .[0]' "$wpt_stage/tests.json")
+            require_static_pie "$binary" "$wpt_stage" aarch64
+            mv "$binary" "$output/$artifact"
+        }
+        build_tests "$package" "$variant" --lib
+        if [ "$variant" = arm64-sandbox ]; then
+            : "${FONT_MATCH_ASSETS:?stage the frozen fonts with oracle/harness/font-match/assets.py}"
+            MANGANESE_REVISION=$(git rev-parse --short=12 HEAD)
+            export MANGANESE_REVISION
+            build_tests manganese arm64-policy --bin manganese
+        fi
         ;;
     arm64-geometry) . oracle/harness/engine-page/arm64_geometry.sh ;;
     arm64-ports|arm64-gc|arm64-page)

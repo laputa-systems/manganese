@@ -140,9 +140,12 @@ This is the single plan for this repository: all current and future work, and th
   passed 30 tests on Sentry. The amd64 browsers repeated all 105
   journeys and 178 protected documents in both profiles. Both
   interpreters matched the control on all 93,004 Test262 modes.
-  The ARM64 browser check now reaches the x86-only sandbox.
-  Preserve its restrictions during the port. The full browser link
-  (MNG-132) and execution on both kernels remain open.
+  Both embedded host targets now pass `cargo check`. The
+  [native policy check](../oracle/harness/engine-page/README.md#arm64-native-worker-policies)
+  runs the Crabc sandbox suite and the page and network kernel
+  tests on Sentry. Keep the allocator reservations in sync with
+  the browser. The full browser link (MNG-132), startup of all
+  roles and Aurora execution remain open.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance
