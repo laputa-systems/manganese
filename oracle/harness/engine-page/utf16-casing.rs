@@ -8,8 +8,9 @@ use super::casing::{fold_units, map_units};
 /// # Safety
 /// Nonempty input and language buffers must be aligned, initialized, and
 /// readable for the call, in single allocations no larger than `isize::MAX`
-/// bytes. The callback must accept the context and borrowed result, must not
-/// mutate the input, and must not unwind across FFI.
+/// bytes. The caller must supply a context valid for all accesses by the
+/// callback until it returns. The callback may read the borrowed output only
+/// during that call, must not modify any buffer, and must not unwind across FFI.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn manganese_utf16_casing(
     text: *const u16,
@@ -22,6 +23,7 @@ pub(crate) unsafe extern "C" fn manganese_utf16_casing(
 ) -> bool {
     // SAFETY: The caller supplies readable buffers; zero lengths allow null.
     let input = if length == 0 { &[] } else { unsafe { core::slice::from_raw_parts(text, length) } };
+    // SAFETY: The caller guarantees the same for the language bytes.
     let language = if language_length == 0 { &[] } else { unsafe { core::slice::from_raw_parts(language, language_length) } };
     let locale: Vec<u16> = language.iter().map(|&unit| u16::from(unit)).collect();
     let output = match mapping {

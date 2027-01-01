@@ -1,0 +1,165 @@
+diff --git a/Libraries/LibJS/Rust/src/unicode.rs b/Libraries/LibJS/Rust/src/unicode.rs
+index 58991ab4..47d24aca 100644
+--- a/Libraries/LibJS/Rust/src/unicode.rs
++++ b/Libraries/LibJS/Rust/src/unicode.rs
+@@ -57,2 +57,3 @@ mod normalization;
+ pub use normalization::NormalizationForm;
++mod unicode_normalize;
+
+diff --git a/Libraries/LibUnicode/Normalize.cpp b/Libraries/LibUnicode/Normalize.cpp
+index 4640ce8e..b208c945 100644
+--- a/Libraries/LibUnicode/Normalize.cpp
++++ b/Libraries/LibUnicode/Normalize.cpp
+@@ -5,106 +5,72 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+
++#include <AK/Memory.h>
+ #include <AK/StringBuilder.h>
+-#include <LibUnicode/ICU.h>
++#include <AK/Vector.h>
+ #include <LibUnicode/Normalize.h>
+ #include <LibUnicode/TextMapping.h>
+
+-#include <unicode/normalizer2.h>
++extern "C" bool manganese_unicode_normalize(u16 const*, size_t, u8, size_t, void*, void (*)(void*, u16 const*, size_t));
+
+ namespace Unicode {
+
+-static icu::Normalizer2 const* normalizer_for_form(NormalizationForm form, UErrorCode& status)
++Utf16String normalize(Utf16View string, NormalizationForm form)
+ {
+-    switch (form) {
+-    case NormalizationForm::NFD:
+-        return icu::Normalizer2::getNFDInstance(status);
+-    case NormalizationForm::NFC:
+-        return icu::Normalizer2::getNFCInstance(status);
+-    case NormalizationForm::NFKD:
+-        return icu::Normalizer2::getNFKDInstance(status);
+-    case NormalizationForm::NFKC:
+-        return icu::Normalizer2::getNFKCInstance(status);
++    Vector<u16> latin1;
++    u16 const* text = nullptr;
++    if (string.has_latin1_storage()) {
++        latin1.ensure_capacity(string.length_in_code_units());
++        for (size_t i = 0; i < string.length_in_code_units(); ++i)
++            latin1.unchecked_append(string.code_unit_at(i));
++        text = latin1.data();
++    } else {
++        text = reinterpret_cast<u16 const*>(string.utf16_span().data());
+     }
+-    VERIFY_NOT_REACHED();
++
++    Utf16String result;
++    auto success = manganese_unicode_normalize(text, string.length_in_code_units(), to_underlying(form), NumericLimits<size_t>::max(), &result,
++        [](void* context, u16 const* units, size_t length) {
++            *static_cast<Utf16String*>(context) = Utf16String::from_utf16({ reinterpret_cast<char16_t const*>(units), length });
++        });
++    VERIFY(success);
++    return result;
+ }
+
+ String normalize(StringView string, NormalizationForm form)
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-    auto const* normalizer = normalizer_for_form(form, status);
+-
+-    if (icu_failure(status))
+-        return MUST(String::from_utf8(string));
+-
+-    VERIFY(normalizer);
+-
++    Utf8View view { string };
++    VERIFY(view.validate());
+     StringBuilder builder { string.length() };
+-    icu::StringByteSink sink { &builder };
+-
+-    normalizer->normalizeUTF8(0, icu_string_piece(string), sink, nullptr, status);
+-    if (icu_failure(status))
+-        return MUST(String::from_utf8(string));
+-
++    size_t start = 0;
++    auto append_run = [&](size_t end) {
++        auto input = Utf16String::from_utf8(string.substring_view(start, end - start));
++        auto normalized = normalize(input.utf16_view(), form);
++        builder.append(MUST(normalized.utf16_view().to_utf8()));
++    };
++    for (auto it = view.begin(); it != view.end(); ++it) {
++        if (!is_unicode_surrogate(*it))
++            continue;
++        auto offset = view.byte_offset_of(it);
++        append_run(offset);
++        auto length = it.underlying_code_point_length_in_bytes();
++        builder.append(string.substring_view(offset, length));
++        start = offset + length;
++    }
++    append_run(string.length());
+     return MUST(builder.to_string());
+ }
+
+-Utf16String normalize(Utf16View string, NormalizationForm form)
+-{
+-    UErrorCode status = U_ZERO_ERROR;
+-    auto const* normalizer = normalizer_for_form(form, status);
+-
+-    if (icu_failure(status))
+-        return Utf16String::from_utf16(string);
+-
+-    VERIFY(normalizer);
+-
+-    auto icu_input = icu_string(string);
+-    UErrorCode normalize_status = U_ZERO_ERROR;
+-    auto icu_output = normalizer->normalize(icu_input, normalize_status);
+-    if (icu_failure(normalize_status))
+-        return Utf16String::from_utf16(string);
+-
+-    return icu_string_to_utf16_string(icu_output);
+-}
+-
+ }
+
+ extern "C" bool unicode_normalize(u16 const* text, size_t length, u8 form, size_t max_length, UnicodeTextMappingOutput output)
+ {
+     VERIFY(form <= to_underlying(Unicode::NormalizationForm::NFKC));
+-    Utf16View input { reinterpret_cast<char16_t const*>(text), length };
+-    auto normalization_form = static_cast<Unicode::NormalizationForm>(form);
+-
+-    // U+FDFA has the longest decomposition, at 18 code units. Measure larger inputs at normalization boundaries
+-    // so ICU needn't allocate the entire result to find its length.
+-    if (length > max_length / 18) {
+-        UErrorCode status = U_ZERO_ERROR;
+-        auto const* normalizer = Unicode::normalizer_for_form(normalization_form, status);
+-        if (U_FAILURE(status))
+-            return false;
+-        auto source = Unicode::icu_string(input);
+-        size_t remaining = max_length;
+-        for (i32 start = 0; start < source.length();) {
+-            auto end = start + min(16384, source.length() - start);
+-            if (end < source.length())
+-                end = source.getChar32Start(end);
+-            while (end < source.length() && !normalizer->hasBoundaryBefore(source.char32At(end)))
+-                end = source.moveIndex32(end, 1);
+-            auto section = normalizer->normalize(source.tempSubStringBetween(start, end), status);
+-            if (U_FAILURE(status) || static_cast<size_t>(section.length()) > remaining)
+-                return false;
+-            remaining -= section.length();
+-            start = end;
+-        }
+-    }
+-
+-    auto normalized = Unicode::normalize(input, normalization_form);
+-    auto view = normalized.utf16_view();
+-    if (view.length_in_code_units() > max_length)
+-        return false;
+-    auto* destination = output.allocate_text(output.context, view.length_in_code_units());
+-    for (size_t i = 0; i < view.length_in_code_units(); ++i)
+-        destination[i] = view.code_unit_at(i);
+-    return true;
++    return manganese_unicode_normalize(text, length, form, max_length, &output,
++        [](void* context, u16 const* units, size_t count) {
++            auto& sink = *static_cast<UnicodeTextMappingOutput*>(context);
++            auto* destination = sink.allocate_text(sink.context, count);
++            if (count != 0)
++                __builtin_memcpy(destination, units, count * sizeof(u16));
++        });
+ }

@@ -1,34 +1,3 @@
-// Compare the actual AK::Utf16String casing APIs with the pinned ICU4C path.
-// Link this once with the original implementation and once with the overlay.
-//
-// Reproduce from the repository root on the pinned x86-64 Linux checkout:
-//   export D=/home/josh/repos/laputa-systems/manganese/.work/tmp/ladybird-system
-//   export TMPDIR="$PWD/.work/tmp" RUSTC_WRAPPER=
-//   T=$(mktemp -d "$TMPDIR/utf16-casing.XXXXXXXX")
-//   mkdir -p "$T/tree/Libraries/LibUnicode" "$T/crate/src"
-//   cp "$D/Libraries/LibUnicode/Utf16String.cpp" "$T/tree/Libraries/LibUnicode/"
-//   awk '/^--- a\/Libraries\/LibUnicode\/Utf16String.cpp/{p=1} p' oracle/harness/engine-page/utf16-casing.patch > "$T/implementation.patch"
-//   (cd "$T/tree" && patch --batch -p1 -F0 < "$T/implementation.patch")
-//   {
-//       printf '%s\n' '[workspace]' '[package]' 'name="utf16-proof"' 'version="0.1.0"' 'edition="2024"' '[lib]' 'crate-type=["staticlib"]' '[dependencies]'
-//       awk '/^\+(icu_casemap|icu_locale_core|icu_properties|writeable) = / {print substr($0,2)}' oracle/harness/engine-page/casing.patch
-//   } > "$T/crate/Cargo.toml"
-//   printf 'mod unicode { #[path = "%s/oracle/harness/engine-page/casing.rs"] mod casing; #[path = "%s/oracle/harness/engine-page/utf16-casing.rs"] mod utf16_casing; }\n' "$PWD" "$PWD" > "$T/crate/src/lib.rs"
-//   agent-admit --memory-max 2G --wait 8m -- cpu-slot run --cpus 2 -- cargo +1.98.0 build --offline -j2 --manifest-path "$T/crate/Cargo.toml"
-//   F="-O2 -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-unknown-warning-option -Wno-user-defined-literals -I$D -I$D/Libraries -I$D/Build/release -I$D/Build/release/Libraries -isystem $D/Build/release-deps/x64-linux-dynamic/include"
-//   L="-L$D/Build/release/lib -L$D/Build/release-deps/x64-linux-dynamic/lib -Wl,-rpath,$D/Build/release/lib -Wl,-rpath,$D/Build/release-deps/x64-linux-dynamic/lib -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm"
-//   export T D F L
-//   agent-admit --memory-max 2G --wait 8m -- cpu-slot run --cpus 2 -- sh -c '
-//       set -e
-//       clang++ $F -c "$D/Libraries/LibUnicode/Utf16String.cpp" -o "$T/old.o"
-//       clang++ $F -c "$T/tree/Libraries/LibUnicode/Utf16String.cpp" -o "$T/new.o"
-//       clang++ $F -c oracle/harness/engine-closure/utf16-casing.cpp -o "$T/test.o"
-//       clang++ "$T/test.o" "$T/old.o" $L -o "$T/old"
-//       clang++ "$T/test.o" "$T/new.o" "$T/crate/target/debug/libutf16_proof.a" $L -o "$T/new"
-//       "$T/old"
-//       "$T/new"
-//       rc=0; "$T/new" --negative || rc=$?; test "$rc" -eq 1
-//   '
 #include <AK/Utf16String.h>
 #include <LibUnicode/ICU.h>
 #include <unicode/locid.h>
