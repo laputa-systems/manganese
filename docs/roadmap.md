@@ -4,8 +4,8 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-**paused 2027-01-01** · Native browser completion. `main` passed `make check lint` at `f2c5adfd`. The last product integration was `b056eb31` with Vanadium `6ec15bed`. MNG-69 and MNG-141 closed. Of the original 123 functional children, 55 are closed.
-Resume only on request. On Threadripper run `todo check && todo ready && todo show MNG-50`. First obtain independent acceptance of the [installed popup and restart proof](#native-browser-qualification) on both runtimes. Then follow the [native sequence](#native-sequence), reserving ARM64 capacity alongside desktop work.
+**active, resumed 2027-01-01** · Native browser completion. The last product integration was `b056eb31` with Vanadium `6ec15bed`. MNG-50 closed on an independent rerun of the [installed popup and restart proof](#native-browser-qualification) on both runtimes. Of the original 123 functional children, 56 are closed.
+Next: MNG-49 and MNG-48, which gate the archive and transcript extensions, with MNG-132 alongside. On Threadripper run `todo check && todo ready && todo show MNG-49`, then follow the [native sequence](#native-sequence).
 Keep Hydrogen as the default. The [published opt-in build](#native-browser-qualification) still contains OpenSSL and ICU4C. No promotion or signed-in use.
 
 - MNG-132 · `lane/list-locale` and `lane/arm-lists` at `c6ff95b8` passed the list comparisons. Reconcile the new Vanadium pin and repeat the amd64 browser suite. The [ARM64 link](../oracle/harness/engine-page/README.md#arm64-browser-link) still lacks 261 ICU4C symbols in 15 files. Execute only on Sentry after linking.
