@@ -9,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Literal
 
+import desktop_extension
 from journey import (
     SUITE_KEY, application, capture, connected, desktop_session, expect_paths, extension_target, open_popup,
     peer_address, peer_click, peer_ctrl, peer_key, prepare_loopback, presented_png, quit_window, renderer_pool,
@@ -142,19 +144,55 @@ def evict(client: capture.Cdp, *, hydrogen: bool, attached: tuple[str, str] | No
     return worker
 
 
-def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, full: bool, hydrogen: bool) -> None:
-    menu = b'<!doctype html><title>Orders</title><link rel=icon href=data:,><p id=order style="user-select:none">Tea</p>'
+def check_script_grant(client: capture.Cdp, page: str, *, granted: bool) -> None:
+    _, worker = worker_session(client, IDENTITY)
+    text(client, worker, """globalThis.scriptDecision = 'pending';
+    (async () => {
+        const active = (await chrome.tabs.query({})).filter(tab => tab.active);
+        if (active.length !== 1) throw new Error('expected a single active tab');
+        return chrome.scripting.executeScript({
+            target: {tabId:active[0].id}, func: () => document.title = 'Changed'
+        }).then(frames => frames.length === 1 && frames[0].frameId === 0 && frames[0].result === 'Changed'
+                    ? 'granted' : 'invalid result',
+                error => Object.getPrototypeOf(error) === Error.prototype ? 'denied' : 'invalid rejection');
+    })().then(value => scriptDecision = value, () => scriptDecision = 'probe failed'); ''""")
+    wait_for(client, worker, 'scriptDecision', 'granted' if granted else 'denied')
+    client.send('Target.detachFromTarget', {'sessionId': worker})
+    if client.wait_event('Target.detachedFromTarget', timeout=6).get('sessionId') != worker:
+        raise ValueError('wrong worker detached after scripting check')
+    if text(client, page, 'document.title') != ('Changed' if granted else 'Orders'):
+        raise ValueError('page title disagrees with the script grant')
+    if granted:
+        text(client, page, "document.title = 'Orders'")
+
+
+def exercise(
+    client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *,
+    mode: Literal['component', 'full', 'current'], hydrogen: bool,
+) -> None:
+    menu = b"""<!doctype html><title>Orders</title><link rel=icon href=data:,>
+        <p id=order style="user-select:none">Tea</p>
+        <script>document.querySelector('#order').oncontextmenu = event => event.preventDefault();</script>"""
     witness = """(() => {
-        const event = new MouseEvent('contextmenu', {cancelable:true});
-        event.preventDefault();
-        return [event.defaultPrevented, document.getElementById('order').style.userSelect, typeof window.pointers].join('/');
+        const order = document.getElementById('order');
+        const event = new MouseEvent('contextmenu', {cancelable:true, bubbles:true});
+        order.dispatchEvent(event);
+        const direct = new MouseEvent('contextmenu', {cancelable:true});
+        direct.preventDefault();
+        if (event.defaultPrevented !== direct.defaultPrevented) return 'inconsistent cancellation';
+        return [event.defaultPrevented, order.style.userSelect, typeof window.pointers].join('/');
     })()"""
     original = 'true/none/undefined'
     with application('', assets={'/menu': ('text/html', menu)}) as (url, requests, _, _), capture.visit(client, url) as page:
         wait_for(client, page, witness, original)
+        if mode == 'current':
+            check_script_grant(client, page, granted=False)
+            if text(client, page, witness) != original:
+                raise ValueError('a denied injection changed the page')
+            print('script denied before the action grant', flush=True)
         retired = None
         for state, expected in [('Not active', 'false/initial/undefined'), ('On for this tab', original), ('Off for this tab', None)]:
-            target, popup = open_popup(client, IDENTITY, url, 'Browser Extensions')
+            target, popup = open_popup(client, IDENTITY, url, 'dl' if mode == 'current' else 'Browser Extensions')
             wait_for(client, popup, "document.querySelector('[data-arc-state]')?.textContent ?? ''", state)
             if desktop is not None:
                 presented_png(desktop[1], screenshot_png(client, popup))
@@ -178,7 +216,10 @@ def exercise(client: capture.Cdp, desktop: tuple[Path, Path] | None = None, *, f
             if expected:
                 wait_for(client, page, witness, expected)
             print('right-click', state, text(client, page, witness), flush=True)
-            if full and state == 'Not active':
+            if mode != 'component' and state == 'Not active':
+                if mode == 'current':
+                    check_script_grant(client, page, granted=True)
+                    print('same script granted after activation', flush=True)
                 retired = evict(client, hydrogen=hydrogen)
         expect_paths(requests, '/menu')
 
@@ -323,7 +364,7 @@ def main() -> None:
     parser = suite_parser(__file__, __doc__, ' --full --organizer --chats')
     parser.add_argument('--organizer', action='store_true', help='open the installed ChatGPT Organizer twice offline')
     parser.add_argument('--full', action='store_true', help='install the complete suite instead of just Allow Right-Click')
-    parser.add_argument('--current', action='store_true', help='verify and launch the unmodified extensions a5b5f69e suite')
+    parser.add_argument('--current', action='store_true', help='test the installed extensions a5b5f69e action across restarts')
     parser.add_argument('--chats', action='store_true', help='serve three local read-only Organizer chats with --full --organizer')
     if not sys.argv[1:]:
         parser.print_help()
@@ -333,8 +374,8 @@ def main() -> None:
         parser.error('--tinyland requires --browser')
     if args.chats and not (args.full and args.organizer):
         parser.error('--chats requires --full --organizer')
-    if args.current and (not args.browser or args.full or args.organizer or args.chats or args.tinyland):
-        parser.error('--current requires --browser and cannot be combined with legacy or Tinyland checks')
+    if args.current and (not args.browser or args.full or args.organizer or args.chats):
+        parser.error('--current requires --browser and cannot be combined with legacy modes')
     prepare_loopback()
     with tempfile.TemporaryDirectory() as directory:
         profile = Path(directory) / 'profile'
@@ -343,16 +384,21 @@ def main() -> None:
         if args.current:
             install_current(args.suite.resolve(strict=True), root)
             print('verified complete extensions a5b5f69e suite', flush=True)
-            with renderer_pool.delegated(), connected(args.browser, profile, extensions=(root,)) as client:
-                expected = {'id': IDENTITY, 'name': 'dl', 'version': '0.1.0', 'path': str(root), 'enabled': True}
-                observed = client.send('Extensions.getExtensions').get('extensions')
-                if observed != [expected]:
-                    raise ValueError(f'wrong installed suite inventory: {observed!r}')
-                print('current suite installed', flush=True)
+            with renderer_pool.delegated():
+                for launch in ('first launch', 'same profile restart'):
+                    with connected(args.browser, profile, extensions=(root,)) as client:
+                        expected = {'id': IDENTITY, 'name': 'dl', 'version': '0.1.0', 'path': str(root), 'enabled': True}
+                        observed = client.send('Extensions.getExtensions').get('extensions')
+                        if observed != [expected]:
+                            raise ValueError(f'wrong installed suite inventory: {observed!r}')
+                        print('current suite installed on', launch, flush=True)
+                        exercise(client, mode='current', hydrogen=False)
+                if args.tinyland:
+                    desktop_extension.exercise(args.browser, args.tinyland.resolve(strict=True), root, profile)
             return
         package(args.suite.resolve(strict=True), root, args.full, args.organizer)
         check = (partial(exercise_organizer, full=args.full, chats=args.chats) if args.organizer else
-                 partial(exercise, full=args.full, hydrogen=bool(args.hydrogen)))
+                 partial(exercise, mode='full' if args.full else 'component', hydrogen=bool(args.hydrogen)))
         print('full suite' if args.full else 'component', 'Organizer' if args.organizer else 'Allow Right-Click', flush=True)
         if args.hydrogen:
             print('Hydrogen r2', capture.verify_browser(args.hydrogen), flush=True)
