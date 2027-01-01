@@ -1,6 +1,6 @@
 --- a/Libraries/LibUnicode/DisplayNames.cpp
 +++ b/Libraries/LibUnicode/DisplayNames.cpp
-@@ -4,88 +4,172 @@
+@@ -4,88 +4,170 @@
   * SPDX-License-Identifier: BSD-2-Clause
   */
 
@@ -12,12 +12,12 @@
 +#include <LibUnicode/Locale.h>
  #include <LibUnicode/TextMapping.h>
 
- #include <unicode/dtptngen.h>
+-#include <unicode/dtptngen.h>
 -#include <unicode/localebuilder.h>
 -#include <unicode/locdspnm.h>
  #include <unicode/tznames.h>
- #include <unicode/udatpg.h>
-
+-#include <unicode/udatpg.h>
++
 +#include <algorithm>
 +#include <cstdint>
 +#include <cstring>
@@ -25,7 +25,7 @@
 +
 +#include "currency-symbols.h"
 +#include "node-icu4x.h"
-+
+
  namespace Unicode {
 
 +static DisplayLocale const* display_locale(StringView tag)
@@ -177,13 +177,13 @@
 -
 -    auto icu_region = icu::LocaleBuilder().setRegion(icu_string_piece(region)).build(status);
 -    if (icu_failure(status))
-+    if (!is_unicode_region_subtag(region))
-         return {};
+-        return {};
 -
 -    icu::UnicodeString result;
 -    locale_data->standard_display_names().regionDisplayName(icu_region.getCountry(), result);
 -    if (static_cast<bool>(result.isBogus()))
--        return {};
++    if (!is_unicode_region_subtag(region))
+         return {};
 -
 -    return icu_string_to_utf16_string(result);
 +    return display_name(locale, ByteString(region).to_uppercase(), DisplayNameType::Region);
@@ -224,7 +224,7 @@
      if (calendar == "gregory"sv)
          calendar = "gregorian"sv;
      if (calendar == "islamicc"sv)
-@@ -93,12 +177,7 @@
+@@ -93,74 +175,20 @@
      if (calendar == "ethioaa"sv)
          calendar = "ethiopic-amete-alem"sv;
 
@@ -234,16 +234,87 @@
 -        return {};
 -
 -    return icu_string_to_utf16_string(result);
+-}
+-
+-static constexpr UDateTimePatternField icu_date_time_field(StringView field)
+-{
+-    if (field == "day"sv)
+-        return UDATPG_DAY_FIELD;
+-    if (field == "dayPeriod"sv)
+-        return UDATPG_DAYPERIOD_FIELD;
+-    if (field == "era"sv)
+-        return UDATPG_ERA_FIELD;
+-    if (field == "hour"sv)
+-        return UDATPG_HOUR_FIELD;
+-    if (field == "minute"sv)
+-        return UDATPG_MINUTE_FIELD;
+-    if (field == "month"sv)
+-        return UDATPG_MONTH_FIELD;
+-    if (field == "quarter"sv)
+-        return UDATPG_QUARTER_FIELD;
+-    if (field == "second"sv)
+-        return UDATPG_SECOND_FIELD;
+-    if (field == "timeZoneName"sv)
+-        return UDATPG_ZONE_FIELD;
+-    if (field == "weekOfYear"sv)
+-        return UDATPG_WEEK_OF_YEAR_FIELD;
+-    if (field == "weekday"sv)
+-        return UDATPG_WEEKDAY_FIELD;
+-    if (field == "year"sv)
+-        return UDATPG_YEAR_FIELD;
+-    VERIFY_NOT_REACHED();
+-}
+-
+-static constexpr UDateTimePGDisplayWidth icu_date_time_style(Style style)
+-{
+-    switch (style) {
+-    case Style::Long:
+-        return UDATPG_WIDE;
+-    case Style::Short:
+-        return UDATPG_ABBREVIATED;
+-    case Style::Narrow:
+-        return UDATPG_NARROW;
+-    }
+-
+-    VERIFY_NOT_REACHED();
 +    return display_name(locale, calendar, DisplayNameType::Calendar);
  }
 
- static constexpr UDateTimePatternField icu_date_time_field(StringView field)
-@@ -179,51 +258,40 @@
+ Optional<Utf16String> date_time_field_display_name(StringView locale, StringView field, Style style)
+ {
+-    auto locale_data = LocaleData::for_locale(locale);
+-    if (!locale_data.has_value())
+-        return {};
+-
+-    auto pattern_generator = locale_data->date_time_pattern_generator();
+-    if (!pattern_generator.has_value())
++    auto const* entry = resolve_display_locale(locale);
++    if (!entry)
+         return {};
+-
+-    auto icu_field = icu_date_time_field(field);
+-    auto icu_style = icu_date_time_style(style);
+-
+-    icu::UnicodeString result;
+-    result = pattern_generator->getFieldDisplayName(icu_field, icu_style);
+-
+-    return icu_string_to_utf16_string(result);
++    static_assert(to_underlying(Style::Long) == 0 && to_underlying(Style::Short) == 1 && to_underlying(Style::Narrow) == 2);
++    auto result = node_icu4x_display_field(entry->tag.data(), entry->tag.size(),
++        field.characters_without_null_termination(), field.length(), to_underlying(style));
++    // All twelve fields and three widths have a root label. LibJS validates both inputs.
++    VERIFY(result.data);
++    return Utf16String::from_utf8(StringView { result.data, result.length });
+ }
+
+ Optional<Utf16String> time_zone_display_name(StringView locale, StringView time_zone_identifier, TimeZoneOffset::InDST in_dst, double time)
+@@ -179,51 +207,40 @@
      return icu_string_to_utf16_string(time_zone_name);
  }
 
 -static constexpr Array<UChar, 4> icu_currency_code(StringView currency)
--{
++static Optional<Utf16String> currency_label(DisplayLocale const& locale, StringView currency, Style style)
+ {
 -    VERIFY(currency.length() == 3);
 -
 -    return to_array({
@@ -255,8 +326,7 @@
 -}
 -
 -static constexpr UCurrNameStyle icu_currency_style(Style style)
-+static Optional<Utf16String> currency_label(DisplayLocale const& locale, StringView currency, Style style)
- {
+-{
 -    switch (style) {
 -    case Style::Long:
 -        return UCURR_LONG_NAME;

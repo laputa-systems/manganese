@@ -182,6 +182,49 @@ static int record_display_labels(bool negative)
     });
 }
 
+static int record_field_labels(char const* path, bool negative)
+{
+    std::istringstream inventory { std::string(kLocaleInventory) };
+    std::set<std::string> tags;
+    for (std::string tag; inventory >> tag;)
+        tags.insert(tag);
+    if (!inventory.eof() || tags.size() != 906)
+        return 2;
+    std::ifstream input(path);
+    for (std::string tag; input >> tag;)
+        tags.insert(tag);
+    if (!input.eof() || tags.size() != 1619)
+        return 2;
+
+    auto expanded = tags;
+    for (auto const& tag : tags) {
+        expanded.insert(tag + "-u-ca-islamic");
+        expanded.insert(tag + "-u-nu-arab");
+    }
+    expanded.insert({ "", "und", "not a tag", "en-É", "en--US", "zz-ZZ", "zz-ZZ-u-nu-foobar",
+        "en-US-x-foobar", "fr-a-foo", "iw-IL", "zh-Hant-HK", "es-AR", "en-u-ca-gregory-nu-latn" });
+    for (auto const& tag : expanded) {
+        StringView locale { tag.data(), tag.size() };
+        for (auto field : { "era"sv, "year"sv, "quarter"sv, "month"sv, "weekOfYear"sv, "weekday"sv,
+                 "day"sv, "dayPeriod"sv, "hour"sv, "minute"sv, "second"sv, "timeZoneName"sv }) {
+            for (auto style : { Unicode::Style::Long, Unicode::Style::Short, Unicode::Style::Narrow }) {
+                auto wrong = negative && tag == "en" && field == "year"sv && style == Unicode::Style::Long;
+                auto label = Unicode::date_time_field_display_name(locale, wrong ? "month"sv : field, style);
+                std::printf("%s\t%.*s\t%d\t", tag.c_str(), static_cast<int>(field.length()), field.characters_without_null_termination(), to_underlying(style));
+                if (!label.has_value()) {
+                    std::puts("missing");
+                    continue;
+                }
+                auto view = label->utf16_view();
+                for (size_t i = 0; i < view.length_in_code_units(); ++i)
+                    std::printf("%04x", static_cast<unsigned>(view.code_unit_at(i)));
+                std::putchar('\n');
+            }
+        }
+    }
+    return !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
+}
+
 static int record_language_labels(char const* path, bool negative)
 {
     std::ifstream input(path);
@@ -385,6 +428,8 @@ int main(int argc, char** argv)
         return record_display_labels(false);
     if (argc == 3 && !std::strcmp(argv[1], "--display-labels") && !std::strcmp(argv[2], "--negative"))
         return record_display_labels(true);
+    if ((argc == 3 || negative) && !std::strcmp(argv[1], "--field-labels"))
+        return record_field_labels(argv[2], negative);
     if ((argc == 3 || negative) && !std::strcmp(argv[1], "--language-labels"))
         return record_language_labels(argv[2], negative);
     if (argc == 2 && !std::strcmp(argv[1], "--currency-labels"))
