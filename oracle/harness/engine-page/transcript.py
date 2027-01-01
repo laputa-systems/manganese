@@ -45,6 +45,25 @@ Pour the tea π.
 ERROR = 'Open a YouTube watch page with a valid video ID.'
 
 
+# Rasterize the declared strings separately from the browser with the
+# Serenity Sans address.gray atlas. See README.md, Extension notifications.
+TITLE = f'Extension {IDENTITY}  |  YouTube Transcript Copier'
+COPIED = 'SRT subtitles copied to the clipboard.'
+TEXT_PIXELS = {
+    TITLE: 'd4093d151ed30efaccbae7a51991b454bb9d85f774c131f90df49ba18932a339',
+    ERROR: '0095fa5a794fe5dc77a680869a1a8ce41800a6a071f55595a52822de62bccaed',
+    COPIED: 'b1017d11d2c38620c7550747cca01eaef6171cba16f119b0cf36f7133ced8f18',
+}
+
+
+def check_notification(area: bytes, message: str) -> None:
+    check_icon(area)
+    for top, expected in ((10, TITLE), (52, message)):
+        pixels = b''.join(area[(y * 800 + 56) * 4:(y + 1) * 800 * 4] for y in range(top, top + 24))
+        if hashlib.sha256(pixels).hexdigest() != TEXT_PIXELS[expected]:
+            raise ValueError(f'notification did not display {expected!r}')
+
+
 def check_icon(area: bytes) -> None:
     # libpng 1.6.59 decoded the pinned icons/128.png. Sample the centre
     # of each 4x4 block and composite over the two opaque banner colours.
@@ -54,6 +73,8 @@ def check_icon(area: bytes) -> None:
 
 
 def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, worker: str | None) -> None:
+    reference = None
+    before = None
     url = 'https://www.youtube.com/'
     client.send('Fetch.enable', {'patterns': [{'urlPattern': url}]}, session=page)
     navigation = enqueue(client, page, 'Page.navigate', {'url': url})
@@ -86,8 +107,8 @@ def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, wo
         wait_for(client, worker, 'noticeState', 'string:1')
         if desktop:
             reference = banner(desktop[1])
-            check_icon(reference)
-            if screenshot_png(client, page) != before:
+            check_notification(reference, ERROR)
+            if before is None or screenshot_png(client, page) != before:
                 raise ValueError('browser notification changed the page screenshot')
             peer_click(desktop[0], 502, 564)
             presented_png(desktop[1], before)
@@ -96,14 +117,14 @@ def notify(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | None, wo
     if result != {'error': ERROR}:
         raise ValueError(f'unexpected transcript error: {result!r}')
     if worker:
-        if desktop and banner(desktop[1]) != reference:
+        if desktop and (reference is None or banner(desktop[1]) != reference):
             raise ValueError('installed notification differs from the expected title and message')
         started = time.monotonic()
         text(client, worker, """noticeState='pending';chrome.notifications.create({type:'basic',title:'Done',
             message:'Finished',iconUrl:chrome.runtime.getURL('icons/128.png')})
             .then(id=>noticeState=typeof id+':'+id, error=>noticeState=String(error)); 'started'""")
         wait_for(client, worker, 'noticeState', 'string:3')
-        if desktop:
+        if desktop and before is not None:
             check_icon(banner(desktop[1], previous=reference))
             presented_png(desktop[1], before, timeout=8)
             if time.monotonic() - started < 5:
@@ -129,10 +150,7 @@ def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | 
                    target: str, worker: str) -> None:
     video(client, page, desktop)
     marker = b'original selection'
-    if desktop:
-        peer_command(desktop[0], b'\x08' + len(marker).to_bytes(2, 'little') + marker)
-        underlying = screenshot_png(client, page)
-    text(client, worker, """globalThis.writeState = 'pending';
+    probe = """globalThis.writeState = 'pending';
         (async () => {
           const tab = (await chrome.tabs.query({})).find(tab => tab.active);
           const [answer] = await chrome.scripting.executeScript({
@@ -151,46 +169,60 @@ def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | 
             }
           });
           return answer.result;
-        })().then(value=>writeState=value,error=>writeState=String(error)); 'ready'""" % json.dumps(VIDEO))
-    if desktop:
-        runtime, output = desktop
-        prompt = banner(output)
-        if screenshot_png(client, page) != underlying or banner(output) != prompt:
-            raise ValueError('copy prompt changed the page capture or disappeared')
-        peer_key(runtime, 1)
-    wait_for(client, worker, 'String(writeState)', 'NotAllowedError')
-    if text(client, page, "String(Object.hasOwn(navigator,'clipboard'))") != 'false':
-        raise ValueError('the isolated clipboard escaped into the page')
+        })().then(value=>writeState=value,error=>writeState=String(error)); 'ready'""" % json.dumps(VIDEO)
     if desktop is None:
+        text(client, worker, probe)
+        wait_for(client, worker, 'String(writeState)', 'NotAllowedError')
+        if text(client, page, "String(Object.hasOwn(navigator,'clipboard'))") != 'false':
+            raise ValueError('the isolated clipboard escaped into the page')
         print('headless clipboard refusal passed', flush=True)
         return
     if tools is None:
         raise ValueError('expected Tinyland tools')
-    if subprocess.check_output([tools / 'selection', runtime], timeout=6) != marker:
-        raise ValueError('cancelling copy changed the clipboard')
-    presented_png(output, screenshot_png(client, page))
+    runtime, output = desktop
+    peer_command(runtime, b'\x08' + len(marker).to_bytes(2, 'little') + marker)
+    underlying = screenshot_png(client, page)
+    for dismiss in ('escape', 'focus loss'):
+        text(client, worker, probe)
+        prompt = banner(output)
+        if screenshot_png(client, page) != underlying or banner(output) != prompt:
+            raise ValueError('copy prompt changed the page capture or disappeared')
+        if dismiss == 'escape':
+            peer_key(runtime, 1)
+        # The selection reader maps a second window, taking keyboard focus.
+        if subprocess.check_output([tools / 'selection', runtime], timeout=6) != marker:
+            raise ValueError(f'{dismiss} changed the clipboard')
+        wait_for(client, worker, 'String(writeState)', 'NotAllowedError')
+        if text(client, page, "String(Object.hasOwn(navigator,'clipboard'))") != 'false':
+            raise ValueError('the isolated clipboard escaped into the page')
+        presented_png(output, underlying)
+    print('Escape and lost keyboard focus rejected the write and preserved the selection', flush=True)
     copy = f"""window.copied = 'pending';
         chrome.runtime.sendMessage('{IDENTITY}',{{action:'copySrt'}})
           .then(value=>copied=JSON.stringify(value),error=>copied='rejected:'+error.name); 'ready'"""
+
+    def approve() -> None:
+        peer_ctrl(runtime, 46, shift=True)
+        wait_for(client, page, 'copied', '{"label":"SRT subtitles copied!"}')
+        selection = subprocess.check_output([tools / 'selection', runtime], timeout=6)
+        if selection != SUBTITLES.encode():
+            raise ValueError(f'clipboard did not contain exact SRT bytes: {selection!r}')
+        check_notification(banner(output, previous=confirmation), COPIED)
+        after_copy = screenshot_png(client, page)
+        peer_click(runtime, 502, 564)
+        presented_png(output, after_copy)
+        if screenshot_png(client, page) != after_copy:
+            raise ValueError('dismissing the copy notification changed the page capture')
+        # The installed worker schedules removal of its page overlay after a successful copy.
+        # Starting another copy earlier lets the first timer remove the second overlay.
+        wait_for(client, page, "String(document.querySelector('youtube-transcript-progress') === null)", 'true')
+        if screenshot_png(client, page) != underlying:
+            raise ValueError('the completed copy did not restore the original video page')
+        presented_png(output, underlying)
+
     text(client, page, copy)
     confirmation = banner(output, previous=prompt)
-    peer_ctrl(runtime, 46, shift=True)
-    wait_for(client, page, 'copied', '{"label":"SRT subtitles copied!"}')
-    selection = subprocess.check_output([tools / 'selection', runtime], timeout=6)
-    if selection != SUBTITLES.encode():
-        raise ValueError(f'clipboard did not contain exact SRT bytes: {selection!r}')
-    banner(output, previous=confirmation)
-    after_copy = screenshot_png(client, page)
-    peer_click(runtime, 502, 564)
-    presented_png(output, after_copy)
-    if screenshot_png(client, page) != after_copy:
-        raise ValueError('dismissing the copy notification changed the page capture')
-    # The installed worker schedules removal of its page overlay after a successful copy.
-    # Starting another copy earlier lets the first timer remove the second overlay.
-    wait_for(client, page, "String(document.querySelector('youtube-transcript-progress') === null)", 'true')
-    if screenshot_png(client, page) != underlying:
-        raise ValueError('the completed copy did not restore the original video page')
-    presented_png(output, underlying)
+    approve()
     print('cancelled an isolated write, then copied exact SRT bytes to a second Wayland client', flush=True)
     peer_command(runtime, b'\x08' + len(marker).to_bytes(2, 'little') + marker)
     text(client, page, copy)
@@ -200,7 +232,7 @@ def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | 
         raise ValueError('worker did not stop with a pending copy')
     if client.wait_event('Target.detachedFromTarget', timeout=6).get('sessionId') != worker:
         raise ValueError('wrong session detached when retiring the worker')
-    if any(item['targetId'] == target for item in client.send('Target.getTargets')['targetInfos']):
+    if target in targets(client):
         raise ValueError('retired worker still listed')
     # The retired worker leaves a pulsing ellipsis. Hold its animation while
     # comparing the browser screenshot with a separately presented frame.
@@ -217,13 +249,38 @@ def copy_subtitles(client: capture.Cdp, page: str, desktop: tuple[Path, Path] | 
     wait_for(client, page, 'copied', 'rejected:Error')
     print('worker termination cancelled a pending write and rejected late approval', flush=True)
 
+    text(client, page, copy)
+    if banner(output) != confirmation:
+        raise ValueError('retry did not obtain a fresh copy prompt')
+    replacement, session = worker_session(client, IDENTITY)
+    if replacement == target:
+        raise ValueError('retry reused the retired worker')
+    client.send('Target.detachFromTarget', {'sessionId': session})
+    if client.wait_event('Target.detachedFromTarget', timeout=6).get('sessionId') != session:
+        raise ValueError('wrong session detached from the replacement worker')
+    approve()
+    print('a fresh worker retried the same copy with a new approval and the exact success notification', flush=True)
+
+
+def targets(client: capture.Cdp) -> dict[str, tuple[str, str]]:
+    items = client.send('Target.getTargets')['targetInfos']
+    if not isinstance(items, list):
+        raise ValueError('unexpected target list')
+    result: dict[str, tuple[str, str]] = {}
+    for item in items:
+        match item:
+            case {'targetId': str(identifier), 'type': str(kind), 'url': str(url)} if identifier not in result:
+                result[identifier] = kind, url
+            case _:
+                raise ValueError('malformed or duplicate target')
+    return result
+
 
 def blank_tab(client: capture.Cdp) -> str:
-    targets = client.send('Target.getTargets')['targetInfos']
-    pages = [target for target in targets if target['type'] == 'page']
-    if len(pages) != 1 or pages[0]['url'] != 'about:blank':
+    pages = [(key, url) for key, (kind, url) in targets(client).items() if kind == 'page']
+    if len(pages) != 1 or pages[0][1] != 'about:blank':
         raise ValueError(f'unexpected tabs around transcript: {pages}')
-    return pages[0]['targetId']
+    return pages[0][0]
 
 
 def check_request_headers(client: capture.Cdp, page: str, *, installed: bool) -> None:
@@ -235,10 +292,15 @@ def check_request_headers(client: capture.Cdp, page: str, *, installed: bool) ->
             fetch({json.dumps(url)}, {{credentials: 'omit'}})
                 .then(response => requestResult = String(response.ok), () => requestResult = 'error'); ''""")
         pause = client.wait_event('Fetch.requestPaused', session=page, timeout=8)
-        request = pause['request']
-        if request['url'] != url or request['method'] != 'GET' or pause['resourceType'] != 'XHR':
-            raise ValueError(f'unexpected request for {path}')
-        fields = {key.lower(): value for key, value in request['headers'].items()}
+        match pause:
+            case {'resourceType': 'XHR', 'request': {'url': actual, 'method': 'GET', 'headers': {**headers}}} if actual == url:
+                fields: dict[str, str] = {}
+                for key, value in headers.items():
+                    if not isinstance(key, str) or not isinstance(value, str) or key.lower() in fields:
+                        raise ValueError('malformed or duplicate request header')
+                    fields[key.lower()] = value
+            case _:
+                raise ValueError(f'unexpected request for {path}')
         if {'cookie', 'authorization'} & fields.keys():
             raise ValueError('expected a credential-free request')
         expected = (origin, origin + '/') if installed and path == '/youtubei/probe' else (None, VIDEO)
@@ -281,6 +343,8 @@ def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None, *, che
             if blank_tab(client) != original:
                 raise ValueError('closing the transcript replaced the original tab')
             page = client.send('Target.attachToTarget', {'targetId': original, 'flatten': True})['sessionId']
+            if not isinstance(page, str):
+                raise ValueError('missing session for the original tab')
             presented_png(desktop[1], screenshot_png(client, page))
             client.send('Target.detachFromTarget', {'sessionId': page})
 
