@@ -1310,6 +1310,17 @@ fallback and `Locale.cpp` checking legacy private-use variants.
 Keep the ticket open until the link, ISA and runtime checks pass and
 each browser role starts on Sentry.
 
+At `d38c365f`, the same architecture checks passed on 945 page
+objects and 597 members of the ICU4X archive. The static browser link
+exited 101 with 264 ICU4C names in 16 files, and no other link errors.
+The sorted list hashes to
+`95a210f8afb5a36a2fbe901093477e74634dcca23a27edd01b67f1214b586ba8`.
+Verify `SHA256` in `~/.local/share/manganese/arm64-browser-d38c365f`
+and compare `unresolved-browser` against `4544237f`. Five builder
+symbols, locale canonicalization and two locale keyword conversions
+disappeared. No new names appeared. This run predates the currency
+symbol change.
+
 ### ARM64 page geometry
 
 Use the [runtime preflight](#arm64-runtime-preflight) setup on
