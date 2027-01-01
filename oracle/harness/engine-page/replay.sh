@@ -317,6 +317,8 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Rust/src/css/style/random_bases.rs Libraries/LibWasm/Engine/src/runtime/memory.rs \
         Libraries/LibWeb/HTML/LocalNavigable.cpp Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp \
         Libraries/LibWeb/Rust/src/stage_thread.rs Libraries/LibWeb/Rust/src/layout/host_tables.rs \
+        Libraries/LibWeb/Rust/Cargo.toml Libraries/LibWeb/Rust/src/layout/bidi.rs \
+        Libraries/LibWeb/Rust/src/layout/text_transform.rs \
         Libraries/LibWeb/Rust/src/render_state.rs Libraries/LibWeb/Rust/src/render_state/document_host.rs \
         Libraries/LibWeb/Rust/src/css/style/engine_calls.rs "$projection/writer.rs" \
         Meta/Generators/libweb_bindings/intrinsics.py Libraries/LibWeb/Internals/Internals.idl \
@@ -356,6 +358,9 @@ if [ "$variant" = static ]; then
     cp "$patches/url-idna.rs" "$root/Libraries/LibURL/Rust/src/url/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/url-idna.patch"
     sha256sum "$patches/url-idna.patch" "$patches/url-idna.rs"
+    cp "$patches/bidi-provider.rs" "$root/Libraries/LibWeb/Rust/src/layout/"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/bidi.patch"
+    sha256sum "$patches/bidi.patch" "$patches/bidi-provider.rs"
     mkdir -p "$root/Libraries/LibJS/Rust/src/unicode"
     cp "$patches/normalization.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/normalization.patch"

@@ -80,7 +80,7 @@ while IFS= read -r object; do
     case "$object" in
         Tests/*|Libraries/LibTest/*) echo "test in page link: $object" >&2; exit 1 ;;
         */LibGfx.dir/ImageFormats/JPEGWriter.cpp.o) continue ;;
-        */LibUnicode.dir/IDNA.cpp.o) continue ;;
+        */LibUnicode.dir/IDNA.cpp.o|*/LibUnicode.dir/Bidi.cpp.o) continue ;;
         */LibCrypto.dir/Authentication/HMAC.cpp.o|*/LibCrypto.dir/Hash/Hash.cpp.o|*/LibCrypto.dir/OpenSSLRandom.cpp.o) continue ;;
         */LibWebCommon.dir/HTML/RendererSeed.cpp.o) continue ;;
         */LibRequests/*/Request.cpp.o) ;;
@@ -95,7 +95,7 @@ done <"$stage/cpp" >"$stage/page-objects"
 jaq -er --arg march "$march" --arg root "$PWD" --arg ports "$ports" --rawfile page "$stage/page-objects" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
-test "$units" -eq 946 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+test "$units" -eq 945 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
 awk 'FNR == NR { selected[$1] = 1; next }
     !($1 in selected) { print "missing page or CSS object", $1; lost++ }
     END { if (lost) exit 1 }' "$stage/units" "$stage/css-objects" "$stage/page-objects" >&2

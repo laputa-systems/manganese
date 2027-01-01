@@ -252,6 +252,13 @@ untransformed literal. Require identical rendered text, box dimensions
 and range width, and verify that the underlying text is unchanged.
 The separate `unicode` case remains the default input journey.
 
+Run `journey.py --case unicode-bidi` under the same limits to check
+range geometry in normal and plaintext paragraphs. Require positive,
+nonoverlapping rectangles for each visible character in the expected
+order. The nested override in Unicode 17's `BidiCharacterTest.txt`
+line 61 puts the five letters in the order `edcba`. The old browser
+put `bcd` in ascending order between the outer letters.
+
 After the combined build above, run in the Manganese checkout with
 `TMPDIR=$PWD/.work/tmp`. Use only these trusted local pages. [host.sh](host.sh)
 builds the static debug browser in a separate target directory with
@@ -856,7 +863,7 @@ during LibGC startup on a narrower virtual CPU. Both C libraries stopped
 with SIGILL before `--version` ran. The static overlay now applies
 Ladybird's x86-64-v2 target to the command database, including facade
 inputs. The Rust donor archives and the shell use that target too.
-[Select](objects.jaq) exactly 923 page and 23 collector test units
+[Select](objects.jaq) exactly 922 page and 23 collector test units
 from the pin. Require a compile command per retained unit and check the
 test count separately. Never fall back to native objects from test-web.
 Other archives and the host still require their own portability checks.
@@ -1158,7 +1165,8 @@ Verify the local records under
 The earlier selection still referenced OpenSSL and ICU4C. The
 [page link](archives.sh) now excludes the unused RendererSeed,
 HMAC, Hash and OpenSSLRandom objects. [LibURL host conversion](../engine-closure/README.md#liburl-host-conversion)
-also replaces the ICU4C IDNA object. Both targets select 923 page
+replaces the ICU4C IDNA object and [layout](../engine-closure/README.md#libweb-bidirectional-layout)
+replaces the bidi object. Both targets select 922 page
 and 23 collector C++ units. The port set
 omits OpenSSL and the archive list rejects libcrypto and libssl.
 [Both browser links](browser_linux.sh) also require an unstripped

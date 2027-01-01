@@ -1173,6 +1173,74 @@ decoded-prefix check made the comparison fail on row 312,
 ASCII input in non-strict mode. Adding a non-ASCII label forces the
 conversion path and rejects the invalid decoded label.
 
+### LibWeb bidirectional layout
+
+The [layout adapter](../engine-page/bidi-provider.rs) replaces the
+four calls through LibUnicode's ICU4C bidi wrapper. Ladybird still
+builds paragraphs, breaks lines, shapes text, owns the inline boxes
+and computes selection geometry. The private [overlay](../engine-page/bidi.patch)
+uses the same ICU4X 2.2 properties as the other layout queries and
+the browser's locked `unicode-bidi` 0.3.18 without its default data.
+The donor lock gains that crate and its ICU4X feature edge.
+No new browser service or external ABI is needed.
+
+The [AES dependency patch](../engine-page/aes-aead.patch) includes
+the surrounding `cfg-if` and `portable-atomic` context because the
+`poly1305` and `polyval` entries end with the same pair of dependencies.
+Adding the bidi crate shifted the old hunk onto `poly1305`, even at
+zero fuzz. The `zeroize` dependency belongs on `polyval`. Keep the
+browser build locked. The combined lockfile must match applying
+the bidi changes to the previous complete overlay in isolation.
+
+The resolver works in UTF-16 units. An isolated surrogate has direction
+class L in the donor. For direction resolution only, the adapter
+substitutes a single non-bracket L unit on encountering malformed
+UTF-16. The layout text stays unchanged. Keep the segment and whitespace
+tags for resets at each soft line break. Invert the provider's order
+to retain LibWeb's logical-to-visual indexing.
+
+On Threadripper set the absolute `LADYBIRD_ROOT` and `NODE_BUILD`
+paths used for the other comparisons. Run from Manganese with the
+donor's Rust toolchain on `PATH`.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+export UCD_ZIP="$NODE_BUILD/build/cache/icu4x/ucd-2066d1909b2ea93916ce092da1c0ee4808ea3ef8407c94b4f14f5b7eb263d28e.zip"
+agent-admit --memory-max 7G --wait 30m -- cpu-slot run --cpus 2 -- \
+    sh oracle/harness/engine-closure/bidi.sh
+```
+
+The [runner](bidi.sh) applies the same patch to the donor in an offline
+read-only overlay. It builds the LibWeb Rust unit tests using Ladybird's
+test-only dead-code setting from `Meta/CMake/rust_crate.cmake`.
+The incremental parser's callers are absent under `cfg(test)`.
+The [standalone comparison](bidi.rs) builds with `-Dwarnings` and links
+the original shared LibUnicode. It checks both fast queries for every
+scalar and compares the direction, reset tags, trailing offsets and
+display order on wrapped lines. LibWeb splits plaintext paragraphs
+before computing alignment. On a combined line, compare alignment
+against the first paragraph in isolation. In particular the strong
+text after `123\u2029` or `123\r\n` must stay in its own paragraph.
+
+Use Unicode 17's `BidiCharacterTest.txt` and `BidiTest.txt` for required
+levels and order. Ignore only levels marked `x` by the data. Require
+a permutation of all UTF-16 unit indices before projecting to those
+characters. ICU4C optimizes some unidirectional levels without changing
+visible order, so record its deviations separately. The first differing
+character order is visible in the [browser geometry check](../engine-page/README.md#browser-journey).
+
+On `1f8ec02e` all 1,251 LibWeb tests passed. On `495196aa`
+all 1,266 passed. Both passed 1,112,064 scalar probes, 55,296
+malformed UTF-16 comparisons, 2,085 wrapped fragments, all 91,707
+character rows and 770,241 modes across 490,846 class rows.
+The donor differed from Unicode's expected levels on 31 character
+rows and 105,785 class modes. Order differed on 30 character rows
+and zero class modes. In the fragment check 69 index maps differed
+only in control placement. The two visible orders always agreed.
+To check that the harness detects errors, invert the output map,
+assign U+FFFD to a lone surrogate or drop the whitespace reset flag
+in separate throwaway copies. Each must fail.
+
 ### LibJS normalization
 
 The node-build producer may materialize the whole normalized result

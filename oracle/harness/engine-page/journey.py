@@ -148,6 +148,7 @@ class Case(StrEnum):
     FRAGMENTS = 'fragments'
     WIDE = 'wide'
     UNICODE_MAPPING = 'unicode-mapping'
+    UNICODE_BIDI = 'unicode-bidi'
     RUNTIME = 'runtime'
 
 
@@ -2657,6 +2658,60 @@ def unicode_integration(client: capture.Cdp) -> None:
         if result != {'hosts': 26, 'mappings': 14}:
             raise ValueError(f'Unicode browser integration failed at {result}')
         print('checked', result)
+
+
+def unicode_bidi(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, requests, _, _), capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('expected a single menu navigation')
+        result = client.evaluate(page, r"""(() => {
+            const samples = [
+                ['abcd', [0, 1, 2, 3]],
+                ['a\u05d0\u05d1bc', [0, 2, 1, 3, 4]],
+                ['a\u0628\u062a \u0661\u0662', [0, 4, 5, 3, 2, 1]],
+                ['a\ud83b\ude00\u05d0b', [0, 3, 1, 4]],
+                ['\u05d0\ud800\u05d1', [0, 1, 2], [2, 1, 0]],
+                ['a\u05d0\u05d1 \u2066abc\u2069 \u05d2', [0, 10, 9, 5, 6, 7, 3, 2, 1]],
+                // Unicode 17 BidiCharacterTest.txt line 61, excluding the nonprinting controls.
+                ['\u202ea\u202ab\u202c\u2066c\u2069\u202ad\u202ce\u202c', [11, 9, 6, 3, 1]]
+            ];
+            let checked = 0;
+            for (const mode of ['normal', 'plaintext']) {
+                for (const [i, [text, normal, plaintext = normal]] of samples.entries()) {
+                    const element = document.createElement('div');
+                    element.style.cssText = 'white-space:pre;direction:ltr;font:24px monospace;unicode-bidi:' + mode;
+                    element.textContent = text;
+                    document.body.appendChild(element);
+                    if (getComputedStyle(element).unicodeBidi !== mode || element.textContent !== text)
+                        throw new Error('unexpected direction style or source mutation');
+                    const positions = [];
+                    for (let k = 0; k < text.length;) {
+                        const end = k + (text.codePointAt(k) > 0xffff ? 2 : 1);
+                        if (!/[\u202a-\u202e\u2066-\u2069]/.test(text[k])) {
+                            const range = document.createRange();
+                            range.setStart(element.firstChild, k);
+                            range.setEnd(element.firstChild, end);
+                            const {left, right} = range.getBoundingClientRect();
+                            if (!(right > left && Number.isFinite(right) && Number.isFinite(left)))
+                                throw new Error('missing text geometry');
+                            positions.push({k, left, right});
+                        }
+                        k = end;
+                    }
+                    element.remove();
+                    positions.sort((a, b) => a.left - b.left);
+                    const expected = mode === 'normal' ? normal : plaintext;
+                    if (positions.length !== expected.length || positions.some(({k, left}, j) =>
+                        k !== expected[j] || (j > 0 && positions[j - 1].right > left)))
+                        return {mode, sample: i, actual: positions.map(p => p.k), expected};
+                    ++checked;
+                }
+            }
+            return checked;
+        })()""", timeout=6)
+        if result != 14:
+            raise ValueError(f'Unicode bidi geometry failed at {result}')
+        print('checked 14 bidi layouts')
 
 
 def runtime(client: capture.Cdp) -> None:
@@ -8682,6 +8737,8 @@ def run(browser: Native, case: Case) -> None:
             shallow_tree(client)
         elif case is Case.UNICODE_MAPPING:
             unicode_integration(client)
+        elif case is Case.UNICODE_BIDI:
+            unicode_bidi(client)
         elif case is Case.RUNTIME:
             runtime(client)
         elif case is Case.MARGINS:

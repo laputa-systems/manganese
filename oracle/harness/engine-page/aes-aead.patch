@@ -17,12 +17,16 @@
 + "polyval",
   "sha1 0.11.0",
   "sha2 0.11.1",
-@@ -3173,4 +3176,5 @@
+@@ -3171,8 +3174,9 @@
+  "cfg-if",
+  "cpufeatures 0.2.17",
   "opaque-debug",
   "universal-hash",
 + "zeroize",
  ]
 
+ [[package]]
+ name = "portable-atomic"
 --- a/Libraries/LibCrypto/Rust/Cargo.toml
 +++ b/Libraries/LibCrypto/Rust/Cargo.toml
 @@ -10,4 +10,6 @@

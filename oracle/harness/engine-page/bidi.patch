@@ -1,0 +1,211 @@
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1612,10 +1612,11 @@
+ dependencies = [
+  "icu_collections",
+  "icu_locale_core",
+  "icu_properties_data",
+  "icu_provider",
++ "unicode-bidi",
+  "zerotrie",
+  "zerovec",
+ ]
+
+ [[package]]
+@@ -2548,10 +2549,11 @@
+  "chardetng",
+  "encoding_rs",
+  "foldhash 0.2.0",
+  "getrandom 0.4.2",
+  "hashbrown 0.17.1",
++ "icu_properties",
+  "indexmap",
+  "ladybird_build_support",
+  "ladybird_test_links",
+  "libaudio_rust",
+  "libcompositing_rust",
+@@ -2577,10 +2579,11 @@
+  "num-traits",
+  "rayon",
+  "rustc-demangle",
+  "serde_json",
+  "smallvec",
++ "unicode-bidi",
+ ]
+
+ [[package]]
+ name = "libweb_rust_ffi_headers"
+ version = "0.1.0"
+@@ -4268,10 +4271,16 @@
+ version = "2.10.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
+
+ [[package]]
++name = "unicode-bidi"
++version = "0.3.18"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
++
++[[package]]
+ name = "unicode-ident"
+ version = "1.0.24"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+--- a/Libraries/LibWeb/Rust/Cargo.toml
++++ b/Libraries/LibWeb/Rust/Cargo.toml
+@@ -21,6 +21,7 @@
+ foldhash = "0.2"
+ getrandom = "0.4"
+ hashbrown = "0.17.1"
++icu_properties = { version = "=2.2.0", features = ["unicode_bidi"] }
+ indexmap = "2"
+ libcompositing_rust = { path = "../../LibCompositing/Rust" }
+ libgc_api = { path = "../../LibGC/RustAPI" }
+@@ -43,6 +44,7 @@
+ rustc-demangle = "0.1"
+ serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+ smallvec = { version = "1.16.5", features = ["const_generics", "union"] }
++unicode-bidi = { version = "=0.3.18", default-features = false }
+
+ [build-dependencies]
+ cbindgen = { version = "0.29", default-features = false }
+--- a/Libraries/LibWeb/Rust/src/layout/bidi.rs
++++ b/Libraries/LibWeb/Rust/src/layout/bidi.rs
+@@ -7,23 +7,15 @@
+ use super::*;
+ use std::borrow::Cow;
+
+-#[repr(C)]
+ struct ResolvedParagraph {
+     base_level: u8,
+     has_strong_direction: bool,
+ }
+
+-unsafe extern "C" {
+-    fn unicode_bidi_find_paragraph_separator(text: *const u16, length: usize) -> usize;
+-    fn unicode_bidi_resolve_paragraph(
+-        text: *const u16,
+-        length: i32,
+-        base_level: u8,
+-        first_strong: bool,
+-        levels: *mut u8,
+-    ) -> ResolvedParagraph;
+-    fn unicode_bidi_reorder_line(paragraph_levels: *const u8, length: i32, base_level: u8, indices: *mut i32) -> i32;
+-}
++#[path = "bidi-provider.rs"]
++mod provider;
++use provider::{next_paragraph_separator, reorder_line, resolve_paragraph};
++pub(super) use provider::may_require_bidi_processing;
+
+ // The level encoding from LibUnicode/Bidi.h. Layout uses the tags to split shaping runs.
+ const RESETS_AT_LINE_END: u8 = 0x80;
+@@ -45,11 +37,6 @@
+     )
+ }
+
+-fn next_paragraph_separator(text: &[u16]) -> usize {
+-    // SAFETY: LibUnicode only reads the supplied slice during this call.
+-    unsafe { unicode_bidi_find_paragraph_separator(text.as_ptr(), text.len()) }
+-}
+-
+ pub(super) fn replaced_inline_is_strong(facts: NodeFacts<'_>, style: StyleValues<'_>) -> bool {
+     let display = style.display();
+     facts.is_replaced_box()
+@@ -139,24 +126,6 @@
+     }
+ }
+
+-fn resolve_paragraph(text: &[u16], base_level: u8, first_strong: bool) -> (ResolvedParagraph, Box<[u8]>) {
+-    let length = i32::try_from(text.len()).expect("bidi paragraph length fits in 32 bits");
+-    let mut levels = vec![0; text.len()].into_boxed_slice();
+-    // SAFETY: Both buffers contain length elements and the call only uses them synchronously.
+-    let resolved =
+-        unsafe { unicode_bidi_resolve_paragraph(text.as_ptr(), length, base_level, first_strong, levels.as_mut_ptr()) };
+-    (resolved, levels)
+-}
+-
+-fn reorder_line(paragraph_levels: &[u8], base_level: u8) -> (Vec<i32>, usize) {
+-    let mut indices = vec![0; paragraph_levels.len()];
+-    let length = i32::try_from(paragraph_levels.len()).expect("a bidi line fits in its paragraph");
+-    // SAFETY: Both buffers contain length elements and the call only uses them synchronously.
+-    let trailing_start =
+-        unsafe { unicode_bidi_reorder_line(paragraph_levels.as_ptr(), length, base_level, indices.as_mut_ptr()) };
+-    (indices, trailing_start as usize)
+-}
+-
+ pub struct BidiLine {
+     levels: Box<[u8]>,
+     visual_indices: Vec<i32>,
+@@ -699,33 +668,3 @@
+         self.text.clear();
+     }
+ }
+-
+-#[cfg(test)]
+-mod ffi_stubs {
+-    use super::ResolvedParagraph;
+-
+-    #[unsafe(no_mangle)]
+-    extern "C" fn unicode_bidi_find_paragraph_separator(text: *const u16, length: usize) -> usize {
+-        // SAFETY: The caller provides a UTF-16 slice for the duration of the call.
+-        let text = unsafe { std::slice::from_raw_parts(text, length) };
+-        text.iter()
+-            .position(|&unit| matches!(unit, 0x0a | 0x0d | 0x1c..=0x1e | 0x85 | 0x2029))
+-            .unwrap_or(length)
+-    }
+-
+-    #[unsafe(no_mangle)]
+-    extern "C" fn unicode_bidi_resolve_paragraph(
+-        _: *const u16,
+-        _: i32,
+-        _: u8,
+-        _: bool,
+-        _: *mut u8,
+-    ) -> ResolvedParagraph {
+-        unreachable!("Rust layout unit tests do not resolve bidi paragraphs")
+-    }
+-
+-    #[unsafe(no_mangle)]
+-    extern "C" fn unicode_bidi_reorder_line(_: *const u8, _: i32, _: u8, _: *mut i32) -> i32 {
+-        unreachable!("Rust layout unit tests do not reorder bidi paragraphs")
+-    }
+-}
+--- a/Libraries/LibWeb/Rust/src/layout/text_transform.rs
++++ b/Libraries/LibWeb/Rust/src/layout/text_transform.rs
+@@ -100,7 +100,6 @@
+         output: UnicodeTextMappingOutput,
+     );
+     fn unicode_apply_fullwidth_mapping(text: *const u16, length: usize, output: UnicodeTextMappingOutput);
+-    fn unicode_text_may_require_bidi_processing(text: *const u16, length: usize) -> bool;
+ }
+
+ // Stand-ins for the Unicode library's mappings, which a unit test links through a document's render state but never
+@@ -130,11 +129,6 @@
+     ) {
+         unreachable!("no unit test transforms text");
+     }
+-
+-    #[unsafe(no_mangle)]
+-    extern "C" fn unicode_text_may_require_bidi_processing(_text: *const u16, _length: usize) -> bool {
+-        unreachable!("no unit test transforms text");
+-    }
+ }
+
+ unsafe extern "C" fn allocate_text(context: *mut c_void, length: usize) -> *mut u16 {
+@@ -209,9 +203,7 @@
+             check_bidi |= unit >= 0x0590 && !(0x2010..=0x2027).contains(&unit);
+             has_soft_hyphen |= unit == super::text_chunker::SOFT_HYPHEN;
+         }
+-        // SAFETY: The Unicode lookup only reads this borrowed text during the call.
+-        let may_require_bidi_processing =
+-            check_bidi && unsafe { unicode_text_may_require_bidi_processing(text.as_ptr(), text.len()) };
++        let may_require_bidi_processing = check_bidi && super::bidi::may_require_bidi_processing(text);
+         Self {
+             may_require_bidi_processing,
+             has_soft_hyphen,
