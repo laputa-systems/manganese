@@ -2,6 +2,7 @@
 #include <LibUnicode/CharacterTypes.h>
 #include <unicode/uchar.h>
 #include <unicode/uniset.h>
+#include <unicode/uscript.h>
 #include <unicode/uset.h>
 
 #include <array>
@@ -11,6 +12,7 @@
 extern "C" u8 unicode_layout_general_category(u32);
 extern "C" u8 unicode_layout_line_break_class(u32);
 extern "C" u8 unicode_layout_autospace_class(u32);
+extern "C" u8 unicode_layout_cjk_script_class(u32);
 
 static constexpr std::array<uint32_t, 8> groups {
     U_GC_LC_MASK, U_GC_L_MASK, U_GC_M_MASK, U_GC_N_MASK,
@@ -23,11 +25,13 @@ static constexpr std::array<UProperty, 11> properties {
     UCHAR_GRAPHEME_EXTEND
 };
 static size_t checks = 0, failures = 0;
+static size_t script_yes = 0, script_no = 0, extension_yes = 0, extension_no = 0;
+static std::array<size_t, 3> cjk_counts {};
 static bool negative = false;
 
 static void check(u32 cp, char const* kind, unsigned id, unsigned actual, unsigned expected)
 {
-    if (negative && checks == 0)
+    if (negative && cp == 0 && id == USCRIPT_COMMON && std::strcmp(kind, "script-extension") == 0)
         expected ^= 1;
     ++checks;
     if (actual != expected) {
@@ -66,8 +70,81 @@ int main(int argc, char** argv)
     }
     auto assigned = Unicode::property_from_string("Assigned"sv);
     if (!assigned.has_value()) return 2;
+    // Compare every name the donor exposes, including additional aliases. If
+    // names overlap, the parser chooses the first matching script ID.
+    constexpr auto additional_name = static_cast<UPropertyNameChoice>(U_LONG_PROPERTY_NAME + 1);
+    auto name_at = [&](int id, int which) -> char const* {
+        auto script = static_cast<UScriptCode>(id);
+        if (which == 0) return uscript_getName(script);
+        if (which == 1) return uscript_getShortName(script);
+        return u_getPropertyValueName(UCHAR_SCRIPT, id, additional_name);
+    };
+    for (int id = 0; id < USCRIPT_CODE_LIMIT; ++id) {
+        for (int which = 0; which < 3; ++which) {
+            auto* name = name_at(id, which);
+            if (!name) continue;
+            int first = id;
+            for (int candidate = 0; candidate < id; ++candidate) {
+                for (int choice = 0; choice < 3; ++choice) {
+                    auto* other = name_at(candidate, choice);
+                    if (other && std::strcmp(name, other) == 0 && candidate < first)
+                        first = candidate;
+                }
+            }
+            auto parsed = Unicode::script_from_string(StringView { name, std::strlen(name) });
+            check(0, "script-alias", id, parsed.has_value() ? parsed->value() : 0xffffffffu, first);
+        }
+    }
+    check(0, "script-invalid-name", 0, Unicode::script_from_string("not_a_script"sv).has_value(), false);
+    for (auto const& example : { std::pair { "Latn"sv, USCRIPT_LATIN }, std::pair { "Qaai"sv, USCRIPT_INHERITED } }) {
+        auto parsed = Unicode::script_from_string(example.first);
+        check(0, "script-known-alias", example.second, parsed.has_value() ? parsed->value() : 0xffffffffu, example.second);
+    }
+    auto extension_example = [&](u32 cp, UScriptCode script, bool expected) {
+        check(cp, "extension-example", script, Unicode::code_point_has_script_extension(cp, Unicode::Script { static_cast<u32>(script) }), expected);
+    };
+    extension_example(0x30fc, USCRIPT_HIRAGANA, true);
+    extension_example(0x30fc, USCRIPT_KATAKANA, true);
+    extension_example(0x30fc, USCRIPT_LATIN, false);
+    extension_example(0x41, USCRIPT_LATIN, true);
+    extension_example(0x41, USCRIPT_HAN, false);
+    for (auto const& example : { std::pair { 0x4e00u, Unicode::CJKScriptClass::CJK },
+             std::pair { 0x30fcu, Unicode::CJKScriptClass::CJK },
+             std::pair { 0x20u, Unicode::CJKScriptClass::Neutral },
+             std::pair { 0x41u, Unicode::CJKScriptClass::Other },
+             std::pair { 0x110000u, Unicode::CJKScriptClass::Other } }) {
+        check(example.first, "cjk-example", 0, static_cast<u8>(Unicode::cjk_script_class(example.first)), static_cast<u8>(example.second));
+    }
     auto run = [&](u32 cp) {
         auto icp = static_cast<UChar32>(cp);
+        UErrorCode script_status = U_ZERO_ERROR;
+        auto script = uscript_getScript(icp, &script_status);
+        auto test_script = [&](u32 id) {
+            auto script_id = static_cast<UScriptCode>(id);
+            bool expected_script = U_SUCCESS(script_status) && script == script_id;
+            bool expected_extension = uscript_hasScript(icp, script_id);
+            bool actual_script = Unicode::code_point_has_script(cp, Unicode::Script { id });
+            bool actual_extension = Unicode::code_point_has_script_extension(cp, Unicode::Script { id });
+            check(cp, "script", id, actual_script, expected_script);
+            check(cp, "script-extension", id, actual_extension, expected_extension);
+            actual_script ? ++script_yes : ++script_no;
+            actual_extension ? ++extension_yes : ++extension_no;
+        };
+        for (u32 id = 0; id < USCRIPT_CODE_LIMIT; ++id) test_script(id);
+        for (u32 id : { 0xffffu, 0x10000u, 0x10019u, 0x7fffffffu, 0x80000000u, 0xffffffffu }) test_script(id);
+        auto expected_cjk = Unicode::CJKScriptClass::Other;
+        if (U_SUCCESS(script_status)) {
+            bool neutral = script == USCRIPT_COMMON || script == USCRIPT_INHERITED;
+            if (neutral) expected_cjk = Unicode::CJKScriptClass::Neutral;
+            for (auto cjk : { USCRIPT_HAN, USCRIPT_HIRAGANA, USCRIPT_KATAKANA, USCRIPT_BOPOMOFO, USCRIPT_HANGUL }) {
+                if (script == cjk || (neutral && uscript_hasScript(icp, cjk)))
+                    expected_cjk = Unicode::CJKScriptClass::CJK;
+            }
+        }
+        auto actual_cjk = Unicode::cjk_script_class(cp);
+        check(cp, "cjk", 0, static_cast<u8>(actual_cjk), static_cast<u8>(expected_cjk));
+        check(cp, "cjk-layout", 0, unicode_layout_cjk_script_class(cp), static_cast<u8>(expected_cjk));
+        ++cjk_counts[static_cast<u8>(actual_cjk)];
         auto category = static_cast<u8>(u_charType(icp));
         std::array<unsigned char, 16> record {};
         auto put = [&](size_t bit, bool value) { if (value) record[bit / 8] |= 1u << (bit % 8); };
@@ -122,6 +199,7 @@ int main(int argc, char** argv)
     for (u32 cp = 0; cp <= 0x10ffff; ++cp) run(cp);
     for (u32 cp : { 0x110000u, 0x1fffffu, 0x7fffffffu, 0x80000000u, 0xffffffffu }) run(cp);
     if (std::fclose(out)) return 2;
+    std::printf("script=%zu/%zu extensions=%zu/%zu cjk=%zu/%zu/%zu\n", script_yes, script_no, extension_yes, extension_no, cjk_counts[0], cjk_counts[1], cjk_counts[2]);
     std::printf("checks=%zu failures=%zu negative=%d\n", checks, failures, negative);
     return failures ? 1 : 0;
 }
