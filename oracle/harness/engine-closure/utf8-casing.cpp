@@ -144,6 +144,15 @@ int main(int argc, char** argv)
     icu::Locale::setDefault(icu::Locale::getRoot(), status);
     if (U_FAILURE(status))
         return 2;
+    // ICU 78.3 only tailors the raw ID after a language boundary.
+    auto source = String::from_utf8_without_validation("I"sv.bytes());
+    auto keyword = source.to_lowercase("tr@foo=bar"sv);
+    auto region = source.to_lowercase("tr_TR@foo=bar"sv);
+    if (keyword.is_error() || keyword.value().bytes_as_string_view() != "i"sv
+        || region.is_error() || region.value().bytes_as_string_view() != "\xc4\xb1"sv) {
+        std::fprintf(stderr, "raw ICU locale-ID casing differs\n");
+        return 1;
+    }
     // Include surrogate encodings: ICU's UTF-8 interface treats them as
     // malformed bytes rather than UTF-16 scalar values.
     for (unsigned cp = 0; cp <= 0x10ffff; ++cp)

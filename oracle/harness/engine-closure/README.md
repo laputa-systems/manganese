@@ -684,6 +684,8 @@ The [UTF-8 overlay](../engine-page/utf8-casing.patch) uses the same
 mapper directly on valid UTF-8 runs. The [adapter](../engine-page/utf8-casing.rs)
 preserves malformed bytes between runs and selects casing rules
 from raw ICU locale IDs. A null locale selects the process default.
+ICU 78.3 lowercases `I` to `i` with `tr@foo=bar` and to `ı` with
+`tr_TR@foo=bar`. The test requires both results.
 The [comparison](utf8-casing.cpp) refuses existing output paths,
 including dangling symlinks.
 
