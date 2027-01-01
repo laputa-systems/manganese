@@ -1099,6 +1099,47 @@ Both objects passed 60,971 checks. Their output records matched
 `25f2779b9953aa1d59bf6618120c85f7a383394b492a613e412c7df32790792d`.
 The deliberate boundary discrepancy failed exactly one check.
 
+### LibURL host conversion
+
+The [LibURL overlay](../engine-page/url-idna.patch) uses
+[UTS #46](https://www.unicode.org/reports/tr46/#Validity_Criteria)
+through the donor's locked `idna` 1.1.0 and ICU4X data. It adds no
+registry package. The [adapter](../engine-page/url-idna.rs) handles
+the two ToASCII option sets that LibURL uses. It rejects malformed
+UTF-16, preserves the donor's input limit and checks for an
+`xn--` prefix in decoded labels in the non-strict mode. LibURL retains
+its ASCII fast path, including the distinct validation behavior for
+non-strict ASCII domains. LibWebView uses other IDNA options and
+remains outside this overlay.
+
+Use a prepared dynamic Ladybird build, its offline Cargo cache and
+the Unicode 17 [IdnaTestV2 input](https://www.unicode.org/Public/17.0.0/idna/IdnaTestV2.txt).
+Set `IDNA_TEST` to its absolute path. Run from the Manganese root
+with `TMPDIR` in this checkout and the donor in `LADYBIRD_ROOT`.
+
+```sh
+agent-admit --memory-max 2300M -- cpu-slot run --cpus 2 -- \
+    sh oracle/harness/engine-closure/idna.sh
+```
+
+The [comparison](idna.rs) takes source strings from all 6,391 rows.
+The expected values come from the unmodified LibUnicode entry point
+linked to ICU 78.3. This checks donor agreement, including failures.
+It does not score conformance against Unicode's result columns.
+Repeat with a non-ASCII suffix and add 624 malformed, length and
+other controls. Each mode checks 13,406 names, every Unicode scalar
+alone and each scalar in a multi-label name. Require equality of
+the whole output or rejection and count the successful conversions.
+
+At `1f8ec02e` and `495196aa`, all 4,475,068 comparisons per revision
+matched. The 13,406-name sets gave 2,076 non-strict and 1,192 strict
+successes. The nine LibURL tests passed with and without
+`debug-validation-errors`. In a separate negative run, disabling the
+decoded-prefix check made the comparison fail on row 312,
+`xn--xn--a--gua.pt`. The unmodified URL parser still accepts this
+ASCII input in non-strict mode. Adding a non-ASCII label forces the
+conversion path and rejects the invalid decoded label.
+
 ### LibJS normalization
 
 The node-build producer may materialize the whole normalized result
