@@ -1506,7 +1506,7 @@ and cannot qualify the full persona.
 
 [CharacterTypes.cpp](../engine-page/unicode-properties.patch) uses
 [the ICU4X data already selected for LibJS](../engine-page/unicode-properties.rs)
-for general category, twelve binary properties, script membership,
+for general category, binary property membership, script membership,
 script extensions, CJK classification, bidi and paired brackets, line and
 grapheme breaks, joining type, vertical orientation, East Asian width
 and Unicode-mode simple case folding in regular expressions.
@@ -1521,8 +1521,17 @@ merged code point ranges or scalar values. The private callback
 shares the ICU4X 2.2 `icu_collections` inversion list already used
 by `icu_casemap`. Its direct dependency adds no registry package.
 The signed input conversion retains ICU's endpoint clamping.
-Property names, other binary properties, emoji string sets and
-locale services still use ICU4C.
+Set `NODE_BUILD` to the [producer checkout](#icu4x-and-ladybird-text-mapping).
+[The generator](../engine-page/unicode-names.sh) reads the cached
+[Unicode 17 export](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/sources.lock.json)
+from ICU 78.3 (Unicode-3.0). Only exact property and value names, emoji
+singleton ranges and ordered emoji sequences enter the generated header.
+No data is fetched at runtime. The donor resolves names and validates
+ECMAScript property kinds as before. The Rust lookup now accepts the
+donor's full 32-bit property ID. IDs 65 and 71 share the basic emoji
+scalar set. The five sequence-only properties match no individual
+code point. ICU headers still define the constants, and locale services
+still link to ICU4C.
 
 The [comparison](unicode-properties.cpp) links the original and
 replacement objects separately. Use a fresh directory for each run.
@@ -1549,6 +1558,8 @@ mkdir -p "$d/Libraries/LibUnicode"
 cp "$donor/Libraries/LibUnicode/CharacterTypes.cpp" "$d/Libraries/LibUnicode/"
 GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
     --include=Libraries/LibUnicode/CharacterTypes.cpp "$p/unicode-properties.patch"
+sh "$p/unicode-names.sh" "$NODE_BUILD" >"$d/Libraries/LibUnicode/unicode-names.h"
+printf '%s  %s\n' a4d48d1cbab5a8f366579c95c9497a448cda1bb40fd7a5c8ce8024b108330594 "$d/Libraries/LibUnicode/unicode-names.h" | sha256sum -c -
 cat > "$d/Cargo.toml" <<'TOML'
 [workspace]
 [package]
@@ -1658,6 +1669,23 @@ rg -q 'manganese_unicode_case_ranges$' "$d/replacement.undefined"
 rg -q 'manganese_unicode_has_case_variant$' "$d/replacement.undefined"
 rg -q 'UnicodeSet::closeOver' "$d/original.undefined"
 if rg 'UnicodeSet::(applyIntPropertyValue|closeOver|contains)' "$d/replacement.undefined"; then exit 1; fi
+compile "$root/oracle/harness/engine-closure/regex-properties.cpp" "$d/regex-properties.o"
+for name in original replacement; do
+ set -- "$d/$name.o"
+ if test "$name" = replacement; then set -- "$@" "$d/target/release/libproperties_test.a"; fi
+ clang++ "$d/regex-properties.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+    -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/regex-$name"
+ "$d/regex-$name" > "$d/regex-$name.log"
+ rg -x 'properties=76 singles=2386 sequences=5520 checks=84681273 failures=0 negative=0' "$d/regex-$name.log"
+done
+status=0
+"$d/regex-replacement" --negative > "$d/regex-negative.log" || status=$?
+test "$status" = 1
+rg -x 'properties=76 singles=2386 sequences=5520 checks=84681273 failures=1 negative=1' "$d/regex-negative.log"
+for sym in u_getBinaryPropertySet u_hasBinaryProperty u_getPropertyName u_getPropertyValueName uscript_getName uscript_getShortName; do
+ rg -q " U ${sym}_78$" "$d/original.undefined"
+done
+if rg 'icu_78::| U [[:alnum:]_]+_78$' "$d/replacement.undefined"; then exit 1; fi
 PROOF
 ```
 
@@ -1680,6 +1708,16 @@ expected result for the Kelvin sign. Each executable must pass
 3,621,218 checks, including 1,121,594 intervals, and the altered run
 must fail exactly once. These counts and the two record hashes matched
 on both `1f8ec02e` and `495196aa` with the matching donor libraries.
+
+[The regex comparison](regex-properties.cpp) checks all 76 binary
+properties at every code point and seven out-of-range values, all
+category and binary aliases, invalid names, and all 2,386 singletons
+and 5,520 multi-code-point sequences in donor order across the seven
+string properties. Each run must pass 84,681,273 checks. Inverting the
+expected Alphabetic result for U+0041 must fail exactly once. The
+replacement `CharacterTypes.cpp` object must import no ICU4C symbols.
+Both revisions passed. Missing or changed export data stopped generation
+before any header bytes were emitted.
 
 ### LibUnicode list formatting
 

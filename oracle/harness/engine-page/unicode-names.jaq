@@ -1,0 +1,43 @@
+# Unicode data from the node-build icuexport archive. The donor uses exact
+# spellings, up to three names, and the first matching index.
+def literal: if . == null then "{}" else @json + "sv" end;
+def names: "    { \(.long|literal), \(.short|literal), \(.aliases[0]|literal) },";
+def checked($field; $count):
+    sort_by(.[$field]) |
+    if map(.[$field]) == [range(0; $count)] then . else error("invalid Unicode property IDs") end;
+
+([.[] | select(.id != null)] | checked("id"; 76)) as $binary |
+([.[].gc[]?] | checked("discr"; 30)) as $categories |
+([.[].sc[]?] | checked("discr"; 213)) as $scripts |
+([.[].gcm[]?] | map({key: .short, value: .}) | from_entries) as $masks |
+
+"// Copyright (C) 2021 and later: Unicode, Inc. and others. SPDX-License-Identifier: Unicode-3.0",
+"static constexpr Array<PropertyName<GeneralCategory>, GENERAL_CATEGORY_LIMIT.value()> general_category_names {{",
+($categories[] | names),
+"    {},",
+($masks["LC", "L", "M", "N", "P", "S", "Z", "C"] | names),
+"}};",
+"static constexpr Array<PropertyName<Script>, USCRIPT_CODE_LIMIT> script_names {{",
+($scripts[] | names),
+"}};",
+"static constexpr Array<PropertyName<Property>, PROPERTY_LIMIT.value()> property_names {{",
+($binary[] | names),
+"    {},",
+("Any", "ASCII", "Assigned" | {long: .} | names),
+"}};",
+
+# Only Basic_Emoji and RGI_Emoji contain single code points.
+if ($binary[65].ranges != $binary[71].ranges) or any($binary[66:71][]; (.ranges | length) > 0)
+then error("unexpected emoji scalar ranges") else empty end,
+"static constexpr struct { u32 first; u32 last; } emoji_ranges[] {",
+($binary[65].ranges[] | "    { \(.[0]), \(.[1]) },"),
+"};",
+"static constexpr StringView emoji_sequences(Property property)",
+"{",
+"    switch (property.value()) {",
+($binary[65:72][] |
+    "    case \(.id):",
+    "        return \"\(.strings | join("\\000"))\"sv;"),
+"    default: return {};",
+"    }",
+"}"

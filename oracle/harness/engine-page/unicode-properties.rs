@@ -1,11 +1,7 @@
 use icu_casemap::{CaseMapper, ClosureSink};
 use icu_collections::codepointinvlist::CodePointInversionListBuilder;
 use icu_properties::{CodePointMapData, CodePointSetData};
-use icu_properties::props::{
-    CaseSensitive, DefaultIgnorableCodePoint, Emoji, EmojiModifierBase, EmojiPresentation,
-    ExtendedPictographic, GeneralCategory, GraphemeExtend, IdContinue, IdStart,
-    RegionalIndicator, Script, VariationSelector, WhiteSpace,
-};
+use icu_properties::props::{CaseSensitive, GeneralCategory, Script};
 use icu_properties::script::ScriptWithExtensions;
 use std::ffi::c_void;
 
@@ -46,23 +42,92 @@ pub(crate) extern "C" fn manganese_unicode_has_script(code_point: u32, script: u
     ScriptWithExtensions::new().has_script32(code_point, Script::from_icu4c_value(script))
 }
 
-// Selectors are private to CharacterTypes.cpp, not ICU UProperty values.
+// CharacterTypes and the regex engine use the UProperty IDs from the same
+// Unicode export as the names. Sequence-only emoji properties have no scalars.
 // SAFETY: This uniquely named symbol is paired with the C++ declaration.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn manganese_unicode_binary_property(code_point: u32, property: u8) -> bool {
+pub(crate) extern "C" fn manganese_unicode_binary_property(code_point: u32, property: u32) -> bool {
+    use icu_properties::{props, EmojiSetData};
+    if code_point > 0x10ffff {
+        // UChar32 is signed. ICU treats out-of-range inputs as normalization
+        // inert and segment starters, and negative inputs as changed by casing.
+        return match property {
+            37..=41 => true,
+            51..=53 | 55 => (code_point as i32) < 0,
+            _ => false,
+        };
+    }
     match property {
-        0 => CodePointSetData::new::<IdStart>().contains32(code_point),
-        1 => CodePointSetData::new::<IdContinue>().contains32(code_point),
-        2 => CodePointSetData::new::<Emoji>().contains32(code_point),
-        3 => CodePointSetData::new::<EmojiPresentation>().contains32(code_point),
-        4 => CodePointSetData::new::<EmojiModifierBase>().contains32(code_point),
-        5 => CodePointSetData::new::<ExtendedPictographic>().contains32(code_point),
-        6 => CodePointSetData::new::<RegionalIndicator>().contains32(code_point),
-        7 => CodePointSetData::new::<VariationSelector>().contains32(code_point),
-        8 => CodePointSetData::new::<DefaultIgnorableCodePoint>().contains32(code_point),
-        9 => CodePointSetData::new::<WhiteSpace>().contains32(code_point),
-        10 => CodePointSetData::new::<GraphemeExtend>().contains32(code_point),
-        11 => CodePointSetData::new::<CaseSensitive>().contains32(code_point),
+        0 => CodePointSetData::new::<props::Alphabetic>().contains32(code_point),
+        1 => CodePointSetData::new::<props::AsciiHexDigit>().contains32(code_point),
+        2 => CodePointSetData::new::<props::BidiControl>().contains32(code_point),
+        3 => CodePointSetData::new::<props::BidiMirrored>().contains32(code_point),
+        4 => CodePointSetData::new::<props::Dash>().contains32(code_point),
+        5 => CodePointSetData::new::<props::DefaultIgnorableCodePoint>().contains32(code_point),
+        6 => CodePointSetData::new::<props::Deprecated>().contains32(code_point),
+        7 => CodePointSetData::new::<props::Diacritic>().contains32(code_point),
+        8 => CodePointSetData::new::<props::Extender>().contains32(code_point),
+        9 => CodePointSetData::new::<props::FullCompositionExclusion>().contains32(code_point),
+        10 => CodePointSetData::new::<props::GraphemeBase>().contains32(code_point),
+        11 => CodePointSetData::new::<props::GraphemeExtend>().contains32(code_point),
+        12 => CodePointSetData::new::<props::GraphemeLink>().contains32(code_point),
+        13 => CodePointSetData::new::<props::HexDigit>().contains32(code_point),
+        14 => CodePointSetData::new::<props::Hyphen>().contains32(code_point),
+        15 => CodePointSetData::new::<props::IdContinue>().contains32(code_point),
+        16 => CodePointSetData::new::<props::IdStart>().contains32(code_point),
+        17 => CodePointSetData::new::<props::Ideographic>().contains32(code_point),
+        18 => CodePointSetData::new::<props::IdsBinaryOperator>().contains32(code_point),
+        19 => CodePointSetData::new::<props::IdsTrinaryOperator>().contains32(code_point),
+        20 => CodePointSetData::new::<props::JoinControl>().contains32(code_point),
+        21 => CodePointSetData::new::<props::LogicalOrderException>().contains32(code_point),
+        22 => CodePointSetData::new::<props::Lowercase>().contains32(code_point),
+        23 => CodePointSetData::new::<props::Math>().contains32(code_point),
+        24 => CodePointSetData::new::<props::NoncharacterCodePoint>().contains32(code_point),
+        25 => CodePointSetData::new::<props::QuotationMark>().contains32(code_point),
+        26 => CodePointSetData::new::<props::Radical>().contains32(code_point),
+        27 => CodePointSetData::new::<props::SoftDotted>().contains32(code_point),
+        28 => CodePointSetData::new::<props::TerminalPunctuation>().contains32(code_point),
+        29 => CodePointSetData::new::<props::UnifiedIdeograph>().contains32(code_point),
+        30 => CodePointSetData::new::<props::Uppercase>().contains32(code_point),
+        31 => CodePointSetData::new::<props::WhiteSpace>().contains32(code_point),
+        32 => CodePointSetData::new::<props::XidContinue>().contains32(code_point),
+        33 => CodePointSetData::new::<props::XidStart>().contains32(code_point),
+        34 => CodePointSetData::new::<props::CaseSensitive>().contains32(code_point),
+        35 => CodePointSetData::new::<props::SentenceTerminal>().contains32(code_point),
+        36 => CodePointSetData::new::<props::VariationSelector>().contains32(code_point),
+        37 => CodePointSetData::new::<props::NfdInert>().contains32(code_point),
+        38 => CodePointSetData::new::<props::NfkdInert>().contains32(code_point),
+        39 => CodePointSetData::new::<props::NfcInert>().contains32(code_point),
+        40 => CodePointSetData::new::<props::NfkcInert>().contains32(code_point),
+        41 => CodePointSetData::new::<props::SegmentStarter>().contains32(code_point),
+        42 => CodePointSetData::new::<props::PatternSyntax>().contains32(code_point),
+        43 => CodePointSetData::new::<props::PatternWhiteSpace>().contains32(code_point),
+        44 => CodePointSetData::new::<props::Alnum>().contains32(code_point),
+        45 => CodePointSetData::new::<props::Blank>().contains32(code_point),
+        46 => CodePointSetData::new::<props::Graph>().contains32(code_point),
+        47 => CodePointSetData::new::<props::Print>().contains32(code_point),
+        48 => CodePointSetData::new::<props::Xdigit>().contains32(code_point),
+        49 => CodePointSetData::new::<props::Cased>().contains32(code_point),
+        50 => CodePointSetData::new::<props::CaseIgnorable>().contains32(code_point),
+        51 => CodePointSetData::new::<props::ChangesWhenLowercased>().contains32(code_point),
+        52 => CodePointSetData::new::<props::ChangesWhenUppercased>().contains32(code_point),
+        53 => CodePointSetData::new::<props::ChangesWhenTitlecased>().contains32(code_point),
+        54 => CodePointSetData::new::<props::ChangesWhenCasefolded>().contains32(code_point),
+        55 => CodePointSetData::new::<props::ChangesWhenCasemapped>().contains32(code_point),
+        56 => CodePointSetData::new::<props::ChangesWhenNfkcCasefolded>().contains32(code_point),
+        57 => CodePointSetData::new::<props::Emoji>().contains32(code_point),
+        58 => CodePointSetData::new::<props::EmojiPresentation>().contains32(code_point),
+        59 => CodePointSetData::new::<props::EmojiModifier>().contains32(code_point),
+        60 => CodePointSetData::new::<props::EmojiModifierBase>().contains32(code_point),
+        61 => CodePointSetData::new::<props::EmojiComponent>().contains32(code_point),
+        62 => CodePointSetData::new::<props::RegionalIndicator>().contains32(code_point),
+        63 => CodePointSetData::new::<props::PrependedConcatenationMark>().contains32(code_point),
+        64 => CodePointSetData::new::<props::ExtendedPictographic>().contains32(code_point),
+        65 | 71 => EmojiSetData::new::<props::BasicEmoji>().contains32(code_point),
+        72 => CodePointSetData::new::<props::IdsUnaryOperator>().contains32(code_point),
+        73 => CodePointSetData::new::<props::IdCompatMathStart>().contains32(code_point),
+        74 => CodePointSetData::new::<props::IdCompatMathContinue>().contains32(code_point),
+        75 => CodePointSetData::new::<props::ModifierCombiningMark>().contains32(code_point),
         _ => false,
     }
 }

@@ -14,7 +14,7 @@ See ../engine-js/LICENSE.ladybird.
      // SAFETY: The context is the output buffer the caller passed, which outlives the call.
 --- a/Libraries/LibUnicode/CharacterTypes.cpp
 +++ b/Libraries/LibUnicode/CharacterTypes.cpp
-@@ -6,10 +6,7 @@
+@@ -6,20 +6,33 @@
 
  #include <AK/Array.h>
  #include <AK/CharacterTypes.h>
@@ -25,10 +25,15 @@ See ../engine-js/LICENSE.ladybird.
  #include <AK/String.h>
  #include <AK/Traits.h>
  #include <AK/UnicodeUtils.h>
-@@ -21,6 +18,24 @@
- #include <unicode/uscript.h>
- #include <unicode/uset.h>
++#include <AK/Utf16View.h>
+ #include <LibUnicode/CharacterTypes.h>
+-#include <LibUnicode/ICU.h>
 
+ #include <unicode/uchar.h>
+-#include <unicode/uniset.h>
+ #include <unicode/uscript.h>
+-#include <unicode/uset.h>
++
 +enum class ManganeseLayoutProperty : u8 {
 +    BidiClass = 0,
 +    LineBreak = 1,
@@ -42,19 +47,36 @@ See ../engine-js/LICENSE.ladybird.
 +extern "C" u32 manganese_unicode_script(u32);
 +extern "C" bool manganese_unicode_has_script(u32, u32);
 +extern "C" u8 manganese_unicode_general_category(u32);
-+extern "C" bool manganese_unicode_binary_property(u32, u8);
++extern "C" bool manganese_unicode_binary_property(u32, u32);
 +extern "C" u32 manganese_unicode_simple_fold(u32);
 +extern "C" bool manganese_unicode_has_case_variant(u32, void*, bool (*)(void*, u32));
 +extern "C" void manganese_unicode_case_ranges(u32, u32, void*, void (*)(void*, u32, u32));
-+
+
  namespace Unicode {
 
+@@ -30,10 +43,6 @@
+     Optional<StringView> additional_name;
+ };
+
+-// From uchar.h:
+-// Unicode allows for additional names, beyond the long and short name, which would be indicated by U_LONG_PROPERTY_NAME + i
+-static constexpr auto ADDITIONAL_NAME = static_cast<UPropertyNameChoice>(U_LONG_PROPERTY_NAME + 1);
+-
+ }
+
  template<typename PropertyType>
-@@ -56,28 +71,11 @@
+@@ -56,59 +65,22 @@
  static constexpr GeneralCategory GENERAL_CATEGORY_OTHER = U_CHAR_CATEGORY_COUNT + 8;
  static constexpr GeneralCategory GENERAL_CATEGORY_LIMIT = U_CHAR_CATEGORY_COUNT + 9;
 
 -static auto& category_sets_with_case_closure()
++static constexpr Property PROPERTY_ANY = UCHAR_BINARY_LIMIT + 1;
++static constexpr Property PROPERTY_ASCII = UCHAR_BINARY_LIMIT + 2;
++static constexpr Property PROPERTY_ASSIGNED = UCHAR_BINARY_LIMIT + 3;
++static constexpr Property PROPERTY_LIMIT = UCHAR_BINARY_LIMIT + 4;
++
++#include "unicode-names.h"
++
 +static bool has_case_variant(u32 code_point, auto matches)
  {
 -    using Sets = HashMap<GeneralCategory, NonnullOwnPtr<icu::UnicodeSet>>;
@@ -83,7 +105,38 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  Optional<GeneralCategory> general_category_from_string(StringView general_category)
-@@ -138,25 +136,17 @@
+ {
+-    static auto general_category_names = []() {
+-        Array<PropertyName<GeneralCategory>, GENERAL_CATEGORY_LIMIT.value()> names;
+-
+-        auto set_names = [&](auto property, auto index, auto general_category) {
+-            if (char const* name = u_getPropertyValueName(property, general_category, U_LONG_PROPERTY_NAME))
+-                names[index.value()].long_name = StringView { name, strlen(name) };
+-            if (char const* name = u_getPropertyValueName(property, general_category, U_SHORT_PROPERTY_NAME))
+-                names[index.value()].short_name = StringView { name, strlen(name) };
+-            if (char const* name = u_getPropertyValueName(property, general_category, ADDITIONAL_NAME))
+-                names[index.value()].additional_name = StringView { name, strlen(name) };
+-        };
+-
+-        for (GeneralCategory general_category = 0; general_category < U_CHAR_CATEGORY_COUNT; ++general_category)
+-            set_names(UCHAR_GENERAL_CATEGORY, general_category, static_cast<UCharCategory>(general_category.value()));
+-
+-        set_names(UCHAR_GENERAL_CATEGORY_MASK, GENERAL_CATEGORY_CASED_LETTER, U_GC_LC_MASK);
+-        set_names(UCHAR_GENERAL_CATEGORY_MASK, GENERAL_CATEGORY_LETTER, U_GC_L_MASK);
+-        set_names(UCHAR_GENERAL_CATEGORY_MASK, GENERAL_CATEGORY_MARK, U_GC_M_MASK);
+-        set_names(UCHAR_GENERAL_CATEGORY_MASK, GENERAL_CATEGORY_NUMBER, U_GC_N_MASK);
+-        set_names(UCHAR_GENERAL_CATEGORY_MASK, GENERAL_CATEGORY_PUNCTUATION, U_GC_P_MASK);
+-        set_names(UCHAR_GENERAL_CATEGORY_MASK, GENERAL_CATEGORY_SYMBOL, U_GC_S_MASK);
+-        set_names(UCHAR_GENERAL_CATEGORY_MASK, GENERAL_CATEGORY_SEPARATOR, U_GC_Z_MASK);
+-        set_names(UCHAR_GENERAL_CATEGORY_MASK, GENERAL_CATEGORY_OTHER, U_GC_C_MASK);
+-
+-        return names;
+-    }();
+-
+     if (auto index = find_index(general_category_names.begin(), general_category_names.end(), general_category); index != general_category_names.size())
+         return static_cast<GeneralCategory>(index);
+     return {};
+@@ -138,25 +110,17 @@
 
  bool code_point_has_general_category(u32 code_point, GeneralCategory general_category, CaseSensitivity case_sensitivity)
  {
@@ -112,7 +165,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  bool code_point_has_mark_general_category(u32 code_point)
-@@ -188,7 +178,7 @@
+@@ -188,7 +152,7 @@
  {
      // Such as a variation selector, a combining mark, an emoji modifier, a tag, or the zero-width joiner of an emoji
      // sequence.
@@ -121,34 +174,58 @@ See ../engine-js/LICENSE.ladybird.
      case U_GCB_EXTEND:
      case U_GCB_ZWJ:
      case U_GCB_SPACING_MARK:
-@@ -240,25 +230,36 @@
+@@ -198,34 +162,8 @@
+     }
+ }
+
+-static constexpr Property PROPERTY_ANY = UCHAR_BINARY_LIMIT + 1;
+-static constexpr Property PROPERTY_ASCII = UCHAR_BINARY_LIMIT + 2;
+-static constexpr Property PROPERTY_ASSIGNED = UCHAR_BINARY_LIMIT + 3;
+-static constexpr Property PROPERTY_LIMIT = UCHAR_BINARY_LIMIT + 4;
+-
+ Optional<Property> property_from_string(StringView property)
+ {
+-    static auto property_names = []() {
+-        Array<PropertyName<Property>, PROPERTY_LIMIT.value()> names;
+-
+-        for (Property property = 0; property < UCHAR_BINARY_LIMIT; ++property) {
+-            auto icu_property = static_cast<UProperty>(property.value());
+-
+-            if (char const* name = u_getPropertyName(icu_property, U_LONG_PROPERTY_NAME))
+-                names[property.value()].long_name = StringView { name, strlen(name) };
+-            if (char const* name = u_getPropertyName(icu_property, U_SHORT_PROPERTY_NAME))
+-                names[property.value()].short_name = StringView { name, strlen(name) };
+-            if (char const* name = u_getPropertyName(icu_property, ADDITIONAL_NAME))
+-                names[property.value()].additional_name = StringView { name, strlen(name) };
+-        }
+-
+-        names[PROPERTY_ANY.value()] = { "Any"sv, {}, {} };
+-        names[PROPERTY_ASCII.value()] = { "ASCII"sv, {}, {} };
+-        names[PROPERTY_ASSIGNED.value()] = { "Assigned"sv, {}, {} };
+-
+-        return names;
+-    }();
+-
+     if (auto index = find_index(property_names.begin(), property_names.end(), property); index != property_names.size())
+         return static_cast<Property>(index);
+     return {};
+@@ -233,32 +171,22 @@
+
+ bool code_point_has_property(u32 code_point, Property property, CaseSensitivity case_sensitivity)
+ {
+-    auto icu_code_point = static_cast<UChar32>(code_point);
+-
+     if (property == PROPERTY_ANY)
+         return is_unicode(code_point);
      if (property == PROPERTY_ASCII)
          return is_ascii(code_point);
      if (property == PROPERTY_ASSIGNED)
 -        return u_isdefined(icu_code_point) != 0;
 +        return manganese_unicode_general_category(code_point) != U_UNASSIGNED;
 
-     auto icu_property = static_cast<UProperty>(property.value());
+-    auto icu_property = static_cast<UProperty>(property.value());
 -    if (u_hasBinaryProperty(icu_code_point, icu_property))
-+    // Only properties with a direct, tested ICU4X equivalent are selected here.
-+    auto has_property = [&] {
-+        switch (icu_property) {
-+        case UCHAR_ID_START: return manganese_unicode_binary_property(code_point, 0);
-+        case UCHAR_ID_CONTINUE: return manganese_unicode_binary_property(code_point, 1);
-+        case UCHAR_EMOJI: return manganese_unicode_binary_property(code_point, 2);
-+        case UCHAR_EMOJI_PRESENTATION: return manganese_unicode_binary_property(code_point, 3);
-+        case UCHAR_EMOJI_MODIFIER_BASE: return manganese_unicode_binary_property(code_point, 4);
-+        case UCHAR_EXTENDED_PICTOGRAPHIC: return manganese_unicode_binary_property(code_point, 5);
-+        case UCHAR_REGIONAL_INDICATOR: return manganese_unicode_binary_property(code_point, 6);
-+        case UCHAR_VARIATION_SELECTOR: return manganese_unicode_binary_property(code_point, 7);
-+        case UCHAR_DEFAULT_IGNORABLE_CODE_POINT: return manganese_unicode_binary_property(code_point, 8);
-+        case UCHAR_WHITE_SPACE: return manganese_unicode_binary_property(code_point, 9);
-+        case UCHAR_GRAPHEME_EXTEND: return manganese_unicode_binary_property(code_point, 10);
-+        case UCHAR_CASE_SENSITIVE: return manganese_unicode_binary_property(code_point, 11);
-+        default: return static_cast<bool>(u_hasBinaryProperty(icu_code_point, icu_property));
-+        }
-+    };
-+    if (has_property())
++    if (manganese_unicode_binary_property(code_point, property.value()))
          return true;
 
      if (case_sensitivity == CaseSensitivity::CaseSensitive)
@@ -169,22 +246,81 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  bool code_point_has_emoji_property(u32 code_point)
-@@ -298,12 +299,12 @@
+@@ -298,12 +226,12 @@
 
  bool code_point_has_identifier_start_property(u32 code_point)
  {
 -    return u_isIDStart(static_cast<UChar32>(code_point));
-+    return manganese_unicode_binary_property(code_point, 0);
++    return manganese_unicode_binary_property(code_point, UCHAR_ID_START);
  }
 
  bool code_point_has_identifier_continue_property(u32 code_point)
  {
 -    return u_isIDPart(static_cast<UChar32>(code_point));
-+    return manganese_unicode_binary_property(code_point, 1);
++    return manganese_unicode_binary_property(code_point, UCHAR_ID_CONTINUE);
  }
 
  bool code_point_has_white_space_property(u32 code_point)
-@@ -450,22 +451,12 @@
+@@ -398,51 +326,21 @@
+     if (!is_ecma262_string_property(property))
+         return result;
+
+-    UErrorCode status = U_ZERO_ERROR;
+-    auto const* icu_set = u_getBinaryPropertySet(static_cast<UProperty>(property.value()), &status);
+-    if (!icu_success(status) || !icu_set)
+-        return result;
+-
+-    auto const* unicode_set = icu::UnicodeSet::fromUSet(icu_set);
+-    if (!unicode_set)
+-        return result;
+-
+-    auto range_count = unicode_set->getRangeCount();
+-    for (int32_t i = 0; i < range_count; ++i) {
+-        auto start = unicode_set->getRangeStart(i);
+-        auto end = unicode_set->getRangeEnd(i);
+-
+-        for (auto code_point = start; code_point <= end; ++code_point) {
+-            result.append(String::from_code_point(code_point));
++    if (property == UCHAR_BASIC_EMOJI || property == UCHAR_RGI_EMOJI) {
++        for (auto [first, last] : emoji_ranges) {
++            for (auto cp = first; cp <= last; ++cp)
++                result.append(String::from_code_point(cp));
+         }
+     }
+
+-    for (auto const& str : unicode_set->strings()) {
+-        result.append(icu_string_to_string(str));
+-    }
+-
++    emoji_sequences(property).for_each_split_view('\0', SplitBehavior::Nothing, [&](StringView sequence) {
++        result.append(String::from_utf8_without_validation(sequence.bytes()));
++    });
+     return result;
+ }
+
+ Optional<Script> script_from_string(StringView script)
+ {
+-    static auto script_names = []() {
+-        Array<PropertyName<Script>, static_cast<size_t>(USCRIPT_CODE_LIMIT)> names;
+-
+-        for (Script script = 0; script < USCRIPT_CODE_LIMIT; ++script) {
+-            auto icu_script = static_cast<UScriptCode>(script.value());
+-
+-            if (char const* name = uscript_getName(icu_script))
+-                names[script.value()].long_name = StringView { name, strlen(name) };
+-            if (char const* name = uscript_getShortName(icu_script))
+-                names[script.value()].short_name = StringView { name, strlen(name) };
+-            if (char const* name = u_getPropertyValueName(UCHAR_SCRIPT, icu_script, ADDITIONAL_NAME))
+-                names[script.value()].additional_name = StringView { name, strlen(name) };
+-        }
+-
+-        return names;
+-    }();
+-
+     if (auto index = find_index(script_names.begin(), script_names.end(), script); index != script_names.size())
+         return static_cast<Script>(index);
+     return {};
+@@ -450,22 +348,12 @@
 
  bool code_point_has_script(u32 code_point, Script script)
  {
@@ -209,7 +345,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  static constexpr BidiClass char_direction_to_bidi_class(UCharDirection direction)
-@@ -525,9 +516,7 @@
+@@ -525,9 +413,7 @@
 
  BidiClass bidirectional_class(u32 code_point)
  {
@@ -220,7 +356,7 @@ See ../engine-js/LICENSE.ladybird.
      return char_direction_to_bidi_class(direction);
  }
 
-@@ -546,7 +535,7 @@
+@@ -546,7 +432,7 @@
                  code_point = text.code_point_at(offset);
              if (code_point == '\n' && preserve_line_feeds)
                  return offset;
@@ -229,7 +365,7 @@ See ../engine-js/LICENSE.ladybird.
              if (line_break == U_LB_MANDATORY_BREAK || line_break == U_LB_NEXT_LINE)
                  return offset;
              offset += AK::UnicodeUtils::code_unit_length_for_code_point(code_point);
-@@ -560,8 +549,7 @@
+@@ -560,8 +446,7 @@
 
  LineBreakClass line_break_class(u32 code_point)
  {
@@ -239,7 +375,7 @@ See ../engine-js/LICENSE.ladybird.
 
      switch (icu_line_break) {
      case U_LB_ALPHABETIC:
-@@ -586,7 +574,7 @@
+@@ -586,7 +471,7 @@
          // Resolved | Original | General_Category
          // [...]
          // CM       | SA       | Only Mn or Mc
@@ -248,7 +384,7 @@ See ../engine-js/LICENSE.ladybird.
              return LineBreakClass::CombiningMark;
          return LineBreakClass::ComplexContext;
      case U_LB_COMBINING_MARK:
-@@ -621,7 +609,7 @@
+@@ -621,7 +506,7 @@
 
  JoiningType joining_type(u32 code_point)
  {
@@ -257,7 +393,7 @@ See ../engine-js/LICENSE.ladybird.
      case U_JT_TRANSPARENT:
          return JoiningType::Transparent;
      case U_JT_DUAL_JOINING:
-@@ -639,7 +627,7 @@
+@@ -639,7 +524,7 @@
 
  VerticalOrientation vertical_orientation(u32 code_point)
  {
@@ -266,7 +402,7 @@ See ../engine-js/LICENSE.ladybird.
      case U_VO_TRANSFORMED_ROTATED:
          return VerticalOrientation::TransformedRotated;
      case U_VO_TRANSFORMED_UPRIGHT:
-@@ -659,14 +647,12 @@
+@@ -659,14 +544,12 @@
  {
      static constexpr Array cjk_scripts { USCRIPT_HAN, USCRIPT_HIRAGANA, USCRIPT_KATAKANA, USCRIPT_BOPOMOFO, USCRIPT_HANGUL };
 
@@ -284,7 +420,7 @@ See ../engine-js/LICENSE.ladybird.
              return CJKScriptClass::CJK;
      }
      return is_neutral ? CJKScriptClass::Neutral : CJKScriptClass::Other;
-@@ -674,15 +660,7 @@
+@@ -674,15 +557,7 @@
 
  i32 paired_bracket_key(u32 code_point)
  {
@@ -301,7 +437,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  // 22.2.2.7.3 Canonicalize ( rer, ch ), https://tc39.es/ecma262/#sec-runtime-semantics-canonicalize-ch
-@@ -692,7 +670,7 @@
+@@ -692,7 +567,7 @@
      //    a. If the file CaseFolding.txt of the Unicode Character Database provides a simple or common case folding mapping for ch, return the result of applying that mapping to ch.
      //    b. Return ch.
      if (unicode_mode)
@@ -310,7 +446,7 @@ See ../engine-js/LICENSE.ladybird.
 
      // 2. If rer.[[IgnoreCase]] is false, return ch.
      // NOTE: This is handled by the caller.
-@@ -734,38 +712,26 @@
+@@ -734,38 +609,26 @@
 
  Vector<CodePointRange> expand_range_case_insensitive(u32 from, u32 to)
  {
@@ -334,7 +470,7 @@ See ../engine-js/LICENSE.ladybird.
  {
      // OPTIMIZATION: Building the closure is slow, and a code point without case mappings is only equivalent to itself.
 -    if (!u_hasBinaryProperty(static_cast<UChar32>(code_point), UCHAR_CASE_SENSITIVE)) {
-+    if (!manganese_unicode_binary_property(code_point, 11)) {
++    if (!manganese_unicode_binary_property(code_point, UCHAR_CASE_SENSITIVE)) {
          callback(code_point);
          return;
      }
@@ -356,7 +492,7 @@ See ../engine-js/LICENSE.ladybird.
                  return;
          }
      }
-@@ -776,26 +742,10 @@
+@@ -776,26 +639,10 @@
      if (code_point >= from && code_point <= to)
          return true;
 
@@ -387,7 +523,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  }
-@@ -1085,7 +1035,7 @@
+@@ -1085,7 +932,7 @@
  // LibWeb's layout code mirrors the values of ICU's UCharCategory.
  extern "C" u8 unicode_layout_general_category(u32 code_point)
  {
@@ -396,7 +532,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  extern "C" size_t unicode_layout_find_forced_line_break(u16 const* text, size_t length, bool preserve_line_feeds)
-@@ -1126,15 +1076,14 @@
+@@ -1126,15 +973,14 @@
          EnclosingMark,
      };
 
@@ -410,11 +546,11 @@ See ../engine-js/LICENSE.ladybird.
      if (category_mask & U_GC_ME_MASK)
          return EnclosingMark;
 -    if ((category_mask & U_GC_M_MASK) || u_hasBinaryProperty(icu_code_point, UCHAR_GRAPHEME_EXTEND))
-+    if ((category_mask & U_GC_M_MASK) || manganese_unicode_binary_property(code_point, 10))
++    if ((category_mask & U_GC_M_MASK) || manganese_unicode_binary_property(code_point, UCHAR_GRAPHEME_EXTEND))
          return Mark;
 
      // "ideographs: Includes all typographic character units whose base character is listed below:
-@@ -1150,11 +1099,10 @@
+@@ -1150,11 +996,10 @@
      // AD-HOC: Other engines go by the Script property rather than the extended one, which would make ideographic
      //         punctuation such as U+3002 IDEOGRAPHIC FULL STOP ideographs too. The spec's classes are under review:
      //         https://github.com/w3c/csswg-drafts/issues/9503

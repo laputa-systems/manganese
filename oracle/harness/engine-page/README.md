@@ -653,7 +653,11 @@ inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
 at the [recorded revision](vanadium.rev), and `SHADOWDRIVER_SOURCE` to the
 Shadowdriver checkout used above. Set `NODE_BUILD` to the clean
 node-build checkout with the [pinned ICU4X archive](../engine-closure/README.md#icu4x-and-ladybird-text-mapping).
-Static amd64 replays verify the C header and archive before compilation.
+Keep the pinned `build/cache/icu4x/icuexport-*.zip` from that build.
+The amd64 and ARM64 page replays use `unzip` and `jaq` to extract
+[Unicode property names and emoji sequences](../engine-closure/README.md#libunicode-character-properties)
+offline. They verify the C header, target archive, source data and
+generated header before compilation.
 Use absolute paths. Install the [pinned WPT inputs](#paired-web-sample)
 before running the sample.
 

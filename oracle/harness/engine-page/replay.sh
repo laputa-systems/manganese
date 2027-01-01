@@ -374,9 +374,13 @@ if [ "$variant" = static ]; then
     cp "$patches/utf16-casing.rs" "$root/Libraries/LibJS/Rust/src/unicode/utf16_casing.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/utf16-casing.patch"
     sha256sum "$patches/utf16-casing.patch" "$patches/utf16-casing.rs"
+    sh "$patches/unicode-names.sh" "$node_build" >"$root/Libraries/LibUnicode/unicode-names.h"
+    printf '%s  %s\n' a4d48d1cbab5a8f366579c95c9497a448cda1bb40fd7a5c8ce8024b108330594 \
+        "$root/Libraries/LibUnicode/unicode-names.h" | sha256sum -c -
     cp "$patches/unicode-properties.rs" "$root/Libraries/LibJS/Rust/src/unicode/unicode_properties.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/unicode-properties.patch"
     sha256sum "$patches/unicode-properties.patch" "$patches/unicode-properties.rs"
+    sha256sum "$patches/unicode-names.sh" "$patches/unicode-names.jaq"
     cp "$patches/utf8-casing.rs" "$root/Libraries/LibJS/Rust/src/unicode/utf8_casing.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/utf8-casing.patch"
     sha256sum "$patches/utf8-casing.patch" "$patches/utf8-casing.rs"
