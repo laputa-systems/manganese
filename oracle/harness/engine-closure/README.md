@@ -586,6 +586,70 @@ Crabc trace included 202, 254 and one member of `libicuuc.a`,
 casing and normalization comparison still passed all 12,150 fields.
 The full replay still failed on both runtimes.
 
+### Combined amd64 browser check
+
+The static replay at `ef6425ce` produced Crabc
+`e99dbec778e6a42ddb18d3cb6596c124fc7580d9e52dac82bb1d312dbc8a26fe`
+and musl
+`3df80c70ae279469dab96ab7b2a69169c93248e1f4ec818757dc277128d4af1f`.
+The collector passed 168 cases and two small-cage cases. Each browser
+passed 103 journeys and all 178 required web contracts in both profiles.
+Use the [static replay](../engine-page/README.md), then run
+`journey.py --all-cases` and `sample.py --contracts --engine ../vanadium`
+with each `--browser` under the documented limits.
+
+Compare with `afa1ca50` through the same secure loopback page. The 143
+previous WebCrypto fields, 27 Argon2 fields and 68 deterministic OKP
+fields matched on each runtime. The four generation checks failed with
+`OperationError` on both controls and passed on both candidates. Exercise
+the four key types with PKCS#8 test inputs containing consecutive bytes
+starting at zero. Check raw and SPKI public exports, JWK and PKCS#8
+round trips, and refusal of short public and truncated private imports.
+Sign messages of 0, 1 and 257 bytes, verify and test a different message
+and a short signature. For agreement use a second test input starting
+at one, compare results in both directions at 8, 127 and full length,
+then check overlong requests and an all-zero public input. The confined
+generation test uses fresh keys. See [the runtime journey](../engine-page/journey.py).
+
+For `Intl.ListFormat`, compare UTF-16 units and the ordered part types
+and values for all nine style and type combinations in en, en-GB, de,
+es, he, ar, fa, hi, ja, zh-Hant-HK, th and ta. Use twelve lists covering
+empty, repeated and empty-string elements, contextual Spanish and
+Hebrew joins, mixed scripts, embedded NULs and lone surrogates. For
+`Intl.Segmenter` compare grapheme indices, text and `containing` at each
+code unit on nine strings per locale, including CRLF, flags, combining
+marks, a conjunct, emoji sequences and lone surrogates. The candidates
+matched all 1,296 list and 108 grapheme cases. Both matched the 12,150
+isolated H07 fields. Full H07 remained at 12,928/21,850 on musl and
+exceeded the Crabc renderer memory limit after the holdout batch.
+
+The [retained section check](#retained-sections-in-the-crabc-browser)
+and `native.sh` matched the Crabc inputs to 16 vcpkg archives. The
+node-build archive is a separate input. Its pinned SHA-256 appears
+in [replay.sh](../engine-page/replay.sh).
+
+| Crabc archive | Extracted members | Retained members | Retained .text bytes | All retained bytes |
+|---|---:|---:|---:|---:|
+| libcrypto.a | 1,063 | 874 | 3,461,957 | 4,331,369 |
+| libicudata.a | 1 | 1 | 0 | 27,687,488 |
+| libicui18n.a | 254 | 189 | 1,196,306 | 1,347,713 |
+| libicuuc.a | 202 | 132 | 639,807 | 1,049,881 |
+| libnode_icu4x.a | 503 | 43 | 95,125 | 4,075,392 |
+
+Neither runtime had direct OpenSSL references in the twelve inspected
+entry points above. Both still defined `EVP_PKEY_new` and
+`OSSL_PROVIDER_load`. On Threadripper, verify the saved binaries,
+trace and comparison records, then verify the captured inputs against
+the trace and the packages.
+
+```sh
+d="$HOME/.local/share/manganese/providers-ef6425ce"
+(cd "$d" && sha256sum -c SHA256)
+sh oracle/harness/engine-closure/native.sh "$d" "$d/node-static.log" \
+    "$LADYBIRD_ROOT/Build/caches/vcpkg-binary-cache" >"$TMPDIR/checked.tsv"
+cmp "$TMPDIR/checked.tsv" "$d/native.tsv"
+```
+
 ## ICU4X and Ladybird text mapping
 
 Use [node-build's standalone producer](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/docs/ICU4X.md)

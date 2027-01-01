@@ -38,13 +38,16 @@ This is the single plan for this repository: all current and future work, and th
   for all seven LibCrypto digest, HMAC, HKDF and PBKDF2 variants.
   It uses tiny-keccak for cSHAKE and KMAC. Differential checks against
   the pinned donor include key and output limits and invalid inputs.
-  AES-CBC, CTR, GCM, key wrap and ChaCha20-Poly1305 use Rust providers
-  behind the existing LibCrypto interfaces. At `afa1ca50` both amd64
-  browsers passed 103 journeys and matched all 143 WebCrypto fields
-  from `4ceb2f35`. Argon2, public-key operations, AES-OCB and
-  certificate handling still use OpenSSL. The musl link map still
-  attributes 3,461,957 text bytes to `libcrypto.a`. The Crabc trace
-  still includes 1,063 distinct libcrypto members before section collection.
+  AES-CBC, CTR, GCM, key wrap, ChaCha20-Poly1305, Argon2, Ed25519 and
+  X25519 use Rust providers behind the existing LibCrypto interfaces.
+  At [`ef6425ce`](../oracle/harness/engine-closure/README.md#combined-amd64-browser-check)
+  both amd64 browsers passed 103 journeys and all 178 protected
+  documents in two profiles. They matched 238 WebCrypto fields from
+  `afa1ca50` and fixed four key generation failures under confinement.
+  Ed448, X448, other public-key operations, AES-OCB and certificate
+  handling still need work. The Crabc trace includes 1,063 libcrypto
+  members. After section collection, 874 retained members still
+  contribute 3,461,957 text bytes. The Argon2 provider needs review.
   Keep the gate closed until the complete link inventory,
   WebCrypto and certificate checks pass on both architectures.
   A stripped symbol table cannot establish absence.
@@ -58,12 +61,15 @@ This is the single plan for this repository: all current and future work, and th
   [JavaScript case mapping](../oracle/harness/engine-closure/README.md#libjs-case-mapping)
   also uses ICU4X for upper and lower case. The bounded adaptation of
   node-build’s Greek rules matched 16,800 ICU 78.3 results.
-  LibUnicode normalization, UTF-8 and UTF-16 casing, general category
-  and eleven binary properties share ICU4X data with LibJS. The C++
-  controls matched 400,704 normalization cases, 3,582,480 UTF-8 and
-  3,337,704 UTF-16 mappings, 2,356 searches and 129,237,572 property
-  checks. Both browsers still link ICU4C, including collation.
-  At `afa1ca50` both matched all 12,150 H07 casing and normalization
+  LibUnicode normalization, UTF-8 and UTF-16 casing, general category,
+  scripts and eleven binary properties share ICU4X data with LibJS.
+  The C++ controls matched 400,704 normalization cases, 3,582,480
+  UTF-8 and 3,337,704 UTF-16 mappings, 2,356 searches and 619,449,493
+  property checks. List formatting and grapheme segmentation now use
+  the pinned node-build producer. Both browsers matched 1,404 JavaScript
+  list and grapheme cases. ICU4C remains linked, including collation
+  and 27,687,488 retained data bytes in the Crabc executable.
+  At `ef6425ce` both matched all 12,150 H07 casing and normalization
   fields in isolation. Musl matched 12,928/21,850 observations on the
   full replay and Crabc ran out of renderer memory after holdout.
   Check segmentation separately because the producer documents
@@ -169,6 +175,14 @@ This is the single plan for this repository: all current and future work, and th
   Measure removable adaptations and the remaining deployment work
   on both paths at the next refresh. Threadripper retains the evidence
   in `~/.local/share/manganese/upstream-177c81d5/495196aa/`.
+
+  The [recorded cross-origin experiment](https://github.com/laputa-systems/manganese/blob/f816938d3a1a2f72ce603d50f044c05e385a58df/oracle/harness/engine-page/README.md#recorded-cross-origin-assets)
+  with [Vanadium `b80e37ac`](https://github.com/laputa-systems/vanadium/commit/b80e37ac8d7211e7deb0d4706f967f58b765eaf9)
+  finished 63 scripts and 21 stylesheets on the first GitHub page.
+  Neither build reached the README click. Styles alone changed the
+  Tinyland frame. Scripts alone exhausted the 64 MiB Crabc renderer
+  and lost the musl page. Keep both experiments off the default path.
+  Isolate script execution and memory use before widening access.
 
   Replaying [Hacker News](../oracle/harness/engine-page/README.md#browsing-a-signed-out-hacker-news-thread)
   with the published `6dca7b73` missed the first Tinyland frame. Without
