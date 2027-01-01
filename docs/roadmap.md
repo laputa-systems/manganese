@@ -76,11 +76,13 @@ This is the single plan for this repository: all current and future work, and th
 
   The [ARM64 dependency probe](../oracle/harness/engine-page/README.md#arm64-dependency-probe)
   runs Brotli, simdutf, zlib, zmij, ICU4X normalization and casing,
-  HarfBuzz shaping on a FreeType face and the Rustls/Graviola ClientHello
-  in the ARM64 Linux VM on Sentry macOS. Keep ARM64 emulation there.
-  The linked probe matched across two Manganese checkout paths with
-  Ladybird fixed. Continue MNG-130 with Skia.
-  The browser and 16 KiB execution remain open.
+  HarfBuzz shaping on a FreeType face, Skia CPU rasterization and the
+  Rustls/Graviola ClientHello in the ARM64 Linux VM on Sentry macOS.
+  Keep ARM64 emulation there. Require a digest from the guest after
+  execution. SSH reported success on a failed pixel control.
+  Two Manganese checkout paths produced identical bytes with Ladybird
+  fixed. MNG-130 still needs the complete donor preflight. The browser
+  and 16 KiB execution remain open.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance

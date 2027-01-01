@@ -2,15 +2,22 @@
 set -eu
 : "${root:?}" "${patches:?}"
 : "${wpt_stage:?}" "${lib:?}" "${headers:?}" "${target:?}" "${sysroot:?}"
+: "${ARM64_LINUX_HEADERS:?set ARM64_LINUX_HEADERS to Alpine aarch64 linux-headers-7.0.0-r1.apk}"
+cp "$ARM64_LINUX_HEADERS" "$wpt_stage/linux.apk"
+printf '%s  %s\n' d61656e81116040ebac0bc8d9046a3ba97f01a00ee085809103576e8a437468f "$wpt_stage/linux.apk" | sha256sum -c -
+mkdir "$wpt_stage/uapi"
+run_job tar -xzf "$wpt_stage/linux.apk" -C "$wpt_stage/uapi" usr/include
 stage=$wpt_stage/vcpkg
 mkdir -p "$stage/triplets"
 jaq -ef "$patches/ports.jaq" "$root/vcpkg.json" >"$stage/all.json"
 jaq -e '.dependencies |= map(
         if type=="object" and .name=="harfbuzz" and .platform=="linux | bsd | windows"
             then select((.features|sort)==["freetype","icu"]) | .features -= ["icu"]
+        elif type=="object" and .name=="skia" and .platform=="linux | bsd"
+            then select(."default-features" == false) | .features -= ["harfbuzz","icu"]
             else select(.=="brotli" or .=="simdutf" or .=="zlib" or .=="zmij") end) |
     select((.dependencies | map(if type=="object" then .name else . end) | sort)
-        == ["brotli","harfbuzz","simdutf","zlib","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
+        == ["brotli","harfbuzz","simdutf","skia","zlib","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
 # Brotli links -lm. Crabc includes math in libc.
 ln -s libc.a "$lib/libm.a"
 sandbox=/mnt
@@ -24,9 +31,9 @@ set(CMAKE_CXX_COMPILER /usr/bin/clang++)
 set(CMAKE_C_COMPILER_TARGET $target)
 set(CMAKE_CXX_COMPILER_TARGET $target)
 set(CMAKE_SYSROOT "$sandbox/sysroot")
-set(CMAKE_C_FLAGS_INIT "--target=$target --sysroot=$sandbox/sysroot -fPIC")
+set(CMAKE_C_FLAGS_INIT "--target=$target --sysroot=$sandbox/sysroot -idirafter $sandbox/uapi/usr/include -fPIC")
 set(CMAKE_ASM_FLAGS_INIT "--target=$target --sysroot=$sandbox/sysroot")
-set(CMAKE_CXX_FLAGS_INIT "-nostdinc++ -isystem $cross_headers -isystem $cross_headers/aarch64-alpine-linux-musl")
+set(CMAKE_CXX_FLAGS_INIT "--target=$target --sysroot=$sandbox/sysroot -idirafter $sandbox/uapi/usr/include -fPIC -nostdinc++ -isystem $cross_headers -isystem $cross_headers/aarch64-alpine-linux-musl")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-nostdlib -static-pie -fuse-ld=lld -Wl,-z,max-page-size=16384 $cross_lib/rcrt1.o $cross_lib/crti.o")
 set(CMAKE_C_STANDARD_LIBRARIES_INIT "$cross_lib/libc.a $cross_lib/libcrabc-builtins.a $sandbox/unwind/libcrabc-unwind.a $cross_lib/crtn.o")
 set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "$cross_lib/libstdc++.a $cross_lib/libc.a $cross_lib/libcrabc-builtins.a $sandbox/unwind/libcrabc-unwind.a $cross_lib/crtn.o")
@@ -84,7 +91,8 @@ bool check_shaping(void) {
 }
 EOF
 run_job /usr/bin/clang --target="$target" --sysroot="$sysroot" -std=c23 -march=armv8-a \
-    -I"$ports/include" -I"$ports/include/freetype2" -fPIE -c "$wpt_stage/shape.c" -o "$wpt_stage/shape.o"
+    -I"$ports/include" -I"$ports/include/freetype2" -ffile-prefix-map="$wpt_stage"=. \
+    -fPIE -c "$wpt_stage/shape.c" -o "$wpt_stage/shape.o"
 cat >"$wpt_stage/ports.cpp" <<'EOF'
 #include <brotli/decode.h>
 #include <brotli/encode.h>
@@ -95,6 +103,33 @@ extern "C" bool check_unicode();
 #include <simdutf.h>
 #include <zlib.h>
 #include <zmij.h>
+
+#include "include/core/SkCanvas.h"
+#include "include/core/SkPaint.h"
+#include "include/core/SkPixmap.h"
+#include "include/core/SkSurface.h"
+
+static bool check_raster() {
+    auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(4, 4));
+    if (!surface)
+        return false;
+    auto canvas = surface->getCanvas();
+    canvas->clear(SK_ColorBLUE);
+    SkPaint paint;
+    paint.setColor(SK_ColorRED);
+    canvas->drawRect(SkRect::MakeXYWH(1, 1, 2, 2), paint);
+    SkPixmap pixels;
+    if (!surface->peekPixels(&pixels))
+        return false;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            auto center = x >= 1 && x < 3 && y >= 1 && y < 3;
+            if (pixels.getColor(x, y) != (center ? SK_ColorRED : SK_ColorBLUE))
+                return false;
+        }
+    }
+    return true;
+}
 
 int main() {
     const char text[] = "π 42.5";
@@ -120,12 +155,30 @@ int main() {
         return 5;
     if (!check_client_hello())
         return 6;
-    return check_shaping() ? 0 : 7;
+    if (!check_shaping())
+        return 7;
+    return check_raster() ? 0 : 8;
 }
 EOF
 run_job /usr/bin/clang++ --target="$target" --sysroot="$sysroot" -std=c++20 -march=armv8-a \
     -nostdinc++ -isystem "$headers" -isystem "$headers/aarch64-alpine-linux-musl" -I"$ports/include" \
-    -fPIE -fno-exceptions -fno-rtti -c "$wpt_stage/ports.cpp" -o "$wpt_stage/ports.o"
+    -I"$ports/include/skia" -ffile-prefix-map="$wpt_stage"=. -fPIE -fno-exceptions -fno-rtti \
+    -c "$wpt_stage/ports.cpp" -o "$wpt_stage/ports.o"
+check_arm64_object "$wpt_stage/shape.o"
+check_arm64_object "$wpt_stage/ports.o"
+donor=$root/Build/release/lib/libcompositorservice.a
+llvm-ar t "$donor" >"$wpt_stage/donor.members"
+IFS= read -r member <"$wpt_stage/donor.members"
+llvm-ar p "$donor" "$member" >"$wpt_stage/amd64.o"
+llvm-readelf -h "$wpt_stage/amd64.o" >"$wpt_stage/amd64.header"
+rg -q 'Machine: +Advanced Micro Devices X86-64$' "$wpt_stage/amd64.header" || fail 'expected an amd64 control'
+mixed=$wpt_stage/mixed.a
+llvm-ar cr "$mixed" "$wpt_stage/shape.o" "$wpt_stage/amd64.o"
+if (check_arm64_object "$mixed") 2>"$wpt_stage/rejected"; then
+    fail 'accepted an amd64 donor object alongside ARM64'
+fi
+rg -Fx "ARM64 cross-build: expected only ARM64 objects in $mixed" "$wpt_stage/rejected" >/dev/null || fail 'unexpected mixed archive failure'
+printf 'Rejected mixed ARM64 and amd64 archive (%s)\n' "$member"
 export CARGO_TARGET_DIR="$wpt_stage/cargo" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
 export RUSTFLAGS="--remap-path-prefix=$PWD=. --remap-path-prefix=$wpt_stage=/mnt -Cpanic=abort"
 run_job cargo build --offline --locked --target "$target" -j "$CPU_SLOT_COUNT" -p tls-client --example arm64_tls
@@ -138,10 +191,13 @@ run_job /usr/bin/ld.lld -m aarch64elf -static -pie -z max-page-size=16384 --gc-s
     "$lib/libstdc++.a" "$lib/libc.a" "$lib/libcrabc-builtins.a" "$wpt_stage/unwind/libcrabc-unwind.a" "$lib/crtn.o"
 require_static_pie "$wpt_stage/ports" "$wpt_stage" aarch64
 llvm-nm -j --defined-only "$wpt_stage/ports" >"$wpt_stage/symbols"
-for symbol in check_client_hello check_unicode FT_New_Memory_Face hb_shape; do
+for symbol in check_client_hello check_unicode FT_New_Memory_Face hb_shape _ZN8SkCanvas8drawRectERK6SkRectRK7SkPaint; do
     rg -qx "$symbol" "$wpt_stage/symbols" || fail "missing $symbol"
 done
 if rg '^(EVP_|OPENSSL_|OSSL_|SSL_CTX_|u_init_[0-9]|icudt[0-9])' "$wpt_stage/symbols"; then
     fail 'unexpected OpenSSL or ICU4C symbol in ARM64 probe'
+fi
+if rg -aFq "$wpt_stage" "$wpt_stage/ports"; then
+    fail 'ARM64 probe retained its temporary build path'
 fi
 sha256sum "$wpt_stage/ports"
