@@ -667,6 +667,30 @@ the current attempts and verify publication before pausing.
   Verify `SHA256` under `~/.local/share/manganese/worker-session-e8ce90aa`.
   Tansu save and the individual suite workflows need separate checks.
 
+  **Installed action and worker replies (MNG-50, 69, 140, 141).**
+  With extensions `a5b5f69e`, the [installed action](../oracle/harness/engine-page/README.md#the-installed-suite)
+  at `1ce167d4` passed headless and under Tinyland on the Crabc
+  and musl browsers built at `831e3ea9`. The same script failed
+  before the popup grant and changed the title after it. A fresh
+  worker disabled Allow Right-Click. Both states repeated after
+  restart. A separate run without a debugger checked popup focus,
+  Escape and isolation between two same-origin tabs across restore.
+  The fixture measures DOM cancellation and selection. It uses
+  neither a physical secondary button nor a live account.
+
+  Two defects had blocked this workflow. At `94bfaf96` the worker
+  could process a nested reply during an injection. Disabling still
+  restored the page and left the popup waiting. The script returns
+  a JavaScript Map. [Vanadium `6ec15bed`](https://github.com/laputa-systems/vanadium/commit/6ec15bed36e558bbfccf12cb57ebed10ed4bd251)
+  now copies its enumerable own string data properties. Run
+  `journey.py --case extension-scripting` at `d5e8cb09`. Both native
+  worlds refused cycles and accessors without invoking getters.
+  Both browsers passed 106 journeys, 178 protected documents and
+  all 93,004 admitted Test262 cases and modes. Verify `SHA256` in
+  `~/.local/share/manganese/` under `injection-94bfaf96`,
+  `map-40c76b57`, `map-refusal-d5e8cb09`, `map-browser-831e3ea9`
+  and `right-click-1ce167d4`. The published pins are unchanged.
+
   **Extension notifications and clipboard (MNG-47).**
   The [installed copy test](../oracle/harness/engine-page/README.md#copying-subtitles)
   at `9cc8187b` passed once headless and three times in Tinyland on

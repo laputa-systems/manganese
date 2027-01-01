@@ -2345,8 +2345,21 @@ arguments. The queue still holds 16 entries. File names and ordinary
 messages keep their 4,096-byte cap. File names resolve only against
 the package snapshot. The browser reuses a private world for that extension
 in the target document, including a world set up at document
-start. It returns the result by value. A top-frame file can also run in
-the main world with no extension capabilities. An all-frames
+start. It returns the result by value. For a JavaScript `Map` this
+copies its own enumerable data properties with string keys. The map
+entries are internal, so `new Map([['tea', 2]])` produces `{}`.
+The `promises` and `extension-scripting` journeys compare the page
+and isolated world with Hydrogen r2. The installed Allow Right-Click
+file returns an empty map after it restores the page. The native
+journey also checks that both paths refuse enumerable accessors
+without invoking them, and refuse cycles. Each script changes the
+title immediately before returning its map. A getter would change it
+again. The static page uses the LibWeb probe's descriptor walk in
+`tools/libweb-probe/navigation.rs`. Vanadium's separate `web-page`
+interpreter has its own return-value contract.
+
+A top-frame file can also run in the main world with no extension
+capabilities. An all-frames
 file in an isolated world is accepted only on a page without
 child frames. A child makes the whole request fail before the
 first script runs. The [Onefile check](#offscreen-archives) exercises
@@ -2953,8 +2966,25 @@ installed inventory. Only the exact optional declaration
 and adds nothing to the script or request hosts. See
 [optional HTTPS access](#optional-https-access) for consent and
 revocation. The published Crabc browser rejects this manifest
-before DevTools starts. Installation alone covers none of the
-seven component workflows.
+before DevTools starts.
+
+The [installed Allow Right-Click check](right_click.py) asks the
+worker to change the title of a page that blocks selection and
+cancels a context menu event. The browser must reject that request
+before activation. The real popup must enable selection, prevent
+cancellation and let the same script change the title. The test
+terminates the worker and checks that another worker with fresh
+globals can report the tab state and undo the change. It repeats the
+sequence after a restart with the same profile. The page and the
+script's isolated world must keep separate globals throughout.
+
+Add `--tinyland "$TOOLS"` for the [desktop check](desktop_extension.py).
+This part launches without a debugger. Keyboard and pointer input
+open the popup and activate its control. Escape returns focus to the
+page. Check the selected tab and its same-origin sibling before and
+after restoring both. The page dispatches the cancelable DOM event
+from a click handler. This does not exercise a physical secondary
+mouse button.
 
 Reconstruct the pinned distribution from the extensions checkout
 without changing its working tree or running a build tool. The
@@ -2965,6 +2995,9 @@ and `install_current` checks all 30 paths and file digests.
 export TMPDIR="$PWD/.work/tmp"
 SUITE="$TMPDIR/extension-suite-a5b5f69e"
 python3 -B oracle/harness/engine-page/current_suite.py "$HOME/repos/extensions" "$SUITE"
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
+    unshare -Urn python3 -B oracle/harness/engine-page/right_click.py \
+    --current --suite "$SUITE" --browser "$BROWSER"
 cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
     unshare -Urn python3 -B oracle/harness/engine-page/transcript.py \
     --current --suite "$SUITE" --browser "$BROWSER"
