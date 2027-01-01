@@ -21,7 +21,7 @@ case "$#:${1:-}" in
     1:--check-arm64-ports) variant=arm64-ports ;;
     1:--check-arm64-gc) variant=arm64-gc ;;
     1:--check-arm64-geometry) variant=arm64-geometry ;;
-    1:--check-arm64-page) variant=static; runtime=arm64-page ;;
+    1:--check-arm64-page|1:--static-arm64-browser) variant=static; runtime=arm64-page ;;
     1:-h|1:--help)
         echo 'With no arguments build local recording, replay, page services and single-thread collection.'
         echo 'Use --requests to build only the cookie site change.'
@@ -48,6 +48,8 @@ case "$#:${1:-}" in
         echo 'LADYBIRD_ROOT and the Aurora 7.4.0-aurora26 payload in AURORA_KERNEL_DIST.'
         echo 'The same probe runs in 4 KiB and 16 KiB Linux guests on Sentry macOS.'
         echo 'Use --check-arm64-page with the ports inputs, PROBE and the ARM64 NODE_BUILD archive.'
+        echo 'Use --static-arm64-browser with the same inputs and XSH_SOURCE to continue to the'
+        echo 'offline Crabc browser link. The ARM64 browser is not executed on this host.'
         echo 'This offline preflight checks the page objects on Threadripper without running target code.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
         echo 'Rerun the command. Cached compiler and port outputs can be reused.'
@@ -75,6 +77,10 @@ if [ "$variant" = arm64-runtime ] || [ "$variant" = arm64-geometry ] ||
 fi
 : "${LADYBIRD_ROOT:?build with ladybird.sh --system-allocator first}"
 if [ "$variant" = static ]; then
+    static_mode=$1
+    if [ "$static_mode" = --static-arm64-browser ]; then
+        : "${XSH_SOURCE:?set XSH_SOURCE to the XSH checkout containing the pinned linker}"
+    fi
     . oracle/harness/engine-js/static.sh
     test "$TMPDIR" = "$project/.work/tmp" || fail 'use this checkout for a static build'
     : "${NODE_BUILD:?set NODE_BUILD to node-build with the pinned target ICU4X producer}"
@@ -96,7 +102,7 @@ if [ "$variant" = static ]; then
     revision=$(git -C "$engine" rev-parse HEAD)
     changes=$(git -C "$engine" status --porcelain --untracked-files=all -- tools/libweb-probe crates/web-protocol)
     expected=$(cat "$patches/vanadium.rev")
-    if [ "$1" = --static-dev ]; then
+    if [ "$static_mode" = --static-dev ]; then
         echo "Unqualified development build from Vanadium $revision" >&2
         if [ -n "$changes" ]; then printf '%s\n' "$changes" >&2; fi
     elif [ "$revision" != "$expected" ] || [ -n "$changes" ]; then
@@ -496,13 +502,15 @@ run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /
     --overlay-src "$PWD/Build/media/root/usr" --ro-overlay /usr \
     "$@"
 if [ "$variant" = static ]; then
-    if [ "$runtime" = arm64-page ]; then exit 0; fi
+    if [ "$static_mode" = --check-arm64-page ]; then exit 0; fi
     cd "$project"
     unset LD_LIBRARY_PATH PKG_CONFIG_PATH CC CXX XDG_CACHE_HOME
     export PATH="$host_path" CARGO_HOME="$host_cargo"
     run_job sh "$patches/suffix.sh" "$wpt_stage" "$out"
-    run_job sh "$patches/check-static.sh" "$probe" "$wpt_stage"
-    run_job sh "$patches/page-shell.sh" "$wpt_stage" "$out" "$runtime"
+    if [ "$runtime" != arm64-page ]; then
+        run_job sh "$patches/check-static.sh" "$probe" "$wpt_stage"
+        run_job sh "$patches/page-shell.sh" "$wpt_stage" "$out" "$runtime"
+    fi
     run_job sh "$patches/browser_linux.sh" "$wpt_stage" "$out" "$runtime"
     exit
 fi

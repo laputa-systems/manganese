@@ -150,8 +150,10 @@ This is the single plan for this repository: all current and future work, and th
   [native policy check](../oracle/harness/engine-page/README.md#arm64-native-worker-policies)
   runs the Crabc sandbox suite and the page and network kernel
   tests on Sentry. Keep the allocator reservations in sync with
-  the browser. The full browser link (MNG-132), startup of all
-  roles and Aurora execution remain open.
+  the browser. The offline [ARM64 browser link](../oracle/harness/engine-page/README.md#arm64-browser-link)
+  reached the AArch64 linker on the tree based on `0c11046c`.
+  All 285 unresolved symbols came from ICU4C. MNG-132 remains open
+  for the link, ISA inspection and startup of every role on Sentry.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance

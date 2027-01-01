@@ -83,7 +83,7 @@ case "$variant" in
     arm64-ports|arm64-gc|arm64-page)
         . oracle/harness/engine-page/arm64_ports.sh
         if [ "$variant" = arm64-page ]; then
-            mv "$sysroot" "$wpt_stage/uapi" "$ports" "$output/"
+            mv "$sysroot" "$wpt_stage/unwind" "$wpt_stage/uapi" "$ports" "$output/"
         else
             mv "$wpt_stage/$variant" "$output/$variant"
         fi ;;

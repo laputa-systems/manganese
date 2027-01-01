@@ -1254,6 +1254,45 @@ The ordered 945 target/source pairs hash to
 `5411b0c8f0fc9ff52ae66681679cae0940c836a5cdbbf5b41dfde4a6e8365dac`.
 The cross-build did not execute ARM64 code.
 
+### ARM64 browser link
+
+For the complete cross-link, use the [page inputs](#arm64-page-objects)
+above and the pinned XSH linker from [crabc_linker_linux.sh](crabc_linker_linux.sh).
+Run this mode on Threadripper. It stages the verified Crabc sysroot,
+unwinder, Linux headers and static libstdc++ with the ARM64 objects.
+The final offline Cargo invocation targets `aarch64-unknown-linux-musl`
+and requests static PIE. The helper does not run an ARM64 program.
+
+```sh
+export XSH_SOURCE="$HOME/repos/laputa-systems/xsh"
+agent-admit --memory-max 9G --wait 35m -- cpu-slot run --cpus 6 -- \
+    sh oracle/harness/engine-page/replay.sh --static-arm64-browser \
+    >"$TMPDIR/arm-browser.log" 2>&1
+```
+
+On the tree based on `0c11046c`, the page check passed and the final
+link failed with exit 101. The linker reported 285 distinct unresolved
+ICU 78 symbols from 16 source files. Inspect the whole diagnostic
+before counting. In particular, a count of zero cannot prove that
+compilation or linking succeeded.
+
+```sh
+awk -F'mold: error: undefined symbol: ' 'NF == 2 { print $2 }' \
+    "$TMPDIR/arm-browser.log" | LC_ALL=C sort -u >"$TMPDIR/unresolved-browser"
+sha256sum "$TMPDIR/unresolved-browser"
+awk -F'>>> referenced by ' 'NF == 2 { print $2 }' "$TMPDIR/arm-browser.log" | \
+    LC_ALL=C sort | uniq -c | sort -rn
+```
+
+The sorted names hash to
+`055e8d0e71f0c5bd1e6252df27f91de4064b7c98fcf123db676503bc0c540beb`.
+Check `sha256sum -cs SHA256` in
+`~/.local/share/manganese/arm64-browser-0c11046c` on Threadripper.
+The preceding attempt at `83d7dee1` also needed the locale-specific
+calendar and collation queries. Neither run produced an executable.
+Keep the ticket open until the link, ISA and runtime checks pass and
+each browser role starts on Sentry.
+
 ### ARM64 page geometry
 
 Use the [runtime preflight](#arm64-runtime-preflight) setup on
