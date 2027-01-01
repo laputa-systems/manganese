@@ -1,0 +1,292 @@
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -15,8 +15,13 @@
+ use sha3::{Sha3_256, Sha3_384, Sha3_512};
+ use graviola::hashing::{Hash, Sha256, Sha384, Sha512, hmac::Hmac};
+
++use graviola::key_agreement::x25519;
++use graviola::signing::eddsa::{Ed25519SigningKey, Ed25519VerifyingKey};
++use zeroize::Zeroizing;
+ use key::Key;
+-use openssl::{Cipher, CipherContext, Pkey, end_parameter};
++use openssl::{Cipher, CipherContext, Pkey};
++#[cfg(test)]
++use openssl::end_parameter;
+
+ mod aes_block;
+ mod aes_gcm_parameters;
+@@ -661,54 +666,86 @@
+     }
+ }
+
+-impl OkpCurve {
+-    /// The name of the curve's key type, as OpenSSL takes it.
+-    fn name(self) -> &'static CStr {
++pub(crate) enum OkpPublicKey {
++    Ed25519([u8; 32]),
++    X25519(x25519::PublicKey),
++    Ed448(Pkey),
++    X448(Pkey),
++}
++
++pub(crate) enum OkpPrivateKey {
++    Ed25519(Box<Ed25519SigningKey>),
++    X25519(x25519::StaticPrivateKey),
++    Ed448(Pkey),
++    X448(Pkey),
++}
++
++impl OkpPublicKey {
++    fn raw(&self) -> Result<Vec<u8>, CryptoError> {
+         match self {
+-            Self::Ed25519 => c"ED25519",
+-            Self::Ed448 => c"ED448",
+-            Self::X25519 => c"X25519",
+-            Self::X448 => c"X448",
++            Self::Ed25519(bytes) => Ok(bytes.to_vec()),
++            Self::X25519(key) => Ok(key.as_bytes().to_vec()),
++            Self::Ed448(key) | Self::X448(key) => key.raw_public_key(),
+         }
+     }
+-}
+
+-pub(crate) struct OkpKey {
+-    curve: OkpCurve,
+-    key: Pkey,
++    pub(crate) fn stored(&self) -> StoredKey {
++        let bytes = self.raw().expect("An OKP public key has a raw encoding");
++        StoredKey::new(HandleTag::OkpPublic, vec![SecretBytes::new(bytes)])
++    }
+ }
+
+-impl OkpKey {
+-    /// The stored form of the key: its raw public or private key.
+-    pub(crate) fn stored(&self, tag: HandleTag) -> StoredKey {
+-        let bytes = if tag == HandleTag::OkpPrivate {
+-            self.key.raw_private_key()
+-        } else {
+-            self.key.raw_public_key().map(SecretBytes::new)
+-        };
+-        StoredKey::new(tag, vec![bytes.expect("OpenSSL gives an OKP key's raw key")])
++impl OkpPrivateKey {
++    fn from_bytes(curve: OkpCurve, bytes: &[u8]) -> Result<Self, CryptoError> {
++        Ok(match curve {
++            OkpCurve::Ed25519 => Self::Ed25519(Box::new(Ed25519SigningKey::from_bytes(bytes).map_err(|_| CryptoError::Backend)?)),
++            OkpCurve::X25519 => Self::X25519(x25519::StaticPrivateKey::try_from_slice(bytes).map_err(|_| CryptoError::Backend)?),
++            OkpCurve::Ed448 => Self::Ed448(Pkey::from_raw_private_key(c"ED448", bytes)?),
++            OkpCurve::X448 => Self::X448(Pkey::from_raw_private_key(c"X448", bytes)?),
++        })
++    }
++
++    fn raw(&self) -> Result<SecretBytes, CryptoError> {
++        match self {
++            Self::Ed25519(key) => Ok(SecretBytes::new(Zeroizing::new(key.as_seed()).to_vec())),
++            Self::X25519(key) => Ok(SecretBytes::new(Zeroizing::new(key.as_bytes()).to_vec())),
++            Self::Ed448(key) | Self::X448(key) => key.raw_private_key(),
++        }
+     }
+
+-    fn public_key(&self) -> Result<Self, CryptoError> {
+-        Ok(Self {
+-            curve: self.curve,
+-            key: Pkey::from_raw_public_key(self.curve.name(), &self.key.raw_public_key()?)?,
++    pub(crate) fn stored(&self) -> StoredKey {
++        StoredKey::new(HandleTag::OkpPrivate, vec![self.raw().expect("An OKP private key has a raw encoding")])
++    }
++
++    fn public_key(&self) -> Result<OkpPublicKey, CryptoError> {
++        Ok(match self {
++            Self::Ed25519(key) => OkpPublicKey::Ed25519(key.public_key().as_bytes()),
++            Self::X25519(key) => OkpPublicKey::X25519(key.public_key()),
++            Self::Ed448(key) => OkpPublicKey::Ed448(Pkey::from_raw_public_key(c"ED448", &key.raw_public_key()?)?),
++            Self::X448(key) => OkpPublicKey::X448(Pkey::from_raw_public_key(c"X448", &key.raw_public_key()?)?),
+         })
+     }
+-}
+
+-fn okp_key(key: &KeyHandle) -> &OkpKey {
+-    match &key.0 {
+-        Key::OkpPublic(key) | Key::OkpPrivate(key) => key,
+-        _ => panic!("The key is not an OKP key"),
++    fn curve(&self) -> OkpCurve {
++        match self {
++            Self::Ed25519(_) => OkpCurve::Ed25519,
++            Self::X25519(_) => OkpCurve::X25519,
++            Self::Ed448(_) => OkpCurve::Ed448,
++            Self::X448(_) => OkpCurve::X448,
++        }
+     }
+ }
+
+ pub fn okp_generate_key_pair(curve: OkpCurve) -> Result<KeyPair, CryptoError> {
+-    let private_key = OkpKey {
+-        curve,
+-        key: Pkey::generate(curve.name(), &[end_parameter()])?,
++    // The confined renderer obtains entropy through LibCrypto, without access to system randomness.
++    let length = match curve {
++        OkpCurve::Ed25519 | OkpCurve::X25519 => 32,
++        OkpCurve::Ed448 => 57,
++        OkpCurve::X448 => 56,
+     };
++    let mut seed = SecretBytes::new(vec![0; length]);
++    fill_with_random(&mut seed)?;
++    let private_key = OkpPrivateKey::from_bytes(curve, &seed)?;
+     Ok(KeyPair {
+         public_key: KeyHandle(Key::OkpPublic(private_key.public_key()?)),
+         private_key: KeyHandle(Key::OkpPrivate(private_key)),
+@@ -717,41 +754,50 @@
+
+ pub fn okp_key_from_raw(curve: OkpCurve, is_private: bool, bytes: &[u8]) -> Result<KeyHandle, CryptoError> {
+     Ok(KeyHandle(if is_private {
+-        Key::OkpPrivate(OkpKey {
+-            curve,
+-            key: Pkey::from_raw_private_key(curve.name(), bytes)?,
+-        })
++        Key::OkpPrivate(OkpPrivateKey::from_bytes(curve, bytes)?)
+     } else {
+-        Key::OkpPublic(OkpKey {
+-            curve,
+-            key: Pkey::from_raw_public_key(curve.name(), bytes)?,
++        Key::OkpPublic(match curve {
++            // Web Crypto imports a 32-byte encoding. Verify checks the point when consuming it.
++            OkpCurve::Ed25519 => OkpPublicKey::Ed25519(bytes.try_into().map_err(|_| CryptoError::Backend)?),
++            OkpCurve::X25519 => OkpPublicKey::X25519(x25519::PublicKey::try_from_slice(bytes).map_err(|_| CryptoError::Backend)?),
++            OkpCurve::Ed448 => OkpPublicKey::Ed448(Pkey::from_raw_public_key(c"ED448", bytes)?),
++            OkpCurve::X448 => OkpPublicKey::X448(Pkey::from_raw_public_key(c"X448", bytes)?),
+         })
+     }))
+ }
+
+ /// The raw public key of an OKP public key, or of the public key of an OKP private key.
+ pub fn okp_raw_public_key(key: &KeyHandle) -> Result<Vec<u8>, CryptoError> {
+-    okp_key(key).key.raw_public_key()
++    match &key.0 {
++        Key::OkpPublic(key) => key.raw(),
++        Key::OkpPrivate(key) => key.public_key()?.raw(),
++        _ => Err(CryptoError::Backend),
++    }
+ }
+
+ pub fn okp_raw_private_key(key: &KeyHandle) -> Result<SecretBytes, CryptoError> {
+-    okp_key(key).key.raw_private_key()
++    match &key.0 {
++        Key::OkpPrivate(key) => key.raw(),
++        _ => Err(CryptoError::Backend),
++    }
+ }
+
+ pub fn okp_compute_coordinate(private_key: &KeyHandle, public_key: &KeyHandle) -> Result<SecretBytes, CryptoError> {
+-    let private_key = okp_key(private_key);
+-    if !matches!(private_key.curve, OkpCurve::X25519 | OkpCurve::X448) {
+-        return Err(CryptoError::Backend);
++    match (&private_key.0, &public_key.0) {
++        (Key::OkpPrivate(OkpPrivateKey::X25519(key)), Key::OkpPublic(OkpPublicKey::X25519(peer))) => {
++            let secret = key.diffie_hellman(peer).map_err(|_| CryptoError::Backend)?;
++            Ok(SecretBytes::new(secret.0.to_vec()))
++        }
++        (Key::OkpPrivate(OkpPrivateKey::X448(key)), Key::OkpPublic(OkpPublicKey::X448(peer))) => openssl::derive(key, peer, false),
++        _ => Err(CryptoError::Backend),
+     }
+-    openssl::derive(&private_key.key, &okp_key(public_key).key, false)
+ }
+
+ pub fn okp_sign(private_key: &KeyHandle, message: &[u8], context: &[u8]) -> Result<Vec<u8>, CryptoError> {
+-    let OkpKey { curve, key } = okp_key(private_key);
+-    match curve {
+-        OkpCurve::Ed25519 => openssl::digest_sign(key, None, &[end_parameter()], message),
+-        OkpCurve::Ed448 => openssl::digest_sign(key, None, &openssl::context_string_parameters(context), message),
+-        OkpCurve::X25519 | OkpCurve::X448 => Err(CryptoError::Backend),
++    match &private_key.0 {
++        Key::OkpPrivate(OkpPrivateKey::Ed25519(key)) => Ok(key.sign(message).to_vec()),
++        Key::OkpPrivate(OkpPrivateKey::Ed448(key)) => openssl::digest_sign(key, None, &openssl::context_string_parameters(context), message),
++        _ => Err(CryptoError::Backend),
+     }
+ }
+
+@@ -810,35 +856,40 @@
+     message: &[u8],
+     context: &[u8],
+ ) -> Result<bool, CryptoError> {
+-    let OkpKey { curve, key } = okp_key(public_key);
+-    if *curve == OkpCurve::Ed25519
+-        && (is_small_order_ed25519_point(&key.raw_public_key()?)
+-            || signature.get(..32).is_some_and(is_small_order_ed25519_point))
+-    {
+-        return Ok(false);
+-    }
+-    match curve {
+-        OkpCurve::Ed25519 => openssl::digest_verify(key, None, &[end_parameter()], message, signature),
+-        OkpCurve::Ed448 => openssl::digest_verify(
++    match &public_key.0 {
++        Key::OkpPublic(OkpPublicKey::Ed25519(bytes)) => {
++            if is_small_order_ed25519_point(bytes) || signature.get(..32).is_some_and(is_small_order_ed25519_point) {
++                return Ok(false);
++            }
++            Ok(Ed25519VerifyingKey::from_bytes(bytes).and_then(|key| key.verify(signature, message)).is_ok())
++        }
++        Key::OkpPublic(OkpPublicKey::Ed448(key)) => openssl::digest_verify(
+             key,
+             None,
+             &openssl::context_string_parameters(context),
+             message,
+             signature,
+         ),
+-        OkpCurve::X25519 | OkpCurve::X448 => Err(CryptoError::Invalid("The algorithm does not sign")),
++        _ => Err(CryptoError::Invalid("The algorithm does not sign")),
+     }
+ }
+
+ pub fn okp_export_der(key: &KeyHandle) -> Result<Vec<u8>, CryptoError> {
+     match &key.0 {
+-        Key::OkpPublic(public_key) => public_key.key.public_key_info(),
+-        Key::OkpPrivate(OkpKey { curve, key }) => {
++        Key::OkpPublic(public_key) => {
++            let curve = match public_key {
++                OkpPublicKey::Ed25519(_) => OkpCurve::Ed25519,
++                OkpPublicKey::X25519(_) => OkpCurve::X25519,
++                OkpPublicKey::Ed448(key) | OkpPublicKey::X448(key) => return key.public_key_info(),
++            };
++            Ok(der::subject_public_key_info(KeyAlgorithm::Okp(curve).oid(), None, &public_key.raw()?))
++        }
++        Key::OkpPrivate(key) => {
+             // https://www.rfc-editor.org/rfc/rfc8410#section-7
+             // CurvePrivateKey ::= OCTET STRING
+-            let private_key = SecretBytes::new(der::element(der::OCTET_STRING, &[&key.raw_private_key()?]));
++            let private_key = SecretBytes::new(der::element(der::OCTET_STRING, &[&key.raw()?]));
+             Ok(der::private_key_info(
+-                KeyAlgorithm::Okp(*curve).oid(),
++                KeyAlgorithm::Okp(key.curve()).oid(),
+                 None,
+                 &private_key,
+             ))
+--- a/Libraries/LibCrypto/Rust/src/key.rs
++++ b/Libraries/LibCrypto/Rust/src/key.rs
+@@ -11,14 +11,14 @@
+ use crate::ml::{self, MlDsaPublicKey, MlKemPublicKey, MlPrivateKey};
+ use crate::rsa::{self, RsaPrivateKey, RsaPublicKey};
+ use zeroize::Zeroize;
+-use crate::{HybridKemKind, OkpCurve, OkpKey, okp_key_from_raw};
++use crate::{HybridKemKind, OkpCurve, OkpPrivateKey, OkpPublicKey, okp_key_from_raw};
+
+ pub struct KeyHandle(pub(crate) Key);
+
+ pub(crate) enum Key {
+     Secret(SecretBytes),
+-    OkpPublic(OkpKey),
+-    OkpPrivate(OkpKey),
++    OkpPublic(OkpPublicKey),
++    OkpPrivate(OkpPrivateKey),
+     MlDsaPublic(MlDsaPublicKey),
+     MlKemPublic(MlKemPublicKey),
+     MlPrivate(MlPrivateKey),
+@@ -192,8 +192,8 @@
+     pub fn to_stored(&self) -> StoredKey {
+         match &self.0 {
+             Key::Secret(bytes) => StoredKey::new(HandleTag::Secret, vec![SecretBytes::new(bytes.to_vec())]),
+-            Key::OkpPublic(key) => key.stored(HandleTag::OkpPublic),
+-            Key::OkpPrivate(key) => key.stored(HandleTag::OkpPrivate),
++            Key::OkpPublic(key) => key.stored(),
++            Key::OkpPrivate(key) => key.stored(),
+             Key::EcPublic(key) => key.stored(),
+             Key::EcPrivate(key) => key.stored(),
+             Key::RsaPublic(key) => key.stored(),

@@ -2644,6 +2644,47 @@ def runtime(client: capture.Cdp) -> None:
         if entropy != 'true|true|QuotaExceededError':
             raise ValueError(f'unexpected page random result {entropy!r}')
         print('random span, size bound and message channel checked', flush=True)
+        generated = client.evaluate(page, """(async () => {
+            const {subtle} = crypto;
+            const message = new Uint8Array([4, 18, 32]);
+            const raw = async key => new Uint8Array(await subtle.exportKey('raw', key));
+            const same = (a, b) => a.length === b.length && a.every((byte, i) => byte === b[i]);
+            const checks = [];
+            for (const [name, length] of [['Ed25519', 32], ['X25519', 32], ['Ed448', 57], ['X448', 56]]) {
+                try {
+                    const signing = name.startsWith('Ed');
+                    const usages = signing ? ['sign', 'verify'] : ['deriveBits'];
+                    const pair = () => subtle.generateKey(name, false, usages);
+                    const first = await pair();
+                    const second = await pair();
+                    const a = await raw(first.publicKey);
+                    const b = await raw(second.publicKey);
+                    if (a.length !== length || b.length !== length || same(a, b)) return name + ': public bytes';
+                    for (const key of [first, second]) {
+                        const derived = await subtle.getPublicKey(key.privateKey, signing ? ['verify'] : []);
+                        if (!same(await raw(key.publicKey), await raw(derived))) return name + ': public key';
+                    }
+                    if (signing) {
+                        const sig = await subtle.sign(name, first.privateKey, message);
+                        if (!await subtle.verify(name, first.publicKey, sig, message) ||
+                            await subtle.verify(name, second.publicKey, sig, message)) return name + ': verify';
+                    } else {
+                        const derive = async (key, peer) => new Uint8Array(await subtle.deriveBits(
+                            {name, public: peer.publicKey}, key.privateKey, length * 8));
+                        const secret = await derive(first, second);
+                        if (secret.length !== length || !same(secret, await derive(second, first)))
+                            return name + ': agreement';
+                    }
+                    checks.push(name);
+                } catch (error) {
+                    checks.push(name + ': ' + error.name);
+                }
+            }
+            return checks.join('|');
+        })()""", timeout=6)
+        if generated != 'Ed25519|X25519|Ed448|X448':
+            raise ValueError(f'wrong WebCrypto key generation result {generated!r}')
+        print('WebCrypto key generation checked', generated, flush=True)
 
 
 def check(client: capture.Cdp, answer: str, cancel: bool) -> None:

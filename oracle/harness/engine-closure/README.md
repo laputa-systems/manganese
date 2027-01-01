@@ -432,6 +432,35 @@ KiB, zero passes and seven-byte nonces individually. This checks
 interoperability only. The library reports no independent third-party
 security audit. Keep review and deployment approval separate.
 
+The [OKP overlay](../engine-page/okp.patch) uses Graviola's signing
+and static agreement keys for Ed25519 and X25519. Public imports
+retain the 32-byte encoding. Ed25519 checks it at verification and
+keeps the upstream Web Crypto rejection rules. The key handles
+distinguish private and public material without changing the stored
+tags, bytes or public API. [The comparison](okp.rs) checks raw key
+lengths, generation, stored-key round trips, DER, signatures and
+shared secrets against the donor. Ed448 and X448 still use OpenSSL.
+
+Generation imports fresh private bytes through the same API as
+PKCS#8. It asks LibCrypto for the seed. In the static page build
+the [existing page entropy adapter](../engine-page/page-entropy.patch)
+draws from the renderer's OS-seeded generator. Both the original
+OpenSSL generator and Graviola's system RNG need OS access that the
+renderer gives up. The standalone comparison uses the donor's entropy
+source. Run the [runtime case](../engine-page/journey.py) in each
+confined browser. It generates two pairs for each curve and checks
+for distinct public encodings, extracts each public key from its
+private key and verifies a signature or compares both sides of an
+agreement.
+
+```sh
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 -- \
+    unshare -Urn python3 -B oracle/harness/engine-page/journey.py \
+    --limits delegated --browser "$browser" --case runtime
+```
+
+Compare the donor and replacement providers outside confinement.
+
 ```sh
 (
 set -eu
@@ -450,6 +479,7 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-aead.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/argon2.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/okp.patch"
 cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../crates/web-crypto/src/aes_gcm_parameters.rs" "$copy/$lib/src/"
 {
     echo '#[cfg(test)] mod donor { use super::*; use openssl::{octet_string_parameter, uint_parameter, utf8_parameter}; use core::ffi::c_uint;'
@@ -461,7 +491,7 @@ cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../cra
          /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
@@ -492,7 +522,7 @@ llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
 `Runtime.evaluate` with promise resolution on each browser. Compare all
 fields with the previous build, including a rejected HMAC verification.
-Public-key operations, certificate handling and AES-OCB
+The remaining public-key algorithms, certificate handling and AES-OCB
 still require OpenSSL. Check both
 final link inventories even when the differential tests pass.
 
