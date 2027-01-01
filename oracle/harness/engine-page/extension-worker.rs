@@ -732,14 +732,24 @@ impl Background {
                         FromPage::Notify { notification, .. } => HostAction::Notify(notification),
                         _ => return Err(invalid()),
                     };
+                    let inject = matches!(action, HostAction::Inject { .. });
                     let (reply, result) = channel::bounded(1);
                     let request = HostCall { extension: self.extension.clone(), action, reply };
-                    let json = if scripts.try_send(request).is_ok() {
-                        or(async { result.recv().await.unwrap_or_default() }, async {
-                            Timer::at(worker.deadline).await;
+                    let json = if (inject && answers.len() >= MAX_QUEUED) || scripts.try_send(request).is_err() {
+                        String::new()
+                    } else {
+                        let deadline = worker.deadline;
+                        let response = or(async move { result.recv().await.unwrap_or_default() }, async move {
+                            Timer::at(deadline).await;
                             String::new()
-                        }).await
-                    } else { String::new() };
+                        });
+                        // An injected promise can await a message to this same worker.
+                        if inject {
+                            answers.push(Box::pin(async move { Delivery::Answer { serial, json: response.await } }));
+                            continue;
+                        }
+                        response.await
+                    };
                     self.sync_client(&mut worker, &mut window).await?;
                     worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
                     continue;

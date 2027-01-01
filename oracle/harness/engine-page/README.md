@@ -2356,6 +2356,15 @@ spellings. Of the 32 world slots an installed content script
 uses one. A failed injection uses none. The check fills the
 remaining slots and reopens a named context at the limit.
 
+A script file can end in a promise that sends a message back to
+the injecting worker. The worker has to keep serving messages
+until evaluation finishes. Injection replies share the bounded
+queue for message replies and keep the original deadline and
+request serial. The combined browser checks two replies in
+reverse order around a missing file. Closing the worker must
+cancel its pending call. A late result must leave its successor
+able to handle a fresh request.
+
 Use the same production suite and Tinyland inputs as for
 `settings.py`. Substitute `right_click.py` and omit `--via-popup`.
 Run with `--browser` in both modes. Repeat with `--hydrogen`
