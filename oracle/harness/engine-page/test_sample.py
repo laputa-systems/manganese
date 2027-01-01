@@ -485,7 +485,7 @@ class SampleTests(unittest.TestCase):
             os.close(master)
 
     def test_help_version_and_usage(self):
-        for script in ('sample.py', 'pool.py', 'closure.py', 'journey.py', 'hacker_news.py'):
+        for script in ('sample.py', 'pool.py', 'closure.py', 'journey.py', 'hacker_news.py', 'current_suite.py'):
             def cli(*args):
                 return subprocess.run([sys.executable, '-B', script, *args], cwd=HERE, capture_output=True,
                                       text=True, timeout=10)
@@ -508,6 +508,11 @@ class SampleTests(unittest.TestCase):
                 self.assertEqual(example[:5], ['unshare', '-Urn', 'python3', '-B', 'oracle/harness/engine-page/hacker_news.py'])
                 required = example[5:]
                 self.assertEqual(required, ['$HOME/.local/share/manganese/signed-out/hn-8863', '--browser', '$BROWSER'])
+            if script == 'current_suite.py':
+                example = shlex.split(next(line for line in usage.stdout.splitlines() if line.startswith('  python3 ')))
+                self.assertEqual(example[:3], ['python3', '-B', 'oracle/harness/engine-page/current_suite.py'])
+                required = example[3:]
+                self.assertEqual(required, ['$HOME/repos/extensions', '.work/tmp/extension-suite'])
             cases = [([*required, '--bad'], '--bad')]
             if script == 'hacker_news.py':
                 cases.append(([*required, '--hydrogen', './chromium'], '--hydrogen'))

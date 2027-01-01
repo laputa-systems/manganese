@@ -2868,6 +2868,32 @@ implement consent or revocation. The published Crabc browser rejects this manife
 before DevTools starts. A matching distribution gives no credit for
 the seven component workflows.
 
+Reconstruct the pinned distribution from the extensions checkout
+without changing its working tree or running a build tool. The
+[extraction script](current_suite.py) checks the source asset digest
+and `install_current` checks all 30 paths and file digests.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+SUITE="$TMPDIR/extension-suite-a5b5f69e"
+python3 -B oracle/harness/engine-page/current_suite.py "$HOME/repos/extensions" "$SUITE"
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
+    unshare -Urn python3 -B oracle/harness/engine-page/transcript.py \
+    --current --suite "$SUITE" --browser "$BROWSER"
+```
+
+Use a new destination for each extraction. In the headless Manganese
+run, the [transcript test](transcript.py) compares the outgoing
+`Origin` and `Referer` on the same synthetic watch page with and
+without the installed package. Only `/youtubei/probe` should receive
+the rule's pair. `/youtubei-other/probe` and `/unrelated/probe` retain
+the original watch page as referrer and no origin. The harness
+fulfills all three requests at the interception point. Run
+`journey.py --case extension-rules` for separate server receipts on
+loopback and `--case extension-headers` for POST listener removal.
+These checks leave exact-package delivery and live rule revocation
+open.
+
 Run [package_wasm.py](package_wasm.py) with `--suite` pointing to
 `a5b5f69e` and `--browser` pointing to the static binary under
 the delegated journey limits. The reduced package uses the suite's

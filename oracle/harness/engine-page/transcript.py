@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from journey import (
-    banner, capture, enqueue, installed_session, peer_click, peer_command, peer_ctrl, peer_key, prepare_loopback, presented_png,
+    banner, capture, connected, enqueue, installed_session, peer_click, peer_command, peer_ctrl, peer_key, prepare_loopback, presented_png,
     renderer_pool, screenshot_png, text, wait_for_navigation, worker_session,
 )
 from right_click import package, suite_parser, wait_for
@@ -226,11 +226,36 @@ def blank_tab(client: capture.Cdp) -> str:
     return pages[0]['targetId']
 
 
-def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None) -> None:
+def check_request_headers(client: capture.Cdp, page: str, *, installed: bool) -> None:
+    origin = 'https://www.youtube.com'
+    client.send('Fetch.enable', {'patterns': [{'urlPattern': origin + '/*'}]}, session=page)
+    for path in ('/youtubei/probe', '/youtubei-other/probe', '/unrelated/probe'):
+        url = origin + path
+        text(client, page, f"""globalThis.requestResult = '';
+            fetch({json.dumps(url)}, {{credentials: 'omit'}})
+                .then(response => requestResult = String(response.ok), () => requestResult = 'error'); ''""")
+        pause = client.wait_event('Fetch.requestPaused', session=page, timeout=8)
+        request = pause['request']
+        if request['url'] != url or request['method'] != 'GET' or pause['resourceType'] != 'XHR':
+            raise ValueError(f'unexpected request for {path}')
+        fields = {key.lower(): value for key, value in request['headers'].items()}
+        if {'cookie', 'authorization'} & fields.keys():
+            raise ValueError('expected a credential-free request')
+        expected = (origin, origin + '/') if installed and path == '/youtubei/probe' else (None, VIDEO)
+        if (fields.get('origin'), fields.get('referer')) != expected:
+            raise ValueError(f'unexpected intercepted headers for {path} with installed={installed}')
+        client.send('Fetch.fulfillRequest', {'requestId': pause['requestId'], 'responseCode': 204}, session=page)
+        wait_for(client, page, 'requestResult', 'true')
+    print('intercepted three outgoing header pairs, installed =', installed, flush=True)
+
+
+def exercise(browser: Path | capture.Cdp, root: Path, tools: Path | None, *, check_rules: bool = False) -> None:
     with installed_session(browser, root, tools) as (client, desktop):
         original = blank_tab(client) if desktop is not None else None
         with capture.visit(client, 'data:text/html,blank') as page:
             video(client, page, desktop)
+            if check_rules:
+                check_request_headers(client, page, installed=True)
             for message, expected in [
                 ({'action': 'getTranscript', 'tabId': 2147483647}, {'error': 'External requests can only access the sending tab.'}),
                 ({'action': 'getTranscript'}, {'transcript': MARKDOWN}),
@@ -283,7 +308,13 @@ def main() -> None:
             capture.replay(args.hydrogen, profile, '', ['transcript'], lambda client, _: exercise(client, root, None))
         else:
             with renderer_pool.delegated():
-                exercise(args.browser.resolve(strict=True), root, args.tinyland)
+                browser = args.browser.resolve(strict=True)
+                rules = args.current and args.tinyland is None
+                if rules:
+                    with connected(browser) as client, capture.visit(client, 'data:text/html,blank') as page:
+                        video(client, page, None)
+                        check_request_headers(client, page, installed=False)
+                exercise(browser, root, args.tinyland, check_rules=rules)
 
 
 if __name__ == '__main__':
