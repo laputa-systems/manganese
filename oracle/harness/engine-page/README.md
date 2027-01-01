@@ -2624,6 +2624,63 @@ even though it reports a secure context. Check realm creation and the
 browser's storage services separately. This standalone reproduction
 remains outside the passing journey count.
 
+### Ladybird storage controls
+
+[upstream_storage_linux.sh](upstream_storage_linux.sh) builds the unmodified
+LibWebView stores and their LibTest suites from a donor tree. Use the
+[prebuilt donor](../engine-closure/README.md) at
+`1f8ec02e2e85d75e49e53f60400306f667f28ce9`, then the separate
+`495196aa4ade6d55b10223dcad6c07cdad18138d` checkout with its own
+dynamic dependencies. On Threadripper, set `PIN` and `REFRESH` to their
+absolute paths. Keep test databases in checkout scratch.
+
+```sh
+set -eu
+export TMPDIR="$PWD/.work/tmp"
+mkdir -p "$TMPDIR"
+for tree in "$PIN" "$REFRESH"; do
+    LADYBIRD_ROOT="$tree" agent-admit --memory-max 3G --wait 30m -- \
+        cpu-slot run --cpus 2 -- sh oracle/harness/engine-page/upstream_storage_linux.sh
+done
+```
+
+Both trees passed the same six IndexedDB, 20 service worker store and
+14 Cache Storage cases. The 14 compiled sources were identical. The
+sorted case names hashed to
+`aa5552cc79eab760acf7523fe915436f5ae2cfaeeec9122238277400565db5f0`.
+Removing a completed case or substituting a duplicate failed the check.
+The dynamic libraries and SQLite are reference inputs only. Their
+hashes identify the local builds used for comparison.
+
+The separate [IndexedDB backend](https://github.com/LadybirdBrowser/ladybird/tree/1f8ec02e2e85d75e49e53f60400306f667f28ce9/Libraries/LibWebCommon/Rust/src/indexed_db/backend)
+exercised both stores using typed requests and decoded events. To
+repeat the process restart test on Threadripper, keep the same two
+trees, add `$HOME/.cargo/bin` to `PATH` and run the following.
+
+```sh
+export PIN REFRESH
+receipt="$HOME/.local/share/manganese/indexed-db-53f9f37f"
+agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 2 -- \
+    unshare -Urn prlimit --core=0:0 -- sh "$receipt/reproduce.sh"
+```
+
+The first process committed different bytes under two storage keys
+with identical database, store and record names. It aborted an insert
+and rejected a lower database version. A second process committed an
+update under the second key and read back its own pending overwrite
+under the first. After killing that process, a third reopened the last
+committed values. Both same-build runs and both upgrade and rollback
+directions produced the same transcript of 58 typed requests and 39 event
+batches. Committing the overwrite first made the check detect it in
+both directions.
+
+Reuse the upstream transaction backend when connecting the client.
+The test uses opaque byte values, explicit keys and the upstream
+SQLite schema. It does not exercise renderer identity, structured
+cloning, Blob files or Chromium's LevelDB format. Keep
+[profile interchange](../../../docs/appliance-contract.md) and the
+three-launch desktop witness as separate requirements.
+
 ### Persistent storage across origins and extensions
 
 Run [storage_reopen.py](storage_reopen.py) with the same limits and
