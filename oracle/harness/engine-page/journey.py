@@ -6911,6 +6911,36 @@ def retire_injection(client: capture.Cdp, identity: str, page: str, popup: str) 
     print('worker closure cancelled the injection and the new worker ignored its late result', flush=True)
 
 
+def native_map_refusals(client: capture.Cdp, page: str, popup: str) -> None:
+    for shape, change in [
+        ('accessor', """Object.defineProperty(items, 'tea', {
+            enumerable:true, get(){ document.title = 'Getter ran'; return 2; }
+        })"""),
+        ('cycle', 'items.self = items'),
+    ]:
+        expression = f"""(() => {{
+            const items = new Map();
+            {change};
+            document.title = 'Page {shape}';
+            return items;
+        }})()"""
+        try:
+            client.evaluate(page, expression, timeout=10)
+        except capture.CdpError as error:
+            if error.error.get('code') != -32000:
+                raise
+        else:
+            raise ValueError(f'copied a page map with {shape}')
+        if text(client, page, 'document.title') != f'Page {shape}':
+            raise ValueError(f'page map with {shape} did not reach the copier intact')
+        result = client.evaluate(popup, f"""chrome.tabs.query({{active:true, currentWindow:true}}).then(
+            ([tab]) => chrome.runtime.sendMessage({{tabId:tab.id, map:{json.dumps(shape)}}}))""", timeout=10)
+        if result != 'denied' or text(client, page, 'document.title') != f'Script {shape}':
+            raise ValueError(f'isolated map with {shape} did not fail without side effects')
+    text(client, page, "document.title = 'Order 2'")
+    print('page and injected maps refused accessors and cycles without running getters', flush=True)
+
+
 def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) -> None:
     worker = """let held;
     chrome.runtime.onMessage.addListener((request, sender, respond) => {
@@ -6929,8 +6959,16 @@ def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) 
         async function apply() {
             const target = {tabId};
             if (request.map) {
-                const [frame] = await chrome.scripting.executeScript({target, func: () => {
+                const [frame] = await chrome.scripting.executeScript({target, args:[request.map], func: shape => {
                     const items = new Map([['internal', 17]]);
+                    if (shape === 'accessor' || shape === 'cycle') {
+                        if (shape === 'cycle') items.self = items;
+                        else Object.defineProperty(items, 'tea', {
+                            enumerable:true, get(){ document.title = 'Getter ran'; return 2; }
+                        });
+                        document.title = 'Script ' + shape;
+                        return items;
+                    }
                     items.order = {name:'tea', quantity:2};
                     return [new Map(), items];
                 }});
@@ -7062,6 +7100,8 @@ def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) 
                     if copied != [{}, {'order': {'name': 'tea', 'quantity': 2}}]:
                         raise ValueError(f'unexpected scripting map result: {copied!r}')
                     print('map result copied only its own data fields', flush=True)
+                    if isinstance(browser, Native):
+                        native_map_refusals(client, page, session)
                 if isinstance(browser, Native):
                     extension_world_limit(client, page, injected=grant)
                 if grant and isinstance(browser, Native):

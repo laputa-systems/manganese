@@ -2350,7 +2350,13 @@ copies its own enumerable data properties with string keys. The map
 entries are internal, so `new Map([['tea', 2]])` produces `{}`.
 The `promises` and `extension-scripting` journeys compare the page
 and isolated world with Hydrogen r2. The installed Allow Right-Click
-file returns an empty map after it restores the page.
+file returns an empty map after it restores the page. The native
+journey also checks that both paths refuse enumerable accessors
+without invoking them, and refuse cycles. Each script changes the
+title immediately before returning its map. A getter would change it
+again. The static page uses the LibWeb probe's descriptor walk in
+`tools/libweb-probe/navigation.rs`. Vanadium's separate `web-page`
+interpreter has its own return-value contract.
 
 A top-frame file can also run in the main world with no extension
 capabilities. An all-frames
