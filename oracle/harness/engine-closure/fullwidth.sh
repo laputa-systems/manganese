@@ -1,11 +1,20 @@
 #!/bin/sh
 set -eu
+case "$#:${1-}" in
+    0:) ;;
+    1:--help|1:-h)
+        echo 'Usage: sh oracle/harness/engine-closure/fullwidth.sh'
+        echo 'Run on Threadripper with TMPDIR, LADYBIRD_ROOT, NODE_BUILD and GRAPHEME_TEST.'
+        echo 'Ctrl-C stops after the current command and discards temporary results (130).'
+        echo 'A second Ctrl-C forces exit during cleanup and may leave temporary files.'
+        exit 0 ;;
+    *) echo 'expected no arguments, see --help' >&2; exit 2 ;;
+esac
 : "${TMPDIR:?}" "${LADYBIRD_ROOT:?}" "${NODE_BUILD:?}" "${GRAPHEME_TEST:?}"
 test "$(hostname)" = threadripper
 export LC_ALL=C
 root=$PWD/oracle/harness
 p=$root/engine-page
-d=$(mktemp -d "$TMPDIR/width.XXXXXXXX")
 donor=$LADYBIRD_ROOT
 build=$donor/Build/release
 ports=$donor/Build/release-deps/x64-linux-dynamic
@@ -14,19 +23,29 @@ printf '%s  %s\n' e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793
     b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d "$archive" \
     64be4577e8a73cae0f4c8652b6432b11dd326da26344235205ffd691a48c21d0 "$NODE_BUILD/rust/icu4x/node-icu4x.h" | sha256sum -c -
 u=Libraries/LibUnicode
+d=
+cleanup() {
+    if [ -n "$d" ]; then
+        rm -rf "$d" || echo "Could not remove $d" >&2
+    fi
+}
 interrupt() {
     trap - EXIT
-    trap : HUP INT QUIT TERM
+    for sig in HUP INT QUIT TERM; do
+        trap "exec kill -s $sig $$" "$sig"
+    done
     echo 'Interrupted. Removing the partial segmentation comparison.' >&2
-    rm -rf "$d" || echo "Could not remove $d" >&2
+    cleanup
     # ash ignores QUIT after "trap -". Exec resets caught signals to their defaults.
     exec kill -s "$1" "$$"
 }
-trap 'status=$?; rm -rf "$d" || echo "Could not remove $d" >&2; exit "$status"' EXIT
+trap 'status=$?; cleanup; exit "$status"' EXIT
 trap 'interrupt HUP' HUP
 trap 'interrupt INT' INT
 trap 'interrupt QUIT' QUIT
 trap 'interrupt TERM' TERM
+# Let mktemp report the chosen path before processing a group signal.
+d=$(trap '' HUP INT QUIT TERM; exec mktemp -d "$TMPDIR/width.XXXXXXXX")
 echo "proof_dir=$d"
 pin=$(cat "$root/wpt/ladybird.rev")
 revision=$(git -C "$donor" rev-parse HEAD)
