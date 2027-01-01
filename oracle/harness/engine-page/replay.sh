@@ -305,7 +305,7 @@ if [ "$variant" = static ]; then
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
         AK/Rust/src/lib.rs AK/Rust/src/region.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
         Libraries/LibURL/Rust/src/url/scheme.rs Libraries/LibCrypto/Rust/src/lib.rs \
-        Libraries/LibCrypto/Rust/Cargo.toml \
+        Libraries/LibCrypto/Rust/Cargo.toml Libraries/LibWebView/Rust/Cargo.toml \
         Libraries/LibCrypto/Rust/src/openssl.rs Libraries/LibCrypto/Rust/src/sys.rs \
         Libraries/LibCrypto/Rust/src/key.rs Libraries/LibCrypto/Rust/src/ml.rs \
         Libraries/LibCrypto/Rust/src/hybrid.rs Libraries/LibCrypto/Rust/src/ec.rs \
@@ -393,6 +393,10 @@ if [ "$variant" = static ]; then
     sha256sum "$patches/rsa-provider.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/der-provider.patch"
     sha256sum "$patches/der-provider.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/okp448-provider.patch"
+    sha256sum "$patches/okp448-provider.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/ocb-provider.patch"
+    sha256sum "$patches/ocb-provider.patch"
     cp "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs" "$root/Libraries/LibCrypto/Rust/src/"
     sha256sum "$patches/aes-aead.patch" "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"

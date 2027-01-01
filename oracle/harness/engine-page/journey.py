@@ -2668,6 +2668,20 @@ def runtime(client: capture.Cdp) -> None:
                         const sig = await subtle.sign(name, first.privateKey, message);
                         if (!await subtle.verify(name, first.publicKey, sig, message) ||
                             await subtle.verify(name, second.publicKey, sig, message)) return name + ': verify';
+                        if (name === 'Ed448') {
+                            const max = {name, context: new Uint8Array(255)};
+                            const signed = await subtle.sign(max, first.privateKey, message);
+                            if (!await subtle.verify(max, first.publicKey, signed, message) ||
+                                await subtle.verify(name, first.publicKey, signed, message)) return name + ': context';
+                            const long = {name, context: new Uint8Array(256)};
+                            for (const operation of [
+                                () => subtle.sign(long, first.privateKey, message),
+                                () => subtle.verify(long, first.publicKey, signed, message),
+                            ]) {
+                                try { await operation(); return name + ': accepted long context'; }
+                                catch (error) { if (error.name !== 'OperationError') throw error; }
+                            }
+                        }
                     } else {
                         const derive = async (key, peer) => new Uint8Array(await subtle.deriveBits(
                             {name, public: peer.publicKey}, key.privateKey, length * 8));
@@ -2685,6 +2699,33 @@ def runtime(client: capture.Cdp) -> None:
         if generated != 'Ed25519|X25519|Ed448|X448':
             raise ValueError(f'wrong WebCrypto key generation result {generated!r}')
         print('WebCrypto key generation checked', generated, flush=True)
+        ocb = client.evaluate(page, """(async () => {
+            const name = 'AES-OCB';
+            const {subtle} = crypto;
+            const data = new Uint8Array([0, 9, 18, 255]);
+            let count = 0;
+            for (const size of [16, 24, 32]) {
+                const key = await subtle.importKey('raw-secret', new Uint8Array(size), name, false, ['encrypt', 'decrypt']);
+                for (const length of [1, 5, 6, 12, 15]) {
+                    for (const tagLength of [64, 96, 128]) {
+                        const iv = new Uint8Array(length).fill(tagLength);
+                        const params = {name, iv, tagLength, additionalData: data};
+                        const bytes = new Uint8Array(await subtle.encrypt(params, key, data));
+                        if (bytes.length !== data.length + tagLength / 8) return 'length';
+                        const decoded = new Uint8Array(await subtle.decrypt(params, key, bytes));
+                        if (decoded.length !== data.length || !decoded.every((byte, i) => byte === data[i])) return 'content';
+                        bytes[bytes.length - 1] ^= 1;
+                        try { await subtle.decrypt(params, key, bytes); return 'accepted changed tag'; }
+                        catch (error) { if (error.name !== 'OperationError') throw error; }
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        })().catch(error => error.name + " " + error.message)""", timeout=6)
+        if ocb != 45:
+            raise ValueError(f'wrong WebCrypto AES-OCB result {ocb!r}')
+        print('WebCrypto AES-OCB checked', ocb, flush=True)
         generated = client.evaluate(page, """(async () => {
             const {subtle} = crypto;
             const same = (x, y) => {

@@ -1,5 +1,5 @@
 def port: if type == "object" then .name else . end;
-["brotli","harfbuzz","icu","openssl","simdutf","skia","zlib","zmij"] as $want |
+["brotli","harfbuzz","icu","simdutf","skia","zlib","zmij"] as $want |
 del(.features) |
 .dependencies |= map(select(port as $name | ($want | index($name)) != null)) |
 .dependencies |= map(if type == "object" and .name == "skia" and .platform == "linux | bsd"

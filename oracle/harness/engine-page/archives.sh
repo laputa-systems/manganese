@@ -80,6 +80,8 @@ while IFS= read -r object; do
     case "$object" in
         Tests/*|Libraries/LibTest/*) echo "test in page link: $object" >&2; exit 1 ;;
         */LibGfx.dir/ImageFormats/JPEGWriter.cpp.o) continue ;;
+        */LibCrypto.dir/Authentication/HMAC.cpp.o|*/LibCrypto.dir/Hash/Hash.cpp.o|*/LibCrypto.dir/OpenSSLRandom.cpp.o) continue ;;
+        */LibWebCommon.dir/HTML/RendererSeed.cpp.o) continue ;;
         */LibRequests/*/Request.cpp.o) ;;
         */LibRequests/*|*/RequestServer/*) continue ;;
         */LibCamera/*|*/WebRTCClient/*|*/MediaCapture/CameraVideoSource.cpp.o) continue ;;
@@ -92,7 +94,7 @@ done <"$stage/cpp" >"$stage/page-objects"
 jaq -er --arg march "$march" --arg root "$PWD" --arg ports "$ports" --rawfile page "$stage/page-objects" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
-test "$units" -eq 951 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+test "$units" -eq 947 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
 awk 'FNR == NR { selected[$1] = 1; next }
     !($1 in selected) { print "missing page or CSS object", $1; lost++ }
     END { if (lost) exit 1 }' "$stage/units" "$stage/css-objects" "$stage/page-objects" >&2
@@ -129,7 +131,12 @@ test "$test_count" -eq 23 || { echo 'unexpected LibGC test inputs' >&2; exit 1; 
         input "$out/static-cargo/$triple/release/${archive##*/}"
     done <"$stage/archives"
     input "$stage/libnode_icu4x.a"
-    for file in "$ports/lib"/*.a; do input "$file"; done
+    for file in "$ports/lib"/*.a; do
+        case "$file" in
+            */libcrypto.a|*/libssl.a) echo "unexpected OpenSSL archive: $file" >&2; exit 1 ;;
+        esac
+        input "$file"
+    done
     if [ "$triple" = "$host" ]; then
         builtins=$(clang -print-libgcc-file-name)
         input /usr/lib/libstdc++.a

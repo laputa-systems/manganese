@@ -1146,9 +1146,15 @@ The amd64 output matched the original path byte for byte.
 Verify the local records under
 `~/.local/share/manganese/arm64-page-ef6425ce` with
 `sha256sum -c SHA256`. The check stops before the final browser link.
-Some donor objects still reference OpenSSL and ICU4C. Their headers
-do not supply target libraries. Require the replacement providers,
-a full link and separate guest checks at both page sizes.
+The earlier selection still referenced OpenSSL and ICU4C. The
+[page link](archives.sh) now excludes the unused RendererSeed,
+HMAC, Hash and OpenSSLRandom objects and requires 924 page and 23
+collector C++ units. Both targets use this selector. The port set
+omits OpenSSL and the archive list rejects libcrypto and libssl.
+[Both browser links](browser_linux.sh) also require an unstripped
+symbol table without OpenSSL entry points. Keep the host donor for
+the [provider comparison](../engine-closure/README.md). ICU4C target
+references, the full link and separate guest checks remain open.
 
 ### ARM64 page geometry
 

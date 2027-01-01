@@ -409,6 +409,24 @@ unchanged. [Compare against the donor](aes-aead.rs) with all three key
 sizes, truncated tags and varied IVs. The LibCrypto boundary retains
 the provider’s 128-byte IV limit and empty key wrap update behavior.
 
+The [OCB overlay](../engine-page/ocb-provider.patch) uses the
+detached-tag API in [oxi-ssl-symm 1.0.0](https://docs.rs/oxi-ssl-symm/1.0.0/oxi_ssl_symm/struct.AesOcb.html)
+(Apache-2.0). This Rust crate adds no native library. Its two
+dependencies are already in the browser lock. Move the donor overlay
+to the browser's zeroize 1.9.2. Cache the crate with
+`cargo info --registry crates-io oxi-ssl-symm@1.0.0` before the
+offline replay. Neither the pinned Graviola nor RustCrypto's ocb3
+covers all 15 nonce lengths. Do not pad or remap short nonces.
+
+Compare decrypted and encrypted bytes with the donor for all three
+AES key sizes, 1–15 byte IVs, 64-, 96- and 128-bit tags and eight
+message and additional-data length pairs. Require rejection after
+changing a tag on every record. Separately compare invalid parameters
+and short ciphertexts. The [runtime journey](../engine-page/journey.py)
+crosses the browser bindings for 45 of these combinations, plus the
+Ed448 context limit. These checks cover interoperability. Independent
+provider review is still required before release.
+
 The [Argon2 overlay](../engine-page/argon2.patch) uses the unchanged
 `hash_into_with_ad` API of `argon2-rust` 1.1.0 (MIT). Populate the host
 registry with `cargo info argon2-rust@1.1.0` before going offline.
@@ -439,7 +457,21 @@ keeps the upstream Web Crypto rejection rules. The key handles
 distinguish private and public material without changing the stored
 tags, bytes or public API. [The comparison](okp.rs) checks raw key
 lengths, generation, stored-key round trips, DER, signatures and
-shared secrets against the donor. Ed448 and X448 still use OpenSSL.
+shared secrets against the donor.
+
+The [448-bit key overlay](../engine-page/okp448-provider.patch) uses
+RustCrypto's Ed448 signing and X448 static agreement APIs. The private
+X448 handle retains the original bytes in zeroizing storage. Rebuilding
+a key from the library's normalized form would change subsequent
+exports. Check the peer at agreement and the Ed448 encoding at
+verification. Compare signatures with empty, application and 255-byte
+contexts, including a mismatch, and round-trip imported private bytes.
+
+Graviola supplies neither operation at this pin. The four additional
+locked crates are ed448 0.5.0, ed448-goldilocks 0.14.0-pre.15,
+hash2curve 0.14.0 and x448 0.14.0-pre.12. These prerelease providers
+are development candidates pending independent cryptographic review
+and a decision on release dependencies.
 
 Generation imports fresh private bytes through the same API as
 PKCS#8. It asks LibCrypto for the seed. In the static page build
@@ -557,7 +589,7 @@ for all twelve supported algorithm identifiers. They cover trailing
 input, truncated structures, empty and populated attributes, EC keys
 with and without embedded parameters and compressed or uncompressed
 points, the Hydrogen RSA pair and the six module-lattice key types.
-The unmodified provider runs six tests and the replacement runs 26
+The unmodified provider runs six tests and the replacement runs 28
 in each direction. This comparison does not cover XPI certificates.
 
 Compare the donor and replacement providers outside confinement.
@@ -573,6 +605,8 @@ lib=Libraries/LibCrypto/Rust
 mkdir -p "$copy/$lib/src"
 cp Cargo.lock "$copy/"
 cp "$lib/Cargo.toml" "$copy/$lib/"
+mkdir -p "$copy/Libraries/LibWebView/Rust"
+cp Libraries/LibWebView/Rust/Cargo.toml "$copy/Libraries/LibWebView/Rust/"
 for file in lib openssl key sys ml hybrid ec rsa key_info der; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
@@ -586,6 +620,8 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/hybrid.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/ec-provider.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/rsa-provider.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/der-provider.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/okp448-provider.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/ocb-provider.patch"
 cp "$patches/ml-provider.rs" "$patches/ec-provider.rs" "$patches/page-rng.rs" "$copy/$lib/src/"
 mkdir -p "$copy/AK/Rust/src"
 awk '/^--- a\// { emit = ($2 == "a/AK/Rust/src/lib.rs") } emit' "$patches/page-entropy.patch" >"$copy/random.patch"
@@ -652,9 +688,12 @@ llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
 `Runtime.evaluate` with promise resolution on each browser. Compare all
 fields with the previous build, including a rejected HMAC verification.
-The remaining public-key algorithms, certificate handling and AES-OCB
-still require OpenSSL. Check both
-final link inventories even when the differential tests pass.
+Only the separately selected donor WebView consumes the XPI
+certificate API. Its Cargo dependency enables `webview-xpi`, retaining
+the original verifier. The embedded page build excludes WebView.
+Only the comparison tests and WebView compile OpenSSL bindings.
+Check the final browser symbols and both link inventories even when
+the differential tests pass.
 
 For the additional CBC and CTR comparison, import raw keys with both
 usages and lengths of 128, 192 and 256 bits. Use bytes starting at zero
