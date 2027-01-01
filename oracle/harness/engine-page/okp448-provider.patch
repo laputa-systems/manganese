@@ -1,0 +1,580 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1081,6 +1081,30 @@
+ ]
+
+ [[package]]
++name = "ed448"
++version = "0.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ae112a25f86ae3598d4e8533ed1e65149cec6eb21918e7a6f4c06dddec370263"
++dependencies = [
++ "signature",
++]
++
++[[package]]
++name = "ed448-goldilocks"
++version = "0.14.0-pre.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b805154de2e68f59874ec217ca36790dcffe500cd872c60fe509d28d0814a74d"
++dependencies = [
++ "ed448",
++ "elliptic-curve",
++ "hash2curve",
++ "rand_core 0.10.1",
++ "shake",
++ "signature",
++ "subtle",
++]
++
++[[package]]
+ name = "either"
+ version = "1.16.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1452,6 +1476,16 @@
+ ]
+
+ [[package]]
++name = "hash2curve"
++version = "0.14.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1eaf40612d7d854743e7189228a6d528f0f6e8502cf6a0cb831d28a218b7f3f6"
++dependencies = [
++ "digest 0.11.3",
++ "elliptic-curve",
++]
++
++[[package]]
+ name = "hashbrown"
+ version = "0.15.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -2098,6 +2132,7 @@
+  "cbc",
+  "cipher",
+  "ctr",
++ "ed448-goldilocks",
+  "ghash",
+  "graviola",
+  "hkdf",
+@@ -2117,6 +2152,7 @@
+  "spki",
+  "subtle",
+  "tiny-keccak",
++ "x448",
+  "zeroize",
+ ]
+
+@@ -5395,6 +5431,16 @@
+  "zeroize",
+ ]
+
++[[package]]
++name = "x448"
++version = "0.14.0-pre.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1c166d06b9fa4328c890d46bda797269fb6aeca96393aeaad0e74b4b11550e06"
++dependencies = [
++ "ed448-goldilocks",
++ "zeroize",
++]
++
+ [[package]]
+ name = "x509-parser"
+ version = "0.16.0"
+--- a/Libraries/LibCrypto/Rust/Cargo.toml
++++ b/Libraries/LibCrypto/Rust/Cargo.toml
+@@ -20,6 +20,9 @@
+ ml-dsa = { version = "=0.1.2", default-features = false, features = ["rand_core", "zeroize"] }
+ ml-kem = { version = "=0.3.4", default-features = false, features = ["zeroize"] }
+
++ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing"] }
++x448 = { version = "=0.14.0-pre.12", default-features = false, features = ["static_secrets"] }
++
+ p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+ p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+ p521 = { version = "=0.14.1", default-features = false, features = ["ecdsa", "ecdh"] }
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -21,9 +21,9 @@
+ use graviola::signing::eddsa::{Ed25519SigningKey, Ed25519VerifyingKey};
+ use zeroize::Zeroizing;
+ use key::Key;
+-use openssl::{Cipher, CipherContext, Pkey};
++use openssl::{Cipher, CipherContext};
+ #[cfg(test)]
+-use openssl::end_parameter;
++use openssl::{Pkey, end_parameter};
+
+ mod aes_block;
+ mod aes_gcm_parameters;
+@@ -675,29 +675,30 @@
+ pub(crate) enum OkpPublicKey {
+     Ed25519([u8; 32]),
+     X25519(x25519::PublicKey),
+-    Ed448(Pkey),
+-    X448(Pkey),
++    Ed448([u8; 57]),
++    X448([u8; 56]),
+ }
+
+ pub(crate) enum OkpPrivateKey {
+     Ed25519(Box<Ed25519SigningKey>),
+     X25519(x25519::StaticPrivateKey),
+-    Ed448(Pkey),
+-    X448(Pkey),
++    Ed448(Box<ed448_goldilocks::SigningKey>),
++    // Web Crypto must re-export the input octets, while the library normalizes the scalar on import.
++    X448(Zeroizing<[u8; 56]>),
+ }
+
+ impl OkpPublicKey {
+-    fn raw(&self) -> Result<Vec<u8>, CryptoError> {
++    fn raw(&self) -> Vec<u8> {
+         match self {
+-            Self::Ed25519(bytes) => Ok(bytes.to_vec()),
+-            Self::X25519(key) => Ok(key.as_bytes().to_vec()),
+-            Self::Ed448(key) | Self::X448(key) => key.raw_public_key(),
++            Self::Ed25519(bytes) => bytes.to_vec(),
++            Self::X25519(key) => key.as_bytes().to_vec(),
++            Self::Ed448(bytes) => bytes.to_vec(),
++            Self::X448(bytes) => bytes.to_vec(),
+         }
+     }
+
+     pub(crate) fn stored(&self) -> StoredKey {
+-        let bytes = self.raw().expect("An OKP public key has a raw encoding");
+-        StoredKey::new(HandleTag::OkpPublic, vec![SecretBytes::new(bytes)])
++        StoredKey::new(HandleTag::OkpPublic, vec![SecretBytes::new(self.raw())])
+     }
+ }
+
+@@ -706,30 +707,33 @@
+         Ok(match curve {
+             OkpCurve::Ed25519 => Self::Ed25519(Box::new(Ed25519SigningKey::from_bytes(bytes).map_err(|_| CryptoError::Backend)?)),
+             OkpCurve::X25519 => Self::X25519(x25519::StaticPrivateKey::try_from_slice(bytes).map_err(|_| CryptoError::Backend)?),
+-            OkpCurve::Ed448 => Self::Ed448(Pkey::from_raw_private_key(c"ED448", bytes)?),
+-            OkpCurve::X448 => Self::X448(Pkey::from_raw_private_key(c"X448", bytes)?),
++            OkpCurve::Ed448 => Self::Ed448(Box::new(
++                ed448_goldilocks::SigningKey::try_from(bytes).map_err(|_| CryptoError::Backend)?,
++            )),
++            OkpCurve::X448 => Self::X448(Zeroizing::new(bytes.try_into().map_err(|_| CryptoError::Backend)?)),
+         })
+     }
+
+-    fn raw(&self) -> Result<SecretBytes, CryptoError> {
+-        match self {
+-            Self::Ed25519(key) => Ok(SecretBytes::new(Zeroizing::new(key.as_seed()).to_vec())),
+-            Self::X25519(key) => Ok(SecretBytes::new(Zeroizing::new(key.as_bytes()).to_vec())),
+-            Self::Ed448(key) | Self::X448(key) => key.raw_private_key(),
+-        }
++    fn raw(&self) -> SecretBytes {
++        SecretBytes::new(match self {
++            Self::Ed25519(key) => Zeroizing::new(key.as_seed()).to_vec(),
++            Self::X25519(key) => Zeroizing::new(key.as_bytes()).to_vec(),
++            Self::Ed448(key) => key.as_bytes().to_vec(),
++            Self::X448(seed) => seed.to_vec(),
++        })
+     }
+
+     pub(crate) fn stored(&self) -> StoredKey {
+-        StoredKey::new(HandleTag::OkpPrivate, vec![self.raw().expect("An OKP private key has a raw encoding")])
++        StoredKey::new(HandleTag::OkpPrivate, vec![self.raw()])
+     }
+
+-    fn public_key(&self) -> Result<OkpPublicKey, CryptoError> {
+-        Ok(match self {
++    fn public_key(&self) -> OkpPublicKey {
++        match self {
+             Self::Ed25519(key) => OkpPublicKey::Ed25519(key.public_key().as_bytes()),
+             Self::X25519(key) => OkpPublicKey::X25519(key.public_key()),
+-            Self::Ed448(key) => OkpPublicKey::Ed448(Pkey::from_raw_public_key(c"ED448", &key.raw_public_key()?)?),
+-            Self::X448(key) => OkpPublicKey::X448(Pkey::from_raw_public_key(c"X448", &key.raw_public_key()?)?),
+-        })
++            Self::Ed448(key) => OkpPublicKey::Ed448(key.verifying_key().to_bytes()),
++            Self::X448(seed) => OkpPublicKey::X448(*x448::PublicKey::from(&x448::StaticSecret::from(**seed)).as_bytes()),
++        }
+     }
+
+     fn curve(&self) -> OkpCurve {
+@@ -758,7 +762,7 @@
+     fill_with_random(&mut seed)?;
+     let private_key = OkpPrivateKey::from_bytes(curve, &seed)?;
+     Ok(KeyPair {
+-        public_key: KeyHandle(Key::OkpPublic(private_key.public_key()?)),
++        public_key: KeyHandle(Key::OkpPublic(private_key.public_key())),
+         private_key: KeyHandle(Key::OkpPrivate(private_key)),
+     })
+ }
+@@ -771,8 +775,8 @@
+             // Web Crypto imports a 32-byte encoding. Verify checks the point when consuming it.
+             OkpCurve::Ed25519 => OkpPublicKey::Ed25519(bytes.try_into().map_err(|_| CryptoError::Backend)?),
+             OkpCurve::X25519 => OkpPublicKey::X25519(x25519::PublicKey::try_from_slice(bytes).map_err(|_| CryptoError::Backend)?),
+-            OkpCurve::Ed448 => OkpPublicKey::Ed448(Pkey::from_raw_public_key(c"ED448", bytes)?),
+-            OkpCurve::X448 => OkpPublicKey::X448(Pkey::from_raw_public_key(c"X448", bytes)?),
++            OkpCurve::Ed448 => OkpPublicKey::Ed448(bytes.try_into().map_err(|_| CryptoError::Backend)?),
++            OkpCurve::X448 => OkpPublicKey::X448(bytes.try_into().map_err(|_| CryptoError::Backend)?),
+         })
+     }))
+ }
+@@ -780,15 +784,15 @@
+ /// The raw public key of an OKP public key, or of the public key of an OKP private key.
+ pub fn okp_raw_public_key(key: &KeyHandle) -> Result<Vec<u8>, CryptoError> {
+     match &key.0 {
+-        Key::OkpPublic(key) => key.raw(),
+-        Key::OkpPrivate(key) => key.public_key()?.raw(),
++        Key::OkpPublic(key) => Ok(key.raw()),
++        Key::OkpPrivate(key) => Ok(key.public_key().raw()),
+         _ => Err(CryptoError::Backend),
+     }
+ }
+
+ pub fn okp_raw_private_key(key: &KeyHandle) -> Result<SecretBytes, CryptoError> {
+     match &key.0 {
+-        Key::OkpPrivate(key) => key.raw(),
++        Key::OkpPrivate(key) => Ok(key.raw()),
+         _ => Err(CryptoError::Backend),
+     }
+ }
+@@ -799,7 +803,11 @@
+             let secret = key.diffie_hellman(peer).map_err(|_| CryptoError::Backend)?;
+             Ok(SecretBytes::new(secret.0.to_vec()))
+         }
+-        (Key::OkpPrivate(OkpPrivateKey::X448(key)), Key::OkpPublic(OkpPublicKey::X448(peer))) => openssl::derive(key, peer, false),
++        (Key::OkpPrivate(OkpPrivateKey::X448(seed)), Key::OkpPublic(OkpPublicKey::X448(bytes))) => {
++            let peer = x448::PublicKey::from_bytes(bytes).ok_or(CryptoError::Backend)?;
++            let secret = x448::StaticSecret::from(**seed).diffie_hellman(&peer);
++            Ok(SecretBytes::new(secret.as_bytes().to_vec()))
++        }
+         _ => Err(CryptoError::Backend),
+     }
+ }
+@@ -807,7 +815,10 @@
+ pub fn okp_sign(private_key: &KeyHandle, message: &[u8], context: &[u8]) -> Result<Vec<u8>, CryptoError> {
+     match &private_key.0 {
+         Key::OkpPrivate(OkpPrivateKey::Ed25519(key)) => Ok(key.sign(message).to_vec()),
+-        Key::OkpPrivate(OkpPrivateKey::Ed448(key)) => openssl::digest_sign(key, None, &openssl::context_string_parameters(context), message),
++        Key::OkpPrivate(OkpPrivateKey::Ed448(key)) => {
++            let signature = key.sign_ctx(context, message).map_err(|_| CryptoError::Backend)?;
++            Ok(signature.to_bytes().to_vec())
++        }
+         _ => Err(CryptoError::Backend),
+     }
+ }
+@@ -874,13 +885,18 @@
+             }
+             Ok(Ed25519VerifyingKey::from_bytes(bytes).and_then(|key| key.verify(signature, message)).is_ok())
+         }
+-        Key::OkpPublic(OkpPublicKey::Ed448(key)) => openssl::digest_verify(
+-            key,
+-            None,
+-            &openssl::context_string_parameters(context),
+-            message,
+-            signature,
+-        ),
++        Key::OkpPublic(OkpPublicKey::Ed448(bytes)) => {
++            if context.len() > u8::MAX as usize {
++                return Err(CryptoError::Backend);
++            }
++            let (Ok(key), Ok(signature)) = (
++                ed448_goldilocks::VerifyingKey::from_bytes(bytes),
++                ed448_goldilocks::Signature::from_slice(signature),
++            ) else {
++                return Ok(false);
++            };
++            Ok(key.verify_ctx(&signature, context, message).is_ok())
++        }
+         _ => Err(CryptoError::Invalid("The algorithm does not sign")),
+     }
+ }
+@@ -894,12 +910,12 @@
+                 OkpPublicKey::Ed448(_) => OkpCurve::Ed448,
+                 OkpPublicKey::X448(_) => OkpCurve::X448,
+             };
+-            Ok(der::subject_public_key_info(KeyAlgorithm::Okp(curve).oid(), None, &public_key.raw()?))
++            Ok(der::subject_public_key_info(KeyAlgorithm::Okp(curve).oid(), None, &public_key.raw()))
+         }
+         Key::OkpPrivate(key) => {
+             // https://www.rfc-editor.org/rfc/rfc8410#section-7
+             // CurvePrivateKey ::= OCTET STRING
+-            let private_key = SecretBytes::new(der::element(der::OCTET_STRING, &[&key.raw()?]));
++            let private_key = SecretBytes::new(der::element(der::OCTET_STRING, &[&key.raw()]));
+             Ok(der::private_key_info(
+                 KeyAlgorithm::Okp(key.curve()).oid(),
+                 None,
+@@ -912,7 +928,7 @@
+
+ pub fn public_key_for_private_key(key: &KeyHandle) -> Option<KeyHandle> {
+     if let Key::OkpPrivate(private_key) = &key.0 {
+-        return Some(KeyHandle(Key::OkpPublic(private_key.public_key().ok()?)));
++        return Some(KeyHandle(Key::OkpPublic(private_key.public_key())));
+     }
+     ml::public_key_for_private_key(key)
+         .or_else(|| hybrid::public_key_for_private_key(key))
+--- a/Libraries/LibCrypto/Rust/src/openssl.rs
++++ b/Libraries/LibCrypto/Rust/src/openssl.rs
+@@ -7,9 +7,10 @@
+ //! Safe wrappers around the OpenSSL calls that libcrypto_rust makes. A failed call's reasons are dropped from OpenSSL's
+ //! error queue, and it fails with CryptoError::Backend.
+
+-use core::ffi::{CStr, c_int, c_long};
++use core::ffi::{c_int, c_long};
++#[cfg(test)]
++use core::ffi::{CStr, c_uint};
+ #[cfg(test)]
+-use core::ffi::c_uint;
+ use core::marker::PhantomData;
+ use core::ptr::{self, NonNull};
+
+@@ -76,6 +77,7 @@
+     EVP_PKEY_free
+ );
+ owned!(PkeyContext, EVP_PKEY_CTX, EVP_PKEY_CTX_free);
++#[cfg(test)]
+ owned!(DigestContext, EVP_MD_CTX, EVP_MD_CTX_free);
+ #[cfg(test)]
+ owned!(Digest, EVP_MD, EVP_MD_free);
+@@ -113,6 +115,7 @@
+     }
+ }
+
++#[cfg(test)]
+ /// An OSSL_PARAM, which points at a static name and at a value that lives for `'a`.
+ #[derive(Clone, Copy)]
+ #[repr(transparent)]
+@@ -121,6 +124,7 @@
+     value: PhantomData<&'a ()>,
+ }
+
++#[cfg(test)]
+ impl Param<'_> {
+     fn new(raw: sys::OSSL_PARAM) -> Self {
+         Self {
+@@ -136,11 +140,13 @@
+ ///
+ /// `as_params_ptr()` must give parameters that end with the end marker, and whose names and values live as long as the
+ /// list does.
++#[cfg(test)]
+ pub(crate) unsafe trait Params {
+     fn as_params_ptr(&self) -> *const sys::OSSL_PARAM;
+ }
+
+ // SAFETY: The parameters borrow their values, and the end marker is checked for.
++#[cfg(test)]
+ unsafe impl Params for [Param<'_>] {
+     fn as_params_ptr(&self) -> *const sys::OSSL_PARAM {
+         assert!(
+@@ -152,12 +158,14 @@
+ }
+
+ // SAFETY: See the slice's implementation.
++#[cfg(test)]
+ unsafe impl<const N: usize> Params for [Param<'_>; N] {
+     fn as_params_ptr(&self) -> *const sys::OSSL_PARAM {
+         self.as_slice().as_params_ptr()
+     }
+ }
+
++#[cfg(test)]
+ pub(crate) fn octet_string_parameter<'a>(name: &'static CStr, bytes: &'a [u8]) -> Param<'a> {
+     // SAFETY: Constructing a parameter only records the pointers and length, which the parameter borrows.
+     Param::new(unsafe {
+@@ -185,6 +193,7 @@
+     Param::new(unsafe { sys::OSSL_PARAM_construct_int(name.as_ptr(), value) })
+ }
+
++#[cfg(test)]
+ pub(crate) fn end_parameter() -> Param<'static> {
+     // SAFETY: Constructing the end marker takes no pointers.
+     Param::new(unsafe { sys::OSSL_PARAM_construct_end() })
+@@ -234,6 +243,7 @@
+         Self::new(key)
+     }
+
++    #[cfg(test)]
+     pub(crate) fn from_raw_public_key(name: &CStr, bytes: &[u8]) -> Result<Self, CryptoError> {
+         // SAFETY: The name and bytes are live for the call; a non-null result is owned.
+         Self::new(unsafe {
+@@ -247,6 +257,7 @@
+         })
+     }
+
++    #[cfg(test)]
+     pub(crate) fn from_raw_private_key(name: &CStr, bytes: &[u8]) -> Result<Self, CryptoError> {
+         // SAFETY: The name and bytes are live for the call; a non-null result is owned.
+         Self::new(unsafe {
+@@ -277,6 +288,7 @@
+         Ok(bytes)
+     }
+
++    #[cfg(test)]
+     pub(crate) fn raw_public_key(&self) -> Result<Vec<u8>, CryptoError> {
+         let mut size = 0;
+         // SAFETY: A null buffer asks for the size.
+@@ -288,6 +300,7 @@
+         Ok(bytes)
+     }
+
++    #[cfg(test)]
+     pub(crate) fn raw_private_key(&self) -> Result<SecretBytes, CryptoError> {
+         let mut size = 0;
+         // SAFETY: A null buffer asks for the size.
+@@ -312,6 +325,7 @@
+
+ /// Signs `message` with `key`, hashing it with the digest `digest_name` unless the algorithm takes none. The parameters
+ /// end with the end marker.
++#[cfg(test)]
+ pub(crate) fn digest_sign(
+     key: &Pkey,
+     digest_name: Option<&CStr>,
+@@ -359,6 +373,7 @@
+ }
+
+ /// Verifies `signature` of `message` with `key`, as `digest_sign()` makes it.
++#[cfg(test)]
+ pub(crate) fn digest_verify(
+     key: &Pkey,
+     digest_name: Option<&CStr>,
+@@ -483,6 +498,7 @@
+     }
+ }
+
++#[cfg(test)]
+ pub(crate) fn context_string_parameters(context: &[u8]) -> [Param<'_>; 2] {
+     [octet_string_parameter(c"context-string", context), end_parameter()]
+ }
+@@ -497,6 +513,7 @@
+ }
+
+ /// The secret that `key` and the public key `peer` agree on. OpenSSL checks the peer when `validate_peer` is set.
++#[cfg(test)]
+ pub(crate) fn derive(key: &Pkey, peer: &Pkey, validate_peer: bool) -> Result<SecretBytes, CryptoError> {
+     let context = key.context()?;
+     // SAFETY: The context and peer are live for each call, and the output holds the size the first call gives.
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -22,7 +22,7 @@
+ }
+
+ #[cfg(test)]
+-opaque_types!(EVP_KDF, EVP_KDF_CTX, EVP_MAC, EVP_MAC_CTX, EVP_SIGNATURE, EVP_MD);
++opaque_types!(EVP_KDF, EVP_KDF_CTX, EVP_MAC, EVP_MAC_CTX, EVP_SIGNATURE, EVP_MD, EVP_MD_CTX);
+
+ opaque_types!(
+     BIO,
+@@ -40,13 +40,13 @@
+     ECDSA_SIG,
+     EVP_CIPHER,
+     EVP_CIPHER_CTX,
+-    EVP_MD_CTX,
+     EVP_PKEY,
+     EVP_PKEY_CTX,
+     OSSL_LIB_CTX,
+     X509_ALGOR,
+ );
+
++#[cfg(test)]
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+ pub(crate) struct OSSL_PARAM {
+@@ -57,6 +57,7 @@
+     return_size: usize,
+ }
+
++#[cfg(test)]
+ impl OSSL_PARAM {
+     pub(crate) fn is_end(&self) -> bool {
+         self.key.is_null()
+@@ -77,6 +78,7 @@
+     #[cfg(test)]
+     pub(crate) fn RAND_bytes(buffer: *mut u8, length: c_int) -> c_int;
+
++    #[cfg(test)]
+     pub(crate) fn OSSL_PARAM_construct_octet_string(key: *const c_char, buffer: *mut c_void, size: usize)
+     -> OSSL_PARAM;
+     #[cfg(test)]
+@@ -85,6 +87,7 @@
+     pub(crate) fn OSSL_PARAM_construct_uint(key: *const c_char, buffer: *mut c_uint) -> OSSL_PARAM;
+     #[cfg(test)]
+     pub(crate) fn OSSL_PARAM_construct_int(key: *const c_char, buffer: *mut c_int) -> OSSL_PARAM;
++    #[cfg(test)]
+     pub(crate) fn OSSL_PARAM_construct_end() -> OSSL_PARAM;
+
+     pub(crate) fn BN_new() -> *mut BIGNUM;
+@@ -114,7 +117,9 @@
+     ) -> *mut EVP_MD;
+     #[cfg(test)]
+     pub(crate) fn EVP_MD_free(digest: *mut EVP_MD);
++    #[cfg(test)]
+     pub(crate) fn EVP_MD_CTX_new() -> *mut EVP_MD_CTX;
++    #[cfg(test)]
+     pub(crate) fn EVP_MD_CTX_free(context: *mut EVP_MD_CTX);
+     #[cfg(test)]
+     pub(crate) fn EVP_DigestInit_ex(context: *mut EVP_MD_CTX, digest: *const EVP_MD, engine: *mut c_void) -> c_int;
+@@ -122,6 +127,7 @@
+     pub(crate) fn EVP_DigestUpdate(context: *mut EVP_MD_CTX, data: *const c_void, length: usize) -> c_int;
+     #[cfg(test)]
+     pub(crate) fn EVP_DigestFinalXOF(context: *mut EVP_MD_CTX, output: *mut u8, length: usize) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_DigestSignInit_ex(
+         context: *mut EVP_MD_CTX,
+         key_context: *mut *mut EVP_PKEY_CTX,
+@@ -131,6 +137,7 @@
+         key: *mut EVP_PKEY,
+         params: *const OSSL_PARAM,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_DigestVerifyInit_ex(
+         context: *mut EVP_MD_CTX,
+         key_context: *mut *mut EVP_PKEY_CTX,
+@@ -140,6 +147,7 @@
+         key: *mut EVP_PKEY,
+         params: *const OSSL_PARAM,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_DigestSign(
+         context: *mut EVP_MD_CTX,
+         signature: *mut u8,
+@@ -147,6 +155,7 @@
+         data: *const u8,
+         data_length: usize,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_DigestVerify(
+         context: *mut EVP_MD_CTX,
+         signature: *const u8,
+@@ -297,8 +306,11 @@
+         size: usize,
+         length: *mut usize,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_get_raw_public_key(key: *const EVP_PKEY, buffer: *mut u8, length: *mut usize) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_get_raw_private_key(key: *const EVP_PKEY, buffer: *mut u8, length: *mut usize) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_new_raw_public_key_ex(
+         library_context: *mut OSSL_LIB_CTX,
+         key_type: *const c_char,
+@@ -306,6 +318,7 @@
+         bytes: *const u8,
+         length: usize,
+     ) -> *mut EVP_PKEY;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_new_raw_private_key_ex(
+         library_context: *mut OSSL_LIB_CTX,
+         key_type: *const c_char,
+@@ -336,12 +349,15 @@
+         data: *const u8,
+         data_length: usize,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_derive_init(context: *mut EVP_PKEY_CTX) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_derive_set_peer_ex(
+         context: *mut EVP_PKEY_CTX,
+         peer: *mut EVP_PKEY,
+         validate: c_int,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_derive(context: *mut EVP_PKEY_CTX, key: *mut u8, key_length: *mut usize) -> c_int;
+     #[cfg(test)]
+     pub(crate) fn EVP_SIGNATURE_fetch(

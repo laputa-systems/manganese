@@ -71,7 +71,17 @@ mod okp_checks {
                 let raw = donor.raw_public_key().unwrap();
                 let public = okp_key_from_raw(curve, false, &raw).unwrap();
                 let verifier = Pkey::from_raw_public_key(name, &raw).unwrap();
-                for context in [b"".as_slice(), b"application"] {
+                if curve == OkpCurve::Ed448 {
+                    let message = b"message";
+                    let valid = okp_sign(&private, message, b"").unwrap();
+                    let context = [0; 256];
+                    let params = openssl::context_string_parameters(&context);
+                    assert!(openssl::digest_sign(&donor, None, &params, message).is_err());
+                    assert!(okp_sign(&private, message, &context).is_err());
+                    assert!(openssl::digest_verify(&verifier, None, &params, message, &valid).is_err());
+                    assert!(okp_verify(&public, &valid, message, &context).is_err());
+                }
+                for context in [b"".as_slice(), b"application", &[0xa5; 255]] {
                     for length in [0, 1, 127, 128, 1025] {
                         let message = vec![33; length];
                         let signature = okp_sign(&private, &message, context).unwrap();
@@ -81,6 +91,9 @@ mod okp_checks {
                         assert_eq!(signature, openssl::digest_sign(&donor, None, parameters, &message).unwrap());
                         assert!(openssl::digest_verify(&verifier, None, parameters, &message, &signature).unwrap());
                         assert!(okp_verify(&public, &signature, &message, context).unwrap());
+                        if curve == OkpCurve::Ed448 {
+                            assert!(!okp_verify(&public, &signature, &message, b"other").unwrap());
+                        }
                         assert!(!okp_verify(&public, &signature, b"other", context).unwrap());
                         assert!(!okp_verify(&public, &signature[1..], &message, context).unwrap());
                         assert!(!okp_verify(&public, &vec![0; signature.len()], &message, context).unwrap());
@@ -113,6 +126,7 @@ mod okp_checks {
                 let private = okp_key_from_raw(curve, true, &seed).unwrap();
                 let donor = Pkey::from_raw_private_key(name, &seed).unwrap();
                 let pair = okp_generate_key_pair(curve).unwrap();
+                assert_eq!(&*okp_raw_private_key(&private).unwrap(), &seed[..]);
                 let peer = Pkey::from_raw_public_key(name, &okp_raw_public_key(&pair.public_key).unwrap()).unwrap();
                 let expected = openssl::derive(&donor, &peer, false).unwrap();
                 let actual = okp_compute_coordinate(&private, &pair.public_key).unwrap();

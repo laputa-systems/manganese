@@ -439,7 +439,21 @@ keeps the upstream Web Crypto rejection rules. The key handles
 distinguish private and public material without changing the stored
 tags, bytes or public API. [The comparison](okp.rs) checks raw key
 lengths, generation, stored-key round trips, DER, signatures and
-shared secrets against the donor. Ed448 and X448 still use OpenSSL.
+shared secrets against the donor.
+
+The [448-bit key overlay](../engine-page/okp448-provider.patch) uses
+RustCrypto's Ed448 signing and X448 static agreement APIs. The private
+X448 handle retains the original bytes in zeroizing storage. Rebuilding
+a key from the library's normalized form would change subsequent
+exports. Check the peer at agreement and the Ed448 encoding at
+verification. Compare signatures with empty, application and 255-byte
+contexts, including a mismatch, and round-trip imported private bytes.
+
+Graviola supplies neither operation at this pin. The four additional
+locked crates are ed448 0.5.0, ed448-goldilocks 0.14.0-pre.15,
+hash2curve 0.14.0 and x448 0.14.0-pre.12. These prerelease providers
+are development candidates pending independent cryptographic review
+and a decision on release dependencies.
 
 Generation imports fresh private bytes through the same API as
 PKCS#8. It asks LibCrypto for the seed. In the static page build
@@ -586,6 +600,7 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/hybrid.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/ec-provider.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/rsa-provider.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/der-provider.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/okp448-provider.patch"
 cp "$patches/ml-provider.rs" "$patches/ec-provider.rs" "$patches/page-rng.rs" "$copy/$lib/src/"
 mkdir -p "$copy/AK/Rust/src"
 awk '/^--- a\// { emit = ($2 == "a/AK/Rust/src/lib.rs") } emit' "$patches/page-entropy.patch" >"$copy/random.patch"
