@@ -1,0 +1,25 @@
+(.[0].supplemental.parentLocales.parentLocale | to_entries |
+    map(select(.value == "und") | .key) | sort |
+    select(length == 49 and all(.[]; test("^[a-z]{2,3}-[A-Z][a-z]{3}$")))) as $root |
+[.[1:][] | .main | to_entries[] |
+    [.key, (.value.delimiters |
+        [.quotationStart, .quotationEnd, .alternateQuotationStart, .alternateQuotationEnd] |
+        map(explode))]] |
+sort_by(.[0]) |
+select(length == 766 and (map(.[0]) | unique | length) == length) |
+select(all(.[]; (.[0] | test("^[a-zA-Z0-9-]+$")) and
+    all(.[1][]; length == 1 and (.[0] > 0 and .[0] <= 65535)))) |
+"// SPDX-License-Identifier: Unicode-3.0",
+"// Generated from CLDR delimiters, Copyright © Unicode, Inc.",
+"fn quotation_parent_is_root(tag: &str) -> bool {",
+"    matches!(tag, \($root | map(@json) | join(" | ")))",
+"}",
+"fn quotation_marks(tag: &str) -> Option<&'static [u16; 4]> {",
+"    match tag {",
+(group_by(.[1])[] |
+    (map(.[0] | @json) | join(" | ")) as $tags |
+    (.[0][1] | map(.[0] | tostring) | join(", ")) as $marks |
+    "        \($tags) => Some(&[\($marks)]),"),
+"        _ => None,",
+"    }",
+"}"

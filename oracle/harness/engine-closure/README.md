@@ -1210,6 +1210,33 @@ The direction records from each Ladybird control hash to
 The replacement `Locale.cpp` no longer calls the three `uscript_`
 functions.
 
+### LibUnicode quotation marks
+
+CSS `quotes: auto` uses two nested pairs of marks for each language.
+[Generate the pairs](../engine-page/quotation.sh) from the same pinned
+node-build CLDR archive as the numbering systems. The 766 locale rows
+share 26 sets of four single UTF-16 units. Reject data that no longer
+fits this representation. Keep Ladybird's cache and the lifetime of
+its returned string buffers. Only the lookup changes. Parsing and the
+cached strings still use ICU4C.
+
+Use the donor's installed locale set and the 49 explicit CLDR root
+parents. For example, `az-Arab` inherits root marks. Follow [ICU 78
+fallback](https://github.com/unicode-org/icu/blob/release-78.3/icu4c/source/common/uresbund.cpp#L127-L157)
+and its [script table](https://github.com/unicode-org/icu/blob/release-78.3/icu4c/source/common/localefallback_data.h#L9-L21)
+when a region implies Latin for a language with another default
+script. For `ky-TR`, fall back through Kyrgyz. An explicit script
+still takes precedence.
+
+Run the [subtag comparison](#libunicode-likely-subtags) against each
+donor. It compares all four marks on 785,169 tags and checks that
+previously returned pointers survive cache growth and repeated lookup.
+Each pair of runs matches SHA-256
+`2ba72e976b467736c1ebb622ab189be1413c2d140f92d469a75ee6b766f316d3`.
+The object check rejects any remaining `ulocdata_` call in `ICU.cpp`.
+Run the [browser journey](../engine-page/README.md) with
+`--case unicode-quotes` to check the rendered result.
+
 ### LibUnicode keyword aliases
 
 The [locale adapter](../engine-page/locale-subtags.rs) uses the

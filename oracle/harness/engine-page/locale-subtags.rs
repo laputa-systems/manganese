@@ -5,6 +5,7 @@ use std::ffi::{CStr, c_char};
 include!("locale_aliases.rs");
 include!("keyword_aliases.rs");
 include!("numbering_data.rs");
+include!("quotation_data.rs");
 
 fn expand(expander: &LocaleExpander, mut id: LanguageIdentifier, minimize: bool) -> LanguageIdentifier {
     let language = id.language;
@@ -158,16 +159,12 @@ pub(crate) unsafe extern "C" fn manganese_keyword_alias(
 
 type AvailableLocale = extern "C" fn(*const c_char, usize) -> bool;
 
-fn numbering_system(language: &[u8], script: &[u8], region: &[u8], keyword: &[u8], available: AvailableLocale) -> Option<&'static CStr> {
-    // ICU 78 ignores a numbers keyword that cannot fit in ULOC_KEYWORDS_CAPACITY.
-    let column = match keyword {
-        b"" | b"default" => 0,
-        b"native" => 1,
-        b"traditio" => 2,
-        b"finance" => 3,
-        value if value.len() >= 96 => 0,
-        name => return numbering_name(name),
-    };
+fn locale_resource<T>(
+    language: &[u8],
+    script: &[u8],
+    region: &[u8],
+    lookup: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
     let mut id = LanguageIdentifier::UNKNOWN;
     if !language.is_empty() {
         id.language = numbering_language(Language::try_from_utf8(language).ok()?);
@@ -175,10 +172,6 @@ fn numbering_system(language: &[u8], script: &[u8], region: &[u8], keyword: &[u8
     if !region.is_empty() {
         id.region = Some(Region::try_from_utf8(region).ok()?);
     }
-    let lookup = |tag: &str| {
-        let row = numbering_preferences(tag)?;
-        available(tag.as_ptr().cast(), tag.len()).then_some(row[column])
-    };
     if !script.is_empty() {
         let script = Script::try_from_utf8(script).ok()?;
         id.script = Some(script);
@@ -191,6 +184,23 @@ fn numbering_system(language: &[u8], script: &[u8], region: &[u8], keyword: &[u8
         LocaleExpander::new_extended().maximize(&mut implied);
         if implied.script == id.script {
             id.script = None;
+        } else {
+            id.region = None;
+        }
+    } else if id.region.is_some() {
+        if let Some(value) = lookup(&id.to_string()) {
+            return Some(value);
+        }
+        let mut implied = id.clone();
+        LocaleExpander::new_extended().maximize(&mut implied);
+        if implied.script == Some(script!("Latn")) {
+            // ICU 78's regional default-script table omits Latin entries.
+            let mut base = LanguageIdentifier::UNKNOWN;
+            base.language = id.language;
+            LocaleExpander::new_extended().maximize(&mut base);
+            if base.script != implied.script {
+                id.region = None;
+            }
         }
     }
     let fallback = LocaleFallbacker::new().for_config(Default::default());
@@ -204,6 +214,22 @@ fn numbering_system(language: &[u8], script: &[u8], region: &[u8], keyword: &[u8
         }
         iter.step();
     }
+}
+
+fn numbering_system(language: &[u8], script: &[u8], region: &[u8], keyword: &[u8], available: AvailableLocale) -> Option<&'static CStr> {
+    // ICU 78 ignores a numbers keyword that cannot fit in ULOC_KEYWORDS_CAPACITY.
+    let column = match keyword {
+        b"" | b"default" => 0,
+        b"native" => 1,
+        b"traditio" => 2,
+        b"finance" => 3,
+        value if value.len() >= 96 => 0,
+        name => return numbering_name(name),
+    };
+    locale_resource(language, script, region, |tag| {
+        let row = numbering_preferences(tag)?;
+        available(tag.as_ptr().cast(), tag.len()).then_some(row[column])
+    })
 }
 
 /// Returns a static, NUL-terminated BCP 47 numbering system identifier.
@@ -231,4 +257,46 @@ pub(crate) unsafe extern "C" fn manganese_numbering_system(
     };
     // Ladybird retries unknown systems with the root locale.
     result.unwrap_or(c"latn").as_ptr()
+}
+
+/// Returns four static UTF-16 quotation marks or null for an unavailable locale.
+/// # Safety
+/// The three inputs must be readable, unchanged NUL-terminated strings. The
+/// callback only reads its borrowed tag during the call and must not unwind.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn manganese_quotation_marks(
+    language: *const c_char,
+    script: *const c_char,
+    region: *const c_char,
+    has_variant: bool,
+    available: AvailableLocale,
+) -> *const u16 {
+    // SAFETY: These are the language bytes of the caller's live locale.
+    let language = unsafe { CStr::from_ptr(language) }.to_bytes();
+    // SAFETY: The script field belongs to the same live locale.
+    let script = unsafe { CStr::from_ptr(script) }.to_bytes();
+    // SAFETY: The region field belongs to the same live locale.
+    let region = unsafe { CStr::from_ptr(region) }.to_bytes();
+    let (language, script): (&[u8], &[u8]) = match (language, script) {
+        (b"sh", b"" | b"Latn") => (b"sr", b"Latn"),
+        (b"ars", b"" | b"Arab") => (b"ar", script),
+        (b"tl", b"" | b"Latn") => (b"fil", script),
+        _ => (language, script),
+    };
+    let root = (language == b"root" && matches!(script, b"" | b"Latn"))
+        || (language.is_empty() && script.is_empty() && region.is_empty() && !has_variant);
+    let marks = if root {
+        quotation_marks("und")
+    } else {
+        locale_resource(language, script, region, |tag| {
+            if available(tag.as_ptr().cast(), tag.len()) {
+                quotation_marks(tag)
+            } else if quotation_parent_is_root(tag) {
+                quotation_marks("und")
+            } else {
+                None
+            }
+        })
+    };
+    marks.map_or(std::ptr::null(), |value| value.as_ptr())
 }

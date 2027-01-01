@@ -1,17 +1,20 @@
 #include <AK/Utf16String.h>
 #include <LibUnicode/Locale.h>
+#include <LibUnicode/TextMapping.h>
 #include <unicode/locid.h>
 #include <unicode/uscript.h>
 #include <unicode/uversion.h>
 #include "keyword-values.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 static std::string text(Optional<Utf16String> const& result)
 {
@@ -31,7 +34,7 @@ static bool record(FILE* out, char const* key, Utf16View tag, bool negative)
     return std::fprintf(out, "%s\t%s\t%s\n", key, text(first).c_str(), text(second).c_str()) > 0;
 }
 
-static bool check_inventory(icu::Locale const* locales, int32_t count, std::set<std::string> const& probes)
+static bool check_inventory(icu::Locale const* locales, int32_t count, std::set<std::string> const& probes, std::set<std::string>& installed)
 {
     std::set<std::string> expected;
     std::istringstream inventory { std::string(kLocaleInventory) };
@@ -41,7 +44,7 @@ static bool check_inventory(icu::Locale const* locales, int32_t count, std::set<
     }
     if (!inventory.eof() || count != 906 || expected.size() != 906)
         return false;
-    auto installed = expected;
+    installed = expected;
     for (int32_t i = 0; i < count; ++i) {
         UErrorCode status = U_ZERO_ERROR;
         auto const& locale = locales[i];
@@ -65,6 +68,56 @@ static bool check_inventory(icu::Locale const* locales, int32_t count, std::set<
             return false;
     }
     return !available("ars") && !available("no-NO") && !available("az-Arab") && !available("qaa-ZZ");
+}
+
+struct QuotedLocale {
+    std::u16string tag;
+    std::array<u16, 4> marks {};
+    std::array<u16 const*, 4> pointers {};
+
+    bool read()
+    {
+        for (size_t i = 0; i < marks.size(); ++i) {
+            auto length = unicode_quotation_mark(reinterpret_cast<u16 const*>(tag.data()), tag.size(), i % 2 == 0, i >= 2, &pointers[i]);
+            if (length > 1 || (length && (!pointers[i] || !*pointers[i])))
+                return false;
+            marks[i] = length ? *pointers[i] : 0;
+        }
+        return true;
+    }
+};
+
+static int record_quotation_marks(std::set<std::string>& tags, std::set<std::string> const& installed)
+{
+    for (auto const& tag : installed) {
+        for (auto suffix : { "", "-u-ca-gregory-nu-latn", "-t-en-us-h0-hybrid", "-x-private-foo", "-posix" })
+            tags.insert(tag + suffix);
+    }
+    for (auto tag : { "", "en--US", "en-GB-oed", "en-a-foo-x-bar", "en-u-ca", "i-klingon", "in", "iw", "ji", "jw",
+             "no-NO", "qaa", "qaa-ZZ", "root", "sh", "und", "und-x-private", "x-private", "zh-Hant-UK", "zz", "zz-ZZ",
+             "sh-Latn", "sh-Cyrl", "sh-BA", "und-Arab", "und-CN", "und-ZZ", "und-CA", "und-JP", "cmn", "zh-UK", "qaa-Latn" })
+        tags.insert(tag);
+    std::vector<QuotedLocale> sample;
+    size_t count = 0;
+    for (auto const& tag : tags) {
+        QuotedLocale entry { std::u16string(tag.begin(), tag.end()) };
+        if (!entry.read())
+            return 2;
+        auto const& [start, end, alternate_start, alternate_end] = entry.marks;
+        std::printf("%s\t%04x %04x %04x %04x\n", tag.c_str(), start, end, alternate_start, alternate_end);
+        if (count++ % 127 == 0)
+            sample.push_back(entry);
+    }
+    for (auto const& stored : sample) {
+        for (size_t i = 0; i < stored.marks.size(); ++i) {
+            if (stored.marks[i] && *stored.pointers[i] != stored.marks[i])
+                return 2;
+        }
+        QuotedLocale again { stored.tag };
+        if (!again.read() || again.pointers != stored.pointers || again.marks != stored.marks)
+            return 2;
+    }
+    return count == 785169 && !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
 }
 
 static int record_keyword_aliases(char const* file)
@@ -143,7 +196,8 @@ int main(int argc, char** argv)
         return record_script_directions();
     if (argc != 3 && !negative)
         return 2;
-    std::ifstream input(argv[1]);
+    bool quotes = argc == 3 && !std::strcmp(argv[1], "--quotation-marks");
+    std::ifstream input(argv[quotes ? 2 : 1]);
     std::set<std::string> tags;
     std::string line;
     while (std::getline(input, line)) {
@@ -156,6 +210,12 @@ int main(int argc, char** argv)
 
     int32_t count = 0;
     auto* locales = icu::Locale::getAvailableLocales(count);
+    std::set<std::string> installed;
+    if (quotes) {
+        if (!check_inventory(locales, count, tags, installed))
+            return 2;
+        return record_quotation_marks(tags, installed);
+    }
     for (int32_t i = 0; i < count; ++i) {
         UErrorCode status = U_ZERO_ERROR;
         auto tag = locales[i].toLanguageTag<std::string>(status);
@@ -171,7 +231,7 @@ int main(int argc, char** argv)
         tags.insert(tag);
     tags.insert("en-" + std::string(4096, 'a'));
 
-    if (!check_inventory(locales, count, tags))
+    if (!check_inventory(locales, count, tags, installed))
         return 2;
     auto* out = std::fopen(argv[2], "wbx");
     if (!out)

@@ -41,14 +41,14 @@ jaq -ers -f "$root/engine-closure/likely-subtags.jaq" "$d/metadata" >"$d/tags"
 sort -u "$d/tags" > "$d/corpus"
 printf '%s  %s\n' 203edb7391dea8bd87c75973771c5b90741eb5376f85d3d4c923a95d171a4465 "$d/corpus" | sha256sum -c -
 mkdir -p "$d/$u"
-cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$d/$u/"
+cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$donor/$u/ICU.cpp" "$d/$u/"
 patch -s --batch --forward -F0 -d "$d" -p1 <"$p/keyword-values.patch"
 sh "$p/keyword-values.sh" "$NODE_BUILD" x86_64-unknown-linux-musl >"$d/$u/keyword-values.h"
 printf '%s  %s\n' 230f29028647bce96d65f3f752ddb4c28957a4d4ede144699fba7439bce21e96 "$d/$u/keyword-values.h" | sha256sum -c -
 cp "$donor/Cargo.lock" "$d/Cargo.lock"
 for patch in normalization casing locale-subtags; do
     GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
-        --include=Cargo.lock --include="$u/Locale.cpp" "$p/$patch.patch"
+        --include=Cargo.lock --include="$u/Locale.cpp" --include="$u/ICU.cpp" "$p/$patch.patch"
 done
 cp "$d/Cargo.lock" "$d/donor.lock"
 sh "$p/locale-aliases.sh" "$NODE_BUILD" >"$d/locale_aliases.rs"
@@ -57,6 +57,8 @@ sh "$p/numbering.sh" "$NODE_BUILD" >"$d/numbering_data.rs"
 printf '%s  %s\n' 99cdec32f108a46169fb9d8bc7db14d4c97cb7f65dcb7356e058ba892ae8c6dc "$d/numbering_data.rs" | sha256sum -c -
 cp "$NODE_BUILD/build/x86_64-unknown-linux-musl/icu4x/locale_aliases.rs" "$d/keyword_aliases.rs"
 printf '%s  %s\n' 790a1ab64e966c4f7ca3c968d227f0d14371a31524b54eebf6f500b81eeb1431 "$d/keyword_aliases.rs" | sha256sum -c -
+sh "$p/quotation.sh" "$NODE_BUILD" >"$d/quotation_data.rs"
+printf '%s  %s\n' 4b0b3aa75228f3b5c329e15668b87c8a4e77cc1b37fec0abdc515e2bd66dfd89 "$d/quotation_data.rs" | sha256sum -c -
 cp "$p/locale-subtags.rs" "$d/lib.rs"
 cat >"$d/Cargo.toml" <<'TOML'
 [workspace]
@@ -108,8 +110,23 @@ link() {
     clang++ "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
         -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
 }
-link control "$d/test.o" "$d/control.o"
-link replacement "$d/test.o" "$d/replacement.o" "$d/target/release/libsubtags_test.a"
+compile "$donor/$u/ICU.cpp" "$d/data-control.o"
+compile "$d/$u/ICU.cpp" "$d/data-replacement.o"
+for name in control replacement; do
+    llvm-nm -uC "$d/data-$name.o" >"$d/data-$name.undefined"
+done
+for call in ulocdata_open ulocdata_getDelimiter ulocdata_close; do
+    rg "${call}_" "$d/data-control.undefined"
+done
+if rg 'ulocdata_' "$d/data-replacement.undefined"; then exit 1; fi
+rg ' U manganese_quotation_marks$' "$d/data-replacement.undefined"
+link control "$d/test.o" "$d/control.o" "$d/data-control.o"
+link replacement "$d/test.o" "$d/replacement.o" "$d/data-replacement.o" "$d/target/release/libsubtags_test.a"
+for name in control replacement; do
+    "$d/$name" --quotation-marks "$d/corpus" >"$d/$name.marks"
+done
+printf '%s  %s\n' 2ba72e976b467736c1ebb622ab189be1413c2d140f92d469a75ee6b766f316d3 "$d/control.marks" | sha256sum -c -
+cmp "$d/control.marks" "$d/replacement.marks"
 unzip -p "$d/data.zip" 'cldr-bcp47/bcp47/*.json' >"$d/bcp47"
 jaq -esr -f "$root/engine-closure/keyword-aliases.jaq" "$d/bcp47" >"$d/key-values.tsv"
 printf '%s  %s\n' 130ef4ef81a17d091a47df016202d7009ab50bf256447efc27266a1799514a5c "$d/key-values.tsv" | sha256sum -c -
@@ -153,7 +170,7 @@ for name in original candidate; do
     "$d/$name" >"$d/$name.tsv"
     sha256sum "$d/$name.tsv"
 done
-link combined "$d/keywords.o" "$d/candidate.o" "$d/replacement.o" "$d/target/release/libsubtags_test.a"
+link combined "$d/keywords.o" "$d/candidate.o" "$d/replacement.o" "$d/data-replacement.o" "$d/target/release/libsubtags_test.a"
 "$d/combined" >"$d/combined.tsv"
 for call in 'Calendar::getKeywordValuesForLocale(' 'uloc_toUnicodeLocaleType_' 'ucurr_openISOCurrencies_' 'Collator::getKeywordValues(' 'Collator::getKeywordValuesForLocale(' 'NumberingSystem::getAvailableNames(' 'NumberingSystem::getName('; do
     rg -F "$call" "$d/original.undefined"

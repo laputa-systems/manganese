@@ -414,6 +414,9 @@ if [ "$variant" = static ]; then
     cp "$node_build/build/$triple/icu4x/locale_aliases.rs" "$root/Libraries/LibJS/Rust/src/unicode/keyword_aliases.rs"
     printf '%s  %s\n' 790a1ab64e966c4f7ca3c968d227f0d14371a31524b54eebf6f500b81eeb1431 \
         "$root/Libraries/LibJS/Rust/src/unicode/keyword_aliases.rs" | sha256sum -c -
+    sh "$patches/quotation.sh" "$node_build" >"$root/Libraries/LibJS/Rust/src/unicode/quotation_data.rs"
+    printf '%s  %s\n' 4b0b3aa75228f3b5c329e15668b87c8a4e77cc1b37fec0abdc515e2bd66dfd89 \
+        "$root/Libraries/LibJS/Rust/src/unicode/quotation_data.rs" | sha256sum -c -
     cp "$patches/locale-subtags.rs" "$root/Libraries/LibJS/Rust/src/unicode/locale_subtags.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/locale-subtags.patch"
     sha256sum "$patches/locale-subtags.patch" "$patches/locale-subtags.rs"

@@ -149,6 +149,7 @@ class Case(StrEnum):
     WIDE = 'wide'
     UNICODE_MAPPING = 'unicode-mapping'
     UNICODE_BIDI = 'unicode-bidi'
+    UNICODE_QUOTES = 'unicode-quotes'
     RUNTIME = 'runtime'
 
 
@@ -2712,6 +2713,41 @@ def unicode_bidi(client: capture.Cdp) -> None:
         if result != 14:
             raise ValueError(f'Unicode bidi geometry failed at {result}')
         print('checked 14 bidi layouts')
+
+
+def unicode_quotes(client: capture.Cdp) -> None:
+    pairs = {
+        'en': '“”‘’', 'de': '„“‚‘', 'fr': '«»«»', 'fr-CA': '«»”“', 'ja': '「」『』', 'zh-HK': '「」『』',
+        'kk-CN': '»«›‹', 'pt-FR': '«»“”', 'ar': '”“’‘', 'sh': '„”’’', 'az-Arab': '“”‘’', 'ky-TR': '«»„“',
+        'uz-AF': '“”‘’', 'qaa': '“”‘’', 'he': '””’’', 'ug': '»«›‹',
+    }
+    header = """<!doctype html><meta charset=utf-8><title>Quotes</title>
+        <style>body{margin:0;background:white;color:black;font:30px/36px serif}
+        div{display:inline-block;width:220px}q::before{content:open-quote}q::after{content:close-quote}</style>"""
+    assets = {}
+    for path in ('/auto', '/explicit', '/changed'):
+        rows = []
+        for language, marks in pairs.items():
+            if path == '/changed' and language == 'en':
+                marks = '“”‘!'
+            quotes = 'auto' if path == '/auto' else ' '.join(f'"{mark}"' for mark in marks)
+            rows.append(f"<div lang='{language}' style='quotes: {quotes}'><q>A<q>B</q>C</q></div>")
+        assets[path] = ('text/html', (header + ''.join(rows)).encode())
+
+    images = {}
+    with application(ANSWER, assets=assets) as (url, _, _, _):
+        for path in assets:
+            with capture.visit(client, url.removesuffix('/menu') + path) as page:
+                count = text(client, page, """String([...document.querySelectorAll('q')].filter(q => {
+                    const r = q.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 &&
+                        r.bottom <= innerHeight && r.right <= innerWidth;
+                }).length)""")
+                if count != str(2 * len(pairs)):
+                    raise ValueError(f'{path} rendered {count} visible quotes')
+                images[path] = screenshot(client, page)
+    if images['/auto'] != images['/explicit'] or images['/auto'] == images['/changed']:
+        raise ValueError(f'unexpected automatic quotation marks {images}')
 
 
 def runtime(client: capture.Cdp) -> None:
@@ -8739,6 +8775,8 @@ def run(browser: Native, case: Case) -> None:
             unicode_integration(client)
         elif case is Case.UNICODE_BIDI:
             unicode_bidi(client)
+        elif case is Case.UNICODE_QUOTES:
+            unicode_quotes(client)
         elif case is Case.RUNTIME:
             runtime(client)
         elif case is Case.MARGINS:
