@@ -1341,7 +1341,21 @@ place of `icu::Locale::canonicalize`. Keep the donor's cached locale
 and initial `toLanguageTag` conversion. For example, the raw producer
 maps `jaw` differently. Preserve long primary language subtags around
 the producer's normalization of the rest of the tag. Use the parsed
-Unicode keys to restore `yes` where it has no alias for `true`.
+Unicode keys to restore `yes` where it has no alias for `true`. Preserve
+compound types containing a `true` subtag. For example, ICU4X shortens
+`en-u-nu-foo-true` to `en-u-nu-foo`. In the browser built at `347874ed`,
+`new Intl.Locale("en", {numberingSystem: "foo-true"})` retained
+`foo-true` as a property but lost the last subtag in `toString()`.
+Both runtimes differed from `831853ad` on this option across eight
+base locales. The other 152 records matched.
+
+[UTS 35 Annex C](https://www.unicode.org/reports/tr35/tr35.html#Canonicalization)
+only removes a Unicode keyword's entire `true` value. ICU 78.3 and
+Node 26.14.0 also turn `en-x-true` into the incomplete tag `en-x`.
+Restore a lost private or other extension value at its original
+singleton in ICU's ordered output. The wide run checks seven explicit
+expectations in both storage forms for these cases, including the
+language alias in `jaw-x-yes` and ordering alongside a transform.
 
 Keep the transformed extension in Ladybird's parsed form until the
 other fields are canonical. A map loses duplicate transform keys.
@@ -1355,9 +1369,10 @@ checkout. For this standalone test the Rust adapter is a shared
 library so the two Rust runtimes link separately. The browser still
 builds the adapter in LibJS. Check that `ICU.cpp` imports the node-build
 entry point and drops the ICU canonicalizer. The comparison records
-9,063 pairs including aliases, repeated transform keys, private use
-and a tag larger than the first 128-byte buffer. SHA-256 is
-`937ef6941e4aaa9e3ea16904bd9dbdd42beae477fc0ff684843345f0276a6411`.
+9,326 pairs including aliases, compound types, repeated transform keys,
+private use and a tag larger than the first 128-byte buffer. The previous
+adapter differs on 192 of these records. The control SHA-256 is
+`a79deaa4e0e1a3570a11bf29c02e852b09c9362d3ece411016f07e910e8e0c38`.
 Compare both compact and two-byte storage with the donor's compact
 results. The original pinned overload asserted on two-byte storage
 in `Utf16View::ascii_bytes`. The adapter rejects non-ASCII first and

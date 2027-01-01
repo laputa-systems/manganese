@@ -197,6 +197,35 @@ static int record_canonical_tags(bool wide_storage)
              "en-t-jaw", "en-t-en-US-posix", "en-t-abcdefgh-h0-hybrid", "en-t-az-NT",
              "en-t-uk-cyrl-dd", "en-t-abcde-SU-u-ca-yes", "de-x-t-iw-il-m0-names" })
         tags.insert(tag);
+    for (auto const* key : { "ca", "kn", "co", "nu", "kf", "rg", "tz", "kk", "kb", "ms", "zz", "va" }) {
+        for (auto const* type : { "true", "yes", "true-foo", "foo-true", "true-true", "true-true-abc",
+                 "foo-true-bar", "foo-true-true", "true-yes", "yes-true", "Foo-TrUe-Foo", "foo-yes", "yes-foo",
+                 "foo-true-yes", "trueish", "islamicc-true", "true-foo-xx-yes", "false-true", "foo-true-bar-true",
+                 "true-true-true", "false", "foo-true-t-it-a0-true" })
+            tags.insert(std::string("en-u-") + key + "-" + type);
+    }
+    if (wide_storage) {
+        // UTS 35 Annex C preserves non-Unicode extension values.
+        // ICU 78.3 alone emits invalid bare singletons on these inputs.
+        struct Example {
+            StringView tag;
+            char const* expected;
+        };
+        for (auto const& example : {
+                 Example { "en-x-true"sv, "en-x-true" },
+                 Example { "en-u-nu-foo-true-x-true"sv, "en-u-nu-foo-true-x-true" },
+                 Example { "en-u-nu-foo-true-a-yes-t-fr"sv, "en-a-yes-t-fr-u-nu-foo-true" },
+                 Example { "EN-A-TRUE-X-A-FOO"sv, "en-a-true-x-a-foo" },
+                 Example { "en-u-kn-yes-a-yes"sv, "en-a-yes-u-kn" },
+                 Example { "jaw-x-yes"sv, "jv-x-yes" },
+                 Example { "EN-u-ca-foo-t-iw-il-a0-true-a-YES-x-TRUE"sv, "en-a-yes-t-he-il-a0-true-u-ca-foo-x-true" },
+             }) {
+            std::u16string wide(example.tag.begin(), example.tag.end());
+            if (text(Unicode::canonicalize_unicode_locale_id(example.tag)) != example.expected
+                || text(Unicode::canonicalize_unicode_locale_id(Utf16View { wide.data(), wide.size() })) != example.expected)
+                return 2;
+        }
+    }
     std::string long_tag = "abcde-u-ca-yes-x";
     for (int i = 0; i < 40; ++i)
         long_tag += "-local";

@@ -162,8 +162,8 @@ rg '^\+en\tregion\tUS\tUnited Kingdom$' "$d/changed.labels"
 for name in control replacement; do
     "$d/$name" --canonical-tags >"$d/$name.canonical"
 done
-test "$(wc -l <"$d/control.canonical")" -eq 9063
-printf '%s  %s\n' 937ef6941e4aaa9e3ea16904bd9dbdd42beae477fc0ff684843345f0276a6411 "$d/control.canonical" | sha256sum -c -
+test "$(wc -l <"$d/control.canonical")" -eq 9326
+printf '%s  %s\n' a79deaa4e0e1a3570a11bf29c02e852b09c9362d3ece411016f07e910e8e0c38 "$d/control.canonical" | sha256sum -c -
 cmp "$d/control.canonical" "$d/replacement.canonical"
 # The donor expects ASCII-backed views. Its output is also the reference for UTF-16 storage.
 "$d/replacement" --canonical-wide >"$d/wide.canonical"

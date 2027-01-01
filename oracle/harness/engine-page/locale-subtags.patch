@@ -153,7 +153,7 @@
  Optional<Utf16String> LocaleData::canonicalize(StringView locale)
  {
      auto locale_data = LocaleData::for_locale(locale);
-@@ -122,10 +165,9 @@
+@@ -122,51 +165,128 @@
 
      UErrorCode status = U_ZERO_ERROR;
 
@@ -161,23 +161,48 @@
 -    //        for all keywords (and then remove "true" per UTS 35). Per CLDR BCP47 data, only specific keys define "yes"
 -    //        as an alias for "true" (kb, kc, kh, kk, kn). For other keys, "yes" must be preserved. See:
 -    //        https://unicode-org.atlassian.net/browse/ICU-21367
+-    HashTable<Utf16String> keywords_with_yes;
 +    // ICU and the node-build provider both shorten the Unicode extension value "yes" to "true"
 +    // for all keywords. Per CLDR BCP47 data, only specific keys define "yes"
 +    // as an alias for "true" (kb, kc, kh, kk, kn). See ICU-21367.
-     HashTable<Utf16String> keywords_with_yes;
++    // ICU4X drops each "true" subtag, even inside a compound type.
++    // Only a complete value of "true" is equivalent to an empty type.
++    HashMap<Utf16String, Utf16String> explicit_keywords;
++    HashMap<char, StringView> other_values;
 
      if (auto parsed = parse_unicode_locale_id(locale); parsed.has_value()) {
-@@ -136,32 +178,71 @@
-
++        // ICU can turn a complete "x-true" or "a-yes" into a bare singleton.
++        // UTS 35 Annex C only removes "true" from a Unicode keyword.
++        auto keep = [&](char key, Utf16String const& value) {
++            if (value.equals_ignoring_ascii_case("true"sv))
++                other_values.set(key, "true"sv);
++            if (value.equals_ignoring_ascii_case("yes"sv))
++                other_values.set(key, "yes"sv);
++        };
++        if (parsed->private_use_extensions.size() == 1)
++            keep('x', parsed->private_use_extensions.first());
++        parsed->for_each_extension_of_type<OtherExtension>([&](auto const& extension) {
++            keep(to_ascii_lowercase(extension.key), extension.value);
++            return IterationDecision::Continue;
++        });
+         parsed->for_each_extension_of_type<LocaleExtension>([&](auto const& extension) {
+             for (auto const& keyword : extension.keywords) {
+-                if (!keyword.value.equals_ignoring_ascii_case("yes"sv))
++                auto lower = keyword.value.to_ascii_lowercase();
++                auto type = lower.ascii_view();
++                if (type != "yes"sv && !(type.contains('-') && type.split_view('-').contains_slow("true"sv)))
+                     continue;
+-
                  auto key = keyword.key.to_ascii_lowercase();
-
+-
 -                auto key_bytes = MUST(key.utf16_view().to_byte_string());
 -                if (auto const* legacy_key = uloc_toLegacyKey(key_bytes.characters())) {
 -                    if (auto const* value = uloc_toUnicodeLocaleType(legacy_key, "yes"); !value || value != "true"sv)
 -                        keywords_with_yes.set(move(key));
 -                }
-+                if (!canonicalize_unicode_extension_values(key.ascii_view(), keyword.value.utf16_view()).is_empty())
-+                    keywords_with_yes.set(move(key));
++                auto value = canonicalize_unicode_extension_values(key.ascii_view(), lower.utf16_view());
++                if (!value.is_empty())
++                    explicit_keywords.set(move(key), move(value));
              }
 
              return IterationDecision::Continue;
@@ -191,6 +216,27 @@
      if (icu_failure(status))
          return {};
 +    auto name = tag.string_view();
++    StringBuilder restored;
++    if (!other_values.is_empty()) {
++        auto parts = name.split_view('-');
++        bool private_use = false;
++        for (size_t i = 0; i < parts.size(); ++i) {
++            if (i)
++                restored.append('-');
++            auto part = parts[i];
++            restored.append(part);
++            if (private_use || part.length() != 1)
++                continue;
++            private_use = part[0] == 'x';
++            if (i + 1 < parts.size() && (private_use || parts[i + 1].length() != 1))
++                continue;
++            if (auto value = other_values.get(part[0]); value.has_value()) {
++                restored.append('-');
++                restored.append(*value);
++            }
++        }
++        name = restored.string_view();
++    }
 +    // ICU4X represents transformed fields as a map. A language tag may
 +    // repeat a transform key, with its fields ordered before aliasing.
 +    Optional<TransformedExtension> transformed;
@@ -236,7 +282,7 @@
 
 -    if (keywords_with_yes.is_empty()) {
 -        locale_data->m_canonical_locale_string = Utf16String::from_ascii_without_validation(result.string_view().bytes());
-+    if (keywords_with_yes.is_empty() && !transformed.has_value()) {
++    if (explicit_keywords.is_empty() && !transformed.has_value()) {
 +        locale_data->m_canonical_locale_string = canonical.release_value();
      } else {
 -        auto parsed = parse_unicode_locale_id(result.string_view());
@@ -253,6 +299,13 @@
 
          parsed->for_each_extension_of_type<LocaleExtension>([&](auto& extension) {
              for (auto& keyword : extension.keywords) {
+-                if (keyword.value.is_empty() && keywords_with_yes.contains(keyword.key))
+-                    keyword.value = "yes"_utf16;
++                if (auto value = explicit_keywords.get(keyword.key); value.has_value())
++                    keyword.value = value.release_value();
+             }
+
+             return IterationDecision::Continue;
 --- a/Libraries/LibUnicode/Locale.cpp
 +++ b/Libraries/LibUnicode/Locale.cpp
 @@ -12,13 +12,14 @@
