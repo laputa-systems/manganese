@@ -680,6 +680,13 @@ resolves explicit and default locales and handles titlecasing. The
 [synchronous callback](../engine-page/utf16-casing.rs) borrows the
 input and output. AK owns the resulting string.
 
+The [UTF-8 overlay](../engine-page/utf8-casing.patch) uses the same
+mapper directly on valid UTF-8 runs. The [adapter](../engine-page/utf8-casing.rs)
+preserves malformed bytes between runs and selects casing rules
+from raw ICU locale IDs. A null locale selects the process default.
+The [comparison](utf8-casing.cpp) refuses existing output paths,
+including dangling symlinks.
+
 ```sh
 agent-admit --memory-max 2G --wait 20m -- cpu-slot run --cpus 2 -- sh -es <<'EOF'
 set -u
@@ -698,10 +705,11 @@ ports=$donor/Build/release-deps/x64-linux-dynamic
 } >"$d/Cargo.toml"
 cp "$p/casing.rs" "$p/greek.rs" "$d/"
 cp "$p/utf16-casing.rs" "$d/utf16_casing.rs"
-printf '%s\n' 'mod casing;' 'mod utf16_casing;' >"$d/lib.rs"
+cp "$p/utf8-casing.rs" "$d/utf8_casing.rs"
+printf '%s\n' 'mod casing;' 'mod utf16_casing;' 'mod utf8_casing;' >"$d/lib.rs"
 export RUSTC_WRAPPER= CARGO_TARGET_DIR="$d/target"
 cargo +1.98.0 test --offline -j2 --manifest-path "$d/Cargo.toml" --lib --test casing
-cargo +1.98.0 build --offline --locked -j2 --manifest-path "$d/Cargo.toml"
+cargo +1.98.0 build --offline --locked --release -j2 --manifest-path "$d/Cargo.toml"
 source=Libraries/LibUnicode/Utf16String.cpp
 mkdir -p "$d/Libraries/LibUnicode"
 cp "$donor/$source" "$d/$source"
@@ -715,7 +723,7 @@ compile "$donor/$source" "$d/original.o"
 compile "$d/$source" "$d/replacement.o"
 for name in original replacement; do
     set -- "$d/$name.o"
-    if test "$name" = replacement; then set -- "$@" "$d/target/debug/libcase_test.a"; fi
+    if test "$name" = replacement; then set -- "$@" "$d/target/release/libcase_test.a"; fi
     clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
         -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
     "$d/$name" >"$d/$name.log"
@@ -729,13 +737,52 @@ status=0
 "$d/replacement" --negative >"$d/control.log" || status=$?
 test "$status" = 1
 rg -x 'cases=3337704 failures=1 negative=1' "$d/control.log"
+source=Libraries/LibUnicode/String.cpp
+mkdir -p "$d/Libraries/LibUnicode"
+cp "$donor/$source" "$d/$source"
+GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index --include="$source" "$p/utf8-casing.patch"
+compile "$p/../engine-closure/utf8-casing.cpp" "$d/test.o"
+compile "$donor/$source" "$d/original.o"
+compile "$d/$source" "$d/replacement.o"
+for name in original replacement; do
+    set -- "$d/$name.o"
+    if test "$name" = replacement; then set -- "$@" "$d/target/release/libcase_test.a"; fi
+    clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+        -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+    "$d/$name" "$d/$name.bin" >"$d/$name.log"
+    rg -x 'cases=3582480 failures=0 negative=0 search_cases=2356 search_failures=0' "$d/$name.log"
+    llvm-nm -uC "$d/$name.o" >"$d/$name.undefined"
+done
+
+cmp "$d/original.bin" "$d/replacement.bin"
+sha256sum "$d/original.bin" "$d/replacement.bin"
+rg -q 'CaseMap::utf8(ToLower|ToUpper|Fold)' "$d/original.undefined"
+rg -q 'manganese_utf8_casing$' "$d/replacement.undefined"
+if rg 'CaseMap::utf8(ToLower|ToUpper|Fold)' "$d/replacement.undefined"; then exit 1; fi
+ln -s "$d/missing" "$d/link"
+for path in "$d/link" "$d/replacement.bin"; do
+    status=0
+    "$d/replacement" "$path" || status=$?
+    test "$status" = 2
+done
+test ! -e "$d/missing"
+cmp "$d/original.bin" "$d/replacement.bin"
+status=0
+"$d/replacement" "$d/negative.bin" --negative >"$d/control.log" || status=$?
+test "$status" = 1
+rg -x 'cases=3582480 failures=1 negative=1 search_cases=2356 search_failures=0' "$d/control.log"
 EOF
 ```
 
-Both implementations matched ICU4C for 3,337,704 mappings. These cover
+The UTF-16 objects matched ICU4C for 3,337,704 mappings. These cover
 every Unicode scalar and additional locale and surrogate sequences.
 The injected mismatch produced exactly one failure. Only the original
 object still referenced ICU4C's lower, upper and fold operations.
+
+The UTF-8 comparison matched 3,582,480 mappings and 2,356 searches
+on both paths. Both record files hashed to
+`627a884b2c61aa796379421ca33e736d790fac1af381a5870fa875cc04386b12`.
+The negative run reported the injected error and no search failures.
 
 For a differential check, concatenate each code point in U+0370–03FF
 and U+1F00–1FFF with each of seven sequences (empty, grave, acute,

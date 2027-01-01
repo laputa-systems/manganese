@@ -55,31 +55,34 @@ pub fn fold_units(input: &[u16], limit: usize) -> Option<Vec<u16>> {
 }
 
 #[derive(Clone, Copy)]
-enum Mapping { Lower, Upper, Fold }
+pub(super) enum Mapping { Lower, Upper, Fold }
+
+impl Mapping {
+    pub(super) fn write(self, run: &str, locale: &LanguageIdentifier, output: &mut impl Write) -> fmt::Result {
+        let mapper = CaseMapper::new();
+        match self {
+            Self::Upper if locale.language == langid!("el").language => greek::uppercase(run, mapper, output),
+            Self::Upper => mapper.uppercase(run, locale).write_to(output),
+            Self::Lower => mapper.lowercase(run, locale).write_to(output),
+            Self::Fold => mapper.fold(run).write_to(output),
+        }
+    }
+}
 
 fn map(input: &[u16], mapping: Mapping, locale: Option<&[u16]>, limit: usize) -> Option<Vec<u16>> {
     let locale = language(locale);
-    let mapper = CaseMapper::new();
     let mut output = BoundedUtf16 { units: Vec::new(), limit };
     let mut run = String::new();
-    let append = |run: &str, output: &mut BoundedUtf16| {
-        match mapping {
-            Mapping::Upper if locale.language == langid!("el").language => greek::uppercase(run, mapper, output),
-            Mapping::Upper => mapper.uppercase(run, &locale).write_to(output),
-            Mapping::Lower => mapper.lowercase(run, &locale).write_to(output),
-            Mapping::Fold => mapper.fold(run).write_to(output),
-        }
-    };
     for decoded in char::decode_utf16(input.iter().copied()) {
         match decoded {
             Ok(ch) => run.push(ch),
             Err(error) => {
-                append(&run, &mut output).ok()?;
+                mapping.write(&run, &locale, &mut output).ok()?;
                 run.clear();
                 output.push(error.unpaired_surrogate()).ok()?;
             }
         }
     }
-    append(&run, &mut output).ok()?;
+    mapping.write(&run, &locale, &mut output).ok()?;
     Some(output.units)
 }
