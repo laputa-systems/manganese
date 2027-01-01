@@ -40,12 +40,19 @@ This is the single plan for this repository: all current and future work, and th
   tests. Require a clean link inventory as well as behavior checks.
   A stripped symbol table cannot establish absence.
 
-  For Unicode, evaluate the standalone [node-build ICU4X producer](https://github.com/laputa-systems/node-build/tree/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x)
-  at the LibUnicode boundary. The [archive check](../oracle/harness/engine-closure/README.md#icu4x-and-ladybird-text-mapping)
-  passed Unicode 17 normalization, isolated surrogates and selected
-  casing examples on amd64. Preserve output bounds and check exact
-  persona output against H07 before changing a consumer. Keep segmentation
-  separate because the producer documents dictionary differences.
+  **ICU4C removal.** The amd64 static page replay uses Ladybird’s
+  existing ICU4X 2.2 data for JavaScript string normalization. The
+  [node-build producer](https://github.com/laputa-systems/node-build/tree/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x)
+  can allocate the whole output before LibJS checks its length.
+  The [bounded implementation](../oracle/harness/engine-closure/README.md#libjs-normalization)
+  and that producer each passed 400,680 Unicode 17 comparisons.
+  The Crabc and musl shells passed the UTF-16 controls. Both browsers
+  retain ICU4C, including normalization for the C++ collator. Both
+  matched the 8,100 H07 normalization fields in isolation. The full
+  replay remains red. Both this build and the earlier hypot build
+  matched 12,928/21,850 observations on musl and lost the Crabc renderer
+  to OOM after holdout. Keep segmentation separate because the producer
+  documents dictionary differences.
   The ARM64 donor results below measure the inherited implementation.
   They do not approve those dependencies for distribution.
 

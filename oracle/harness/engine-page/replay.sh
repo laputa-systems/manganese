@@ -257,6 +257,7 @@ if [ "$variant" = static ]; then
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
         AK/Rust/src/lib.rs AK/Rust/src/region.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
         Libraries/LibURL/Rust/src/url/scheme.rs Libraries/LibCrypto/Rust/src/lib.rs \
+        Libraries/LibJS/Rust/Cargo.toml Libraries/LibJS/Rust/src/unicode.rs \
         Libraries/LibJS/Rust/src/runtime/finalization_registry.rs \
         Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
         Libraries/LibWeb/Rust/src/css/style/random_bases.rs Libraries/LibWasm/Engine/src/runtime/memory.rs \
@@ -289,6 +290,11 @@ if [ "$variant" = static ]; then
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
+    cp Cargo.lock "$root/Cargo.lock"
+    mkdir -p "$root/Libraries/LibJS/Rust/src/unicode"
+    cp "$patches/normalization.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/normalization.patch"
+    sha256sum "$patches/normalization.patch" "$patches/normalization.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"
     sha256sum "$patches/html-syntax-parsing.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-nodes.patch"

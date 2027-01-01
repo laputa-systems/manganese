@@ -398,11 +398,61 @@ Ladybird's `LibJS/Rust/src/unicode.rs` assigns 0–3 to NFD, NFC, NFKD,
 NFKC. The producer expects 1, 0, 3, 2 respectively. Passing Ladybird's
 ordinals directly in a control copy failed both normalization tests.
 
-This tests the archive in isolation. The producer may materialize the
-whole normalized result even for a length query. Preserve the output
-limit check in Ladybird's `LibUnicode/Normalize.cpp` before integrating
-it. Casing also needs edit offsets for layout. Keep ICU4C until each
-consumer meets its memory limits and the browser persona checks.
+### LibJS normalization
+
+The node-build producer may materialize the whole normalized result
+even for a length query. The static page replay uses the ICU4X normalizer
+already locked in Ladybird and streams its output into a bounded UTF-16
+buffer. It splits the input at lone surrogates and preserves them verbatim.
+The change covers JavaScript string normalization. Layout case mapping
+still requires edit offsets, and ICU4C remains in other engine paths.
+Require each consumer to pass its memory limits and browser persona
+checks before switching providers.
+
+Both implementations run the same Unicode 17 vectors. The LibJS check
+also tries every nonempty result with a limit one code unit too small.
+Use the pinned Ladybird checkout, the same `NORMALIZATION_TEST` file and
+a fresh target directory. Build this test separately to keep the two
+Rust runtimes out of the same executable.
+
+```sh
+export CARGO_TARGET_DIR="$TMPDIR/normalize-target"
+(
+    cd "$LADYBIRD_ROOT"
+    export CARGO_HOME="$PWD/Build/caches/cargo" RUSTC_WRAPPER=
+    agent-admit --memory-max 2G -- cpu-slot run --cpus 2 -- unshare -Urn \
+        cargo build --locked --offline --target x86_64-unknown-linux-musl -p icu_normalizer -j2
+)
+deps="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/deps"
+set -- "$deps"/libicu_normalizer-*.rlib
+test "$#" -eq 1
+agent-admit --memory-max 2G -- cpu-slot run --cpus 2 -- \
+    rustc +1.98.0 --edition=2024 --test --target x86_64-unknown-linux-musl \
+    --extern "icu_normalizer=$1" -L "dependency=$deps" -L "dependency=$CARGO_TARGET_DIR/debug/deps" \
+    oracle/harness/engine-closure/libjs_normalization.rs -o "$TMPDIR/normalize"
+agent-admit --memory-max 512M -- cpu-slot run --cpus 1 -- "$TMPDIR/normalize" --test-threads=1
+```
+
+The static page shell runs `engine-js/normalization.js` for each runtime.
+It checks all four forms, combining marks on either side of a lone surrogate,
+a surrogate pair and the 18-unit compatibility expansion of U+FDFA.
+
+For each unstripped browser built by `replay.sh --static-crabc-browser`,
+run `llvm-nm -jC --defined-only "$browser"`. The amd64 build defined
+`libjs_rust::unicode::normalization::normalize_units` and dropped
+`unicode_normalize`. The C++ `Unicode::normalize` and ICU4C symbols
+remained. Check `link.tsv` for musl text contributions and
+`browser-crabc.trace` for Crabc archive inputs. Extraction alone cannot
+establish the number of bytes retained after section collection.
+
+Run the complete [page Intl comparison](../engine-page/page_intl.py)
+under its original limits. To isolate normalization, select the 2,025
+`prototype` cases from the digest-checked Hydrogen rows after the
+inventory and defaults. Evaluate the unchanged [Intl probe](../intl/compare.py)
+in batches of 64 in the same page harness. Compare the last four fields
+of each result with those of the corresponding decoded reference row
+(NFC, NFD, NFKC, NFKD). This diagnostic omits other Intl observations
+and cannot qualify the full persona.
 
 ## Source reduction
 
