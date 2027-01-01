@@ -1,0 +1,54 @@
+def index_map:
+    to_entries | map({key: (.value | tojson), value: .key}) | from_entries;
+def one_per_tag:
+    map({key: .[0], value: .[1]}) | from_entries;
+def parent: split("-") | .[:-1] | join("-");
+def scriptless:
+    split("-") | select(length == 3 and (.[1] | length) == 4) | "\(.[0])-\(.[2])";
+# ICU 78 has legacy regional aliases for a subset of Fulah and Chinese bundles.
+# Unaliased regions fall back to the language. Montenegro resolves via sr-ME.
+def source($tags; $likely; $defaults):
+    if . == "sr-Cyrl-ME" then "sr-Latn-ME"
+    elif test("^ff-(BF|GH|GM|GW|LR|NE|NG|SL)$") then "ff"
+    elif . == "zh-MY" then "zh"
+    elif $tags[.] then .
+    else
+        split("-") as $p |
+        ($likely[.] // (if ($p | length) == 2 and ($p[1] | length) < 4 and $likely[$p[0]]
+            then ($likely[$p[0]] | parent) + "-" + $p[1] else . end)) as $full |
+        if $tags[$full] then $full
+        elif $defaults[$full] then ($full | parent)
+        else parent end
+    end;
+.[0].supplemental.likelySubtags as $likely |
+(.[1].defaultContent | map({key: ., value: true}) | from_entries) as $defaults |
+.[2:] | sort_by(.[0]) |
+select(length == 766 and (map(.[0]) | unique | length) == length) |
+([.[][1] | keys[]] | unique | select(length == 307 and all(.[]; test("^[A-Z]{3}$")))) as $codes |
+([["", ""], .[][1][]] | unique | select(length == 1162 and .[0] == ["", ""])) as $pairs |
+($pairs | index_map) as $pair_ids |
+map(.[1] as $data | [.[0], [$codes[] | $pair_ids[($data[.] // ["", ""] | tojson)]]]) |
+(group_by(.[1]) | select(length == 346)) as $rows |
+([$rows | to_entries[] | .key as $index | .value[] | [.[0], $index]] | one_per_tag) as $indices |
+([($indices, $defaults) | keys[] | ., scriptless] + ["en-US-u-va-posix"] | unique |
+    map([., (if . == "en-US-u-va-posix" then "en" else source($indices; $likely; $defaults) end)]) |
+    select(all(.[]; (.[0] | test("^[A-Za-z0-9-]+$")) and $indices[.[1]] != null))) as $locales |
+"// SPDX-License-Identifier: Unicode-3.0",
+"// Generated from CLDR currencies, Copyright © Unicode, Inc.",
+"static constexpr std::string_view currency_codes[] = {",
+"    \($codes | map(@json) | join(", "))",
+"};",
+"static constexpr std::string_view currency_symbols[][2] = {",
+($pairs[] | "    { \(.[0] | @json), \(.[1] | @json) },"),
+"};",
+"static constexpr uint16_t currency_rows[][\($codes | length)] = {",
+($rows[] | "    { \(.[0][1] | map(tostring) | join(", ")) },"),
+"};",
+"struct DisplayLocale {",
+"    std::string_view tag;",
+"    std::string_view currency_source;",
+"    uint16_t currency_row;",
+"};",
+"static constexpr DisplayLocale display_locales[] = {",
+($locales[] | "    { \(.[0] | @json), \(.[1] | @json), \($indices[.[1]]) },"),
+"};"

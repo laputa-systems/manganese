@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <set>
 #include <sstream>
 #include <string>
@@ -121,7 +122,7 @@ static int record_quotation_marks(std::set<std::string>& tags, std::set<std::str
     return count == 785169 && !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
 }
 
-static int record_display_labels(bool negative)
+static int record_locales(std::initializer_list<char const*> unresolved, auto record)
 {
     int32_t count = 0;
     auto* locales = icu::Locale::getAvailableLocales(count);
@@ -129,6 +130,22 @@ static int record_display_labels(bool negative)
     if (!check_inventory(locales, count, {}, installed))
         return 2;
 
+    for (auto const& tag : installed)
+        record(tag);
+    for (auto const* fallback : { "en-US", "de-DE", "und" }) {
+        UErrorCode status = U_ZERO_ERROR;
+        auto locale = icu::Locale::forLanguageTag(fallback, status);
+        icu::Locale::setDefault(locale, status);
+        if (U_FAILURE(status))
+            return 2;
+        for (auto const* tag : unresolved)
+            record(tag);
+    }
+    return !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
+}
+
+static int record_display_labels(bool negative)
+{
     std::set<std::string> scripts;
     for (int index = 0; index < USCRIPT_CODE_LIMIT; ++index)
         scripts.insert(uscript_getShortName(static_cast<UScriptCode>(index)));
@@ -148,7 +165,7 @@ static int record_display_labels(bool negative)
     for (int i = 0; i < 1000; ++i)
         regions.insert(std::to_string(1000 + i).substr(1));
 
-    auto record = [&](std::string const& tag) {
+    return record_locales({ "und", "qaa", "sh", "az-IR", "az-Arab", "az-Arab-IR", "en-US-u-ca-gregory", "not a tag" }, [&](std::string const& tag) {
         StringView locale { tag.data(), tag.size() };
         auto display = [&](auto function, char const* type, std::set<std::string> const& codes) {
             for (auto const& code : codes) {
@@ -162,19 +179,33 @@ static int record_display_labels(bool negative)
         display(Unicode::region_display_name, "region", regions);
         display(Unicode::script_display_name, "script", scripts);
         display(Unicode::calendar_display_name, "calendar", calendars);
-    };
-    for (auto const& tag : installed)
-        record(tag);
-    for (auto const* fallback : { "en-US", "de-DE", "und" }) {
-        UErrorCode status = U_ZERO_ERROR;
-        auto locale = icu::Locale::forLanguageTag(fallback, status);
-        icu::Locale::setDefault(locale, status);
-        if (U_FAILURE(status))
-            return 2;
-        for (auto const* tag : { "und", "qaa", "sh", "az-IR", "az-Arab", "az-Arab-IR", "en-US-u-ca-gregory", "not a tag" })
-            record(tag);
-    }
-    return !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
+    });
+}
+
+static int record_currency_labels(bool negative)
+{
+    std::istringstream inventory { std::string(kAllCurrencies) };
+    std::set<std::string> currencies;
+    for (std::string code; inventory >> code;)
+        currencies.insert(code);
+    if (!inventory.eof() || currencies.size() != 307)
+        return 2;
+    currencies.insert({ "ZZZ", "QQQ", "XYZ", "QZZ", "usd", "uSd", "CA1", "zzz", "xxx", "eUr", "eur" });
+
+    return record_locales({
+        "und", "qaa", "sh", "az-IR", "az-Arab", "az-Arab-IR", "en-US-u-ca-gregory", "not a tag",
+        "en-Latn-US", "zh-Hans-TW", "tl", "ars", "iw", "mo", "und-ZZ", "root", "und-Latn", "x-private"
+    }, [&](std::string const& tag) {
+        StringView locale { tag.data(), tag.size() };
+        for (auto const& code : currencies) {
+            StringView value { code.data(), code.size() };
+            auto narrow = negative && tag == "en" && code == "USD" ? "EUR"sv : value;
+            auto name = Unicode::currency_display_name(locale, value, Unicode::Style::Long);
+            auto symbol = Unicode::currency_display_name(locale, value, Unicode::Style::Short);
+            auto compact = Unicode::currency_display_name(locale, narrow, Unicode::Style::Narrow);
+            std::printf("%s\t%s\t%s\t%s\t%s\n", tag.c_str(), code.c_str(), text(name).c_str(), text(symbol).c_str(), text(compact).c_str());
+        }
+    });
 }
 
 static int record_canonical_tags(bool wide_storage)
@@ -288,6 +319,10 @@ int main(int argc, char** argv)
         return record_display_labels(false);
     if (argc == 3 && !std::strcmp(argv[1], "--display-labels") && !std::strcmp(argv[2], "--negative"))
         return record_display_labels(true);
+    if (argc == 2 && !std::strcmp(argv[1], "--currency-labels"))
+        return record_currency_labels(false);
+    if (argc == 3 && !std::strcmp(argv[1], "--currency-labels") && !std::strcmp(argv[2], "--negative"))
+        return record_currency_labels(true);
     if (argc == 2 && !std::strcmp(argv[1], "--canonical-tags"))
         return record_canonical_tags(false);
     if (argc == 2 && !std::strcmp(argv[1], "--canonical-wide"))

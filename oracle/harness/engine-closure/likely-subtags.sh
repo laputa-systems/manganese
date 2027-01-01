@@ -42,6 +42,8 @@ sort -u "$d/tags" > "$d/corpus"
 printf '%s  %s\n' 203edb7391dea8bd87c75973771c5b90741eb5376f85d3d4c923a95d171a4465 "$d/corpus" | sha256sum -c -
 mkdir -p "$d/$u"
 cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$donor/$u/ICU.cpp" "$donor/$u/DisplayNames.cpp" "$d/$u/"
+sh "$p/currency-symbols.sh" "$NODE_BUILD" >"$d/$u/currency-symbols.h"
+printf '%s  %s\n' e3dff08b67e52f0ca64e6d9685143550197f68ff39687412ef4d6064255b662f "$d/$u/currency-symbols.h" | sha256sum -c -
 patch -s --batch --forward -F0 -d "$d" -p1 <"$p/display-labels.patch"
 patch -s --batch --forward -F0 -d "$d" -p1 <"$p/keyword-values.patch"
 sh "$p/keyword-values.sh" "$NODE_BUILD" x86_64-unknown-linux-musl >"$d/$u/keyword-values.h"
@@ -139,7 +141,9 @@ done
 for call in LocaleBuilder::setRegion LocaleBuilder::setScript; do
     rg -F "$call" "$d/labels-control.undefined"
 done
-if rg 'LocaleBuilder::' "$d/labels-replacement.undefined"; then exit 1; fi
+rg ' U ucurr_getName_78$' "$d/labels-control.undefined"
+if rg 'LocaleBuilder::|ucurr_' "$d/labels-replacement.undefined"; then exit 1; fi
+rg ' U manganese_display_locale$' "$d/labels-replacement.undefined"
 rg ' U node_icu4x_display_locale_name$' "$d/labels-replacement.undefined"
 link control "$d/test.o" "$d/control.o" "$d/data-control.o" "$d/labels-control.o"
 link_adapter() {
@@ -159,6 +163,19 @@ test "$status" = 1
 test "$(rg -c '^[+-][^+-]' "$d/changed.labels")" = 2
 rg '^-en\tregion\tUS\tUnited States$' "$d/changed.labels"
 rg '^\+en\tregion\tUS\tUnited Kingdom$' "$d/changed.labels"
+for name in control replacement; do
+    "$d/$name" --currency-labels >"$d/$name.currency"
+done
+test "$(wc -l <"$d/control.currency")" -eq 319272
+printf '%s  %s\n' 68f916f8b0464a149d860fa4f666afbad81be847df473e725276a7c89ccc87b1 "$d/control.currency" | sha256sum -c -
+cmp "$d/control.currency" "$d/replacement.currency"
+"$d/replacement" --currency-labels --negative >"$d/negative.currency"
+status=0
+diff -U0 "$d/control.currency" "$d/negative.currency" >"$d/changed.currency" || status=$?
+test "$status" = 1
+test "$(rg -c '^[+-][^+-]' "$d/changed.currency")" = 2
+rg '^-en\tUSD\tUS Dollar\t\$\t\$$' "$d/changed.currency"
+rg '^\+en\tUSD\tUS Dollar\t\$\t€$' "$d/changed.currency"
 for name in control replacement; do
     "$d/$name" --canonical-tags >"$d/$name.canonical"
 done

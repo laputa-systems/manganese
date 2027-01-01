@@ -366,6 +366,9 @@ if [ "$variant" = static ]; then
     printf '%s  %s\n' 230f29028647bce96d65f3f752ddb4c28957a4d4ede144699fba7439bce21e96 \
         "$root/Libraries/LibUnicode/keyword-values.h" | sha256sum -c -
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/keyword-values.patch"
+    sh "$patches/currency-symbols.sh" "$node_build" >"$root/Libraries/LibUnicode/currency-symbols.h"
+    printf '%s  %s\n' e3dff08b67e52f0ca64e6d9685143550197f68ff39687412ef4d6064255b662f \
+        "$root/Libraries/LibUnicode/currency-symbols.h" | sha256sum -c -
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/display-labels.patch"
     sha256sum "$patches/keyword-values.patch" "$patches/display-labels.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/list-format.patch"
