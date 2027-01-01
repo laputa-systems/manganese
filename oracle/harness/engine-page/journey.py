@@ -6883,11 +6883,76 @@ def extension_world_limit(client: capture.Cdp, page: str, *, injected: bool) -> 
         raise ValueError('an extension and inspector shared a world or lost a named slot')
 
 
+def retire_injection(client: capture.Cdp, identity: str, page: str, popup: str) -> None:
+    worker, session = worker_session(client, identity)
+    text(client, popup, """globalThis.pendingOrder = chrome.tabs.query({active:true, currentWindow:true}).then(
+        ([tab]) => chrome.runtime.sendMessage({tabId:tab.id, hold:true})).catch(() => 'closed'); ''""")
+    client.evaluate(page, """new Promise(resolve => {
+        if (document.title === 'Holding') return resolve(true);
+        new MutationObserver((_, observer) => {
+            if (document.title !== 'Holding') return;
+            observer.disconnect();
+            resolve(true);
+        }).observe(document.head, {subtree:true, childList:true, characterData:true});
+    })""", timeout=5)
+    if not client.send('Target.closeTarget', {'targetId': worker})['success']:
+        raise ValueError('worker with a pending script did not close')
+    if client.wait_event('Target.detachedFromTarget', timeout=6).get('sessionId') != session:
+        raise ValueError('wrong target detached while cancelling an injection')
+    result = client.evaluate(popup, """(async () => {
+        const cancelled = await pendingOrder;
+        const [tab] = await chrome.tabs.query({active:true, currentWindow:true});
+        const fresh = await chrome.runtime.sendMessage({tabId:tab.id, release:true});
+        return [cancelled, fresh];
+    })()""", timeout=10)
+    if result != ['closed', 'fresh'] or text(client, page, 'document.title') != 'Order 2':
+        raise ValueError(f'wrong result across worker replacement: {result!r}')
+    print('worker closure cancelled the injection and the new worker ignored its late result', flush=True)
+
+
 def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) -> None:
-    worker = """chrome.runtime.onMessage.addListener((request, sender, respond) => {
+    worker = """let held;
+    chrome.runtime.onMessage.addListener((request, sender, respond) => {
+        if (request.item) {
+            if (sender.frameId !== 0 || sender.tab?.id !== request.owner) return false;
+            if (request.item === 'first') {
+                held = respond;
+                return true;
+            }
+            respond('two');
+            held('one');
+            held = undefined;
+            return false;
+        }
         const tabId = request.tabId ?? sender.tab?.id;
         async function apply() {
             const target = {tabId};
+            if (request.hold) {
+                const [frame] = await chrome.scripting.executeScript({
+                    target, func: () => new Promise(resolve => {
+                        globalThis.releaseOrder = resolve;
+                        document.title = 'Holding';
+                    })
+                });
+                return frame.result;
+            }
+            if (request.release) {
+                const [frame] = await chrome.scripting.executeScript({target, func: () => {
+                    releaseOrder('stale');
+                    delete globalThis.releaseOrder;
+                    document.title = 'Order ' + orders;
+                    return 'fresh';
+                }});
+                return frame.result;
+            }
+            if (request.nested) {
+                const inject = item => chrome.scripting.executeScript({
+                    target, func: (item, owner) => chrome.runtime.sendMessage({item, owner}), args: [item, tabId]
+                }).then(([frame]) => frame.result);
+                const missing = () => chrome.scripting.executeScript({target, files: ['missing.js']})
+                    .then(() => 'unexpected', () => 'missing');
+                return Promise.all([inject('first'), missing(), inject('second')]);
+            }
             if (request.storage) {
                 const area = chrome.storage.local;
                 await area.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'});
@@ -6992,6 +7057,12 @@ def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) 
                     }, session=session, timeout=10)
                     if result['result'].get('value') != '[42,"unavailable"]':
                         raise ValueError(f'isolated world storage policy changed: {result!r}')
+                    nested = client.evaluate(session, """chrome.tabs.query({active:true, currentWindow:true}).then(
+                        ([tab]) => chrome.runtime.sendMessage({tabId: tab.id, nested: true}))""", timeout=10)
+                    if nested != ['one', 'missing', 'two']:
+                        raise ValueError(f'nested injection replies changed: {nested!r}')
+                    print('injected scripts awaited their worker and kept out-of-order replies separate', flush=True)
+                    retire_injection(client, identity, page, session)
                     if text(client, page, "document.body.append(document.createElement('iframe')); String(document.querySelectorAll('iframe').length)") != '1':
                         raise ValueError('missing frame for allFrames control')
                     result = client.send('Runtime.evaluate', {
