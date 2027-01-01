@@ -4,6 +4,9 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
+**winding down** 2027-01-01. No new campaign work. Finish or park
+the current attempts and verify publication before pausing.
+
 - **Three parallel milestones (2026-12-31).** Prioritize the next
   Laputa desktop trial. Use the same tickets and acceptance witnesses
   for all three milestones. A beta result applies only to the tested
