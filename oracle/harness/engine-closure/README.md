@@ -409,6 +409,29 @@ unchanged. [Compare against the donor](aes-aead.rs) with all three key
 sizes, truncated tags and varied IVs. The LibCrypto boundary retains
 the provider’s 128-byte IV limit and empty key wrap update behavior.
 
+The [Argon2 overlay](../engine-page/argon2.patch) uses the unchanged
+`hash_into_with_ad` API of `argon2-rust` 1.1.0 (MIT). Populate the host
+registry with `cargo info argon2-rust@1.1.0` before going offline.
+The lock adds only this package and reuses `memchr` 2.8.4. Enable
+memory wiping and leave the thread pool and default features off.
+Keep version 19 and one thread even for multiple lanes. The
+[donor comparison](argon2.rs) exercises 990 combinations across all
+three variants, including invalid costs, partial memory segments,
+empty and binary inputs and up to 1,024 associated bytes. RustCrypto
+`argon2` 0.6.0 limits its parameter to 32 associated bytes. The donor
+accepts longer input. Only tests retain the OpenSSL KDF wrapper.
+
+Compare `deriveBits` in each browser against the previous build. Use
+`raw-secret` keys of 16 bytes, 256 output bits, an eight-byte nonce,
+two passes, two lanes and 32 KiB. Fill each byte string with ascending
+bytes from zero, wrapping at 256. For each variant compare four
+derivations and five refusals. Derive with no optional fields, with
+a 12-byte secret and 32 associated bytes, with just 1,024 associated
+bytes and with one lane at 8 KiB. Reject version 18, zero lanes, 15
+KiB, zero passes and seven-byte nonces individually. This checks
+interoperability only. The library reports no independent third-party
+security audit. Keep review and deployment approval separate.
+
 ```sh
 (
 set -eu
@@ -426,22 +449,23 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-aead.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/argon2.patch"
 cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../crates/web-crypto/src/aes_gcm_parameters.rs" "$copy/$lib/src/"
 {
-    echo '#[cfg(test)] mod donor { use super::*; use openssl::utf8_parameter;'
+    echo '#[cfg(test)] mod donor { use super::*; use openssl::{octet_string_parameter, uint_parameter, utf8_parameter}; use core::ffi::c_uint;'
     awk '/^pub fn hkdf_derive_key\(/{copy=1}
          /^pub fn timing_safe_compare\(/{copy=0}
          /^pub fn kmac_validate_parameters\(/{copy=1}
          /^pub fn argon2_validate_parameters\(/{copy=0}
-         /^enum AesMode \{/{copy=1}
+         /^pub fn argon2_derive_key\(/{copy=1}
          /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
-export CARGO_TARGET_DIR="$TMPDIR/crypto-test" RUSTC_WRAPPER=
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$TMPDIR/crypto-test" RUSTC_WRAPPER=
 export RUSTFLAGS="-Ctarget-feature=-crt-static -Lnative=$deps/lib -Clink-arg=-lcrypto"
 export LADYBIRD_LINKS_AK=1 LADYBIRD_STATIC_FLY_STRINGS="$PWD/Build/release/AK/Utf16StaticFlyStrings.rs"
 export LLVM_LIBC_INCLUDE_DIR="$deps/include/llvm-libc"
@@ -460,7 +484,7 @@ For each unstripped browser, inspect the retained entry points separately
 from the complete archive inventory.
 
 ```sh
-symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher|chacha20_poly1305_cipher|aes_kw_cipher|aes_gcm_cipher)$' | paste -sd, -)
+symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher|chacha20_poly1305_cipher|aes_kw_cipher|aes_gcm_cipher|argon2_derive_key)$' | paste -sd, -)
 test -n "$symbols"
 llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 ```
@@ -468,7 +492,7 @@ llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
 `Runtime.evaluate` with promise resolution on each browser. Compare all
 fields with the previous build, including a rejected HMAC verification.
-Argon2, public-key operations, certificate handling and AES-OCB
+Public-key operations, certificate handling and AES-OCB
 still require OpenSSL. Check both
 final link inventories even when the differential tests pass.
 
