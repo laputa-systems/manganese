@@ -1391,6 +1391,31 @@ previously returned 31 extra labels. `sh` resolves through an alias and
 returns only static names. The donor still parses unresolved tags
 and supplies the process default.
 
+Use `node_icu4x_display_language` for both standard and dialect names.
+It borrows the input and returns UTF-8 through a synchronous callback.
+Copy into Ladybird's UTF-16 result before returning. Keep a direct name
+ahead of an alias. For instance, a locale may have both Tagalog and
+Filipino. Resolve `ars` to Saudi Arabic. Preserve ICU 78's two localized
+root names, English spelling of Sourashtra and missing Devanagari
+Kashmiri variant table where the producer's CLDR data differs.
+
+The comparison checks 1,543,785 pairs of names across the installed
+locales and 23 unresolved forms under three process defaults. It
+includes all 676 non-alternate language codes and 130 variant probes
+from the pinned CLDR archive. Verify the control digest
+`f640a1e04f819e356d63ef096f036822873d43073d4fdde95e37704022ca13b2`.
+The negative run replaces just American English with its standard
+form in English. Check that neither of the donor's display name
+factories is referenced from the replacement object.
+
+The language argument follows the Unicode language ID grammar checked
+by LibJS. In a separate 1,026,216-result C++ comparison, the only
+108 differences used full locale IDs with `-u-ca-gregory` or
+`-u-nu-latn`. The old internal API can describe those options.
+The adapter returns no name. Both browser controls reject these
+codes with `RangeError` before the lookup. The display locale itself
+may still include options.
+
 Node-build exposes long currency names. Generate the symbol pairs
 from its pinned CLDR archive with [currency-symbols.sh](../engine-page/currency-symbols.sh).
 The 766 bundles share 346 rows of symbol indexes. Only a subset of

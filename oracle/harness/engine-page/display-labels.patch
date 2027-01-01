@@ -1,6 +1,6 @@
 --- a/Libraries/LibUnicode/DisplayNames.cpp
 +++ b/Libraries/LibUnicode/DisplayNames.cpp
-@@ -4,18 +4,26 @@
+@@ -4,88 +4,172 @@
   * SPDX-License-Identifier: BSD-2-Clause
   */
 
@@ -14,7 +14,7 @@
 
  #include <unicode/dtptngen.h>
 -#include <unicode/localebuilder.h>
- #include <unicode/locdspnm.h>
+-#include <unicode/locdspnm.h>
  #include <unicode/tznames.h>
  #include <unicode/udatpg.h>
 
@@ -28,37 +28,17 @@
 +
  namespace Unicode {
 
- Optional<Utf16String> language_display_name(StringView locale, StringView language, LanguageDisplay display)
-@@ -40,52 +48,80 @@
-     return icu_string_to_utf16_string(result);
- }
-
--Optional<Utf16String> region_display_name(StringView locale, StringView region)
 +static DisplayLocale const* display_locale(StringView tag)
- {
--    UErrorCode status = U_ZERO_ERROR;
--
--    auto locale_data = LocaleData::for_locale(locale);
--    if (!locale_data.has_value())
--        return {};
--
--    auto icu_region = icu::LocaleBuilder().setRegion(icu_string_piece(region)).build(status);
--    if (icu_failure(status))
--        return {};
++{
 +    std::string_view key { tag.characters_without_null_termination(), tag.length() };
 +    auto it = std::ranges::lower_bound(display_locales, key, {}, &DisplayLocale::tag);
 +    if (it != std::end(display_locales) && it->tag == key)
 +        return it;
 +    return nullptr;
 +}
-
--    icu::UnicodeString result;
--    locale_data->standard_display_names().regionDisplayName(icu_region.getCountry(), result);
--    if (static_cast<bool>(result.isBogus()))
--        return {};
++
 +extern "C" char const* manganese_display_locale(char const*, char const*, char const*, bool, char const* (*)(char const*, size_t));
-
--    return icu_string_to_utf16_string(result);
++
 +static char const* display_resource(icu::Locale const& parsed)
 +{
 +    return manganese_display_locale(parsed.getLanguage(), parsed.getScript(), parsed.getCountry(), *parsed.getVariant(),
@@ -69,12 +49,10 @@
 +            auto const* entry = display_locale(tag);
 +            return entry ? entry->tag.data() : nullptr;
 +        });
- }
-
--Optional<Utf16String> script_display_name(StringView locale, StringView script)
++}
++
 +static DisplayLocale const* resolve_display_locale(StringView locale)
- {
--    UErrorCode status = U_ZERO_ERROR;
++{
 +    if (is_locale_available(locale))
 +        return display_locale(locale);
 +    auto data = LocaleData::for_locale(locale);
@@ -85,62 +63,168 @@
 +        resolved = display_resource(icu::Locale::getDefault());
 +    return display_locale(resolved ? StringView { resolved, std::strlen(resolved) } : "und"sv);
 +}
-
++
+ Optional<Utf16String> language_display_name(StringView locale, StringView language, LanguageDisplay display)
+ {
 -    auto locale_data = LocaleData::for_locale(locale);
 -    if (!locale_data.has_value())
 -        return {};
++    auto const* entry = resolve_display_locale(locale);
++    auto data = LocaleData::for_locale(language);
++    if (!entry || !data.has_value())
++        return {};
++
++    auto const& parsed = data->locale();
++    auto tag = entry->tag;
++    // The Devanagari resource has no variant table. Falling through to
++    // the Arabic-script Kashmiri table would mix writing systems.
++    if ((tag == "ks-Deva" || tag == "ks-Deva-IN") && *parsed.getVariant())
++        return {};
++
++    // ICU 78 supplies two root labels omitted by CLDR JSON, and
++    // uses the older English spelling of the Saurashtra language.
++    auto matches = [&](std::string_view prefix) {
++        return tag.starts_with(prefix) && (tag.size() == prefix.size() || tag[prefix.size()] == '-');
++    };
++    struct Label {
++        StringView from;
++        StringView to;
++        Optional<Utf16String> value;
++    } label;
++    StringView id { parsed.getName(), std::strlen(parsed.getName()) };
++    auto base = id.find_first_split_view('_');
++    auto tail = id.substring_view(base.length());
++    ByteString root;
++    if ((base.is_empty() || base == "root"sv) && (matches("kgp") || matches("yrl"))) {
++        root = ByteString::formatted("und{}", tail);
++        id = root;
++        if (matches("kgp")) {
++            label.from = "vẽnhvĩ ki kagtĩg"sv;
++            label.to = "haji"sv;
++        } else {
++            label.from = tag == "yrl-CO" || tag == "yrl-VE" ? "ũba uyukuau ñeẽga"sv : "ũba uyukuau nheẽga"sv;
++            label.to = "raisi"sv;
++        }
++    } else if ((matches("en") || matches("hi-Latn")) && base == "saz"sv) {
++        label.from = "Saurashtra"sv;
++        label.to = "Sourashtra"sv;
++    }
+
+-    auto language_data = LocaleData::for_locale(language);
+-    if (!language_data.has_value())
+-        return {};
++    auto lookup = [&](StringView code) {
++        node_icu4x_display_language(tag.data(), tag.size(), code.characters_without_null_termination(), code.length(), false,
++            display == LanguageDisplay::Dialect, false, true, true,
++            [](void* context, char const* bytes, size_t length) {
++                auto& result = *static_cast<Label*>(context);
++                StringView name { bytes, length };
++                if (result.from.is_empty()) {
++                    result.value = Utf16String::from_utf8(name);
++                } else if (name.starts_with(result.from)) {
++                    StringBuilder out;
++                    out.append(result.to);
++                    out.append(name.substring_view(result.from.length()));
++                    result.value = Utf16String::from_utf8(out.string_view());
++                }
++            }, &label);
++    };
++    lookup(id);
++    if (!label.value.has_value() && !base.is_empty() && base.length() <= 3) {
++        // Direct labels such as Tagalog take precedence over aliases.
++        auto canonical = LocaleData::canonicalize(base);
++        if (canonical.has_value() && canonical->ascii_view() != base) {
++            auto alias = ByteString::formatted("{}{}", canonical->ascii_view(), tail);
++            lookup(alias);
++        }
++    }
++    return move(label.value);
++}
+
+-    auto& display_names = display == LanguageDisplay::Standard
+-        ? locale_data->standard_display_names()
+-        : locale_data->dialect_display_names();
 +enum class DisplayNameType : u32 {
 +    Region = NODE_ICU4X_DISPLAY_REGION,
 +    Script = NODE_ICU4X_DISPLAY_SCRIPT,
 +    Calendar = NODE_ICU4X_DISPLAY_CALENDAR,
 +};
 
--    auto icu_script = icu::LocaleBuilder().setScript(icu_string_piece(script)).build(status);
--    if (icu_failure(status))
+-    icu::UnicodeString result;
+-    display_names.localeDisplayName(language_data->locale().getName(), result);
+-    if (static_cast<bool>(result.isBogus()))
 +static Optional<Utf16String> display_name(StringView locale, StringView code, DisplayNameType type)
 +{
 +    auto const* entry = resolve_display_locale(locale);
 +    if (!entry)
          return {};
 -
--    icu::UnicodeString result;
--    locale_data->standard_display_names().scriptDisplayName(icu_script.getScript(), result);
--    if (static_cast<bool>(result.isBogus()))
+-    return icu_string_to_utf16_string(result);
 +    auto result = node_icu4x_display_locale_name(entry->tag.data(), entry->tag.size(),
 +        code.characters_without_null_termination(), code.length(), to_underlying(type), false);
 +    if (!result.data)
-         return {};
-+    return Utf16String::from_utf8(StringView { result.data, result.length });
-+}
-
--    return icu_string_to_utf16_string(result);
-+Optional<Utf16String> region_display_name(StringView locale, StringView region)
-+{
-+    if (!is_unicode_region_subtag(region))
 +        return {};
++    return Utf16String::from_utf8(StringView { result.data, result.length });
+ }
+
+ Optional<Utf16String> region_display_name(StringView locale, StringView region)
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-
+-    auto locale_data = LocaleData::for_locale(locale);
+-    if (!locale_data.has_value())
+-        return {};
+-
+-    auto icu_region = icu::LocaleBuilder().setRegion(icu_string_piece(region)).build(status);
+-    if (icu_failure(status))
++    if (!is_unicode_region_subtag(region))
+         return {};
+-
+-    icu::UnicodeString result;
+-    locale_data->standard_display_names().regionDisplayName(icu_region.getCountry(), result);
+-    if (static_cast<bool>(result.isBogus()))
+-        return {};
+-
+-    return icu_string_to_utf16_string(result);
 +    return display_name(locale, ByteString(region).to_uppercase(), DisplayNameType::Region);
  }
 
--Optional<Utf16String> calendar_display_name(StringView locale, StringView calendar)
-+Optional<Utf16String> script_display_name(StringView locale, StringView script)
+ Optional<Utf16String> script_display_name(StringView locale, StringView script)
  {
+-    UErrorCode status = U_ZERO_ERROR;
+-
 -    auto locale_data = LocaleData::for_locale(locale);
 -    if (!locale_data.has_value())
+-        return {};
+-
+-    auto icu_script = icu::LocaleBuilder().setScript(icu_string_piece(script)).build(status);
+-    if (icu_failure(status))
+-        return {};
+-
+-    icu::UnicodeString result;
+-    locale_data->standard_display_names().scriptDisplayName(icu_script.getScript(), result);
+-    if (static_cast<bool>(result.isBogus()))
 +    if (!is_unicode_script_subtag(script))
          return {};
+-
+-    return icu_string_to_utf16_string(result);
 +    StringBuilder code;
 +    code.append_code_point(to_ascii_uppercase(script[0]));
 +    for (size_t i = 1; i < script.length(); ++i)
 +        code.append_code_point(to_ascii_lowercase(script[i]));
 +    return display_name(locale, code.string_view(), DisplayNameType::Script);
-+}
+ }
 
-+Optional<Utf16String> calendar_display_name(StringView locale, StringView calendar)
-+{
+ Optional<Utf16String> calendar_display_name(StringView locale, StringView calendar)
+ {
+-    auto locale_data = LocaleData::for_locale(locale);
+-    if (!locale_data.has_value())
+-        return {};
+-
      if (calendar == "gregory"sv)
          calendar = "gregorian"sv;
      if (calendar == "islamicc"sv)
-@@ -93,12 +129,7 @@
+@@ -93,12 +177,7 @@
      if (calendar == "ethioaa"sv)
          calendar = "ethiopic-amete-alem"sv;
 
@@ -154,7 +238,7 @@
  }
 
  static constexpr UDateTimePatternField icu_date_time_field(StringView field)
-@@ -179,51 +210,40 @@
+@@ -179,51 +258,40 @@
      return icu_string_to_utf16_string(time_zone_name);
  }
 

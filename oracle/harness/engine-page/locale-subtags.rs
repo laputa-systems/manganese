@@ -268,11 +268,11 @@ fn locale_bundle<T>(
     lookup: impl Fn(&str) -> Option<T>,
     root_value: impl Fn() -> Option<T>,
 ) -> Option<T> {
-    let (language, script): (&[u8], &[u8]) = match (language, script) {
-        (b"sh", b"" | b"Latn") => (b"sr", b"Latn"),
-        (b"ars", b"" | b"Arab") => (b"ar", script),
-        (b"tl", b"" | b"Latn") => (b"fil", script),
-        _ => (language, script),
+    let (language, script, region): (&[u8], &[u8], &[u8]) = match (language, script) {
+        (b"sh", b"" | b"Latn") => (b"sr", b"Latn", region),
+        (b"ars", b"" | b"Arab") => (b"ar", b"", b"SA"),
+        (b"tl", b"" | b"Latn") => (b"fil", script, region),
+        _ => (language, script, region),
     };
     let root = (language == b"root" && matches!(script, b"" | b"Latn"))
         || (language.is_empty() && script.is_empty() && region.is_empty() && !has_variant);
