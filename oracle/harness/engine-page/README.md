@@ -2907,10 +2907,11 @@ on isolated loopback under the delegated browser limits. It checks
 the exact tree and all 30 digests before startup, then queries the
 installed inventory. Only the exact optional declaration
 `["https://*/*"]` is recognized. The loader reports it as withheld
-and adds nothing to the script or request hosts. This does not
-implement consent or revocation. The published Crabc browser rejects this manifest
-before DevTools starts. A matching distribution gives no credit for
-the seven component workflows.
+and adds nothing to the script or request hosts. See
+[optional HTTPS access](#optional-https-access) for consent and
+revocation. The published Crabc browser rejects this manifest
+before DevTools starts. Installation alone covers none of the
+seven component workflows.
 
 Reconstruct the pinned distribution from the extensions checkout
 without changing its working tree or running a build tool. The
@@ -3009,6 +3010,48 @@ copy](#copying-subtitles). Only a worker with
 grant. Unknown permissions and duplicate grants fail installation. `--case extension-budget`
 checks the distinction along with unsupported policies and icons.
 See [offscreen archives](#offscreen-archives) for installed page capture.
+
+### Optional HTTPS access
+
+The extension page and module worker support `chrome.permissions.contains`
+and `remove` for a single origin. Only the foreground extension page
+can request access. Accept either `https://*/*` or an exact DNS host
+such as `https://notes.example/*`. The browser starts each session
+with no optional grants and consumes one recent Tinyland button or
+keyboard activation per request. Its own banner shows the extension
+ID and the full pattern or **ALL HTTPS SITES**. Press Ctrl+Shift+G
+after presentation to approve, or Esc to deny. A missing or clipped
+prompt, a change of tab, removal and seven seconds without an answer
+all deny access.
+
+The browser uses Ladybird's LibWebCommon match-pattern set to check
+each worker read. A grant allows a credential-free HTTPS GET of JSON.
+It gives no tab visibility, injection, PNG, cookie or header rights.
+An exact grant applies to the named host across ports. Removing the
+wildcard also removes the exact grants. Removing a single site cannot
+exclude it from an outstanding wildcard grant. Revocation invalidates
+a pending read even if the same site is granted again before the reply.
+Tab and worker replacement preserve the session's current state.
+Quitting the browser drops all optional grants.
+
+Rebuild both peers with the Vanadium revision in [vanadium.rev](vanadium.rev).
+The musl browser and its unit tests use the same match-pattern library
+via the page response file in `MANGANESE_MUSL_PAGE`. The Crabc linker
+supplies the page library separately. Use the installed suite above,
+the [Tinyland tools](#tinyland-window) and `TINYLAND_XKB_ROOT`.
+
+```sh
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
+    unshare -Urn python3 -B oracle/harness/engine-page/optional_hosts.py \
+    --browser "$BROWSER" --suite "$SUITE" --tinyland "$tools"
+```
+
+Repeat without `--tinyland "$tools"` for the headless denial control.
+The [test](optional_hosts.py) uses an installed fixture for a held
+worker response, worker eviction and browser restart. It also uses the
+unchanged Tansu settings checkbox for denial, consent and revocation.
+The debugger observes state and supplies synthetic responses. All
+approvals come through the compositor. These checks use no live sites.
 
 ### Offscreen archives
 

@@ -123,6 +123,7 @@ patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/accessibility.patc
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/history-traversal.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/session-restore.patch"
 patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/css-css-display.patch"
+patch -s --batch --forward -F0 -d "$wpt_stage" -p1 <"$harness/extension-permissions.patch"
 patch -s --batch --forward -F0 -o "$wpt_stage/child.rs" "$wpt_stage/$child" <"$harness/pool.patch"
 protocol=$(realpath "${PROBE:?set PROBE to the Vanadium facade directory}/../../crates/web-protocol")
 jaq -e --from toml --to toml --arg protocol "$protocol" -f "$harness/protocol.jaq" \
@@ -162,7 +163,8 @@ jaq -e --from toml --to toml '
         elif .name=="web-protocol" then del(.source)
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"
-export ENGINE_POOL="$harness/pool.rs" PAGE_MAP="$wpt_stage/browser.map" PAGE_LINK="$wpt_stage/page.rsp"
+export ENGINE_POOL="$harness/pool.rs" PAGE_MAP="$wpt_stage/browser.map"
+unset MANGANESE_MUSL_PAGE
 arch=x86_64
 if [ "$runtime" = arm64-page ]; then
     arch=aarch64
@@ -184,7 +186,7 @@ set -- bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
     --ro-bind "$wpt_stage/child.rs" "$PWD/$child" --bind "$out/host" "$TMPDIR/target" \
     --chdir "$PWD" --
 if [ "$runtime" != arm64-page ]; then
-    "$@" sh scripts/native native-release >&2
+    "$@" env MANGANESE_MUSL_PAGE="$wpt_stage/page.rsp" sh scripts/native native-release >&2
     binary="$out/host/x86_64-unknown-linux-musl/release/manganese"
     require_static_pie "$binary" "$wpt_stage"
     check_browser_symbols "$binary"

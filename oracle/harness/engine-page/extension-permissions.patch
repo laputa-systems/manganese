@@ -1,0 +1,28 @@
+--- a/crates/manganese/src/browser.rs
++++ b/crates/manganese/src/browser.rs
+@@ -205,6 +205,11 @@
+         if let Some(target) = &mut self.process.target { target.loading = None; }
+     }
+
++    pub(crate) fn extension_package(&self) -> Option<&Rc<crate::extensions::ExtensionPackage>> {
++        let Document::Extension(package) = &self.process.target.as_ref()?.document else { return None; };
++        Some(package)
++    }
++
+     pub fn network_document(&self) -> Option<&crate::network::Document> {
+         self.process.target.as_ref()?.base()
+     }
+--- a/crates/manganese/src/devtools.rs
++++ b/crates/manganese/src/devtools.rs
+@@ -161,6 +161,11 @@
+                     if message.slot.is_none() && self.mailbox.externally_connectable() {
+                         let tab = tab.ok_or(io::ErrorKind::PermissionDenied)?;
+                         self.mailbox.from_website(message, tab, self.document.url())?;
++                    } else if let web_protocol::ExtensionPayload::HostPermission { action, pattern } = message.payload {
++                        let package = self.page.extension_package()
++                            .filter(|package| message.slot.is_none() && events.extension_enabled(&package.id))
++                            .ok_or(io::ErrorKind::PermissionDenied)?;
++                        self.mailbox.host_operation(package, message.serial, action, pattern)?;
+                     } else {
+                         self.mailbox.submit(message, tab)?;
+                     }

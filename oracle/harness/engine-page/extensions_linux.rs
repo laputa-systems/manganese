@@ -15,6 +15,9 @@ use web_protocol::{MAX_PRELOADS, MAX_SCRIPT, WorldSlot};
 #[path = "still_png.rs"]
 mod still_png;
 
+#[path = "extension-permissions.rs"]
+pub(crate) mod permissions;
+
 #[path = "request-rules.rs"]
 mod rules;
 pub(crate) use rules::HeaderRule;
@@ -60,6 +63,7 @@ pub(crate) struct ExtensionPackage {
     pub(crate) id: String,
     pub(crate) storage: Option<profile_local_storage::StorageKey>,
     pub(crate) listeners: Documents,
+    hosts: Option<std::cell::RefCell<permissions::OptionalHosts>>,
     pages: std::collections::HashMap<String, Vec<u8>>,
     assets: std::collections::HashMap<String, Vec<u8>>,
 }
@@ -122,7 +126,7 @@ impl ExtensionPackage {
                 if assets.insert(format!("{prefix}/{file}"), body).is_some() { return Err(invalid()); }
             }
         }
-        Ok(Self { id: id.to_owned(), pages: documents, assets, storage, allow_wasm, listeners: Documents::default() })
+        Ok(Self { id: id.to_owned(), pages: documents, assets, storage, allow_wasm, listeners: Documents::default(), hosts: None })
     }
 
     pub(crate) fn worker_asset(&self, path: &str) -> Option<&[u8]> {
@@ -622,7 +626,11 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
         let package = if pages.is_empty() { None } else {
             let area = storage.then(|| profile_local_storage::StorageKey::extension_local(
                 &id, &extension_id(identity))).transpose().map_err(|_| invalid())?;
-            Some(Rc::new(ExtensionPackage::read(&dir, &id, &pages, &mut package_bytes, scripting, area, allow_wasm)?))
+            let mut package = ExtensionPackage::read(&dir, &id, &pages, &mut package_bytes, scripting, area, allow_wasm)?;
+            if withheld.iter().any(|item| item == "https://*/*") {
+                package.hosts = Some(Default::default());
+            }
+            Some(Rc::new(package))
         };
         let isolated = groups.iter().any(|group| group.world.is_some());
         let route = if let Some(path) = background {
@@ -643,6 +651,7 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                 (downloads, include_str!("extension-downloads.js")),
                 (!notification_icons.is_empty(), include_str!("extension-notifications.js")),
                 (alarms, include_str!("extension-alarms.js")),
+                (package.is_some(), include_str!("extension-permissions.js")),
             ] {
                 preload.push(',');
                 preload.push_str(if enabled { install } else { "undefined" });
@@ -678,7 +687,10 @@ fn read_extensions<'a>(paths: impl Iterator<Item = &'a std::path::Path>, enabled
                     source.push_str(")(");
                     if storage { source.push_str(include_str!("extension-storage.js")); }
                     source.push(')');
-                    if clipboard_write { source.push_str(",true"); }
+                    if route.is_some() {
+                        source.push_str(if clipboard_write { ",true," } else { ",false," });
+                        source.push_str(include_str!("extension-permissions.js"));
+                    }
                 }
                 if route.is_some() { source.push(')'); }
             }
@@ -949,7 +961,7 @@ mod tests {
         use web_protocol::Destination::{ChildDocument, ClassicScript, Image, Style};
         let page = ExtensionPackage {
             allow_wasm: false,
-            id: "a".repeat(32), storage: None,
+            id: "a".repeat(32), storage: None, hosts: None,
             pages: Default::default(), listeners: Documents::default(),
             assets: [("/options.js".into(), vec![1]), ("/options.css".into(), vec![2]),
                 ("/inject/controls.js".into(), vec![3])].into(),

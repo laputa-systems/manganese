@@ -7,7 +7,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::ptr::NonNull;
 
 use web_protocol::{
-    ExtensionPayload, Failure, FromPage, MAX_WORKER_MESSAGE, ToPage, ServiceState, WorkerAction, WorkerEvent, WorkerExit, WorkerKind,
+    ExtensionHostAction, ExtensionPayload, Failure, FromPage, MAX_WORKER_MESSAGE, ToPage, ServiceState, WorkerAction, WorkerEvent, WorkerExit, WorkerKind,
 };
 
 use super::Span;
@@ -282,6 +282,11 @@ pub(super) fn extension_kind(payload: &ExtensionPayload) -> c_int {
         ExtensionPayload::WriteClipboard(_) => 21,
         ExtensionPayload::AlarmGet(_) => 22,
         ExtensionPayload::AlarmCreate { .. } => 23,
+        ExtensionPayload::HostPermission { action, .. } => match action {
+            ExtensionHostAction::Contains => 24,
+            ExtensionHostAction::Request => 25,
+            ExtensionHostAction::Remove => 26,
+        },
         ExtensionPayload::Unanswered => 4,
         ExtensionPayload::Disconnect => 3,
     }
@@ -377,6 +382,15 @@ pub(super) fn take_extension(id: NonZeroU64) -> Result<Option<FromPage>, Failure
             let name = fields.next().ok_or(Failure::Internal)?.to_owned();
             ExtensionPayload::AlarmCreate { name, delay_ms, period_ms }
         }
+        24 if slot.is_none() => ExtensionPayload::HostPermission {
+            action: ExtensionHostAction::Contains, pattern: text.to_owned(),
+        },
+        25 if slot.is_none() => ExtensionPayload::HostPermission {
+            action: ExtensionHostAction::Request, pattern: text.to_owned(),
+        },
+        26 if slot.is_none() => ExtensionPayload::HostPermission {
+            action: ExtensionHostAction::Remove, pattern: text.to_owned(),
+        },
         4 if text.is_empty() && slot.is_none() => ExtensionPayload::Unanswered,
         3 if text.is_empty() => ExtensionPayload::Disconnect,
         _ => return Err(Failure::Internal),

@@ -610,8 +610,21 @@ This is the single plan for this repository: all current and future work, and th
   remote scripts and embedded objects. Only the granted worker compiled
   Wasm. The preview passed 105 focused Rust tests and 102 journeys.
   Verify `SHA256SUMS` in `~/.local/share/manganese/worker-policy-5689132`
-  and `~/.local/share/manganese/suite-2653716f`. Consent and revocation
-  (MNG-44), worker recovery (MNG-46) and the Tansu save flow remain open.
+  and `~/.local/share/manganese/suite-2653716f`. Worker recovery
+  (MNG-46) and the Tansu save flow remain open.
+
+  **Optional HTTPS access (MNG-44).** Both `831853ad` controls lacked
+  `chrome.permissions.contains`. The Crabc `6e4a0613` and musl
+  `f189fab5` previews use [Vanadium `10a19c53`](https://github.com/laputa-systems/vanadium/commit/10a19c53b73221259638e07292be2e4eec8132c7)
+  and Ladybird's host matcher. The [installed test](../oracle/harness/engine-page/README.md#optional-https-access)
+  observed the unchanged Tansu checkbox deny, allow and revoke all
+  HTTPS sites on Tinyland. In a separate fixture, only the requested
+  host could return JSON. A held read stayed denied across revocation
+  and regrant. Revocation survived a new tab and worker. Restart dropped
+  the grant. Neither path granted activeTab. Both previews passed 106
+  journeys and 178 protected documents. Verify `SHA256` under
+  `~/.local/share/manganese/optional-6e4a0613`. Debugger-assisted local
+  checks leave the standalone desktop and live workflows open.
 
   **Extension notifications and clipboard (MNG-47, partial).**
   At `887b3cde` the earlier suite's pending-copy frame check still

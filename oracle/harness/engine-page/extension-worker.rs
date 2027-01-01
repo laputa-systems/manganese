@@ -17,6 +17,7 @@ use smol::{Async, Timer};
 use web_protocol::{ExtensionAction, ExtensionMessage, ExtensionPayload as Payload, ExtensionScript, FromPage, ServiceState, TabEvent, ToPage, WebsiteSender, WorkerAction, WorkerEvent, WorldSlot};
 
 use crate::child::{Role, Worker};
+use crate::extensions::{ExtensionPackage, permissions::{HostGrant, HostPrompt}};
 use crate::identity::PageIdentity;
 use crate::packet::{ExtensionArea, StorageTurn};
 use crate::storage::Storage;
@@ -110,6 +111,7 @@ pub(super) enum WorkerAsset {
     Script(Vec<u8>),
     Wasm(Vec<u8>),
     Json(Vec<u8>),
+    OptionalJson(HostGrant, Vec<u8>),
     Png(url_parser::Origin, Vec<u8>),
 }
 
@@ -121,7 +123,9 @@ impl WorkerAsset {
             Self::Wasm(bytes) if events.extension_enabled(extension) => Some((ResponseFormat::Wasm, bytes)),
             Self::Png(origin, bytes) if events.granted_origin(extension, &origin) => Some((ResponseFormat::Png, bytes)),
             Self::Json(bytes) if events.extension_enabled(extension) => Some((ResponseFormat::Json, bytes)),
-            Self::Png(..) | Self::Json(_) | Self::Wasm(_) => None,
+            Self::OptionalJson(grant, bytes) if events.extension_enabled(extension) && !grant.revoked() =>
+                Some((ResponseFormat::Json, bytes)),
+            Self::Png(..) | Self::Json(_) | Self::OptionalJson(..) | Self::Wasm(_) => None,
         }
     }
 }
@@ -323,6 +327,8 @@ pub(crate) struct CopyRequest {
 #[derive(Default)]
 pub(crate) struct Mailbox {
     pub(crate) copy: Option<CopyRequest>,
+    pub(crate) activation: Option<Instant>,
+    pub(crate) host_prompt: Option<HostPrompt>,
     document: Option<Document>,
     routes: Vec<(Option<WorldSlot>, Route, u32)>,
     external: Vec<(String, Route)>,
@@ -409,6 +415,30 @@ impl Mailbox {
         Ok(())
     }
 
+    pub(crate) fn host_operation(&mut self, package: &Rc<ExtensionPackage>, serial: NonZeroU32,
+        action: web_protocol::ExtensionHostAction, pattern: String) -> io::Result<()>
+    {
+        let (_, _, last) = self.routes.iter_mut().find(|entry| entry.0.is_none())
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        if self.replies.len() >= MAX_QUEUED || serial.get() <= *last { return Err(invalid()); }
+        *last = serial.get();
+        let (answer, result) = channel::bounded(1);
+        if action == web_protocol::ExtensionHostAction::Request {
+            if self.activation.take().is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+                && self.host_prompt.is_none()
+            {
+                self.host_prompt = package.request_host(pattern, answer);
+            }
+        } else {
+            let _ = answer.try_send(package.host_permission(action, pattern));
+        }
+        self.replies.push(Box::pin(async move {
+            let allowed = result.recv().await.unwrap_or(false);
+            ExtensionMessage { slot: None, serial, payload: Payload::Message(allowed.to_string()) }
+        }));
+        Ok(())
+    }
+
     pub(crate) fn submit(&mut self, message: ExtensionMessage, tab: Option<NonZeroU32>) -> io::Result<()> {
         let ExtensionMessage { slot, serial, payload } = message;
         let (_, route, last) = self.routes.iter_mut().find(|entry| entry.0 == slot)
@@ -418,7 +448,7 @@ impl Mailbox {
                 self.document.as_mut().ok_or_else(invalid)?.reply(serial, json)?;
             }
             Payload::Unanswered | Payload::DocumentReply(_) | Payload::Broadcast(_)
-            | Payload::AlarmGet(_) | Payload::AlarmCreate { .. } => return Err(invalid()),
+            | Payload::HostPermission { .. } | Payload::AlarmGet(_) | Payload::AlarmCreate { .. } => return Err(invalid()),
             Payload::WriteClipboard(text) => {
                 let slot = slot.ok_or_else(invalid)?;
                 if self.replies.len() >= MAX_QUEUED || serial.get() <= *last { return Err(invalid()); }
@@ -647,7 +677,7 @@ impl Background {
             if let FromPage::InjectScript { serial, .. } | FromPage::TabAction { serial, .. }
                 | FromPage::ManageTabs { serial, .. } | FromPage::Offscreen { serial, .. }
                 | FromPage::Notify { serial, .. }
-                | FromPage::ExtensionMessage { message: ExtensionMessage { serial, payload: Payload::Broadcast(_) | Payload::AlarmGet(_) | Payload::AlarmCreate { .. }, .. }, .. } = &message
+                | FromPage::ExtensionMessage { message: ExtensionMessage { serial, payload: Payload::Broadcast(_) | Payload::HostPermission { .. } | Payload::AlarmGet(_) | Payload::AlarmCreate { .. }, .. }, .. } = &message
             {
                 if serial.get() <= last_request { return Err(invalid()); }
                 last_request = serial.get();
@@ -670,7 +700,7 @@ impl Background {
                                 })
                         } else {
                             let fetch = super::extension_asset(events, &self.extension, &worker_id,
-                                &reference, &self.json_origins, intercept_only, deadline);
+                                &reference, &self.json_origins, self.package.as_deref(), intercept_only, deadline);
                             or(async { fetch.await.ok() },
                                 async { Timer::at(deadline).await; None }).await
                         };
@@ -712,6 +742,13 @@ impl Background {
                     } else { String::new() };
                     self.sync_client(&mut worker, &mut window).await?;
                     worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
+                    continue;
+                }
+                FromPage::ExtensionMessage { message: ExtensionMessage { slot: None, serial,
+                    payload: Payload::HostPermission { action, pattern } }, .. } => {
+                    let allowed = events.extension_enabled(&self.extension)
+                        && self.package.as_ref().is_some_and(|package| package.host_permission(action, pattern));
+                    worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json: allowed.to_string() }, None).await?;
                     continue;
                 }
                 FromPage::ExtensionMessage { message: ExtensionMessage { slot: None, serial, payload: Payload::AlarmGet(name) }, .. } => {
@@ -940,7 +977,7 @@ impl<'a> Agent<'a> {
                 let _ = reply.try_send(payload);
             }
             Payload::Connect(_) | Payload::Broadcast(_) | Payload::DocumentReply(_) | Payload::WriteClipboard(_)
-            | Payload::AlarmGet(_) | Payload::AlarmCreate { .. } => return Err(invalid()),
+            | Payload::HostPermission { .. } | Payload::AlarmGet(_) | Payload::AlarmCreate { .. } => return Err(invalid()),
             Payload::Post(json) => {
                 let index = self.ports.iter().position(|p| p.0 == serial).ok_or_else(invalid)?;
                 if self.ports[index].1.try_send(json).is_err() {
