@@ -243,6 +243,15 @@ limit for either trial.
 
 ## Browser journey
 
+Run `journey.py --case unicode-mapping` with the static browser and
+delegated limits to check 26 URL hostnames and 14 CSS fullwidth
+transforms on a local page. The URL checks only construct URLs.
+They cover ASCII validation, UTS #46 mapping, forbidden inputs and
+permissive length handling. Compare each transformed span with an
+untransformed literal. Require identical rendered text, box dimensions
+and range width, and verify that the underlying text is unchanged.
+The separate `unicode` case remains the default input journey.
+
 After the combined build above, run in the Manganese checkout with
 `TMPDIR=$PWD/.work/tmp`. Use only these trusted local pages. [host.sh](host.sh)
 builds the static debug browser in a separate target directory with

@@ -147,6 +147,7 @@ class Case(StrEnum):
     QUEUE = 'queue'
     FRAGMENTS = 'fragments'
     WIDE = 'wide'
+    UNICODE_MAPPING = 'unicode-mapping'
     RUNTIME = 'runtime'
 
 
@@ -2594,6 +2595,68 @@ def wasm_navigation(client: capture.Cdp) -> None:
             if text(client, page, "sessionStorage.getItem('late')") != 'Fresh' or not requests.empty():
                 raise ValueError('wrong Wasm completion after navigation')
     print('Wasm imports, streaming and document replacement checked', flush=True)
+
+
+def unicode_integration(client: capture.Cdp) -> None:
+    with application(ANSWER) as (url, requests, _, _), capture.visit(client, url) as page:
+        if requests.get(timeout=5)[0] != '/menu':
+            raise ValueError('expected a single menu navigation')
+        result = client.evaluate(page, r"""(() => {
+            const hosts = [
+                ['Faß.Example.', 'xn--fa-hia.example.'], ['bu\u0308cher.example', 'xn--bcher-kva.example'],
+                ['bücher.example', 'xn--bcher-kva.example'], ['☕.example', 'xn--53h.example'],
+                ['a。例', 'a.xn--fsq'], ['中文.中国', 'xn--fiq228c.xn--fiqs8s'],
+                ['مثال.إختبار', 'xn--mgbh0fb.xn--kgbechtv'], ['μαΐου.gr', 'xn--owa9d6ao4a.gr'],
+                ['_srv.例', '_srv.xn--fsq'], ['XN--XN---EPA', 'xn--xn---epa'], ['xn--xn---epa.例', null],
+                ['-.例', '-.xn--fsq'], ['a..例', 'a..xn--fsq'], ['a\u200db.例', null], ['a\u200cb.例', null],
+                ['ＡＢＣ．example', 'abc.example'], ['a\0.例', null], ['a b.例', null],
+                ['%C3%A9.example', 'xn--9ca.example'], ['xn--bcher-kva.example', 'xn--bcher-kva.example'],
+                ['ß'.repeat(64) + '.example', 'xn--zc' + 'a'.repeat(64) + '.example'],
+                ['a'.repeat(256) + '.例', 'a'.repeat(256) + '.xn--fsq'], ['例.אa', null],
+                ['a--b.例', 'a--b.xn--fsq'], ['ab--é.test', 'xn--ab---epa.test'], ['مثال.test', 'xn--mgbh0fb.test']
+            ];
+            for (const [i, [name, expected]] of hosts.entries()) {
+                let hostname = null;
+                try {
+                    hostname = new URL('https://' + name + '/').hostname;
+                } catch (e) {
+                    if (!(e instanceof TypeError)) throw e;
+                }
+                if (hostname !== expected) return {host: i, hostname, expected};
+            }
+
+            function measure(transform, source) {
+                const element = document.createElement('span');
+                element.style.cssText = 'display:inline-block;font:21px sans-serif;white-space:pre';
+                element.style.textTransform = transform;
+                element.textContent = source;
+                document.body.appendChild(element);
+                const range = document.createRange();
+                range.selectNodeContents(element);
+                const result = [element.innerText, element.offsetWidth, element.offsetHeight,
+                    range.getBoundingClientRect().width];
+                if (getComputedStyle(element).textTransform !== transform || element.textContent !== source)
+                    throw new Error('unexpected style or source mutation');
+                element.remove();
+                return result;
+            }
+            const widths = [
+                ['ABC 23!', 'ＡＢＣ　２３！'], ['ｶﾞ', 'ガ'], ['ｶﾞaﾊﾟ', 'ガａパ'], ['AｳﾞZ', 'ＡヴＺ'],
+                ['¢£¬¯¦¥₩', '￠￡￢￣￤￥￦'], ['ｶﾞﾟ', 'ガ\u309a'], ['ｶ\u0301ﾞ', 'カ\u0301\u3099'],
+                ['Åßﬀ①', 'Åßﬀ①'], ['a🙂z', 'ａ🙂ｚ'], ['ｶﾞ\0ﾊﾟ', 'ガ\0パ'], ['', ''],
+                ['半角ｶﾅ', '半角カナ'], ['\uffa1\uffc2', '\u1100\u1161'], ['\ud800ｶﾞ\udc00', '\ud800ガ\udc00']
+            ];
+            for (const [i, [source, expected]] of widths.entries()) {
+                const actual = measure('full-width', source);
+                const reference = measure('none', expected);
+                if (actual[0] !== expected || !reference.every((value, j) => value === actual[j]))
+                    return {fullWidth: i, actual, reference};
+            }
+            return {hosts: hosts.length, mappings: widths.length};
+        })()""", timeout=6)
+        if result != {'hosts': 26, 'mappings': 14}:
+            raise ValueError(f'Unicode browser integration failed at {result}')
+        print('checked', result)
 
 
 def runtime(client: capture.Cdp) -> None:
@@ -8617,6 +8680,8 @@ def run(browser: Native, case: Case) -> None:
             session_history(client)
         elif case is Case.WIDE:
             shallow_tree(client)
+        elif case is Case.UNICODE_MAPPING:
+            unicode_integration(client)
         elif case is Case.RUNTIME:
             runtime(client)
         elif case is Case.MARGINS:
