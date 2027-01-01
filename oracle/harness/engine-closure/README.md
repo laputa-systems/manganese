@@ -489,7 +489,7 @@ The node-build producer may materialize the whole normalized result
 even for a length query. The static page replay uses the ICU4X normalizer
 already locked in Ladybird and streams its output into a bounded UTF-16
 buffer. It splits the input at lone surrogates and preserves them verbatim.
-The change covers JavaScript string normalization. Layout case mapping
+The same mapping serves [LibUnicode normalization](#libunicode-normalization). Layout case mapping
 still requires edit offsets, and ICU4C remains in other engine paths.
 Require each consumer to pass its memory limits and browser persona
 checks before switching providers.
@@ -525,10 +525,76 @@ a surrogate pair and the 18-unit compatibility expansion of U+FDFA.
 For each unstripped browser built by `replay.sh --static-crabc-browser`,
 run `llvm-nm -jC --defined-only "$browser"`. The amd64 build defined
 `libjs_rust::unicode::normalization::normalize_units` and dropped
-`unicode_normalize`. The C++ `Unicode::normalize` and ICU4C symbols
-remained. Check `link.tsv` for musl text contributions and
+`unicode_normalize` before the C++ overlay. Check `link.tsv` for musl
+text contributions and
 `browser-crabc.trace` for Crabc archive inputs. Extraction alone cannot
 establish the number of bytes retained after section collection.
+
+### LibUnicode normalization
+
+The [LibUnicode overlay](../engine-page/unicode-normalize.patch) uses
+the same bounded ICU4X producer through a synchronous [Rust
+callback](../engine-page/unicode-normalize.rs). The output slice is
+borrowed only during the call. The existing C++ sink still owns the
+destination. A short limit returns false without calling the allocator.
+UTF-8 input keeps each encoded surrogate as a boundary, including
+adjacent surrogate encodings that would coalesce if decoded together.
+
+Run the [C++ comparison](unicode-normalize.cpp) after the LibJS check
+above, in the same shell with `LADYBIRD_ROOT`, `NORMALIZATION_TEST`
+and `CARGO_TARGET_DIR` exported. The pinned donor uses a GCC diagnostic
+pragma in `AK/ByteBuffer.h` that Clang does not recognize. Only this
+standalone test suppresses its unknown-warning diagnostic.
+
+```sh
+agent-admit --memory-max 2G --wait 20m -- cpu-slot run --cpus 2 -- sh -es <<'EOF'
+deps="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/deps"
+set -- "$deps"/libicu_normalizer-*.rlib
+test "$#" -eq 1
+p=$PWD/oracle/harness/engine-page
+d=$(mktemp -d "$TMPDIR/normalization.XXXXXXXX")
+donor=$LADYBIRD_ROOT
+build=$donor/Build/release
+ports=$donor/Build/release-deps/x64-linux-dynamic
+cp "$p/normalization.rs" "$d/"
+cp "$p/unicode-normalize.rs" "$d/unicode_normalize.rs"
+printf '%s\n' 'mod normalization;' 'mod unicode_normalize;' >"$d/lib.rs"
+rustc +1.98.0 --edition=2024 --crate-type=staticlib --target x86_64-unknown-linux-musl \
+    --extern "icu_normalizer=$1" -L "dependency=$deps" -L "dependency=$CARGO_TARGET_DIR/debug/deps" \
+    "$d/lib.rs" -o "$d/libnormalize.a"
+mkdir -p "$d/Libraries/LibUnicode"
+source=Libraries/LibUnicode/Normalize.cpp
+cp "$donor/$source" "$d/$source"
+GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index --include="$source" "$p/unicode-normalize.patch"
+compile() {
+    clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
+        -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -isystem "$ports/include" -c "$1" -o "$2"
+}
+compile "$p/../engine-closure/unicode-normalize.cpp" "$d/test.o"
+compile "$donor/$source" "$d/original.o"
+compile "$d/$source" "$d/replacement.o"
+for name in original replacement; do
+    set -- "$d/$name.o"
+    if test "$name" = replacement; then set -- "$@" "$d/libnormalize.a"; fi
+    clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+        -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+    "$d/$name" "$NORMALIZATION_TEST" "$d/$name.bin"
+    llvm-nm -uC "$d/$name.o" >"$d/$name.undefined"
+done
+rg -q 'icu_.*::Normalizer2' "$d/original.undefined"
+rg -q 'manganese_unicode_normalize$' "$d/replacement.undefined"
+if rg 'icu_|u_.*_[0-9]+' "$d/replacement.undefined"; then exit 1; fi
+cmp "$d/original.bin" "$d/replacement.bin"
+sha256sum "$d/original.bin" "$d/replacement.bin"
+EOF
+```
+
+On amd64, both implementations matched 400,704 input/form combinations
+including all 20,034 Unicode 17 rows. The two output files had SHA-256
+`e9ae13a9477f1d73a4bd0bea96187fb8154dacc01da245e48aba26c23fa08331`.
+The harness also exercises Latin-1 storage, NUL, single surrogates,
+exact capacity and short buffers. ICU4C still serves other LibUnicode
+operations, including collation.
 
 ### LibJS case mapping
 

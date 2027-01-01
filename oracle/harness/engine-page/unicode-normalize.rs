@@ -8,8 +8,10 @@ use super::normalization::{normalize_units, NormalizationForm};
 /// # Safety
 /// For a nonzero length, `text` must point to that many initialized, aligned
 /// UTF-16 units in one allocation, readable for the call and no larger than
-/// `isize::MAX` bytes. The callback must accept `context` and the borrowed
-/// output, must not mutate the input, and must not unwind across this ABI.
+/// `isize::MAX` bytes. The caller must provide a `context` valid for all
+/// accesses by `consume` until it returns. The callback may read the borrowed
+/// output only for its duration, must not mutate either buffer, and must not
+/// unwind across this ABI.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn manganese_unicode_normalize(
     text: *const u16,
