@@ -88,7 +88,7 @@
      return (*m_quotation_marks)[mark];
 --- a/Libraries/LibUnicode/Locale.cpp
 +++ b/Libraries/LibUnicode/Locale.cpp
-@@ -12,13 +12,15 @@
+@@ -12,13 +12,14 @@
  #include <AK/QuickSort.h>
  #include <AK/StringBuilder.h>
  #include <AK/Utf16StringBuilder.h>
@@ -97,7 +97,7 @@
  #include <LibUnicode/Locale.h>
  #include <LibUnicode/TextMapping.h>
 
- #include <unicode/localebuilder.h>
+-#include <unicode/localebuilder.h>
  #include <unicode/locid.h>
 -#include <unicode/uscript.h>
 +
@@ -105,7 +105,7 @@
 
  namespace Unicode {
 
-@@ -570,26 +572,23 @@
+@@ -570,26 +571,23 @@
      return LocaleData::canonicalize(locale.ascii_bytes());
  }
 
@@ -147,7 +147,7 @@
  }
 
  static Atomic<String const*> s_default_locale { nullptr };
-@@ -630,21 +629,12 @@
+@@ -630,21 +628,12 @@
  static HashTable<String> const& available_locales()
  {
      static NeverDestroyed<HashTable<String>> available_locales { []() {
@@ -174,31 +174,31 @@
 
          define_locales_without_scripts(available_locales);
          return available_locales;
-@@ -673,91 +663,87 @@
+@@ -673,91 +662,106 @@
      s_default_locale.store(nullptr);
  }
 
 -static void apply_extensions_to_locale(icu::Locale& locale, icu::Locale const& locale_with_extensions)
 -{
 -    UErrorCode status = U_ZERO_ERROR;
--
--    icu::LocaleBuilder builder;
--    builder.setLocale(locale_with_extensions);
--    builder.setLanguage(locale.getLanguage());
--    builder.setRegion(locale.getCountry());
--    builder.setScript(locale.getScript());
--    builder.setVariant(locale.getVariant());
 +struct ManganeseSubtags {
 +    char language[9];
 +    char script[5];
 +    char region[4];
 +};
 
+-    icu::LocaleBuilder builder;
+-    builder.setLocale(locale_with_extensions);
+-    builder.setLanguage(locale.getLanguage());
+-    builder.setRegion(locale.getCountry());
+-    builder.setScript(locale.getScript());
+-    builder.setVariant(locale.getVariant());
++extern "C" bool manganese_likely_subtags(char const*, char const*, char const*, bool, ManganeseSubtags*);
+
 -    locale = builder.build(status);
 -    verify_icu_success(status);
 -}
-+extern "C" bool manganese_likely_subtags(char const*, char const*, char const*, bool, ManganeseSubtags*);
-
+-
 -Optional<Utf16String> add_likely_subtags(Utf16View locale)
 +static Optional<Utf16String> likely_subtags(Utf16View locale, bool minimize)
  {
@@ -212,36 +212,58 @@
 -    // "en-Latn-US-x-private" (in the same manner that "und" becomes "en-Latn-US"). So here, we maximize the locale
 -    // without keywords, then add them back if needed.
 -    auto maximized = icu::Locale::createFromName(locale_data->locale().getBaseName());
--
--    maximized.addLikelySubtags(status);
--    if (icu_failure(status))
 +    UErrorCode status = U_ZERO_ERROR;
 +    auto const& original = locale_data->locale();
 +    // ICU rejects two script-sized components when adding likely subtags.
 +    if (!minimize && strlen(original.getLanguage()) == 4 && *original.getScript())
++        return {};
+
+-    maximized.addLikelySubtags(status);
++    // ICU extracts legacy variants from private-use subtags after "lvariant".
++    // As with LocaleBuilder, reject values that cannot be BCP 47 variants.
++    if (auto const* variants = original.getVariant(); *variants) {
++        for (auto variant : StringView { variants, strlen(variants) }.split_view('_')) {
++            if (!is_unicode_variant_subtag(variant))
++                return {};
++        }
++    }
++    auto tag = original.toLanguageTag<StringBuilder>(status);
+     if (icu_failure(status))
          return {};
 
 -    if (strlen(locale_data->locale().getName()) != strlen(locale_data->locale().getBaseName()))
 -        apply_extensions_to_locale(maximized, locale_data->locale());
-+    icu::LocaleBuilder builder;
-+    builder.setLocale(original);
++    ManganeseSubtags fields {};
++    if (!manganese_likely_subtags(original.getLanguage(), original.getScript(), original.getCountry(), minimize, &fields))
++        return Utf16String::from_ascii_without_validation(tag.string_view().bytes());
 
 -    auto result = maximized.toLanguageTag<StringBuilder>(status);
-+    ManganeseSubtags fields {};
-+    if (manganese_likely_subtags(original.getLanguage(), original.getScript(), original.getCountry(), minimize, &fields)) {
-+        builder.setLanguage(fields.language);
-+        builder.setScript(fields.script);
-+        builder.setRegion(fields.region);
-+    }
-+    auto result = builder.build(status).toLanguageTag<StringBuilder>(status);
-     if (icu_failure(status))
+-    if (icu_failure(status))
++    auto parsed = parse_unicode_locale_id(tag.string_view());
++    if (!parsed.has_value())
          return {};
--
-     return Utf16String::from_ascii_without_validation(result.string_view().bytes());
++    auto subtag = [](char const* field) -> Optional<Utf16String> {
++        if (!*field)
++            return {};
++        return Utf16String::from_ascii_without_validation(StringView { field, strlen(field) }.bytes());
++    };
++    // Preserve the serialized aliases of unchanged fields, for example
++    // the minimized language of "aam" is "aas" and region "BU" is "MM".
++    if (strcmp(fields.language, original.getLanguage()) != 0)
++        parsed->language_id.language = subtag(fields.language);
++    parsed->language_id.script = subtag(fields.script);
++    if (strcmp(fields.region, original.getCountry()) != 0)
++        parsed->language_id.region = subtag(fields.region);
++    return parsed->to_utf16_string();
++}
+
+-    return Utf16String::from_ascii_without_validation(result.string_view().bytes());
++Optional<Utf16String> add_likely_subtags(Utf16View locale)
++{
++    return likely_subtags(locale, false);
  }
 
--Optional<Utf16String> remove_likely_subtags(Utf16View locale)
-+Optional<Utf16String> add_likely_subtags(Utf16View locale)
+ Optional<Utf16String> remove_likely_subtags(Utf16View locale)
  {
 -    UErrorCode status = U_ZERO_ERROR;
 -
@@ -264,12 +286,8 @@
 -    auto result = minimized.toLanguageTag<StringBuilder>(status);
 -    if (icu_failure(status))
 -        return {};
-+    return likely_subtags(locale, false);
-+}
-
+-
 -    return Utf16String::from_ascii_without_validation(result.string_view().bytes());
-+Optional<Utf16String> remove_likely_subtags(Utf16View locale)
-+{
 +    return likely_subtags(locale, true);
  }
 

@@ -1095,7 +1095,7 @@ ordinals directly in a control copy failed both normalization tests.
 ### LibUnicode likely subtags
 
 The [overlay](../engine-page/locale-subtags.patch) keeps Ladybird's
-locale parser, builder, extensions, variants and UTF-16 conversion.
+locale parser, extensions, variants and UTF-16 conversion.
 The two operations in [the Rust adapter](../engine-page/locale-subtags.rs)
 use ICU4X `LocaleExpander::new_extended`. The caller supplies three
 borrowed fields and receives bounded, NUL-terminated output. No string
@@ -1137,7 +1137,28 @@ Both output files hash to
 `34484555a6af564621f9b8465441e1c07335dffe1677db1370ea3f069e82d8d6`.
 Swapping the operation for `en` and `en-Latn-US` must change exactly
 the two corresponding rows. Only the control object may import
-`Locale::addLikelySubtags` or `Locale::minimizeSubtags`.
+`Locale::addLikelySubtags`, `Locale::minimizeSubtags` or `LocaleBuilder`.
+
+The adapter passes the cached language, script and region to ICU4X.
+To rebuild the tag, parse its serialized form with Ladybird's
+`parse_unicode_locale_id`, update the inferred fields and call
+`LocaleID::to_utf16_string`. Leave unchanged language and region
+fields in their serialized form. Replacing them with raw spellings
+changed 97,900 rows, including minimizations of `aam` and `aa-BU`.
+
+ICU interprets the private-use marker `lvariant` as introducing
+variants. Check the extracted pieces with Ladybird's BCP 47 validator
+before serialization. Without this check the adapter accepted 937
+extra inputs in a second comparison against Manganese at `831853ad`.
+With it, all 44,980 records matched, including the failure for
+`en-x-lvariant-usa` and successful conversion of
+`de-CH-x-lvariant-1994`. The unmodified donor stopped at an assertion
+in `apply_extensions_to_locale` on the larger extension set. The
+[replay](likely-subtags.sh) therefore pins a separate result for
+twelve extension probes plus the standard installed-locale and
+boundary cases, using the preceding Manganese builder as reference.
+Generate that reference by passing the script's `extensions` file
+and a new output path to the `831853ad` replay's `replacement`.
 
 At `dea9ce43`, both amd64 browsers retained the `d877b4fe` results for
 61 `Intl.Locale` inputs, including eight `RangeError` results. Both

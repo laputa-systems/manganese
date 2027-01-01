@@ -118,6 +118,10 @@ This is the single plan for this repository: all current and future work, and th
   [Quotation marks](../oracle/harness/engine-closure/README.md#libunicode-quotation-marks)
   match both controls on 785,169 tags. The browser journey compares
   automatic and explicit nested quotes across 16 languages.
+  [Likely subtags](../oracle/harness/engine-closure/README.md#libunicode-likely-subtags)
+  now use Ladybird's locale serializer in place of ICU's builder.
+  Both controls match for all 784,079 inputs. The separate extension
+  comparison matches 44,980 results from the previous Manganese adapter.
   Locale parsing, word and line segmentation and dependency review
   remain open.
 

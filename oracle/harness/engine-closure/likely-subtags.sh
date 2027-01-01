@@ -98,12 +98,13 @@ done
 rg 'Locale::addLikelySubtags' "$d/control.undefined"
 rg 'Locale::minimizeSubtags' "$d/control.undefined"
 rg 'Locale::getAvailableLocales' "$d/control.undefined"
+rg 'LocaleBuilder::build' "$d/control.undefined"
 rg ' U manganese_likely_subtags$' "$d/replacement.undefined"
 for call in uscript_getCode uscript_getUsage uscript_isRightToLeft; do
     rg "${call}_" "$d/control.undefined"
 done
 rg 'Unicode::script_from_string' "$d/replacement.undefined"
-if rg 'LikelySubtags|minimizeSubtags|Locale::getAvailableLocales|uscript_' "$d/replacement.undefined"; then exit 1; fi
+if rg 'LikelySubtags|minimizeSubtags|Locale::getAvailableLocales|LocaleBuilder::|uscript_' "$d/replacement.undefined"; then exit 1; fi
 link() {
     name=$1
     shift
@@ -147,6 +148,24 @@ for name in control replacement; do
 done
 printf '%s  %s\n' 34484555a6af564621f9b8465441e1c07335dffe1677db1370ea3f069e82d8d6 "$d/control.tsv" | sha256sum -c -
 cmp "$d/control.tsv" "$d/replacement.tsv"
+# The original donor can abort in apply_extensions_to_locale. Use the
+# preceding Manganese builder as the control for the extension cases.
+cat >"$d/extensions" <<'TAGS'
+en-x-lvariant-usa
+de-CH-x-lvariant-1994
+iw-x-lvariant-abc
+iw-x-lvariant-fonipa
+und-t-en-us-m0-names-m0-ungegn
+aam-BU-u-ca-islamicc-x-hi
+en-u-co-phonebk-t-zh-x-my-key
+en-x-lvariant-foo-1994
+fr-CA-x-lvariant-1994-fonipa
+de-CH-1901-x-lvariant-1901
+de-DE-x-lvariant-deadbeef
+en-x-t-u-a
+TAGS
+"$d/replacement" "$d/extensions" "$d/extensions.tsv"
+printf '%s  %s\n' 5fa91d29eedbfa69841784704e8f66ca98a47a6c001426d9997e938c14b0cfc0 "$d/extensions.tsv" | sha256sum -c -
 printf '%s  %s\n' aa7e08d44f239f697ac0fa3c0a71d727365d74f28961b400af0dfcd83a8cd515 "$d/control.directions" | sha256sum -c -
 cmp "$d/control.directions" "$d/replacement.directions"
 "$d/replacement" "$d/corpus" "$d/negative.tsv" --negative
