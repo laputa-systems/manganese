@@ -260,6 +260,32 @@ pub(crate) unsafe extern "C" fn manganese_numbering_system(
     result.unwrap_or(c"latn").as_ptr()
 }
 
+fn locale_bundle<T>(
+    language: &[u8],
+    script: &[u8],
+    region: &[u8],
+    has_variant: bool,
+    lookup: impl Fn(&str) -> Option<T>,
+    root_value: impl Fn() -> Option<T>,
+) -> Option<T> {
+    let (language, script): (&[u8], &[u8]) = match (language, script) {
+        (b"sh", b"" | b"Latn") => (b"sr", b"Latn"),
+        (b"ars", b"" | b"Arab") => (b"ar", script),
+        (b"tl", b"" | b"Latn") => (b"fil", script),
+        _ => (language, script),
+    };
+    let root = (language == b"root" && matches!(script, b"" | b"Latn"))
+        || (language.is_empty() && script.is_empty() && region.is_empty() && !has_variant);
+    if root {
+        return root_value();
+    }
+    locale_resource(language, script, region, |tag| {
+        lookup(tag).or_else(|| {
+            if quotation_parent_is_root(tag) { root_value() } else { None }
+        })
+    })
+}
+
 /// Returns four static UTF-16 quotation marks or null for an unavailable locale.
 /// # Safety
 /// The three inputs must be readable, unchanged NUL-terminated strings. The
@@ -278,26 +304,31 @@ pub(crate) unsafe extern "C" fn manganese_quotation_marks(
     let script = unsafe { CStr::from_ptr(script) }.to_bytes();
     // SAFETY: The region field belongs to the same live locale.
     let region = unsafe { CStr::from_ptr(region) }.to_bytes();
-    let (language, script): (&[u8], &[u8]) = match (language, script) {
-        (b"sh", b"" | b"Latn") => (b"sr", b"Latn"),
-        (b"ars", b"" | b"Arab") => (b"ar", script),
-        (b"tl", b"" | b"Latn") => (b"fil", script),
-        _ => (language, script),
-    };
-    let root = (language == b"root" && matches!(script, b"" | b"Latn"))
-        || (language.is_empty() && script.is_empty() && region.is_empty() && !has_variant);
-    let marks = if root {
-        quotation_marks("und")
-    } else {
-        locale_resource(language, script, region, |tag| {
-            if available(tag.as_ptr().cast(), tag.len()) {
-                quotation_marks(tag)
-            } else if quotation_parent_is_root(tag) {
-                quotation_marks("und")
-            } else {
-                None
-            }
-        })
-    };
+    let marks = locale_bundle(language, script, region, has_variant, |tag| {
+        available(tag.as_ptr().cast(), tag.len()).then(|| quotation_marks(tag)).flatten()
+    }, || quotation_marks("und"));
     marks.map_or(std::ptr::null(), |value| value.as_ptr())
+}
+
+/// Returns a static resource tag, or null to retry with the process default.
+/// # Safety
+/// The locale fields must be live, unchanged NUL-terminated strings. The
+/// callback may only borrow the tag for this call. It must not unwind and
+/// must return a static, NUL-terminated tag or null for a missing resource.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn manganese_display_locale(
+    language: *const c_char,
+    script: *const c_char,
+    region: *const c_char,
+    has_variant: bool,
+    lookup: extern "C" fn(*const c_char, usize) -> *const c_char,
+) -> *const c_char {
+    // SAFETY: All three pointers belong to the caller's live locale.
+    let (language, script, region) = unsafe {
+        (CStr::from_ptr(language), CStr::from_ptr(script), CStr::from_ptr(region))
+    };
+    locale_bundle(language.to_bytes(), script.to_bytes(), region.to_bytes(), has_variant, |tag| {
+        let name = lookup(tag.as_ptr().cast(), tag.len());
+        (!name.is_null()).then_some(name)
+    }, || Some(c"und".as_ptr())).unwrap_or(std::ptr::null())
 }

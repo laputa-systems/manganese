@@ -1395,21 +1395,28 @@ Only the two deliberate negative controls should match.
 ### LibUnicode display labels
 
 [DisplayNames.cpp](../engine-page/display-labels.patch) uses node-build's
-static ICU4X labels for region, script and calendar codes on the 950
-locale forms that Ladybird exposes. LibJS resolves the locale before
-requesting a display name. Keep the donor's region and script parsers,
-capitalization and calendar aliases. A missing label remains absent.
-LibJS decides whether to return the code.
+static ICU4X labels for regions, scripts, calendars and currencies.
+Keep Ladybird's validation, capitalization and calendar aliases.
+LibJS resolves one of 950 locale forms before requesting a name.
+For other callers, look up the parsed tag using the same ICU4X fallback
+as quotation marks. Distinguish explicit root data from a missing bundle
+that must retry with the process default. A direct lookup for `az-Arab`
+previously returned 31 extra labels. `sh` resolves through an alias and
+`qaa` depends on the default. The lookup borrows each trial tag and
+returns only static names. The donor still parses unresolved tags
+and supplies the process default.
 
-Use the donor's existing resource fallback for unresolved display
-locales. A direct provider call on `az-Arab` supplied 31 labels
-where Ladybird supplied none. `sh` resolves through an alias and
-`qaa` depends on the default locale. Remove this fallback when the
-shared resolver handles these cases and the default-locale controls
-still agree. Language, currency, date field and time zone names are
-separate. In an initial comparison across the 906 installed tags,
-the direct long-currency call omitted 4,867 code-valued results and
-changed 286 labels in `sr-Cyrl-ME`.
+Node-build exposes long currency names. Generate the symbol pairs
+from its pinned CLDR archive with [currency-symbols.sh](../engine-page/currency-symbols.sh).
+The 766 bundles share 346 rows of symbol indexes. Only a subset of
+regional aliases resolve to a regional currency bundle in ICU 78.
+For example, `ff-GH` uses `ff` and `zh-MY` uses `zh`. In Montenegro
+the currency bundle for `sr-Cyrl-ME` resolves via `sr-ME` to Latin
+Serbian. Passing the raw tag changed 286 names. Without the symbol
+table the name lookup omitted 4,867 code-valued results. If only
+the standard symbol or the name exists, use the uppercase code for
+its missing counterpart. Narrow forms prefer the narrow symbol.
+Keep a missing result distinct from the code for LibJS fallback.
 
 Run the [subtag comparison](#libunicode-likely-subtags) against both
 donors. The object must import `node_icu4x_display_locale_name` and
@@ -1421,6 +1428,16 @@ replacements each produce 1,871,054 records with SHA-256
 `6106f3e2036204ea245fb8c34fd50d3505cf21b3006379b55495723c2ddc6518`.
 Substituting `GB` for `US` in the English region query must change
 only the United States label to United Kingdom.
+
+The same run must eliminate `ucurr_getName_78` from the replacement
+object. Compare long, short and narrow outputs for 307 codes, four
+unknowns and seven mixed-case or invalid probes. Include 18 direct
+locale probes under each of the three defaults. The 319,272 triples
+have SHA-256
+`68f916f8b0464a149d860fa4f666afbad81be847df473e725276a7c89ccc87b1`.
+Querying EUR for just the narrow English USD symbol must change only
+that dollar sign to the euro sign. Language, date field and time zone
+names still use ICU4C.
 
 ### LibUnicode global keyword lists
 
