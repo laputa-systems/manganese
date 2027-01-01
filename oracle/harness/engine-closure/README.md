@@ -384,6 +384,15 @@ results, including rejections. [cSHAKE and KMAC tests](xof.rs) exercise
 binary inputs, key limits and output lengths against the original donor
 functions. Only the test build compiles the old OpenSSL MAC wrapper.
 
+The [CBC and CTR overlay](../engine-page/aes-stream.patch) reuses four
+RustCrypto packages already in the donor lock. Graviola supports raw CBC
+with 128- and 256-bit keys. RustCrypto supplies AES-192, the padding
+operations and CTR. Ladybird still owns the counter width and wrap
+rules. The [reference comparison](aes-stream.rs) checks both directions,
+all three key widths, padded and unpadded input, rejected inputs and
+CTR widths from 1 to 128. Only the extracted reference module retains
+the unused GCM, OCB and KW variants of its original mode enum.
+
 ```sh
 (
 set -eu
@@ -398,15 +407,18 @@ cp "$lib/Cargo.toml" "$copy/$lib/"
 for file in lib openssl key sys; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
 {
     echo '#[cfg(test)] mod donor { use super::*; use openssl::utf8_parameter;'
     awk '/^pub fn hkdf_derive_key\(/{copy=1}
          /^pub fn timing_safe_compare\(/{copy=0}
          /^pub fn kmac_validate_parameters\(/{copy=1}
          /^pub fn argon2_validate_parameters\(/{copy=0}
+         /^enum AesMode \{/{copy=1}
+         /^pub fn aes_kw_cipher\(/{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
@@ -425,11 +437,11 @@ agent-admit --memory-max 3G -- cpu-slot run --cpus 2 -- \
 )
 ```
 
-For each unstripped browser, inspect the six entry points separately
+For each unstripped browser, inspect the retained entry points separately
 from the complete archive inventory.
 
 ```sh
-symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign)$' | paste -sd, -)
+symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher)$' | paste -sd, -)
 test -n "$symbols"
 llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 ```
@@ -437,9 +449,24 @@ llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
 `Runtime.evaluate` with promise resolution on each browser. Compare all
 fields with the previous build, including a rejected HMAC verification.
-Argon2, public-key operations, certificate handling and block ciphers
-still require OpenSSL. Check both final link inventories even when
-the differential tests pass.
+Argon2, public-key operations, certificate handling, AES-GCM, AES-OCB,
+key wrapping and ChaCha20-Poly1305 still require OpenSSL. Check both
+final link inventories even when the differential tests pass.
+
+For the additional CBC and CTR comparison, import raw keys with both
+usages and lengths of 128, 192 and 256 bits. Use bytes starting at zero
+and increasing by one for each key, the 16-byte IV or counter and each
+message. Set the CTR length to 64. Compare the complete encrypted bytes
+at input lengths 0, 1, 16, 31 and 48 and decrypt each back to the input.
+Require `OperationError` for a 17-byte input with a 15-byte CBC IV or
+a zero-bit CTR length. These are deterministic test inputs only.
+
+The static browsers built at `0833e37f` matched all 51 fields from
+`58fef56c` and passed all 103 [browser journeys](../engine-page/README.md).
+The Crabc SHA-256 was `1210df6e400f3f500abe8e091b73ddf9f214ddea4b184501d4408b96d1f4188d`
+and the musl SHA-256 was `d1a7f7c465f961e6a115a5c40655b3961fea66f457cf1a7757bbb221b3233978`.
+The eight retained provider entry points had no direct OpenSSL calls.
+The full browser still links OpenSSL.
 
 ## ICU4X and Ladybird text mapping
 
