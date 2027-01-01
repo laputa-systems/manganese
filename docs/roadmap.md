@@ -4,2106 +4,20 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-**winding down** 2027-01-01. No new campaign work. Finish or park
-the current attempts and verify publication before pausing.
-
-- **Three parallel milestones (2026-12-31).** Prioritize the next
-  Laputa desktop trial. Use the same tickets and acceptance witnesses
-  for all three milestones. A beta result applies only to the tested
-  image, profile and workflows.
-
-  **Practical beta.** Start with an opt-in Crabc build under Tinyland
-  on amd64. Use an isolated, disposable profile and signed-out or
-  recorded pages. Exercise a real task from launch through restart
-  and rollback on one image. First reproduce the Hacker News interaction
-  (MNG-75), open a repository file and go back (MNG-72), and recover
-  committed state after interruption (MNG-70). Exercise the installed
-  suite from the desktop without a debugger (MNG-44, 46, 48–56 and
-  69). Verify denial and revocation before relying on optional access.
-  Record the exact build, site, failed action and smallest reproducer
-  in the owning ticket. Prioritize defects that interrupt these tasks.
-
-  Before use on live sites, require independent review of the exact
-  beta build's confinement, origin and permission boundaries, profile
-  isolation, network behavior and recovery. Run negative controls and
-  resolve any correctness or safety failures affecting those workflows.
-  Keep signed-in journeys with the owner at O1. The installed opt-in
-  pin predates the recent desktop and extension work. Recheck it or
-  qualify a new candidate before attributing those results to an image.
-
-  **Fleet dependency gate.** Block promotion of a browser containing
-  OpenSSL under [STUF-148](https://github.com/laputa-systems/stuff/blob/main/work/tickets/STUF-148.json).
-  The published `6dca7b73` executable defines `EVP_DigestInit_ex`,
-  `EVP_PKEY_new` and `OSSL_PROVIDER_load`. Check the full published
-  digest below and run `llvm-nm -j --defined-only "$published"` to
-  reproduce. The network transport already uses Rustls and Graviola.
-  The amd64 static replay now uses [Graviola and RustCrypto](../oracle/harness/engine-closure/README.md#ladybird-digest-and-hmac-providers)
-  for all seven LibCrypto digest, HMAC, HKDF and PBKDF2 variants.
-  It uses tiny-keccak for cSHAKE and KMAC. Differential checks against
-  the pinned donor include key and output limits and invalid inputs.
-  AES-CBC, CTR, GCM, key wrap, ChaCha20-Poly1305, Argon2, Ed25519 and
-  X25519 use Rust providers behind the existing LibCrypto interfaces.
-  The EC, hybrid and module-lattice providers landed at
-  [`abe245e2`](../oracle/harness/engine-closure/README.md#integrated-key-and-text-providers).
-  RSA and key imports followed at `256506e9`, fixing 27 failures.
-  At [`6529f716`](../oracle/harness/engine-closure/README.md#embedded-browser-without-openssl)
-  Ed448, X448 and AES-OCB also use Rust. Neither amd64 page link
-  includes OpenSSL. Both browsers passed 103 journeys and all 178
-  protected documents in two profiles. All 620 Web Crypto fields
-  matched the preceding build. The Crabc [vcpkg inventory](../oracle/harness/engine-closure/native-6529f716.tsv)
-  covers 14 archives. Each use still needs review. The WebView XPI
-  verifier remains outside the embedded build. Review the prerelease
-  448-bit dependencies, Argon2 and the RSA input limits before promotion.
-  Keep the gate closed until the complete link inventory,
-  WebCrypto and certificate checks pass on both architectures.
-  A stripped symbol table cannot establish absence.
-
-  **ICU4C removal.** The amd64 static page replay uses Ladybird’s
-  existing ICU4X 2.2 data for JavaScript string normalization. The
-  [node-build producer](https://github.com/laputa-systems/node-build/tree/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x)
-  can allocate the whole output before LibJS checks its length.
-  The [bounded implementation](../oracle/harness/engine-closure/README.md#libjs-normalization)
-  and that producer each passed 400,680 Unicode 17 comparisons.
-  [JavaScript case mapping](../oracle/harness/engine-closure/README.md#libjs-case-mapping)
-  also uses ICU4X for upper and lower case. The bounded adaptation of
-  node-build’s Greek rules matched 16,800 ICU 78.3 results.
-  LibUnicode normalization, UTF-8 and UTF-16 casing, general category,
-  scripts and eleven binary properties share ICU4X data with LibJS.
-  The C++ controls matched 400,704 normalization cases, 3,582,480
-  UTF-8 and 3,337,704 UTF-16 mappings, 2,356 searches and 619,449,493
-  property checks. Including layout, scripts and regex properties, the
-  comparison covers 631,705,272 checks. List formatting and grapheme
-  segmentation use the pinned node-build producer. Both browsers
-  matched 1,404 JavaScript list and grapheme cases.
-
-  The [URL host adapter](../oracle/harness/engine-closure/README.md#liburl-host-conversion),
-  [fullwidth mapping](../oracle/harness/engine-closure/README.md#libunicode-fullwidth-mapping)
-  and [bidirectional layout](../oracle/harness/engine-closure/README.md#libweb-bidirectional-layout)
-  now use Rust behind Ladybird’s interfaces. At `bb635998`, two of
-  14 layout probes changed. Both now position the isolated run in
-  the expected visual order. At `d877b4fe` the [regex and character
-  property checks](../oracle/harness/engine-closure/README.md#libunicode-character-properties)
-  also cover case closure, aliases and emoji strings on both Ladybird
-  revisions. The pinned amd64 browsers passed 105 journeys and 178
-  protected documents in both profiles. Both interpreters passed all
-  93,004 admitted Test262 case IDs and modes against the control.
-
-  ICU4C remains linked. Eighteen of 922 C++ objects still reference
-  ICU4C directly. The Crabc executable retains 27,687,488 ICU data
-  bytes. Both builds matched all 12,150 H07 casing and normalization
-  fields in isolation. Musl matched 12,928/21,850 observations on the
-  full replay and Crabc ran out of renderer memory after holdout.
-  Keep the [remaining Intl comparisons](../oracle/harness/engine-closure/README.md#icu4x-comparisons-still-open)
-  separate from accepted substitutions. Preserve locale resolution,
-  segmentation flags, dictionary boundaries and number parts.
-  The [likely-subtag adapter](../oracle/harness/engine-closure/README.md#libunicode-likely-subtags)
-  at `dea9ce43` matched all 784,079 inputs in both directions against
-  the two compiled Ladybird controls. Both browsers repeated the
-  journey, contract and Test262 results. All 61 locale cases matched
-  `d877b4fe`. The raw node-build call
-  rejected 2,876 LibJS-valid tags and changed 13 `jaw` results in the
-  CLDR corpus. The [canonical tag adapter](../oracle/harness/engine-closure/README.md#libunicode-canonical-tags)
-  matches both compiled controls on 799,258 LibJS-valid records
-  and 9,063 compact and wide cases. There are 416 differences on
-  rejected inputs. Initial locale construction and tag export still
-  need ICU4C. At `1c6ea81d` the [case mapper](../oracle/harness/engine-closure/README.md#libjs-case-mapping)
-  matched 123,536 titlecase records and 222,612 layout edit records
-  against both Ladybird revisions. The [sentence adapter](../oracle/harness/engine-closure/README.md#libunicode-sentence-boundaries)
-  preserves all 13,523 records in the two standalone comparisons.
-  The amd64 replay at `574537d1` passed 105 browser journeys, 178
-  protected documents in each profile and all 93,004 Test262 modes
-  on each runtime. The [global keyword lists](../oracle/harness/engine-closure/README.md#libunicode-global-keyword-lists)
-  and locale-specific collation, calendar and numbering system order
-  match both compiled Ladybird revisions on 38,650 records. The
-  numbering adapter uses node-build's CLDR archive and ICU4X fallback.
-  The [locale inventory](../oracle/harness/engine-closure/README.md#libunicode-installed-locales)
-  matches all 906 donor tags and 950 installed forms on both revisions.
-  [Script direction](../oracle/harness/engine-closure/README.md#libunicode-script-direction)
-  matches both controls for all 456,976 four-letter codes and 852
-  long-name checks. The [option aliases](../oracle/harness/engine-closure/README.md#libunicode-keyword-aliases)
-  match 30,030 records on both revisions using the node-build table.
-  [Quotation marks](../oracle/harness/engine-closure/README.md#libunicode-quotation-marks)
-  match both controls on 785,169 tags. The browser journey compares
-  automatic and explicit nested quotes across 16 languages.
-  The [amd64 replay](../oracle/harness/engine-closure/README.md#libunicode-quotation-marks)
-  at `831853ad` passed all 106 journeys, 178 protected documents
-  in both profiles and 93,004 Test262 modes on Crabc and musl.
-  Both binaries also passed the current extension header journey
-  and the resource check. The full Intl comparison remains open.
-  [Likely subtags](../oracle/harness/engine-closure/README.md#libunicode-likely-subtags)
-  now use Ladybird's locale serializer in place of ICU's builder.
-  Both controls match for all 784,079 inputs. The separate extension
-  comparison matches 44,980 results from the previous Manganese adapter.
-  [Display labels](../oracle/harness/engine-closure/README.md#libunicode-display-labels)
-  use node-build and the quotation mark resolver. Both compiled
-  controls match 1,871,054 region, script and calendar records and
-  319,272 currency triples. They also match 1,543,785 pairs of
-  standard and dialect language names. Date and time field labels
-  match all 175,212 results under each of three process defaults.
-  The replacement object drops `ucurr_getName_78`, both display
-  name factories and the field pattern generator. The donor still
-  supplies time zone names, the process default and unresolved tag
-  parsing.
-  Locale parsing, word and line segmentation and dependency review
-  remain open.
-
-  **Fleet convergence.** Preserve the Shadowdriver result and rerun
-  affected controls on changes. Continue bctl, deployment and rollback
-  independently. Give the ARM64 lane first call on the next available
-  build capacity alongside desktop work. Use the offline Crabc
-  preflight. Keep host tools separate from target archives. Qualify
-  the same ARM64 binary at 4 KiB and 16 KiB with explicit allocator
-  and GC checks before claiming Aurora support.
-
-  The [ARM64 dependency probe](../oracle/harness/engine-page/README.md#arm64-dependency-probe)
-  runs Brotli, simdutf, zlib, zmij, ICU4X normalization and casing,
-  HarfBuzz shaping on a FreeType face, Skia CPU rasterization and the
-  Rustls/Graviola ClientHello in the ARM64 Linux VM on Sentry macOS.
-  Keep ARM64 emulation there. Require a digest from the guest after
-  execution. SSH reported success on a failed pixel control.
-  Two Manganese checkout paths produced identical bytes with Ladybird
-  fixed. [Ladybird's collector](../oracle/harness/engine-page/README.md#arm64-collector-suite)
-  also passed on Sentry from two checkout paths. The same static
-  executable passed 168 cases and both small-cage controls. The 951
-  amd64 compilation records were identical before and after the
-  selector change. The offline [ARM64 page preflight](../oracle/harness/engine-page/README.md#arm64-page-objects)
-  passed at `abe245e2` (MNG-130), including the same 951 C++ units,
-  8,550 members of 14 donor Rust archives, the Vanadium probe and
-  the ARM64 node-build producer. It rejects amd64 and mixed inputs.
-  After the provider changes at `d877b4fe`, 945 C++ targets and their
-  source paths still matched amd64. The cross-build verified 8,882
-  members of the 14 Rust archives and 111 port archives.
-  The [page geometry check](../oracle/harness/engine-page/README.md#arm64-page-geometry)
-  passed at `4ef14897` (MNG-131). The old Crabc reported 4 KiB
-  on Aurora's 16 KiB kernel. For this probe only, Crabc
-  `9e3b3d6c` reported the actual page size. One binary passed the
-  reservation, discard, allocation and atomic checks on both Sentry
-  guests. At `4a33e771` the [ARM64 file services](../oracle/harness/engine-page/README.md#arm64-file-services)
-  passed 30 tests on Sentry. The amd64 browsers repeated all 105
-  journeys and 178 protected documents in both profiles. Both
-  interpreters matched the control on all 93,004 Test262 modes.
-  Both embedded host targets now pass `cargo check`. The
-  [native policy check](../oracle/harness/engine-page/README.md#arm64-native-worker-policies)
-  runs the Crabc sandbox suite and the page and network kernel
-  tests on Sentry. Keep the allocator reservations in sync with
-  the browser. The offline [ARM64 browser link](../oracle/harness/engine-page/README.md#arm64-browser-link)
-  reached the AArch64 linker on the tree based on `0c11046c`.
-  All 285 unresolved symbols came from ICU4C. At `300176aa`, all
-  945 page objects passed target checks and 278 symbols remained,
-  all from ICU4C. At `4544237f` the count fell to 272 across the
-  same 16 files. The new variant lookup serves quotation fallback
-  and legacy variant checks. At `d38c365f` all 945 page objects
-  and 597 node-build objects passed architecture checks. The link
-  still lacked 264 ICU4C symbols across 16 files, eight fewer than
-  at `4544237f`. At `e984a880` both object checks passed again.
-  The currency and language substitutions removed two more symbols,
-  leaving 262 ICU4C symbols across the same 16 files. No binary
-  reached Sentry. MNG-132 remains open for the link, ISA inspection
-  and role startup.
-
-  **Engine maturity.** Keep the full web ledger, native dependency
-  reduction and upstream maintenance moving. Unrelated conformance
-  failures stay open without blocking a bounded beta trial. Preserve
-  the MNG-15 performance and compiler prerequisites, MNG-16 final
-  security review and R1 through R2 release gates. No beta result
-  promotes a build or changes a production default.
-
-- **Native closure resumed 2026-12-30.** Use the fleet `todo` from
-  usr `ebdeed509a97552264487afc0cd2e502b67e9253` or a compatible
-  successor. Run `todo check`, `todo ready` and `todo show ID`
-  from the checkout. The [typed tickets](../work/tickets/) define
-  prerequisites and acceptance. The coordinator assigns exclusive
-  branches from ready packets, with P0 first, then the milestone
-  priorities above and numeric ID as a
-  tie-breaker. Packets do not grant a claim. Preserve the admitted
-  case IDs in every profile. Missing, incorrect, unsupported, timed
-  out, crashed and unexecuted cases remain open. After two attempts
-  without progress, diagnose the cause before a third. Park a third
-  failure with its reproducer and unblock condition. Require independent
-  review before acceptance. Defer performance work until the entire
-  native functional surface passes. Keep Hydrogen and desktop defaults
-  unchanged through the separate promotion gates.
-
-  **Functional work.** Reserve MNG-8 through MNG-14 for integrated
-  qualification by the coordinator. Claim one ready child at a time
-  through the fleet claim authority. Check the packet's write scope
-  against live claims before assigning overlapping files. A ready
-  packet says nothing about who is working on it. Use `todo show`
-  on the parent to see its required children, then on a child for
-  its prerequisites and acceptance checks. The coordinator verifies
-  the joined result against the original parent criteria.
-
-  | Gate | Child tickets | Integration evidence |
-  |---|---|---|
-  | MNG-8 | MNG-17–28 | Paired Reactor appliances |
-  | MNG-9 | MNG-29–38 | Rust SDK, Grab and browser protocol |
-  | MNG-10 | MNG-39–56 | Unmodified installed extensions |
-  | MNG-11 | MNG-57–78 | Tinyland image and signed-out sites |
-  | MNG-12 | MNG-79–120 | Thirty web areas, retained runtimes and complete ledger |
-  | MNG-13 | MNG-121–129 | Provenance and reproducible amd64 closure |
-  | MNG-14 | MNG-130–139 | ARM64 closure, both page sizes and Reactor comparison |
-
-  **Upstream refresh and desktop control (`003200ab`).** A source
-  rehearsal applied 49/49 embedded donor patches at `1f8ec02e` and
-  43/49 at `495196aa`. The [direct host](../oracle/harness/engine-host/README.md)
-  applied 3/3 at both. The four [previous conflicts](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
-  remained. Two more affected audio decode callbacks and mouse event
-  geometry. That rehearsal stopped before compiling. MNG-128
-  establishes repeatability at the pin only.
-
-  Reproduce on clean source trees with `patch -p1 --batch --forward -F0`
-  in static replay order. Include the 42 engine-page patches targeting
-  Ladybird, no-js-jit under LibJS/Rust/src, three engine-js patches,
-  the Wasm interpreter and Vanadium `f4302e26` listener-count and client.
-  Compare engine-host driver, fetch and webview separately. The 117
-  engine-page patch files include 70 targeting `crates/`. Neither
-  count measures integration effort.
-
-  **First compiled refresh.** The [reproduction instructions and results](https://github.com/laputa-systems/manganese/blob/6e66726c90a442436a1171c8e0b3687745b7689e/oracle/harness/engine-page/README.md#building-the-newer-ladybird-revision)
-  cover Manganese `177c81d5` with Ladybird `495196aa` and
-  [Vanadium `a4b8609f`](https://github.com/laputa-systems/vanadium/commit/a4b8609fdc02138cd31cac4e935f31b1fa4a9038).
-  Upstream weak-token cleanup replaced one overlay. The other five
-  conflicts required adaptations. Building exposed further changes to
-  proxy exports, frame and font resources, input tracing and VM cleanup.
-  The static replay selected 956 C++ units, up from 951, and the same
-  14 Rust archives. All 170 collector cases and two small-cage cases
-  passed. Both Crabc and musl passed 103 journeys, 178 protected
-  documents in each profile and the Tinyland Hacker News replay.
-  GitHub still loaded neither scripts nor stylesheets. The two dynamic
-  CSS request controls failed at both pins and passed in static replay.
-
-  Keep the production pins unchanged. Repeat with the newer native
-  providers and build the direct host for a like-for-like comparison.
-  Measure removable adaptations and the remaining deployment work
-  on both paths at the next refresh. Threadripper retains the evidence
-  in `~/.local/share/manganese/upstream-177c81d5/495196aa/`.
-
-  The [recorded cross-origin experiment](https://github.com/laputa-systems/manganese/blob/f816938d3a1a2f72ce603d50f044c05e385a58df/oracle/harness/engine-page/README.md#recorded-cross-origin-assets)
-  with [Vanadium `b80e37ac`](https://github.com/laputa-systems/vanadium/commit/b80e37ac8d7211e7deb0d4706f967f58b765eaf9)
-  finished 63 scripts and 21 stylesheets on the first GitHub page.
-  Neither build reached the README click. Styles alone changed the
-  Tinyland frame. Scripts alone exhausted the 64 MiB Crabc renderer
-  and lost the musl page. Keep both experiments off the default path.
-  Isolate script execution and memory use before widening access.
-
-  Replaying [Hacker News](../oracle/harness/engine-page/README.md#browsing-a-signed-out-hacker-news-thread)
-  with the published `6dca7b73` missed the first Tinyland frame. Without
-  Tinyland the replies stayed expanded after the click. Development
-  Crabc `38da71d2` passed the Tinyland frames and both interactions.
-  Hydrogen r2 passed the interaction. This compares executables on
-  Threadripper. Repeat on the installed Laputa image before making a
-  beta claim. Verify `~/.local/share/manganese/host-cost-003200ab/SHA256SUMS`
-  for the source replay script, ordered input hashes, results and site logs.
-
-  **Recovery.** Threadripper holds the independent recovery store in
-  `~/.local/share/manganese/reclaim-2026-12-29/`. From that directory,
-  run `sha256sum -c SHA256SUMS` and
-  `git --git-dir=recovery.git fsck --full`. The original archive
-  `lanes.tar.gz` has SHA-256
-  `9b2ef6e56a8ec049d0664bf6c47668d449bdf99b1ea278db3b77b5ddbcbdf945`.
-  It preserves staged and unstaged patches and untracked contents.
-  The separate Git store contains all 40 bases and reconstructed trees.
-  Use `git --git-dir=recovery.git diff refs/bases/engine-intl refs/trees/engine-intl`
-  to inspect a lane and `git --git-dir=recovery.git archive refs/trees/engine-intl`
-  to export its complete tree. Against `7bd951ff`, `engine-repeat`
-  has no remaining change. The other snapshots contain overlapping
-  work. See `three-way.txt` for the path-level comparison and
-  `harvest/engine-{intl,script,wasm}.diff` for the 16 clean changes,
-  each relative to that candidate. Recounted the truncated Intl hunk
-  header in the recovered copy. The original export remains intact.
-  Both interpreter builds failed `relative-parts.js` and reached the
-  ten-second bound on `large-arrays.js`. These are diagnostics outside
-  the frozen ledger. Hydrogen r2 passes both probes. Keep the current
-  extension sender, event and capacity checks and asynchronous download
-  assertions. The older hooks and synchronous fixtures predate these
-  contracts. Independent review accepted the snapshot audit (MNG-5).
-  Verify the diagnostic receipts with `sha256sum -c audit/SHA256SUMS`
-  from the recovery store. Do not apply the archived Wasm pool changes. They require
-  a 512 GiB primitive cage in place of 16 GiB. Preserve the trap handler
-  and memory cases for separate qualification under the existing limits.
-  For the recovered memory case, apply `audit/intl-wasm-journeys.diff`
-  to `7bd951ff` with the recovered `relative-parts.js`. Use
-  `journey.py --case wasm-memory` with shared limits for Hydrogen
-  and delegated limits for Manganese. An inline icon keeps the fixture
-  free of unrelated favicon traffic. Hydrogen passed page and worker.
-  Both original Manganese builds timed out on the page with a peer
-  reset and no renderer OOM. Neither reached the worker.
-
-  **Recovered Intl control.** Run
-  `python3 -B oracle/harness/engine-page/page_intl.py --help` for the
-  two isolated commands. Require Hydrogen r2 to reproduce all 21,850
-  observations before comparing a browser. The original musl control
-  matches 12,650, including 536/786 explicit en-US cases. The original
-  Crabc candidate lost the renderer to OOM twice after holdout. It has
-  no complete score. Keep those failures distinct from the frozen WPT
-  counts. None of the recovered engine patches has passed qualification.
-
-  **Corrected amd64 candidate.** `4efaac42` includes atomic cookie
-  writes and evictions (`417543bb`), explicit profile rejection before
-  readiness (`a400fc84`) and attachment error propagation (`99bed668`).
-  Two clean static replays at the same source path on Threadripper
-  produced the same 188,670,784-byte Crabc executable, SHA-256
-  `6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba`.
-  Keep the qualified donor and its vcpkg inputs fixed. Use the replay
-  command below in `.work/wt/p0-pinned` with fresh `.work/tmp` and
-  distinct Kache stores, namespaces and daemon sockets for each run.
-  The embedded release profile uses one codegen unit for kbvm because
-  cross-unit promotion varied LLVM symbol names at `d73bf908`.
-
-  **Cross-checkout replay (MNG-121).** Two more offline builds at
-  `verified121-c` and `relocated-121-verification` matched one another
-  and the published executable byte for byte. This relocates Manganese.
-  The donor and the external Vanadium package path stay fixed. Cargo
-  includes the external source path in its package identity.
-
-  The first two relocated controls changed the sizes of `.eh_frame`,
-  `.rodata.str1.1`, `.strtab` and `.symtab`. One also changed
-  `.relro_padding`. Normalizing LLVM suffixes removed 32,929 symbol
-  differences. Four generated Rust filenames embedded the build root.
-  Remapping only the donor's temporary path at rustc invocation avoids
-  changing Cargo's output directory hash. With that mapping and the
-  original Vanadium path, only `.rodata.str1.1` still differed in size
-  (−22 bytes). Alpine Clang 23.1.8-r1 selected different vcpkg archives.
-  OpenSSL embedded different `engines-3` and `ossl-modules` paths.
-  The [replay](../oracle/harness/engine-closure/rebuild.sh) mounts
-  Clang 23.1.7-r0 privately and checks the 22 archived port inputs.
-
-  On Threadripper, export the same `LADYBIRD_ROOT`, `CRABC_STATIC`,
-  `SHADOWDRIVER_SOURCE` and `XSH_SOURCE` as for the static build. Set
-  `VANADIUM` to a clean standalone clone at `3d90456e`. Verify the
-  retained inputs and run from current main with two fresh names.
-  The donor's `Build/caches/vcpkg-binary-cache` must contain the files
-  listed in `ports.sha256`, also retained under `cache/`.
-
-  ```sh
-  set -eu
-  store="$HOME/.local/share/manganese/path-4efaac42"
-  (cd "$store" && sha256sum -c SHA256SUMS)
-  (cd "$store/cache" && sha256sum -c ../ports.sha256)
-  (cd "$store/toolchain" && sha256sum -c SHA256SUMS)
-  rebuild="$PWD/oracle/harness/engine-closure/rebuild.sh"
-  published="$HOME/.local/share/manganese/store/sha256/6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba"
-  for root in replay-a replay-second; do
-      git worktree add --detach ".work/wt/$root" 4efaac4206ac866ae243c4457af348ae0d20662a
-      (cd ".work/wt/$root" && agent-admit --memory-max 8G --wait 120m -- cpu-slot run --cpus 4 -- sh "$rebuild" "$published")
-  done
-  file=.work/tmp/engine-static/page/manganese-crabc
-  cmp ".work/wt/replay-a/$file" ".work/wt/replay-second/$file"
-  ```
-
-  Crabc and musl each passed 99 browser journeys and 178 documents
-  in both sample profiles with unchanged ordered IDs. On bctl
-  `809fb212e`, the installed Crabc file matched the digest above.
-  Attachment, reconnect, headed → headless → headed persistence and
-  reopening Hydrogen passed with separate profile disks. Check the
-  receipts with `sha256sum -cs SHA256SUMS` in
-  `~/.local/share/manganese/mng6-4efaac42/`.
-
-  **Published opt-in browser.** The
-  [amd64 executable](https://oci-blobs.17166969.xyz/sha256/6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba)
-  from `manganese/browser:amd64-4efaac4206ac` matched both clean builds
-  after anonymous readback. Laputa `integrate/manganese-crabc` at
-  `8ae3551c` and bctl `integrate/manganese-native` at `534ebe807`
-  installed those exact bytes. The Tinyland QEMU profile passed
-  including audio. Both consumers still require explicit selection.
-
-  **Reactor display readiness.** The bctl integration branch advanced
-  to `812462e7d` with the same guest payload. At `534ebe807`, three of
-  ten Manganese mode sequences reset before the first display reply.
-  The host now waits for one byte before handing off to the decoder.
-  Reproduce with bctl's `tests/qualification/profile.xsh` using
-  `BCTL_STARTUP_TRACE=1`, fresh fixture homes and ten alternating rounds
-  of `attach` and `modes` for Hydrogen and Manganese. Both reached 40 of
-  40 display ready events. The Linux reset controls distinguish an
-  unread configuration from a partial reply. Verify `SHA256SUMS` in
-  `~/.local/share/manganese/mng8-6dca7b73` and `mng8-readiness` there.
-
-  **SDK reconnect and profile continuity.** In `mng8-readiness`, each
-  backend passed ten attachments. After the SDK requested termination,
-  a second connection to the same endpoint evaluated `6*7` and the
-  session still reported ready. Check for exactly one supervisor log
-  with one `runner enter_vm` and one `supervisor console_guest_ready`
-  per attachment. The separate `modes` proof requires three generations
-  per round, headed → headless → headed. All 60 generations refused a
-  live mode change, returned the stored value and sent the cookie while
-  hiding it from script. Each first generation saved the exact headed
-  download to the host. Check the ordered `roundtrips` in each
-  `result.log` against the three supervisor logs.
-
-  **Current consumer results.** The [managed suite](../oracle/harness/engine-page/README.md#managed-sdk-tests)
-  advanced from 19/23 at Shadowdriver `5ff073fa` through 20/23 at
-  `8b83347f` to 22/23 at `9f2e4a13` on published Crabc. Both Crabc and
-  Hydrogen r2 passed the original 15 capture cases and four separate
-  Linux controls. The pool test distinguishes process loss from terminal
-  shutdown. The reveal test checks plain rendering and Grab's actual
-  hook. The two stylesheet origins start 64 threads each. The web
-  canary's 128-task leaf failed that fixture. The specified 384-task
-  SDK leaf peaked at 146 without a limit event.
-
-  Hydrogen passed the unchanged promotion test. Crabc retained its root
-  during all twelve successful cross-site renders, so the SDK's detach
-  assertion still failed. The independent close test forced real detaches
-  on both browsers and verified retry, exhaustion and generation reuse.
-  Replay `sdk_detach.py hydrogen31.jsonl events31.jsonl` on the earlier
-  `sdk-8b83347f` traces to compare session lifetimes. Verify `SHA256SUMS`
-  in `~/.local/share/manganese/sdk-9f2e4a13` for the new runs, including
-  both static suite builds, transfer and target checks.
-
-  **Local frame teardown.** Keep local child removal and root promotion
-  as separate checks.
-  Use the suite from `oracle/harness/native-shadowdriver/linux/run.sh --build-suite`
-  with `sdk_targets.py SUITE --browser BROWSER` under the same isolation
-  as the crawler. The staged SDK test addresses a worker session through
-  its internal connection. Removing an observed child now emits one
-  `Page.frameDetached` and leaves the root usable. This also holds on
-  document replacement. Check the paired Crabc and musl receipts in
-  `~/.local/share/manganese/frame-db8136ac`. The vcpkg compiler hash
-  changed since the navigation replay. These builds qualify behavior
-  only and leave the published pins unchanged.
-
-  **Reactor clients and capture.** Replay the [paired guest checks](../oracle/harness/engine-page/README.md#reactor-clients-and-capture)
-  with bctl's client selector at `9d3905b5e` and the published
-  `6dca7b73` browser. Hydrogen passed 29 browser-use checks and
-  18 agent-browser checks. Manganese passed 4 and 10 respectively.
-  Neither browser-use mode submitted Ada on Manganese. The client
-  reported unsupported key options and requires a Chrome product
-  prefix. Preserve the actual browser identity and the assertion.
-  Agent-browser submitted Lin by selector but found no Name or Submit
-  reference. Six checks failed and the two actions requiring references
-  did not run. Dialog, popup and both frame checks remain red.
-  Both guests repainted after trusted input in both display modes.
-  Only Hydrogen finished the 1280 by 720 form workflow. Both Manganese
-  runs stopped at `Accessibility.getFullAXTree` on that baseline.
-  Check `~/.local/share/manganese/clients-9d3905b5/SHA256SUMS` for
-  the filtered receipts on Threadripper.
-
-  **Focused editing.** The opt-in build pairs Vanadium `f93ba7f4`
-  with the matching renderer. Both ends must handle the new
-  `KeyboardInput` variants before the browser sends phases 5 and 6.
-  Crabc `cdac7023` and musl `393b49f7` passed 100 journeys and all
-  178 protected documents each, including the focused Ctrl+A journey
-  with canceled and accepted keydown. The isolated Crabc guest still
-  failed both browser-use forms. The separate `browser_harness`
-  helper uses `SelectAll`, Backspace and split character phases.
-  Receipts are in `~/.local/share/manganese/select-cdac7023`.
-
-  **Reactor capture passed.** At `5cf192c4`, Crabc `2615f82e` and
-  musl `9460432c` passed 101 browser journeys and all 178 protected
-  contracts each. In the isolated Crabc guest and Hydrogen, both
-  headed and headless, every pixel matched both 800 by 600 references
-  before and after trusted input. All four bctl Shadowdriver runs
-  found Name, submitted Ada Lovelace and captured a 1280 by 720 PNG.
-  Verify `~/.local/share/manganese/accessible-2615f82e/SHA256SUMS`
-  on Threadripper. Apply its `candidate-image.patch` to a separate
-  bctl `812462e7d` checkout to replay the candidate. No opt-in or
-  default appliance image was promoted.
-
-  **Client progress at `38446009`.** Both native builds passed all
-  101 journeys and 178 protected documents. Crabc `a55fd05d` repeated
-  the four capture passes. On Reactor both browser-use modes read
-  computed controls and the fixture recorded `Ada default` and
-  `Ada ultrafast`. The helper omits the optional native key code.
-  Browser-use passed 11/29 and agent-browser 12/18, against 29/29
-  and 18/18 on Hydrogen. Agent-browser obtained Name and Submit
-  references after enabling accessibility. Filling by reference
-  requires `DOM.resolveNode`. Clicking requires `DOM.getBoxModel`.
-  The named-control journey exercises content quads independently.
-  Keep MNG-25 and MNG-26 open for the original client checks.
-  See `~/.local/share/manganese/enable-a55fd05d` for both binaries,
-  the temporary bctl candidate patch and checksum-verified receipts.
-
-  **Live control references at `31a98312`.** Vanadium `69c70efe`
-  adds a main-realm node handle and committed element boxes. Hydrogen
-  r2, Crabc `91c3caa4` and musl `8f4f45f7` passed the expanded
-  `accessible-controls` journey. Inserting a sibling preserved identity.
-  After removal Hydrogen returned the original detached input and
-  Manganese rejected the missing ID. Neither returned a different node.
-  Both native builds passed 101 journeys and 178 protected documents.
-
-  On Reactor, bctl's `9d3905b5e` agent-browser runner filled Name and
-  clicked Submit by snapshot reference on both images. The server
-  received exactly `name=Robin` and the next snapshot read `sent Robin`.
-  Manganese passed 14/18. Confirm was dismissed, the popup target was
-  absent and neither iframe click reached the server. The remote frame
-  policy accepts only loopback hosts and the fixture uses an IPv4-mapped
-  IPv6 address. Browser-use passed 12/29, including both Ada submissions.
-  The extra pass was a socket teardown check, which needs repetition.
-  Hydrogen passed 18/18 and 29/29. All four capture runs passed.
-  Verify `SHA256SUMS` in `~/.local/share/manganese/actions-91c3caa4`
-  and replay with its isolated bctl `812462e7d` image patch as above.
-  MNG-25 and MNG-26 remain open. No consumer pin changed.
-
-  **Reactor files.** The [transfer test](../oracle/harness/engine-page/README.md#bctl-guest-and-host) uses
-  the published `6dca7b73` browser, bctl `2a94f7ec3` and Hydrogen.
-  With the original kernel Manganese refused even an explicitly
-  granted, single-link input. The earlier instrumented guest reported
-  zero links on both files. See `~/.local/share/manganese/transfer-2a94f7ec`.
-
-  With [the BCTL-248 fix](https://github.com/joshuarli/bctl/commit/daa75940c8c08da9a04fc68bd54ce06473654daf)
-  applied to the [opt-in fixture](https://github.com/joshuarli/bctl/commit/376c0fe938bbb01941b9de798a48f2ad12d1c6da),
-  both browsers left an empty directory on cancellation, saved the
-  150,000-byte retry and posted the selected bytes. Manganese refused
-  the neighboring receipt, a symlink and the granted file with two
-  links. Removing the alias allowed selection. Restarting the same
-  session without a new grant refused the surviving file.
-  The browser's one-link check is unchanged. A third pass reused the
-  exact control executables for Manganese, bctl-guest and Tinyland.
-
-  Rebuild the system volume with each kernel. Two runs mixing the
-  newer modules and old kernel failed during startup and do not
-  measure file selection. Verify `SHA256SUMS` under
-  `~/.local/share/manganese/transfer-376c0fe938bb/` on Threadripper.
-  Check the separate manifest in `identical-userspace/` for the third pass.
-  The owner authorized [MNG-24/reactor-links](../work/decisions/mng-24-reactor-links.json)
-  on 2027-01-01 for BCTL-248 and its required checks only. The rest of
-  [bctl remains paused](https://github.com/joshuarli/bctl/blob/ff7f38037/work/tickets/campaign-bctl.json).
-  No appliance pin or production default changed.
-
-  **Reactor relay.** The [guest relay test](../oracle/harness/engine-page/reactor_egress.py)
-  passed on both bctl `812462e7d` images. The host logged traffic for
-  `orders.test` and refused `denied.test` at loopback. Both browsers
-  loaded the allowed literal address before relay removal and reported
-  a connection reset afterwards. Only the two permitted requests
-  reached each origin. Verify the host and image hashes in
-  `~/.local/share/manganese/egress-d55ec850`.
-
-  **Reactor rollback.** The [paired profile test](../oracle/harness/engine-page/reactor_rollback.py)
-  booted Hydrogen and the published Manganese image from bctl
-  `812462e7d`. Both refused the other profile format. New sessions
-  read their own cookies and local storage on the same origin. The
-  inactive disk digest stayed unchanged. See
-  `~/.local/share/manganese/rollback-7dc249b7` for the image, kernel,
-  runtime, host and profile digests. Keep Hydrogen as the default.
-
-  **Session accounting at `1e94260a`.** The
-  [Reactor session test](../oracle/harness/engine-page/README.md#reactor-session-accounting)
-  passed three pairs of boots on the isolated Crabc `91c3caa4`
-  image. Both titles and touched buffers were checked on every pair.
-  Each guest reported 384 MiB and 256 MiB ceilings with no swap.
-  The highest session peak was 124,178,432 bytes. Empty membership
-  preceded libkrun exit and removal from bctl. The guest still
-  accounted for some memory between browser stop and VM exit.
-  Verify `~/.local/share/manganese/session-be23a9a0/SHA256SUMS`.
-  Apply its candidate patch, session patch and additional pressure
-  counter patch in that order to bctl `812462e7d`. This closes MNG-21.
-
-  **Shared renderer budget.** Run
-  [the seven-page trial](../oracle/harness/engine-page/reactor_pool.py)
-  under the same 384 MiB session cap. Crabc `96427caf` and musl
-  `2153b6fa` each passed three consecutive Linux runs with the
-  256 MiB pool unchanged. Every page peaked below 64 MiB. The pool
-  recorded local OOM events, the affected children recorded group
-  kills and a new page evaluated JavaScript after cleanup.
-  Check `~/.local/share/manganese/aggregate-96427caf`.
-
-  **Reactor pressure at `e01d8045`.** The diagnostic guest above
-  passed three [individual trials](../oracle/harness/engine-page/reactor_pressure.py)
-  and three [aggregate pairs](../oracle/harness/engine-page/reactor_aggregate.py).
-  A single 64 MiB victim left two siblings responsive. In the shared
-  trial seven pages reached 256 MiB together. Each stayed below
-  64 MiB and every pool kill matched an empty leaf. A second boot
-  repeated pressure, closed the six extra targets and evaluated
-  JavaScript in a fresh one. Browser exit removed all leaves.
-  An earlier replacement raced cleanup. All final runs admitted it
-  immediately. The refusal path has a separate deterministic test.
-  Verify `~/.local/share/manganese/pressure-be23a9a0/SHA256SUMS`,
-  especially `individual19-?.log` and `aggregate20b-?.log`.
-  MNG-19 and MNG-20 passed independent review.
-
-  **Dedicated worker replacement at `22a9a03b`.** Run
-  [the navigation trial](../oracle/harness/engine-page/worker_navigation.py)
-  with Hydrogen r2, Crabc `91c3caa4` and musl `8f4f45f7`. All
-  three passed three times with a held request across `location.replace`.
-  Verify `~/.local/share/manganese/worker-22a9a03b/SHA256SUMS`.
-  With ordinary history navigation Hydrogen committed the late cookie
-  after load and did not report worker destruction within six seconds
-  in a separate trial. MNG-116 covers replacement only.
-
-  **Signed-out desktop.** [Hacker News item 8863](../oracle/harness/engine-page/README.md#browsing-a-signed-out-hacker-news-thread)
-  passed on Hydrogen and both native runtimes at `6640163c`. All six
-  recorded paths loaded. Tinyland clicks hid both replies, brought the
-  sibling into view and restored the original comment pixels on reopening.
-  A deliberately missing request failed the replay. The logo was blank
-  in that build and native screenshot capture rejected the page. Repeat the
-  interaction signed in with the owner at O1.
-
-  **Installed worker policy (MNG-45).** The musl preview of `2382a550`
-  with Vanadium [`5689132`](https://github.com/laputa-systems/vanadium/commit/5689132fb72c0db30435cf68090779c0b2cf58d5)
-  installed all 30 verified files of the `a5b5f69e` suite with
-  optional HTTPS sites withheld. The private worker bootstrap now
-  distinguishes tags 86 and 158. Rebuild both ends together.
-  [package_wasm.py](../oracle/harness/engine-page/README.md#the-installed-suite)
-  runs both reduced policy controls and the unmodified worker.
-  The worker returned subtitles over external messaging. The debugger
-  then invoked the packaged Wasm extractor list in that worker.
-  All eight names matched Node. Both controls denied string evaluation,
-  remote scripts and embedded objects. Only the granted worker compiled
-  Wasm. The preview passed 105 focused Rust tests and 102 journeys.
-  Verify `SHA256SUMS` in `~/.local/share/manganese/worker-policy-5689132`
-  and `~/.local/share/manganese/suite-2653716f`.
-
-  **Optional HTTPS access (MNG-44).** Both `831853ad` controls lacked
-  `chrome.permissions.contains`. The Crabc `6e4a0613` and musl
-  `f189fab5` previews use [Vanadium `10a19c53`](https://github.com/laputa-systems/vanadium/commit/10a19c53b73221259638e07292be2e4eec8132c7)
-  and Ladybird's host matcher. The [installed test](../oracle/harness/engine-page/README.md#optional-https-access)
-  observed the unchanged Tansu checkbox deny, allow and revoke all
-  HTTPS sites on Tinyland. In a separate fixture, only the requested
-  host could return JSON. A held read stayed denied across revocation
-  and regrant. Revocation survived a new tab and worker. Restart dropped
-  the grant. Neither path granted activeTab. Both previews passed 106
-  journeys and 178 protected documents. Verify `SHA256` under
-  `~/.local/share/manganese/optional-6e4a0613`. Debugger-assisted local
-  checks leave the standalone desktop and live workflows open.
-
-  **Installed worker recovery (MNG-46).** The [suite test](../oracle/harness/engine-page/suite_worker.py)
-  found one registered worker per generation in both previews above.
-  Each checked all eight event subscriptions and exact subtitle output.
-  A message woke a second worker after eviction. The original Tansu
-  alarm woke the third without a message and advanced by 60 seconds.
-  Relaunch with the same empty account profile gave a fourth worker
-  and a fresh schedule. A separate origin had no sender API and a
-  cross-tab request failed. Mutating the package, registration stream,
-  worker generation, sender or timer expectation failed the checks.
-  Verify `SHA256` under `~/.local/share/manganese/worker-session-e8ce90aa`.
-  Tansu save and the individual suite workflows need separate checks.
-
-  **Installed action and worker replies (MNG-50, 69, 140, 141).**
-  With extensions `a5b5f69e`, the [installed action](../oracle/harness/engine-page/README.md#the-installed-suite)
-  at `1ce167d4` passed headless and under Tinyland on the Crabc
-  and musl browsers built at `831e3ea9`. The same script failed
-  before the popup grant and changed the title after it. A fresh
-  worker disabled Allow Right-Click. Both states repeated after
-  restart. A separate run without a debugger checked popup focus,
-  Escape and isolation between two same-origin tabs across restore.
-  The fixture measures DOM cancellation and selection. It uses
-  neither a physical secondary button nor a live account.
-
-  Two defects had blocked this workflow. At `94bfaf96` the worker
-  could process a nested reply during an injection. Disabling still
-  restored the page and left the popup waiting. The script returns
-  a JavaScript Map. [Vanadium `6ec15bed`](https://github.com/laputa-systems/vanadium/commit/6ec15bed36e558bbfccf12cb57ebed10ed4bd251)
-  now copies its enumerable own string data properties. Run
-  `journey.py --case extension-scripting` at `d5e8cb09`. Both native
-  worlds refused cycles and accessors without invoking getters.
-  Both browsers passed 106 journeys, 178 protected documents and
-  all 93,004 admitted Test262 cases and modes. Verify `SHA256` in
-  `~/.local/share/manganese/` under `injection-94bfaf96`,
-  `map-40c76b57`, `map-refusal-d5e8cb09`, `map-browser-831e3ea9`
-  and `right-click-1ce167d4`. The published pins are unchanged.
-
-  **Extension notifications and clipboard (MNG-47).**
-  The [installed copy test](../oracle/harness/engine-page/README.md#copying-subtitles)
-  at `9cc8187b` passed once headless and three times in Tinyland on
-  each `347874ed` runtime. With the unmodified `a5b5f69e` suite,
-  a second client read the exact SRT bytes after approval. Escape,
-  focus loss and closing the worker before approval left its marker
-  intact. The new worker asked again on the same page. The icon,
-  title with extension ID and both messages matched independent
-  pixel references. Six altered controls caught wrong icon, title,
-  punctuation, final newline, late approval and retry cancellation.
-  Verify `SHA256` in `~/.local/share/manganese/clipboard-9cc8187b`.
-  These local runs used the debugger to supply the page and close
-  the worker. The standalone desktop journey remains open.
-
-  At `887b3cde` the earlier suite's pending-copy frame check still
-  varied after worker termination. Tinyland differed from the browser
-  in 38 bytes on musl and 50 on Crabc in two runs. Both also passed
-  unchanged. A diagnostic replay located the difference inside the
-  pulsing ellipsis left on the page. Pausing that animation after
-  worker termination let the full frame comparison pass three times
-  per suite on each runtime. The earlier failures remain in
-  `dom-887b3cde/run/approved47-*`. Verify the diagnostic and 12 repeats
-  with `sha256sum -c SHA256SUMS` in `dom-887b3cde/pulse`.
-
-  The earlier `2382a550` preview passed the current suite on Tinyland
-  and headless. The first copy schedules progress overlay removal.
-  Waiting for the original video frame before the second copy fixed
-  an intermittent comparison against the previous overlay. All three
-  repeat runs and the rebuilt preview passed the second-client and
-  worker termination checks.
-
-  Earlier controls and failures follow.
-  Run [transcript.py](../oracle/harness/engine-page/README.md#reading-a-video-transcript)
-  on Tinyland and headless. The musl integration preview of `0adf4db5`
-  with `e1b57dba` passed with the earlier `7e3cbdc` suite. Its banner
-  matched the independent libpng crop. A second Wayland client read
-  the exact subtitles after approval and kept its selection after
-  denial and late approval following worker termination. Headless
-  refused the copy. The previous Crabc picker build failed the icon
-  check and retained the prompt in an isolated termination check.
-  With `--current`, Hydrogen r2 ran the `a5b5f69e` worker but the
-  preview rejected the unpacked extension before DevTools opened.
-  Verify the controls
-  and preview with `sha256sum -c SHA256SUMS` in
-  `~/.local/share/manganese/notification-0adf4db5`.
-
-  **Desktop text input (MNG-60).** Manganese `6b0a9cfd` uses
-  Vanadium [`0bf516e`](https://github.com/laputa-systems/vanadium/commit/0bf516ec218c7cd05d5a6a1d7819312cc80b5b59)
-  for focused selection and cancellable paste. The private page
-  protocol adds copy request 156, text reply 157 and paste phase 10.
-  Update both endpoints together. The [seat test](../oracle/harness/engine-page/README.md#tinyland-window)
-  drives the keys through Tinyland and reads the selection from a
-  second Wayland client. The previous Crabc build `ba11c46f` sent
-  no paste event and inserted plain `e` after dead acute.
-  The stock Tinyland US layout does not supply a dead key. The
-  composition check changes a private copy of its XKB data and uses
-  the system en_US.UTF-8 Compose table. This leaves IME preedit
-  and installed-image composition unqualified.
-
-  Both static builds preserved the 21-byte selection, cancelled
-  the first paste without editing and kept the previous clipboard
-  on password and empty copies. Dead acute plus `e` committed one
-  `é`. After dead acute plus `q` cancelled, `b` entered normally.
-  Each build also passed 102 journeys, 178 protected documents per
-  profile, 12 paired frames and the file picker and download checks.
-  Verify the executables, controls and logs with `sha256sum -c host.sha256`
-  in `~/.local/share/manganese/text-6b0a9cfd`.
-
-  **Desktop file selection (MNG-62).** Manganese `48ff467f` with
-  Vanadium `139089d3` adds a [one-file picker](../oracle/harness/engine-page/README.md#file-selection-and-the-shadowdriver-transfer).
-  Run `uploads.py --limits delegated --browser BROWSER --tinyland TOOLS`
-  under the Tinyland journey limits with the pinned keyboard data.
-  The standalone window in `ba11c46f` never showed the picker.
-  On musl and Crabc, a clipped path, cancellation and a focus change
-  transferred nothing. A fresh confirmation sent exactly 150,000
-  bytes with trusted input and change events. Cancelling the download
-  preserved `saved.bin` and the next approval wrote the same payload
-  to `saved (1).bin`. The separate CDP case still needs a file grant.
-  Both builds passed 12 paired TodoMVC frames, 102 journeys and all
-  178 protected contracts. On Threadripper, verify `host.sha256`
-  with `sha256sum -c host.sha256` from
-  `~/.local/share/manganese/picker-48ff467f`.
-  This covers a local Tinyland seat and a top-level file input.
-  Multiple files, directories and a new installed image remain open.
-
-  **Layout clamping (MNG-87, open).** After the first scroll ends,
-  shrinking the box now emits both scroll and scrollend at the clamped
-  position. The [event replay](../oracle/harness/engine-page/README.md)
-  used the integrated preview below plus the layout change. Compare
-  `dom/events` rows in `~/.local/share/manganese/dom-559f805f/scroll`
-  with `integrated` and verify each directory's `SHA256SUMS`. Only
-  the layout case changed in each profile on musl and Crabc, bringing
-  both to 652/690. Three unsupported documents and the interrupted
-  smooth scroll case remain. Both builds passed all 16 reduced checks,
-  102 browser journeys and 178 protected contracts.
-
-  **DOM event and XML replay (MNG-87 and MNG-91, open).** Rebuild
-  `3c7d83cd` as below. Both integrated previews used `559f805f` with
-  the subpixel correction applied before commit. Run the reduced
-  [DOM probes](../oracle/harness/engine-page/README.md) and repeat the
-  four canaries for nodes, forms, events and DOM parsing. On each
-  runtime all 1,432 rows matched the respective earlier previews,
-  including the large select failure. All 16 reduced checks, 102
-  journeys and 178 protected contracts passed on musl and Crabc.
-  Verify `SHA256SUMS` separately in `preview` and `integrated` under
-  `~/.local/share/manganese/dom-559f805f`.
-
-  Compared to the baselines below, event dispatch recovered eight
-  nested form cases and one mouse offset case per profile (651/690).
-  The three unsupported documents and both scroll misses remain.
-  The first preview lost pointer fractions at the layout boundary.
-  The corrected probe agrees with Ladybird on fractional coordinates.
-  Hydrogen rounds the mouse values to 1 and 0 where Ladybird floors
-  to 0 and −1, and its attached pointer fractions differ in precision.
-  XML parsing recovered the lone surrogate case (1,768/1,845). The
-  two URL documents and the serializer prefix disagreement remain.
-
-  **DOM moves and preferred styles (MNG-79 and MNG-81, open).**
-  Repeat the DOM integration checks below on `dca61281`. The musl
-  and Crabc previews were built on `887b3cde` with the engine changes
-  before commit. Each passed all eight reduced checks, 102 journeys
-  and 178 protected contracts. Both fresh profiles reached 8,458 of
-  8,459 required DOM cases with 278 observations. Six of 508 rows
-  changed, the same three repairs per profile. Only `moveBefore/nonce.html`
-  remains. The network service still rejects the unsupported response
-  policy before the document loads.
-
-  For `--area html/semantics/forms`, all 626 rows were byte-identical
-  before and after on each runtime. Each profile had 3,683/3,760
-  required passes across 313 documents. The Crabc runs failed with
-  a renderer loss in `options-length-too-large.html` on each profile.
-  Musl timed out on that document. No credit for either outcome.
-  Verify `SHA256SUMS` under `~/.local/share/manganese/dom-dca61281`
-  for both previews and the before and after rows.
-
-  **Admitted Test262 cases (MNG-109).** The page-linked musl control
-  from the sanitized font preview and both `3f6bb19b` interpreters
-  each passed 93,004/93,004. Use [the identity comparison](../oracle/harness/engine-js/README.md#compare-every-admitted-test262-id)
-  with Vanadium `f93d5d1b`. All three full reports matched the
-  independently expanded suite byte for byte. The checker rejected
-  a dropped case, duplicate, rename, timeout and successful retry.
-  Verify `SHA256SUMS` in `~/.local/share/manganese/test262-3f6bb19b`
-  and the interpreter binaries in the array receipt below. This
-  result excludes deferred Intl, mjsunit and browser workloads.
-
-  **Large arrays (MNG-111).** The unmodified diagnostic timed out
-  in both page-linked interpreters on the sanitized font preview.
-  The sparse setup and push completed. Concatenation and empty
-  separator join each reached ten seconds in isolation. The bounded
-  JSON probe failed its access-order check. Hydrogen r2 returned
-  `large arrays checked`.
-
-  Apply the [recovered LibJS changes](../oracle/harness/engine-js/README.md#sparse-arrays-and-json-length)
-  to the `300b306f` inputs. The trial was built on `4c349545` with
-  the same interlaced PNG change. Both shells passed the original
-  script at the unchanged deadline. The three corresponding V8
-  mjsunit cases went from three timeouts to three passes per shell.
-  Separately, all 313 admitted Test262 cases under
-  `built-ins/Array/prototype/concat`, `built-ins/Array/prototype/join`
-  and `built-ins/JSON/stringify` passed. Use Vanadium `1a8b35f9` for
-  these focused runs. Both browsers matched Hydrogen in the runtime
-  journey, passed all 102 journeys and retained 178 protected contracts.
-  Verify `SHA256SUMS` in `~/.local/share/manganese/arrays-300b306f`.
-
-  **V8 scripts (MNG-112, open).** Run `climb mjsunit` with the same
-  interpreter environment and `--failures 10000` without a selector.
-  The unmodified musl control passed 588/628. Both patched shells
-  passed 591/628 and their complete reports were identical. Only the
-  three timeouts changed to passes. The command still exits 1 with
-  37 failures and 9,073 deferred files. Verify `mjsunit/SHA256SUMS`
-  in the array receipt above.
-
-  **Interlaced PNG and CSS replay (open).** With the full-frame
-  decoder on `4c349545`, repeat the background and color canaries
-  below. Both background-position negative percentage comparisons
-  now pass. They share the interlaced `100x100-blue-and-orange.png`.
-  Backgrounds reached 172/361 on both profiles with zero unsupported
-  documents. Color stayed at 225/229 with byte-identical rows.
-  The shared build passed 110 selected Rust tests. Both linkages
-  passed the desktop image controls, 102 browser journeys
-  and 178 protected contracts. Verify `SHA256SUMS` in
-  `~/.local/share/manganese/png-4c349545`.
-
-  **Grid, transforms and vector backgrounds.** The preceding
-  `9bbdc7bf` preview with sanitized fonts completed both profiles
-  on musl and Crabc. Run the same CSS canaries with `css/css-grid`
-  (1,497 documents, 1,106/1,197 required) and `css/css-transforms`
-  (553 documents, 524/552 required). All 4,100 rows matched between
-  runtimes. See `web-more/SHA256SUMS` under the CSS receipt below.
-
-  Of 201 background mismatches, 172 were in `background-size`.
-  In `vector/background-size-vector-001.html` the musl capture
-  included 32 blended pixels across the boundary between two
-  solid fills. Case 008 also had the wrong height. Hydrogen r2
-  matched the references for 001, 008 and 014, and differed on
-  003. Keep the last comparison separate from the scaling failures.
-
-  **Sanitized fonts and CSS images (open).** Repeat the CSS canaries
-  below with the browser changes on `9bbdc7bf` and Vanadium
-  `f4302e26`. Use `replay.sh --static-crabc-browser` for both linkages.
-  The renderer rebuilds the bounded TrueType tables before use.
-  The PNG decoder converts embedded profiles to sRGB. The SVG decoder
-  accepts complete comments before the root. See the
-  [image controls](../oracle/harness/engine-page/README.md#same-origin-png-jpeg-and-webp-files).
-
-  | Area | Baseline | Required passes after changes |
-  | --- | ---: | ---: |
-  | backgrounds | 110/361 | 170/361 |
-  | color | 220/229 | 225/229 |
-  | display | 43/50 | 45/50 |
-  | multicol | 63/111 | 74/111 |
-  | position | 39/97 | 43/97 |
-  | sizing | 157/178 | 169/178 |
-  | tables | 72/96 | 82/96 |
-
-  The two runtimes matched on all 2,328 rows across two profiles.
-  Each profile gained 104 required passes without losing a pass.
-  The two unsupported backgrounds cases use the same interlaced PNG.
-  Both linkages passed 102 browser journeys, 178 protected contracts,
-  16 focused DOM cases and both Ahem probes. Run `desktop_images.py`
-  with a short socket path in `TMPDIR`. Hydrogen verified the eight
-  retained images and both canvas exports. AVIF stays on hold.
-  Verify `SHA256SUMS` in `~/.local/share/manganese/css-9bbdc7bf`.
-
-  **CSS interruptions (MNG-102, MNG-103 and MNG-108).** On the CSS
-  baseline below, two fresh profiles of flexbox on each runtime gave
-  identical results for 603 documents. Each passed 519/590 required
-  cases with 13 observations, 31 incomplete and eight unsupported.
-  Discard interrupted runs, including grid and transforms. In a
-  separate grid trace two page processes exited with status 1 after
-  `sendmsg` returned `ETOOMANYREFS`. The renderer OOM counters stayed
-  at zero. Linux compares [the user's in-flight descriptors](https://codebrowser.dev/linux/linux/net/unix/af_unix.c.html#1932)
-  with the sender's limit. The page limit stays at 12. Verify
-  `css-flexbox` and `css-loss2` through `css-loss6` under
-  `~/.local/share/manganese/dom-559f805f`. The trace is diagnostic only.
-
-  **Same-origin TrueType preview (MNG-100, MNG-101 and MNG-105).**
-  Build the private browser using `replay.sh --static-crabc-browser`
-  with Vanadium `543f7c8d`. The preview used `e526b59f` with the layout
-  clamp and font changes. The first attempt fetched all 21,768 bytes
-  of Ahem but LibCore requested a memory file without the required
-  non-executable seal. The page now retains the bytes locally. The
-  [font comparison](../oracle/harness/engine-page/README.md#same-origin-truetype-fonts)
-  went from 37 px and a failed face to 128 px and a loaded face,
-  matching Hydrogen and Ladybird with and without a query string.
-
-  Against the CSS baselines below, all 43 incomplete documents in
-  these three areas rendered. Seven now match. The rest still
-  differ, including two SVG text cases. Neither runtime lost a pass.
-  Both profiles on each reached 221/229 for color, 45/50 for display
-  and 43/97 for position. Both browsers passed 16 reduced DOM checks,
-  102 journeys and 178 protected contracts. Verify `SHA256SUMS` under
-  `font-first` and `font-memory` in `~/.local/share/manganese/dom-559f805f`.
-  These numbers precede the separate OpenType sanitizer check.
-
-  **CSS baselines (open).** Run the same canary command as the web
-  engine baselines below on the `3c7d83cd` integrated preview. Prefix
-  each area with `css/css-`. All 2,358 rows matched between musl and
-  Crabc across both profiles. Verify the individual rows and
-  `SHA256SUMS` in `css`, `css-backgrounds` and `css-layout` under
-  `~/.local/share/manganese/dom-559f805f`. Counts are per profile.
-  Incomplete documents include observations and earn no credit.
-
-  | Ticket | Area | Documents | Required passes | Observations | Incomplete |
-  | --- | --- | ---: | ---: | ---: | ---: |
-  | MNG-97 | backgrounds | 373 | 110/361 | 12 | 19 |
-  | MNG-99 | cascade | 15 | 14/15 | 0 | 0 |
-  | MNG-100 | color | 241 | 220/229 | 12 | 1 |
-  | MNG-101 | display | 52 | 43/50 | 2 | 4 |
-  | MNG-104 | multicol | 115 | 63/111 | 4 | 12 |
-  | MNG-105 | position | 98 | 39/97 | 1 | 38 |
-  | MNG-106 | sizing | 182 | 157/178 | 4 | 12 |
-  | MNG-107 | tables | 103 | 72/96 | 7 | 10 |
-
-  The only cascade miss uses `:visited`. The pinned engine returns
-  false for that selector. Preserve this privacy behavior. Four color
-  documents with tagged or untagged images were unsupported. All four
-  incomplete display documents reported a failed Ahem face. The
-  backgrounds run also had 220 unsupported documents.
-
-  **Web engine baselines (open).** On both `887b3cde` browsers run
-  `sample.py --canary --area AREA --limits delegated --browser PATH --engine VANADIUM`
-  with one CPU, 384 MiB and 128 PIDs in a private loopback namespace.
-  Each count below applies to each of two fresh profiles. Compare
-  `base<ID>-*.rows` and verify `SHA256SUMS` under
-  `~/.local/share/manganese/dom-887b3cde/canaries`. Of 550 document
-  rows, 548 matched between runtimes. Only the table limit failure
-  differed. No missed or incomplete document earns credit.
-
-  | Ticket | Area | Documents | Required passes | Observations | Remaining failures |
-  | --- | --- | ---: | ---: | ---: | --- |
-  | MNG-82 | html/semantics/tabular-data | 32 | 157/163 | 0 | `span-limits.html` timed out on musl and disconnected on Crabc. The Crabc run recorded two memory group kills. |
-  | MNG-87 | dom/events | 85 | 642/690 | 0 | Three unsupported documents, nested form activation, mouse offsets and two scroll cases |
-  | MNG-89 | dom/ranges | 60 | 44,492/44,651 | 0 | All misses in tentative OpaqueRange documents |
-  | MNG-91 | domparsing | 64 | 1,767/1,845 | 1,298 | Two unsupported URL documents and one failure each for XML parser errors and serialization |
-  | MNG-94 | resize-observer | 34 | 59/75 | 5 | Incomplete `change-layout-in-error.html`, two event loop, one scrollbar and twelve SVG failures |
-
-  **DOM nodes integration (MNG-79, open).** Rebuild `887b3cde` with
-  Vanadium `00127c5c` using `replay.sh --static-crabc-browser`. For each
-  executable run `oracle/harness/wpt/dom-nodes.py --browser PATH` and
-  repeat the canary below. Both profiles on both runtimes reached
-  8,455/8,459 required cases with 278 observations. All 508 document
-  rows matched between runtimes. Compared with each separate preview,
-  only the other change's documents differed. Processing instruction
-  attributes added 649 passes and Windows-1252 labels added 18. The
-  browser still refuses the unsupported response policy. Default style
-  insertion, radio group moves and selected option moves each miss one
-  case. Both builds passed 102 journeys and 178 protected contracts.
-  Verify `SHA256SUMS` inside `~/.local/share/manganese/dom-887b3cde`
-  for the executables, comparison rows, desktop and extension runs.
-  The separate controls are in `dom-3172693b` alongside that directory.
-
-  **DOM nodes baseline (MNG-79, open).** On the earlier picker builds,
-  `sample.py --canary --area dom/nodes` matched all 508 result rows
-  between runtimes. Each fresh profile counted 7,788 of 8,459 required
-  cases across 254 documents, with 278 observations. Four processing
-  instruction attribute documents account for 649 failures. Two
-  windows-1252 documents were unsupported (18 cases), the response
-  policy blocked `moveBefore/nonce.html` (one), and three cases failed
-  across script insertion, radio groups and option groups. Verify
-  `SHA256SUMS` inside `~/.local/share/manganese/picker-48ff467f/dom-nodes`.
-
-  **Desktop frame input (MNG-59).** Manganese `ba11c46f` with
-  Vanadium `139089d3` lets a local child scroll after its wheel
-  listeners run when there is no page compositor. The parent host
-  cannot see the child's hit target. The first wheel event was
-  cancelled in both builds. On the next event, `3ab4b5df` scrolled
-  the parent by ten pixels and left the child at zero. The candidate
-  scrolled only the child. In the [installed KVM proof](https://github.com/laputa-systems/laputa/blob/52f7bef71a021a904cdd13c80589f74cd938df71/docs/TINYLAND.md#opt-in-crabc-browser),
-  the child retained its offset and reported `ac` after address editing
-  and a trip to the receipt tab. The address bar took `x` and the receipt
-  took `p`. No input reached the outer document.
-
-  Repeat the Tinyland journey and installed proof with the local Crabc
-  build. In `~/.local/share/manganese/frame-ba11c46f`, run
-  `sha256sum -c SHA256SUMS && sha256sum -c host.sha256` and
-  `(cd image && sha256sum -c SHA256SUMS)`. Both static browsers passed
-  12 paired TodoMVC frames, 102 journeys and 178 protected contracts.
-  The opt-in artifact pins and production defaults are unchanged.
-
-  **Desktop session restore.** Manganese `3ab4b5df` with Vanadium
-  `139089d3` supports [opt-in standalone restore](../oracle/harness/engine-page/README.md#tinyland-window).
-  The [Laputa proof branch](https://github.com/laputa-systems/laputa/blob/58ee9a8e80098d47dd54bc17d392add0d1e01547/docs/TINYLAND.md#opt-in-crabc-browser)
-  installed the local Crabc candidate on x86-64 KVM. The secondary
-  profile started empty. The primary profile reopened the receipt and
-  `/a` before QMP sent any input. Forward reached `/b`, then Ctrl+Tab
-  and Back restored the saved order in the first tab. Ghostty survived
-  all three launches. Both Crabc and musl passed the standalone profile
-  and corrupt-session controls, 12 paired TodoMVC frames, 102 browser
-  journeys and 178 protected contracts. In
-  `~/.local/share/manganese/history-3ab4b5df`, run
-  `sha256sum -c SHA256SUMS && sha256sum -c host.sha256`. Then verify
-  the disk, kernel and EFI stub with `(cd image && sha256sum -c SHA256SUMS)`.
-  The published
-  browser and both integration pins remain at `4efaac42`.
-
-  **Desktop images.** At `d18929ca` with Vanadium `139089d3`, both
-  static browsers matched the [eight Tinyland image fixtures](../oracle/harness/engine-page/README.md#same-origin-png-jpeg-and-webp-files)
-  and the XML-declared SVG variant. Hydrogen r2 decoded both canvas
-  exports with the expected dimensions and alpha. Both browsers rejected
-  external SVG resources, unrelated XML, a mismatched media type and a
-  truncated GIF. The Crabc executable measured 193,347,208 bytes.
-
-  Before the layout fix both browsers skipped the stylesheet image on
-  Hacker News. The initial layout now drains those requests before
-  commit ends. Both browsers served all six paths, rendered the logo
-  and vote arrows, restored the full expanded frame, and passed 102
-  journeys and 178 protected contracts. Verify `SHA256SUMS` in
-  `~/.local/share/manganese/images-2eda1a35` and its `before-layout`
-  directory. The [AVIF hold](../work/decisions/mng-64-avif.json)
-  keeps MNG-64 open. No AVIF decoder work resumed.
-
-  **Fragment history.** Run the [navigation check](../oracle/harness/engine-page/README.md#same-document-history)
-  on Hydrogen r2 and both static browsers at `46d256ca` with Vanadium
-  `9df1ef2`. Both script and protocol pushes survived Back and Forward
-  with the original loader, node and entry IDs and no additional GET.
-  After cancellation, the redirect kept its new loader and document.
-  The late response left neither a cookie nor a history entry. Both
-  candidates passed 101 journeys and 178 protected contracts. Verify
-  `SHA256SUMS` in `~/.local/share/manganese/history-46d256ca` for the
-  binaries and logs, including the earlier timeout on Crabc `91c3caa4`.
-  This check covers browser traversal within one top-level document.
-
-  **Storage isolation.** [Reopen the same profile](../oracle/harness/engine-page/storage_reopen.py)
-  three times with fixed origins and extension identities. Verify shared
-  same-origin data, independent origins and extension areas, then reject
-  an over-quota replacement without losing the previous value. Free space
-  and persist the same replacement. All three Hydrogen and three musl runs
-  and all twelve Crabc runs passed at `15f34b0f`. One earlier Crabc read
-  threw a JavaScript exception that did not recur. Its cause remains unknown.
-
-  **Asset inventory.** The [resource check](../oracle/harness/engine-closure/README.md#embedded-browser-resources)
-  found the same 21 byte-exact inputs in both storage candidates. Check
-  `~/.local/share/manganese/assets-2737f357` for reports and both rejection
-  controls. The later check at `c7067aaa` matched 24 inputs in the
-  published `4efaac42` Crabc file, including the ICU data and both HSTS
-  tables from a fresh build. A one-byte edit to the preload names in a
-  copy failed the check. Verify `SHA256SUMS` and `DONOR.sha256` in
-  `~/.local/share/manganese/assets-4efaac42`. At `d877b4fe` each
-  development browser matched [35 resources](../oracle/harness/engine-closure/README.md#embedded-browser-resources),
-  including the eight new emoji tables. At `7ada7af8`, matching the
-  five literal CLDR lists brought the total to 40 on both runtimes.
-  The checker rejected a one-byte change to the locale list in both
-  executable copies. MNG-126 still needs complete
-  transformed-resource coverage and redistribution records, including
-  the JPEG profile and Chromium preload list.
-
-  **Offline donor refresh (MNG-128).** On Threadripper, a clean
-  Manganese `b452126d` rebuilt both browsers twice without a network
-  interface to the host. The [refresh driver](../oracle/harness/engine-closure/refresh.sh)
-  reuses the prepared system-allocator Ladybird `1f8ec02e` donor,
-  its offline inputs and clean Vanadium `139089d3`. The first pass
-  starts with empty browser targets and a private Kache. The repeat
-  keeps them, reapplies all overlays without fuzz and runs the original
-  facade checks again. This measures a repeat replay with unchanged
-  sources. It excludes fetching or building the initial donor.
-
-  | Pass | Wall seconds | User CPU seconds | System CPU seconds |
-  |---|---:|---:|---:|
-  | Fresh | 1645.73 | 5187.08 | 339.05 |
-  | Repeat | 586.66 | 1892.44 | 125.36 |
-
-  These are observations on a busy four-CPU allocation. The replay
-  uses the LLVM control (rustc `5b7b37aef`, LLVM 23.1.5) and Kache
-  2.0.0-rc.3. Strict Forge qualification remains separate. The Crabc
-  archive SHA-256 was `313290822e228acd2decb339f97a7a994ba26d592451bac9305b561eda9db912`.
-  Both passes ran the lifetime and frame checks and 168 + 2 GC tests.
-  Each repeat executable matched its fresh counterpart byte for byte.
-  The musl and Crabc outputs each passed 102 journeys, 178 protected
-  contracts in both profiles, downloads and the occupied-file check.
-
-  Export the static build inputs above with `VANADIUM` at this newer
-  pin. From main, choose a new worktree name and run the following.
-  Then use the [static browser checks](../oracle/harness/engine-page/README.md#static-browser)
-  on both executables in `.work/tmp/engine-static/page` in that worktree.
-  Verify the saved logs and binaries with `sha256sum -c SHA256SUMS` in
-  `~/.local/share/manganese/refresh-b452126d`.
-
-  ```sh
-  set -eu
-  refresh="$PWD/oracle/harness/engine-closure/refresh.sh"
-  git worktree add --detach .work/wt/refresh-test b452126d412579cc7dcdc1969d5b42b91c8510ef
-  cd .work/wt/refresh-test
-  agent-admit --memory-max 8G --wait 120m -- cpu-slot run --cpus 4 -- sh "$refresh"
-  ```
-
-  **Native package provenance.** At `60512033`, the
-  [package inventory](../oracle/harness/engine-closure/native.tsv)
-  matches 15 vcpkg archives contributing 1,935 retained path/member
-  pairs to the `96427caf` development executable. It records the
-  package's SPDX fields and upstream locations. OpenSSL is blocked
-  under STUF-148. Other uses remain unreviewed.
-  MNG-125 still needs the other inputs, license decisions
-  and the corresponding proof for the published build.
-
-  On Threadripper, set `TMPDIR` to checkout scratch and `store` to
-  `$HOME/.local/share/manganese`. Verify `SHA256SUMS` inside
-  `$store/provenance-96427caf`. From the checkout root run
-  `agent-admit --memory-max 2G -- cpu-slot run --cpus 1 -- sh oracle/harness/engine-closure/native.sh "$store/sections-03daee75" "$store/provenance-96427caf/package-abis.log" "$store/provenance-96427caf/cache"`
-  and compare stdout with the inventory. Removing the OpenSSL entry
-  from a copy of the log must fail on `libcrypto.a` before printing rows.
-
-  **Extension commands.** Vanadium `79c82b8f` delivers a named command
-  with the selected tab and window. Crabc `d6a6be9b` and musl
-  `55305f1c` passed the Tinyland `extension-tabs` test, all 100
-  journeys and the 178 protected contracts in both profiles.
-  Check `~/.local/share/manganese/commands-d6a6be9b`. The declared
-  Ctrl+Shift+S binding respects the standalone download prompt.
-  Full suite startup, site consent and packaged Wasm remain open.
-
-  **Extension alarms.** Vanadium `40145143` adds worker-only requests
-  and alarm delivery. Crabc `7f3c8a68` and musl `c2ef30b7` passed all
-  100 journeys and the 178 protected contracts in both profiles.
-  Check `SHA256SUMS` in `~/.local/share/manganese/alarms-7f3c8a68`.
-  The [worker check](../oracle/harness/engine-page/extension-worker.rs)
-  covers named replacement and periodic delivery. The schedule survives
-  worker shutdown for the lifetime of the browser. The full installed
-  suite and artifact promotion remain open.
-
-  **Extension storage and native link inventory.** Crabc `96427caf`
-  and musl `2153b6fa` passed all 99 journeys and 178 protected contracts
-  per profile. The worker and options page can request the browser's
-  existing trusted-only policy. A wider grant fails. Run the
-  `worker-settings`, `extension-scripting` and `extension-storage`
-  cases in `journey.py`. The complete Tansu installation remains open.
-
-  Verify `SHA256SUMS` in `~/.local/share/manganese/storage-96427caf`
-  and [replay the link inventory](../oracle/harness/engine-closure/README.md#crabc-browser-link-trace-inventory)
-  with `--verify inputs`. All 15,338 trace observations resolved after
-  build cleanup. The [Crabc section report](../oracle/harness/engine-closure/README.md#retained-sections-in-the-crabc-browser)
-  reproduced the executable and trace from those snapshots. A first
-  link kept debug sections and differed. Restoring the release
-  `--strip-debug` option matched both files byte for byte. Check
-  `SHA256SUMS` in `~/.local/share/manganese/sections-03daee75` and
-  run `link_trace.py --verify inputs --sections manganese-crabc browser.trace`
-  there. The map attributes 86,495,480 of 87,552,273 text bytes.
-  Source and license coverage remains open.
-
-  **Concurrent navigation replay.** Published Crabc stalled after the
-  first request when two tabs had to reach the server before either
-  could receive a response. The browser now polls independent document
-  loads concurrently and keeps pending renderer requests on their tabs
-  at capacity. Run `pool.py` with the pinned Rust crawler in separate
-  384 MiB groups for each linkage. Both candidates passed the five
-  crawler cases, 99 journeys and 178 protected contracts per profile.
-  Run `sdk_transfer.py` with the same test executable to verify exact
-  uploads, attachment refusal and a second transfer after reconnect.
-
-  The same replay includes the relative-time grouping fix. Both
-  interpreters passed `check.sh --static-page`. Musl matched 12,928 of
-  21,850 page observations, including 545 of 786 explicit en-US cases.
-  Crabc lost the renderer after holdout twice. The published control
-  also hit the memory limit. Verify `SHA256SUMS` in
-  `~/.local/share/manganese/navigation-dfc1af8f`. These local builds
-  leave the published executable and consumer pins unchanged.
-
-  The unchanged
-  extensions `a5b5f69e` distribution failed before DevTools readiness.
-  The older fixture also rejected its manifest digest. Preserve both
-  failures. The tabular-data canary scored 157/163 in each profile.
-  Both lost `span-limits.html`. Two aggregate group kills do not
-  identify the failed allocation. Verify these receipts with
-  `sha256sum -cs SHA256SUMS` in `~/.local/share/manganese/p1-6dca7b73`.
-
-  **Original candidate (superseded).**
-  The recovery store also holds the original executable, replay log,
-  link trace, input counts and journey receipts. The checked-out source
-  at `7bd951ff` has tree `27907db6bca0066f2f5928654a6b16b269ef0e5b`.
-  Its [static replay](../oracle/harness/engine-page/replay.sh) checks
-  Vanadium probe `3d90456e` and Ladybird `1f8ec02e`. Cargo separately
-  pins Vanadium crates at `5db8c4a1`. The Crabc archive SHA-256 is
-  `313290822e228acd2decb339f97a7a994ba26d592451bac9305b561eda9db912`
-  with XSH linker `9fd9ac28` and Rust `nightly-2026-11-09`. The
-  x86-64 ELF has PIE set and no dynamic dependencies. Its SHA-256 is
-  `b61a784d6e32ba45d6670c19f3512706203af8239a9ed6d94765a0d612b15e7d`.
-  A fresh checkout of `7bd951ff` on Threadripper with the pinned
-  system-allocator donor and its vcpkg cache produced SHA-256
-  `1c302bc1c86c5b06df91b47b4679c5b932541e02ba96233185e55bdebf0785db`.
-  **Byte reproduction failed.** Both executables report
-  `7bd951ffb358`. The 15,353 Crabc extraction records agree after
-  normalizing checkout, staging and Cargo output paths. Both `.text`
-  and `.rodata` differ. Generated Rust paths identify each checkout.
-  Both binaries also contain OpenSSL paths from an older vcpkg stage.
-  Treat path dependence as one confirmed source of differences.
-  Neither build attests the original working tree or qualifies for use.
-
-  From the recovery store run `sha256sum -c replay/SHA256SUMS` to
-  check the second binary, tool versions, source trees, generated
-  manifests, native input hashes, traces and logs. For the baseline
-  use a clean checkout with `TMPDIR=$PWD/.work/tmp`, set
-  `LADYBIRD_ROOT` to the qualified donor, `PROBE` to the pinned
-  Vanadium `tools/libweb-probe`, `CRABC_STATIC` to the verified
-  archive and `XSH_SOURCE` to a checkout containing the linker.
-  The donor uses CPython 3.13.18. Run
-  `agent-admit --memory-max 8G --wait 5m -- cpu-slot run --cpus 4 -- sh oracle/harness/engine-page/replay.sh --static-crabc-browser`.
-  For MNG-6 require stable source paths and independent cache inputs
-  before comparing the corrected binaries byte for byte.
-  Run builds and qualification inside `agent-admit` and `cpu-slot`.
-  The last paired baseline is [Manganese `2a65c175`](https://github.com/laputa-systems/manganese/commit/2a65c1750e127b0c49139a3545e631fb6fb35fee)
-  with [Vanadium `3d90456e`](https://github.com/laputa-systems/vanadium/commit/3d90456efb029a6797590586ec12d0733c253003).
-  Crabc and musl passed 99 journeys in each mode, both crawler
-  variants and the installed extension checks. Keep the 19/23 managed
-  SDK result and the wider web canary discrepancies open.
-
-  1. **VM candidate qualified 2026-12-30.** [HTTP attachments](https://github.com/laputa-systems/manganese/commit/ce20f0e8d92922b50e21b132bd4af0b7439fc831)
-     plus persistent cookies ([6962db14](https://github.com/laputa-systems/manganese/commit/6962db14),
-     recorder patches refreshed in [7bd951ff](https://github.com/laputa-systems/manganese/commit/7bd951ff))
-     on `native/engine-http-download`, and Reactor `openat2`
-     cherry-picked onto bctl `integrate/manganese-native`
-     ([809fb212e](https://github.com/joshuarli/bctl/commit/809fb212e121ce8d8f0b04342aea48d0b6c30096)).
-     Candidate Crabc browser `b61a784d` (published
-     `release-68c0a7d5` archive pinned for candidate builds) built
-     twice with identical digest. [bctl's profile proof](https://github.com/joshuarli/bctl/blob/a7e66058270b903332f0043598937ea676a515a5/tests/qualification/README.md)
-     passed on the candidate kernel and image: `attach` and
-     `modes` against Hydrogen, then with `--manganese` — exact
-     download bytes, HttpOnly cookie and local storage across
-     headed, headless and headed boots. Display startup is flaky
-     (connection reset on some boots, both images); retries pass.
-     The candidate digest was set only in the candidate worktree;
-     Hydrogen remains the default.
-  2. **Persistent cookies wired** ([6962db14](https://github.com/laputa-systems/manganese/commit/6962db14)):
-     a durable staged jar under the exclusive profile for explicit
-     `--user-data-dir`, ephemeral sessions otherwise, with
-     canonical rules shared across HTTP, script and debugger
-     writes. Partitions, expiry, deletion, session-cookie
-     discard, failed-commit recovery and restarts are covered by
-     unit and integration tests and the bctl `modes` proof above;
-     the exact file and cookie assertions hold. Non-UTF-8 profile
-     paths fall back to ephemeral cookies with a startup warning
-     (the vendored SQLite stack is UTF-8-bound; the owned sqlite
-     crate now fails such opens cleanly instead of panicking).
-  3. Before moving either package pin, the paired replay,
-     [desktop and headless checks](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-     (pool, 99 journeys and sample contracts on musl and Crabc)
-     and three VM generations above are done with the same Crabc
-     executable. Relay policy, teardown and rollback rechecked
-     2026-12-30 with distinct Hydrogen and Manganese profile
-     disks. Allowed loopback seed and download succeed on both;
-     navigation to `192.168.0.1` is refused at the host egress
-     service (`is not a public address` in the supervisor log;
-     egress unit tests 11/11); each `down` reaches stopped with
-     no VM process left; the Hydrogen profile reopens unchanged
-     after Manganese boots, with the default still on Hydrogen.
-     The guest placement test passes as the sole process in a
-     fresh admission leaf (28 guest unit tests pass). Remaining:
-     correct and requalify the candidate before moving either pin.
-     Leave Hydrogen the default. Arm64, deployment and
-     signed-in testing remain open. Return to the
-     [native sequence](#sequence-1) for the remaining gates through B1.
-
-- **[Native engine](#campaign-native-engine), 2026-12-29.** The owner accepted H2 and authorized headless work through B1. Follow the [version 4 draft](native-requirements.md) until O1. S1 recorded the client calls and sign-in requirements. The original drop-in campaign remains paused.
-
-- **[Native bctl backend](#native-bctl-backend), 2026-12-29.**
-  The owner reopened NE1 for an opt-in appliance. Keep Hydrogen
-  as the default and oracle during desktop qualification.
-  The [Linux input audit](../oracle/harness/engine-closure/hydrogen.md)
-  covers 96 GN entries and 301 patch records. The experimental
-  [appliance browser](../oracle/harness/engine-page/README.md#appliance-networking)
-  uses the guest relay and fails closed on denial and relay loss.
-  The [guest and host test](../oracle/harness/engine-page/README.md#bctl-guest-and-host)
-  passed through both components and the real SDK across a restart
-  in both modes on Linux. The [portable donor rebuild](../oracle/harness/engine-page/README.md#portable-donor-inputs)
-  removed the AVX-512 startup fault. Both versions ran in Reactor.
-  [bctl's opt-in image](https://github.com/joshuarli/bctl/commit/2ef0ffc52af3249904fe5e034ca157abb7146b9b)
-  and [Laputa's desktop](https://github.com/laputa-systems/laputa/commit/b9cc765132d1d780e4791c208af405ebd708c155)
-  still share the `fd3b5871` Crabc executable from Manganese
-  `4b9bc66a`. They use separate native profiles from Hydrogen.
-  Reactor now enforces [memory domains](https://github.com/joshuarli/bctl/blob/a7e66058270b903332f0043598937ea676a515a5/docs/kernel/memory-domains.md).
-  The guest supervisor sets the session limit to 384 MiB and
-  the renderer pool to 256 MiB with no swap. The browser creates
-  64 MiB page leaves. Two packaged headless boots reused the
-  native disk and stopped cleanly. The SDK attached, detached
-  and reconnected in a live VM. Keep the four existing Reactor
-  `g0` failures visible. The native Linux failures are `userns`
-  and `syscall_edges`. The ordinary guest kernel fails
-  `exec_partial_map` at one and two CPUs.
-
-- **[Appliance 3.1](../oracle/launch/contract/shadowdriver/README.md), 2026-12-27.**
-  The owner approved switching clause 7.5 after matching manifest 3.
-  XSH drives Shadowdriver's Rust SDK and Grab at `31e5919`. Both
-  versions passed all eleven SDK checks and ten captures against
-  Hydrogen r2. The two-run inventories retained all 67 methods and
-  44 events. Neither the active appliance client nor the native
-  crawler needs Shadowdriver's Python package. Keep version 3 at
-  `6b48c3d6` for historical replay and version 4 reserved for O1.
-
-- **[Host comparison](../oracle/harness/engine-host/README.md), 2026-12-27.**
-  Keep the Manganese host for the fleet build. A direct Ladybird
-  fork with a CDP adapter now passes both shared ten-tab orders,
-  profile restart and the ten-origin storage check. The staged
-  fork also painted a PNG and a child frame. The embedded
-  host has since matched both in the same-origin case.
-  The fork used eight executables, stopped at the original crawler's
-  process check and missed six protected web cases.
-  Both hosts fit the 384 MiB trial group. Only Manganese applied
-  the renderer budgets. Keep checking whole service boundaries
-  and upstream updates before replacing native code. Use the
-  [direct host as a standing control](../oracle/harness/engine-host/README.md#how-to-isolate-a-missing-capability)
-  when a missing capability crosses the host boundary. Keep the
-  embedded browser as the sole deployment target.
-
-- **[E1 selected C](#engine-selection) for integration on 2026-12-27.**
-  Keep Manganese's host. Bring up LibWeb, LibJS, LibGC and LibWasm
-  together as Vanadium's candidate. The static browser remains the
-  control. Keep the independent builtin pilot parked.
-  The [LibJS interpreter](../oracle/harness/engine-js/README.md) passed
-  92983 of 93004 cases twice through Vanadium's grader and again
-  with the JS JIT compiled out. All 28349 control passes survived.
-  This was a shell comparison. The [embedded page](../oracle/harness/engine-page/README.md)
-  now navigates through the browser, responds to a trusted click,
-  makes an asynchronous request and returns new pixels through CDP.
-  Two runs matched 19 of 19 local pages. Both browsers canceled a
-  pending request on navigation and discarded the late cookie.
-  The unchanged ten-tab Shadowdriver crawler passed twice, including
-  below-fold interaction, cancellation and a profile restart. The
-  embedded page processes used about 115 MiB of anonymous RSS against
-  63 MiB for the debug control. The [release trial](../oracle/harness/engine-page/README.md#release-dependency-and-resource-checks)
-  passed with 53 files and separate limits for address growth, each
-  renderer and the renderer pool. In a [sample](../oracle/harness/engine-page/README.md#paired-web-sample)
-  spanning 30 web areas the embedded browser passed 113 of 134
-  required scripted cases and met seven of twelve CSS relations.
-  [C1](#bringing-the-engine-into-the-browser) has two
-  [static interpreters](../oracle/harness/engine-js/README.md#static-interpreter)
-  with identical results. The smaller one excludes the JS JIT.
-  Its 50,386,360 bytes include 27,687,488 bytes of ICU data.
-  Both retain code from 87 Ladybird C++ objects.
-  The [combined static browser](../oracle/harness/engine-page/README.md#static-browser)
-  now runs the host, network and confined page roles from one
-  163,871,160 byte file with embedded fonts. All 99 browser journeys,
-  including the empty insertion checks against Hydrogen,
-  the ten-tab crawler, both pressure controls and teardown during a
-  pending request passed. The pool peaked at 107,782,144 charged
-  bytes and at 107,548,672 on repeat. Renderers now disable
-  transparent huge pages locally. Keep tracking the earlier
-  intermittent refusal under the existing caps. [Admission checks](../oracle/harness/engine-page/README.md#refusing-a-new-renderer)
-  refused HTTP and CDP tab creation and replacement navigation with 32 MiB free in
-  the pool. Both live tabs survived. Both operations worked again
-  after restoring the limit. Concurrent growth remains subject to
-  the hard caps. With synchronous rendering and active
-  page timers both profiles passed all 134 scripted assertions
-  and nine of twelve CSS relations. The browser schedules another
-  page turn on a [relative delay](../oracle/harness/engine-page/README.md#when-the-client-is-silent)
-  from Vanadium `2346f74`. With no further client commands the page
-  started two GETs, updated the DOM and changed the pixels. A timed
-  abort canceled a blocked transfer and a new GET finished on the
-  same page. The private build uses both
-  the protocol and facade from Vanadium `be36ed91`. The
-  [desktop emulation check](../oracle/harness/engine-page/README.md#desktop-emulation)
-  matches Hydrogen for identity, viewport, locale and time zone
-  across document start, navigation and debugger detach. The static
-  page now [awaits the SDK's preload](../oracle/harness/engine-page/README.md#awaiting-script-results)
-  and passes the four-tab render pool. [Live main-world objects](../oracle/harness/engine-page/README.md#live-objects-in-the-main-world)
-  survive collection and calls through CDP. Two sessions check
-  separate group ownership, capacity and release on detach.
-  [P3](../oracle/harness/engine-page/README.md#tinyland-window)
-  accepts input in one native window under Tinyland. A form and
-  four TodoMVC applications check edits and whole-frame output.
-  The [address field](../oracle/harness/engine-page/README.md#address-field)
-  supports keyboard navigation and plain text copy, cut and paste
-  through Tinyland. The [extension prompt](../oracle/harness/engine-page/README.md#copying-subtitles)
-  approves one plain text write from an isolated HTTPS script.
-  A standalone window with no CDP listener places a local order,
-  [saves a receipt](../oracle/harness/engine-page/README.md#document-blob-downloads)
-  on approval and recovers the order after restart. Saving a second
-  copy preserves the first. The CDP download checks cover both HTTP
-  and intercepted HTTPS pages. [History shortcuts](../oracle/harness/engine-page/README.md#keyboard-history-navigation)
-  follow a second journey back and forward and reload its destination.
-  More controls and media remain open.
-  [Isolated worlds](../oracle/harness/engine-page/README.md#isolated-inspector-worlds)
-  now have separate globals and wrappers, share DOM edits and
-  retire their context identifiers on navigation.
-  The [Loupe reader](../oracle/harness/engine-page/README.md#loupe-reader)
-  fetched its generated Wasm module. All eight extractor names and
-  the article, Markdown and metadata matched Hydrogen and the
-  direct host. General Wasm qualification remains open.
-  [P2](../oracle/harness/engine-page/README.md#unpacked-mv3-extensions)
-  now runs unpacked MV3 document-start scripts on matching hosts.
-  Hydrogen and direct Ladybird agreed on isolated properties, a
-  trusted click and redirect exclusion. The combined browser also
-  checks two extensions, main-world injection and the CDP inventory.
-  CDP activates an unpacked package staged at launch. The suite's
-  public key gives the expected ID. Isolated scripts share the ID,
-  URL builder and manifest copies. Filtered DevTools discovery
-  now distinguishes tabs from pages across navigations.
-  [Packaged options pages](../oracle/harness/engine-page/README.md#packaged-pages)
-  run in extension origins with browser-supplied scripts and styles.
-  An [action popup](../oracle/harness/engine-page/README.md#action-popups)
-  now opens on a selected tab and closes with the owner. Ctrl+Shift+E
-  opens the suite when it is the sole enabled popup. On Tinyland the
-  standalone browser matched the CDP popup, dismissed it and applied
-  Allow Right-Click to the selected page without a debugger.
-  The [suite options module](../oracle/harness/engine-page/README.md#persistent-extension-settings)
-  now saves a language and restores it after browser restart with
-  a storage-only manifest. Tinyland checks tab activation,
-  foreground input and the return to a surviving page on close.
-  [Keyboard shortcuts](../oracle/harness/engine-page/README.md#desktop-tab-selection)
-  open, switch and close tabs and dismiss the current popup.
-  [Extension actions](../oracle/harness/engine-page/README.md#the-active-tab-and-extension-options)
-  grant tab details, open options and dismiss the popup. The
-  production popup and [Allow Right-Click](../oracle/harness/engine-page/README.md#worker-scripting)
-  component toggle page behavior through CDP and Tinyland. A shared
-  service worker receives tab events, exchanges messages and named
-  ports, shares package settings and can set per-tab action state.
-  The browser supplies sender identity and gates tab details on the
-  activeTab grant. Hydrogen withheld ungranted URL and title fields
-  that direct Ladybird exposed.
-  Workers can [open and reuse an installed tab](../oracle/harness/engine-page/README.md#opening-an-installed-dashboard)
-  through the browser. A local dashboard checks the tab and window
-  commands used by the organizer.
-  [Runtime callbacks](../oracle/harness/engine-page/README.md#runtime-callbacks)
-  distinguish an ignored message from a failed channel and scope
-  the error to the calling world.
-  [Worker messages](../oracle/harness/engine-page/README.md#worker-messages-to-package-pages)
-  reach installed documents and allow a nested request before the reply.
-  [ChatGPT Organizer](../oracle/harness/engine-page/README.md#chatgpt-organizer)
-  exercises the original dashboard and a second activation offline.
-  [Read-only fixtures](../oracle/harness/engine-page/README.md#read-only-chat-fixtures)
-  also load three synthetic chats and verify the filtered preview
-  against Hydrogen r2. Require the worker's manifest grant. A GET
-  with a caller-supplied Authorization header can receive a local
-  JSON reply only. Even an explicit continue must stay offline.
-  [Repeated capture](../oracle/harness/engine-page/README.md#repeated-page-captures)
-  exposed address exhaustion with Crabc. Release the preceding reply
-  before reading the next request. Reserve the larger allocator arena
-  at page and frame startup within the existing memory limits.
-  [Web Locks](../oracle/harness/engine-page/README.md#web-locks)
-  now coordinate top-level documents across renderer processes.
-  [Document downloads](../oracle/harness/engine-page/README.md#document-blob-downloads)
-  use browser-owned CDP policy and a sealed attachment. Exercise
-  the Shadowdriver blob with binary, empty and denial controls.
-  [Document submissions](../oracle/harness/engine-page/README.md#http-form-submissions)
-  carry bounded POST bodies through the network service. The
-  standalone order now survives a 307 and a profile restart.
-  [File transfer](../oracle/harness/engine-page/README.md#file-selection-and-the-shadowdriver-transfer)
-  checks a browser-granted file and a blob through the 3.1 SDK.
-  [Session storage](../oracle/harness/engine-page/README.md#tab-session-storage)
-  survives document replacement and remains isolated by tab and origin.
-  [HTTPS documents](../oracle/harness/engine-page/README.md#https-documents)
-  use the committed origin for same-origin requests and receipt
-  navigation after a click. Keep the CDP-intercepted order separate
-  from the verified TLS tests. The [checkout](../oracle/harness/engine-page/README.md#page-initiated-document-navigation)
-  follows a link, submits a GET form and opens the receipt with
-  trusted input in both modes and in a standalone Tinyland window.
-  POST form navigation and unload prompts remain open.
-  [Messages from websites](../oracle/harness/engine-page/README.md#messages-from-websites)
-  now reach the worker on matching hosts. The browser supplies
-  the sender URL and tab number.
-  [Request listeners](../oracle/harness/engine-page/README.md#observing-outgoing-requests)
-  receive a bounded subset of outgoing Fetch and XHR headers on
-  matching hosts.
-  The [paired desktop and headless run](../oracle/harness/engine-page/README.md#desktop-and-headless-qualification)
-  passed all 99 journeys in each mode with the same 164,305,392-byte
-  Crabc executable. A second replay reproduced both static binaries.
-  The musl control matched. Each passed 19/23
-  managed SDK tests including the interval test and all four Linux
-  checks. Track the earlier interval miss under load. One Crabc
-  [pressure replay](../oracle/harness/engine-page/README.md#static-results)
-  lost the replacement renderer after exhausting the aggregate
-  budget. Three full repeats passed. Keep investigating.
-  Require both modes for
-  applicable application and extension changes, starting with Tinyland.
-  The two modes matched 12 TodoMVC frames. The installed extension
-  suite passed right-click, Organizer, settings and Onefile page
-  capture with both valid and damaged PNG inputs. The standalone
-  Tinyland window also saved both archives through the installed
-  popup with Ctrl+Shift+S. Escape left Downloads absent. After
-  [closing the extension worker](../oracle/harness/engine-page/README.md#the-installed-suite),
-  the next popup started a new worker and recovered the right-click
-  setting. Its
-  [Hacker News archive](../oracle/harness/engine-page/README.md#saving-a-hacker-news-thread)
-  followed a comment to the parent story, retrieved the sibling and
-  saved a complete HTML file using fixture replies. The
-  [transcript check](../oracle/harness/engine-page/README.md#reading-a-video-transcript)
-  requires exact Markdown and SRT from the installed worker on a
-  declared HTTPS host. It also checks refusal on an unrelated tab.
-  Its error on a URL without a video ID matched Hydrogen r2.
-  The [browser banner](../oracle/harness/engine-page/README.md#extension-notifications)
-  now handles basic notifications from installed workers with the
-  permission and a manifest icon. The window checks cover replacement,
-  click dismissal, expiry and input returning to the page. An approved
-  subtitle copy now reaches another Wayland client. Headless mode
-  refuses the write. Cookie access remains withheld.
-  The [Laputa desktop proof](https://github.com/laputa-systems/laputa/blob/b9cc765132d1d780e4791c208af405ebd708c155/docs/TINYLAND.md#opt-in-crabc-browser)
-  packages the [98-journey Crabc build](https://github.com/laputa-systems/manganese/commit/4b9bc66ab79d94d64d379f4dfa46dd59f31ae42b)
-  beside Ghostty. Two builds and QEMU boots matched the package
-  and all four screenshots. Both boots captured the stereo cue on
-  the virtual sound card. The window submitted an order, opened
-  the receipt from script and showed the download confirmation.
-  Escape left the file absent. Ctrl+Shift+S on a second offer saved
-  the exact receipt. Restarting the browser restored the order. The
-  separate profile omits Chromium.
-  Keep this opt-in until a durable artifact source, installation and
-  platform qualification. Continue with installed extension workflows
-  and appliance convergence. Keep the production pin unchanged.
-  The [history journey](../oracle/harness/engine-page/README.md#same-document-history)
-  checks a fragment link and two history changes. The page also
-  lays out and reparents 2,048 siblings and reports source errors
-  on malformed audio and video. Hydrogen passed the same checks.
-  [Offline Web Audio](../oracle/harness/engine-page/README.md#offline-web-audio)
-  now runs the donor's graph on the page thread. The browser matched
-  Hydrogen and the direct host on gain, suspension and script
-  processing. [Audio decoding](../oracle/harness/engine-page/README.md#decoding-audio-buffers)
-  handles five WAVE encodings and resamples to the context rate.
-  [Live Web Audio](../oracle/harness/engine-page/README.md#live-web-audio)
-  runs the graph and its playback clock in both modes. The window
-  can opt in to ALSA output for the active document. The Laputa guest
-  recorded both channels through its virtual sound device. Media elements and full session history remain open. The
-  [style thread setting](../oracle/harness/engine-page/README.md#renderer-thread-count)
-  keeps the renderer on one thread even with three or more CPUs.
-  The Unicode journey passed at one, two, three, four and eight CPUs.
-  The product pin stays
-  at `5db8c4a1`. Removing the [camera and WebRTC clients](../oracle/harness/engine-page/README.md#camera-and-webrtc-clients)
-  cut 315,112 bytes. Dropping [unused compositor and media paths](../oracle/harness/engine-page/README.md#unused-compositor-and-media-paths)
-  saved another 497,032. The link still needs 676 Ladybird C++ objects,
-  six facade objects and native libraries beyond the shipping allowance.
-  Keep it experimental. The [collector review](../oracle/harness/engine-page/README.md#collector-and-page-lifetime)
-  found a weak token retained by LibJS. The fix passed the page
-  lifetime checks and the moving collector test. A shell linked
-  with the page libraries repeated the 92983 passes and all 21
-  diagnostics before and after that fix. Both LLVM and
-  strict Forge passed 33 standalone tests in debug and release.
-  Independent source review closed for one page per process at
-  `7bf882a6` with Vanadium `1562265`. [PNG, JPEG and WebP files](../oracle/harness/engine-page/README.md#same-origin-png-jpeg-and-webp-files)
-  now load through the browser. Scaled images and an indexed CSS
-  background matched reference boxes. Canvas and OffscreenCanvas
-  exported the same lossless WebP. Reloading it preserved transparent,
-  half-opaque and opaque pixels. The fixed background case in the web
-  sample passed in both profiles. The [local frame checks](../oracle/harness/engine-page/README.md#local-frame-behavior)
-  cover initial same-origin HTTP and inline documents, clipped
-  pixels, trusted input, network events and response bodies.
-  The custom elements document added five passes. A form targeting
-  a named child now preserves its query, adding the last two passes
-  in the sample. In the larger forms canary both profiles passed
-  3,647 of 3,760 required cases in 313 documents. The direct host
-  passed 3,694. DevTools now lists direct local children in
-  document order. Frame and loader IDs match Network events and
-  survive sibling removal, including duplicate URLs. Nested and
-  remote frame enumeration remain open.
-  [Software canvas](../oracle/harness/engine-page/README.md#software-canvas-and-jpeg-export)
-  matched the CSS reference and all 18 Hydrogen JPEG files. The
-  static link replaced the native JPEG writer and codec with the
-  existing Rust encoder. Keep general image loading open.
-  A trusted click in the
-  [tea order app](../oracle/harness/engine-page/README.md#concurrent-gets-and-a-persistent-order)
-  started four transfers, canceled one and combined the other three.
-  The receipt and pixels survived a restart. The host checks aborts
-  after the last page turn and before polling the network.
-  Independent review of these callbacks closed. [Document-start
-  scripts](../oracle/harness/engine-page/README.md#scripts-at-document-start-and-on-a-timer)
-  now run before parsing. Silent timer and frame callbacks can use
-  cookies and storage. Both passive and instrumented Shadowdriver
-  sessions completed the ten-tab journey. In the instrumented run
-  the source tab alone reported one pending XHR. Success and abort
-  each cleared the count. The [viewport check](../oracle/harness/engine-page/README.md#viewport-recovery-and-inline-fragments)
-  recovered the original PNG after a refused capture. CDP matched
-  four wrapped fragments before and after scrolling. Independent
-  source review closed for the one-page host interface. Both code
-  generators are absent from the static link. Removing the [Wasm
-  compiler](../oracle/harness/engine-wasm/README.md#interpreter-without-the-wasm-compiler)
-  cut 625,728 bytes. The shell kept its 92,983 passes. Removing the
-  [request clients](../oracle/harness/engine-page/README.md#request-clients)
-  cut 613,144 bytes. A refused WebSocket now closes asynchronously
-  and the handler can fetch through the browser. On a loopback echo
-  server, Hydrogen and the direct host agreed on the upgrade, ping,
-  UTF-8 and binary messages, buffered bytes and a clean close.
-  The embedded page now matches them through a
-  [confined socket process](../oracle/harness/engine-page/README.md#websockets-on-loopback).
-  The browser admits one same-origin loopback connection per page.
-  Navigation cancels the handshake. The browser refuses off-origin
-  upgrades, named protocols and oversized batches. Run `cargo test
-  --locked --offline -p websocket` under both limits. The static build also checks
-  script and fragment limits, sink refusal and scroll replies.
-  The browser matched the test's CSS coordinates before and after
-  scrolling. [Two origin changes](../oracle/harness/engine-page/README.md#origin-changes-with-a-pending-transfer)
-  reaped the previous renderer before the server released each
-  canceled response. The sibling stayed live, the two storage areas
-  stayed distinct and neither late cookie was accepted. The page now
-  uses a [read-only suffix index](../oracle/harness/engine-page/README.md#sharing-public-suffix-rules)
-  generated with the host's list and matcher. This removed libpsl,
-  libidn2 and libunistring from the static link. On ten localhost
-  tabs the index saved about 38 MiB of anonymous RSS over building
-  the host lists in each page. The IP fixture missed that cost.
-  The revised host check also preserves opaque data documents.
-  After a renderer exit during React startup, the page initializes its
-  active history entry before the first preload. The [TodoMVC trial](../oracle/harness/engine-page/README.md#four-todomvc-applications)
-  passed on vanilla ES6, Svelte, Vue 3 and React 17. [Trusted input](../oracle/harness/engine-page/README.md#keyboard-and-text-input)
-  now drives submission, completion and clearing in all four. A
-  separate check covers Unicode entry, canceled input and Space
-  scrolling. A focus change during keypress still differs from
-  Hydrogen. [Rust now reads the live document](../oracle/harness/engine-page/README.md#reading-the-live-document)
-  for static snapshots and listener counts. Heap and version queries
-  still cross C++. Both traversals passed the same refusal and
-  collection checks.
-  In the [source update rehearsal](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
-  all 32 patches applied cleanly at the pin and 28 at Ladybird
-  `495196aa`, up from 15 of the first 18. Font serialization,
-  render scheduling, token cleanup and column layout changed. Keep
-  the current pin. The [shell loader](../oracle/harness/engine-js/README.md#text-modules)
-  now distinguishes JavaScript, JSON and text at the same path.
-  That fixed seven cases. Matching [DataView bounds](../oracle/harness/engine-js/README.md#dataview-bounds)
-  to published ECMAScript 2026 and the pinned V8 fixed the final 14.
-  The static shell linked with the page inputs passed all 93,004
-  admitted test262 cases twice. A confined page passed the shared
-  view tests. [Vanadium's second suite](https://github.com/laputa-systems/vanadium/blob/83a89985fe279f336268a05726fa5137fc0b1049/docs/shell.md#v8-scripts)
-  initially gave that shell 587 passes on 628 V8 mjsunit scripts.
-  With [d8 diagnostic output](../oracle/harness/engine-js/README.md)
-  the shell passed 588, including `print.js`. There were 37 failures,
-  three timeouts and 9,073 deferred scripts. All 93,004 test262 cases
-  still passed. A separate [Crabc link](../oracle/harness/engine-js/README.md#crabc-on-x86-64)
-  of that interpreter passed the same 93,004 cases on x86-64.
-  The [full Crabc browser](../oracle/harness/engine-page/README.md#appliance-networking)
-  passed the protected web contracts, the same 19 of 23 SDK tests
-  and four Linux checks as musl. The renderer pool peaked at
-  140,169,216 bytes on Crabc and 122,695,680 on musl. Both
-  page-linked interpreters passed 93,004 cases. Track the intermittent
-  interval fixture miss alongside the existing SDK failures. Intl,
-  Wasm and performance remain open. The independent engine's
-  pass ledger stays unchanged.
-
-- **H3 met the build limits.** Vanadium `cdb363f` passed the same 28349 cases as `38344ee` with 64655 unsupported, no ordinary failures, crashes or timeouts. All twelve pilot units are available. Strict Forge met the edit and unit limits on four CPUs. Core protects 1603 passes and three collection stress cases. The admitted helper files that need classes and async functions remain open. The heap is fixed at the same tree tested at `9501d68`. A provider stop interrupted its independent review. That review remains required before the independent H4 pilot. The donor review above is separate. See [Vanadium's Status](https://github.com/laputa-systems/vanadium/blob/main/docs/roadmap.md#status).
-
-- **W1 in progress.** [WPT replay](../oracle/harness/wpt/README.md)
-  compares two fresh Hydrogen profiles against a pinned report. The
-  script target covers 1699 documents, with 172098 Hydrogen passes
-  and 1706 additional requirements. The
-  [comparison](../oracle/harness/wpt/README.md#comparison) accounts for
-  all 176585 names, including 2781 observations. The
-  [CSS comparison](../oracle/harness/wpt/README.md#css-comparison)
-  covers 3848 reference pairs, with 2832 Hydrogen passes, 660 additional
-  requirements and 356 observations. Both targets are installed in
-  Vanadium. At `3affd3d` the [development contracts](https://github.com/laputa-systems/vanadium/blob/3affd3d079826ffd4dc787cce6aced72da12b0dc/conformance/web-contracts.tsv)
-  protect 178 reference pairs on every landing. All passed. The
-  independent engine's canary at `cdb363f` kept the same 178 of 177296 as `f75a160`,
-  including five CSS Box pairs gained since `8c4ab60`. No area
-  passed all applicable cases. Across 30 equally weighted areas,
-  the mean rose from 2.49% to 3.53%. The paint control passed. The script control
-  failed. All 1699 scripted documents still need more JavaScript,
-  including async functions. Qualification rejects 27 areas without
-  contracts and five open units. Passing the development set alone
-  can no longer close an area.
-
-  The [embedded canary](../oracle/harness/engine-page/README.md#embedded-web-canary)
-  runs the same 30 areas through CDP. The static browser passed
-  both live controls and all 178 protected cases in two clean
-  profiles. DOM lists repeated 188/188. DOM events passed 485/690
-  in both profiles. One failed fragment navigation accounted for
-  132 missing cases and the command failed on renderer loss.
-  In the first full trial at `b0ba7e9b`, each profile counted
-  159,792/173,804 script passes and 2,539/3,492 reference passes.
-  The mean across 30 areas was 80.89% in each. Only DOM abort,
-  collections and lists passed all requirements. Eleven documents
-  lost the renderer per profile and one observation differed. The
-  run failed. With the 20-second reporting interval at `c7e4ca2f`,
-  both profiles passed 171,851/173,804 scripted cases. The first met
-  2,661/3,492 required reference relations and the second met 2,662.
-  One CSS Grid reference disconnected in the first profile only.
-  Both lost two custom element documents. The run failed agreement.
-  Require matching profiles before reporting a joint score and keep
-  the independent engine's results separate.
-  With the Crabc browser from `59bdcd5b` both profiles returned the
-  same 5,547 rows. Each counted 171,985/173,804 script passes and
-  2,662/3,492 required relations. Five areas were complete and the
-  mean was 87.88%. The canary failed. Four pages lost the renderer
-  per profile and the server rejected a request for `/dummy.css`.
-  The [detached import fix](../oracle/harness/engine-page/README.md#imports-in-parsed-documents)
-  stopped the request. Two Crabc profiles matched across the 64
-  DOM parsing documents with 1,763/1,845 required cases and no
-  missing resource. Keep the four losses open. Check both custom
-  element documents, large select and table spans under the same limits.
-
-  The full Crabc `96427caf` replay against Vanadium `1a8b35f`
-  and WPT `ce7ec4ba` failed. Each profile ran 5,547 documents and
-  completed five areas. The first passed 174,673/177,296 required
-  cases (87.88% equal-weight mean) with four disconnects. The second
-  passed 174,671 (87.84%) with six. Each timed out five times. The
-  two dynamic markup counter documents exchanged timeout and
-  incomplete outcomes. Two CSS references passed only in the first
-  profile. Verify `SHA256SUMS` in
-  `~/.local/share/manganese/web-96427caf/full` for the invocation,
-  individual rows, area counts and all four disagreements.
-
-  The later HTML parsing replay at `ce6f15da` with Vanadium
-  `79288814` passed 2,388/2,388 required checks across 35 documents
-  in each fresh profile on both Crabc and musl. One observation
-  remains separate. This resolves the eight parsing discrepancies
-  only. The browser accepts the two additional legacy declarations
-  on ASCII input and still rejects conflicting network encodings.
-  Hydrogen matched all four processing instruction filter outcomes.
-  Both candidates passed 102 journeys and 178 protected contracts.
-  Verify the 22 entries in `SHA256SUMS` in
-  `~/.local/share/manganese/parsing-28b82acf`.
-
-  The separate `isolated` replay in the same store sampled the
-  renderer's local counters during navigation. On Crabc, the large
-  select, table spans and ElementInternals cases each reached the
-  64 MiB page cap and recorded a group kill. The cyclic adoption
-  case disconnected without a recorded OOM. On musl the first two
-  and the cyclic case timed out during navigation. ElementInternals
-  recorded a group kill. Neither pool hit its shared limit. These
-  diagnostics give no credit toward the full run.
-
-  The embedded browser also compares [whole areas](../oracle/harness/engine-page/README.md#whole-web-areas)
-  in two fresh profiles. At `f98f2160` it passed 55/55 required cases
-  in DOM collections and 188/188 in DOM lists. The lists observation
-  stays separate. CSS Box scored 0/16, with 13 mismatches and three
-  unsupported captures. After routing event timing through the
-  renderer's existing random source, DOM abort passed 2/2 and DOM
-  traversal passed 1599/1607. Three cross-realm documents account
-  for the eight unsupported cases. Both profiles repeated the other
-  three scores. These measurements leave qualification and the
-  independent control unchanged.
-
-  The [protected comparison](../oracle/harness/engine-page/README.md#protected-web-cases-in-the-browser)
-  now passes all 178 pairs through CDP in both profiles. Correcting
-  ActiveCaption took the browser from 172 to 173. [Trimming block margins](../oracle/harness/engine-page/README.md#trimming-block-margins)
-  closed the other five. With the PNG loader, all three replaced
-  element pairs now match. CSS Box passes 16/16. CSS Color last
-  measured 219/229.
-  Keep the independent engine's 178/178 as the floor for replacement.
-
-- **[Local browser contracts](../oracle/harness/wpt/README.md#local-browser-contracts).**
-  All seventeen required observations pass. The nineteen pages ran twice
-  each in Hydrogen, Manganese and pinned Ladybird. Both controls matched
-  all nineteen. The three new requirements check reconstruction of
-  formatting elements, original attributes after a script edit and live
-  node identity across a connected subtree move. Manganese still fails
-  to load the Promise job case. `document.write` throws TypeError.
-  Promote each with its verified fix.
-
-- **[HTML parser comparison](../oracle/harness/html-parser/README.md).**
-  Both experimental hosts can pause for a script, write more input
-  synchronously and resume with the same live Vanadium nodes. Both
-  reject foster parenting before an already published table.
-  Neither donor lost a matching token stream. The [cost comparison](../oracle/harness/html-parser/README.md#reproduce-the-cost-comparison)
-  found that building an intermediate tree and projecting it into
-  Vanadium cost more CPU time and allocation traffic on equivalent
-  trees. The native parser now handles insertion before a published
-  table. Ladybird's direct host produced 1180 matching trees out of 1725,
-  with 89 mismatches and 456 rejections. The direct host matched 54
-  of 58 inert Hydrogen trees and 52 of 58 navigated ones. It still
-  needs insertion into a closed head and more general reparenting.
-
-- **[CSS syntax comparison](../oracle/harness/css-syntax/README.md).**
-  Ladybird and cssparser both passed 16 component checks. Hydrogen
-  and Ladybird agreed on 26 final colors. Vanadium `50b16cc` matched
-  six and reported 20 unsupported. Compare a bounded cssparser adapter
-  with native recovery before changing the shipping dependency graph.
-  Check comments, escapes and continuation after invalid declarations.
-
-- **P1 Shadowdriver render pool.** The pinned Rust SDK at `401a3c99`
-  also asks each page session to auto-attach to related targets.
-  Match Hydrogen for direct and flattened sessions. Neither a sibling
-  page nor browser UI belongs to this subscription. The static
-  experiment can now [pause a dedicated worker](../oracle/harness/engine-page/README.md#dedicated-workers)
-  at startup and inspect its own execution context. The browser session still requires flattened
-  delivery and refuses debugger suspension. Run the endpoint tests
-  with `make native-test`. The static experiment passed live
-  emulation and all four concurrent captures through the real SDK,
-  including two stable visual samples per tab. An evaluation can
-  wait across a timer, a request or collection without blocking
-  another client command. Detach frees the waiting slots.
-  The [managed SDK tests](../oracle/harness/engine-page/README.md#managed-sdk-tests)
-  at `401a3c99` passed 19 of 23 on each browser. The failures differ.
-  Only the embedded host missed cross-origin detach. It passed
-  the identity mismatch test that failed on Hydrogen r2.
-  The [launch policy](development.md#native-browser) now distinguishes
-  native and emulated user agents on reconnect. With the SDK's process
-  lookup available in the client, the combined browser and
-  `make native-release` control passed three of four persistence
-  cases. The remaining case requests macOS compatibility on Linux.
-  Four additional [Linux consumer checks](../oracle/harness/engine-page/README.md#linux-consumer-checks)
-  passed on Hydrogen and the combined static build. They cover
-  that rejection, retries after a tab closes, pool recovery after
-  browser death, permanent pool shutdown and Grab's explicit reveal
-  hook. Keep the original 23 tests
-  and report the pinned discrepancies to the SDK owner.
-  The crawler now keeps independent blank tabs across
-  [fragment navigation](../oracle/harness/engine-page/README.md#same-document-history).
-  Eight concurrent fetches now complete with four live transfers,
-  including queue cancellation and replacement checks. With scripts
-  and styles on the [live request path](../oracle/harness/engine-page/live-assets.patch)
-  the SDK now captures the image preloads, late stylesheet, shadow
-  content and serialized state. A [page-initiated GET](../oracle/harness/engine-page/README.md#page-initiated-document-navigation)
-  now replaces the document under browser control. The SDK's
-  document-start isolation test passed. A newer fragment push
-  invalidates a queued GET. An evaluation queued behind the
-  replacement parser stays in its original document.
-  A script can also leave its origin on loopback. Compare
-  `--case origin-navigation` with Hydrogen r2. The browser filters the
-  referrer before the first script and distinguishes a port change
-  from a change of site when sending cookies.
-  The [cross-site child](../oracle/harness/engine-page/README.md#cross-site-child-navigation)
-  trial uses one additional renderer. Check postMessage through a
-  child reload and a top-level checkout navigation, then verify
-  process teardown on removal. The [screenshot test](../oracle/harness/engine-page/README.md#painting-a-cross-site-child)
-  compares clipped child content under a sibling to a local reference.
-  Each of the three browsers also matched its empty page after removal.
-  The [pointer check](../oracle/harness/engine-page/README.md#input-to-a-cross-site-child)
-  delivers trusted click and wheel events to the visible button
-  and keeps clipped and covered hits on the parent. Remote keyboard
-  input, nested frames and additional children remain open.
-  The SDK now [records unapproved image requests](../oracle/harness/engine-page/README.md#pausing-image-requests).
-  The browser refuses off-origin parser images even if the client
-  continues or supplies a response. The SDK now observes readiness
-  across fetch, XHR, timers, custom elements and a socket request.
-  Hydrogen, the direct host and the embedded browser all ran
-  a dedicated worker with queued messages, a timer, self-close and
-  restart. The embedded worker runs in its own process under the
-  page memory and syscall limits. All three hosts ran the
-  [module worker](../oracle/harness/engine-page/README.md#dedicated-workers)
-  with a queued message, one shared import and an asynchronous
-  result. The SDK's frame and worker target test passes. Both
-  controls and the embedded host also pass the
-  [service worker retry](../oracle/harness/engine-page/README.md#worker-requests-and-service-registrations)
-  check. Classic and module service workers can install, activate,
-  claim the client and reply over a transferred port. The module
-  check retries four rejected graphs and verifies one shared import.
-  Both worker roles
-  use browser-mediated requests. The SDK now blocks the explicit
-  HTTP prefix and allows the rest of the origin. The browser also
-  passed cancellation, default scope and tab closure checks. A burst
-  of 16 service messages arrives in order. The service relay rejects
-  a larger batch and reaps the worker without replacing the tab. Keep
-  shared registrations, persistence, updates and fetch events open.
-  Full history across documents remains open.
-  The test launch adapter is private. Keep the full native backend open.
-
-- **D1 and P1 in progress.** The first static page landed at Vanadium
-  `92b310a`. Its test shell returns DOM, layout and pixels for simple
-  blocks. The [native browser](development.md#native-browser) embeds
-  `5db8c4a`, including the shared shaping and raster libraries. Filtered
-  page processes run classic scripts and render
-  repeated frames. Loopback DevTools can drive independent tabs, load
-  HTML data URLs, run main-world document scripts, return primitives
-  and bounded object snapshots, and capture PNGs. DevTools preserves
-  decimal BigInts returned or thrown in either evaluation mode.
-  Shadowdriver's
-  generated readiness query returns an object on each of ten tabs. Every window exposes the selected browser identity
-  before scripts run. DevTools can override it on a live page and
-  subsequent network requests. Document-start scripts see the final
-  address after redirects through the document and window. The browser resolves embedded script and style
-  requests. Default Roman text at scale one matched Hydrogen in ten full
-  frames, including colored ink, wrapping and fractional positions.
-  A [network worker](development.md#network-navigation) now runs HTTP/1.1
-  and negotiated HTTP/2 on a browser-connected socket. A document can
-  share one HTTP/2 connection across four concurrent transfers for the
-  same authority. With a local TLS peer the filtered worker delivered
-  replies out of order, handled a peer reset and canceled a partial
-  response. Another request reused the connection. Failed cancellation
-  and an exhausted request budget each released the worker immediately.
-  A driver timeout failed the request without a retry. Tests also cover
-  GOAWAY, peer closure, a change of authority, HTTP/1.1, no ALPN,
-  compressed DATA and a short body. Loopback tests
-  cover document interception, redirects, same-origin scripts and styles,
-  response bodies, certificate rejection and cancellation.
-  `Page.stopLoading` releases
-  paused requests and stalled parser reads without replacing the
-  current document. The filtered worker decodes
-  gzip, deflate, Brotli and Zstandard. Asynchronous same-origin XHR
-  GETs return UTF-8 text to page scripts. Up to four transfers can
-  overlap in one tab and finish out of order. DevTools can inspect the
-  pending page and retrieve response bodies for documents, parser
-  scripts, linked stylesheets and XHR. It can inspect a
-  3000-level live DOM, query scoped selectors and retrieve attributes
-  and HTML. The page reports node and listener counts and JavaScript
-  heap usage. DevTools can request collection between script turns.
-  Backend node IDs follow document-local keys. Frontend IDs belong
-  to an attachment and both kinds expire on reload. Connected subtree
-  moves preserve backend IDs and retire removed frontend IDs. DevTools
-  delivers ordered attribute, text, comment and move events, including
-  edits made in an asynchronous response callback. Overflow invalidates
-  every observing attachment and the next document read starts fresh.
-  Clients can inspect blocks and wrapped inline fragments before or
-  after attaching the DOM inspector. Mouse events and location queries
-  use the same fragments. A page retains its layout across scrolling,
-  shares one offset between script, input, boxes and paint and clamps both
-  axes after a resize or edit. Scripts can change text and comments
-  without replacing the node. Wheel input dispatches a trusted event,
-  observes cancellation and accumulates fractional motion. The window
-  receives readiness, mouse and scroll events. Listener callbacks and
-  microtasks run in the page realm.
-  Document loads, same-origin subresources and XHR share a bounded
-  in-memory cookie jar across tabs. Each redirect selects again.
-  Network and Storage commands inspect and edit the same jar. Changes
-  made during a Fetch pause apply when the request resumes.
-  Document scripts read and write the same jar through the browser.
-  Selection uses the final document URL. Scripts cannot read or
-  replace HttpOnly entries.
-  Page scripts and DevTools share first-party local storage across
-  tabs through the browser. An explicit
-  [private profile](development.md#native-browser) preserves committed
-  writes through restart and interruption. Named property access,
-  page storage events and session storage remain open.
-  A private memory cache serves fresh GETs for documents, scripts,
-  styles and XHR. It checks outgoing cookies and Vary, preserves
-  response bodies and honors reload and DevTools cache controls.
-  A clear also blocks writes from requests already in flight.
-  Stale responses with validators can reuse the body on a matching
-  304. A missing or replaced entry forces an unconditional retry.
-  Full PNG captures use the measured document extent without changing
-  the scroll position or the layout viewport. The inline line breaker
-  now accounts for a single 1/64 CSS pixel of rounding at the edge.
-  Unknown tags use normal inline flow by default. A live change to
-  inherited color updates nested sRGB mixes on a visible block. Check
-  rounding when a mix itself supplies the inherited foreground.
-  Inspector quads follow individual text nodes, wrapped lines and
-  hard breaks across scrolling and text edits. The document box
-  remains fixed. Check ink overhangs, collapsed text and break boxes
-  against Hydrogen. Continue with detached nodes, isolated worlds,
-  command-line bindings, script scrolling and font fallback.
-  The initial process tests do not complete the sandbox or its security
-  review. The [Shadowdriver crawler](development.md#shadowdriver-crawler)
-  completed the local menu journey in repeated release runs. It checked
-  all three readiness states and clicked a block. It checked a delayed stock request,
-  both response bodies, path-scoped HttpOnly cookies, script writes
-  and deletions visible to another tab, live HTML,
-  three distinct PNGs, nine other tabs,
-  a blocked redirect, cancellation by click and on replacement,
-  worker cleanup and reconnect. A second menu puts the button below
-  the viewport. The crawler verifies the linked CSS and script
-  responses, reveals the button, verifies its quad, clicks
-  it and checks the response text in the live DOM at the same scroll
-  position. Wheel round trips before and after the menu grows restore
-  the button's viewport image without changing full-page captures.
-  Only successful orders increment the count in local storage. A
-  separate receipt page renders the same count and pixels after a
-  browser restart with the private profile.
-  Scripts can cancel or reopen a stalled
-  XHR without waiting for the old transfer to finish.
-  In earlier measurements browser and page anonymous RSS totaled
-  13292 to 15336 KiB with one menu tab and 58956 to 64836 KiB with
-  ten across four release runs. Other observations were lower
-  (9056 to 13056 and 45448 to 51444 KiB). The empty page sample
-  varies too. Compare on one build under P4. Keep this passive crawler
-  journey separate from conformance. The control page shell cannot
-  load Shadowdriver's generated `document_start.js` without JavaScript
-  `Set`. The static candidate above passes the instrumented journey.
-  The static experiment has since passed the render pool. The
-  full SDK and native Grab remain open.
-
-- **Paused 2026-12-22 (owner).** No lane starts without an explicit owner
-  instruction. Main is `7d7186b9`, no pull request is open, and
-  `lane/webgl2-s1` (`d6b642ac`, pushed) stays unmerged for the reason below.
-  Threadripper scratch was trimmed: the unpacked Hydrogen root under
-  `.work/tmp/browser-roots`, the ThinLTO cache, linker maps, superseded
-  `engine.pre-*.a` archives and the ANGLE and SwiftShader source clones are
-  gone. The launch harness unpacks the root again from the artifact store. The
-  private engine archive (`.work/tmp/exe-lto/engine.a` and its inputs),
-  `.work/tmp/blink-gn-merge` and the local WebGL2 goldens were kept, because
-  no published input can rebuild that archive.
-
-- **WebGL2 instanced draws, 2026-12-16.** The [draw box](../boxes/webgl2/README.md)
-  at `d6cdc000` covers VAO layouts, attribute divisors, instance order, indexed
-  restart and exact pixel readback with two fixed shader programs. The
-  [receipt](../boxes/webgl2/acceptance.txt) records 462 seen and 462 holdout
-  replies, a fresh 10,000-case comparison against Hydrogen and the analytic
-  anchor. The 924 goldens remain local to Threadripper. Assembly integration
-  and publication are pending.
-  Keep general ESSL 3.00 translation on `lane/webgl2-s1` separate. Its guard
-  and renderer disagreed on whether to fold a mutable local passed to
-  `sin`, and on signed zero across branches. The draw box exercises the
-  existing WebGL rasterizer without adding a second shader interpreter.
-
-- **Resumed 2026-12-15 (owner).** The owner restarted the campaign on Codex lanes, run by the Stuff fleet coordinator on Threadripper only. Codex's cybersecurity filter refuses crypto and WebGL briefs, so those lanes moved to Antigravity (Gemini 4 Neon Medium) per the fleet routing rule; each lane still gets an independent Opus review before it merges.
-  - **`key-encoding-2` landed (merge `07537d77`).** PKCS#8 EC import accepts explicit `SpecifiedECDomain` parameters for P-224, P-256, P-384 and P-521 only when every value matches the named curve (BoringSSL's rule, including generator coordinate zero stripping), parses `ECPrivateKey`'s optional `[0]`/`[1]` fields by exact tag and rejects leftover bytes, and re-exports the named curve OID; SPKI stays named-curve-only. TLS 1.2 and 1.3 send `decode_error` (`net::ERR_SSL_PROTOCOL_ERROR`) before chain verification when the leaf's public key is unparseable (P-224, RSA under 512 bits, X25519), finding the SPKI with a lenient walker like `ssl_cert_skip_to_spki`, so a readable key with a malformed extension still fails as `ERR_CERT_INVALID`. Verified at the merge: `cargo test -p tls-client -p cert-verify -p web-crypto`, `make tls-handshake-ml-dsa-anchor` (114/114), `make box BOX=tls-handshake` (122 seen, 54 holdout), `make box BOX=web-crypto` seen, holdout and fuzz, and `make check lint`. Adding the explicit-key pool changed the sampled PKCS#8 holdout set (seed 80521). One anchor run failed once and passed 114/114 on rerun; watch for a flake.
-  - **`ct-expiry` landed (merge `1570671b`; `ac58bff6`, `24c19891`).** The pinned CT log list passed Chromium's 70-day timeliness threshold on 2026-12-14 13:39:47 UTC, and live runs confirmed frozen Hydrogen also reports `certificateTransparencyCompliance: "unknown"` since then, so seven `cdp_delivery` expectations, not the verifier, were wrong. Deterministic fixtures now verify at 2026-12-10 through `CertificatePolicy::with_verification_time` and the `test-support`-only `network_role::serve_with_inherited_trust_anchor_at`; `certificate_transparency_compliance_matches_frozen_navigation` compares both transports with Hydrogen at the real time. The HSTS preload snapshot would have expired the same way on 2027-01-06 20:20:02 UTC: `HstsPreloads::with_pinned_time` pins its deterministic tests, and the live preload comparison and the three TLS witnesses now take their expectation from Hydrogen in the same run. Verified at the lane head: `make assembly A=headless-fetch`, `cargo test -p cert-verify -p tls-client -p net-policy`, `make box BOX=tls-handshake` (122 seen, 54 holdout), the live CT and HSTS comparisons, the three witnesses and `make check lint`.
-  - **`webgl-validation-r2` landed (merge `318036ac`, int `319007d4`, lane head `e05062a8`).** The redesign matched all 228 review probes. Further rounds fixed the value-check causes, added an arbitrary-program pixel comparison against Hydrogen, and then made interpretation budgeted. Every valid release draw, exhausting or completing, now finishes within 200 ms on Threadripper: the calibration test covers 33 categories, max 43 ms. V15 keeps 4.47x headroom, and exhaustion rolls back atomically. To get there, rounds 11-15 charged, or moved to link time:
-    - rasterization and per-pixel coverage, index fetch and the fragment cache;
-    - attribute-name scans and by-location entry validation;
-    - vertex storage and element index tables;
-    - inactive-attribute filtering and builtin slot lookups.
-  They also fixed an empty TriangleFan panic and short primitive counts across every draw entry point. Named draws no longer require inactive attributes. Each round got an independent expert review that wrote its own probes, and the last review accepted. Verified at the merge: `make box BOX=webgl` holdout (58/11 diagnostics, 402/402) and seen (511/228, 402/402), `cargo test -p webgl` and `make check lint`. The lane ran `make box-fuzz BOX=webgl`, `make webgl-anchor` (28 readbacks, 7,168 pixels) and 5,000 diagnostics fuzz cases at its head. Open: Blink integration and WebGL2.
-  - **`download-cancel` landed (merge `86006805`).** A refused download's body is read only while bytes are ready, then the connection is abandoned with `ERR_CONNECTION_ABORTED` on HTTP/1 and `RST_STREAM(CANCEL)` with session reuse on HTTP/2, as Chromium cancels it. This replaces the earlier 64 KiB / 5 s drain. The read stops once the entry becomes unstorable at `MAX_ENTRY_BYTES` (Chromium also drops entries over cache size / 8), the process transport withholds credit there, and an oversized `206` repair tail is abandoned and refetched in full. How much of a large refused body Hydrogen caches depends on timing (2,097,152 to 3,800,000 bytes observed on 2026-12-15), so the exact witness uses small fixtures and a scripted test covers the large case. The History witness's length-less fixtures no longer race inside Hydrogen. Verified at the integration merge: `make assembly A=headless-fetch`, `make box BOX=downloads` on both lanes, both live refused-download witnesses and `make check lint`. An independent Opus review checked each round.
-
-- **Paused 2026-12-14, lifted 2026-12-15.** Last integrated revision before the pause: `e2a0e37b`.
-
-- **Resumed 2026-12-13.** The owner resumed the campaign the same day it paused and handed coordination to the Stuff fleet coordinator, which runs lanes on Threadripper only. The terms below still hold. The `abi-3` and `webgl` lanes stopped at the pause had pushed no branches; both restart from `origin/main` (`bfcd9860`).
-- **Terms.** Use Threadripper (`ssh josh@threadripper`, Alpine x86-64) for campaign coordination. The owner also approved Sentry macOS for builds and qualification on 2026-12-31 and requires all ARM64 emulation there. The owner's 2026-12-12 terms still hold: no performance gates, hosted CI does not block integration (integrate on recorded local verification), lanes run on Threadripper as Codex sessions (owner, 2026-12-15), or as Antigravity sessions when Codex's filter refuses the brief.
-- **Fresh checkout.** Run `git fetch origin`, `make setup`, `cargo fetch --locked --target x86_64-unknown-linux-musl`, `scripts/artifact fetch chromium-156.0.8078.79-r2-linux-x86_64-musl.tar.xz`, then `make check lint`. The Blink paths (`compare.sh`, `make assembly A=static-renderer|process-host`, `abi-check`) need the private engine archive in `.work/tmp/exe-lto`. Rebuild it per `oracle/harness/blink-embed/README.md` (Cargo-host ThinLTO route). Unpack the Hydrogen root at `.work/tmp/browser-roots/0103d7fd…/browser`, or point `BLINK_HYDROGEN` at it.
-- **Gate set at the pause:** `make assembly A=headless-fetch|static-renderer|process-host`, `compare.sh renderer|static_renderer`, `compare.sh cdp_inventory --probe errors|inspector|dom|scripts|history|input|emulation`, `oracle/harness/sandbox/control.py check`, `make check lint`. All passed on main. `make abi-check A=process-host` exits 2 with 24 known entries.
-- **`abi-3` landed (contract 10, decision 23; merge `0fed00ae`).** `make abi-check A=process-host` exits 0 with no outside-census entries across the four traced roles. Decision 23 is implemented: a census-only broker path walk, census seals with read-only maps, `#![no_main]` in every role, and renderer exit on IPC hangup. The launcher now supervises its namespace init and kills a renderer still busy 300 ms after hangup, so an infinite script no longer survives shutdown (0.365 s). Smolith `4617a573` is on `manganese-abi`; Turso `313cbfb801` is on `manganese/abi-open`. HSTS persistence and local download publication keep descriptor-relative `renameat` outside the witness (`docs/oracle.md`). The prepared engine needs the font adapter until it is rebuilt.
-- **GPU and utility roles: blocked on owner decision (2026-12-13).** The frozen ABI census (`oracle/frozen/abi/x86_64.txt`) is a union with no role attribution, and both frozen sandbox snapshots contain only renderer and zygote processes, so nothing establishes Hydrogen's GPU, GPU-broker or utility confinement and topology. Resuming needs the owner to authorize capturing role-attributed Hydrogen traces and confinement witnesses for the software GPU, its broker and the utility subtypes, including shutdown, as new frozen evidence.
-- **Cargo-only engine archive: blocked on a published input (2026-12-13).** Neither artifact lock supplies the pre-link Blink/V8 objects; the existing `engine.a` already contains ThinLTO selection and symbol rewriting. The plan is in [oracle](oracle.md#cargo-renderer-inputs) (`lane/m8-archive`, `69a42c7c`). Resuming needs a pinned x86-64 musl no-GLib engine bundle (ordered link response, native objects, LLVM bitcode, complete allocator shim, static Expat, matching compiled renderer bridge, provenance digests) published to the registry and pinned in `oracle/release-inputs.lock`. That needs registry credentials and owner approval. The remaining CDP opens wait on it too.
-- **`profile-format` offline handoffs landed (merge `b836da30`).** Bidirectional Hydrogen and Manganese reopen now also covers IndexedDB single-key and range rollback, IndexedDB recovery after disk exhaustion, offline `Local State` round-trips and password replacement in Linux basic `Login Data` (`make assembly A=profile-handoff`: 32 passed). Live IndexedDB, service-worker registrations, Cache Storage, OPFS and password autofill need renderer or engine work (they wait on the engine archive). The appliance declares no bookmark workflow. Real signed-in profile and headed qualification need an owner-provided test environment and login workflow. See [oracle](oracle.md#what-remains-for-the-full-m3-profile-format-box).
-- **Disk-cache restart regression fixed (same merge).** `abi-3` (`65869e9c`) broke `process_backed_disk_cache_reopens_and_clears_across_restarts`. The broker now keeps the verified cache directory across moves without new grants or uncensused calls, so a displaced directory is left untouched. The full serial `asm-headless-fetch` suite passes (388 passed, 35 ignored), as do the nine Hydrogen disk-cache cases. One unconfirmed `loader_reexec` shutdown timeout was seen once in `make assembly A=headless-fetch` and passed on rerun.
-- **`downloads` landed (`cc56a084`, main `cd984e77`).** Both candidate transports match Hydrogen on the tested filename and Content-Disposition cases, live unencoded MIME sniffing through the explicit download policy (ordinary navigation still replies at the response head), Browser download events and terminal History reasons; `make box BOX=downloads` also covers the 12 buffered and streamed upload tests. Open: file inputs, file-backed blobs, page forms and Downloads UI actions, which need Blink bindings. See [oracle](oracle.md#document-downloads).
-- **`webgl` box (I12): slices 1 to 3 landed (merges `fed2286b`, `5446eeb4`, `c6befa02`).** On the Rust CPU backend (`crates/webgl`): an ESSL 1.00 interpreter with control flow within the Appendix A limits, user functions and local arrays; perspective-correct interpolation and clipping; points, lines, triangles, strips and fans, indexed or not; general blend, depth, scissor and mask state; NEAREST and LINEAR filtering with wrapping and two texture units. Final acceptance: 402/402 seen, 402/402 holdout, 20,000 fuzz and 7,168 exact anchor pixels against Hydrogen's SwiftShader path ([receipt](../boxes/webgl/acceptance.txt)). Default headless Hydrogen returns no WebGL context, so acceptance runs it with explicit ANGLE SwiftShader switches. The goldens are in the Threadripper store and still need publishing to `manganese/goldens`. Open: full ESSL validation and compile warnings, Blink integration (waits on the engine archive), WebGL2.
-- **CDP opens (`cdp-domains` row).** History across profile reopen landed (merge `1f4be5ae`): with `--restore-last-session` the browser restores the selected entry and both directions of history, matching all five Hydrogen `history_reopen` observations. File input, JavaScript dialogs, popups, touch, permissions and extensions each need a Blink-side bridge (file-backed blob service, synchronous modal handoff, browser-owned `CreateNewWindow` targets, trusted touch dispatch, a renderer `PermissionService`, the MV3 runtime), so they wait on the rebuilt engine archive above.
-- **Download-test flake fixed (merge `50f3b1cd`).** Fresh Cookies initialization used three durable commits and exhausted the 15-second startup budget under load; the schema is now created in one transaction (20/20 loaded runs).
-- **`sandbox` broker coverage landed (merge `cd984e77`).** `oracle/harness/sandbox/control.py check` compares 252 broker access, open and stat decisions and 32,896 syscall decisions against Chromium's broker permission list. `make assembly A=process-host` checks every renderer and network thread for filter mode 2, more filters than the browser, no new privileges and empty capability sets, with seeded negative controls. Runtime policy is unchanged. The frozen snapshots contain no separate network worker, so network namespace parity stays unverified; GPU and utility stay blocked on the owner decision above.
-- **`web-crypto` post-quantum landed (`7550cbd8`, merge `922f3959`).** ML-KEM-768/1024, ML-DSA-44/65/87 and MLKEM768-X25519 (Chromium's name; `X25519MLKEM768` is rejected as unrecognized, as in Hydrogen), `encapsulateKey`/`encapsulateBits`/`decapsulateKey`/`decapsulateBits` and `supports()` match live Hydrogen: 3,738 seen, 320 holdout and 1,000 fuzz cases, plus key exchanges in both directions. ML-KEM-768 and the hybrid use the Graviola fork, with the hybrid's combiner checked against the draft's vectors. New dependencies: RustCrypto `ml-kem` 0.3.4 and `ml-dsa` 0.1.2 (neither independently audited) and `p224` 0.13.2. Also fixed: the off-curve P-224 message, and compact (`0x05`) EC points that Hydrogen rejects. PKCS#8 trailing data now matches Hydrogen (merge `37707993`). Open: Hydrogen rejects an RSA SPKI without NULL parameters; Manganese accepts it.
-- **`web-crypto` parameters and formats landed (`86d22f8b`, merge `41c2aa32`).** The backend now has a `SubtleCrypto`-shaped API that rejects in Chromium's order with its `DOMException` names and messages. It adds P-521, ChaCha20-Poly1305, `getPublicKey`, `raw-secret`/`raw-public`, wider wrapping, JWK parser and policy rules, and RSA modulus and exponent limits. `make box BOX=web-crypto` matches 2,937 new seen and 400 holdout observations, plus 1,000 fuzz cases per suite. The `Error` enum and JWK types changed (no other crate depends on them). Open: ML-KEM-768/1024, ML-DSA-44/65/87 and X25519MLKEM768 (with `encapsulate`/`decapsulate`), `supports()`, and one message: an off-curve P-224 point gets "different curve" where Hydrogen's message is empty. Web IDL conversion errors belong to the binding.
-- **`web-crypto` operations landed (merge `2bbd8b3f`).** The Rust backend adds AES-CTR, AES-KW, ECDSA and ECDH on P-256 and P-384, Ed25519, X25519, RSA-PSS, RSASSA-PKCS1-v1_5 and RSA-OAEP with raw, SPKI, PKCS#8 and JWK where each algorithm allows, plus AES-GCM IV and tag handling, wrapping and UUIDs. `make box BOX=web-crypto` matches 412 seen and 400 holdout Hydrogen observations and 5,000 fuzz cases. New dependencies are the RustCrypto `aes`, `ghash`, `polyval`, `p256`, `p384`, `pkcs8`, `rsa` 0.10, `sec1` and `subtle` crates. Open: Blink and V8 bindings and origin isolation (engine archive), credential persistence, full WPT and adversarial qualification.
-- **`storage-service` witnesses landed (merge `4bdcdf87`).** `make box BOX=storage-service` runs the 48-case DOM Storage witness, a quota witness showing over-limit writes keep existing values and leave other origins and tab namespaces writable, and a two-window round-trip that restores a real Hydrogen opener clone with independent Session Storage. Open: live opener cloning and top-level-site partitioning (renderer integration) and storage-pressure eviction (quota-managed storage).
-- **`net-policy` HTTPS upgrades and interception landed (`700832ac`, merge `960bdfaa`).** Lane work now runs on Claude Sonnet headless sessions on Threadripper (owner, 2026-12-13: no Codex quota). Over both the in-process and network-process transports, these now match live Hydrogen:
-  - Automatic HTTPS upgrades and their interstitial-free fallback to HTTP, after a refused connection, a stalled peer, plain HTTP answering TLS, a bad certificate, a redirect loop, `failRequest` or an unanswered pause.
-  - The saved HTTP allowlist exception, when either browser reopens the other's profile.
-  - Document `Fetch` interception: `urlPattern` filters, fulfill and fail, redirects, cookies, MIME sniffing and parameter errors.
-
-  The HSTS preload comparison fails no longer, because both browsers now run with upgrades enabled. `make box BOX=net-policy` passes 1149 seen; `make assembly A=headless-fetch` and `make check lint` pass. The four live comparisons are ignored tests and pass when run with `--ignored`. Open:
-  - Subresource, frame and response-stage interception, and modified `continueRequest`. A non-`Document` resource-type filter is accepted but never pauses.
-  - CSP, and authentication for subresources and frames.
-- **Document authentication landed (`fd3ca9c1`, merge `37b90246`).** Server challenges on document navigations (Basic and Digest), `Fetch.authRequired` with `continueWithAuth`, per-realm credential caching, URL credentials and the no-handler case match live Hydrogen on both transports (live witness `document_authentication_matches_frozen_navigation`; the base differed in 29 scenarios per transport). `resume` and `respond_to_auth` return a typed `ResolutionError`, and `FetchError` gains `InvalidAuthCredentials`. Divergences from Hydrogen:
-  - Hydrogen sends Basic credentials whose username contains a colon or a control character. Manganese refuses them and answers as `Default`, as RFC 7617 requires; the coordinator kept the check.
-  - `Network.*ExtraInfo` events are not emitted.
-  - After a wrong-stage command Hydrogen strands the paused request; Manganese keeps it answerable.
-
-  Open: proxy authentication (egress is SOCKS5 only).
-  - `appliance-native` and the audio workload: their `Fetch` calls now work, but they navigate from page script, so they wait on renderer integration.
-- **`http-cache` disk recovery, eviction and clearing landed (`e05713ec`, merge `80473fa8`).** The disk cache is now limited by bytes alone (32 MiB) and rounds entries up to 256-byte blocks, as Chromium does. The old 256-entry cap let one Manganese write delete 47 of 300 small Hydrogen entries. Crash recovery, eviction order, small-entry survival, the size boundary and clearing now match live Hydrogen in both directions (`disk_cache_` live suite, 9 passed). `make box BOX=http-cache` passes 614 seen and 307 holdout cases plus 20,000 fuzz cases. `make assembly A=headless-fetch` passes 389, and `abi-check A=process-host` stays inside the frozen census.
-  - **Host note:** the live suite runs under `unshare -Urn` with loopback up. Container starts on Threadripper change network interfaces, and Chromium then aborts requests with `ERR_NETWORK_CHANGED`.
-  - **Index recency landed (`02396836`, merge below).** Manganese now reads and republishes Chromium's index, so both browsers evict in the same order after hits, on both transports (live witness; the base evicted the recently used entry). A read hit now rewrites the index, at a cost proportional to entry count: 4.5 ms at 61,440 entries, 0.17 ms at 1,920. Open: Manganese sets no priority hint on its own documents, and its entry sizes differ from Chromium's index. The in-process transport holds `index-dir` open for each index operation (`a2dbc6e3`), so it cannot be swapped mid-operation.
-  - **Frozen-browser anchor:** Hydrogen's `--log-net-log` records cache entry operations, so the old "no hook" reason is wrong. Freezing that evidence touches frozen oracle paths and needs an owner-authorized slice.
-- **`serde` advisory cleared (`919f83c1`, merge `c9b795b0`).** `serde_json` is 1.0.157 (RUSTSEC-2026-0650) and `serde` is 1.0.230 (1.0.229 was yanked). The exact pins in five crate manifests moved with them. The vendored `webpkit` lock and the frozen `oracle/build` input locks still name `serde` 1.0.229.
-- **`diagnostics` browser-side slice landed (`1acbbe67`, merge `eff1203b`).** The `diagnostics` box is new: a live comparison against Hydrogen. The launcher now:
-  - accepts `--trace-startup*`, `--metrics-recording-only` and `--disable-breakpad`;
-  - writes the DevTools banner;
-  - logs network-process death with its exit status.
-
-  The box passes 6 seen and 8 holdout scenarios. `make assembly A=headless-fetch` passes 425 tests. The comparator skips `__metadata` events and checks the clock only on entry-point and network-process events, because Hydrogen fails the stricter forms. The process-host assembly was not rerun.
-- **Launcher contract conformance landed (`c1f4816e`, merge `4739f7ce`).** The launcher ignores unknown switches and loads a trailing start URL (3.5). It exits 0 on SIGTERM with no processes left behind (4.3); a second SIGTERM kills it. It restarts a crashed network service, keeping cookies and the disk cache, and in-flight requests fail as they do in Hydrogen. `process_config.py` now checks that the stale product switches are ignored instead of refused. Seven seen and nine holdout launcher scenarios match Hydrogen and all differ on the base. `make assembly A=process-host` passes. Divergences from Hydrogen:
-  - Manganese stops restarting the network service after 16 consecutive restarts that each last under 10 s. Hydrogen showed no limit over nine restarts.
-  - Manganese saves cookies set just before SIGTERM; Hydrogen does not.
-
-  The diagnostics box must not run under `taskset`: Hydrogen wrote its timed startup trace in only 6 of 24 pinned runs.
-- **MIME sniffing remainder and launcher signals landed (`1def084c`, `1b270be2`, `e6df663b`; merge `e2b85a13`).** Both transports sniff every navigation as Chromium does, including compressed and disk-cached responses. Download responses are cached and replayed, and a non-2xx download fails with `net::ERR_INVALID_RESPONSE`. The downloads box matches 275 seen and 250 holdout sniffing observations per transport. SIGINT and SIGHUP exit 0; diagnostics matches 10 seen and 15 holdout launcher scenarios. Manganese chose two limits not compared with Hydrogen: a denied download of 64 KiB or less is drained for at most 5 s so it is cached (superseded by `download-cancel`), and a held body stops at 1 MiB of compressed bytes. Integration rerun at `41c2aa32`: `make check lint`, `make assembly A=headless-fetch`, `make box BOX=downloads` and the live document-authentication witness pass.
-- **Navigation conformance remainders landed (`096a6f4a`…`ec5d9e14`, merge `43417aa8`).** Both transports match Hydrogen on empty responses (MIME type and document), empty 4xx/5xx (`ERR_HTTP_RESPONSE_CODE_FAILURE` then the error page's `loadingFinished`), `Page.stopLoading`, authentication refusals over an HTTPS-upgraded connection, and the History row of a download refused by default (each browser reopens the other's History). Sniffing is now compared over TLS HTTP/1.1 and HTTP/2, which found and fixed Manganese naming ALPN HTTP/1.1 responses `http/1.0`. `make box BOX=downloads` matches 331 seen and 298 holdout per transport. Contract: `NavigationReceiver::recv` returns `PageCommand`, and `DownloadStop` gains `RefusedByPolicy`. Open: Manganese commits no error page; with no download policy Hydrogen installs `.crx` downloads that Manganese refuses; Manganese reads a refused attachment's body, which Hydrogen cancels. **Flaky:** the live witness `refused_download_history_matches_frozen_navigation` failed 2 of 3 integration runs on the Local transport (`http://localhost/unset/closed`: Hydrogen `total_bytes` 8, Manganese 0), a race over how much of a refused body is read.
-- **ML-DSA in TLS landed (`275e7e16`, `41fd0dfe`; merge `a353d7a4`).** Live connections offer the frozen signature list, ML-DSA-44/65/87 first, and the `tls-handshake` box now compares the live offer (122 seen, 54 holdout). ML-DSA certificate and `CertificateVerify` signatures verify through the existing `ml-dsa` 0.1.2, which now sits on the server-authentication path; `make tls-handshake-ml-dsa-anchor` matches Hydrogen on 96 `CertificateVerify` cases (it needs the system OpenSSL `python3` first on `PATH`; the buildlib CPython's `rtls` cannot load ML-DSA PKCS#8 keys). A scheme the leaf key cannot sign with sends `illegal_parameter` and a bad signature under a usable scheme sends `decrypt_error`, matching Hydrogen; TLS 1.2 also rejects a leaf its suite or offered groups exclude (merge `37707993`). The `cert-verify` corpus has no ML-DSA chain records (adding them means publishing goldens).
-- **Then:** (3.5 switch handling, 4.3 SIGTERM shutdown, network service restart); renderer bindings (`websocket`, `fetch`, `adblock`, `services`) wait on the engine archive.
-- **Parked branches.** Each needs the owner to lift the video and AVIF pause before it is retried:
-  - `origin/lane/avif` (`4fc62203`): AVIF with the retained AV1 decoder.
-  - `origin/lane/video-av1` (`a821775c`) and `origin/lane/video-vpx` (`8f5cff26`): Rust decoder attempts kept as reference only (decision 20).
-- **History.** The superseded Status narrative is in [the history](history.md#superseded-handoff-2026-12-13-pause).
-
-## Resume: owner reorientation (2026-11-28)
-
-Owner steering given 2026-11-28, applied as the first work after the kache detour. SQLite is accepted for its declared scope at `7889c68` (receipt `942f051`, `boxes/sqlite/acceptance.txt`; Turso fork `manganese/chromium-sqlite`, snapshot `vendor/turso` tree `f57be745`). Do not replay its retry history or open a generic SQLite-completeness campaign; reopen it only on a regression or a concrete need of a retained consumer.
-
-**R0 — scope amendment and roadmap reconciliation (one bounded slice). Done 2026-11-30 on `lane/r0`.** The requirements and the appliance contract are at manifest version 2 ([decision 17](#decisions)). The toolchain, `.cargo/config.toml`, `scripts/setup-dev` and `make check` are x86-64 only. The golden-box schema no longer requires an arm64 declaration and accepts the receipted specs' legacy `arm64_evidence` key without reading it. `scripts/accept` writes receipt version 2 with `target x86_64-unknown-linux-musl` and integration still pending on `make closure`. This file now has the new Status and the proof levels in Sequence, and its old narrative is in [the history](history.md). The direction as given:
-
-1. *Linux x86-64 only.* The campaign target is `x86_64-unknown-linux-musl`, qualified on native Linux x86-64 against the existing x86-64 appliance/kernel contract. Arm64 leaves the campaign: not an environment request, acceptance prerequisite or release blocker; reintroducing it needs a new owner decision. This authorizes the narrow amendment of the frozen `docs/requirements.md` and `docs/appliance-contract.md`: bump the requirements manifest to the next version after whatever is current, record the decision, regenerate `docs/FROZEN.sha256` through the documented mechanism. Make it consistent across requirements (target, build, qualification, definition of done), the appliance contract (Manganese applicability to the x86-64 appliance), this roadmap (goal, status, sequence, environment requests, acceptance, execution boundary), `docs/oracle.md`, `docs/development.md`, `rust-toolchain.toml`, first-party target configuration and setup/build commands, the golden-box schema and policy tests (the mandatory `arm64_evidence` declaration), and `scripts/accept` plus any report that turns missing arm64 evidence into a pending obligation. Use existing mechanisms; no target-matrix framework. New receipts state x86-64 applicability; removing arm64 must not mark integration or `make closure` passed. Preserve frozen archives, source-oracle inputs, captures, old receipts and vendored portable ARM code with their provenance; do not refreeze Chromium. The x86-64 persona is unchanged: reuse unchanged golden blobs with explicit provenance and regenerate evidence only when its inputs, behavior or applicability change.
-2. *Product goal unchanged.* One x86-64 Rust ELF with embedded immutable resources, musl as sole runtime library, the declared toolchain boundary and the musl-dynamic PIE contract (direct and via the musl loader); Cargo-only final builds from pinned vendored inputs; genuine headed and headless operation; retained Blink, layout, V8, inspector, GC/JIT, software graphics, media, CDP and extensions; isolated browser roles, sandboxing, site isolation and existing process/security boundaries; x86-64 persona exactness under the recorded CPU/dispatch conditions; Hydrogen-compatible profiles with bidirectional reopening; existing appliance interfaces and host-owned DNS/egress. Supervisor, compositor, host resolver, VMM and kernel stay environment; QUIC/H3 and conditional transports keep their exclusions. Implementation order and V8-last stay.
-3. *Reconcile once.* Exhausting the queued boxes is not exhausting the campaign. Reconcile remaining work against the full requirements and milestone tables. Replace **Status** with a short handoff: active target, current milestone and concrete exit, last integrated accepted revision, active lanes and owned areas, next commands and dependency-ready successors, genuine external blockers, links to evidence and decisions. Move completed review queues, resolved failure chronology, publication incidents and old integration narratives into one linked history document; keep this file the single executable plan and add no other tracker. In the existing tables distinguish evidence for a bounded model, a reusable implementation, proof through a consuming assembly, and completion of the parent capability; accepted boxes stay accepted for their scope, and a partial box never removes its parent requirement. Specifically: tls-handshake is ClientHello-profile evidence, not O01–O03; http2 is initial-profile evidence, not the H2 client/session; headless-fetch is a composition witness, not the M3 exit; the Local Storage profile handoff is not every profile-backed store. Command roles: `make box` is a development lane; `make accept` promotes through the aggregate checks and receipt; `make assembly` proves its named consumer boundary; `make closure` runs after the assembled product and archive. Performance readings do not gate this campaign; correctness failures, hangs, crashes and unusable workflows still do.
-
-**R1 — real x86-64 network-service consumer**, extending `crates/asm-headless-fetch/` toward a reusable API: request + cancellation → SOCKS5 → verified TLS for HTTPS → HTTP/1 or HTTP/2 by ALPN → real headers/body or typed failure → clean cancellation and shutdown, on controlled local fixtures and frozen workloads with `oracle/harness/https/` as reference. In order:
-- *A. SOCKS egress:* async fallible connector through Smolith's connector/dialer seams; hostnames resolved remotely by the relay; no direct fallback and no local DNS, including loopback; refusal, malformed replies, partial I/O, cancellation and cleanup exercised; HTTP/1 integrated through it with its qualified wire behavior preserved.
-- *B. TLS:* the Laputa Rustls, Graviola, webpki and Smolith TLS stack, consuming the cert-verify policy at the verifier boundary. Building this consumer and improving those forks is the intended work, not a new architecture decision (supersedes the O03 note under the former Next slice, now in [the history](history.md#superseded-handoff)). The browser handshake profile runs in the real Rustls path; current ClientHello evidence becomes tests of that engine. Prove verified HTTPS request and body, certificate and handshake failures, fragmentation, cancellation and shutdown; keep tracking the rest of O03.
-- *C. HTTP/2:* Smolith's H2 engine with the qualified profile applied; no second H2 stack. Results come from received frames and protocol state; cover bodies, multiple streams, flow control, cancellation, RST_STREAM, GOAWAY and cleanup against controlled peers, with tests showing that changed peer behavior changes the client outcome. No candidate may copy a fixture's expected result.
-- *D. Assembly:* the assembly harness drives the real API; keep the endpoint/lifecycle witness and its negative controls; implement only CDP the current components support; match declared wire, error, event and lifecycle behavior against the oracle. Exit: reusable H1/H2 over SOCKS/TLS with cancellation and cleanup; then record which M3 obligations remain.
-
-**R2 — consume the storage work.** Use the accepted SQLite and LevelDB for real retained stores, extending `crates/asm-profile-handoff/`. Pick the next concrete consumer from the requirements (for example cookies/profile state) and implement its schema, serialization, transactions and lifecycle, proving: Hydrogen writes, Rust reads and changes, Rust flushes and reopens, Hydrogen reopens and observes, recovery preserves committed state. IndexedDB comparator and consumer encoding stay explicit work. A new exact internal-representation comparison needs a named consumer that requires it.
-
-**Keep the campaign moving.** After R1 keep WebSocket client, cookies/cache, Fetch and security policy, storage/profile, downloads, WebCrypto, adblock, relay, diagnostics and service-boundary work visible with dependencies and acceptance. The in-process service witness may precede process-host integration; final network-process isolation still needs IPC, sandbox and platform proof. After each accepted slice pick the next dependency-ready retained requirement; park a blocked slice with its evidence and retry condition and continue; an exhausted local queue is never a reason to stop or jump to closure. One coordinator owns shared manifests, lockfiles, `goldens.lock`, `Makefile`, roadmap state and integration. Integrate accepted lanes promptly, rerun affected checks and witnesses, and push verified changes to `origin/main` (owner, 2026-12-02). Preserve unfinished worktrees. Generic fixes go to the owned project or fork, Chromium policy to thin Manganese adapters, consumed by pinned revision or vendor snapshot. Avoid broad formatting, mass dependency refreshes, toolchain upgrades, performance campaigns and requalification of unchanged components. Each milestone handoff reports usable behavior, integrated revision and evidence, limitations, next action, and external blockers with the work continuing meanwhile.
+**paused 2027-01-01** · Native browser completion. `main` passed `make check lint` at `f2c5adfd`. The last product integration was `b056eb31` with Vanadium `6ec15bed`. MNG-69 and MNG-141 closed. Of the original 123 functional children, 55 are closed.
+Resume only on request. On Threadripper run `todo check && todo ready && todo show MNG-50`. First obtain independent acceptance of the [installed popup and restart proof](#native-browser-qualification) on both runtimes. Then follow the [native sequence](#native-sequence), reserving ARM64 capacity alongside desktop work.
+Keep Hydrogen as the default. The [published opt-in build](#native-browser-qualification) still contains OpenSSL and ICU4C. No promotion or signed-in use.
+
+- MNG-132 · `lane/list-locale` and `lane/arm-lists` at `c6ff95b8` passed the list comparisons. Reconcile the new Vanadium pin and repeat the amd64 browser suite. The [ARM64 link](../oracle/harness/engine-page/README.md#arm64-browser-link) still lacks 261 ICU4C symbols in 15 files. Execute only on Sentry after linking.
+- Relative time · node-build `fix/relative-digits` at `2ee567d9` passed three new examples. Repeat [numbering, fallback and target checks](../oracle/harness/engine-closure/README.md#icu4x-comparisons-still-open) and obtain review before adoption.
+- MNG-70/72 · `lane/host-upgrade` at `6e66726c` predates the provider changes. Compare both hosts on the current stack. `lane/public-assets` at `f816938d` lost the page with scripts enabled. Isolate the failure within the existing budget.
+- MNG-127 · `lane/mng-127` at `9d9d3b74` is an unreviewed role inventory. Compare with current launches and run `roles.py --self-test` before review.
+- MNG-36 · `lane/mng-36` at `51b351f2` is a superseded standalone probe. Revisit only for a gap in the accepted isolated-world journey.
+- BCTL-248 · bctl `fix/virtiofs-links` at `31b4da289` passed the transfer checks. Four Linux g0 failures and incomplete macOS qualification remain. Repeat only the [authorized checks](#native-bctl-backend). The rest of bctl stays paused.
+- Collector lint · `fix/collector-lint` at `84656385` records a failure absent on main. Revisit only if the original count or include check fails.
+- MNG-64 · `lane/avif` at `4fc62203` awaits [MNG-64/avif](../work/decisions/mng-64-avif.json). `lane/video-av1` at `a821775c` and `lane/video-vpx` at `8f5cff26` remain references until the owner lifts the video hold.
+- Paused drop-in campaign · `lane/webgl2-s1` at `d6b642ac` disagrees on mutable locals and signed zero. Require owner resumption and agreement between the guard and renderer.
+- Outside this campaign · local `repomod/fix/eeff2c7423e9c52ff2e2f0b43132a4c3` at `46ccdf7c` is an unverified Buildlib workflow update. Leave publication to its maintainer after CI review.
 
 ## Charter
 
@@ -2119,7 +33,96 @@ Owner steering given 2026-11-28, applied as the first work after the kache detou
 
 ## Sequence
 
-Every item belongs to the Manganese campaign. Acceptance commands are run on the integrated tree, together with `make check lint`. Items marked *box* own `crates/<id>/` and `boxes/<id>/`. They develop in the `make box BOX=<id>` lanes and are promoted by `make accept BOX=<id>`, which runs the aggregate checks (seen, holdout, fuzz at the declared budget, improvements and the anchor) and writes the receipt. Items marked *asm* own `crates/asm-<id>/`; `make assembly A=<id>` proves their named consumer boundary. `make box` and `make assembly` come from `m1-workspace`. `make closure` runs only after the assembled product and archive exist (`m8-closure`). Every other `make` target an acceptance command names is created by the item that owns it.
+### Native sequence
+
+The [native engine](#campaign-native-engine) uses the [typed tickets](../work/tickets/)
+for scope, prerequisites, blocking decisions and acceptance. From the primary
+checkout use `todo check`, `todo ready` and `todo show ID`. Keep MNG-8 through
+MNG-14 as integration gates. Claim a ready child through the fleet authority,
+checking its write scope against live claims. A ready packet grants no claim.
+The coordinator integrates independently reviewed work and verifies each
+parent against its original criteria. Preserve the admitted case IDs in
+every profile. Missing, wrong, unsupported, timed out, crashed and unexecuted
+cases stay open. Diagnose two attempts without progress before a third.
+Park a third failure with its reproducer and retry condition.
+
+Work on the following milestones in parallel when their write scopes are
+disjoint. Give P0 precedence, then prioritize interruptions to desktop
+workflows, with numeric ticket ID breaking ties. Reserve ARM64 build capacity
+alongside desktop work.
+
+1. **Practical beta.** Qualify an opt-in Crabc build on one Laputa amd64
+   image, under Tinyland with an isolated, disposable profile. Use recorded
+   or signed-out fixtures. Exercise the installed suite without a debugger,
+   denial and revocation, [Hacker News](../oracle/harness/engine-page/README.md#browsing-a-signed-out-hacker-news-thread)
+   (MNG-75), a [repository file and Back](../oracle/harness/engine-page/README.md#browsing-a-signed-out-github-repository)
+   (MNG-72), committed profile state after interruption (MNG-70), restart
+   and rollback. Record the build, failed action and reproducer in the
+   owning ticket. Before live sites, independently review confinement,
+   origins, permissions, profile isolation, networking and recovery on
+   that image. Require negative controls and resolve relevant failures.
+   Signed-in use stays with the owner at O1.
+2. **Fleet convergence.** Preserve [MNG-9](../work/tickets/MNG-9.json),
+   including the forced detachment and recovery controls. The upstream
+   SDK's remaining assertion expects root detachment after promotion.
+   Manganese retained the root and completed all twelve renders.
+   Qualify [Reactor](#native-bctl-backend), installation and rollback
+   separately. Verify the same ARM64 executable on 4 KiB and 16 KiB
+   kernels, including allocator and GC behavior.
+3. **Engine maturity.** Keep the complete web ledger, native dependency
+   inventory and upstream refreshes. Unrelated conformance gaps do not
+   block a bounded beta trial. Honor the full functional prerequisites
+   for MNG-15, the independent MNG-16 security review and the R1, O1 and
+   R2 release gates. No performance campaign before functional parity.
+
+Keep the [native requirements](native-requirements.md) and parent checks
+intact when adding narrower follow-ups such as MNG-140 and MNG-141.
+
+| Gate | Child tickets | Integration evidence |
+|---|---|---|
+| MNG-8 | MNG-17–28 | Paired Reactor appliances |
+| MNG-9 | MNG-29–38 | Rust SDK, Grab and browser protocol |
+| MNG-10 | MNG-39–56 | Unmodified installed extensions |
+| MNG-11 | MNG-57–78 | Tinyland image and signed-out sites |
+| MNG-12 | MNG-79–120 | Thirty web areas, retained runtimes and complete ledger |
+| MNG-13 | MNG-121–129 | Provenance and reproducible amd64 closure |
+| MNG-14 | MNG-130–139 | ARM64 closure, both page sizes and Reactor comparison |
+
+#### Native acceptance gates
+
+| Step | Result | Needs |
+|---|---|---|
+| H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | Done 2026-12-25 |
+| H2 | Architecture contract for the whole engine, reviewed by a second strong agent | Accepted 2026-12-26 |
+| S1 | [Version 4 draft](native-requirements.md), sign-in evidence, client trace on Hydrogen and revised requirement map | Done 2026-12-26. Owner review at O1 |
+| H3 | The engine's core runs scripts and test262's helper files, within the build limits | Core gate met 2026-12-26. Class and async helpers and independent heap review are outstanding on the separate control |
+| E1 | [Choose the engine](#engine-selection) from compiled comparisons and the cost to ship | C selected 2026-12-27 |
+| C1 | [Static interpreter and page](#bringing-the-engine-into-the-browser) with a measured plan to meet the shipping contract | Static link, scoped reviews and first update trial 2026-12-27. Native replacements and shipping review open |
+| H4 | A pilot of four worker lanes on 12 builtin units for the independent runtime | Parked. Requires returning to the control and its independent heap review |
+| H5, H6 | All admitted test262 cases and mjsunit, then Intl and Wasm | C1 and independent review of the candidate collector and host interface, or H4 if returning to the control |
+| W1 | Pinned WPT comparison, feature contracts and the full canary. The page shell returns DOM, layout and pixels. Keep the area ownership table and the regression list with the engine | S1's draft. First protected pairs 2026-12-26. Script control and area coverage open |
+| D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1. First page done 2026-12-26 |
+| P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page. Static page process runs 2026-12-26 |
+| P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 |
+| P3 | Test the [native desktop matrix](native-requirements.md#native-desktop) through Tinyland, including the browser interface, input, sound, video, downloads and profiles. Replay applicable application and extension journeys headlessly on each corresponding executable | P1 |
+| A1 | [Native bctl backend](#native-bctl-backend). Prove opt-in launch, enforcement, rollback and consumer compatibility in Reactor on amd64 and arm64 | Parallel with P1–P3. Gate appliance promotion separately |
+| P4 | Speed and memory on signed-out and recorded journeys, against Hydrogen and Ladybird. A recommendation on whether a compiler is needed, with the measurements | P2, P3 |
+| R1 | Every completion suite passes on one frozen build in its [shipping form](#shipping-form), except what needs O1. An independent security review of the sandbox, the protocol and the shipping collector | P4 |
+| B1 | [Passkeys](#passkeys): Bluetooth, the phone protocol and USB keys, tested without devices as far as possible | R1 |
+| **O1** | **With the owner:** sign-in journeys, a phone and a USB key, the desktop by eye and ear, requirements version 4, and the compiler question | B1 |
+| R2 | Laputa ships it: its browser proof, kernel options and packages change, and Hydrogen stays installable. The owner approves the release | O1 |
+
+W1, the page protocol and P1 consumer checks continue during C1. Keep the accepted H2 boundaries and regression ledgers in the control.
+
+H3 to H6 are described in the engine's roadmap, the build loop and the pilot's pass mark too. The tickets above divide the later steps into claimable units.
+
+P4 provides evidence for the [execution and sandbox decision](#execution-and-the-page-sandbox). Only the owner can approve executable memory in page processes at O1.
+
+**Stop and ask the owner** only if something needs new authority, or if H3 cannot reach the engine roadmap's build limits after one change of layout, or if the pilot fails twice.
+
+### Drop-in appliance sequence
+
+These milestone tables govern the paused x86-64 drop-in campaign. Acceptance commands are run on the integrated tree, together with `make check lint`. Items marked *box* own `crates/<id>/` and `boxes/<id>/`. They develop in the `make box BOX=<id>` lanes and are promoted by `make accept BOX=<id>`, which runs the aggregate checks (seen, holdout, fuzz at the declared budget, improvements and the anchor) and writes the receipt. Items marked *asm* own `crates/asm-<id>/`; `make assembly A=<id>` proves their named consumer boundary. `make box` and `make assembly` come from `m1-workspace`. `make closure` runs only after the assembled product and archive exist (`m8-closure`). Every other `make` target an acceptance command names is created by the item that owns it.
 
 **Proof levels.** The *Proven* column of the M2 and M3 tables names the highest level an item has reached. It implies nothing above that level:
 
@@ -2257,7 +260,7 @@ and any skipped or unavailable proof.
 |---|---|
 | Candidate service and profile integration | `make check lint`, `RUST_TEST_THREADS=1 make assembly A=headless-fetch`, and `make assembly A=profile-handoff`. The assembly runs ordinary Rust tests, including candidate-only paths when no oracle is supplied. |
 | Frozen document wire, cookies, bodies, and shutdown | `make https-document-service`, `make https-document-service-idle`, `make https-document-service-cookies`, and `make https-document-service-bodies`. The harness uses the pinned `hydrogen-r2-amd64` archive and the existing HTTPS probe image with Docker. |
-| Resource redirects | Run `python3 -B oracle/harness/devtools-endpoint/document_resource_redirect.py "$FROZEN_CHROME" .work/tmp` with the verified Hydrogen executable. Run the candidate held-body and H2 concurrency cases in `make assembly A=headless-fetch`. [Resource redirect evidence](oracle.md#resource-redirects) |
+| Resource redirects | Run `python3 -B oracle/harness/devtools-endpoint/document_resource_redirect.py "$FROZEN_CHROME" "$SCRATCH"` with the verified Hydrogen executable and SCRATCH set to the repository scratch directory. Run the candidate held-body and H2 concurrency cases in `make assembly A=headless-fetch`. [Resource redirect evidence](oracle.md#resource-redirects) |
 | Cache restart with the native browser | With `MANGANESE_FROZEN_BROWSER="$FROZEN_CHROME"`, run `cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session disk_cache_`. Also run the `disk_cache_reopens_in_both_frozen_and_candidate_browsers` filter with `-- --ignored`. The TLS restart commands take the verified extracted browser root and the built `document_service` example. [Cache inputs and commands](oracle.md#service-assembly-witness-headless-fetch) |
 | Download shutdown, Resume, and native handoff | The assembly runs `downloads_reopen_after_sigkill_and_cancel_on_browser_close` and the file-publication recovery test. Run the ignored `both_transports_resume_a_frozen_hydrogen_download_in_its_profile` test with `MANGANESE_NATIVE_DOWNLOAD_CAPTURE`. Run `both_transports_resume_a_verified_https_download` twice with `MANGANESE_TLS_DOWNLOAD_CAPTURE`, using the trusted H1 and H2 captures. Use the documented appliance witness to create those captures and reopen a candidate profile in Hydrogen. [Download inputs and commands](oracle.md#document-downloads) |
 
@@ -2431,9 +434,13 @@ Decision 18 retires the Blink and V8 rewrite work, including bridge deletion. M8
 
 **Scope accepted 2026-12-25.** The owner settled the decisions below and accepted H2 on 2026-12-26. Engine code and builds on Threadripper are authorized from then on. The frozen requirements, the appliance contract and decisions 1 to 23 still describe the paused appliance campaign. They do not bind this one, and requirements version 4 will say so.
 
-### Resume
+### Build hosts and checks
 
-Everything needed is on Threadripper. The owner's Mac is for reading and small edits only.
+Coordinate, compile and run amd64 checks on Threadripper. The owner approved
+[ARM64 execution](development.md#arm64-execution) only in Linux guests on
+Sentry macOS. If Sentry is unavailable, stop that run. Require a digest
+from the guest after execution. An SSH success code alone missed a failed
+pixel control. Keep at least 32 GiB of available disk at build admission.
 
 | What | Where on `josh@threadripper` |
 |---|---|
@@ -2445,9 +452,81 @@ Everything needed is on Threadripper. The owner's Mac is for reading and small e
 1. Read this section, then the engine's `docs/roadmap.md` and `docs/architecture.md`.
 2. Check the host with `uptime` and `cpu-slot status`. Other projects share it. Put every build in `agent-admit --memory-max SIZE -- cpu-slot run --cpus N -- ...`; all agents share 24 processors and 32 GB.
 3. Run `make check` in both repositories.
-4. Continue with the first unfinished step of [Sequence](#sequence-1). Update its row and **Status** in the same change that finishes it.
+4. After an explicit resume, use the [native sequence](#native-sequence). Update the ticket and **Status** when a gate closes.
 
-Leave alone what belongs to the paused appliance campaign: the worktrees `webgl2-s1` and `webgl2-review`, the `lane/*` branches, the stash, and the private engine archive named in Status.
+### Native browser qualification
+
+The [published amd64 Crabc executable](https://oci-blobs.17166969.xyz/sha256/6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba)
+came from `4efaac4206ac`. The two builds and anonymous readback matched
+`6dca7b7386fd1b0ccb1e1c09d0f4b34a07bf635645ead6cdf6ca92cf9de403ba`.
+Laputa `integrate/manganese-crabc` at `8ae3551c` and bctl
+`integrate/manganese-native` at `534ebe807` installed those bytes by
+explicit selection. Hydrogen remains the production default and oracle.
+Repeat desktop checks on the installed image. The published executable
+missed the recorded Hacker News interaction and predates the installed
+extension fixes.
+
+**Development control.** Rebuild [both runtimes](../oracle/harness/engine-page/README.md#full-browser-on-crabc)
+from `831e3ea9` with [Vanadium `6ec15bed`](https://github.com/laputa-systems/vanadium/commit/6ec15bed36e558bbfccf12cb57ebed10ed4bd251).
+The Crabc executable hashes to
+`b5b3eeb6068d697149b68aa828574e9493ef440540956d0a435271c07d3fb1ec`
+and musl to
+`88a2b063c9ffe495c3db2ebfde866ec6b7c1e0bbdc22589f4745be0cf2766aba`.
+Both passed 106 browser journeys, 178 protected documents in each
+profile and all 93,004 [admitted Test262 cases and modes](../oracle/harness/engine-js/README.md#compare-every-admitted-test262-id).
+Use Vanadium `native/climb-passes` at `f93d5d1b` for the case reporter
+and `native/map-properties` at `6ec15bed` for the browser.
+Use the integrated `journey.py --case extension-scripting` to check
+enumerable own string properties of Map results and refusal of cycles
+and getters in both linked worlds. The independent interpreter has its
+own getter behavior.
+
+For MNG-50 extract the 30 files at extensions `a5b5f69e` with
+`current_suite.py`. Run [right_click.py](../oracle/harness/engine-page/README.md#the-installed-suite)
+with `--current` on each browser, then repeat with `--tinyland`. Check
+denial, the identical script after activation, menu cancellation,
+selection, fresh worker globals, disabling and same-profile restart.
+The standalone check also covers Escape, the restored tab and a same-origin
+sibling. Both runtimes passed. This exercises a DOM event on a fixture,
+without a physical secondary button or a live account. On Threadripper
+verify `sha256sum -cs SHA256` in each of `map-browser-831e3ea9`,
+`map-refusal-d5e8cb09`, `right-click-1ce167d4` and `menu-86440c3d`
+under `~/.local/share/manganese`. The first directory includes the
+browser pair and verified link inputs. The last contains the four
+integrated runs at `86440c3d`.
+
+**Dependency limits.** The published binary still defines
+`EVP_DigestInit_ex`, `EVP_PKEY_new` and `OSSL_PROVIDER_load`. Check with
+`llvm-nm -j --defined-only`. The [development static links](../oracle/harness/engine-closure/README.md#embedded-browser-without-openssl)
+exclude OpenSSL, but 18 of 922 amd64 C++ objects still reference ICU4C.
+Block promotion until both forbidden libraries are absent. Inspect link
+inputs on both architectures, including unstripped symbols. Repeat
+WebCrypto and certificate checks and review the 448-bit dependencies,
+Argon2, RSA input limits and licensing. Apply the [fleet OpenSSL restriction](https://github.com/laputa-systems/stuff/blob/main/work/tickets/STUF-148.json).
+Preserve Ladybird interfaces and compare the existing node-build ICU4X
+producer at `e4ffde30` against both compiled donor controls. A matching
+interface test alone cannot qualify a browser.
+
+The [list experiment](https://github.com/laputa-systems/manganese/commit/c6ff95b801a2d149e708006a340fab065c6f0f81)
+matched 164,430 cases over 1,015 locale tags under three defaults at
+both Ladybird pins. Verify `SHA256` under `lists-c6ff95b8`. Use the
+`oracle/harness/engine-closure/likely-subtags.sh` comparison and repeat the 3,456 browser cases against
+the preceding executables after a static rebuild. The [cross-link](../oracle/harness/engine-page/README.md#arm64-browser-link)
+used Vanadium `10a19c53`. The new field labels removed one unresolved name
+relative to `e984a880`. Moving list locale selection to the shared parser
+removed one referring source file. Neither change provides an ARM64
+browser. Check every role and the ISA before reporting MNG-132 complete.
+The [geometry proof](../oracle/harness/engine-page/README.md#arm64-page-geometry)
+used Crabc `9e3b3d6c` for that probe only. The older runtime reported
+4 KiB on Aurora's 16 KiB kernel.
+
+**Recovery.** The 40 archived worktrees are in
+`~/.local/share/manganese/reclaim-2026-12-29/` on Threadripper. There,
+run `sha256sum -c SHA256SUMS` and `git --git-dir=recovery.git fsck --full`.
+Compare `refs/bases/NAME` with `refs/trees/NAME` before selecting a patch.
+Keep the archived 512 GiB Wasm cage change out of the 16 GiB configuration.
+The redundant replay edits from 13 more checkouts were copied and
+verified under `~/.local/share/manganese/winddown-b056eb31` before retirement.
 
 ### Goal
 
@@ -2484,9 +563,20 @@ The owner set the initial scope on 2026-12-25, authorized headless work through 
 | NE7 | The native browser drops retained Blink and V8. This replaces decision 18 for this campaign | No V8 C++ API and no prototype of it. The Blink witness stays in Git and does not ship here. Standards govern DOM, CSS and layout, including imported implementations. Decision 20, which keeps Chromium's video decoders, is unchanged |
 | NE8 | The product is one static executable (2026-12-26). See [Shipping form](#shipping-form) | Replaces requirement T05, a musl-dynamic PIE, for this campaign |
 | NE9 | Compare Ladybird reuse before scaling JavaScript work (2026-12-27) | Try an integrated engine behind the existing host first. Preserve shipping requirements and the control during E1 |
-| NE10 | Extend the [native Linux desktop](native-requirements.md#native-desktop) to ARM64 (2026-12-29) | Qualify the same desktop contracts on x86-64 and ARM64. Keep the Threadripper host restriction and use ARM64 guests there. Decision 17 still governs the paused drop-in campaign. No ARM64 Chromium or source-oracle build. |
+| NE10 | Extend the [native Linux desktop](native-requirements.md#native-desktop) to ARM64 (2026-12-29) | Qualify the same desktop contracts on x86-64 and ARM64. Cross-build on Threadripper. By owner direction, run ARM64 only in the Linux guests on Sentry macOS. Decision 17 still governs the paused drop-in campaign. No ARM64 Chromium or source-oracle build. |
 
 ### Native bctl backend
+
+The owner authorized [MNG-24/reactor-links](../work/decisions/mng-24-reactor-links.json)
+only for BCTL-248 and its required checks. The rest of
+[bctl stays paused](https://github.com/joshuarli/bctl/blob/ff7f38037/work/tickets/campaign-bctl.json).
+The [transfer comparison](https://github.com/joshuarli/bctl/blob/31b4da2894f85041bf50eee25b869dbf207cc17f/docs/kernel/chromium-contract.md#verifying-virtio-fs-link-counts)
+uses the unchanged one-link check. The original kernel rejected the
+granted regular file. Three paired runs with `daa75940c` passed, including
+alias and symlink rejection and grant expiry. Rebuild the system volume
+with the matching kernel. Keep the four identical Linux g0 failures,
+22 noncomparable macOS checks and missing upstream and debug runs visible.
+MNG-24 is closed. BCTL-248 and promotion remain open.
 
 Use one Manganese build per architecture for the desktop and bctl.
 Give the appliance stricter authority at startup. Keep the frozen
@@ -2800,6 +890,39 @@ journeys separately. In this snapshot 173804 requirements use one script
 harness. Range and Selection account for 78445 of them. These counts
 describe assertions, not the number of independent capabilities.
 
+### Upstream integration evidence
+
+Keep the embedded browser as the deployment control while comparing
+the direct Ladybird host with its CDP adapter. Prefer upstream storage,
+resource loading, event and worker lifecycles behind narrow browser
+interfaces. Preserve origin, sandbox, memory, transport and permission
+checks. Measure the code that can be removed, the remaining dependency
+and deployment cost, and the work needed to repeat an upgrade before
+expanding downstream engine replacements. Follow upstream Rust migrations
+where possible. The final [shipping requirements](#shipping-form) remain.
+
+- [Compiled refresh](https://github.com/laputa-systems/manganese/blob/6e66726c90a442436a1171c8e0b3687745b7689e/oracle/harness/engine-page/README.md#building-the-newer-ladybird-revision).
+  On Ladybird `495196aa` with Vanadium `native/refresh-495196aa` at
+  `a4b8609f`, upstream replaced one overlay. Five conflicts needed edits.
+  Compilation exposed additional work in proxy exports, resources,
+  input tracing and VM cleanup. Both builds passed 103 journeys,
+  178 protected documents per profile and Tinyland Hacker News.
+  Neither loaded GitHub scripts or stylesheets. Compare with the
+  [direct host](../oracle/harness/engine-host/README.md) under the same
+  provider, desktop and confinement requirements.
+- [Recorded GitHub assets](https://github.com/laputa-systems/manganese/blob/f816938d3a1a2f72ce603d50f044c05e385a58df/oracle/harness/engine-page/README.md#recorded-cross-origin-assets).
+  With Vanadium `native/parser-public-assets` at `b80e37ac`, 63 scripts and
+  21 stylesheets finished. Neither runtime reached the README click.
+  Styles alone changed the frame. With scripts alone Crabc exhausted the
+  64 MiB renderer and musl lost the page. Keep the original limits.
+  Check `SHA256` under `~/.local/share/manganese/public-assets-f816938d`.
+- [Desktop storage](../oracle/harness/engine-page/README.md#desktop-crash-recovery).
+  Both native runtimes failed the first IndexedDB write and lacked Cache
+  Storage. Hydrogen passed. The [standalone Ladybird controls](../oracle/harness/engine-page/README.md#ladybird-storage-controls)
+  passed on both revisions. They exercise a separate database. Verify the
+  browser connection and authority boundary, then repeat interruption,
+  committed-only recovery and origin isolation on the same profile.
+
 ### Comparison with Ladybird
 
 Compare with [Ladybird](https://github.com/LadybirdBrowser/ladybird) and Chrome. Where the candidate uses Ladybird code, count Ladybird as a shared reference. The standard decides normative behavior. Use Hydrogen for the retained consumers and where the standard leaves room. Resolve a disagreement against the relevant algorithm and the client's actual need. Never decide by majority.
@@ -3003,45 +1126,40 @@ the link. Require a final inventory with license notices, no JIT
 code and only the allowed native exceptions. The shipping gate,
 compiler checks and independent reviews stay open.
 
-### Sequence
-
-Everything up to O1 runs headless on Threadripper and does not wait for the owner. Finish a step, report it in Status, and go on.
-
-| Step | Result | Needs |
-|---|---|---|
-| H1 | Engine repository with pinned V8 and test262 sources, unit tables, and a harness that passes its controls | Done 2026-12-25 |
-| H2 | Architecture contract for the whole engine, reviewed by a second strong agent | Accepted 2026-12-26 |
-| S1 | [Version 4 draft](native-requirements.md), sign-in evidence, client trace on Hydrogen and revised requirement map | Done 2026-12-26. Owner review at O1 |
-| H3 | The engine's core runs scripts and test262's helper files, within the build limits | Core gate met 2026-12-26. See Status for helper limits |
-| E1 | [Choose the engine](#engine-selection) from compiled comparisons and the cost to ship | C selected 2026-12-27 |
-| C1 | [Static interpreter and page](#bringing-the-engine-into-the-browser) with a measured plan to meet the shipping contract | Static link, scoped reviews and first update trial 2026-12-27. Native replacements and shipping review open |
-| H4 | A pilot of four worker lanes on 12 builtin units for the independent runtime | Parked. Requires returning to the control and its independent heap review |
-| H5, H6 | All admitted test262 cases and mjsunit, then Intl and Wasm | C1 and independent review of the candidate collector and host interface, or H4 if returning to the control |
-| W1 | Pinned WPT comparison, feature contracts and the full canary. The page shell returns DOM, layout and pixels. Keep the area ownership table and the regression list with the engine | S1's draft. First protected pairs 2026-12-26. Script control and area coverage open |
-| D1 | HTML, DOM, CSS, layout and painting. Experts build a thin page first: parse, style, lay out and paint one static document. Then units per area, as in H5 | H3, W1. First page done 2026-12-26 |
-| P1 | Headless browser: page protocol, sandbox, navigation, network, storage, workers and CDP. Shadowdriver's suite passes | D1's first page. Static page process runs 2026-12-26 |
-| P2 | Extensions: loading, worlds, the listed APIs. The suite's installed-browser tests pass | P1 |
-| P3 | Test the [native desktop matrix](native-requirements.md#native-desktop) through Tinyland, including the browser interface, input, sound, video, downloads and profiles. Replay applicable application and extension journeys headlessly on each corresponding executable | P1 |
-| A1 | [Native bctl backend](#native-bctl-backend). Prove opt-in launch, enforcement, rollback and consumer compatibility in Reactor on amd64 and arm64 | Parallel with P1–P3. Gate appliance promotion separately |
-| P4 | Speed and memory on signed-out and recorded journeys, against Hydrogen and Ladybird. A recommendation on whether a compiler is needed, with the measurements | P2, P3 |
-| R1 | Every completion suite passes on one frozen build in its [shipping form](#shipping-form), except what needs O1. An independent security review of the sandbox, the protocol and the shipping collector | P4 |
-| B1 | [Passkeys](#passkeys): Bluetooth, the phone protocol and USB keys, tested without devices as far as possible | R1 |
-| **O1** | **With the owner:** sign-in journeys, a phone and a USB key, the desktop by eye and ear, requirements version 4, and the compiler question | B1 |
-| R2 | Laputa ships it: its browser proof, kernel options and packages change, and Hydrogen stays installable. The owner approves the release | O1 |
-
-W1, the page protocol and P1 consumer checks continue during C1. Keep the accepted H2 boundaries and regression ledgers in the control.
-
-H3 to H6 are described in the engine's roadmap, the build loop and the pilot's pass mark too. The later steps are a first division, made on 2026-12-26. Split them into units when their turn comes.
-
-P4 provides evidence for the [execution and sandbox decision](#execution-and-the-page-sandbox). Only the owner can approve executable memory in page processes at O1.
-
-**Stop and ask the owner** only if something needs new authority, or if H3 cannot reach the engine roadmap's build limits after one change of layout, or if the pilot fails twice.
-
 ## Campaign: Manganese
+
+<a id="resume-owner-reorientation-2026-11-28"></a>
 
 ### Goal
 
-Build the browser that [the requirements](requirements.md) define, prove it against the frozen oracle box by box as [the oracle](oracle.md) describes, and deliver an `x86_64-unknown-linux-musl` archive that satisfies [the appliance contract](appliance-contract.md) for the x86-64 appliance (decision 17). State: **active**, in M3.
+Build the browser that [the requirements](requirements.md) define, prove it against the frozen oracle box by box as [the oracle](oracle.md) describes, and deliver an `x86_64-unknown-linux-musl` archive that satisfies [the appliance contract](appliance-contract.md) for the x86-64 appliance (decision 17).
+
+This drop-in campaign has been paused by the owner since 2026-12-22.
+Its x86-64 scope, proof levels and frozen artifacts stay separate from
+the native browser. Preserve the stash, private Blink archive and inputs,
+and local WebGL2 goldens. The [draw receipt](../boxes/webgl2/acceptance.txt)
+covers 462 seen and 462 holdout cases. Assembly and publication are open.
+General shader translation is a separate experiment.
+
+- The frozen ABI census combines roles. Role-specific GPU, broker and
+  utility qualification needs owner authorization for new frozen traces,
+  confinement and shutdown evidence. The [Cargo renderer input](oracle.md#cargo-renderer-inputs)
+  needs a pinned x86-64 musl bundle without GLib, including the ordered
+  link response, bitcode, native objects, allocator shim, static Expat,
+  renderer bridge and provenance. Publication needs owner approval and
+  registry access. Preserve the inputs until independent verification.
+- Retain the accepted [SQLite scope](../boxes/sqlite/acceptance.txt) at
+  `7889c68` and receipt `942f051`. Reopen only for a concrete consumer
+  or regression. For each profile store exercise Hydrogen write, Rust
+  read, change, flush and reopen, Hydrogen readback and committed-state
+  recovery. Keep IndexedDB encoding and comparator checks explicit.
+- Use the real Smolith SOCKS5, Rustls, Graviola, webpki and HTTP/2 path
+  through `crates/asm-headless-fetch`. Preserve relay DNS, no fallback,
+  certificate policy, ALPN, partial I/O, cancellation, stream resets,
+  flow control, GOAWAY and cleanup. Compare received responses and
+  lifecycle events against controlled peers and frozen workloads.
+  Keep the negative controls. Do not pin the diagnostics box with
+  `taskset`, which lost the startup trace in 18 of 24 runs.
 
 ### Decisions
 
@@ -3155,7 +1273,7 @@ N3 (arm64 parity) is withdrawn by decision 17, so it has no row.
 **Authorized.**
 
 - Edit and commit changes in this repository. Push verified integrated changes to `origin/main` after `make check lint` and the applicable focused qualification. The coordinator handles campaign publication.
-- Create worktrees under `.work/wt/` and scratch under `.work/tmp/`.
+- Create worktrees under `.work/wt/` and use the [repository scratch directory](../AGENTS.md) for temporary files.
 - Fetch pinned inputs by digest or revision: the oracle's source inputs from `oracle/build` locks, crates through `Cargo.lock`, the pinned clients (contract 7.5), the owned projects, and frozen artifacts.
 - Run Docker builds and privileged containers on the campaign host.
 - Run `scripts/artifact publish` to the `manganese/*` OCI repositories when credentials exist.
