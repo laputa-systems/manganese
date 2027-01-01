@@ -183,7 +183,10 @@ This is the single plan for this repository: all current and future work, and th
   945 page objects passed target checks and 278 symbols remained,
   all from ICU4C. At `4544237f` the count fell to 272 across the
   same 16 files. The new variant lookup serves quotation fallback
-  and legacy variant checks. No binary reached Sentry. MNG-132
+  and legacy variant checks. At `d38c365f` all 945 page objects
+  and 597 node-build objects passed architecture checks. The link
+  still lacked 264 ICU4C symbols across 16 files, eight fewer than
+  at `4544237f`. No binary reached Sentry. MNG-132
   remains open for the link, ISA inspection and role startup.
 
   **Engine maturity.** Keep the full web ledger, native dependency
