@@ -2779,6 +2779,44 @@ At O1 the owner repeats the tree, file and Back interaction while
 signed in, checking the code text, restored location and account state.
 No account or session material belongs in the recording.
 
+#### Recorded cross-origin assets
+
+The experimental [Vanadium adapter](https://github.com/laputa-systems/vanadium/commit/b80e37ac8d7211e7deb0d4706f967f58b765eaf9)
+lets LibWeb request anonymous CORS styles and classic scripts during
+parsing. The [browser adapter](recorded-assets.patch) accepts a canonical
+HTTPS GET only through an intercepted, fulfilled request. No network
+continuation, redirects, cache, credentials or cookies participate.
+It requires a single wildcard origin allowance, status 200 and the
+existing MIME, size and response policy checks. Other cross-origin
+resources keep their previous rules. This diagnostic covers only
+recordings. Live-site CORS remains outside its scope.
+
+Use the static replay above with the Vanadium revision in this branch.
+First run the `interception` case in [journey.py](journey.py).
+Check for both `Menu:loaded` and the stylesheet's computed color.
+Missing, duplicate or scoped allowances, unsupported policy, a wrong
+MIME type, redirect, cookie and continuation must fail. Non-CORS,
+credentialed and nonstandard-port scripts must never reach Fetch.
+The pre-change browser requested none of the ten recorded assets.
+Crabc `dc7688be199a` and musl `bf2ff89bf5b9` both passed this case,
+all 103 journeys, both profiles of the 178 protected contracts and
+the signed-out Hacker News interaction.
+
+Repeat the unmodified GitHub command above. Count `Fetch.requestPaused`
+by resource type and `Network.loadingFinished` and `Network.loadingFailed`
+by request ID on the initial page. Each build finished the document,
+63 scripts and 21 stylesheets and refused ten image requests. Neither
+reached the README click. Crabc exhausted a renderer's 64 MiB limit.
+Musl timed out waiting for the page's requests.
+
+For attribution only, after verifying all 144 bodies, repeat twice.
+Replace each `text/javascript` body with `/* control */` in memory on
+the first run, then replace only `text/css` bodies on the second.
+The styles alone produced a changed Tinyland frame on both builds.
+Scripts alone still exhausted a Crabc renderer and musl lost the page.
+Keep the original frames, input, deadlines and memory limits for
+qualification. This experiment does not pass the GitHub gate.
+
 ### Browsing a signed-out Hacker News thread
 
 [Replay](hacker_news.py) the six recorded response bodies from

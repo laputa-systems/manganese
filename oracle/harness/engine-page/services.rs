@@ -124,6 +124,8 @@ unsafe extern "C" {
     unsafe fn lb_install_services(send: Option<Send>) -> bool;
     unsafe fn lb_install_resources(fetch: Fetch) -> bool;
     #[cfg(feature = "embedded")]
+    unsafe fn lb_install_recorded_assets(fetch: Fetch) -> bool;
+    #[cfg(feature = "embedded")]
     unsafe fn lb_install_canvas_codecs(
         blank: extern "C" fn(usize) -> i32,
         jpeg: CanvasEncoder,
@@ -191,6 +193,11 @@ pub(super) fn install() -> io::Result<()> {
     }
     #[cfg(feature = "embedded")]
     {
+        // SAFETY: The loader borrows fetch for the process lifetime. The browser
+        // verifies recorded responses before delivering bytes for these destinations.
+        if !unsafe { lb_install_recorded_assets(fetch) } {
+            return Err(io::Error::other("recorded asset installation failed"));
+        }
         // SAFETY: The decoder outlives LibWeb and consumes each input synchronously.
         if !unsafe { lb_install_image_decoder(image::decode) } {
             return Err(io::Error::other("image decoder installation failed"));
@@ -217,6 +224,10 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
         3 => Destination::ChildDocument,
         #[cfg(feature = "embedded")]
         4 => Destination::Font,
+        #[cfg(feature = "embedded")]
+        5 => Destination::Style,
+        #[cfg(feature = "embedded")]
+        6 => Destination::ClassicScript,
         _ => return None,
     };
     CURRENT.with(|slot| {
@@ -230,7 +241,13 @@ unsafe extern "C" fn fetch(kind: u32, path: *const u8, len: usize, context: *mut
         if reply.validate_fetch_reply(&request).is_err() { return None; }
         let ToPage::Fetched { path, .. } = reply else { return None; };
         #[cfg(feature = "embedded")]
+        let address;
+        #[cfg(feature = "embedded")]
         let reference = match destination {
+            Destination::Style | Destination::ClassicScript if matches!(kind, 5 | 6) => {
+                address = url_parser::Url::parse(reference).ok()?;
+                address.path()
+            }
             // Fetched carries a path only. The request serial identifies the complete reference.
             Destination::ChildDocument | Destination::Style | Destination::ClassicScript | Destination::Font =>
                 reference.split_once('?').map_or(reference, |(path, _)| path),

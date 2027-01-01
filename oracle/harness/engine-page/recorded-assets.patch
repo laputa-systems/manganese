@@ -1,0 +1,144 @@
+--- a/crates/manganese/src/network.rs
++++ b/crates/manganese/src/network.rs
+@@ -25,6 +25,7 @@
+ use crate::interrupt;
+
+ pub use agent::AgentHeaders;
++use navigation::Intercept;
+ pub use navigation::{Loading, Navigation};
+ pub use session::{Document, Session};
+ pub use transport::run;
+@@ -219,14 +220,14 @@
+             && source.is_some_and(|base| url.origin() != base.origin()) =>
+         {
+             checkpoint(deadline, closed)?;
+-            navigation.intercept(url, None, cache_load, document).await?;
++            navigation.intercept(url, Intercept::RefusedImage, cache_load, document).await?;
+             return Err(error);
+         }
+         Err(error) => return Err(error),
+     };
+     let referer = navigation.referer(document, url);
+     checkpoint(deadline, closed)?;
+-    if let Some(response) = navigation.intercept(url, Some(&parsed), cache_load, document).await? {
++    if let Some(response) = navigation.intercept(url, Intercept::Request(&parsed), cache_load, document).await? {
+         return Ok((response, Source::Interception));
+     }
+     checkpoint(deadline, closed)?;
+@@ -391,17 +392,18 @@
+     pub chain: Option<Vec<Vec<u8>>>,
+ }
+
++async fn cancellation<T>(deadline: Instant, closed: &impl Fn() -> bool) -> io::Result<T> {
++    loop {
++        checkpoint(deadline, closed)?;
++        smol::Timer::after(Duration::from_millis(25)).await;
++    }
++}
++
+ async fn load(
+     url: Url, fetch: Fetch<'_>, deadline: Instant, closed: impl Fn() -> bool,
+     navigation: &mut Navigation<'_>,
+ ) -> io::Result<Load> {
+-    let canceled = async {
+-        loop {
+-            checkpoint(deadline, &closed)?;
+-            smol::Timer::after(Duration::from_millis(25)).await;
+-        }
+-    };
+-    smol::future::or(redirects(url, fetch, deadline, &closed, navigation), canceled).await
++    smol::future::or(redirects(url, fetch, deadline, &closed, navigation), cancellation(deadline, &closed)).await
+ }
+
+ async fn redirects(
+@@ -529,6 +531,34 @@
+     pub child: Option<ChildLoad>,
+ }
+
++async fn recorded_asset(
++    base: &Document, url: &Url, reference: &str, observation: &mut Navigation<'_>,
++    deadline: Instant, closed: &impl Fn() -> bool,
++) -> io::Result<Resource> {
++    let kind = observation.kind();
++    if base.url.scheme() != "https" || url.scheme() != "https" || url.port().is_some()
++        || url.fragment().is_some() || url.as_str() != reference {
++        return Err(io::ErrorKind::PermissionDenied.into());
++    }
++    policy(url, None)?;
++    checkpoint(deadline, closed)?;
++    let response = observation.intercept(url, Intercept::RecordedAsset, CacheLoad::BypassCache, base)
++        .await?.ok_or(io::ErrorKind::PermissionDenied)?;
++    checkpoint(deadline, closed)?;
++    let head = &response.head;
++    let mut origins = head.enumerate_header(b"Access-Control-Allow-Origin");
++    if head.response_code() != 200 || origins.next() != Some(b"*".as_slice()) || origins.next().is_some()
++        || head.enumerate_header(b"Content-Type").count() != 1 || head.has_header(b"Location")
++        || head.has_header(b"Set-Cookie") || head.has_header(b"Set-Cookie2") {
++        return Err(io::ErrorKind::PermissionDenied.into());
++    }
++    if response.body.len() > kind.limit() { return Err(io::ErrorKind::FileTooLarge.into()); }
++    delivery(head, kind, &response.body)?;
++    str::from_utf8(&response.body).map_err(|_| io::ErrorKind::InvalidData)?;
++    observation.received(url, &response, None);
++    Ok(Resource { path: url.path().into(), body: response.body, child: None })
++}
++
+ pub(crate) fn resource(
+     loading: &Loading, base: &Document, reference: &str, destination: web_protocol::Destination,
+     deadline: Instant, closed: impl Fn() -> bool,
+@@ -542,6 +572,13 @@
+     };
+     let url = base.url.join(reference).map_err(|_| io::ErrorKind::InvalidInput)?;
+     let mut observation = Navigation::parser(&loading.events, &loading.frame, &loading.loader, kind);
++    if matches!(kind, Kind::Style | Kind::Script) && base.url.origin() != url.origin() {
++        let result = smol::block_on(smol::future::or(
++            recorded_asset(base, &url, reference, &mut observation, deadline, &closed),
++            cancellation(deadline, &closed),
++        ));
++        return result.inspect_err(|error| observation.failed(error));
++    }
+     let fetch = Fetch { document: base, policy: base.policy };
+     let resource = smol::block_on(load(url, fetch, deadline, closed, &mut observation))
+         .inspect_err(|error| observation.failed(error))?;
+--- a/crates/manganese/src/network/navigation.rs
++++ b/crates/manganese/src/network/navigation.rs
+@@ -24,6 +24,12 @@
+ #[derive(Clone, Copy, Eq, PartialEq)]
+ enum Initiator<'a> { Navigation, Location(&'a Url), Parser(Option<&'a Url>), Script }
+
++pub(super) enum Intercept<'a> {
++    Request(&'a RequestUrl),
++    RefusedImage,
++    RecordedAsset,
++}
++
+ pub struct Navigation<'a> {
+     initiator: Initiator<'a>,
+     pub(super) post: Option<super::Post>,
+@@ -235,7 +241,7 @@
+         self.events.publish(&Session::Page(self.network_target.to_owned()), &event);
+     }
+
+-    pub(super) async fn intercept(&mut self, url: &Url, parsed: Option<&RequestUrl>, cache_load: http1::request::CacheLoad, base: &super::Document)
++    pub(super) async fn intercept(&mut self, url: &Url, target: Intercept<'_>, cache_load: http1::request::CacheLoad, base: &super::Document)
+         -> io::Result<Option<Response>> {
+         let referer = self.referer(base, url);
+         let origin_on_get = self.post.is_none() && self.sets_origin(base, url);
+@@ -255,7 +261,7 @@
+             ),
+         };
+         let method = if self.post.is_some() { FetchMethod::Post } else { FetchMethod::Get };
+-        let fields = if let Some(parsed) = parsed {
++        let fields = if let Intercept::Request(parsed) = target {
+             let site = transport::FetchSite::for_request(self.kind, parsed, &referer)?;
+             let mut fields = transport::headers(self.kind, parsed, &base.agent, site);
+             if origin_on_get { fields.push(transport::origin_field(parsed)); }
+@@ -292,7 +298,7 @@
+         };
+         let action = self.events.pause_request(self.frame, request).await;
+         match action {
+-            DocumentDecision::Fulfill(_) if parsed.is_none() => Ok(None),
++            DocumentDecision::Fulfill(_) if matches!(target, Intercept::RefusedImage) => Ok(None),
+             DocumentDecision::Fulfill(input) => fulfill(input).map(Some),
+             DocumentDecision::Fail(code) => Err(rejected(code)),
+             DocumentDecision::Continue(_) => Ok(None),

@@ -3870,6 +3870,89 @@ def painted_stripes(client: capture.Cdp, page: str) -> None:
     print(f'painted stripes {painted}', flush=True)
 
 
+def recorded_assets(client: capture.Cdp) -> None:
+    page_url = 'https://shop.test/menu'
+    origin = 'https://assets.test/'
+    wildcard = ('Access-Control-Allow-Origin', '*')
+    script = ('Content-Type', 'text/javascript')
+    cases = {
+        'main.css?theme=a': (200, [('Content-Type', 'text/css'), wildcard], 'html {color:rgb(1, 2, 3)}'),
+        'site.js?v=4': (200, [script, wildcard], "document.title += ':loaded'"),
+        'missing.js': (200, [script], ''),
+        'duplicate.js': (200, [script, wildcard, wildcard], ''),
+        'scoped.js': (200, [script, ('Access-Control-Allow-Origin', 'https://shop.test')], ''),
+        'mime.js': (200, [('Content-Type', 'text/plain'), wildcard], ''),
+        'policy.js': (200, [script, wildcard, ('Cross-Origin-Resource-Policy', 'same-origin')], ''),
+        'redirect.js': (302, [script, wildcard, ('Location', origin + 'site.js?v=4')], ''),
+        'cookie.js': (200, [script, wildcard, ('Set-Cookie', 'tracking=bad; Secure')], ''),
+        'continue.js': None,
+    }
+    markup = f"""<!doctype html><title>Menu</title><link rel=icon href=data:,>
+        <link rel=stylesheet crossorigin=anonymous href="{origin}main.css?theme=a">
+        <script src="{origin}opaque.js"></script>
+        <script crossorigin=use-credentials src="{origin}private.js"></script>
+        <script crossorigin=anonymous src="https://assets.test:8443/port.js"></script>"""
+    markup += ''.join(f'<script crossorigin=anonymous src="{origin}{name}#ignored"></script>'
+                      for name in cases if '.js' in name)
+    with capture.visit(client, 'data:text/html,Start') as page:
+        client.send('Network.enable', session=page)
+        client.send('Fetch.enable', {'patterns': [{'urlPattern': '*'}]}, session=page)
+        client.events.clear()
+        navigation = enqueue(client, page, 'Page.navigate', {'url': page_url})
+        responses = {page_url: (200, [('Content-Type', 'text/html')], markup)}
+        responses.update({origin + path: response for path, response in cases.items()})
+        pending = set(responses)
+        valid = {origin + 'main.css?theme=a', origin + 'site.js?v=4'}
+        # A failed speculative load can be retried by the parser.
+        retries = pending - valid - {page_url}
+        requests = {}
+        deadline = time.monotonic() + 8
+        loaded = ready = False
+        while not loaded or not ready or requests:
+            event = client.next_message(deadline)
+            if event.get('sessionId') != page:
+                continue
+            if event.get('id') == navigation:
+                if not event.get('result', {}).get('loaderId'):
+                    raise ValueError('recorded navigation failed')
+                ready = True
+            elif event.get('method') == 'Page.loadEventFired':
+                if pending:
+                    raise ValueError(f'missing recorded requests: {sorted(pending)}')
+                loaded = True
+            elif event.get('method') in ('Network.loadingFinished', 'Network.loadingFailed'):
+                url = requests.pop(event['params']['requestId'], None)
+                if url is not None and (event['method'] == 'Network.loadingFinished') != (url in valid):
+                    raise ValueError(f'wrong recorded outcome for {url!r}')
+            if event.get('method') != 'Fetch.requestPaused':
+                continue
+            pause = event['params']
+            request = pause['request']
+            url = request['url']
+            expected = pending if url in pending else retries
+            if request['method'] != 'GET' or url not in expected or loaded:
+                raise ValueError(f'unexpected recorded request {url!r}')
+            expected.remove(url)
+            if url != page_url:
+                if request['headers'] or pause['networkId'] in requests:
+                    raise ValueError(f'invalid recorded request for {url!r}')
+                requests[pause['networkId']] = url
+            response = responses[url]
+            if response is None:
+                client.send('Fetch.continueRequest', {'requestId': pause['requestId']}, session=page)
+                continue
+            status, headers, body = response
+            client.send('Fetch.fulfillRequest', {
+                'requestId': pause['requestId'], 'responseCode': status,
+                'responseHeaders': [{'name': name, 'value': value} for name, value in headers],
+                'body': base64.b64encode((body or "document.title += ':unexpected'").encode()).decode(),
+            }, session=page)
+        state = text(client, page, "document.title + ':' + getComputedStyle(document.documentElement).color")
+        if state != 'Menu:loaded:rgb(1, 2, 3)':
+            raise ValueError(f'unexpected recorded assets {state!r}')
+    print('anonymous recorded HTTPS style and script applied, other responses rejected', flush=True)
+
+
 def intercepted_images(client: capture.Cdp) -> None:
     with (
         application(ANSWER) as (other, peer, _, _),
@@ -8434,6 +8517,7 @@ def run(browser: Native, case: Case) -> None:
             origin_cache_retry(client)
         elif case is Case.INTERCEPTION:
             intercepted_images(client)
+            recorded_assets(client)
         elif case is Case.ASSETS:
             live_assets(client)
         elif case is Case.QUEUE:
