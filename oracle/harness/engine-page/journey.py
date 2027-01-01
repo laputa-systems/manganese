@@ -3128,16 +3128,16 @@ def child_tree(client: capture.Cdp) -> None:
 
 
 def child_missing(client: capture.Cdp) -> None:
-    assets = {'/parent': ('text/html', b'<!doctype html><title>parent</title><iframe src="/absent"></iframe>')}
+    assets = {'/parent': ('text/html', b'<!doctype html><title>parent</title><iframe src="/absent?a"></iframe>')}
     with application('', assets=assets) as (url, _, _, _):
         base = url.removesuffix('/menu')
         with capture.visit(client, base + '/parent') as page:
-            shown = text(client, page, """[document.title, frames[0].location.pathname, frames[0].document.title,
+            shown = text(client, page, """[document.title, frames[0].location.pathname + frames[0].location.search, frames[0].document.title,
                 /Error code: 404/.test(frames[0].document.body.textContent)].join('|')""")
-            if shown != 'parent|/absent|Error response|true':
+            if shown != 'parent|/absent?a|Error response|true':
                 raise ValueError(f'missing child replaced its parent or hid the error page: {shown!r}')
             tree = client.send('Page.getFrameTree', session=page)['frameTree']
-            if [child['frame']['url'] for child in tree.get('childFrames', [])] != [base + '/absent']:
+            if [child['frame']['url'] for child in tree.get('childFrames', [])] != [base + '/absent?a']:
                 raise ValueError(f'missing child left the frame tree: {tree!r}')
         print('a child showed its HTTP 404 document and the parent stayed usable')
 
