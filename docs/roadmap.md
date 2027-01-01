@@ -103,7 +103,11 @@ This is the single plan for this repository: all current and future work, and th
   matched 123,536 titlecase records and 222,612 layout edit records
   against both Ladybird revisions. The [sentence adapter](../oracle/harness/engine-closure/README.md#libunicode-sentence-boundaries)
   preserves all 13,523 records in the two standalone comparisons.
-  Word and line segmentation and dependency review remain open.
+  The amd64 replay at `574537d1` passed 105 browser journeys, 178
+  protected documents in each profile and all 93,004 Test262 modes
+  on each runtime. The [global keyword lists](../oracle/harness/engine-closure/README.md#libunicode-global-keyword-lists)
+  match both compiled Ladybird revisions. Locale preferences,
+  word and line segmentation and dependency review remain open.
 
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback

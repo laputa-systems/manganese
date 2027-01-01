@@ -1159,6 +1159,35 @@ and compare the returned fields by input. For each browser in
 Use the [link trace](#crabc-browser-link-trace-inventory) to repeat
 the native inventory.
 
+### LibUnicode global keyword lists
+
+The [keyword overlay](../engine-page/keyword-values.patch) replaces
+the four global lists behind `Intl.supportedValuesOf`. The
+[generator](../engine-page/keyword-values.sh) checks node-build's
+`node-locale-metadata.h`, `node-collation-keywords.h` and CLDR archive.
+The amd64 and ARM64 builds at `e4ffde30` produce identical header
+bytes. Reuse the generated collation list. The raw BCP 47 registry
+also contains `big5han`, `direct`, `ducet`, `gb2312` and `reformed`.
+Advertising them would change the result.
+
+Keep Ladybird's exclusion of `islamic` and `islamic-rgsa` in one
+predicate for both calendar paths. The [CLDR selection](../engine-page/keyword-values.jaq)
+retains the donor's [LSM exclusion](https://unicode-org.atlassian.net/browse/ICU-21687)
+and includes only numeric numbering systems. Locale-specific calendar
+and collation preferences and the preferred numbering system still
+use ICU4C. The compiled object imports four ICU symbols, down from
+eleven. This count does not measure retained code.
+
+Run the [likely-subtag comparison](#libunicode-likely-subtags) above.
+It also links the [keyword driver](keywords.cpp) separately against
+the two implementations. Both `1f8ec02e` and `495196aa` returned
+the same 16 calendars, 12 collations, 307 currencies and 78 numbering
+systems. The remaining 2,742 rows cover the three ordered lists
+for 906 installed locales and eight additional inputs, including
+region overrides and an invalid tag. All 2,746 records hash to
+`2b1ab47c031107c4a98234188b2c865a22108340484c14360dd16a8bbf9aee10`.
+Swapping the first two collations changes exactly one row.
+
 ### LibUnicode fullwidth mapping
 
 The [fullwidth overlay](../engine-page/fullwidth.patch) retains

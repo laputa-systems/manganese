@@ -1,0 +1,156 @@
+--- a/Libraries/LibUnicode/UnicodeKeywords.cpp
++++ b/Libraries/LibUnicode/UnicodeKeywords.cpp
+@@ -5,8 +5,6 @@
+  */
+
+ #include <AK/NeverDestroyed.h>
+-#include <AK/QuickSort.h>
+-#include <AK/ScopeGuard.h>
+ #include <LibUnicode/DateTimeFormat.h>
+ #include <LibUnicode/ICU.h>
+ #include <LibUnicode/UnicodeKeywords.h>
+@@ -15,7 +13,7 @@
+ #include <unicode/coll.h>
+ #include <unicode/locid.h>
+ #include <unicode/numsys.h>
+-#include <unicode/ucurr.h>
++#include "keyword-values.h"
+
+ namespace Unicode {
+
+@@ -43,15 +41,19 @@
+     return !StringView { value, value_length }.is_one_of("islamic"sv, "islamic-rgsa"sv);
+ }
+
+-Vector<Utf16String> const& available_calendars()
++static Vector<Utf16String> keyword_inventory(std::string_view names, bool (*accept)(char const*, size_t) = nullptr)
+ {
+-    static NeverDestroyed<Vector<Utf16String>> calendars { []() -> Vector<Utf16String> {
+-        auto calendars = available_calendars(Utf16View { "und"sv });
+-
+-        quick_sort(calendars);
+-        return calendars;
+-    }() };
++    Vector<Utf16String> result;
++    StringView { names.data(), names.size() }.for_each_split_view(' ', SplitBehavior::Nothing, [&](StringView name) {
++        if (!accept || accept(name.characters_without_null_termination(), name.length()))
++            result.append(Utf16String::from_ascii_without_validation(name.bytes()));
++    });
++    return result;
++}
+
++Vector<Utf16String> const& available_calendars()
++{
++    static NeverDestroyed<Vector<Utf16String>> calendars { keyword_inventory(kCalendarInventory, is_available_calendar) };
+     return *calendars;
+ }
+
+@@ -87,35 +89,7 @@
+
+ Vector<Utf16String> const& available_currencies()
+ {
+-    static NeverDestroyed<Vector<Utf16String>> currencies { []() -> Vector<Utf16String> {
+-        UErrorCode status = U_ZERO_ERROR;
+-
+-        auto* currencies = ucurr_openISOCurrencies(UCURR_ALL, &status);
+-        ScopeGuard guard { [&]() { uenum_close(currencies); } };
+-
+-        if (icu_failure(status))
+-            return {};
+-
+-        Vector<Utf16String> result;
+-
+-        while (true) {
+-            i32 length = 0;
+-            char const* next = uenum_next(currencies, &length, &status);
+-
+-            if (icu_failure(status))
+-                return {};
+-            if (next == nullptr)
+-                break;
+-
+-            // https://unicode-org.atlassian.net/browse/ICU-21687
+-            if (StringView currency { next, static_cast<size_t>(length) }; currency != "LSM"sv)
+-                result.append(Utf16String::from_utf8(currency));
+-        }
+-
+-        quick_sort(result);
+-        return result;
+-    }() };
+-
++    static NeverDestroyed<Vector<Utf16String>> currencies { keyword_inventory(kAllCurrencies) };
+     return *currencies;
+ }
+
+@@ -144,34 +118,7 @@
+
+ Vector<Utf16String> const& available_collations()
+ {
+-    static NeverDestroyed<Vector<Utf16String>> collations { []() -> Vector<Utf16String> {
+-        UErrorCode status = U_ZERO_ERROR;
+-
+-        auto keywords = adopt_own_if_nonnull(icu::Collator::getKeywordValues("collation", status));
+-        if (icu_failure(status))
+-            return {};
+-
+-        Vector<Utf16String> collations;
+-        while (true) {
+-            i32 length = 0;
+-            auto const* value = keywords->next(&length, status);
+-
+-            if (icu_failure(status) || value == nullptr)
+-                break;
+-
+-            // https://tc39.es/ecma402/#sec-properties-of-intl-collator-instances
+-            // the values "standard" and "search" are not allowed
+-            if (StringView { value, static_cast<size_t>(length) }.is_one_of("standard"sv, "search"sv))
+-                continue;
+-
+-            if (auto const* bcp47_value = uloc_toUnicodeLocaleType("co", value))
+-                collations.append(Utf16String::from_ascii_without_validation(StringView { bcp47_value, strlen(bcp47_value) }.bytes()));
+-        }
+-
+-        quick_sort(collations);
+-        return collations;
+-    }() };
+-
++    static NeverDestroyed<Vector<Utf16String>> collations { keyword_inventory(kAllCollations) };
+     return *collations;
+ }
+
+@@ -243,35 +190,7 @@
+
+ Vector<Utf16String> const& available_number_systems()
+ {
+-    static NeverDestroyed<Vector<Utf16String>> number_systems { []() -> Vector<Utf16String> {
+-        UErrorCode status = U_ZERO_ERROR;
+-
+-        auto keywords = adopt_own_if_nonnull(icu::NumberingSystem::getAvailableNames(status));
+-        if (icu_failure(status))
+-            return {};
+-
+-        Vector<Utf16String> number_systems;
+-        while (true) {
+-            i32 length = 0;
+-            auto const* keyword = keywords->next(&length, status);
+-
+-            if (icu_failure(status) || keyword == nullptr)
+-                break;
+-
+-            auto system = adopt_own_if_nonnull(icu::NumberingSystem::createInstanceByName(keyword, status));
+-            if (icu_failure(status))
+-                return {};
+-
+-            if (!static_cast<bool>(system->isAlgorithmic())) {
+-                if (auto const* bcp47_value = uloc_toUnicodeLocaleType("nu", keyword))
+-                    number_systems.append(Utf16String::from_ascii_without_validation(StringView { bcp47_value, strlen(bcp47_value) }.bytes()));
+-            }
+-        }
+-
+-        quick_sort(number_systems);
+-        return number_systems;
+-    }() };
+-
++    static NeverDestroyed<Vector<Utf16String>> number_systems { keyword_inventory(kAllNumberSystems) };
+     return *number_systems;
+ }

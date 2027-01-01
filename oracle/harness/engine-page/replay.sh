@@ -350,11 +350,16 @@ if [ "$variant" = static ]; then
         Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/Normalize.cpp Libraries/LibUnicode/Utf16String.cpp \
         Libraries/LibUnicode/CharacterTypes.cpp Libraries/LibUnicode/String.cpp Libraries/LibUnicode/ListFormat.cpp \
         Libraries/LibUnicode/Segmenter.cpp Libraries/LibUnicode/FullwidthMapping.cpp Libraries/LibUnicode/CaseMapping.cpp \
-        Libraries/LibUnicode/Locale.cpp Libraries/LibUnicode/RelativeTimeFormat.cpp; do
+        Libraries/LibUnicode/Locale.cpp Libraries/LibUnicode/RelativeTimeFormat.cpp Libraries/LibUnicode/UnicodeKeywords.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
     mv "$wpt_stage/node-icu4x.h" "$root/Libraries/LibUnicode/"
+    sh "$patches/keyword-values.sh" "$node_build" "$triple" >"$root/Libraries/LibUnicode/keyword-values.h"
+    printf '%s  %s\n' 7d00fe2c51fee9158d00133e9206c7355447b22129975ea01e63cb4352a3ab51 \
+        "$root/Libraries/LibUnicode/keyword-values.h" | sha256sum -c -
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/keyword-values.patch"
+    sha256sum "$patches/keyword-values.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/list-format.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/grapheme.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/fullwidth.patch"

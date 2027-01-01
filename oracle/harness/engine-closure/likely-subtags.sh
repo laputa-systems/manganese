@@ -26,8 +26,8 @@ trap 'interrupt QUIT' QUIT
 trap 'interrupt TERM' TERM
 echo "proof_dir=$d"
 git -C "$donor" rev-parse HEAD
-git -C "$donor" diff --exit-code HEAD -- "$u/Locale.cpp" "$u/ICU.cpp" Cargo.lock
-sha256sum "$donor/$u/Locale.cpp" "$donor/$u/ICU.cpp" "$donor/Cargo.lock" \
+git -C "$donor" diff --exit-code HEAD -- "$u/Locale.cpp" "$u/ICU.cpp" "$u/UnicodeKeywords.cpp" Cargo.lock
+sha256sum "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$donor/$u/ICU.cpp" "$donor/Cargo.lock" \
     "$build/lib/liblagom-unicode.so" "$ports/lib/libicuuc.so.78.3" "$ports/lib/libicudata.so.78.3"
 
 zip=cldr-25ab2651a1a874dd62a727d3c213d7c6bf0fc269b09d2937f0499b82d99fa58e
@@ -41,7 +41,10 @@ jaq -ers -f "$root/engine-closure/likely-subtags.jaq" "$d/metadata" >"$d/tags"
 sort -u "$d/tags" > "$d/corpus"
 printf '%s  %s\n' 203edb7391dea8bd87c75973771c5b90741eb5376f85d3d4c923a95d171a4465 "$d/corpus" | sha256sum -c -
 mkdir -p "$d/$u"
-cp "$donor/$u/Locale.cpp" "$d/$u/"
+cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$d/$u/"
+patch -s --batch --forward -F0 -d "$d" -p1 <"$p/keyword-values.patch"
+sh "$p/keyword-values.sh" "$NODE_BUILD" x86_64-unknown-linux-musl >"$d/$u/keyword-values.h"
+printf '%s  %s\n' 7d00fe2c51fee9158d00133e9206c7355447b22129975ea01e63cb4352a3ab51 "$d/$u/keyword-values.h" | sha256sum -c -
 cp "$donor/Cargo.lock" "$d/Cargo.lock"
 for patch in normalization casing locale-subtags; do
     GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
@@ -93,13 +96,15 @@ if rg 'LikelySubtags|minimizeSubtags' "$d/replacement.undefined"; then exit 1; f
 link() {
     name=$1
     shift
-    clang++ "$d/test.o" "$d/$name.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+    clang++ "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
         -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+}
+link control "$d/test.o" "$d/control.o"
+link replacement "$d/test.o" "$d/replacement.o" "$d/target/release/libsubtags_test.a"
+for name in control replacement; do
     "$d/$name" "$d/corpus" "$d/$name.tsv"
     sha256sum "$d/$name.tsv"
-}
-link control
-link replacement "$d/target/release/libsubtags_test.a"
+done
 printf '%s  %s\n' 34484555a6af564621f9b8465441e1c07335dffe1677db1370ea3f069e82d8d6 "$d/control.tsv" | sha256sum -c -
 cmp "$d/control.tsv" "$d/replacement.tsv"
 "$d/replacement" "$d/corpus" "$d/negative.tsv" --negative
@@ -109,4 +114,26 @@ test "$status" = 1
 test "$(rg -c '^[+-][^+-]' "$d/changed")" = 4
 rg '^[-]en\s' "$d/changed"
 rg '^[-]en-Latn-US\s' "$d/changed"
+
+compile "$root/engine-closure/keywords.cpp" "$d/keywords.o"
+compile "$donor/$u/UnicodeKeywords.cpp" "$d/original.o"
+compile "$d/$u/UnicodeKeywords.cpp" "$d/candidate.o"
+for name in original candidate; do
+    llvm-nm -uC "$d/$name.o" >"$d/$name.undefined"
+    link "$name" "$d/keywords.o" "$d/$name.o"
+    "$d/$name" >"$d/$name.tsv"
+    sha256sum "$d/$name.tsv"
+done
+for call in 'ucurr_openISOCurrencies_' 'Collator::getKeywordValues(' 'NumberingSystem::getAvailableNames('; do
+    rg -F "$call" "$d/original.undefined"
+    if rg -F "$call" "$d/candidate.undefined"; then exit 1; fi
+done
+printf '%s  %s\n' 2b1ab47c031107c4a98234188b2c865a22108340484c14360dd16a8bbf9aee10 "$d/original.tsv" | sha256sum -c -
+cmp "$d/original.tsv" "$d/candidate.tsv"
+"$d/candidate" --negative >"$d/reordered.tsv"
+status=0
+diff -U0 "$d/original.tsv" "$d/reordered.tsv" >"$d/reordered" || status=$?
+test "$status" = 1
+test "$(rg -c '^[+-][^+-]' "$d/reordered")" = 2
+rg '^[+]\*\sco\sdict\scompat\s' "$d/reordered"
 trap - EXIT HUP INT QUIT TERM
