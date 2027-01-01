@@ -1,0 +1,739 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2110,9 +2110,11 @@
+  "pbkdf2",
+  "polyval",
+  "rsa",
++ "sec1",
+  "sha1 0.11.0",
+  "sha2 0.11.1",
+  "sha3",
++ "spki",
+  "subtle",
+  "tiny-keccak",
+  "zeroize",
+--- a/Libraries/LibCrypto/Rust/Cargo.toml
++++ b/Libraries/LibCrypto/Rust/Cargo.toml
+@@ -25,6 +25,9 @@
+ p521 = { version = "=0.14.1", default-features = false, features = ["ecdsa", "ecdh"] }
+ rsa = { version = "=0.10.0", default-features = false, features = ["encoding", "pkcs1v15", "sha1"] }
+
++sec1 = { version = "=0.8.1", default-features = false, features = ["der"] }
++spki = { version = "=0.8.1", default-features = false }
++
+ hkdf = "=0.13.0"
+ pbkdf2 = { version = "=0.13.0", default-features = false }
+ sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
+--- a/Libraries/LibCrypto/Rust/src/ec.rs
++++ b/Libraries/LibCrypto/Rust/src/ec.rs
+@@ -10,7 +10,7 @@
+
+ use crate::der;
+ use crate::key::{HandleTag, Key, KeyDecodeError, KeyHandle, KeyPair, SecretBytes, StoredKey};
+-use crate::openssl::Pkey;
++use spki::der::Decode;
+ use crate::{CryptoError, EcCurve, KeyAlgorithm};
+
+ #[path = "ec-provider.rs"]
+@@ -120,36 +120,25 @@
+     )
+ }
+
+-/// The private key `key` of a PKCS#8 PrivateKeyInfo with the named curve `curve`, whose privateKey is `encoded`.
+-pub(crate) fn parse_private_key_info(curve: EcCurve, key: Pkey, encoded: &[u8]) -> Result<KeyHandle, CryptoError> {
+-    let scalar_size = curve.scalar_size();
+-    let d = key
+-        .number(c"priv")
+-        .ok_or(CryptoError::Backend)?
+-        .to_padded(scalar_size)?;
+-    let private_key = EcPrivateKey::from_scalar(&d, None)?;
+-    let uncompressed = private_key.to_uncompressed();
+-    let mut compressed = uncompressed[..=scalar_size].to_vec();
+-    compressed[0] = 0x02 | (uncompressed.last().copied().unwrap_or_default() & 1);
+-
+-    // NB: OpenSSL accepts BER, and a privateKey of any width. The parameters and the public key are optional, and the
+-    //     public key may be compressed, so the encoding must be the DER encoding of the key in one of those forms.
+-    for parameters in [None, Some(curve)] {
+-        for public_point in [None, Some(uncompressed.as_slice()), Some(compressed.as_slice())] {
+-            let mut candidate = encode_private_key(&d, parameters, public_point);
+-            let matches = candidate == encoded;
+-            crate::key::clear(&mut candidate);
+-            if matches {
+-                return Ok(KeyHandle(Key::EcPrivate(private_key)));
+-            }
+-        }
+-    }
+-    Err(CryptoError::Invalid("Invalid ECPrivateKey"))
+-}
+-
+-/// The public key of a SubjectPublicKeyInfo, whose subjectPublicKey is the SEC 1 encoding of the point.
+-pub(crate) fn parse_subject_public_key(encoded: &[u8]) -> Result<KeyHandle, CryptoError> {
+-    Ok(KeyHandle(Key::EcPublic(EcPublicKey::from_octets(encoded)?)))
++/// Decode an RFC 5915 ECPrivateKey for the curve in the enclosing PKCS#8 AlgorithmIdentifier.
++pub(crate) fn parse_private_key_info(curve: EcCurve, encoded: &[u8]) -> Result<KeyHandle, CryptoError> {
++    let key = sec1::EcPrivateKey::from_der(encoded).map_err(|_| CryptoError::Invalid("Invalid EC private key"))?;
++    let parameters = key.parameters.map(|_| curve);
++    let expected = SecretBytes::new(encode_private_key(key.private_key, parameters, key.public_key));
++    if key.private_key.len() != curve.scalar_size() || &*expected != encoded {
++        return Err(CryptoError::Invalid("Unsupported EC parameters"));
++    }
++    let public_key = key.public_key.map(EcPublicKey::from_octets).transpose()?;
++    let private_key = EcPrivateKey::from_scalar(key.private_key, public_key.as_ref())?;
++    Ok(KeyHandle(Key::EcPrivate(private_key)))
++}
++
++pub(crate) fn parse_subject_public_key(curve: EcCurve, encoded: &[u8]) -> Result<KeyHandle, CryptoError> {
++    let key = EcPublicKey::from_octets(encoded)?;
++    if key.curve() != curve {
++        return Err(CryptoError::Invalid("EC point does not match the named curve"));
++    }
++    Ok(KeyHandle(Key::EcPublic(key)))
+ }
+
+ fn public_key(key: &KeyHandle) -> &EcPublicKey {
+--- a/Libraries/LibCrypto/Rust/src/key_info.rs
++++ b/Libraries/LibCrypto/Rust/src/key_info.rs
+@@ -8,7 +8,8 @@
+
+ use super::{CryptoError, EcCurve, KeyHandle, MlDsaSize, MlKemSize, OkpCurve, der, ec, ml, rsa};
+ use crate::key::SecretBytes;
+-use crate::openssl::{self, Pkey};
++use spki::{AlgorithmIdentifierRef, ObjectIdentifier, SubjectPublicKeyInfoRef};
++use spki::der::{Decode, DerOrd, Reader, SliceReader, Tag, TagMode, TagNumber, Tagged, asn1::{AnyRef, OctetStringRef, SequenceRef}};
+
+ /// The algorithm of a SubjectPublicKeyInfo or PrivateKeyInfo.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -115,54 +116,107 @@
+
+ /// The DER SubjectPublicKeyInfo at the start of `data`, and whether it takes all of `data`.
+ pub fn parse_subject_public_key_info(data: &[u8]) -> Result<(KeyInfo, bool), CryptoError> {
+-    let parsed = openssl::parse_subject_public_key_info(data).map_err(CryptoError::Invalid)?;
+-    let key_info = KeyInfo::new(false, parsed.algorithm, SecretBytes::new(parsed.raw_key), parsed.key)?;
+-    Ok((key_info, parsed.consumed == data.len()))
++    let invalid = || CryptoError::Invalid("Invalid SubjectPublicKeyInfo");
++    let (parsed, rest) = SubjectPublicKeyInfoRef::from_der_partial(data)
++        .map_err(|_| invalid())?;
++    let raw = parsed.subject_public_key.as_bytes().ok_or_else(invalid)?;
++    Ok((KeyInfo::new(false, parsed.algorithm, raw)?, rest.is_empty()))
++}
++
++// RFC 5208 attributes are a SET OF Attribute. Values are opaque, but both sets must be in DER order.
++fn check_set(bytes: &[u8], check: impl Fn(AnyRef<'_>) -> spki::der::Result<()>) -> spki::der::Result<()> {
++    let mut previous: Option<AnyRef<'_>> = None;
++    let mut reader = SliceReader::new(bytes)?;
++    while !reader.is_finished() {
++        let next = AnyRef::decode(&mut reader)?;
++        if let Some(last) = previous && last.der_cmp(&next)?.is_gt() {
++            return Err(Tag::Set.value_error().into());
++        }
++        check(next)?;
++        previous = Some(next);
++    }
++    Ok(())
+ }
+
+ /// The DER PrivateKeyInfo at the start of `data`, and whether it takes all of `data`.
+ pub fn parse_private_key_info(data: &[u8]) -> Result<(KeyInfo, bool), CryptoError> {
+-    let parsed = openssl::parse_private_key_info(data).map_err(CryptoError::Invalid)?;
+-    let key_info = KeyInfo::new(true, parsed.algorithm, parsed.raw_key, parsed.key)?;
+-    Ok((key_info, parsed.consumed == data.len()))
++    let invalid = |_: spki::der::Error| CryptoError::Invalid("Invalid PrivateKeyInfo");
++    let (sequence, rest) = AnyRef::from_der_partial(data).map_err(invalid)?;
++    // RFC 5208 permits only version zero and optional attributes, unlike RFC 5958 OneAsymmetricKey.
++    let (version, algorithm, private_key) = sequence.sequence(|reader| {
++        let version = u8::decode(reader)?;
++        let algorithm = AlgorithmIdentifierRef::decode(reader)?;
++        let key = <&OctetStringRef>::decode(reader)?;
++        if let Some(attributes) = reader.context_specific::<&SequenceRef>(TagNumber(0), TagMode::Implicit)? {
++            check_set(attributes.as_bytes(), |attribute| attribute.sequence(|reader| {
++                let _: ObjectIdentifier = reader.decode()?;
++                let values = AnyRef::decode(reader)?;
++                values.tag().assert_eq(Tag::Set)?;
++                check_set(values.value(), |_| Ok(()))
++            }))?;
++        }
++        Ok((version, algorithm, key))
++    }).map_err(invalid)?;
++    if version != 0 {
++        return Err(CryptoError::Invalid("Unsupported PrivateKeyInfo version"));
++    }
++    Ok((KeyInfo::new(true, algorithm, private_key.as_bytes())?, rest.is_empty()))
+ }
+
+ impl KeyInfo {
+-    fn new(
+-        is_private: bool,
+-        algorithm: openssl::AlgorithmIdentifier,
+-        raw_key: SecretBytes,
+-        key: Option<Pkey>,
+-    ) -> Result<Self, CryptoError> {
+-        let named_curve = algorithm.curve.as_deref().and_then(EcCurve::from_oid);
+-        let has_parameters = algorithm.has_parameters();
+-        let algorithm = KeyAlgorithm::from_oid(&algorithm.oid);
++    fn new(is_private: bool, identifier: AlgorithmIdentifierRef<'_>, raw: &[u8]) -> Result<Self, CryptoError> {
++        let algorithm = KeyAlgorithm::from_oid(identifier.oid.as_bytes())
++            .ok_or(CryptoError::Invalid("Unsupported key algorithm"))?;
++        let parameters = identifier.parameters;
++        let named_curve = parameters.and_then(|value| value.decode_as::<ObjectIdentifier>().ok())
++            .and_then(|oid| EcCurve::from_oid(oid.as_bytes()));
++        if !matches!(algorithm, KeyAlgorithm::Rsa | KeyAlgorithm::Ec) && parameters.is_some() {
++            return Err(CryptoError::Invalid("The algorithm takes no parameters"));
++        }
+         let material = match algorithm {
+-            Some(KeyAlgorithm::Rsa) => {
+-                KeyMaterial::Key(if is_private {
+-                    rsa::from_private_key(&raw_key)?
+-                } else {
+-                    rsa::from_public_key(&raw_key)?
+-                })
++            KeyAlgorithm::Rsa if !parameters.is_some_and(AnyRef::is_null) => {
++                return Err(CryptoError::Invalid("RSA parameters must be NULL"));
+             }
+-            Some(KeyAlgorithm::Ec) => {
++            KeyAlgorithm::Rsa => KeyMaterial::Key(if is_private {
++                rsa::from_private_key(raw)?
++            } else {
++                rsa::from_public_key(raw)?
++            }),
++            KeyAlgorithm::Ec => {
+                 let curve = named_curve.ok_or(CryptoError::Invalid("Unsupported EC parameters"))?;
+-                KeyMaterial::Key(match key {
+-                    Some(private_key) if is_private => ec::parse_private_key_info(curve, private_key, &raw_key)?,
+-                    _ => ec::parse_subject_public_key(&raw_key)?,
++                KeyMaterial::Key(if is_private {
++                    ec::parse_private_key_info(curve, raw)?
++                } else {
++                    ec::parse_subject_public_key(curve, raw)?
+                 })
+             }
+-            Some(algorithm @ (KeyAlgorithm::MlDsa(_) | KeyAlgorithm::MlKem(_))) if is_private => {
+-                match ml::parse_private_key(algorithm, &raw_key)? {
++            KeyAlgorithm::MlDsa(_) | KeyAlgorithm::MlKem(_) if is_private => {
++                match ml::parse_private_key(algorithm, raw)? {
+                     Some(private_key) => KeyMaterial::Key(private_key),
+                     None => KeyMaterial::MlExpandedKey,
+                 }
+             }
+-            _ => KeyMaterial::Raw(raw_key),
++            KeyAlgorithm::Okp(curve) => {
++                let length = curve.key_size();
++                let valid = if is_private {
++                    parse_octet_string(raw).is_ok_and(|(bytes, complete)| complete && bytes.len() == length)
++                } else {
++                    raw.len() == length
++                };
++                if !valid {
++                    return Err(CryptoError::Invalid("Invalid OKP key"));
++                }
++                KeyMaterial::Raw(SecretBytes::new(raw.to_vec()))
++            }
++            KeyAlgorithm::MlDsa(size) if raw.len() != size.public_key_size() => {
++                return Err(CryptoError::Invalid("Invalid ML-DSA public key"));
++            }
++            // Web Crypto checks the encapsulation key when it is used.
++            KeyAlgorithm::MlKem(_) | KeyAlgorithm::MlDsa(_) => KeyMaterial::Raw(SecretBytes::new(raw.to_vec())),
+         };
+         Ok(Self {
+-            algorithm,
+-            has_parameters,
++            algorithm: Some(algorithm),
++            has_parameters: parameters.is_some(),
+             named_curve,
+             material,
+         })
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -742,14 +742,19 @@
+     }
+ }
+
++impl OkpCurve {
++    fn key_size(self) -> usize {
++        match self {
++            Self::Ed25519 | Self::X25519 => 32,
++            Self::Ed448 => 57,
++            Self::X448 => 56,
++        }
++    }
++}
++
+ pub fn okp_generate_key_pair(curve: OkpCurve) -> Result<KeyPair, CryptoError> {
+     // The confined renderer obtains entropy through LibCrypto, without access to system randomness.
+-    let length = match curve {
+-        OkpCurve::Ed25519 | OkpCurve::X25519 => 32,
+-        OkpCurve::Ed448 => 57,
+-        OkpCurve::X448 => 56,
+-    };
+-    let mut seed = SecretBytes::new(vec![0; length]);
++    let mut seed = SecretBytes::new(vec![0; curve.key_size()]);
+     fill_with_random(&mut seed)?;
+     let private_key = OkpPrivateKey::from_bytes(curve, &seed)?;
+     Ok(KeyPair {
+@@ -886,7 +891,8 @@
+             let curve = match public_key {
+                 OkpPublicKey::Ed25519(_) => OkpCurve::Ed25519,
+                 OkpPublicKey::X25519(_) => OkpCurve::X25519,
+-                OkpPublicKey::Ed448(key) | OkpPublicKey::X448(key) => return key.public_key_info(),
++                OkpPublicKey::Ed448(_) => OkpCurve::Ed448,
++                OkpPublicKey::X448(_) => OkpCurve::X448,
+             };
+             Ok(der::subject_public_key_info(KeyAlgorithm::Okp(curve).oid(), None, &public_key.raw()?))
+         }
+--- a/Libraries/LibCrypto/Rust/src/openssl.rs
++++ b/Libraries/LibCrypto/Rust/src/openssl.rs
+@@ -15,7 +15,6 @@
+
+ use crate::CryptoError;
+ use crate::key::SecretBytes;
+-use crate::key_info::KeyAlgorithm;
+ use crate::sys;
+
+ fn failed<T>() -> Result<T, CryptoError> {
+@@ -98,13 +97,6 @@
+     BN_clear_free
+ );
+ owned!(EcdsaSignature, ECDSA_SIG, ECDSA_SIG_free);
+-owned!(PublicKeyInfoPointer, X509_PUBKEY, X509_PUBKEY_free);
+-owned!(
+-    /// A PrivateKeyInfo, whose free clears the private key.
+-    PrivateKeyInfoPointer,
+-    PKCS8_PRIV_KEY_INFO,
+-    PKCS8_PRIV_KEY_INFO_free
+-);
+
+ // SAFETY: OpenSSL keys are reference counted atomically and are not changed once built, so they can be shared and sent
+ // between threads.
+@@ -199,25 +191,15 @@
+ }
+
+ impl BigNum {
+-    pub(crate) fn from_bytes(bytes: &[u8], secret: bool) -> Result<Self, CryptoError> {
++    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+         // SAFETY: Making a number takes no arguments.
+-        let number = Self::new(unsafe { if secret { sys::BN_secure_new() } else { sys::BN_new() } })?;
++        let number = Self::new(unsafe { sys::BN_new() })?;
+         // SAFETY: The bytes are live for the call, and the number is owned.
+         if unsafe { sys::BN_bin2bn(bytes.as_ptr(), int_length(bytes.len())?, number.as_ptr()) }.is_null() {
+             return failed();
+         }
+         Ok(number)
+     }
+-
+-    /// The big-endian bytes of the number, padded with zeros to `length`.
+-    pub(crate) fn to_padded(&self, length: usize) -> Result<SecretBytes, CryptoError> {
+-        let mut bytes = SecretBytes::new(vec![0; length]);
+-        // SAFETY: The buffer holds `length` bytes, and BN_bn2binpad fails if the number does not fit.
+-        if unsafe { sys::BN_bn2binpad(self.as_ptr(), bytes.as_mut_ptr(), int_length(length)?) } < 0 {
+-            return failed();
+-        }
+-        Ok(bytes)
+-    }
+ }
+
+ impl Pkey {
+@@ -278,21 +260,6 @@
+         })
+     }
+
+-    pub(crate) fn number(&self, name: &CStr) -> Option<BigNum> {
+-        let mut number = ptr::null_mut();
+-        // SAFETY: The key and name are live; a non-null result is owned.
+-        let result = unsafe { sys::EVP_PKEY_get_bn_param(self.as_ptr(), name.as_ptr(), &raw mut number) };
+-        if result != 1 {
+-            // SAFETY: BN_clear_free accepts null; clearing the error queue takes no arguments.
+-            unsafe {
+-                sys::BN_clear_free(number);
+-                sys::ERR_clear_error();
+-            }
+-            return None;
+-        }
+-        BigNum::new(number).ok()
+-    }
+-
+     /// The octet string parameter `name` of the key, such as an ML-DSA or ML-KEM key's seed.
+     #[cfg(test)]
+     pub(crate) fn octet_string(&self, name: &CStr) -> Result<SecretBytes, CryptoError> {
+@@ -332,6 +299,7 @@
+         Ok(bytes)
+     }
+
++    #[cfg(test)]
+     /// The DER SubjectPublicKeyInfo of the key, as OpenSSL writes it.
+     pub(crate) fn public_key_info(&self) -> Result<Vec<u8>, CryptoError> {
+         let encoded = encoding(self.as_ptr(), sys::i2d_PUBKEY);
+@@ -340,11 +308,6 @@
+         }
+         Ok(encoded.into_vec())
+     }
+-
+-    /// The DER encoding of the key's own structure, such as an RSAPrivateKey, as OpenSSL writes it.
+-    fn private_key_structure(&self) -> SecretBytes {
+-        encoding(self.as_ptr(), sys::i2d_PrivateKey)
+-    }
+ }
+
+ /// Signs `message` with `key`, hashing it with the digest `digest_name` unless the algorithm takes none. The parameters
+@@ -620,8 +583,8 @@
+     let (r, s) = signature.split_at(signature.len() / 2);
+     // SAFETY: Making a signature takes no arguments.
+     let signature = EcdsaSignature::new(unsafe { sys::ECDSA_SIG_new() })?;
+-    let r = BigNum::from_bytes(r, false)?;
+-    let s = BigNum::from_bytes(s, false)?;
++    let r = BigNum::from_bytes(r)?;
++    let s = BigNum::from_bytes(s)?;
+     // SAFETY: The signature takes r and s; they are not freed here once it has.
+     check(unsafe { sys::ECDSA_SIG_set0(signature.as_ptr(), r.as_ptr(), s.as_ptr()) })?;
+     core::mem::forget(r);
+@@ -928,251 +891,6 @@
+     encoded
+ }
+
+-pub(crate) struct AlgorithmIdentifier {
+-    // The contents of the DER encoding of the algorithm's object identifier.
+-    pub(crate) oid: Vec<u8>,
+-    // The parameters, when they are an object identifier, such as the named curve of an EC key.
+-    pub(crate) curve: Option<Vec<u8>>,
+-    parameters_type: c_int,
+-}
+-
+-impl AlgorithmIdentifier {
+-    pub(crate) fn has_parameters(&self) -> bool {
+-        self.parameters_type != sys::V_ASN1_UNDEF
+-    }
+-}
+-
+-pub(crate) struct PublicKeyInfo {
+-    pub(crate) algorithm: AlgorithmIdentifier,
+-    pub(crate) raw_key: Vec<u8>,
+-    pub(crate) consumed: usize,
+-    // The key OpenSSL decoded, which it does not for ML-KEM.
+-    pub(crate) key: Option<Pkey>,
+-}
+-
+-pub(crate) struct PrivateKeyInfo {
+-    pub(crate) algorithm: AlgorithmIdentifier,
+-    pub(crate) raw_key: SecretBytes,
+-    pub(crate) consumed: usize,
+-    // The key OpenSSL decoded, which it does not for ML-DSA and ML-KEM.
+-    pub(crate) key: Option<Pkey>,
+-}
+-
+-fn object_identifier(object: *const sys::ASN1_OBJECT) -> Vec<u8> {
+-    // SAFETY: The object is live, and owns the data of the length it gives.
+-    unsafe { ak::slice_from_raw_parts(sys::OBJ_get0_data(object), sys::OBJ_length(object)).to_vec() }
+-}
+-
+-fn algorithm_identifier(algorithm: *const sys::X509_ALGOR) -> AlgorithmIdentifier {
+-    let mut object = ptr::null();
+-    let mut parameters_type = 0;
+-    let mut parameters = ptr::null();
+-    // SAFETY: The algorithm is live, and the outputs are live locals.
+-    unsafe {
+-        sys::X509_ALGOR_get0(
+-            &raw mut object,
+-            &raw mut parameters_type,
+-            &raw mut parameters,
+-            algorithm,
+-        );
+-    };
+-    let curve = (parameters_type == sys::V_ASN1_OBJECT).then(|| object_identifier(parameters.cast()));
+-    AlgorithmIdentifier {
+-        oid: object_identifier(object),
+-        curve,
+-        parameters_type,
+-    }
+-}
+-
+-// NB: The structure is in DER, so its SEQUENCE's length takes one byte, or one more than the count in that byte's low
+-//     bits. Version 0 follows as 02 01 00.
+-fn has_version_zero(der: &[u8]) -> bool {
+-    let Some(&length_byte) = der.get(1) else {
+-        return false;
+-    };
+-    let header_size = 2 + if length_byte & 0x80 != 0 {
+-        usize::from(length_byte & 0x7f)
+-    } else {
+-        0
+-    };
+-    der.get(header_size..header_size + 3) == Some(&[0x02, 0x01, 0x00])
+-}
+-
+-/// Parses the DER SubjectPublicKeyInfo at the start of `data`, which must be the encoding OpenSSL gives back for it.
+-pub(crate) fn parse_subject_public_key_info(data: &[u8]) -> Result<PublicKeyInfo, &'static str> {
+-    let invalid = "Invalid SubjectPublicKeyInfo";
+-    let mut cursor = data.as_ptr();
+-    // SAFETY: The cursor points into `data`, of the length given; a non-null result is owned.
+-    let public_key_info = PublicKeyInfoPointer::new(unsafe {
+-        sys::d2i_X509_PUBKEY(
+-            ptr::null_mut(),
+-            &raw mut cursor,
+-            c_long::try_from(data.len()).unwrap_or(c_long::MAX),
+-        )
+-    })
+-    .map_err(|_| invalid)?;
+-    // SAFETY: d2i advanced the cursor within `data`.
+-    let consumed = unsafe { cursor.offset_from(data.as_ptr()) } as usize;
+-    let input = &data[..consumed];
+-
+-    let mut algorithm = ptr::null_mut();
+-    let mut key_bits = ptr::null();
+-    let mut key_size = 0;
+-    // SAFETY: The structure is live, and the outputs are live locals.
+-    if unsafe {
+-        sys::X509_PUBKEY_get0_param(
+-            ptr::null_mut(),
+-            &raw mut key_bits,
+-            &raw mut key_size,
+-            &raw mut algorithm,
+-            public_key_info.as_ptr(),
+-        )
+-    } != 1
+-    {
+-        return failed().map_err(|_| invalid);
+-    }
+-    let algorithm = algorithm_identifier(algorithm);
+-    let key_size = usize::try_from(key_size).unwrap_or_default();
+-    // SAFETY: OpenSSL gives the key's bits, of `key_size` bytes, which the structure owns.
+-    let raw_key = unsafe { ak::slice_from_raw_parts(key_bits, key_size) }.to_vec();
+-
+-    // NB: OpenSSL runs the ML-KEM encapsulation key check when it decodes the key, but Web Crypto runs it at
+-    //     encapsulation. So an ML-KEM key is only checked to be in DER, without parameters.
+-    if matches!(KeyAlgorithm::from_oid(&algorithm.oid), Some(KeyAlgorithm::MlKem(_))) {
+-        if algorithm.has_parameters() {
+-            return Err("The algorithm takes no parameters");
+-        }
+-        // NB: The BIT STRING's contents end the encoding, and are its count of unused bits followed by the key.
+-        if *encoding(public_key_info.as_ptr(), sys::i2d_X509_PUBKEY) != *input || input[consumed - key_size - 1] != 0 {
+-            return Err("SubjectPublicKeyInfo is not in DER");
+-        }
+-        return Ok(PublicKeyInfo {
+-            algorithm,
+-            raw_key,
+-            consumed,
+-            key: None,
+-        });
+-    }
+-
+-    // SAFETY: The structure is live; a non-null result is owned.
+-    let key = Pkey::new(unsafe { sys::X509_PUBKEY_get(public_key_info.as_ptr()) })
+-        .map_err(|_| "Invalid or unsupported public key")?;
+-
+-    // NB: OpenSSL accepts BER, and parameters that an algorithm does not use. Its own encoding of the key is the DER
+-    //     encoding with the parameters that the algorithm takes, so any other input is not valid.
+-    if key
+-        .public_key_info()
+-        .map_err(|_| "SubjectPublicKeyInfo is not in DER")?
+-        != input
+-    {
+-        return Err("SubjectPublicKeyInfo is not in DER");
+-    }
+-    Ok(PublicKeyInfo {
+-        algorithm,
+-        raw_key,
+-        consumed,
+-        key: Some(key),
+-    })
+-}
+-
+-/// Parses the DER PrivateKeyInfo at the start of `data`, which must be the encoding OpenSSL gives back for it.
+-pub(crate) fn parse_private_key_info(data: &[u8]) -> Result<PrivateKeyInfo, &'static str> {
+-    let invalid = "Invalid PrivateKeyInfo";
+-    let mut cursor = data.as_ptr();
+-    // SAFETY: The cursor points into `data`, of the length given; a non-null result is owned.
+-    let private_key_info = PrivateKeyInfoPointer::new(unsafe {
+-        sys::d2i_PKCS8_PRIV_KEY_INFO(
+-            ptr::null_mut(),
+-            &raw mut cursor,
+-            c_long::try_from(data.len()).unwrap_or(c_long::MAX),
+-        )
+-    })
+-    .map_err(|_| invalid)?;
+-    // SAFETY: d2i advanced the cursor within `data`.
+-    let consumed = unsafe { cursor.offset_from(data.as_ptr()) } as usize;
+-    let input = &data[..consumed];
+-
+-    if *encoding(private_key_info.as_ptr(), sys::i2d_PKCS8_PRIV_KEY_INFO) != *input {
+-        return Err("PrivateKeyInfo is not in DER");
+-    }
+-
+-    // NB: OpenSSL also takes the version 1 OneAsymmetricKey of RFC 5958.
+-    if !has_version_zero(input) {
+-        return Err("Unsupported PrivateKeyInfo version");
+-    }
+-
+-    let mut algorithm = ptr::null();
+-    let mut private_key = ptr::null();
+-    let mut private_key_size = 0;
+-    // SAFETY: The structure is live, and the outputs are live locals.
+-    if unsafe {
+-        sys::PKCS8_pkey_get0(
+-            ptr::null_mut(),
+-            &raw mut private_key,
+-            &raw mut private_key_size,
+-            &raw mut algorithm,
+-            private_key_info.as_ptr(),
+-        )
+-    } != 1
+-    {
+-        return failed().map_err(|_| invalid);
+-    }
+-    let algorithm = algorithm_identifier(algorithm);
+-    let private_key_size = usize::try_from(private_key_size).unwrap_or_default();
+-    // SAFETY: OpenSSL gives the private key's octets, of `private_key_size` bytes, which the structure owns.
+-    let raw_key = unsafe { ak::slice_from_raw_parts(private_key, private_key_size) };
+-    let kind = KeyAlgorithm::from_oid(&algorithm.oid);
+-
+-    // https://www.rfc-editor.org/rfc/rfc8410#section-9
+-    // For all of the OIDs, the parameters MUST be absent.
+-    // https://www.rfc-editor.org/rfc/rfc9881#section-2
+-    // The contents of the parameters component for each algorithm MUST be absent.
+-    // NB: ML-KEM's parameters are absent likewise, and the outer encoding check above keeps whatever parameters were
+-    //     given.
+-    if !matches!(kind, Some(KeyAlgorithm::Rsa | KeyAlgorithm::Ec)) && algorithm.has_parameters() {
+-        return Err("The algorithm takes no parameters");
+-    }
+-
+-    // NB: The ML-DSA and ML-KEM privateKey choices are parsed after this, since OpenSSL also takes forms that Web Crypto
+-    //     does not, and refuses an expandedKey that is not valid before Web Crypto can reject that form.
+-    let mut decoded_key = None;
+-    if !matches!(kind, Some(KeyAlgorithm::MlDsa(_) | KeyAlgorithm::MlKem(_))) {
+-        // SAFETY: The structure is live; a non-null result is owned.
+-        let key = Pkey::new(unsafe { sys::EVP_PKCS82PKEY(private_key_info.as_ptr()) })
+-            .map_err(|_| "Invalid or unsupported private key")?;
+-
+-        if kind == Some(KeyAlgorithm::Rsa) {
+-            // https://www.rfc-editor.org/rfc/rfc3279#section-2.3.1
+-            // The parameters field MUST have ASN.1 type NULL for this algorithm identifier.
+-            if algorithm.parameters_type != sys::V_ASN1_NULL {
+-                return Err("RSA parameters must be NULL");
+-            }
+-
+-            // NB: OpenSSL accepts BER in the RSAPrivateKey, so it must be the key's own DER encoding.
+-            if *key.private_key_structure() != *raw_key {
+-                return Err("RSAPrivateKey is not in DER");
+-            }
+-
+-            // NB: OpenSSL also takes other versions, and otherPrimeInfos even in version 0. Keys of more than two primes
+-            //     are not supported, as in JWK import.
+-            if !has_version_zero(raw_key) {
+-                return Err("Unsupported RSAPrivateKey version");
+-            }
+-            if key.number(c"rsa-factor3").is_some() {
+-                return Err("RSA keys of more than two primes are not supported");
+-            }
+-        }
+-        decoded_key = Some(key);
+-    }
+-
+-    // NB: The private key is copied only once it has been checked.
+-    Ok(PrivateKeyInfo {
+-        algorithm,
+-        raw_key: SecretBytes::new(raw_key.to_vec()),
+-        consumed,
+-        key: decoded_key,
+-    })
+-}
+
+ owned!(Certificate, X509, X509_free);
+ owned!(CertificateStore, X509_STORE, X509_STORE_free);
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -44,9 +44,7 @@
+     EVP_PKEY,
+     EVP_PKEY_CTX,
+     OSSL_LIB_CTX,
+-    PKCS8_PRIV_KEY_INFO,
+     X509_ALGOR,
+-    X509_PUBKEY,
+ );
+
+ #[repr(C)]
+@@ -74,10 +72,6 @@
+ pub(crate) const EVP_CTRL_AEAD_GET_TAG: c_int = 0x10;
+ pub(crate) const EVP_CTRL_AEAD_SET_TAG: c_int = 0x11;
+
+-pub(crate) const V_ASN1_UNDEF: c_int = -1;
+-pub(crate) const V_ASN1_NULL: c_int = 5;
+-pub(crate) const V_ASN1_OBJECT: c_int = 6;
+-
+ unsafe extern "C" {
+     pub(crate) fn ERR_clear_error();
+     #[cfg(test)]
+@@ -94,10 +88,8 @@
+     pub(crate) fn OSSL_PARAM_construct_end() -> OSSL_PARAM;
+
+     pub(crate) fn BN_new() -> *mut BIGNUM;
+-    pub(crate) fn BN_secure_new() -> *mut BIGNUM;
+     pub(crate) fn BN_clear_free(number: *mut BIGNUM);
+     pub(crate) fn BN_bin2bn(bytes: *const u8, length: c_int, number: *mut BIGNUM) -> *mut BIGNUM;
+-    pub(crate) fn BN_bn2binpad(number: *const BIGNUM, bytes: *mut u8, length: c_int) -> c_int;
+
+     pub(crate) fn ECDSA_SIG_new() -> *mut ECDSA_SIG;
+     pub(crate) fn ECDSA_SIG_free(signature: *mut ECDSA_SIG);
+@@ -297,7 +289,6 @@
+         selection: c_int,
+         params: *mut OSSL_PARAM,
+     ) -> c_int;
+-    pub(crate) fn EVP_PKEY_get_bn_param(key: *const EVP_PKEY, name: *const c_char, number: *mut *mut BIGNUM) -> c_int;
+     #[cfg(test)]
+     pub(crate) fn EVP_PKEY_get_octet_string_param(
+         key: *const EVP_PKEY,
+@@ -393,46 +384,14 @@
+         ciphertext_length: usize,
+     ) -> c_int;
+
++    #[cfg(test)]
+     pub(crate) fn i2d_PUBKEY(key: *const EVP_PKEY, output: *mut *mut u8) -> c_int;
+-    pub(crate) fn i2d_PrivateKey(key: *const EVP_PKEY, output: *mut *mut u8) -> c_int;
+-    pub(crate) fn EVP_PKCS82PKEY(private_key_info: *const PKCS8_PRIV_KEY_INFO) -> *mut EVP_PKEY;
+-    pub(crate) fn d2i_PKCS8_PRIV_KEY_INFO(
+-        private_key_info: *mut *mut PKCS8_PRIV_KEY_INFO,
+-        input: *mut *const u8,
+-        length: c_long,
+-    ) -> *mut PKCS8_PRIV_KEY_INFO;
+-    pub(crate) fn i2d_PKCS8_PRIV_KEY_INFO(private_key_info: *const PKCS8_PRIV_KEY_INFO, output: *mut *mut u8) -> c_int;
+-    pub(crate) fn PKCS8_PRIV_KEY_INFO_free(private_key_info: *mut PKCS8_PRIV_KEY_INFO);
+-    pub(crate) fn PKCS8_pkey_get0(
+-        algorithm_object: *mut *const ASN1_OBJECT,
+-        key: *mut *const u8,
+-        key_length: *mut c_int,
+-        algorithm: *mut *const X509_ALGOR,
+-        private_key_info: *const PKCS8_PRIV_KEY_INFO,
+-    ) -> c_int;
+-    pub(crate) fn d2i_X509_PUBKEY(
+-        public_key: *mut *mut X509_PUBKEY,
+-        input: *mut *const u8,
+-        length: c_long,
+-    ) -> *mut X509_PUBKEY;
+-    pub(crate) fn i2d_X509_PUBKEY(public_key: *const X509_PUBKEY, output: *mut *mut u8) -> c_int;
+-    pub(crate) fn X509_PUBKEY_free(public_key: *mut X509_PUBKEY);
+-    pub(crate) fn X509_PUBKEY_get0_param(
+-        algorithm_object: *mut *mut ASN1_OBJECT,
+-        key: *mut *const u8,
+-        key_length: *mut c_int,
+-        algorithm: *mut *mut X509_ALGOR,
+-        public_key: *const X509_PUBKEY,
+-    ) -> c_int;
+-    pub(crate) fn X509_PUBKEY_get(public_key: *const X509_PUBKEY) -> *mut EVP_PKEY;
+     pub(crate) fn X509_ALGOR_get0(
+         object: *mut *const ASN1_OBJECT,
+         parameters_type: *mut c_int,
+         parameters: *mut *const c_void,
+         algorithm: *const X509_ALGOR,
+     );
+-    pub(crate) fn OBJ_length(object: *const ASN1_OBJECT) -> usize;
+-    pub(crate) fn OBJ_get0_data(object: *const ASN1_OBJECT) -> *const u8;
+ }
+
+ unsafe extern "C" {
+--- a/Libraries/LibCrypto/Rust/src/ml.rs
++++ b/Libraries/LibCrypto/Rust/src/ml.rs
+@@ -41,7 +41,7 @@
+ impl MlDsaSize {
+     const ALL: [Self; 3] = [Self::MlDsa44, Self::MlDsa65, Self::MlDsa87];
+
+-    fn public_key_size(self) -> usize {
++    pub(crate) fn public_key_size(self) -> usize {
+         match self {
+             Self::MlDsa44 => 1312,
+             Self::MlDsa65 => 1952,

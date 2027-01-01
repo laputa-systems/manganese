@@ -309,6 +309,7 @@ if [ "$variant" = static ]; then
         Libraries/LibCrypto/Rust/src/openssl.rs Libraries/LibCrypto/Rust/src/sys.rs \
         Libraries/LibCrypto/Rust/src/key.rs Libraries/LibCrypto/Rust/src/ml.rs \
         Libraries/LibCrypto/Rust/src/hybrid.rs Libraries/LibCrypto/Rust/src/ec.rs \
+        Libraries/LibCrypto/Rust/src/rsa.rs Libraries/LibCrypto/Rust/src/key_info.rs Libraries/LibCrypto/Rust/src/der.rs \
         Libraries/LibJS/Rust/Cargo.toml Libraries/LibJS/Rust/src/unicode.rs \
         Libraries/LibJS/Rust/src/runtime/finalization_registry.rs \
         Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
@@ -388,6 +389,10 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/ec-provider.patch"
     cp "$patches/ec-provider.rs" "$patches/page-rng.rs" "$root/Libraries/LibCrypto/Rust/src/"
     sha256sum "$patches/ec-provider.patch" "$patches/ec-provider.rs" "$patches/page-rng.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/rsa-provider.patch"
+    sha256sum "$patches/rsa-provider.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/der-provider.patch"
+    sha256sum "$patches/der-provider.patch"
     cp "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs" "$root/Libraries/LibCrypto/Rust/src/"
     sha256sum "$patches/aes-aead.patch" "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"

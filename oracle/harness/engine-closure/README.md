@@ -514,6 +514,52 @@ and 64 byte digests in both directions. Each side checks imported,
 generated and restored handles, compressed points, rejected scalar
 values, key/curve mismatches and incorrect signatures.
 
+The [RSA overlay](../engine-page/rsa-provider.patch) uses RustCrypto
+through its public key constructors, signing and blinded decryption
+APIs, and the renderer's existing random source. Web Crypto needs
+OAEP with arbitrary binary labels, configurable PSS salt lengths,
+and the existing key import and storage formats. The pinned Graviola
+API alone does not expose this combination. The donor lock adds
+only rsa 0.10.0, crypto-primes 0.7.2 and pkcs1 0.8.0, with the same
+versions and checksums as the browser workspace. Leave the system
+random source, default features and hazmat APIs disabled for this
+dependency.
+
+The [RSA comparison](rsa.rs) imports the workspace's Hydrogen test
+key. It checks storage order, JWK integers, PKCS#8 and SPKI, three
+Hydrogen operations and a generated 2048-bit pair. Exchange OAEP
+ciphertexts, PKCS#1 v1.5 signatures and PSS signatures at two salt
+lengths across the separate builds for all seven digest algorithms.
+Reject mismatched labels, changed messages, incorrect lengths and
+inconsistent CRT components. Check the confined renderer separately
+with the runtime journey on both browsers.
+
+RustCrypto's checked generation API has a 1024-bit minimum and a
+limited range of public exponents. Retain the upstream input validation
+and surface a provider refusal as an operation failure. The 2048-bit
+tests do not establish equivalence across the donor's entire legacy
+input range. Keep that compatibility check and independent review
+open before promotion.
+
+The [key envelope overlay](../engine-page/der-provider.patch) keeps
+LibCrypto's key handles and Web Crypto import API. It decodes SPKI
+and SEC 1 using spki 0.8.1 and sec1 0.8.1 from the existing lock.
+The two direct dependency edges introduce no new packages. The general PKCS#8 decoder also accepts
+OneAsymmetricKey extensions. Use the same library's borrowed DER
+reader for the narrower version-zero PrivateKeyInfo grammar and
+check the order of both attribute sets before discarding them.
+Keep the distinction between a valid prefix and complete input.
+An unsupported algorithm fails import. ML-KEM public material is
+checked at use, as in the pinned donor.
+
+The [envelope checks](key-info.rs) run against both implementations
+for all twelve supported algorithm identifiers. They cover trailing
+input, truncated structures, empty and populated attributes, EC keys
+with and without embedded parameters and compressed or uncompressed
+points, the Hydrogen RSA pair and the six module-lattice key types.
+The unmodified provider runs six tests and the replacement runs 26
+in each direction. This comparison does not cover XPI certificates.
+
 Compare the donor and replacement providers outside confinement.
 
 ```sh
@@ -527,7 +573,7 @@ lib=Libraries/LibCrypto/Rust
 mkdir -p "$copy/$lib/src"
 cp Cargo.lock "$copy/"
 cp "$lib/Cargo.toml" "$copy/$lib/"
-for file in lib openssl key sys ml hybrid ec; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
+for file in lib openssl key sys ml hybrid ec rsa key_info der; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
@@ -538,6 +584,8 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/okp.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/ml-provider.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/hybrid.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/ec-provider.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/rsa-provider.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/der-provider.patch"
 cp "$patches/ml-provider.rs" "$patches/ec-provider.rs" "$patches/page-rng.rs" "$copy/$lib/src/"
 mkdir -p "$copy/AK/Rust/src"
 awk '/^--- a\// { emit = ($2 == "a/AK/Rust/src/lib.rs") } emit' "$patches/page-entropy.patch" >"$copy/random.patch"
@@ -555,11 +603,11 @@ cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../cra
          /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp ml provider-mode hybrid ec; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp ml provider-mode hybrid ec rsa key-info; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 original=$(mktemp -d "$TMPDIR/original.XXXXXXXX")
 mkdir -p "$original/$lib/src"
-cat "$lib/src/lib.rs" "$patches/../engine-closure/provider-mode.rs" "$patches/../engine-closure/hybrid.rs" "$patches/../engine-closure/ec.rs" >"$original/$lib/src/lib.rs"
+cat "$lib/src/lib.rs" "$patches/../engine-closure/provider-mode.rs" "$patches/../engine-closure/hybrid.rs" "$patches/../engine-closure/ec.rs" "$patches/../engine-closure/rsa.rs" "$patches/../engine-closure/key-info.rs" >"$original/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUSTC_WRAPPER=
@@ -579,7 +627,12 @@ compare() {
 
 }
 vectors=$(mktemp -d "$TMPDIR/vectors.XXXXXXXX")
-mkdir "$vectors/donor" "$vectors/replacement"
+export RSA_ANCHOR="$vectors/fixture"
+mkdir "$vectors/donor" "$vectors/replacement" "$RSA_ANCHOR"
+for field in pkcs8 spki oaep pkcs1 message label pss; do
+    jaq -er --arg field "$field" '.[$field]' "$patches/../../../crates/web-crypto/tests/data/rsa-hydrogen.json" >"$vectors/hex"
+    xxd -r -p "$vectors/hex" "$RSA_ANCHOR/$field"
+done
 compare donor "$original" write "$vectors/donor"
 compare replacement "$copy" read "$vectors/donor"
 compare replacement "$copy" write "$vectors/replacement"
