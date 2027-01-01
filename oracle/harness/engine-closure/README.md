@@ -1016,6 +1016,39 @@ Ladybird's `LibJS/Rust/src/unicode.rs` assigns 0–3 to NFD, NFC, NFKD,
 NFKC. The producer expects 1, 0, 3, 2 respectively. Passing Ladybird's
 ordinals directly in a control copy failed both normalization tests.
 
+### LibUnicode fullwidth mapping
+
+The [fullwidth overlay](../engine-page/fullwidth.patch) retains
+LibUnicode's grapheme loop and the UTF-16 edit records used by layout.
+It applies the CLDR Halfwidth-Fullwidth rules for ASCII and the eight
+other narrow characters with fullwidth variants. For halfwidth
+forms, [node-build](#icu4x-and-ladybird-text-mapping) supplies NFKC on
+one unit or one kana and its voicing mark. These inputs never expand
+beyond two units. Normalizing a whole grapheme would also change
+unrelated compatibility characters or compose adjacent Hangul jamo.
+The C++ convenience wrapper returns an empty result directly. The
+donor asserts when its empty vector becomes a null UTF-16 view.
+The layout entry point accepts empty input and calls its allocator
+once in both implementations.
+
+Use the same pinned inputs as the [grapheme check](#libunicode-grapheme-boundaries).
+Set `GRAPHEME_TEST` to the absolute path of Unicode 17
+`auxiliary/GraphemeBreakTest.txt`. From the repository root run
+
+```sh
+agent-admit --memory-max 2400M -- cpu-slot run --cpus 2 -- unshare -Urn \
+    sh oracle/harness/engine-closure/fullwidth.sh
+```
+
+The [comparison](fullwidth.cpp) links the original and replacement
+objects under distinct names. Only the replacement uses the patched
+grapheme iterator. Check every scalar and lone surrogate, every pair
+in U+FF00–FFFF, all 126 kana-block and voice-mark pairs, mixed text
+with length changes, NULs and the 766 grapheme rows. Require the same
+units, ordered edit spans and single allocation. At `1f8ec02e` and
+`495196aa` all 1,181,697 cases matched. The two negative runs must
+each detect one difference, first in text and then in an edit offset.
+
 ### LibUnicode grapheme boundaries
 
 The [grapheme adapter](../engine-page/grapheme.patch) uses node-build's
