@@ -39,10 +39,13 @@ This is the single plan for this repository: all current and future work, and th
   It uses tiny-keccak for cSHAKE and KMAC. Differential checks against
   the pinned donor include key and output limits and invalid inputs.
   Both amd64 builds matched the 15 loopback WebCrypto fields from
-  `6bc993e8`. Argon2, public-key operations, block ciphers and certificate
-  handling still use OpenSSL. The musl link map still attributes
-  3,461,957 text bytes to `libcrypto.a`. The Crabc trace includes 1,063
-  distinct libcrypto members before section collection.
+  `6bc993e8`. The next overlay replaces AES-CBC and CTR through the
+  same LibCrypto interfaces. Both passed differential tests against
+  the pinned donor. Browser qualification of these two modes is open.
+  Argon2, public-key operations, other ciphers and certificate handling
+  still use OpenSSL. Before the CBC and CTR change, the musl link map
+  attributed 3,461,957 text bytes to `libcrypto.a`. The Crabc trace
+  included 1,063 distinct libcrypto members before section collection.
   Keep the gate closed until the complete link inventory,
   WebCrypto and certificate checks pass on both architectures.
   A stripped symbol table cannot establish absence.

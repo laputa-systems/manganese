@@ -33,11 +33,10 @@
 -        AesMode::Cbc => [sys::EVP_aes_128_cbc, sys::EVP_aes_192_cbc, sys::EVP_aes_256_cbc],
 -        AesMode::Ctr => [sys::EVP_aes_128_ctr, sys::EVP_aes_192_ctr, sys::EVP_aes_256_ctr],
          AesMode::Gcm => [sys::EVP_aes_128_gcm, sys::EVP_aes_192_gcm, sys::EVP_aes_256_gcm],
-@@ -454,10 +450,48 @@
+@@ -454,10 +450,47 @@
 
 -pub fn aes_cbc_cipher(encrypt: bool, key: &[u8], input: &[u8], iv: &[u8]) -> Result<Vec<u8>, CryptoError> {
 -    const IV_LENGTH: usize = 16;
-+// Padding and unpadding are supplied by the cipher library, not implemented here.
 +fn aes_cbc(encrypt: bool, padded: bool, key: &[u8], input: &[u8], iv: &[u8]) -> Result<Vec<u8>, CryptoError> {
 +    use cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::{NoPadding, Pkcs7}};
 
@@ -47,7 +46,7 @@
          return Err(CryptoError::Backend);
      }
 -    cipher(encrypt, aes, key, Some(iv), input, false)
-+    // Fleet CBC supports the unpadded 128- and 256-bit cases; AES-192 and padding use RustCrypto.
++    // Graviola supports raw CBC with 128- or 256-bit keys.
 +    if !padded && key.len() != 24 {
 +        let aes = graviola::hazmat::AesCbc::new(key).map_err(|_| CryptoError::Backend)?;
 +        let iv: &[u8; 16] = iv.try_into().map_err(|_| CryptoError::Backend)?;
@@ -78,7 +77,7 @@
 +        (24, false) => run!(aes::Aes192, NoPadding),
 +        _ => return Err(CryptoError::Backend),
 +    };
-+    // The padding may have held plaintext; don't leave it in the returned allocation.
++    // The caller can reuse the allocation's spare capacity.
 +    key::clear(&mut output[written..]);
 +    output.truncate(written);
 +    Ok(output.into_vec())
@@ -87,7 +86,7 @@
 +pub fn aes_cbc_cipher(encrypt: bool, key: &[u8], input: &[u8], iv: &[u8]) -> Result<Vec<u8>, CryptoError> {
 +    aes_cbc(encrypt, true, key, input, iv)
  }
-@@ -471,17 +505,3 @@
+@@ -471,17 +504,3 @@
  ) -> Result<Vec<u8>, CryptoError> {
 -    const BLOCK_LENGTH: usize = 16;
 -
@@ -106,12 +105,12 @@
 -    Ok(output)
 +    aes_cbc(encrypt, false, key, input, iv)
  }
-@@ -527,3 +547,3 @@
+@@ -527,3 +546,3 @@
  fn aes_ctr_cipher_whole_block_counter(
 -    encrypt: bool,
 +    _encrypt: bool,
      key: &[u8],
-@@ -532,4 +552,17 @@
+@@ -532,4 +551,17 @@
  ) -> Result<Vec<u8>, CryptoError> {
 -    let aes = aes_cipher(AesMode::Ctr, key)?;
 -    cipher(encrypt, aes, key, Some(counter), input, false)
@@ -131,3 +130,35 @@
 +    }
 +    Ok(output.into_vec())
  }
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -289,12 +289,19 @@
+         pointer: *mut c_void,
+     ) -> c_int;
+     pub(crate) fn EVP_CIPHER_CTX_set_flags(context: *mut EVP_CIPHER_CTX, flags: c_int);
++    #[cfg(test)]
+     pub(crate) fn EVP_CIPHER_CTX_set_padding(context: *mut EVP_CIPHER_CTX, padding: c_int) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_128_cbc() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_192_cbc() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_256_cbc() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_128_ctr() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_192_ctr() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_256_ctr() -> *const EVP_CIPHER;
+     pub(crate) fn EVP_aes_128_gcm() -> *const EVP_CIPHER;
+     pub(crate) fn EVP_aes_192_gcm() -> *const EVP_CIPHER;
+--- a/Libraries/LibCrypto/Rust/src/openssl.rs
++++ b/Libraries/LibCrypto/Rust/src/openssl.rs
+@@ -1123,6 +1123,7 @@
+     }
+
+     /// Makes a block cipher take only whole blocks, and add no padding to them. This is for after `init`.
++    #[cfg(test)]
+     pub(crate) fn disable_padding(&mut self) -> Result<(), CryptoError> {
+         // SAFETY: The context is live.
+         check(unsafe { sys::EVP_CIPHER_CTX_set_padding(self.as_ptr(), 0) })

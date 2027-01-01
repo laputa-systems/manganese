@@ -305,6 +305,8 @@ if [ "$variant" = static ]; then
     sha256sum "$patches/graviola.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/derivation.patch"
     sha256sum "$patches/derivation.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/aes-stream.patch"
+    sha256sum "$patches/aes-stream.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"
     sha256sum "$patches/html-syntax-parsing.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-nodes.patch"
