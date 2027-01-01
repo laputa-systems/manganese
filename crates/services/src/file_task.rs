@@ -71,8 +71,7 @@ impl<'a> Parent<'a> {
         check_leaf(leaf)?;
         bounded(|| {
             self.enter()?;
-            // SAFETY: leaf is NUL-terminated and the child has verified its private cwd.
-            check(unsafe { libc::syscall(libc::SYS_mkdir, leaf.as_ptr(), mode.bits()) })
+            mkdir_leaf(leaf, mode)
         })
     }
 
@@ -90,6 +89,24 @@ impl<'a> Parent<'a> {
     }
 }
 
+// The x86-64 appliance traces the non-at syscalls. Linux arm64 only has the at variants.
+#[cfg(target_arch = "x86_64")]
+fn mkdir_leaf(leaf: &CStr, mode: Mode) -> Result<()> {
+    // SAFETY: leaf is NUL-terminated and the child has verified its private cwd.
+    check(unsafe { libc::syscall(libc::SYS_mkdir, leaf.as_ptr(), mode.bits()) })
+}
+
+#[cfg(target_arch = "aarch64")]
+fn mkdir_leaf(leaf: &CStr, mode: Mode) -> Result<()> {
+    fs::mkdirat(fs::CWD, leaf, mode)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn rename_leaf(from: &CStr, to: &CStr) -> Result<()> {
+    fs::renameat(fs::CWD, from, fs::CWD, to)
+}
+
+#[cfg(target_arch = "x86_64")]
 fn rename_leaf(from: &CStr, to: &CStr) -> Result<()> {
     // SAFETY: both names are single NUL-terminated components of the verified cwd.
     check(unsafe { libc::syscall(libc::SYS_rename, from.as_ptr(), to.as_ptr()) })
@@ -109,22 +126,34 @@ fn open_leaf(leaf: &CStr, flags: OFlags, mode: Mode) -> Result<OwnedFd> {
 }
 
 fn is_fifo(leaf: &CStr) -> Result<bool> {
+    match leaf_mode(leaf) {
+        Ok(mode) => Ok(fs::FileType::from_raw_mode(mode) == fs::FileType::Fifo),
+        Err(Errno::NOENT) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn leaf_mode(leaf: &CStr) -> Result<libc::mode_t> {
+    Ok(fs::statat(fs::CWD, leaf, fs::AtFlags::SYMLINK_NOFOLLOW)?.st_mode)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn leaf_mode(leaf: &CStr) -> Result<libc::mode_t> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: Linux x86-64 lstat writes one stat on success and leaf is NUL-terminated.
     if unsafe { libc::syscall(libc::SYS_lstat, leaf.as_ptr(), stat.as_mut_ptr()) } < 0 {
-        return match last_error() {
-            Errno::NOENT => Ok(false),
-            error => Err(error),
-        };
+        return Err(last_error());
     }
     // SAFETY: lstat initialized the result.
-    Ok(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFIFO)
+    Ok(unsafe { stat.assume_init() }.st_mode)
 }
 
 fn last_error() -> Errno {
     Errno::from_io_error(&io::Error::last_os_error()).unwrap_or(Errno::IO)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn check(result: libc::c_long) -> Result<()> {
     if result < 0 { Err(last_error()) } else { Ok(()) }
 }
@@ -249,9 +278,16 @@ impl Child {
 fn spawn(run: impl FnOnce(&UnixStream) -> bool) -> Result<Child> {
     let (reader, writer) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
     let writer = UnixStream::from(writer);
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: only preallocated, signal-safe file and socket operations run in the child.
     // The private cwd is discarded by _exit without unwinding the forked Rust stack.
     let pid = unsafe { libc::syscall(libc::SYS_fork) } as libc::pid_t;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: SIGCHLD alone copies memory, the descriptor table and cwd. A null stack selects the
+    // child's copy of this stack. No pointers are used and only signal-safe operations follow.
+    let pid = unsafe {
+        libc::syscall(libc::SYS_clone, libc::SIGCHLD as libc::c_ulong, 0usize, 0usize, 0usize, 0usize)
+    } as libc::pid_t;
     if pid < 0 { return Err(last_error()); }
     if pid == 0 {
         drop(reader);
@@ -296,6 +332,45 @@ fn receive<T: Reply>(reader: &UnixStream) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaf_operations_preserve_cwd_and_reject_special_files() -> io::Result<()> {
+        let cwd = std::env::current_dir()?;
+        let root = std::env::temp_dir().join(format!("file-leaves-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let pin = walk(None, &root)?;
+        let parent = Parent::new(&root, pin.as_fd())?;
+        parent.mkdir(c"folder", Mode::RWXU)?;
+        assert!(root.join("folder").is_dir());
+        assert_eq!(parent.mkdir(c"folder", Mode::RWXU), Err(Errno::EXIST));
+        assert_eq!(parent.mkdir(c"", Mode::RWXU), Err(Errno::INVAL));
+        let max_leaf = CString::new(vec![b'x'; 255])?;
+        parent.mkdir(&max_leaf, Mode::RWXU)?;
+        let too_long = CString::new(vec![b'x'; 256])?;
+        assert_eq!(parent.mkdir(&too_long, Mode::RWXU), Err(Errno::NAMETOOLONG));
+
+        let mut file = File::from(parent.open(c"\xff", OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL, Mode::RWXU)?);
+        std::io::Write::write_all(&mut file, b"new")?;
+        drop(file);
+        std::fs::write(root.join("target"), b"old")?;
+        std::os::unix::fs::symlink("target", root.join("link"))?;
+        let read = |leaf| parent.open(leaf, OFlags::RDONLY, Mode::empty());
+        assert_eq!(read(c"link").unwrap_err(), Errno::LOOP);
+        parent.rename(c"\xff", c"link")?;
+        assert_eq!(std::fs::read(root.join("target"))?, b"old");
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut File::from(read(c"link")?), &mut bytes)?;
+        assert_eq!(bytes, b"new");
+        assert_eq!(read(c"\xff").unwrap_err(), Errno::NOENT);
+
+        fs::mkfifoat(&pin, c"pipe", Mode::RWXU)?;
+        assert_eq!(read(c"pipe").unwrap_err(), Errno::INVAL);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let blocked = execute(deadline, || fs::openat(&pin, c"pipe", OFlags::RDONLY, Mode::empty()));
+        assert_eq!(blocked.unwrap_err(), Errno::TIMEDOUT);
+        assert_eq!(std::env::current_dir()?, cwd);
+        std::fs::remove_dir_all(root)
+    }
 
     #[test]
     fn retained_directory_follows_the_pin_after_replacement() -> io::Result<()> {

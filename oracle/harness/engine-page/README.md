@@ -1005,6 +1005,37 @@ startup, allocation and exit. This does not test guest page sizes,
 the Ladybird dependency archives, the collector or a browser. Keep
 MNG-130 open until the target donor passes and an amd64 donor fails.
 
+### ARM64 file services
+
+Use the runtime inputs above and an XSH checkout containing
+`9fd9ac281543b19bac8185f9e06364c143705d50`. Both architectures use
+the [same pinned linker](crabc_linker_linux.sh). The ARM64 test link
+explicitly requests static PIE since rustc otherwise passes `-no-pie`
+for this target. Check the resulting ELF before sending it to Sentry.
+
+```sh
+export XSH_SOURCE="$HOME/repos/laputa-systems/xsh"
+agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 2 -- \
+    sh oracle/harness/engine-page/replay.sh --check-arm64-services
+```
+
+The Sentry Linux guest passed 30 library tests on Crabc, including
+the three required file tasks. Two runs returned
+`dcb47787effb7f2c4d998e953b119c1e6619fd009b012fd661b02fd53a1cf8b8`.
+The amd64 musl build passed the same tests and 11 channel tests.
+Run `cargo test --offline --locked -p services --target x86_64-unknown-linux-musl`
+with loopback available to exercise the channel tests.
+
+Linux arm64 uses the verified child working directory for
+`mkdirat`, `renameat` and non-following `fstatat`. A private child
+created with `clone(SIGCHLD)` can change directories without changing
+the caller's directory. The x86-64 helper retains the appliance's
+`mkdir`, `rename`, `lstat` and `fork` calls. Both targets reject a
+stale parent and reading a FIFO, replace a symlink itself on rename,
+and time out a blocked open. The browser host check still stops at
+the x86-64 sandbox. This probe does not qualify another policy or
+run a browser role.
+
 ### ARM64 dependency probe
 
 Use the same runtime inputs and Sentry SSH setup as above. Set

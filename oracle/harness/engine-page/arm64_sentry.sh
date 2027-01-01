@@ -24,6 +24,18 @@ exec agent-admit -- docker run --rm -i --pull=never --platform linux/arm64 \
         chmod 500 /tmp/check
         case "$2" in
             probe) timeout 15 /tmp/check || { echo "Guest probe exited with $?" >&2; exit 1; } ;;
+            services)
+                cd /tmp
+                timeout 45 ./check --test-threads=1 >result 2>&1 || { cat result >&2; exit 1; }
+                cat result >&2
+                awk "
+                    /^test file_task::tests::leaf_operations_preserve_cwd_and_reject_special_files [.][.][.] ok$/ { leaf++ }
+                    /^test file_task::tests::replaced_parent_cannot_redirect_a_mutation [.][.][.] ok$/ { parent++ }
+                    /^test file_task::tests::retained_directory_follows_the_pin_after_replacement [.][.][.] ok$/ { pin++ }
+                    /^test result: ok[.] [0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;/ { passed=\$4 }
+                    END { exit !(leaf == 1 && parent == 1 && pin == 1 && passed >= 30) }
+                " result || exit 1
+                ;;
             geometry)
                 cd /tmp
                 timeout 20 /tmp/check >result 2>&1 || { cat result >&2; exit 1; }
@@ -57,6 +69,7 @@ exec agent-admit -- docker run --rm -i --pull=never --platform linux/arm64 \
 
 run_on_sentry "$wpt_stage/probe"
 case "$variant" in
+    arm64-services) run_on_sentry "$wpt_stage/arm64-services" services ;;
     arm64-ports) run_on_sentry "$wpt_stage/arm64-ports" ;;
     arm64-gc) run_on_sentry "$wpt_stage/arm64-gc" gc ;;
     arm64-geometry)

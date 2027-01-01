@@ -16,6 +16,7 @@ case "$#:${1:-}" in
     1:--static-crabc) variant=static; runtime=crabc ;;
     1:--static-crabc-browser) variant=static; runtime=crabc-browser ;;
     1:--check-arm64-runtime) variant=arm64-runtime ;;
+    1:--check-arm64-services) variant=arm64-services ;;
     1:--check-arm64-ports) variant=arm64-ports ;;
     1:--check-arm64-gc) variant=arm64-gc ;;
     1:--check-arm64-geometry) variant=arm64-geometry ;;
@@ -35,6 +36,7 @@ case "$#:${1:-}" in
         echo 'C++ inputs with ARM64_LIBSTDCXX set to the pinned libstdc++-dev APK. Run the'
         echo 'static C++ probe over SSH in the ARM64 Linux VM on Sentry macOS. Cross-builds run'
         echo 'offline on Threadripper. Leave SSH available to the outer command.'
+        echo 'For --check-arm64-services add XSH_SOURCE to the runtime inputs.'
         echo 'For --check-arm64-ports or --check-arm64-gc set LADYBIRD_ROOT and ARM64_LINUX_HEADERS to the'
         echo 'system allocator checkout and Alpine linux-headers-7.0.0-r1.apk. Cache the locked'
         echo 'Cargo inputs and pinned vcpkg downloads before running the offline build.'
@@ -63,7 +65,7 @@ if [ "$variant" = arm64-geometry ]; then
     : "${LADYBIRD_ROOT:?}" "${AURORA_KERNEL_DIST:?}"
     root=$LADYBIRD_ROOT
 fi
-if [ "$variant" = arm64-runtime ] || [ "$variant" = arm64-geometry ]; then
+if [ "$variant" = arm64-runtime ] || [ "$variant" = arm64-geometry ] || [ "$variant" = arm64-services ]; then
     test "$scratch" = "$project/.work/tmp" || fail 'use this checkout for the ARM64 check'
     . "$patches/arm64_sentry.sh"
     exit 0

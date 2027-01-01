@@ -16,12 +16,8 @@ case "$target" in
 esac
 mkdir "$out"
 : "${CRABC_STATIC:?point to the pinned x86-64 Crabc static archive}"
-: "${XSH_SOURCE:?point to the XSH checkout containing the pinned linker}"
-revision=9fd9ac281543b19bac8185f9e06364c143705d50
 linker=$out/crabc-linker.sh
-git -C "$XSH_SOURCE" show "$revision:dev/crabc-linker.sh" >"$linker"
-printf '%s  %s\n' 2fef435174ef9c566f17b98f8baa6ff2f4f6bd35cf43d58b49e4062332bb5666 "$linker" | sha256sum -c -
-chmod +x "$linker"
+sh oracle/harness/engine-page/crabc_linker_linux.sh "$linker"
 if [ "$target" = browser ]; then
     # Cargo can move the binary away from rustc's temporary link directory.
     # Preserve the trace beside the pinned linker before rustc cleans up.
