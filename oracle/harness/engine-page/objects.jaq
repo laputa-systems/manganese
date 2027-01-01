@@ -10,7 +10,7 @@ select($objects[$rel] or
        ($rel | startswith("Libraries/LibTest/CMakeFiles/LibTestMain.dir/"))) |
 .file as $file | select($file | startswith($root + "/") and test("^[a-zA-Z0-9_./+-]+$")) |
 .command | split(" -o ") | select(length == 2 and .[1] == ($rel + " -c " + $file)) |
-.[0] | split(" ") | select(.[0] == "/usr/bin/clang++" and index("-march=x86-64-v2") != null) |
+.[0] | split(" ") | select(.[0] == "/usr/bin/clang++" and (map(select(startswith("-march="))) == [$march])) |
 select(all(.[];
     test("^[a-zA-Z0-9_.,/:+=-]+$") or
     . == "-DLADYBIRD_BUNDLED_LIBAVCODEC=\\\"libavcodec-ladybird.so.63\\\"" or

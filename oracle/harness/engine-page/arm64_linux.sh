@@ -61,7 +61,7 @@ sha256sum /usr/bin/clang++ /usr/bin/ld.lld "$wpt_stage/runtime.tar.xz" \
     "$wpt_stage/cxx.apk" "$wpt_stage/probe"
 rustc -vV
 mv "$wpt_stage/probe" "$output/probe"
-if [ "$variant" = arm64-ports ]; then
+if [ "$variant" = arm64-ports ] || [ "$variant" = arm64-gc ]; then
     . oracle/harness/engine-page/arm64_ports.sh
-    mv "$wpt_stage/ports" "$output/ports"
+    mv "$wpt_stage/$variant" "$output/$variant"
 fi
