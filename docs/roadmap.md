@@ -134,7 +134,7 @@ This is the single plan for this repository: all current and future work, and th
   43/49 at `495196aa`. The [direct host](../oracle/harness/engine-host/README.md)
   applied 3/3 at both. The four [previous conflicts](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
   remained. Two more affected audio decode callbacks and mouse event
-  geometry. The newer donor was neither built nor qualified. MNG-128
+  geometry. That rehearsal stopped before compiling. MNG-128
   establishes repeatability at the pin only.
 
   Reproduce on clean source trees with `patch -p1 --batch --forward -F0`
@@ -143,10 +143,26 @@ This is the single plan for this repository: all current and future work, and th
   the Wasm interpreter and Vanadium `f4302e26` listener-count and client.
   Compare engine-host driver, fetch and webview separately. The 117
   engine-page patch files include 70 targeting `crates/`. Neither
-  count measures integration effort. At the next refresh compare the
-  fixes that can be dropped, the builds, generated bindings, affected
-  journeys and remaining deployment work on each host. Start by testing
-  upstream weak-token cleanup without the local patch.
+  count measures integration effort.
+
+  **First compiled refresh.** The [reproduction instructions and results](https://github.com/laputa-systems/manganese/blob/6e66726c90a442436a1171c8e0b3687745b7689e/oracle/harness/engine-page/README.md#building-the-newer-ladybird-revision)
+  cover Manganese `177c81d5` with Ladybird `495196aa` and
+  [Vanadium `a4b8609f`](https://github.com/laputa-systems/vanadium/commit/a4b8609fdc02138cd31cac4e935f31b1fa4a9038).
+  Upstream weak-token cleanup replaced one overlay. The other five
+  conflicts required adaptations. Building exposed further changes to
+  proxy exports, frame and font resources, input tracing and VM cleanup.
+  The static replay selected 956 C++ units, up from 951, and the same
+  14 Rust archives. All 170 collector cases and two small-cage cases
+  passed. Both Crabc and musl passed 103 journeys, 178 protected
+  documents in each profile and the Tinyland Hacker News replay.
+  GitHub still loaded neither scripts nor stylesheets. The two dynamic
+  CSS request controls failed at both pins and passed in static replay.
+
+  Keep the production pins unchanged. Repeat with the newer native
+  providers and build the direct host for a like-for-like comparison.
+  Measure removable adaptations and the remaining deployment work
+  on both paths at the next refresh. Threadripper retains the evidence
+  in `~/.local/share/manganese/upstream-177c81d5/495196aa/`.
 
   Replaying [Hacker News](../oracle/harness/engine-page/README.md#browsing-a-signed-out-hacker-news-thread)
   with the published `6dca7b73` missed the first Tinyland frame. Without
