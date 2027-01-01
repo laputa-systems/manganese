@@ -257,6 +257,7 @@ if [ "$variant" = static ]; then
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
         AK/Rust/src/lib.rs AK/Rust/src/region.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
         Libraries/LibURL/Rust/src/url/scheme.rs Libraries/LibCrypto/Rust/src/lib.rs \
+        Libraries/LibCrypto/Rust/Cargo.toml \
         Libraries/LibJS/Rust/Cargo.toml Libraries/LibJS/Rust/src/unicode.rs \
         Libraries/LibJS/Rust/src/runtime/finalization_registry.rs \
         Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
@@ -295,6 +296,8 @@ if [ "$variant" = static ]; then
     cp "$patches/normalization.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/normalization.patch"
     sha256sum "$patches/normalization.patch" "$patches/normalization.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/graviola.patch"
+    sha256sum "$patches/graviola.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"
     sha256sum "$patches/html-syntax-parsing.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-nodes.patch"
@@ -331,10 +334,17 @@ if [ "$variant" = static ]; then
 else
     set -- env RUSTC_WRAPPER= CPLUS_INCLUDE_PATH="$1" cmake --build Build/release --target LibWeb --parallel "$CPU_SLOT_COUNT"
 fi
+set -- --chdir "$PWD" -- "$@"
+if [ "$variant" = static ]; then
+    # LibCrypto shares the browser's locked Graviola and RustCrypto sources.
+    set -- --ro-bind "$host_cargo/git" "$CARGO_HOME/git" \
+        --overlay-src "$CARGO_HOME/registry" --overlay-src "$host_cargo/registry" \
+        --ro-overlay "$CARGO_HOME/registry" "$@"
+fi
 run_job bwrap --die-with-parent --unshare-user --ro-bind / / --dev /dev --proc /proc \
     --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay "$root" "$wpt_overlay_work" "$PWD" \
     --overlay-src /usr --overlay-src "$PWD/Build/tools/root/usr" --overlay-src "$PWD/Build/qt/root/usr" \
-    --overlay-src "$PWD/Build/media/root/usr" --ro-overlay /usr --chdir "$PWD" -- \
+    --overlay-src "$PWD/Build/media/root/usr" --ro-overlay /usr \
     "$@"
 if [ "$variant" = static ]; then
     cd "$project"

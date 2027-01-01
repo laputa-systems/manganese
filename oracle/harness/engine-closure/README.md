@@ -356,6 +356,71 @@ sandbox qualification, real media support or the page protocol. Other
 pages, fonts, optional drivers and dynamic loading paths may require
 omitted files. The [embedded worker](../engine-page/README.md) runs a different workload.
 
+## Ladybird digest and HMAC providers
+
+The static page replay patches `LibCrypto` behind `sha_digest` and
+`hmac_sign`. Graviola supplies SHA-256, SHA-384 and SHA-512. The SHA-1
+and SHA-3 variants use RustCrypto with `SimpleHmac`, which accepts SHA-3's
+digest interface. The browser workspace already pins the five additional
+packages in the donor lockfile. The overlay leaves existing package
+versions unchanged. Populate both Cargo caches before replay. The donor
+build reads the browser's Git and registry sources offline with
+`--locked`. The original Ladybird checkout stays unchanged.
+
+For a differential test, run the following from Manganese with the same
+`LADYBIRD_ROOT` and `TMPDIR` as the static page build. Only this comparison
+appends [the reference calls](libcrypto.rs) to the temporary crate. It
+links the donor's dynamic libcrypto to run the original implementations.
+The test compares 91 digests and 728 tags over seven algorithms, thirteen
+message lengths and eight key lengths including zero.
+
+```sh
+(
+set -eu
+patches=$PWD/oracle/harness/engine-page
+host_cargo=${CARGO_HOME:-$HOME/.cargo}
+copy=$(mktemp -d "$TMPDIR/libcrypto.XXXXXXXX")
+cd "$LADYBIRD_ROOT"
+lib=Libraries/LibCrypto/Rust
+mkdir -p "$copy/$lib/src"
+cp Cargo.lock "$copy/"
+cp "$lib/Cargo.toml" "$copy/$lib/"
+cp "$lib/src/lib.rs" "$copy/$lib/src/"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
+cat "$patches/../engine-closure/libcrypto.rs" >>"$copy/$lib/src/lib.rs"
+deps=$PWD/Build/release-deps/x64-linux-dynamic
+export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
+export CARGO_TARGET_DIR="$TMPDIR/crypto-test" RUSTC_WRAPPER=
+export RUSTFLAGS="-Ctarget-feature=-crt-static -Lnative=$deps/lib -Clink-arg=-lcrypto"
+export LADYBIRD_LINKS_AK=1 LADYBIRD_STATIC_FLY_STRINGS="$PWD/Build/release/AK/Utf16StaticFlyStrings.rs"
+export LLVM_LIBC_INCLUDE_DIR="$deps/include/llvm-libc"
+export LADYBIRD_PYTHON="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin/python3.13"
+agent-admit --memory-max 3G -- cpu-slot run --cpus 2 -- \
+    bwrap --die-with-parent --unshare-user --unshare-net --ro-bind / / --proc /proc --dev /dev \
+    --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay-src "$copy" --ro-overlay "$PWD" \
+    --ro-bind "$host_cargo/git" "$CARGO_HOME/git" \
+    --overlay-src "$CARGO_HOME/registry" --overlay-src "$host_cargo/registry" --ro-overlay "$CARGO_HOME/registry" \
+    --chdir "$PWD" -- cargo test -j2 --target x86_64-unknown-linux-musl --offline --locked \
+    --lib --no-default-features -p libcrypto_rust
+)
+```
+
+For each unstripped browser, inspect the two entry points separately
+from the complete archive inventory.
+
+```sh
+symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign)$' | paste -sd, -)
+test -n "$symbols"
+llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
+```
+
+Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
+`Runtime.evaluate` with promise resolution on each browser. Compare all
+fields with the previous build, including a rejected HMAC verification.
+The provider change covers digest and HMAC calls. Other LibCrypto
+operations, including key derivation, signature handling and block
+ciphers, still require OpenSSL.
+
 ## ICU4X and Ladybird text mapping
 
 Use [node-build's standalone producer](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/docs/ICU4X.md)

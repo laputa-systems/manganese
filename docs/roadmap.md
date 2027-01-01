@@ -34,10 +34,13 @@ This is the single plan for this repository: all current and future work, and th
   `EVP_PKEY_new` and `OSSL_PROVIDER_load`. Check the full published
   digest below and run `llvm-nm -j --defined-only "$published"` to
   reproduce. The network transport already uses Rustls and Graviola.
-  Ladybird's Rust LibCrypto calls OpenSSL behind its own interface.
-  Replace that backend with the fleet provider, retain the public
-  engine interfaces and compare the existing WebCrypto and certificate
-  tests. Require a clean link inventory as well as behavior checks.
+  The amd64 static replay now uses [Graviola and RustCrypto](../oracle/harness/engine-closure/README.md#ladybird-digest-and-hmac-providers)
+  for all seven LibCrypto digest and HMAC variants. Both browser builds
+  matched the 15 loopback WebCrypto fields from `d7a1362e`. Their two
+  entry points no longer call OpenSSL directly. Other operations still
+  use it. The musl link map still attributes 3,461,957 text bytes to
+  `libcrypto.a`. Keep the gate closed until the complete link inventory,
+  WebCrypto and certificate checks pass on both architectures.
   A stripped symbol table cannot establish absence.
 
   **ICU4C removal.** The amd64 static page replay uses Ladybird’s
