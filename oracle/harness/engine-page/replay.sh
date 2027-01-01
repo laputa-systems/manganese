@@ -288,6 +288,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Rust/src/css/element_states.rs Libraries/LibWeb/Rust/src/html/radio_button_group.rs \
         Libraries/LibWeb/Rust/src/html/option.rs \
         Libraries/LibWeb/Rust/src/css/style/scope_sheets.rs "$dom/element_steps.rs" Libraries/LibWeb/Rust/src/html/meta.rs \
+        Libraries/LibWeb/Rust/src/html/accessibility_testing.rs \
         Libraries/LibWeb/Rust/src/html/parser.rs "$bindings/loader/source_highlighter.rs" \
         "$bindings/page/pointers/legacy_mouse.rs" "$bindings/page/pointers/wheel.rs" \
         Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
@@ -383,6 +384,8 @@ if [ "$variant" = static ]; then
     sha256sum "$patches/aes-aead.patch" "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"
     sha256sum "$patches/html-syntax-parsing.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/accessibility-format.patch"
+    sha256sum "$patches/accessibility-format.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-nodes.patch"
     sha256sum "$patches/dom-nodes.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-events.patch"

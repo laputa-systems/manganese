@@ -1,0 +1,18 @@
+--- a/Libraries/LibWeb/Rust/src/html/accessibility_testing.rs
++++ b/Libraries/LibWeb/Rust/src/html/accessibility_testing.rs
+@@ -151,13 +151,13 @@
+     write!(out, "{:indentation$}n{label} ", "", indentation = depth * 2)?;
+     out.push_str(kept.role.filter(|role| !role.is_empty()).unwrap_or("(no role)"));
+
+-    let quoted_field = |out: &mut String, name: &str, value: &Utf16String| {
++    let quoted_field = |out: &mut String, name: &str, value: &Utf16String| -> core::fmt::Result {
+         if !value.is_empty() {
+             write!(out, " {name}={}", quoted(value))?;
+         }
+         Ok(())
+     };
+-    let number_field = |out: &mut String, name: &str, value: i32, default: i32| {
++    let number_field = |out: &mut String, name: &str, value: i32, default: i32| -> core::fmt::Result {
+         if value != default {
+             write!(out, " {name}={value}")?;
+         }
