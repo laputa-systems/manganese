@@ -223,6 +223,34 @@ bytes at file offset 17,341,966. The records occupy 85,800 bytes at
 `sha256sum -c SHA256SUMS`. This adds two matches to the original
 inventory and leaves the remaining provenance work open.
 
+At `d877b4fe` also verify the two-column scalar table and seven
+NUL-separated string tables in [the regex provider](#libunicode-character-properties).
+Use the node-build checkout from the page build. Keep the atlas,
+compiled inputs and URL object matched to that build.
+
+```sh
+digest=eb63a12439f3fd9199886808275900229a5638fb0ee88d3c3c528eca7b811e60
+export_zip="$NODE_BUILD/build/cache/icu4x/icuexport-$digest.zip"
+printf '%s  %s\n' "$digest" "$export_zip" | sha256sum -c - || exit 1
+set -- "$@" --suffix-object "$inputs/url.o" --emoji-export "$export_zip"
+python3 -B "$tool" "$@" >"$inputs/with-emoji.json" || exit 1
+python3 -B "$tool" "$@" --verify "$inputs/with-emoji.json"
+```
+
+The checker reads the seven ICU 78.3 TOML properties directly from
+the export with `jaq`. It validates the property IDs and scalar range
+order, then locates the little-endian pairs and ordered UTF-8 strings.
+The two scalar sets are identical and stored once. With 13 extension
+scripts the two amd64 executables each matched 35 resources. Their
+sizes, digests and notice references agree across runtimes. The eight
+emoji tables account for 86,397 bytes. Verify the reports with
+`sha256sum -cs SHA256` in `~/.local/share/manganese/assets-d877b4fe`
+on Threadripper. Run `python3 -B -m unittest test_run.EmbeddedResources`
+in this directory to check detection of changed ranges, a missing
+separator and inconsistent source tables. The reports cover these
+known resources. They leave the remaining generated data, JPEG profile
+and preload list reviews open.
+
 ## Reproduce
 
 Use a clean checkout with the existing [test-web build](../wpt/README.md#local-browser-contracts)

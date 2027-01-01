@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Iterator
 import hashlib
+import io
 import json
 import mmap
 from pathlib import Path
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 from typing import TypedDict
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wpt'))
 import capture
@@ -72,6 +74,44 @@ def compiled_assets(binary: mmap.mmap, directory: Path) -> Iterator[Match]:
         yield locate_bytes(binary, f'{name}:{section}', notice, data)
 
 
+EMOJI_PROPERTIES = ('Basic_Emoji', 'Emoji_Keycap_Sequence', 'RGI_Emoji_Modifier_Sequence',
+                    'RGI_Emoji_Flag_Sequence', 'RGI_Emoji_Tag_Sequence', 'RGI_Emoji_ZWJ_Sequence', 'RGI_Emoji')
+
+
+def emoji_assets(binary: mmap.mmap, export: bytes) -> Iterator[Match]:
+    notice = 'node-build icuexport (Unicode-3.0)'
+    basic: list[list[int]] = []
+    with zipfile.ZipFile(io.BytesIO(export)) as archive:
+        for index, name in enumerate(EMOJI_PROPERTIES, start=65):
+            path = f'uprops/small/{name}.toml'
+            if archive.namelist().count(path) != 1:
+                raise ValueError(f'expected one emoji property: {path}')
+            data = subprocess.check_output(
+                ['jaq', '--from', 'toml', '-ec', '.binary_property | select(length == 1) | .[0]'],
+                input=archive.read(path), timeout=30)
+            prop = json.loads(data)
+            if (not isinstance(prop, dict) or prop.get('uproperty_discr') != index or prop.get('long_name') != name
+                    or not prop.get('strings') or not isinstance(prop['strings'], list)
+                    or any(not isinstance(s, str) or not s or '\0' in s for s in prop['strings'])
+                    or not isinstance(prop.get('ranges'), list)):
+                raise ValueError(f'invalid emoji property: {path}')
+            ranges = prop['ranges']
+            if index == 65:
+                basic = ranges
+                packed = bytearray()
+                end = -1
+                for pair in basic:
+                    if (not isinstance(pair, list) or len(pair) != 2 or any(type(v) is not int for v in pair)
+                            or not end < pair[0] <= pair[1] <= 0x10ffff):
+                        raise ValueError(f'invalid emoji range: {path}')
+                    packed.extend(struct.pack('<II', *pair))
+                    end = pair[1]
+                yield locate_bytes(binary, f'{path}:ranges', notice, bytes(packed))
+            elif ranges != (basic if index == 71 else []):
+                raise ValueError(f'inconsistent emoji ranges: {path}')
+            yield locate_bytes(binary, f'{path}:strings', notice, '\0'.join(prop['strings']).encode())
+
+
 def suffix_assets(binary: mmap.mmap, obj: Path) -> Iterator[Match]:
     # The pinned amd64 Rust build stores two anonymous arrays in the URL codegen unit.
     def section(index: int) -> bytes:
@@ -106,7 +146,8 @@ def main() -> None:
 
 Use address.gray from the corresponding host build. Offsets are the first byte
 match in the file. With --compiled, supply the object and provenance files
-listed in README.md. This inventory does not prove license clearance or
+listed in README.md. Use --emoji-export with the matching node-build icuexport ZIP.
+This inventory does not prove license clearance or
 exhaustive coverage. Use --verify with a previously saved JSON report.
 
 Ctrl-C discards the result and exits by SIGINT (130 in a shell). A second Ctrl-C forces exit.
@@ -121,6 +162,7 @@ Ctrl-C discards the result and exits by SIGINT (130 in a shell). A second Ctrl-C
     parser.add_argument('atlas', type=Path, help='generated address.gray from the host build')
     parser.add_argument('--source', type=Path, default=capture.ROOT, help='matching Manganese source checkout')
     parser.add_argument('--compiled', type=Path, help='directory with matching ICU and HSTS inputs')
+    parser.add_argument('--emoji-export', type=Path, help='ICU property export ZIP used to generate unicode-names.h')
     parser.add_argument('--suffix-object', type=Path, help='amd64 URL object containing the generated suffix index')
     parser.add_argument('--verify', type=Path, help='compare with this saved inventory')
     if not sys.argv[1:]:
@@ -135,6 +177,10 @@ Ctrl-C discards the result and exits by SIGINT (130 in a shell). A second Ctrl-C
             inventory['input_sha256'] = {name: hashlib.sha256((args.compiled / name).read_bytes()).hexdigest()
                                          for name in ('icu-copyright', 'icudt78l_dat.o', 'HSTSPreloadData.cpp.o',
                                                       'HSTSPreloadData.cpp', 'transport_security_state_static.json')}
+        if args.emoji_export:
+            export = args.emoji_export.read_bytes()
+            matches.extend(emoji_assets(binary, export))
+            inventory['emoji_export_sha256'] = hashlib.sha256(export).hexdigest()
         if args.suffix_object:
             matches.extend(suffix_assets(binary, args.suffix_object))
             inventory['suffix_object_sha256'] = hashlib.sha256(args.suffix_object.read_bytes()).hexdigest()
@@ -147,5 +193,5 @@ Ctrl-C discards the result and exits by SIGINT (130 in a shell). A second Ctrl-C
 if __name__ == '__main__':
     try:
         capture.run_interruptible(main, force_on_second=True)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
         sys.exit(f'resources.py: {error}')

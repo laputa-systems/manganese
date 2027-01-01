@@ -1,3 +1,4 @@
+import io
 import json
 import mmap
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+import zipfile
 
 import run
 import check_hydrogen
@@ -18,6 +20,42 @@ import sections
 
 
 class EmbeddedResources(unittest.TestCase):
+    def test_emoji_tables(self) -> None:
+        def export(override: str = '') -> bytes:
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, 'w') as archive:
+                for index, name in enumerate(resources.EMOJI_PROPERTIES, start=65):
+                    ranges = '[[9200,9200]]' if index in (65, 71) else '[]'
+                    if index == 71 and override:
+                        ranges = override
+                    archive.writestr(f'uprops/small/{name}.toml', f"""
+                        [[binary_property]]
+                        uproperty_discr = {index}
+                        long_name = "{name}"
+                        strings = ["☂️{index}", "ab"]
+                        ranges = {ranges}
+                    """)
+            return data.getvalue()
+
+        with mmap.mmap(-1, 128) as binary:
+            binary.write(b'prefix\xf0\x23\0\0\xf0\x23\0\0')
+            for index in range(65, 72):
+                binary.write(f'☂️{index}\0ab'.encode())
+            archive = export()
+            matches = list(resources.emoji_assets(binary, archive))
+            self.assertEqual(len(matches), 8)
+            self.assertEqual((matches[0]['offset'], matches[0]['size']), (6, 8))
+            self.assertEqual((matches[1]['offset'], matches[1]['size']), (14, 11))
+            with self.assertRaisesRegex(ValueError, 'inconsistent emoji ranges: .*RGI_Emoji'):
+                list(resources.emoji_assets(binary, export('[]')))
+            binary[14 + 8] = 1
+            with self.assertRaisesRegex(ValueError, 'resource missing or changed: .*Basic_Emoji.toml:strings'):
+                list(resources.emoji_assets(binary, archive))
+            binary[14 + 8] = 0
+            binary[6] = 0
+            with self.assertRaisesRegex(ValueError, 'resource missing or changed: .*Basic_Emoji.toml:ranges'):
+                list(resources.emoji_assets(binary, archive))
+
     def test_suffix_tables(self) -> None:
         with TemporaryDirectory() as directory, mmap.mmap(-1, 64) as binary:
             obj = Path(directory) / 'url.o'
