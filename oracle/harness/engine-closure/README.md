@@ -1506,14 +1506,23 @@ and cannot qualify the full persona.
 
 [CharacterTypes.cpp](../engine-page/unicode-properties.patch) uses
 [the ICU4X data already selected for LibJS](../engine-page/unicode-properties.rs)
-for general category, eleven binary properties, script membership,
+for general category, twelve binary properties, script membership,
 script extensions, CJK classification, bidi and paired brackets, line and
 grapheme breaks, joining type, vertical orientation, East Asian width
 and Unicode-mode simple case folding in regular expressions.
 Like
 [node-build](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x/src/properties.rs),
 use integer code points so the surrogate range retains its category.
-Other properties, case closure and locale services still use ICU4C.
+Case-insensitive membership now queries ICU4X's case mapper for
+scalar alternatives. The predicate runs synchronously and does
+not allocate a set per match or keep per-thread property sets.
+The upstream range and enumeration APIs still return sorted,
+merged code point ranges or scalar values. The private callback
+shares the ICU4X 2.2 `icu_collections` inversion list already used
+by `icu_casemap`. Its direct dependency adds no registry package.
+The signed input conversion retains ICU's endpoint clamping.
+Property names, other binary properties, emoji string sets and
+locale services still use ICU4C.
 
 The [comparison](unicode-properties.cpp) links the original and
 replacement objects separately. Use a fresh directory for each run.
@@ -1551,6 +1560,7 @@ path = "lib.rs"
 crate-type = ["staticlib"]
 [dependencies]
 icu_properties = "=2.2.0"
+icu_collections = { version = "=2.2.0", default-features = false, features = ["alloc"] }
 icu_casemap = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
 TOML
 cp "$p/unicode-properties.rs" "$d/lib.rs"
@@ -1631,6 +1641,23 @@ status=0
 test "$status" = 1
 cat "$d/negative.log"
 rg -x 'checks=631705272 failures=1 negative=1' "$d/negative.log"
+compile "$root/oracle/harness/engine-closure/case-closure.cpp" "$d/case-closure.o"
+for name in original replacement; do
+ set -- "$d/$name.o"
+ if test "$name" = replacement; then set -- "$@" "$d/target/release/libproperties_test.a"; fi
+ clang++ "$d/case-closure.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+    -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/case-$name"
+ "$d/case-$name" > "$d/case-$name.log"
+ rg -x 'sensitive=3048 intervals=1121594 checks=3621218 failures=0 negative=0' "$d/case-$name.log"
+done
+status=0
+"$d/case-replacement" --negative > "$d/case-negative.log" || status=$?
+test "$status" = 1
+rg -x 'sensitive=3048 intervals=1121594 checks=3621218 failures=1 negative=1' "$d/case-negative.log"
+rg -q 'manganese_unicode_case_ranges$' "$d/replacement.undefined"
+rg -q 'manganese_unicode_has_case_variant$' "$d/replacement.undefined"
+rg -q 'UnicodeSet::closeOver' "$d/original.undefined"
+if rg 'UnicodeSet::(applyIntPropertyValue|closeOver|contains)' "$d/replacement.undefined"; then exit 1; fi
 PROOF
 ```
 
@@ -1642,6 +1669,17 @@ category and binary properties both had SHA-256
 The layout comparisons include the LibWeb wrappers and forced line
 breaks in UTF-16 text. Both layout files had SHA-256
 `7e811a3d9cd6e9d670277810f7b676f8dca546759e2007fd0244c5fa42e64d10`.
+
+The [case closure check](case-closure.cpp) uses ICU 78.3 directly as
+a reference for both executables. Check every single-code-point range,
+all 256-code-point blocks, adjacent ranges for the 3,048 case-sensitive
+code points, reversed ranges and values outside Unicode. Verify ordered
+output prefixes and bounds, sensitive and insensitive properties and
+both regular-expression modes. The negative control changes the
+expected result for the Kelvin sign. Each executable must pass
+3,621,218 checks, including 1,121,594 intervals, and the altered run
+must fail exactly once. These counts and the two record hashes matched
+on both `1f8ec02e` and `495196aa` with the matching donor libraries.
 
 ### LibUnicode list formatting
 

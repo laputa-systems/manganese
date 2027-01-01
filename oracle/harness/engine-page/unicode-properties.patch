@@ -14,7 +14,18 @@ See ../engine-js/LICENSE.ladybird.
      // SAFETY: The context is the output buffer the caller passed, which outlives the call.
 --- a/Libraries/LibUnicode/CharacterTypes.cpp
 +++ b/Libraries/LibUnicode/CharacterTypes.cpp
-@@ -21,6 +21,22 @@
+@@ -6,10 +6,7 @@
+
+ #include <AK/Array.h>
+ #include <AK/CharacterTypes.h>
+-#include <AK/Diagnostics.h>
+ #include <AK/Find.h>
+-#include <AK/HashMap.h>
+-#include <AK/NonnullOwnPtr.h>
+ #include <AK/String.h>
+ #include <AK/Traits.h>
+ #include <AK/UnicodeUtils.h>
+@@ -21,6 +18,24 @@
  #include <unicode/uscript.h>
  #include <unicode/uset.h>
 
@@ -33,12 +44,50 @@ See ../engine-js/LICENSE.ladybird.
 +extern "C" u8 manganese_unicode_general_category(u32);
 +extern "C" bool manganese_unicode_binary_property(u32, u8);
 +extern "C" u32 manganese_unicode_simple_fold(u32);
++extern "C" bool manganese_unicode_has_case_variant(u32, void*, bool (*)(void*, u32));
++extern "C" void manganese_unicode_case_ranges(u32, u32, void*, void (*)(void*, u32, u32));
 +
  namespace Unicode {
 
  template<typename PropertyType>
-@@ -141,7 +156,7 @@
-     auto icu_code_point = static_cast<UChar32>(code_point);
+@@ -56,28 +71,11 @@
+ static constexpr GeneralCategory GENERAL_CATEGORY_OTHER = U_CHAR_CATEGORY_COUNT + 8;
+ static constexpr GeneralCategory GENERAL_CATEGORY_LIMIT = U_CHAR_CATEGORY_COUNT + 9;
+
+-static auto& category_sets_with_case_closure()
++static bool has_case_variant(u32 code_point, auto matches)
+ {
+-    using Sets = HashMap<GeneralCategory, NonnullOwnPtr<icu::UnicodeSet>>;
+-    // NB: Destroy each thread's ICU objects when that thread exits.
+-#ifdef AK_COMPILER_CLANG
+-    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local Sets sets)
+-#else
+-    static thread_local Sets sets;
+-#endif
+-    return sets;
+-}
+-
+-static auto& property_sets_with_case_closure()
+-{
+-    using Sets = HashMap<Property, NonnullOwnPtr<icu::UnicodeSet>>;
+-    // NB: Destroy each thread's ICU objects when that thread exits.
+-#ifdef AK_COMPILER_CLANG
+-    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local Sets sets)
+-#else
+-    static thread_local Sets sets;
+-#endif
+-    return sets;
++    return manganese_unicode_has_case_variant(code_point, &matches, [](void* context, u32 candidate) {
++        return (*static_cast<decltype(matches)*>(context))(candidate);
++    });
+ }
+
+ Optional<GeneralCategory> general_category_from_string(StringView general_category)
+@@ -138,25 +136,17 @@
+
+ bool code_point_has_general_category(u32 code_point, GeneralCategory general_category, CaseSensitivity case_sensitivity)
+ {
+-    auto icu_code_point = static_cast<UChar32>(code_point);
      auto category_mask = get_icu_mask(general_category);
 
 -    if ((U_GET_GC_MASK(icu_code_point) & category_mask) != 0)
@@ -46,7 +95,24 @@ See ../engine-js/LICENSE.ladybird.
          return true;
 
      if (case_sensitivity == CaseSensitivity::CaseSensitive)
-@@ -188,7 +203,7 @@
+         return false;
+
+-    auto& set = category_sets_with_case_closure().ensure(general_category, [&] {
+-        UErrorCode status = U_ZERO_ERROR;
+-        auto new_set = make<icu::UnicodeSet>();
+-        new_set->applyIntPropertyValue(UCHAR_GENERAL_CATEGORY_MASK, static_cast<int32_t>(category_mask), status);
+-        new_set->closeOver(USET_CASE_INSENSITIVE);
+-        new_set->freeze();
+-        return new_set;
++    return has_case_variant(code_point, [&](u32 candidate) {
++        return (U_MASK(manganese_unicode_general_category(candidate)) & category_mask) != 0;
+     });
+-
+-    return set->contains(icu_code_point);
+ }
+
+ bool code_point_has_mark_general_category(u32 code_point)
+@@ -188,7 +178,7 @@
  {
      // Such as a variation selector, a combining mark, an emoji modifier, a tag, or the zero-width joiner of an emoji
      // sequence.
@@ -55,7 +121,7 @@ See ../engine-js/LICENSE.ladybird.
      case U_GCB_EXTEND:
      case U_GCB_ZWJ:
      case U_GCB_SPACING_MARK:
-@@ -240,10 +255,28 @@
+@@ -240,25 +230,36 @@
      if (property == PROPERTY_ASCII)
          return is_ascii(code_point);
      if (property == PROPERTY_ASSIGNED)
@@ -65,7 +131,6 @@ See ../engine-js/LICENSE.ladybird.
      auto icu_property = static_cast<UProperty>(property.value());
 -    if (u_hasBinaryProperty(icu_code_point, icu_property))
 +    // Only properties with a direct, tested ICU4X equivalent are selected here.
-+    // Keep ICU's case closure below for case-insensitive queries.
 +    auto has_property = [&] {
 +        switch (icu_property) {
 +        case UCHAR_ID_START: return manganese_unicode_binary_property(code_point, 0);
@@ -79,6 +144,7 @@ See ../engine-js/LICENSE.ladybird.
 +        case UCHAR_DEFAULT_IGNORABLE_CODE_POINT: return manganese_unicode_binary_property(code_point, 8);
 +        case UCHAR_WHITE_SPACE: return manganese_unicode_binary_property(code_point, 9);
 +        case UCHAR_GRAPHEME_EXTEND: return manganese_unicode_binary_property(code_point, 10);
++        case UCHAR_CASE_SENSITIVE: return manganese_unicode_binary_property(code_point, 11);
 +        default: return static_cast<bool>(u_hasBinaryProperty(icu_code_point, icu_property));
 +        }
 +    };
@@ -86,7 +152,24 @@ See ../engine-js/LICENSE.ladybird.
          return true;
 
      if (case_sensitivity == CaseSensitivity::CaseSensitive)
-@@ -298,12 +331,12 @@
+         return false;
+
+-    auto& set = property_sets_with_case_closure().ensure(property, [&] {
+-        UErrorCode status = U_ZERO_ERROR;
+-        auto new_set = make<icu::UnicodeSet>();
+-        new_set->applyIntPropertyValue(icu_property, 1, status);
+-        new_set->closeOver(USET_CASE_INSENSITIVE);
+-        new_set->freeze();
+-        return new_set;
++    return has_case_variant(code_point, [&](u32 candidate) {
++        return code_point_has_property(candidate, property, CaseSensitivity::CaseSensitive);
+     });
+-
+-    return set->contains(icu_code_point);
+ }
+
+ bool code_point_has_emoji_property(u32 code_point)
+@@ -298,12 +299,12 @@
 
  bool code_point_has_identifier_start_property(u32 code_point)
  {
@@ -101,7 +184,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  bool code_point_has_white_space_property(u32 code_point)
-@@ -450,22 +483,12 @@
+@@ -450,22 +451,12 @@
 
  bool code_point_has_script(u32 code_point, Script script)
  {
@@ -126,7 +209,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  static constexpr BidiClass char_direction_to_bidi_class(UCharDirection direction)
-@@ -525,9 +548,7 @@
+@@ -525,9 +516,7 @@
 
  BidiClass bidirectional_class(u32 code_point)
  {
@@ -137,7 +220,7 @@ See ../engine-js/LICENSE.ladybird.
      return char_direction_to_bidi_class(direction);
  }
 
-@@ -546,7 +567,7 @@
+@@ -546,7 +535,7 @@
                  code_point = text.code_point_at(offset);
              if (code_point == '\n' && preserve_line_feeds)
                  return offset;
@@ -146,7 +229,7 @@ See ../engine-js/LICENSE.ladybird.
              if (line_break == U_LB_MANDATORY_BREAK || line_break == U_LB_NEXT_LINE)
                  return offset;
              offset += AK::UnicodeUtils::code_unit_length_for_code_point(code_point);
-@@ -560,8 +581,7 @@
+@@ -560,8 +549,7 @@
 
  LineBreakClass line_break_class(u32 code_point)
  {
@@ -156,7 +239,7 @@ See ../engine-js/LICENSE.ladybird.
 
      switch (icu_line_break) {
      case U_LB_ALPHABETIC:
-@@ -586,7 +606,7 @@
+@@ -586,7 +574,7 @@
          // Resolved | Original | General_Category
          // [...]
          // CM       | SA       | Only Mn or Mc
@@ -165,7 +248,7 @@ See ../engine-js/LICENSE.ladybird.
              return LineBreakClass::CombiningMark;
          return LineBreakClass::ComplexContext;
      case U_LB_COMBINING_MARK:
-@@ -621,7 +641,7 @@
+@@ -621,7 +609,7 @@
 
  JoiningType joining_type(u32 code_point)
  {
@@ -174,7 +257,7 @@ See ../engine-js/LICENSE.ladybird.
      case U_JT_TRANSPARENT:
          return JoiningType::Transparent;
      case U_JT_DUAL_JOINING:
-@@ -639,7 +659,7 @@
+@@ -639,7 +627,7 @@
 
  VerticalOrientation vertical_orientation(u32 code_point)
  {
@@ -183,7 +266,7 @@ See ../engine-js/LICENSE.ladybird.
      case U_VO_TRANSFORMED_ROTATED:
          return VerticalOrientation::TransformedRotated;
      case U_VO_TRANSFORMED_UPRIGHT:
-@@ -659,14 +679,12 @@
+@@ -659,14 +647,12 @@
  {
      static constexpr Array cjk_scripts { USCRIPT_HAN, USCRIPT_HIRAGANA, USCRIPT_KATAKANA, USCRIPT_BOPOMOFO, USCRIPT_HANGUL };
 
@@ -201,7 +284,7 @@ See ../engine-js/LICENSE.ladybird.
              return CJKScriptClass::CJK;
      }
      return is_neutral ? CJKScriptClass::Neutral : CJKScriptClass::Other;
-@@ -674,15 +692,7 @@
+@@ -674,15 +660,7 @@
 
  i32 paired_bracket_key(u32 code_point)
  {
@@ -218,7 +301,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  // 22.2.2.7.3 Canonicalize ( rer, ch ), https://tc39.es/ecma262/#sec-runtime-semantics-canonicalize-ch
-@@ -692,7 +703,7 @@
+@@ -692,7 +670,7 @@
      //    a. If the file CaseFolding.txt of the Unicode Character Database provides a simple or common case folding mapping for ch, return the result of applying that mapping to ch.
      //    b. Return ch.
      if (unicode_mode)
@@ -227,7 +310,84 @@ See ../engine-js/LICENSE.ladybird.
 
      // 2. If rer.[[IgnoreCase]] is false, return ch.
      // NOTE: This is handled by the caller.
-@@ -1085,7 +1096,7 @@
+@@ -734,38 +712,26 @@
+
+ Vector<CodePointRange> expand_range_case_insensitive(u32 from, u32 to)
+ {
+-    icu::UnicodeSet set(static_cast<UChar32>(from), static_cast<UChar32>(to));
+-    set.closeOver(USET_CASE_INSENSITIVE);
+-
+     Vector<CodePointRange> result;
+-    auto range_count = set.getRangeCount();
+-    result.ensure_capacity(range_count);
+-
+-    for (int32_t i = 0; i < range_count; ++i)
+-        result.unchecked_append({ static_cast<u32>(set.getRangeStart(i)), static_cast<u32>(set.getRangeEnd(i)) });
+-
++    manganese_unicode_case_ranges(from, to, &result, [](void* context, u32 start, u32 end) {
++        static_cast<Vector<CodePointRange>*>(context)->append({ start, end });
++    });
+     return result;
+ }
+
+ void for_each_case_folded_code_point(u32 code_point, Function<IterationDecision(u32)> callback)
+ {
+     // OPTIMIZATION: Building the closure is slow, and a code point without case mappings is only equivalent to itself.
+-    if (!u_hasBinaryProperty(static_cast<UChar32>(code_point), UCHAR_CASE_SENSITIVE)) {
++    if (!manganese_unicode_binary_property(code_point, 11)) {
+         callback(code_point);
+         return;
+     }
+
+     u32 canonical = canonicalize(code_point, true);
+
+-    icu::UnicodeSet closure(static_cast<UChar32>(canonical), static_cast<UChar32>(canonical));
+-    closure.closeOver(USET_CASE_INSENSITIVE);
+-
+-    auto range_count = closure.getRangeCount();
+-    for (int32_t i = 0; i < range_count; ++i) {
+-        auto start = closure.getRangeStart(i);
+-        auto end = closure.getRangeEnd(i);
+-        for (auto cp = start; cp <= end; ++cp) {
+-            if (callback(static_cast<u32>(cp)) == IterationDecision::Break)
++    for (auto const& range : expand_range_case_insensitive(canonical, canonical)) {
++        for (auto cp = range.from; cp <= range.to; ++cp) {
++            if (callback(cp) == IterationDecision::Break)
+                 return;
+         }
+     }
+@@ -776,26 +742,10 @@
+     if (code_point >= from && code_point <= to)
+         return true;
+
+-    icu::UnicodeSet candidates(static_cast<UChar32>(code_point), static_cast<UChar32>(code_point));
+-    candidates.closeOver(USET_CASE_INSENSITIVE);
+-    candidates.retain(static_cast<UChar32>(from), static_cast<UChar32>(to));
+-
+-    if (candidates.isEmpty())
+-        return false;
+-
+-    auto canonical_ch = canonicalize(code_point, unicode_mode);
+-    auto range_count = candidates.getRangeCount();
+-    for (auto i = 0; i < range_count; ++i) {
+-        auto start = candidates.getRangeStart(i);
+-        auto end = candidates.getRangeEnd(i);
+-
+-        for (auto candidate_cp = start; candidate_cp <= end; ++candidate_cp) {
+-            if (canonicalize(candidate_cp, unicode_mode) == canonical_ch)
+-                return true;
+-        }
+-    }
+-
+-    return false;
++    return has_case_variant(code_point, [&](u32 candidate) {
++        return candidate >= from && candidate <= to
++            && canonicalize(candidate, unicode_mode) == canonicalize(code_point, unicode_mode);
++    });
+ }
+
+ }
+@@ -1085,7 +1035,7 @@
  // LibWeb's layout code mirrors the values of ICU's UCharCategory.
  extern "C" u8 unicode_layout_general_category(u32 code_point)
  {
@@ -236,7 +396,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  extern "C" size_t unicode_layout_find_forced_line_break(u16 const* text, size_t length, bool preserve_line_feeds)
-@@ -1126,15 +1136,14 @@
+@@ -1126,15 +1076,14 @@
          EnclosingMark,
      };
 
@@ -254,7 +414,7 @@ See ../engine-js/LICENSE.ladybird.
          return Mark;
 
      // "ideographs: Includes all typographic character units whose base character is listed below:
-@@ -1150,11 +1159,10 @@
+@@ -1150,11 +1099,10 @@
      // AD-HOC: Other engines go by the Script property rather than the extended one, which would make ideographic
      //         punctuation such as U+3002 IDEOGRAPHIC FULL STOP ideographs too. The spec's classes are under review:
      //         https://github.com/w3c/csswg-drafts/issues/9503

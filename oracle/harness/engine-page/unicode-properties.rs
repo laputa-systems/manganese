@@ -1,11 +1,13 @@
-use icu_casemap::CaseMapper;
+use icu_casemap::{CaseMapper, ClosureSink};
+use icu_collections::codepointinvlist::CodePointInversionListBuilder;
 use icu_properties::{CodePointMapData, CodePointSetData};
 use icu_properties::props::{
-    DefaultIgnorableCodePoint, Emoji, EmojiModifierBase, EmojiPresentation,
+    CaseSensitive, DefaultIgnorableCodePoint, Emoji, EmojiModifierBase, EmojiPresentation,
     ExtendedPictographic, GeneralCategory, GraphemeExtend, IdContinue, IdStart,
     RegionalIndicator, Script, VariationSelector, WhiteSpace,
 };
 use icu_properties::script::ScriptWithExtensions;
+use std::ffi::c_void;
 
 // ICU4C's simple default fold leaves surrogates and out-of-range values unchanged.
 // SAFETY: This uniquely named symbol is paired with the C++ declaration.
@@ -60,6 +62,7 @@ pub(crate) extern "C" fn manganese_unicode_binary_property(code_point: u32, prop
         8 => CodePointSetData::new::<DefaultIgnorableCodePoint>().contains32(code_point),
         9 => CodePointSetData::new::<WhiteSpace>().contains32(code_point),
         10 => CodePointSetData::new::<GraphemeExtend>().contains32(code_point),
+        11 => CodePointSetData::new::<CaseSensitive>().contains32(code_point),
         _ => false,
     }
 }
@@ -117,5 +120,71 @@ pub(crate) extern "C" fn manganese_unicode_paired_bracket_key(code_point: u32) -
         BidiPairedBracketType::Close => -(glyph.mirroring_glyph.map(u32::from).unwrap_or(code_point) as i32),
         BidiPairedBracketType::None => 0,
         _ => 0,
+    }
+}
+
+struct CasePredicate {
+    context: *mut c_void,
+    matches: extern "C" fn(*mut c_void, u32) -> bool,
+    found: bool,
+}
+
+impl ClosureSink for CasePredicate {
+    fn add_char(&mut self, candidate: char) {
+        self.found = self.found || (self.matches)(self.context, candidate as u32);
+    }
+
+    // CharacterTypes asks only about scalar membership. Its ranges exclude strings too.
+    fn add_string(&mut self, _: &str) {}
+}
+
+// SAFETY: This symbol is paired with the private declaration in CharacterTypes.cpp.
+// The predicate is called synchronously on additional code points only.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn manganese_unicode_has_case_variant(
+    code_point: u32,
+    context: *mut c_void,
+    matches: extern "C" fn(*mut c_void, u32) -> bool,
+) -> bool {
+    let Some(ch) = char::from_u32(code_point) else { return false };
+    let mut predicate = CasePredicate { context, matches, found: false };
+    CaseMapper::new().add_case_closure_to(ch, &mut predicate);
+    predicate.found
+}
+
+// SAFETY: This symbol is paired with the private declaration in CharacterTypes.cpp.
+// The callback consumes inclusive ranges synchronously without retaining the context.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn manganese_unicode_case_ranges(
+    from: u32,
+    to: u32,
+    context: *mut c_void,
+    append: extern "C" fn(*mut c_void, u32, u32),
+) {
+    // UnicodeSet receives signed UChar32 endpoints and pins them to the code point range.
+    let pin = |cp: u32| (cp as i32).clamp(0, char::MAX as i32) as u32;
+    let (from, to) = (pin(from), pin(to));
+    if from > to {
+        return;
+    }
+    let mapper = CaseMapper::new();
+    let sensitive = CodePointSetData::new::<CaseSensitive>();
+    let mut set = CodePointInversionListBuilder::new();
+    set.add_range32(from..=to);
+    if from == to {
+        if let Some(ch) = char::from_u32(from) {
+            mapper.add_case_closure_to(ch, &mut set);
+        }
+    } else {
+        for span in sensitive.iter_ranges() {
+            let start = from.max(*span.start());
+            let end = to.min(*span.end());
+            for ch in (start..=end).filter_map(char::from_u32) {
+                mapper.add_case_closure_to(ch, &mut set);
+            }
+        }
+    }
+    for span in set.build().iter_ranges() {
+        append(context, *span.start(), *span.end());
     }
 }

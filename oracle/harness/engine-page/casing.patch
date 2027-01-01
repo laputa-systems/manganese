@@ -33,16 +33,17 @@
 + "serde",
   "utf8_iter",
   "yoke",
-@@ -2248,5 +2271,8 @@
+@@ -2248,5 +2271,9 @@
   "hashbrown 0.17.1",
   "iced-x86",
 + "icu_casemap",
++ "icu_collections",
 + "icu_locale_core",
   "icu_normalizer",
 + "icu_properties",
   "indexmap",
   "ladybird_allocator",
-@@ -2270,4 +2296,5 @@
+@@ -2270,4 +2297,5 @@
   "rustc-demangle",
   "smallvec",
 + "writeable",
@@ -70,10 +71,11 @@
          let (locale_pointer, locale_length) = locale_code_units
 --- a/Libraries/LibJS/Rust/Cargo.toml
 +++ b/Libraries/LibJS/Rust/Cargo.toml
-@@ -18,4 +18,8 @@
+@@ -18,4 +18,9 @@
  #   python3 Meta/CMake/flatpak/generate-cargo-sources.py
  [dependencies]
 +icu_casemap = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
++icu_collections = { version = "=2.2.0", default-features = false, features = ["alloc"] }
 +icu_locale_core = "=2.4.0"
 +icu_properties = "=2.2.0"
 +writeable = "=0.6.4"
