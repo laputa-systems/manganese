@@ -19,9 +19,13 @@ exec agent-admit -- docker run --rm -i --pull=never --platform linux/arm64 \
     --tmpfs /probe:exec,size=32m,mode=1777 sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
     sh -ec '\''test "$(uname -sm)" = "Linux aarch64"
         cat >/probe/check
-        echo "$1  /probe/check" | sha256sum -c -
+        echo "$1  /probe/check" | sha256sum -c - >&2
         chmod 500 /probe/check
-        exec timeout 15 /probe/check'\'' sh '"${sum%% *}" <"$1"
+        timeout 15 /probe/check || { echo "Guest probe exited with $?" >&2; exit 1; }
+        echo "$1"'\'' sh '"${sum%% *}" <"$1" >"$wpt_stage/guest.digest" || fail 'Sentry probe transport failed'
+    # A remote runner can report success even when the guest process failed.
+    printf '%s\n' "${sum%% *}" >"$wpt_stage/expected.digest"
+    cmp -s "$wpt_stage/expected.digest" "$wpt_stage/guest.digest" || fail 'missing or incorrect Sentry guest receipt'
     printf 'Sentry Linux arm64 passed: %s\n' "$sum"
 }
 

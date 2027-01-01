@@ -949,7 +949,11 @@ the same operation in the live document.
 Start on Threadripper with batch SSH access to `sentry` (Apple Silicon
 macOS). The outer command isolates the cross-build with `unshare -Urn`.
 It then streams each static executable over SSH to the existing Ctrs
-Linux ARM64 VM. The guest checks the SHA-256 before execution. It runs
+Linux ARM64 VM. The guest checks the SHA-256 before execution, then
+prints that exact digest only after a successful run. Require the
+receipt even when SSH reports success. In a negative control, SSH
+returned zero for a remote exit of 8. Earlier logs with only the
+pre-execution checksum do not establish a guest pass. The guest runs
 as an unprivileged user with a read-only root, temporary executable
 storage and no network. Sentry must already have the Alpine 3.25.1
 arm64 image pinned by [the runner](arm64_sentry.sh). The runner does
@@ -986,6 +990,18 @@ vcpkg source downloads and locked Cargo cache before going offline.
 The probe builds the browser's `tls-client` example with Rustls and
 Graviola and includes the same ICU4X normalization and case mappings
 as the static JavaScript engine. It needs neither OpenSSL nor ICU4C.
+Fetch the pinned Linux headers before going offline. Skia needs kernel
+interfaces missing from the Crabc sysroot. Use the extra include path
+only after the target headers and only in the temporary cross-build.
+
+```sh
+apk fetch --arch aarch64 --keys-dir /usr/share/apk/keys/aarch64 \
+    --no-cache --repositories-file /dev/null \
+    -X https://dl-cdn.alpinelinux.org/alpine/v3.24/main \
+    --output "$TMPDIR" 'linux-headers=7.0.0-r1'
+export ARM64_LINUX_HEADERS="$TMPDIR/linux-headers-7.0.0-r1.apk"
+apk verify --keys-dir /usr/share/apk/keys/aarch64 "$ARM64_LINUX_HEADERS"
+```
 
 ```sh
 agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 2 -- \
@@ -1013,15 +1029,22 @@ The shaping check opens the pinned Serenity Sans bytes in FreeType
 and shapes `AVe.` with HarfBuzz's OpenType functions. Compare glyph
 IDs, UTF-8 clusters and advances in font units. With the same source
 and font, the pinned amd64 donor also passed and rejected a one-unit
-increase in the expected first advance. This covers neither the
-ICU4C adapter nor rasterization through Skia.
+increase in the expected first advance. The Skia CPU raster check draws
+a 2×2 red rectangle inside a blue 4×4 surface and compares all sixteen
+pixels. To repeat the negative control, change the expected color at
+(0, 0) to red in the temporary probe source. The guest exited with 8
+and the runner rejected the missing receipt. The port excludes Skia's
+ICU and HarfBuzz adapters. Shaping runs directly through HarfBuzz.
 
-Two Manganese checkout paths with a fixed Ladybird donor produced the
-same executable SHA-256
-`4439f3c21c74e057e1750748fe40ccd8fd622b6bf790c93c1c043e926d52910c`.
-The probe checked all 206 member entries across twelve native archives
-(including two names for the same PNG library) and 647 Rust
-objects. The earlier five-port probe at `1b7f359b`
+Two Manganese checkout paths with a fixed Ladybird donor produced
+the same executable SHA-256
+`7f9244390b88a6512cf9ee9e10b54809609182e4939dc64ed7e0c452a2bc9e0c`.
+Without file prefix mapping the two links retained different temporary
+include paths. Check 2,215 entries across 111 port archives (including
+788 Skia entries), 647 Rust objects, both probe objects and the runtime
+archives. A mixed archive containing the ARM64 shaping object and an
+amd64 member of the donor's compositor library must fail preflight.
+The earlier five-port probe at `1b7f359b`
 used OpenSSL. Its two logs remain in
 `~/.local/share/manganese/arm64-stable-beac1d15`.
 The full browser still needs separate verification.
