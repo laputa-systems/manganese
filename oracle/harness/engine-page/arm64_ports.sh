@@ -5,8 +5,12 @@ set -eu
 stage=$wpt_stage/vcpkg
 mkdir -p "$stage/triplets"
 jaq -ef "$patches/ports.jaq" "$root/vcpkg.json" >"$stage/all.json"
-jaq -e '.dependencies |= map(select(.=="brotli" or .=="simdutf" or .=="zlib" or .=="zmij")) |
-    select((.dependencies | sort) == ["brotli","simdutf","zlib","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
+jaq -e '.dependencies |= map(
+        if type=="object" and .name=="harfbuzz" and .platform=="linux | bsd | windows"
+            then select((.features|sort)==["freetype","icu"]) | .features -= ["icu"]
+            else select(.=="brotli" or .=="simdutf" or .=="zlib" or .=="zmij") end) |
+    select((.dependencies | map(if type=="object" then .name else . end) | sort)
+        == ["brotli","harfbuzz","simdutf","zlib","zmij"])' "$stage/all.json" >"$stage/vcpkg.json"
 # Brotli links -lm. Crabc includes math in libc.
 ln -s libc.a "$lib/libm.a"
 sandbox=/mnt
@@ -36,10 +40,56 @@ for archive in "$ports"/lib/*.a; do
     check_arm64_object "$archive"
     sha256sum "$archive"
 done
+cp "$root/Base/res/fonts/SerenitySans-Regular.ttf" "$wpt_stage/"
+cat >"$wpt_stage/shape.c" <<'EOF'
+#include <harfbuzz/hb-ft.h>
+#include <harfbuzz/hb-ot.h>
+
+bool check_shaping(void) {
+    static constexpr unsigned char bytes[] = {
+#embed "SerenitySans-Regular.ttf"
+    };
+    FT_Library library;
+    if (FT_Init_FreeType(&library))
+        return false;
+    FT_Face face;
+    if (FT_New_Memory_Face(library, bytes, sizeof(bytes), 0, &face)) {
+        FT_Done_FreeType(library);
+        return false;
+    }
+    auto hb_face = hb_ft_face_create_referenced(face);
+    auto font = hb_font_create(hb_face);
+    hb_ot_font_set_funcs(font);
+    auto buffer = hb_buffer_create();
+    hb_buffer_add_utf8(buffer, "AVe.", 4, 0, 4);
+    hb_buffer_set_direction(buffer, HB_DIRECTION_LTR);
+    hb_buffer_set_script(buffer, HB_SCRIPT_LATIN);
+    hb_buffer_set_language(buffer, hb_language_from_string("en", 2));
+    hb_shape(font, buffer, nullptr, 0);
+    unsigned count = 0;
+    auto info = hb_buffer_get_glyph_infos(buffer, &count);
+    auto pos = hb_buffer_get_glyph_positions(buffer, nullptr);
+    constexpr unsigned glyphs[] = { 36, 57, 72, 17 };
+    constexpr int advances[] = { 913, 767, 558, 278 };
+    bool ok = count == 4 && info && pos;
+    for (unsigned i = 0; ok && i < count; ++i)
+        ok = info[i].codepoint == glyphs[i] && info[i].cluster == i
+            && pos[i].x_advance == advances[i] && pos[i].y_advance == 0;
+    hb_buffer_destroy(buffer);
+    hb_font_destroy(font);
+    hb_face_destroy(hb_face);
+    FT_Done_Face(face);
+    FT_Done_FreeType(library);
+    return ok;
+}
+EOF
+run_job /usr/bin/clang --target="$target" --sysroot="$sysroot" -std=c23 -march=armv8-a \
+    -I"$ports/include" -I"$ports/include/freetype2" -fPIE -c "$wpt_stage/shape.c" -o "$wpt_stage/shape.o"
 cat >"$wpt_stage/ports.cpp" <<'EOF'
 #include <brotli/decode.h>
 #include <brotli/encode.h>
 #include <cstring>
+extern "C" bool check_shaping();
 extern "C" bool check_client_hello();
 extern "C" bool check_unicode();
 #include <simdutf.h>
@@ -68,7 +118,9 @@ int main() {
         return 4;
     if (!check_unicode())
         return 5;
-    return check_client_hello() ? 0 : 6;
+    if (!check_client_hello())
+        return 6;
+    return check_shaping() ? 0 : 7;
 }
 EOF
 run_job /usr/bin/clang++ --target="$target" --sysroot="$sysroot" -std=c++20 -march=armv8-a \
@@ -81,11 +133,12 @@ tls=$CARGO_TARGET_DIR/$target/debug/examples/libarm64_tls.a
 check_arm64_object "$tls"
 sha256sum "$tls" "$patches/normalization.rs" "$patches/casing.rs" "$patches/greek.rs"
 run_job /usr/bin/ld.lld -m aarch64elf -static -pie -z max-page-size=16384 --gc-sections \
-    -o "$wpt_stage/ports" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/ports.o" "$ports"/lib/*.a "$tls" \
+    -o "$wpt_stage/ports" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/ports.o" "$wpt_stage/shape.o" \
+    "$ports"/lib/*.a "$tls" \
     "$lib/libstdc++.a" "$lib/libc.a" "$lib/libcrabc-builtins.a" "$wpt_stage/unwind/libcrabc-unwind.a" "$lib/crtn.o"
 require_static_pie "$wpt_stage/ports" "$wpt_stage" aarch64
 llvm-nm -j --defined-only "$wpt_stage/ports" >"$wpt_stage/symbols"
-for symbol in check_client_hello check_unicode; do
+for symbol in check_client_hello check_unicode FT_New_Memory_Face hb_shape; do
     rg -qx "$symbol" "$wpt_stage/symbols" || fail "missing $symbol"
 done
 if rg '^(EVP_|OPENSSL_|OSSL_|SSL_CTX_|u_init_[0-9]|icudt[0-9])' "$wpt_stage/symbols"; then

@@ -994,7 +994,8 @@ agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 2 -- \
 
 The cross-build uses the extracted Crabc sysroot. Brotli requests
 `-lm`, so only this temporary sysroot exposes Crabc's libc as libm.
-Drop the link if the runtime supplies libm. Build the four ports from
+Drop the link if the runtime supplies libm. Select HarfBuzz's Linux
+FreeType feature and omit its ICU4C adapter for this probe. Build from
 source with the vcpkg binary cache disabled and the stage mounted at
 `/mnt` inside bubblewrap. Check every archive member before linking and
 inspect the resulting ELF for the client entry point and known OpenSSL
@@ -1008,11 +1009,19 @@ four normalization forms, Greek and Turkish casing, surrogate boundaries
 and exact versus insufficient output capacity. This does not test a
 server handshake, certificate verification or Aurora's 16 KiB pages.
 
+The shaping check opens the pinned Serenity Sans bytes in FreeType
+and shapes `AVe.` with HarfBuzz's OpenType functions. Compare glyph
+IDs, UTF-8 clusters and advances in font units. With the same source
+and font, the pinned amd64 donor also passed and rejected a one-unit
+increase in the expected first advance. This covers neither the
+ICU4C adapter nor rasterization through Skia.
+
 Two Manganese checkout paths with a fixed Ladybird donor produced the
 same executable SHA-256
-`633696f2b2ad2b984be9837a99c7d137f7080f1796d9f124e350d24b9e3c8fc4`.
-The six C/C++ archives contained 52 AArch64 objects and the Rust
-archive contained 647. The earlier five-port probe at `1b7f359b`
+`4439f3c21c74e057e1750748fe40ccd8fd622b6bf790c93c1c043e926d52910c`.
+The probe checked all 206 member entries across twelve native archives
+(including two names for the same PNG library) and 647 Rust
+objects. The earlier five-port probe at `1b7f359b`
 used OpenSSL. Its two logs remain in
 `~/.local/share/manganese/arm64-stable-beac1d15`.
 The full browser still needs separate verification.
