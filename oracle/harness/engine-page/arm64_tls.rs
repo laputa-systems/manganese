@@ -1,3 +1,5 @@
+mod arm64_unicode;
+
 fn length_prefixed<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
     let size = u16::from_be_bytes(data.split_off(..2)?.try_into().ok()?);
     data.split_off(..usize::from(size))

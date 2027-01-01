@@ -984,7 +984,8 @@ Use the same runtime inputs and Sentry SSH setup as above. Set
 `LADYBIRD_ROOT` to the pinned system-allocator checkout. Populate the
 vcpkg source downloads and locked Cargo cache before going offline.
 The probe builds the browser's `tls-client` example with Rustls and
-Graviola. It no longer needs OpenSSL or a Linux headers APK.
+Graviola and includes the same ICU4X normalization and case mappings
+as the static JavaScript engine. It needs neither OpenSSL nor ICU4C.
 
 ```sh
 agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 2 -- \
@@ -1002,14 +1003,16 @@ and ICU4C symbols. This symbol check supplements the input inventory.
 The Sentry Linux VM runs the static PIE without network access. It
 checks Brotli and zlib round trips, valid and invalid UTF-8, double
 formatting and a ClientHello with the expected handshake length, TLS
-legacy version, host and HTTP/2 offer. This does not test a server
-handshake, certificate verification or Aurora's 16 KiB pages.
+legacy version, host and HTTP/2 offer. The Unicode checks cover all
+four normalization forms, Greek and Turkish casing, surrogate boundaries
+and exact versus insufficient output capacity. This does not test a
+server handshake, certificate verification or Aurora's 16 KiB pages.
 
 Two Manganese checkout paths with a fixed Ladybird donor produced the
 same executable SHA-256
-`d4e863910727fea7e0102039736b9958c329469615a86023d802ba97f83625f2`.
+`633696f2b2ad2b984be9837a99c7d137f7080f1796d9f124e350d24b9e3c8fc4`.
 The six C/C++ archives contained 52 AArch64 objects and the Rust
-archive contained 632. The earlier five-port probe at `1b7f359b`
+archive contained 647. The earlier five-port probe at `1b7f359b`
 used OpenSSL. Its two logs remain in
 `~/.local/share/manganese/arm64-stable-beac1d15`.
 The full browser still needs separate verification.
