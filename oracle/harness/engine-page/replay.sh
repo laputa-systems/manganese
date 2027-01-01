@@ -356,7 +356,8 @@ if [ "$variant" = static ]; then
         Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/Normalize.cpp Libraries/LibUnicode/Utf16String.cpp \
         Libraries/LibUnicode/CharacterTypes.cpp Libraries/LibUnicode/String.cpp Libraries/LibUnicode/ListFormat.cpp \
         Libraries/LibUnicode/Segmenter.cpp Libraries/LibUnicode/FullwidthMapping.cpp Libraries/LibUnicode/CaseMapping.cpp \
-        Libraries/LibUnicode/Locale.cpp Libraries/LibUnicode/RelativeTimeFormat.cpp Libraries/LibUnicode/UnicodeKeywords.cpp; do
+        Libraries/LibUnicode/ICU.cpp Libraries/LibUnicode/Locale.cpp Libraries/LibUnicode/RelativeTimeFormat.cpp \
+        Libraries/LibUnicode/UnicodeKeywords.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
