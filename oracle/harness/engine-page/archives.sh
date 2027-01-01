@@ -60,7 +60,7 @@ rg '[.]cpp[.]o$' "$stage/inputs" >"$stage/cpp"
 rg "^cargo/[^/]+/$triple/release/[^/]+[.]a$" "$stage/inputs" >"$stage/archives"
 cpp_count=$(wc -l <"$stage/cpp")
 archive_count=$(wc -l <"$stage/archives")
-if [ "$cpp_count" -ne 961 ] || [ "$archive_count" -ne 14 ]; then
+if [ "$cpp_count" -ne 962 ] || [ "$archive_count" -ne 14 ]; then
     echo 'unexpected static page link inputs' >&2
     exit 1
 fi
@@ -71,7 +71,6 @@ while IFS= read -r object; do
         */LibRequests/*/Request.cpp.o) ;;
         */LibRequests/*|*/RequestServer/*) continue ;;
         */LibCamera/*|*/WebRTCClient/*|*/MediaCapture/CameraVideoSource.cpp.o) continue ;;
-        */Compositor/CompositorWebContentClientEndpoint.cpp.o|*/Compositor/RenderClockClientEndpoint.cpp.o|*/Compositor/RenderClockServerEndpoint.cpp.o) continue ;;
         */Page/InputTraceCodecs.cpp.o|*/MediaCapture/MediaStream.cpp.o) continue ;;
         */SkiaVulkanMemoryAllocator.cpp.o|*/VulkanContext.cpp.o|*/VulkanImage.cpp.o|*/ImportedYCbCrVulkanImage.cpp.o|*/GlobalFontConfig.cpp.o) continue ;;
     esac
@@ -80,7 +79,7 @@ done <"$stage/cpp" >"$stage/page-objects"
 jaq -er --arg root "$PWD" --arg ports "$ports" --rawfile page "$stage/page-objects" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
-test "$units" -eq 951 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+test "$units" -eq 956 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
 awk 'FNR == NR { selected[$1] = 1; next }
     !($1 in selected) { print "missing page or CSS object", $1; lost++ }
     END { if (lost) exit 1 }' "$stage/units" "$stage/css-objects" "$stage/page-objects" >&2
@@ -99,7 +98,7 @@ input() {
 builtins=$(clang -print-libgcc-file-name)
 rg '^(Tests/LibGC|Libraries/LibTest)/' "$stage/units" >"$stage/gc-units"
 test_count=$(wc -l <"$stage/gc-units")
-test "$test_count" -eq 23 || { echo 'unexpected LibGC test inputs' >&2; exit 1; }
+test "$test_count" -eq 24 || { echo 'unexpected LibGC test inputs' >&2; exit 1; }
 {
     while IFS="$(printf '\t')" read -r object _; do
         input "$stage/objects/$object"

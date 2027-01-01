@@ -167,20 +167,23 @@ See ../engine-js/LICENSE.ladybird.
          Some(in_flow_block_cache::InFlowBlockKey {
              container_stamp: self.children_stamp_of_walk(block_container)?.stamp,
              incoming_outside_marker_line: self.outside_marker_line.get(),
-@@ -7796,7 +7820,12 @@
+@@ -8094,10 +8118,16 @@
              .as_ref()
              .and_then(|state| state.resume.as_ref()?.resume_child())
              .unwrap_or(first_child);
--        let mut lays_out_children_ahead = fragmentainer.is_none();
 +        let style = self.style(block_container.node);
 +        if style.trim_block_start() && fragmentation_state.as_ref().is_none_or(|state| state.resume.is_none()) {
 +            self.margin_state_mut().trims_block_start = true;
 +        }
 +        let enclosing_margins = self.margin_state().margins_since_reset;
-+        let mut lays_out_children_ahead = fragmentainer.is_none() && !self.margin_state().trims_block_start;
-         let mut ahead = ChildrenLaidOutAhead::default();
+         let mut lays_out_children_ahead = fragmentainer.is_none()
+             || (self.keeps_column_box_layouts()
+                 && self.allows_unforced_breaks()
+                 && fragmentainer.is_some_and(|column| column.incoming.is_none()));
++        lays_out_children_ahead &= !self.margin_state().trims_block_start;
          let mut summary = ChildrenSummary::default();
          let mut deferred_floats = Vec::new();
+         if let Some(state) = fragmentation_state.as_mut() {
 @@ -7957,6 +7986,18 @@
          self.last_unstamped_container.set(saved_unstamped_container);
          self.can_start_in_flow_jobs.set(could_start_in_flow_jobs);

@@ -94,7 +94,7 @@
  }
 
  fn queue_decode_error(vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>) {
-@@ -911,62 +893,25 @@
+@@ -902,60 +884,23 @@
          });
  }
 
@@ -159,18 +159,14 @@
 -                    }
 -                }
 -                if let Some(callback) = &operation.success_callback {
--                    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (buffer,)) {
--                        report_the_exception(vm, error.value(), realm);
--                    }
+-                    callback.invoke_and_report(vm, (), (buffer,));
 -                }
 -            });
 -        },
 -    );
 +        }
 +        if let Some(callback) = &operation.success_callback {
-+            if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (buffer,)) {
-+                report_the_exception(vm, error.value(), realm);
-+            }
++            callback.invoke_and_report(vm, (), (buffer,));
 +        }
 +    });
  }

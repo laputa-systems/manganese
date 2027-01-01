@@ -17,14 +17,6 @@ diff --git a/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs b/Libra
 index 5d53836f..6a47f103 100644
 --- a/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/ui_events/mouse_event.rs
-@@ -13,6 +13,7 @@ use core::ffi::c_void;
- use core::mem::offset_of;
-
- use ak::Utf16String;
-+use libcompositing_rust::css_pixels::{CssPixelPoint, CssPixels};
- use libjs_rust::api::{Gc, Realm, Trace, Vm};
- use libweb_rust::dom::bindings::{self as dom_bindings, EventCell};
- use libweb_rust::dom::direct_getters::{Field, FieldKind, flag16};
 @@ -305,12 +306,40 @@ impl MouseEvent {
          self.client_y(cx)
      }
@@ -48,9 +40,9 @@ index 5d53836f..6a47f103 100644
 +            CssPixels::nearest_value_for(data.client_x),
 +            CssPixels::nearest_value_for(data.client_y),
 +        );
-+        let offset = libweb_rust::dom::cssom_view::with_mouse_event_geometry(cx, document.cell(), |geometry| {
-+            geometry.offset(node.cell(), point)
-+        })?;
++        let offset = with_mouse_event_geometry(cx, document.cell(), |geometry| {
++            geometry.position_in_target(node.cell(), point)
++        })?.offset;
 +        // Layout uses fixed-point pixels. Apply its displacement to the original
 +        // coordinates so subpixel input survives until the WebIDL getter.
 +        Some((

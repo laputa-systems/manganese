@@ -593,7 +593,8 @@ agent-admit --memory-max 2G --wait 30m -- cpu-slot run --cpus 2 -- \
 The unmodified pin failed to compile without the JS compiler.
 [no-js-jit.patch](no-js-jit.patch) imports `Must` in both modes and
 gates a slow path re-export and three bound-function offsets on the
-JIT feature. The build mounts the three files read-only from a temporary
+JIT feature. It also guards proxy offsets and the JIT-only get-trap helper.
+The build mounts the four files read-only from a temporary
 directory. It leaves warnings fatal and the pinned Git tree unchanged.
 The [notice](../engine-js/LICENSE.ladybird) applies to the overlay.
 

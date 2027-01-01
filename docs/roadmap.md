@@ -123,12 +123,20 @@ This is the single plan for this repository: all current and future work, and th
   | MNG-13 | MNG-121–129 | Provenance and reproducible amd64 closure |
   | MNG-14 | MNG-130–139 | ARM64 closure, both page sizes and Reactor comparison |
 
+  **Experimental upstream build.** [The 495196aa experiment](../oracle/harness/engine-page/README.md#building-the-newer-ladybird-revision)
+  removed the local weak-token fix. The new donor and both static
+  browsers built. Each passed 103 journeys, all 178 protected contracts
+  in both profiles and the Tinyland Hacker News replay. GitHub still
+  lacked scripts and styles. Dynamic request overlap and localhost
+  controls failed at both pins. Keep the upgrade experimental pending
+  a replay with the current providers and refreshed dependency inventory.
+
   **Upstream refresh and desktop control (`003200ab`).** A source
   rehearsal applied 49/49 embedded donor patches at `1f8ec02e` and
   43/49 at `495196aa`. The [direct host](../oracle/harness/engine-host/README.md)
   applied 3/3 at both. The four [previous conflicts](../oracle/harness/engine-page/README.md#rehearsing-an-upstream-update)
   remained. Two more affected audio decode callbacks and mouse event
-  geometry. The newer donor was neither built nor qualified. MNG-128
+  geometry. That rehearsal stopped at source application. MNG-128
   establishes repeatability at the pin only.
 
   Reproduce on clean source trees with `patch -p1 --batch --forward -F0`

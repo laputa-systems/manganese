@@ -31,3 +31,13 @@ See ../engine-js/LICENSE.ladybird.
      pub(crate) const THIS_OFFSET: usize = core::mem::offset_of!(Self, bound_this);
 +    #[cfg(feature = "jit")]
      pub(crate) const ARGUMENT_COUNT_OFFSET: usize = core::mem::offset_of!(Self, bound_arguments.count);
+--- a/runtime/proxy_object.rs
++++ b/runtime/proxy_object.rs
+@@ -115,2 +115,3 @@
+
++#[cfg(feature = "jit")]
+ impl ProxyObject {
+@@ -290,2 +291,3 @@
+     /// Whether steps 8 and 9 of [[Get]] have no effect for `target`, whatever the trap returned.
++    #[cfg(feature = "jit")]
+     pub(crate) fn get_trap_may_report_any_value(target: Gc<Object>, property_key: &PropertyKey) -> bool {

@@ -1016,9 +1016,9 @@ The full browser still needs separate verification.
 
 ### Rehearsing an upstream update
 
-The December 27 rehearsal compared the [pin](../wpt/ladybird.rev) with
+The December 27 rehearsal compared [1f8ec02e](https://github.com/LadybirdBrowser/ladybird/tree/1f8ec02e2e85d75e49e53f60400306f667f28ce9) with
 [495196aa](https://github.com/LadybirdBrowser/ladybird/tree/495196aa4ade6d55b10223dcad6c07cdad18138d)
-about 33 hours later. Keep the current pin. Of the 18 patches used
+about 33 hours later. Of the 18 patches used
 for the [static browser at f9f7ecf8](https://github.com/laputa-systems/manganese/tree/f9f7ecf8/oracle/harness/engine-page), all 18 applied at the
 pin and 15 applied at the newer revision. The trial examined source
 and manifests only. Successful application says nothing about the
@@ -1067,7 +1067,7 @@ generated files and host changes at build time.
 |---|---|---|
 | [Embedded fonts](embedded-fonts.patch) | Typeface serialization moved to [Rust](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibGfx/Rust/src/typeface_source.rs#L75). | Carry the embedded backing through the new path. Check both font captures without installed fonts. |
 | [Rendering](render-on-host.patch) | The [render clock](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibWeb/HTML/LocalNavigable.cpp#L3173) now asks Rust whether tests drive it. | Trace the new path before adapting the synchronous guard. Check single-thread rendering, timers, frames and idle turns. |
-| [Weak tokens](weak-tokens.patch) | [LibJS](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibJS/Rust/src/runtime/finalization_registry.rs#L378) clears dead tokens and invalidates its index. | Try removing the local change first. Repeat the [collector tests](#reproduce-the-collector-checks), including moving tokens, before accepting it. |
+| [Weak tokens](https://github.com/laputa-systems/manganese/blob/177c81d5ff542b6809add8d5d3e0d70f13e709b9/oracle/harness/engine-page/weak-tokens.patch) | [LibJS](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibJS/Rust/src/runtime/finalization_registry.rs#L378) clears dead tokens and invalidates its index. | Try removing the local change first. Repeat the [collector tests](#reproduce-the-collector-checks), including moving tokens, before accepting it. |
 | [Block margins](trim-layout.patch) | The [upstream layout loop](https://github.com/LadybirdBrowser/ladybird/blob/495196aa4ade6d55b10223dcad6c07cdad18138d/Libraries/LibWeb/Rust/src/layout/block_formatting_context.rs#L8121) can lay out children ahead in columns. | Preserve its fragmentation checks when suppressing lookahead at a trimmed edge. Repeat collapsed and fragmented block tests. |
 
 The diff listed 2,516 paths, including 646 in LibWeb, 162 in LibJS,
@@ -1077,6 +1077,61 @@ gave 21 additions and 22 removals. These are workspace counts.
 Recompute the selected graph, native link inventory and notices
 before any upgrade. Repeat the independent lifetime and interface
 checks on changed paths and the entire static replay at the new pin.
+
+### Building the newer Ladybird revision
+
+The amd64 experiment started from Manganese `177c81d5`. Use
+[Ladybird 495196aa](../wpt/ladybird.rev) and
+[Vanadium a4b8609f](https://github.com/laputa-systems/vanadium/commit/a4b8609fdc02138cd31cac4e935f31b1fa4a9038).
+In a fresh donor checkout run
+`sh oracle/harness/wpt/linux/ladybird.sh --system-allocator` from
+Manganese, then the [two static builds and browser comparisons](#full-browser-on-crabc).
+Use `replay.sh --static-crabc-browser` and keep the default limits.
+The measured LibWeb SHA-256 was
+`3da685cf6313d2a35b48df19a4992c44de9c3b9a18e448e469a729e287d76b63`.
+
+Upstream now removes dead weak tokens and traces moving ones. Drop the
+local overlay. The refreshed tests cover moving tokens, all 170 collector
+cases and the two small-cage cases. The two new tests exercise timers
+restarted from their callbacks and overlong timer durations. The other
+five source conflicts required adapting font serialization, the render
+clock, layout projection, audio callbacks and event coordinates.
+
+Compilation and linking uncovered more work. The no-JIT build needs
+the proxy offsets and a get-trap helper guarded. The canvas path can reuse the new
+upstream frame factory. The test-only input trace must stay local on
+pages without a compositor host. The registry uses the renamed VM
+cleanup entry point. Vanadium now presents fonts and frames through
+the upstream painter resources interface. Its historical dynamic pixel
+control keeps the previous donor because the compositor connection
+moved to Rust.
+
+| Static input count | 1f8ec02e | 495196aa |
+| --- | ---: | ---: |
+| C++ paths reported by Ninja | 961 | 962 |
+| Paths excluded by the page inventory | 33 | 30 |
+| Compilation units selected by `objects.jaq` | 951 | 956 |
+| Collector and test support units | 23 | 24 |
+
+Each build used 14 upstream Rust archives. Keep the exact inventory checks
+in [archives.sh](archives.sh). The static request tests passed with
+`--overlap` and `--localhost`. In separate dynamic request builds both
+options failed the same `link.sheet.cssRules` check at both pins.
+Run those controls with `sh tools/libweb-probe/build.sh "$LADYBIRD_ROOT" --requests`
+in Vanadium and invoke the resulting `requests` with each option under
+`unshare -Urn`. The default request and historical pixel controls passed.
+
+| Browser | SHA-256 |
+| --- | --- |
+| Crabc | `f3ffff901d9a659da52fec86c5a0dc9bb46b12b96facf775db9caf4b0365e358` |
+| musl | `fbc6f509f06590a05bc7047f77c9d7b9ce4555b0cd5a80a40ab64e76a5e44472` |
+
+Both passed 103 journeys, the 178 protected documents in both profiles
+and the recorded Tinyland Hacker News interaction. Both still failed
+the GitHub replay after loading the page and README without scripts
+or stylesheets. The build and these results cover the experimental pins
+only. Repeat with the later provider changes before considering a new
+default donor. The direct host has only the earlier source comparison.
 
 ### Camera and WebRTC clients
 
@@ -4360,7 +4415,7 @@ review covered the pinned LibGC tree
 `f114fdc47f108f084cd6f5bfe2b4690a56595696`, [inline reclamation](decommit.patch)
 and the [page-only tables](page-tables.patch) against Manganese
 `882a87c9` and Vanadium `d970dc0`. A follow-up covered the
-[weak-token change](weak-tokens.patch). Independent review of
+[weak-token change](https://github.com/laputa-systems/manganese/blob/177c81d5ff542b6809add8d5d3e0d70f13e709b9/oracle/harness/engine-page/weak-tokens.patch). Independent review of
 collector lifetime closed for one page per process at Manganese
 `7bf882a6` and Vanadium `1562265`. That included callbacks, cancellation,
 paused tasks and Stop. Recheck changes that affect these paths. The

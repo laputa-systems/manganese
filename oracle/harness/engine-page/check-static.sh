@@ -102,5 +102,5 @@ run_gc() {
         END { print "TestLibGC", passed+0, "/", expected; exit (passed != expected) }
     ' "$g/result" || { cat "$g/result" >&2; return 1; }
 }
-run_gc 168 -- /test --jobs 1
+run_gc 170 -- /test --jobs 1
 run_gc 2 --setenv LIBGC_PRIMITIVE_STORAGE_CAGE_GIB 16 -- /test --jobs 1 'cage_*'

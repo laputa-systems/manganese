@@ -34,7 +34,7 @@ fn main() {
         tokens[0]
     "#);
     let target = run("targets[0]");
-    vm.finish_execution_generation();
+    vm.clear_kept_objects();
     // SAFETY: The script and its values have left the stack. The VM owns the active global
     // execution context. Only integer observations survive and are never converted back to pointers.
     unsafe { vm.heap().collect_garbage_without_scanning_the_stack() };
@@ -45,7 +45,7 @@ fn main() {
         for (let i = 1; i < 64; ++i) registry.register(targets[i], i, tokens[i]);
         tokens
     "#);
-    vm.finish_execution_generation();
+    vm.clear_kept_objects();
     // SAFETY: As above, no frame holds a borrowed cell or a pending script result.
     unsafe { vm.heap().collect_garbage_without_scanning_the_stack() };
     vm.run_queued_finalization_registry_cleanup_jobs();

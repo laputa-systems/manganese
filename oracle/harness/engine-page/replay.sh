@@ -218,7 +218,7 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/jpeg.patch"
     sha256sum "$patches/jpeg.patch"
     js=Libraries/LibJS/Rust/src
-    for file in runtime/string_prototype.rs runtime/bound_function.rs runtime/data_view_prototype.rs \
+    for file in runtime/string_prototype.rs runtime/bound_function.rs runtime/proxy_object.rs runtime/data_view_prototype.rs \
         runtime/array_prototype.rs runtime/json_object.rs runtime/math_object.rs \
         interpreter/slow_paths/mod.rs interpreter/vm.rs; do
         mkdir -p "$root/$js/${file%/*}"
@@ -251,7 +251,8 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Rust/src/css/style/scope_sheets.rs "$dom/element_steps.rs" Libraries/LibWeb/Rust/src/html/meta.rs \
         Libraries/LibWeb/Rust/src/html/parser.rs "$bindings/loader/source_highlighter.rs" \
         "$bindings/page/pointers/legacy_mouse.rs" "$bindings/page/pointers/wheel.rs" \
-        Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs \
+        Libraries/LibGfx/Rust/src/lib.rs Libraries/LibGfx/Rust/src/typeface.rs Libraries/LibGfx/Rust/src/typeface_source.rs \
+        Libraries/LibWeb/Rust/src/compositor/registered_resources.rs \
         Libraries/LibGfx/Rust/src/system_fonts/path_font_provider.rs Libraries/LibGfx/Rust/src/system_fonts/matcher.rs Libraries/LibGfx/Font/Typeface.cpp \
         Libraries/LibGfx/Font/Typeface.h \
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
@@ -268,7 +269,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Rust/src/stage_thread.rs Libraries/LibWeb/Rust/src/layout/host_tables.rs \
         Libraries/LibWeb/Rust/src/render_state.rs Libraries/LibWeb/Rust/src/render_state/document_host.rs \
         Libraries/LibWeb/Rust/src/css/style/engine_calls.rs "$projection/writer.rs" \
-        Meta/Generators/libweb_bindings/intrinsics.py Libraries/LibWeb/Internals/Internals.idl \
+        Meta/Generators/libweb_bindings/intrinsics.py Libraries/LibWeb/Internals/Internals.idl Libraries/LibWeb/Internals/Internals.cpp \
         Libraries/LibWeb/HTML/Navigator.idl Libraries/LibWeb/HTML/HTMLCanvasElement.idl \
         Libraries/LibWeb/Bindings/Rust/src/html/navigator.rs Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs \
         Libraries/LibWeb/Bindings/Rust/src/internals/internals.rs Libraries/LibWeb/Bindings/Rust/src/webidl/promise.rs \
@@ -316,7 +317,7 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/nested-wheel.patch"
     sha256sum "$patches/nested-wheel.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/../engine-wasm/interpreter.patch"
-    for change in blob-local file-types embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy weak-tokens capture-clients request-client socket-page worker-agent service-message window-clients frame suffix caption margin-trim trim-layout detached-import relative-parts; do
+    for change in blob-local file-types embedded-fonts page-tables regex-work extension-origin skia-cpu render-on-host timers page-entropy capture-clients request-client socket-page worker-agent service-message window-clients frame suffix caption margin-trim trim-layout detached-import relative-parts; do
         patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/$change.patch"
     done
     cat "$images/message_port.rs" "$patches/worker-port.rs" >"$root/$images/message_port.rs"

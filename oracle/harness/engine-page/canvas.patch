@@ -12,31 +12,16 @@ See ../engine-js/LICENSE.ladybird.
 @@ -34,1 +34,1 @@
 -pub(crate) type CanvasRecorder = Recorder<CompositorTransport>;
 +pub(crate) type CanvasRecorder = Recorder<SoftwareCanvas>;
-@@ -361,2 +361,2 @@
--    fn ensure_remote_canvas_context(&self) -> bool {
-+    fn ensure_canvas_context(&self) -> bool {
-         if self.has_backing_storage() {
-@@ -364,5 +364,3 @@
-         }
--        let Some(transport) = self.canvas.create_transport() else {
--            return false;
--        };
-+        let transport = SoftwareCanvas::default();
-         // FIXME: implement context attribute .color_type
-@@ -387,3 +385,3 @@
-         }
--        if !self.ensure_remote_canvas_context() {
-+        if !self.ensure_canvas_context() {
-             return;
 --- a/Libraries/LibWeb/Bindings/Rust/src/canvas_2d/canvas.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/canvas_2d/canvas.rs
-@@ -318,5 +317,0 @@
+@@ -310,4 +310,3 @@
 -    /// A transport to a new context in the Compositor, if the page of the canvas has a Compositor.
 -    pub(crate) fn create_transport(self) -> Option<CompositorTransport> {
 -        create_transport_for_settings_object(&self.settings_object())
--    }
--
-@@ -610,8 +604,0 @@
++    pub(crate) fn create_transport(self) -> Option<super::host::local::SoftwareCanvas> {
++        Some(super::host::local::SoftwareCanvas::default())
+     }
+@@ -601,8 +600,0 @@
 -/// A transport to a new context in the Compositor of the page of the settings object, if the page has a Compositor.
 -pub(crate) fn create_transport_for_settings_object(
 -    settings_object: &CppEnvironmentSettingsObject,

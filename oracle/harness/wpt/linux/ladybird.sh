@@ -215,7 +215,7 @@ CMAKE
 
 if [ "$targets" = reduced ]; then
     js="$PWD/Libraries/LibJS/Rust/src"
-    for file in runtime/string_prototype.rs runtime/bound_function.rs interpreter/slow_paths/mod.rs; do
+    for file in runtime/string_prototype.rs runtime/bound_function.rs runtime/proxy_object.rs interpreter/slow_paths/mod.rs; do
         mkdir -p "$wpt_stage/${file%/*}"
         cp "$js/$file" "$wpt_stage/$file"
     done

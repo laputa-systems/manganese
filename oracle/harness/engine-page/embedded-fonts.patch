@@ -8,7 +8,7 @@ See ../engine-js/LICENSE.ladybird.
 @@ -163,6 +163,7 @@
 
  /// What a typeface keeps alive for as long as it uses the font data or the HarfBuzz face.
- enum Source {
+ pub(crate) enum Source {
 +    Embedded,
      FontData(FontDataBacking),
      #[allow(dead_code, reason = "only CoreText gives fonts without their data")]
@@ -82,17 +82,6 @@ See ../engine-js/LICENSE.ladybird.
          provider
      }
 
---- a/Libraries/LibGfx/Font/Typeface.cpp
-+++ b/Libraries/LibGfx/Font/Typeface.cpp
-@@ -166,6 +166,8 @@
-         return {};
-     }
-
-+    if (!typeface.font_data().is_empty())
-+        return Error::from_string_literal("Embedded fonts stay in the page process");
-     ReadonlyBytes postscript_name;
-     Gfx::FFI::SystemUiFontKind system_ui_font_kind {};
-     if (Gfx::FFI::typeface_rust_platform_font_identity(&typeface, &postscript_name, &system_ui_font_kind)) {
 --- a/Services/Compositor/FontSkia.cpp
 +++ b/Services/Compositor/FontSkia.cpp
 @@ -110,12 +110,14 @@
@@ -178,11 +167,9 @@ See ../engine-js/LICENSE.ladybird.
  pub(super) fn loadable_file(path: &[u8], ttc_index: u32) -> Option<SystemFontFile> {
      let face = (path.to_vec(), ttc_index);
      if let Some(file) = match_caches().loadable_files.get(&face) {
-diff --git a/Libraries/LibGfx/Font/Typeface.cpp b/Libraries/LibGfx/Font/Typeface.cpp
-index 08d8014b..4394e915 100644
 --- a/Libraries/LibGfx/Font/Typeface.cpp
 +++ b/Libraries/LibGfx/Font/Typeface.cpp
-@@ -17,6 +17,7 @@ namespace Gfx {
+@@ -13,6 +13,7 @@
  ReadonlyBytes Typeface::FontDataBacking::bytes() const
  {
      return storage.visit(
@@ -190,64 +177,110 @@ index 08d8014b..4394e915 100644
          [](Core::AnonymousBuffer const& anonymous_buffer) { return anonymous_buffer.bytes(); },
          [](NonnullOwnPtr<Core::MappedFile> const& mapped_file) { return mapped_file->bytes(); });
  }
-@@ -53,6 +54,9 @@ ErrorOr<NonnullRefPtr<Typeface>> Typeface::try_load_from_anonymous_buffer(Core::
+@@ -49,6 +50,8 @@
 
  ErrorOr<NonnullRefPtr<Typeface>> Typeface::try_load_from_temporary_memory(ReadonlyBytes bytes, u32 ttc_index, Optional<SystemFontIdentifier> system_font_identifier)
  {
-+    // The page renders locally. Keep raw TrueType bytes alive with the face, without a shared memory file.
 +    if (bytes.starts_with("\x00\x01\x00\x00"sv.bytes()) && bytes.size() <= 4 * MiB)
 +        return try_load_from_font_data(make_ref_counted<FontDataBacking>(TRY(ByteBuffer::copy(bytes))), ttc_index, system_font_identifier);
      return try_load_from_anonymous_buffer(TRY(unpack_font_file(bytes)), ttc_index, system_font_identifier);
  }
 
-@@ -103,26 +107,18 @@ Optional<SystemFontIdentifier> Typeface::system_font_identifier() const
-     return bit_cast<SystemFontIdentifier>(facts().system_font_identifier);
+@@ -125,6 +128,10 @@
+         return true;
+     }
+     // NB: A mapped file has a path, or the identifier of a system font, which goes in its place.
++    if (backing.storage.has<ByteBuffer>()) {
++        *size = 0;
++        return false;
++    }
+     auto const& buffer = backing.storage.get<Core::AnonymousBuffer>();
+     *memory = buffer.handle().native();
+     *size = buffer.size();
+--- a/Libraries/LibGfx/Rust/src/typeface_source.rs
++++ b/Libraries/LibGfx/Rust/src/typeface_source.rs
+@@ -27,7 +27,7 @@
+     /// Makes shared memory of `size` zeros, and writes where it is to `data`. Gives null if there is no memory.
+     fn ladybird_gfx_allocate_font_data(size: usize, data: &mut *mut u8) -> *const c_void;
+     /// Lends the path that another process can open the font data by, and answers true, or else the shared memory that
+-    /// holds it.
++    /// holds it. For process-local data, writes a zero size and lends no handle.
+     fn ladybird_gfx_font_data_backing_lend(
+         backing: *const c_void,
+         path: &mut Span<u8>,
+@@ -64,20 +64,21 @@
  }
 
--void Typeface::FontDataBacking::encode_for_ipc(IPC::Encoder& encoder, u32 ttc_index) const
-+ErrorOr<void> Typeface::FontDataBacking::encode_for_ipc(IPC::Encoder& encoder, u32 ttc_index) const
- {
-     if (file_path.has_value()) {
--        MUST(encoder.encode(FontDataFormat::MappedFile));
--        MUST(encoder.encode(*file_path));
--        MUST(encoder.encode(ttc_index));
--        return;
-+        TRY(encoder.encode(FontDataFormat::MappedFile));
-+        TRY(encoder.encode(*file_path));
-+    } else if (auto const* buffer = storage.get_pointer<Core::AnonymousBuffer>()) {
-+        TRY(encoder.encode(FontDataFormat::RawFontData));
-+        TRY(encoder.encode(*buffer));
-+    } else {
-+        return Error::from_string_literal("Local font data stays in the page process");
+ impl TypefaceSource {
+-    pub fn of(typeface: &Typeface) -> Self {
++    pub fn of(typeface: &Typeface) -> Option<Self> {
+         let facts = typeface.facts();
+         if facts.has_system_font_identifier {
+             let FfiSystemFontIdentifier { generation, face_id } = facts.system_font_identifier;
+-            return Self::SystemFont { generation, face_id };
++            return Some(Self::SystemFont { generation, face_id });
+         }
+         let ttc_index = facts.ttc_index;
+-        match typeface.source() {
++        Some(match typeface.source() {
++            Source::Embedded => return None,
+             Source::FontData(backing) => {
+                 let mut path = Span::default();
+                 let mut memory = MaybeUninit::uninit();
+                 let mut size = 0;
+                 // SAFETY: The typeface keeps the backing, which lends what it has for as long, and C++ writes the
+-                // memory where it has no path.
++                // handle only where the size is nonzero and it has no path.
+                 unsafe {
+                     if ladybird_gfx_font_data_backing_lend(
+                         backing.0.as_ptr(),
+@@ -86,7 +87,10 @@
+                         &mut size,
+                     ) {
+                         let path = ByteString(path.as_slice().to_vec());
+-                        return Self::FontFile { path, ttc_index };
++                        return Some(Self::FontFile { path, ttc_index });
++                    }
++                    if size == 0 {
++                        return None;
+                     }
+                     Self::FontData {
+                         font_data: AnonymousBuffer::share_lent(memory.assume_init(), size),
+@@ -106,7 +110,7 @@
+                     }
+                 }
+             },
+-        }
++        })
      }
--
--    storage.visit(
--        [&](Core::AnonymousBuffer const& anonymous_buffer) {
--            MUST(encoder.encode(FontDataFormat::RawFontData));
--            MUST(encoder.encode(anonymous_buffer));
--            MUST(encoder.encode(ttc_index));
--        },
--        [&](NonnullOwnPtr<Core::MappedFile> const&) {
--            // NB: SharedMappedFile backing should have an associated system font identifier or file path and
--            //     therefore have already been handled above.
--            VERIFY_NOT_REACHED();
--        });
-+    return encoder.encode(ttc_index);
- }
 
- }
-@@ -162,8 +158,7 @@ ErrorOr<void> encode(Encoder& encoder, Gfx::Typeface const& typeface)
-         return {};
-     }
-     if (auto backing = typeface.font_data_backing()) {
--        backing->encode_for_ipc(encoder, typeface.collection_index());
--        return {};
-+        return backing->encode_for_ipc(encoder, typeface.collection_index());
-     }
-
-     if (!typeface.font_data().is_empty())
-diff --git a/Libraries/LibGfx/Font/Typeface.h b/Libraries/LibGfx/Font/Typeface.h
-index b05244b5..cad92b93 100644
+     pub fn load(self) -> Result<Arc<Typeface>, &'static str> {
+@@ -185,8 +189,11 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn typeface_rust_round_trip_through_ipc_for_testing(typeface: &Typeface) -> *const Typeface {
+     let mut encoder = libipc_rust::Encoder::new();
++    let Some(source) = TypefaceSource::of(typeface) else {
++        return ptr::null();
++    };
+     encoder
+-        .encode(&TypefaceSource::of(typeface))
++        .encode(&source)
+         .expect("a typeface encodes");
+     let (bytes, attachments) = encoder.finish();
+     let source = libipc_rust::Decoder::new(&bytes, attachments).decode::<TypefaceSource>();
+--- a/Libraries/LibWeb/Rust/src/compositor/registered_resources.rs
++++ b/Libraries/LibWeb/Rust/src/compositor/registered_resources.rs
+@@ -105,7 +105,9 @@
+             if self.typeface_ids.contains(&typeface_id) {
+                 continue;
+             }
+-            let typeface = TypefaceSource::of(typeface);
++            let Some(typeface) = TypefaceSource::of(typeface) else {
++                return false;
++            };
+             if !self.poster.post(RegisterTypeface { typeface_id, typeface }) {
+                 return false;
+             }
 --- a/Libraries/LibGfx/Font/Typeface.h
 +++ b/Libraries/LibGfx/Font/Typeface.h
 @@ -7,6 +7,7 @@
@@ -267,12 +300,3 @@ index b05244b5..cad92b93 100644
 
          // Another process can open the font data by its file path, if it has one.
          explicit FontDataBacking(Storage storage, Optional<ByteString> file_path = {})
-@@ -128,7 +129,7 @@ public:
-
-         ReadonlyBytes bytes() const;
-         // Encodes what another process makes the same typeface from.
--        void encode_for_ipc(IPC::Encoder&, u32 ttc_index) const;
-+        ErrorOr<void> encode_for_ipc(IPC::Encoder&, u32 ttc_index) const;
-
-         Storage storage;
-         Optional<ByteString> file_path;

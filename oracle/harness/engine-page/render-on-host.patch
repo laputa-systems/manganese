@@ -3,6 +3,8 @@ Copyright (c) 2023-2025, Aliaksandr Kalenik <kalenik.aliaksandr@gmail.com>
 Copyright (c) 2025, Luke Wilde <luke@ladybird.org>
 Copyright (c) 2021, Andreas Kling <andreas@ladybird.org>
 Copyright (c) 2022, the SerenityOS developers.
+Copyright (c) 2023, Andreas Kling <andreas@ladybird.org>
+Copyright (c) 2025, Jelle Raaijmakers <jelle@ladybird.org>
 Copyright (c) 2026-present, the Ladybird developers.
 SPDX-License-Identifier: BSD-2-Clause
 See ../engine-js/LICENSE.ladybird.
@@ -17,7 +19,7 @@ See ../engine-js/LICENSE.ladybird.
 +        return;
      // A test injects its ticks itself. The lanes of a same-process iframe's document still hear of the pointer moves the
      // lane of the document around it hands them, which wait for a tick the test injects.
-     bool const manual = Compositor::RenderClock::the().is_manual_for_testing();
+     bool const manual = Compositor::RustFFI::render_clock_is_ticked_by_hand_for_testing();
      if (manual && is_local_root())
          return;
      auto document = active_document();
@@ -181,7 +183,7 @@ See ../engine-js/LICENSE.ladybird.
 --- a/Libraries/LibWeb/Rust/src/css/style/pipeline/projection/writer.rs
 +++ b/Libraries/LibWeb/Rust/src/css/style/pipeline/projection/writer.rs
 @@ -197,7 +197,16 @@
-     pub(in crate::css::style) counts: SmallVec<[(Counter, u64); 4]>,
+     pub(super) relations_written: Vec<StyleNodeID>,
  }
 
 +mod publication_depth;
@@ -197,3 +199,19 @@ See ../engine-js/LICENSE.ladybird.
      /// How many elements' links the publication wrote, each of which may deepen the tree by a level.
      #[must_use]
      pub(in crate::css::style) fn link_rows_written(&self) -> usize {
+--- a/Libraries/LibWeb/Internals/Internals.cpp
++++ b/Libraries/LibWeb/Internals/Internals.cpp
+@@ -550,11 +550,8 @@
+
+ static Vector<InputTraceRecord> take_input_trace_records(HTML::Window& window)
+ {
+-    Vector<InputTraceRecord> records;
+-    if (auto* compositor_context = compositor_context_routing_input_for(window))
+-        records.extend(compositor_context->take_input_trace_for_testing());
+-    records.extend(window.page().input_trace().take());
+-    return records;
++    VERIFY(!window.page().has_compositor_host());
++    return window.page().input_trace().take();
+ }
+
+ namespace {
