@@ -478,6 +478,21 @@ and the musl SHA-256 was `d1a7f7c465f961e6a115a5c40655b3961fea66f457cf1a7757bbb2
 The eight retained provider entry points had no direct OpenSSL calls.
 The full browser still links OpenSSL.
 
+For ChaCha20-Poly1305, import 32 successive bytes starting at zero.
+Encrypt and decrypt successive bytes starting at zero at lengths
+0, 1, 15, 16, 17, 63, 64, 65 and 257. Use the same sequence for
+a 12-byte IV, replacing the final byte with the input length modulo
+251. For nonempty messages, set a 128-bit tag and use the sequence of
+length `input.length % 31` as additional data. Compare every ciphertext
+and require `OperationError` for an 11-byte IV or a 96-bit tag.
+
+At `4ceb2f35` these 11 results and the original 51 matched `0833e37f`
+on Crabc (`d482e31a7d0e0d0330f09f27e3a059d086ea32d8a40044aa080b23c038582415`)
+and musl (`2f79fbfcc4dd96ca19eecf8e329c35c8ee6e04896b288783b4634d1f28b3d5d0`).
+Each passed all 103 journeys. The nine inspected Rust entry points
+had no direct OpenSSL calls. Both binaries retained `EVP_PKEY_new`,
+`OSSL_PROVIDER_load`, `manganese_unicode_normalize` and `manganese_utf16_casing`.
+
 ## ICU4X and Ladybird text mapping
 
 Use [node-build's standalone producer](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/docs/ICU4X.md)
