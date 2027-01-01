@@ -46,17 +46,28 @@ impl Write for BoundedUtf16 {
 
 /// Full case mapping, with lone surrogates preserved as context boundaries.
 pub fn map_units(input: &[u16], upper: bool, locale: Option<&[u16]>, limit: usize) -> Option<Vec<u16>> {
+    map(input, if upper { Mapping::Upper } else { Mapping::Lower }, locale, limit)
+}
+
+/// Default (non-Turkic) full case folding.
+pub fn fold_units(input: &[u16], limit: usize) -> Option<Vec<u16>> {
+    map(input, Mapping::Fold, None, limit)
+}
+
+#[derive(Clone, Copy)]
+enum Mapping { Lower, Upper, Fold }
+
+fn map(input: &[u16], mapping: Mapping, locale: Option<&[u16]>, limit: usize) -> Option<Vec<u16>> {
     let locale = language(locale);
     let mapper = CaseMapper::new();
     let mut output = BoundedUtf16 { units: Vec::new(), limit };
     let mut run = String::new();
     let append = |run: &str, output: &mut BoundedUtf16| {
-        if upper && locale.language == langid!("el").language {
-            greek::uppercase(run, mapper, output)
-        } else if upper {
-            mapper.uppercase(run, &locale).write_to(output)
-        } else {
-            mapper.lowercase(run, &locale).write_to(output)
+        match mapping {
+            Mapping::Upper if locale.language == langid!("el").language => greek::uppercase(run, mapper, output),
+            Mapping::Upper => mapper.uppercase(run, &locale).write_to(output),
+            Mapping::Lower => mapper.lowercase(run, &locale).write_to(output),
+            Mapping::Fold => mapper.fold(run).write_to(output),
         }
     };
     for decoded in char::decode_utf16(input.iter().copied()) {
