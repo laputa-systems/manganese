@@ -40,15 +40,17 @@ This is the single plan for this repository: all current and future work, and th
   the pinned donor include key and output limits and invalid inputs.
   AES-CBC, CTR, GCM, key wrap, ChaCha20-Poly1305, Argon2, Ed25519 and
   X25519 use Rust providers behind the existing LibCrypto interfaces.
-  The EC, hybrid and module-lattice providers are integrated at
+  The EC, hybrid and module-lattice providers landed at
   [`abe245e2`](../oracle/harness/engine-closure/README.md#integrated-key-and-text-providers).
-  Both amd64 browsers passed 103 journeys and all 178 protected
-  documents in two profiles. All 407 WebCrypto observations matched
-  across runtimes. Against `ef6425ce`, 36 failures were fixed and
-  another 57 checks could run. RSA, key import, Ed448, X448, AES-OCB
-  and certificate handling still need work. The Crabc trace includes 1,063 libcrypto
-  members. After section collection, 874 retained members still
-  contribute 3,461,957 text bytes. The Argon2 provider needs review.
+  RSA and key imports followed at `256506e9`, fixing 27 failures.
+  At [`6529f716`](../oracle/harness/engine-closure/README.md#embedded-browser-without-openssl)
+  Ed448, X448 and AES-OCB also use Rust. Neither amd64 page link
+  includes OpenSSL. Both browsers passed 103 journeys and all 178
+  protected documents in two profiles. All 620 Web Crypto fields
+  matched the preceding build. The Crabc [vcpkg inventory](../oracle/harness/engine-closure/native-6529f716.tsv)
+  covers 14 archives. Each use still needs review. The WebView XPI
+  verifier remains outside the embedded build. Review the prerelease
+  448-bit dependencies, Argon2 and the RSA input limits before promotion.
   Keep the gate closed until the complete link inventory,
   WebCrypto and certificate checks pass on both architectures.
   A stripped symbol table cannot establish absence.

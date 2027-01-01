@@ -527,7 +527,8 @@ uses Graviola for P-256 and P-384 key agreement. Ladybird passes
 precomputed digests to ECDSA, while Graviola signs messages. RustCrypto
 handles those digests and the P-521 keys and agreement. EC and ML both
 use the [page generator](../engine-page/page-rng.rs) in confinement.
-The generic DER parser and the XPI verifier still use OpenSSL.
+The [key envelope overlay](../engine-page/der-provider.patch) handles
+the Web Crypto DER formats. The separate XPI verifier uses OpenSSL.
 
 The two curve packages in the donor lock stay at 0.14.0. The additional
 RustCrypto `p521` 0.14.1 crate requires `ecdsa` 0.17.1. Both use the
@@ -793,7 +794,7 @@ isolated H07 fields. Full H07 remained at 12,928/21,850 on musl and
 exceeded the Crabc renderer memory limit after the holdout batch.
 
 The [retained section check](#retained-sections-in-the-crabc-browser)
-and `native.sh` matched the Crabc inputs to 16 vcpkg archives. The
+and `native.sh` matched the Crabc inputs to 15 vcpkg archives. The
 node-build archive is a separate input. Its pinned SHA-256 appears
 in [replay.sh](../engine-page/replay.sh).
 
@@ -856,7 +857,7 @@ isolated H07 text fields still matched. Full H07 remained at
 12,928/21,850 on musl, with 545/786 explicit en-US cases. Crabc again
 hit the renderer memory limit after the holdout batch.
 
-The 16 native archive identities were verified against the link inputs.
+The 15 vcpkg archive identities were verified against the link inputs.
 The five archive rows in the previous table are unchanged. Both OpenSSL
 and ICU4C remain linked. The absence of direct OpenSSL calls at the
 twelve inspected entry points does not clear that gate. Verify the
@@ -870,6 +871,83 @@ sh oracle/harness/engine-closure/native.sh "$d" "$d/layout-static.log" \
     "$LADYBIRD_ROOT/Build/caches/vcpkg-binary-cache" >"$TMPDIR/checked.tsv"
 cmp "$TMPDIR/checked.tsv" "$d/native.tsv"
 ```
+
+### Embedded browser without OpenSSL
+
+The RSA and key-envelope build at `256506e9` was the control for
+`6529f716`, which adds the 448-bit and OCB providers and drops the
+OpenSSL inputs from the static page. These are development builds.
+The [published opt-in executable](../../../docs/roadmap.md#status)
+still contains OpenSSL. The separate donor WebView still uses its
+XPI verifier.
+
+| Source | Runtime | Bytes | SHA-256 |
+|---|---|---:|---|
+| `256506e9` | Crabc | 201,663,648 | `1cff3ba54e034412ffad41bb94790df2e1e474f48a016651db9595795ddfe9bd` |
+| `256506e9` | musl | 201,233,136 | `4de9bf1dbf4b83105fdb32a957074b499f0a8f6d5542d5faa68a3bbb027ce773` |
+| `6529f716` | Crabc | 195,338,664 | `7495181873e5c6ac91498ebad8aafc5e7c880685f2a3ecd49f3ebfbf3e37e3da` |
+| `6529f716` | musl | 194,937,424 | `a04dfff60ebebfe38a65a27589827e6a06a3f94700cc14f0efe43620f930f2d3` |
+
+Use the [same replay and browser checks](#combined-amd64-browser-check).
+Both builds passed 103 journeys and all 178 protected documents in
+both profiles on each runtime. Kache fell back to local compilation.
+The 1,404 list and grapheme cases and 12,150 isolated H07 text fields
+matched on both. Full H07 still hit the Crabc renderer limit. The
+musl result was 12,928/21,850 including 545/786 explicit en-US cases.
+
+At `256506e9` the original 407 Web Crypto observations matched
+`abe245e2`. For each of RSA-PSS, RSASSA-PKCS1-v1_5 and RSA-OAEP,
+use the [Hydrogen pair](../../../crates/web-crypto/tests/data/rsa-hydrogen.json)
+with SHA-1, SHA-256, SHA-384 and SHA-512. Check DER and JWK round
+trips, signing or decryption, and rejection of a truncated SPKI.
+For SHA-256 also check the Hydrogen message and a fresh 2,048-bit
+pair. The 24 valid imports and three generations that had failed now
+passed. Twelve malformed imports still raised `DataError`. Another 39
+checks could run, giving 66 successes and 12 expected errors.
+
+At `6529f716` all 485 fields and 135 more OCB ciphertexts matched
+`256506e9` on both runtimes. For the latter use the three all-zero
+keys, IV lengths from 1 through 15 bytes and 64-, 96- and 128-bit
+tags. Fill the IV with the tag length in bits and use
+`[0, 9, 18, 255]` for both message and additional data. Decrypt each
+result, flip one bit in the last byte and require `OperationError`.
+The separate 1,080-record comparison and both directions of the
+donor exchange passed. The WebView feature compiled separately.
+A provider check still reported three deprecations for expanded
+module-lattice key formats.
+
+At `256506e9`, 874 of the 1,063 extracted `libcrypto.a` members
+retained 3,461,957 text bytes. At `6529f716`, neither the Crabc
+link inputs nor the musl map contained `libcrypto.a` or `libssl.a`.
+All 924 page C++ objects were checked for direct references. The
+[unstripped symbol checks](../engine-page/browser_linux.sh) passed for
+both browsers and were repeated on both JavaScript shells. The new
+[vcpkg inventory](native-6529f716.tsv) has 14 archives contributing
+1,060 retained path/member pairs. Each use remains unreviewed.
+The separate node-build archive contributes 43 retained members.
+ICU4C remains, including 27,687,488 bytes of ICU data.
+
+Verify the recorded comparisons and regenerate the package inventory
+on Threadripper. Run the native step under the same admission as the
+[link trace](#crabc-browser-link-trace-inventory).
+
+```sh
+set -eu
+for rev in 256506e9 6529f716; do
+    d="$HOME/.local/share/manganese/providers-$rev"
+    (cd "$d" && sha256sum -cs SHA256)
+    TMPDIR="$d" sh "$d/verify-fields.sh"
+done
+agent-admit --memory-max 2G -- cpu-slot run --cpus 2 -- \
+    sh oracle/harness/engine-closure/native.sh "$d" "$d/ocb-static.log" \
+    "$LADYBIRD_ROOT/Build/caches/vcpkg-binary-cache" >"$TMPDIR/checked.tsv"
+cmp "$TMPDIR/checked.tsv" oracle/harness/engine-closure/native-6529f716.tsv
+```
+
+Release still requires provider review, including the prerelease
+448-bit libraries, Argon2, legacy RSA inputs and the certificate
+paths. Repeat the checks on the ARM64 browser and the exact candidate
+proposed for publication.
 
 ### ICU4X comparisons still open
 
