@@ -756,6 +756,106 @@ of each result with those of the corresponding decoded reference row
 (lowercase, uppercase, NFC, NFD, NFKC, NFKD). This diagnostic omits other Intl observations
 and cannot qualify the full persona.
 
+### LibUnicode character properties
+
+[CharacterTypes.cpp](../engine-page/unicode-properties.patch) uses
+[the ICU4X data already selected for LibJS](../engine-page/unicode-properties.rs)
+for general category and eleven binary properties. Like
+[node-build](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x/src/properties.rs),
+use integer code points so the surrogate range retains its category.
+Other properties, case closure and locale services still use ICU4C.
+
+The [comparison](unicode-properties.cpp) links the original and
+replacement objects separately. Use a fresh directory for each run.
+The programs create their output files exclusively. The negative
+control must fail exactly one check and an existing symlink must be
+rejected without creating its target.
+
+```sh
+agent-admit --memory-max 3G --wait 20m -- cpu-slot run --cpus 2 -- sh -es <<'PROOF'
+set -u
+root=$PWD
+donor=$LADYBIRD_ROOT
+p=$root/oracle/harness/engine-page
+build=$donor/Build/release
+ports=$donor/Build/release-deps/x64-linux-dynamic
+d=$(mktemp -d "$TMPDIR/properties.XXXXXXXX")
+echo "proof_dir=$d"
+test "$(hostname)" = threadripper
+test "$(git -C "$donor" rev-parse HEAD)" = "$(cat oracle/harness/wpt/ladybird.rev)"
+git -C "$donor" diff --exit-code HEAD -- Libraries/LibUnicode/CharacterTypes.cpp
+sha256sum "$donor/Libraries/LibUnicode/CharacterTypes.cpp" "$donor/Cargo.lock" "$ports/lib/libicuuc.so.78.3" "$ports/lib/libicudata.so.78.3"
+export LD_LIBRARY_PATH="$build/lib:$ports/lib"
+mkdir -p "$d/Libraries/LibUnicode"
+cp "$donor/Libraries/LibUnicode/CharacterTypes.cpp" "$d/Libraries/LibUnicode/"
+GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
+    --include=Libraries/LibUnicode/CharacterTypes.cpp "$p/unicode-properties.patch"
+cat > "$d/Cargo.toml" <<'TOML'
+[workspace]
+[package]
+name = "properties-test"
+version = "0.1.0"
+edition = "2024"
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib"]
+[dependencies]
+icu_properties = "=2.2.0"
+TOML
+cp "$p/unicode-properties.rs" "$d/lib.rs"
+cp "$donor/Cargo.lock" "$d/Cargo.lock"
+export RUSTC_WRAPPER= CARGO_TARGET_DIR="$d/target"
+cargo +1.98.0 metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >"$d/metadata.json"
+for name in test donor; do
+    lock=$d/Cargo.lock
+    if test "$name" = donor; then lock=$donor/Cargo.lock; fi
+    jaq --from toml -r '.package[] | select(.source) | [.name, .version, .source, .checksum] | @tsv' \
+        "$lock" >"$d/$name.packages"
+    LC_ALL=C sort -u "$d/$name.packages" >"$d/$name.sorted"
+done
+test -s "$d/test.sorted"
+LC_ALL=C comm -23 "$d/test.sorted" "$d/donor.sorted" >"$d/unpinned"
+test ! -s "$d/unpinned"
+cargo +1.98.0 build --offline --locked -j2 --release --manifest-path "$d/Cargo.toml"
+compile() {
+ clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
+   -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -isystem "$ports/include" -c "$1" -o "$2"
+}
+compile "$root/oracle/harness/engine-closure/unicode-properties.cpp" "$d/test.o"
+compile "$donor/Libraries/LibUnicode/CharacterTypes.cpp" "$d/original.o"
+compile "$d/Libraries/LibUnicode/CharacterTypes.cpp" "$d/replacement.o"
+for name in original replacement; do
+ set -- "$d/$name.o"
+ if test "$name" = replacement; then set -- "$@" "$d/target/release/libproperties_test.a"; fi
+ clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+    -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+ "$d/$name" "$d/$name.bin" > "$d/$name.log"
+ cat "$d/$name.log"
+ rg -x 'ICU=78.3' "$d/$name.log"
+ rg -x 'checks=129237572 failures=0 negative=0' "$d/$name.log"
+ llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_general_category('
+ llvm-nm -uC "$d/$name.o" > "$d/$name.undefined"
+done
+cmp "$d/original.bin" "$d/replacement.bin"
+sha256sum "$d/original.bin" "$d/replacement.bin"
+rg -q 'manganese_unicode_general_category$' "$d/replacement.undefined"
+rg -q 'manganese_unicode_binary_property$' "$d/replacement.undefined"
+ln -s "$d/missing" "$d/link"
+status=0
+"$d/replacement" "$d/link" || status=$?
+test "$status" = 2 && test ! -e "$d/missing" || exit 1
+status=0
+"$d/replacement" "$d/negative.bin" --negative > "$d/negative.log" || status=$?
+test "$status" = 1
+cat "$d/negative.log"
+rg -x 'checks=129237572 failures=1 negative=1' "$d/negative.log"
+PROOF
+```
+
+Both implementations passed 129,237,572 checks including every code
+point and five out-of-range values. Both record files had SHA-256
+`0c0bc66049df007dc3cea7d02787f917864e3d817ac5dc29255942291ef5899b`.
+
 ## Source reduction
 
 Rebuild a separate warm checkout at the same pin with the normal

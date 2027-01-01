@@ -292,6 +292,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/FileAPI/BlobURLStore.cpp Libraries/LibWeb/CSS/StyleSheetImport.cpp \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp \
         Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/Normalize.cpp Libraries/LibUnicode/Utf16String.cpp \
+        Libraries/LibUnicode/CharacterTypes.cpp \
         Libraries/LibUnicode/RelativeTimeFormat.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
@@ -310,6 +311,9 @@ if [ "$variant" = static ]; then
     cp "$patches/utf16-casing.rs" "$root/Libraries/LibJS/Rust/src/unicode/utf16_casing.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/utf16-casing.patch"
     sha256sum "$patches/utf16-casing.patch" "$patches/utf16-casing.rs"
+    cp "$patches/unicode-properties.rs" "$root/Libraries/LibJS/Rust/src/unicode/unicode_properties.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/unicode-properties.patch"
+    sha256sum "$patches/unicode-properties.patch" "$patches/unicode-properties.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/graviola.patch"
     sha256sum "$patches/graviola.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/derivation.patch"
