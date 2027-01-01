@@ -1,8 +1,10 @@
 #!/bin/sh
-# Relink the interpreter or the combined browser with the fleet x86-64 C runtime.
+# Relink the interpreter or the combined browser with the fleet C runtime.
 set -eu
 stage=$1
-case "$2" in
+runtime=$2
+case "$runtime" in
+    arm64-page) test "$3" = browser ;;
     crabc) digest=2e611be906e0bf2ad5ba00bbcbd7ed9b4cfbbb381ad96c374dcdb9af2a6bd888 ;;
     crabc-browser) digest=313290822e228acd2decb339f97a7a994ba26d592451bac9305b561eda9db912 ;;
     *) exit 2 ;;
@@ -15,7 +17,7 @@ case "$target" in
     *) exit 2 ;;
 esac
 mkdir "$out"
-: "${CRABC_STATIC:?point to the pinned x86-64 Crabc static archive}"
+: "${CRABC_STATIC:?point to the pinned Crabc static archive}"
 linker=$out/crabc-linker.sh
 sh oracle/harness/engine-page/crabc_linker_linux.sh "$linker"
 if [ "$target" = browser ]; then
@@ -54,10 +56,15 @@ exit 1
 EOF
     chmod +x "$linker"
 fi
-printf '%s  %s\n' "$digest" "$CRABC_STATIC" | sha256sum -c -
-export XSH_CRABC="$out/runtime"
-mkdir "$XSH_CRABC"
-tar -xJf "$CRABC_STATIC" --strip-components=1 -C "$XSH_CRABC"
+if [ "$runtime" = arm64-page ]; then
+    # arm64_linux.sh staged the checked Crabc sysroot and unwinder with the page objects.
+    export XSH_CRABC="$stage"
+else
+    printf '%s  %s\n' "$digest" "$CRABC_STATIC" | sha256sum -c -
+    export XSH_CRABC="$out/runtime"
+    mkdir "$XSH_CRABC"
+    tar -xJf "$CRABC_STATIC" --strip-components=1 -C "$XSH_CRABC"
+fi
 
 # The XSH linker takes archives. Keep the musl link's lazy
 # extraction of C++ objects and use Crabc's builtins before any Rust
@@ -85,9 +92,20 @@ if [ "$target" = interpreter ]; then
 else
     export MANGANESE_REVISION
     MANGANESE_REVISION=$(git rev-parse --short=12 HEAD)
-    export CARGO_TARGET_DIR="$TMPDIR/engine-static/page/host-crabc" CARGO_BUILD_JOBS="${CPU_SLOT_COUNT:?}" RUSTC_WRAPPER=kache
+    export CARGO_BUILD_JOBS="${CPU_SLOT_COUNT:?}" RUSTC_WRAPPER=kache
     export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie"
-    triple=x86_64-unknown-linux-musl
+    if [ "$runtime" = arm64-page ]; then
+        triple=aarch64-unknown-linux-musl
+        export CARGO_TARGET_DIR="$TMPDIR/engine-static/arm64-page/host-crabc"
+        export CC_aarch64_unknown_linux_musl=/usr/bin/clang AR_aarch64_unknown_linux_musl=/usr/bin/llvm-ar
+        export CFLAGS_aarch64_unknown_linux_musl="--target=$triple --sysroot=$stage/sysroot -idirafter $stage/uapi/usr/include -march=armv8-a"
+        export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$PWD=/manganese --remap-path-prefix=$stage=/mnt"
+        # rustc otherwise selects -static -no-pie for the musl arm64 target.
+        set -- "$@" -C link-arg=-static-pie -C "link-arg=$stage/sysroot/usr/lib/libstdc++.a"
+    else
+        triple=x86_64-unknown-linux-musl
+        export CARGO_TARGET_DIR="$TMPDIR/engine-static/page/host-crabc"
+    fi
     cargo rustc --locked --offline --release --target "$triple" -p manganese --features embedded -- "$@"
     release=$CARGO_TARGET_DIR/$triple/release
     trace=$out/browser.trace

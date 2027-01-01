@@ -163,6 +163,11 @@ jaq -e --from toml --to toml '
         else . end)
 ' Cargo.lock >"$wpt_stage/Cargo.lock"
 export ENGINE_POOL="$harness/pool.rs" PAGE_MAP="$wpt_stage/browser.map" PAGE_LINK="$wpt_stage/page.rsp"
+arch=x86_64
+if [ "$runtime" = arm64-page ]; then
+    arch=aarch64
+    set -- --unshare-net "$@"
+fi
 set -- bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
     --ro-bind "$wpt_stage/crates/manganese/src/main.rs" "$PWD/crates/manganese/src/main.rs" \
     --ro-bind "$wpt_stage/crates/manganese/src/cli.rs" "$PWD/crates/manganese/src/cli.rs" \
@@ -178,22 +183,24 @@ set -- bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
     --ro-bind "$wpt_stage/Cargo.toml" "$PWD/$manifest" --ro-bind "$wpt_stage/scripts/native" "$PWD/scripts/native" \
     --ro-bind "$wpt_stage/child.rs" "$PWD/$child" --bind "$out/host" "$TMPDIR/target" \
     --chdir "$PWD" --
-"$@" sh scripts/native native-release >&2
-binary="$out/host/x86_64-unknown-linux-musl/release/manganese"
-require_static_pie "$binary" "$wpt_stage"
-check_browser_symbols "$binary"
-require_gc_link "$PAGE_MAP" "$wpt_stage"
-sh "$harness/measure.sh" "$PAGE_MAP" >"$wpt_stage/link.tsv"
-cp "$binary" "$wpt_stage/manganese"
-mv "$PAGE_MAP" "$out/browser.map"
-mv "$wpt_stage/link.tsv" "$out/link.tsv"
-mv "$wpt_stage/manganese" "$out/manganese"
-wc -c "$out/manganese"
-sha256sum "$out/manganese"
-if [ "$runtime" = crabc-browser ]; then
+if [ "$runtime" != arm64-page ]; then
+    "$@" sh scripts/native native-release >&2
+    binary="$out/host/x86_64-unknown-linux-musl/release/manganese"
+    require_static_pie "$binary" "$wpt_stage"
+    check_browser_symbols "$binary"
+    require_gc_link "$PAGE_MAP" "$wpt_stage"
+    sh "$harness/measure.sh" "$PAGE_MAP" >"$wpt_stage/link.tsv"
+    cp "$binary" "$wpt_stage/manganese"
+    mv "$PAGE_MAP" "$out/browser.map"
+    mv "$wpt_stage/link.tsv" "$out/link.tsv"
+    mv "$wpt_stage/manganese" "$out/manganese"
+    wc -c "$out/manganese"
+    sha256sum "$out/manganese"
+fi
+if [ "$runtime" = crabc-browser ] || [ "$runtime" = arm64-page ]; then
     "$@" sh "$harness/crabc_linux.sh" "$wpt_stage" "$runtime" browser >&2
     candidate=$wpt_stage/crabc-browser
-    require_static_pie "$candidate/manganese" "$candidate"
+    require_static_pie "$candidate/manganese" "$candidate" "$arch"
     check_browser_symbols "$candidate/manganese"
     mv "$candidate/browser.trace" "$out/browser-crabc.trace"
     mv "$candidate/manganese" "$out/manganese-crabc"
