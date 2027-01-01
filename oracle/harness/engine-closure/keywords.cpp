@@ -26,6 +26,32 @@ static void record_locale(std::string const& tag)
     record(tag.c_str(), "nu", Unicode::available_number_systems(locale.utf16_view()));
 }
 
+static void record_collations(std::string const& tag)
+{
+    auto locale = Utf16String::from_utf8(StringView(tag.data(), tag.size()));
+    record(tag.c_str(), "co", Unicode::available_collations(locale.utf16_view()));
+}
+
+static void record_collation_fallbacks()
+{
+    for (std::string language : { "ar", "ars", "bn", "de", "es", "fi", "ja", "kn", "ko", "ln", "si", "sv", "vi", "yue", "zh" }) {
+        for (char first = 'A'; first <= 'Z'; ++first) {
+            for (char second = 'A'; second <= 'Z'; ++second)
+                record_collations(language + "-" + first + second);
+        }
+        for (auto script : { "Hant", "Hans", "Hani", "Zzzz", "Jpan", "Kore", "Arab", "Beng", "Latn", "Sinh", "Knda", "Zyyy", "Deva", "Zinh" }) {
+            auto tag = language + "-" + script;
+            record_collations(tag);
+            record_collations(tag + "-AT");
+            record_collations(tag + "-US-u-co-emoji");
+        }
+        for (auto suffix : { "-u-co-default", "-x-foobar", "-u-co-search", "-u-rg-uszzzz", "-u-rg-cnzzzz", "-u-co-foobar", "-u-co-emoji", "-fonipa", "-1901", "-u-va-posix", "-u-kn", "-001", "-419", "-000", "-999" })
+            record_collations(language + suffix);
+    }
+    for (auto tag : { "cmn", "cmn-Hant", "zh-yue", "zh-cmn-Hant", "zh-Hant-CN", "zh-Hans-HK", "zh-TW-u-rg-cnzzzz", "zh-u-rg-twzzzz", "zh-u-co-stroke", "en-u-co-emoji", "yue-Hans-HK", "und-Hant", "de-AT-u-co-phonebk", "en--US", "zh-min-nan", "zh-guoyu", "arb", "ar-aao", "de_AT", "Zh-hk", "ZH-hANT", "deu", "zho-TW", "root", "x-private", "" })
+        record_collations(tag);
+}
+
 int main(int argc, char** argv)
 {
     bool negative = argc == 2 && !std::strcmp(argv[1], "--negative");
@@ -58,5 +84,6 @@ int main(int argc, char** argv)
     }
     for (auto tag : { "und", "ar-u-nu-latn", "en-u-rg-thzzzz", "en-u-rg-afzzzz", "vi-u-co-trad", "th-TH-u-ca-iso8601", "zh-Hant-TW-u-nu-hanidec", "bad tag" })
         record_locale(tag);
+    record_collation_fallbacks();
     return std::fflush(stdout) || std::ferror(stdout) ? 2 : 0;
 }

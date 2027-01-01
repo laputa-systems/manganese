@@ -356,7 +356,7 @@ if [ "$variant" = static ]; then
     done
     mv "$wpt_stage/node-icu4x.h" "$root/Libraries/LibUnicode/"
     sh "$patches/keyword-values.sh" "$node_build" "$triple" >"$root/Libraries/LibUnicode/keyword-values.h"
-    printf '%s  %s\n' 7d00fe2c51fee9158d00133e9206c7355447b22129975ea01e63cb4352a3ab51 \
+    printf '%s  %s\n' b5205c6ec3a607d2eb662b29f802770cbc15da59fb32cad05bdfa17381cc1dfa \
         "$root/Libraries/LibUnicode/keyword-values.h" | sha256sum -c -
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/keyword-values.patch"
     sha256sum "$patches/keyword-values.patch"

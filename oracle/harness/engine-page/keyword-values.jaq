@@ -1,8 +1,17 @@
 def inventory($name; $pattern):
     sort | select(length > 0 and length == (unique | length) and all(.[]; test($pattern))) |
     "constexpr std::string_view \($name) = \"\(join(" "))\";";
+def han_scripts:
+    to_entries | map(select(.key | test("^(yue|zh)(-[A-Z]{2})?$")) |
+        (.key | split("-")) as $k | (.value | split("-")) as $v |
+        select($v[0] == $k[0] and ($v[1] == "Hans" or $v[1] == "Hant")) |
+        [$k[0], $k[1] // "", $v[1]]) |
+    select(length == 18) | sort | reverse |
+    map("    {\"\(.[0])\", \"\(.[1])\", \"\(.[2])\"},") |
+    "constexpr std::string_view kHanScripts[][3] = {\n\(join("\n"))\n};";
 (.[0].keyword.u.cu | keys | map(select(startswith("_") | not) | ascii_upcase | select(. != "LSM")) |
     inventory("kAllCurrencies"; "^[A-Z]{3}$")) as $currencies |
 (.[1].supplemental.numberingSystems | to_entries | map(select(.value._type == "numeric") | .key) |
     inventory("kAllNumberSystems"; "^[a-z0-9]{3,8}$")) as $systems |
-$currencies, $systems
+(.[2].supplemental.likelySubtags | han_scripts) as $scripts |
+$currencies, $systems, $scripts

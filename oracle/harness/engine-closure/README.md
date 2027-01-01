@@ -1174,19 +1174,37 @@ Keep Ladybird's exclusion of `islamic` and `islamic-rgsa` in one
 predicate for both calendar paths. The [CLDR selection](../engine-page/keyword-values.jaq)
 retains the donor's [LSM exclusion](https://unicode-org.atlassian.net/browse/ICU-21687)
 and includes only numeric numbering systems. Locale-specific calendar
-and collation preferences and the preferred numbering system still
-use ICU4C. The compiled object imports four ICU symbols, down from
-eleven. This count does not measure retained code.
+preferences and the preferred numbering system still use ICU4C.
+
+The locale collation lookup preserves the order in Ladybird's
+`available_collations`. Begin with `default`, then use node-build's
+language keywords for a matching script, then the root keywords.
+The only regional entry in the pinned header (`de-AT`) duplicates
+its language. A sorted union changed 80 of 906 installed results.
+Leave handling of the explicit `co` override to the caller. Passing
+it to this lookup left all 906 donor lists unchanged.
+
+For `zh` and `yue`, traditional Han puts `stroke` before `pinyin`.
+Use an explicit script first, then the exact region, then the
+language default. The generator orders the 18 matching CLDR
+likely-subtag entries with each language default last. General
+maximization also expands region aliases. That changed the order
+for `zh-PZ`, `zh-UK` and `zh-VD` compared with the donor. The
+compiled object no longer calls ICU's collation inventory methods.
+It still reads language, script and region from Ladybird's parsed
+ICU locale. These three getters are also used by the subtag adapter.
 
 Run the [likely-subtag comparison](#libunicode-likely-subtags) above.
 It also links the [keyword driver](keywords.cpp) separately against
 the two implementations. Both `1f8ec02e` and `495196aa` returned
 the same 16 calendars, 12 collations, 307 currencies and 78 numbering
-systems. The remaining 2,742 rows cover the three ordered lists
-for 906 installed locales and eight additional inputs, including
-region overrides and an invalid tag. All 2,746 records hash to
-`2b1ab47c031107c4a98234188b2c865a22108340484c14360dd16a8bbf9aee10`.
-Swapping the first two collations changes exactly one row.
+systems. Preserve the first 2,746 records, including all three lists
+for 906 installed locales and eight other inputs. The additional
+11,021 collation records cover every two-letter region for each of
+the 15 languages, explicit scripts, overrides, aliases and invalid
+tags. All 13,767 records hash to
+`d470373d7b39ea33193d21ebd76d75e12cc245e594c0fe9adf88b2579b680689`.
+Swapping the first two global collations changes exactly one row.
 
 ### LibUnicode fullwidth mapping
 

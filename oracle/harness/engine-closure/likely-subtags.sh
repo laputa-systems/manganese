@@ -44,7 +44,7 @@ mkdir -p "$d/$u"
 cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$d/$u/"
 patch -s --batch --forward -F0 -d "$d" -p1 <"$p/keyword-values.patch"
 sh "$p/keyword-values.sh" "$NODE_BUILD" x86_64-unknown-linux-musl >"$d/$u/keyword-values.h"
-printf '%s  %s\n' 7d00fe2c51fee9158d00133e9206c7355447b22129975ea01e63cb4352a3ab51 "$d/$u/keyword-values.h" | sha256sum -c -
+printf '%s  %s\n' b5205c6ec3a607d2eb662b29f802770cbc15da59fb32cad05bdfa17381cc1dfa "$d/$u/keyword-values.h" | sha256sum -c -
 cp "$donor/Cargo.lock" "$d/Cargo.lock"
 for patch in normalization casing locale-subtags; do
     GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
@@ -124,11 +124,13 @@ for name in original candidate; do
     "$d/$name" >"$d/$name.tsv"
     sha256sum "$d/$name.tsv"
 done
-for call in 'ucurr_openISOCurrencies_' 'Collator::getKeywordValues(' 'NumberingSystem::getAvailableNames('; do
+for call in 'ucurr_openISOCurrencies_' 'Collator::getKeywordValues(' 'Collator::getKeywordValuesForLocale(' 'NumberingSystem::getAvailableNames('; do
     rg -F "$call" "$d/original.undefined"
     if rg -F "$call" "$d/candidate.undefined"; then exit 1; fi
 done
-printf '%s  %s\n' 2b1ab47c031107c4a98234188b2c865a22108340484c14360dd16a8bbf9aee10 "$d/original.tsv" | sha256sum -c -
+head -n 2746 "$d/original.tsv" >"$d/inventory.tsv"
+printf '%s  %s\n' 2b1ab47c031107c4a98234188b2c865a22108340484c14360dd16a8bbf9aee10 "$d/inventory.tsv" \
+    d470373d7b39ea33193d21ebd76d75e12cc245e594c0fe9adf88b2579b680689 "$d/original.tsv" | sha256sum -c -
 cmp "$d/original.tsv" "$d/candidate.tsv"
 "$d/candidate" --negative >"$d/reordered.tsv"
 status=0

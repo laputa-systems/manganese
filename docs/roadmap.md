@@ -106,8 +106,9 @@ This is the single plan for this repository: all current and future work, and th
   The amd64 replay at `574537d1` passed 105 browser journeys, 178
   protected documents in each profile and all 93,004 Test262 modes
   on each runtime. The [global keyword lists](../oracle/harness/engine-closure/README.md#libunicode-global-keyword-lists)
-  match both compiled Ladybird revisions. Locale preferences,
-  word and line segmentation and dependency review remain open.
+  and per-locale collation order match both compiled Ladybird
+  revisions. Calendar and numbering preferences, word and line
+  segmentation and dependency review remain open.
 
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback

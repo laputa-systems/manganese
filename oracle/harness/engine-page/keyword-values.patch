@@ -1,6 +1,6 @@
 --- a/Libraries/LibUnicode/UnicodeKeywords.cpp
 +++ b/Libraries/LibUnicode/UnicodeKeywords.cpp
-@@ -5,8 +5,6 @@
+@@ -5,17 +5,14 @@
   */
 
  #include <AK/NeverDestroyed.h>
@@ -9,8 +9,9 @@
  #include <LibUnicode/DateTimeFormat.h>
  #include <LibUnicode/ICU.h>
  #include <LibUnicode/UnicodeKeywords.h>
-@@ -15,7 +13,7 @@
- #include <unicode/coll.h>
+
+ #include <unicode/calendar.h>
+-#include <unicode/coll.h>
  #include <unicode/locid.h>
  #include <unicode/numsys.h>
 -#include <unicode/ucurr.h>
@@ -18,7 +19,7 @@
 
  namespace Unicode {
 
-@@ -43,15 +41,19 @@
+@@ -43,15 +40,19 @@
      return !StringView { value, value_length }.is_one_of("islamic"sv, "islamic-rgsa"sv);
  }
 
@@ -45,7 +46,7 @@
      return *calendars;
  }
 
-@@ -87,35 +89,7 @@
+@@ -87,35 +88,7 @@
 
  Vector<Utf16String> const& available_currencies()
  {
@@ -82,7 +83,7 @@
      return *currencies;
  }
 
-@@ -144,34 +118,7 @@
+@@ -144,70 +117,46 @@
 
  Vector<Utf16String> const& available_collations()
  {
@@ -109,16 +110,78 @@
 -            if (auto const* bcp47_value = uloc_toUnicodeLocaleType("co", value))
 -                collations.append(Utf16String::from_ascii_without_validation(StringView { bcp47_value, strlen(bcp47_value) }.bytes()));
 -        }
--
++    static NeverDestroyed<Vector<Utf16String>> collations { keyword_inventory(kAllCollations) };
++    return *collations;
++}
+
 -        quick_sort(collations);
 -        return collations;
 -    }() };
--
-+    static NeverDestroyed<Vector<Utf16String>> collations { keyword_inventory(kAllCollations) };
-     return *collations;
++static bool prefers_stroke(std::string_view language, std::string_view script, std::string_view region)
++{
++    if (!script.empty())
++        return script == "Hant";
+
+-    return *collations;
++    // Collation fallback uses the original region, before likely-subtag alias expansion.
++    for (auto const& entry : kHanScripts) {
++        if (entry[0] == language && (entry[1].empty() || entry[1] == region))
++            return entry[2] == "Hant";
++    }
++    return false;
  }
 
-@@ -243,35 +190,7 @@
+ Vector<Utf16String> available_collations(Utf16View locale)
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-
+     auto locale_data = LocaleData::for_locale(locale);
+     if (!locale_data.has_value())
+         return {};
+
+-    auto keywords = adopt_own_if_nonnull(icu::Collator::getKeywordValuesForLocale("collation", locale_data->locale(), true, status));
+-    if (icu_failure(status))
+-        return {};
+-
+-    Vector<Utf16String> collations;
+-    while (true) {
+-        i32 length = 0;
+-        auto const* value = keywords->next(&length, status);
+-
+-        if (icu_failure(status) || value == nullptr)
+-            break;
+-
+-        // https://tc39.es/ecma402/#sec-properties-of-intl-collator-instances
+-        // the values "standard" and "search" are not allowed
+-        if (StringView { value, static_cast<size_t>(length) }.is_one_of("standard"sv, "search"sv))
++    auto const& parsed = locale_data->locale();
++    std::string_view language = parsed.getLanguage();
++    std::string_view script = parsed.getScript();
++    auto collations = keyword_inventory("default");
++    for (auto const& entry : kLocaleCollations) {
++        if (entry[0] != language || (!script.empty() && !entry[1].contains(script)))
+             continue;
+
+-        if (auto const* bcp47_value = uloc_toUnicodeLocaleType("co", value))
+-            collations.append(Utf16String::from_ascii_without_validation(StringView { bcp47_value, strlen(bcp47_value) }.bytes()));
++        collations.extend(keyword_inventory(entry[2]));
++        if (prefers_stroke(language, script, parsed.getCountry())) {
++            auto stroke = collations.find_first_index(Utf16String::from_ascii_without_validation("stroke"sv.bytes()));
++            if (stroke.has_value())
++                collations.insert(1, collations.take(*stroke));
++        }
++        break;
+     }
+-
+-    auto default_collation = Utf16String::from_ascii_without_validation("default"sv.bytes());
+-    if (!collations.contains_slow(default_collation))
+-        collations.prepend(default_collation);
+-
++    collations.extend(keyword_inventory(kRootCollations));
+     return collations;
+ }
+
+@@ -243,35 +192,7 @@
 
  Vector<Utf16String> const& available_number_systems()
  {
