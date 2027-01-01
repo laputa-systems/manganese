@@ -342,7 +342,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp \
         Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/Normalize.cpp Libraries/LibUnicode/Utf16String.cpp \
         Libraries/LibUnicode/CharacterTypes.cpp Libraries/LibUnicode/String.cpp Libraries/LibUnicode/ListFormat.cpp \
-        Libraries/LibUnicode/Segmenter.cpp \
+        Libraries/LibUnicode/Segmenter.cpp Libraries/LibUnicode/FullwidthMapping.cpp \
         Libraries/LibUnicode/RelativeTimeFormat.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
@@ -350,7 +350,8 @@ if [ "$variant" = static ]; then
     mv "$wpt_stage/node-icu4x.h" "$root/Libraries/LibUnicode/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/list-format.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/grapheme.patch"
-    sha256sum "$patches/list-format.patch" "$patches/grapheme.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/fullwidth.patch"
+    sha256sum "$patches/list-format.patch" "$patches/grapheme.patch" "$patches/fullwidth.patch"
     cp Cargo.lock "$root/Cargo.lock"
     cp "$patches/url-idna.rs" "$root/Libraries/LibURL/Rust/src/url/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/url-idna.patch"
