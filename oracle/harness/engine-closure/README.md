@@ -1332,8 +1332,50 @@ and trips verification in both builds. The adapter uses Ladybird's
 key and type parsers before borrowing either input.
 
 Check that `Locale.cpp` drops `setUnicodeLocaleKeyword` and
-`getUnicodeKeywordValue`. Full locale canonicalization and the builder
-used to reassemble likely subtags still use ICU4C.
+`getUnicodeKeywordValue`.
+
+### LibUnicode canonical tags
+
+`LocaleData::canonicalize` uses node-build's ICU4X entry point in
+place of `icu::Locale::canonicalize`. Keep the donor's cached locale
+and initial `toLanguageTag` conversion. For example, the raw producer
+maps `jaw` differently. Preserve long primary language subtags around
+the producer's normalization of the rest of the tag. Use the parsed
+Unicode keys to restore `yes` where it has no alias for `true`.
+
+Keep the transformed extension in Ladybird's parsed form until the
+other fields are canonical. A map loses duplicate transform keys.
+Sort fields before substituting the five transform aliases. A transform
+key ends in a digit and a Unicode key ends in a letter. Canonicalize
+only the embedded language recursively. If it expands into another
+extension, omit the transform as the donor does for `en-t-en-US-posix`.
+
+Run the [subtag comparison](#libunicode-likely-subtags) with each
+checkout. For this standalone test the Rust adapter is a shared
+library so the two Rust runtimes link separately. The browser still
+builds the adapter in LibJS. Check that `ICU.cpp` imports the node-build
+entry point and drops the ICU canonicalizer. The comparison records
+9,063 pairs including aliases, repeated transform keys, private use
+and a tag larger than the first 128-byte buffer. SHA-256 is
+`937ef6941e4aaa9e3ea16904bd9dbdd42beae477fc0ff684843345f0276a6411`.
+Compare both compact and two-byte storage with the donor's compact
+results. The original pinned overload asserted on two-byte storage
+in `Utf16View::ascii_bytes`. The adapter rejects non-ASCII first and
+converts wide ASCII before entering the cache.
+
+An additional differential run used the LibJS language tag predicate
+and compared length-preserving hex records from both compiled donors.
+All 778,204 admitted likely-subtag inputs, 906 installed tags, 4,383
+keyword and language cases and 15,765 transform cases matched. Changing
+`en` to `zz` in the candidate changed exactly one installed record.
+On inputs the predicate rejects, the adapter accepted 150 additional
+tags with a four-letter primary and rejected 260 invalid Unicode keys
+and six invalid transforms that the donor accepted. Keep these outside
+the equivalence claim. On Threadripper verify `sha256sum -cs SHA256`
+in `~/.local/share/manganese/canonical-53a2b44a`. The two
+`check-*.log` files pin the input, predicate, output and difference
+digests. Check the recorded differences with `rg '^V' *-*.diff`.
+Only the two deliberate negative controls should match.
 
 ### LibUnicode global keyword lists
 

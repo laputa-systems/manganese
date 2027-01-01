@@ -55,7 +55,20 @@
  unsafe extern "C" fn allocate_text(context: *mut c_void, length: usize) -> *mut u16 {
 --- a/Libraries/LibUnicode/ICU.cpp
 +++ b/Libraries/LibUnicode/ICU.cpp
-@@ -88,24 +88,16 @@
+@@ -7,10 +7,12 @@
+ #include <AK/Array.h>
+ #include <AK/HashMap.h>
+ #include <AK/NonnullOwnPtr.h>
++#include <AK/QuickSort.h>
+ #include <AK/Utf16View.h>
+ #include <LibUnicode/ICU.h>
+ #include <LibUnicode/Locale.h>
+
++#include "node-icu4x.h"
+ #include <unicode/dtptngen.h>
+ #include <unicode/locdspnm.h>
+ #include <unicode/numsys.h>
+@@ -88,29 +90,70 @@
  {
  }
 
@@ -86,6 +99,160 @@
          }
      }
      return (*m_quotation_marks)[mark];
+ }
+
++extern "C" size_t manganese_keyword_alias(u8 const*, u8 const*, size_t, u8 const**);
++
++static Optional<Utf16String> canonical_language_tag(StringView name)
++{
++    // ICU4X accepts two- and three-letter languages. Keep longer primary
++    // subtags while normalizing their script, territory and extensions.
++    auto language = name.find_first_split_view('-');
++    StringBuilder input;
++    if (language.length() > 3) {
++        input.append("und"sv);
++        input.append(name.substring_view(language.length()));
++        name = input.string_view();
++    }
++
++    Vector<u8, 128> bytes;
++    bytes.resize(128);
++    auto length = node_icu4x_canonicalize_locale(name.bytes().data(), name.length(), bytes.data(), bytes.size());
++    if (length <= 0)
++        return {};
++    if (static_cast<size_t>(length) > bytes.size()) {
++        bytes.resize(length);
++        if (node_icu4x_canonicalize_locale(name.bytes().data(), name.length(), bytes.data(), bytes.size()) != length)
++            return {};
++    }
++    auto normalized = StringView { bytes.data(), static_cast<size_t>(length) };
++    if (language.length() <= 3)
++        return Utf16String::from_ascii_without_validation(normalized.bytes());
++    if (normalized.find_first_split_view('-') != "und"sv)
++        return {};
++    StringBuilder result;
++    result.append(language);
++    result.append(normalized.substring_view(3));
++    return Utf16String::from_ascii_without_validation(result.string_view().bytes());
++}
++
++static void canonicalize_fields(Vector<TransformedField>& fields)
++{
++    quick_sort(fields, [](auto const& a, auto const& b) {
++        return a.key == b.key ? a.value < b.value : a.key < b.key;
++    });
++    for (auto& field : fields) {
++        u8 const* alias = nullptr;
++        auto bytes = field.value.ascii_view().bytes();
++        auto size = manganese_keyword_alias(field.key.ascii_view().bytes().data(), bytes.data(), bytes.size(), &alias);
++        if (size)
++            field.value = Utf16String::from_ascii_without_validation({ alias, size });
++    }
++}
++
+ Optional<Utf16String> LocaleData::canonicalize(StringView locale)
+ {
+     auto locale_data = LocaleData::for_locale(locale);
+@@ -122,10 +165,9 @@
+
+     UErrorCode status = U_ZERO_ERROR;
+
+-    // FIXME: ICU's canonicalize() and toLanguageTag() incorrectly convert the Unicode extension value "yes" to "true"
+-    //        for all keywords (and then remove "true" per UTS 35). Per CLDR BCP47 data, only specific keys define "yes"
+-    //        as an alias for "true" (kb, kc, kh, kk, kn). For other keys, "yes" must be preserved. See:
+-    //        https://unicode-org.atlassian.net/browse/ICU-21367
++    // ICU and the node-build provider both shorten the Unicode extension value "yes" to "true"
++    // for all keywords. Per CLDR BCP47 data, only specific keys define "yes"
++    // as an alias for "true" (kb, kc, kh, kk, kn). See ICU-21367.
+     HashTable<Utf16String> keywords_with_yes;
+
+     if (auto parsed = parse_unicode_locale_id(locale); parsed.has_value()) {
+@@ -136,32 +178,71 @@
+
+                 auto key = keyword.key.to_ascii_lowercase();
+
+-                auto key_bytes = MUST(key.utf16_view().to_byte_string());
+-                if (auto const* legacy_key = uloc_toLegacyKey(key_bytes.characters())) {
+-                    if (auto const* value = uloc_toUnicodeLocaleType(legacy_key, "yes"); !value || value != "true"sv)
+-                        keywords_with_yes.set(move(key));
+-                }
++                if (!canonicalize_unicode_extension_values(key.ascii_view(), keyword.value.utf16_view()).is_empty())
++                    keywords_with_yes.set(move(key));
+             }
+
+             return IterationDecision::Continue;
+         });
+     }
+
+-    // NB: Canonicalize a copy so the cached locale retains its original form.
+-    auto canonical_locale = locale_data->locale();
+-    canonical_locale.canonicalize(status);
++    auto tag = locale_data->locale().toLanguageTag<StringBuilder>(status);
+     if (icu_failure(status))
+         return {};
++    auto name = tag.string_view();
++    // ICU4X represents transformed fields as a map. A language tag may
++    // repeat a transform key, with its fields ordered before aliasing.
++    Optional<TransformedExtension> transformed;
++    size_t position = 0;
++    String without_transform;
++    if (name.contains("-t-"sv)) {
++        if (auto source = parse_unicode_locale_id(name); source.has_value()) {
++            for (auto& extension : source->extensions) {
++                if (auto* transform = extension.get_pointer<TransformedExtension>()) {
++                    transformed = move(*transform);
++                    break;
++                }
++                ++position;
++            }
++            if (transformed.has_value()) {
++                source->extensions.remove(position);
++                without_transform = source->to_string();
++                name = without_transform;
++            }
++        }
++    }
+
+-    auto result = canonical_locale.toLanguageTag<StringBuilder>(status);
+-    if (icu_failure(status))
++    auto canonical = canonical_language_tag(name);
++    if (!canonical.has_value())
+         return {};
++    if (transformed.has_value() && transformed->language.has_value()) {
++        auto embedded = canonicalize(transformed->language->to_string());
++        if (!embedded.has_value())
++            return {};
++        auto lower = embedded->to_ascii_lowercase();
++        transformed->language = parse_unicode_language_id(lower.utf16_view());
++        if (!transformed->language.has_value()) {
++            // The donor omits a transform if its language produces another
++            // extension (for example, POSIX becomes u-va-posix).
++            auto full_tag = parse_unicode_locale_id(lower.utf16_view());
++            if (!full_tag.has_value() || full_tag->extensions.is_empty())
++                return {};
++            transformed.clear();
++        }
++    }
+
+-    if (keywords_with_yes.is_empty()) {
+-        locale_data->m_canonical_locale_string = Utf16String::from_ascii_without_validation(result.string_view().bytes());
++    if (keywords_with_yes.is_empty() && !transformed.has_value()) {
++        locale_data->m_canonical_locale_string = canonical.release_value();
+     } else {
+-        auto parsed = parse_unicode_locale_id(result.string_view());
+-        VERIFY(parsed.has_value());
++        auto parsed = parse_unicode_locale_id(canonical->utf16_view());
++        if (!parsed.has_value())
++            return {};
++        if (transformed.has_value()) {
++            if (position > parsed->extensions.size())
++                return {};
++            canonicalize_fields(transformed->fields);
++            parsed->extensions.insert(position, transformed.release_value());
++        }
+
+         parsed->for_each_extension_of_type<LocaleExtension>([&](auto& extension) {
+             for (auto& keyword : extension.keywords) {
 --- a/Libraries/LibUnicode/Locale.cpp
 +++ b/Libraries/LibUnicode/Locale.cpp
 @@ -12,13 +12,14 @@
@@ -105,8 +272,15 @@
 
  namespace Unicode {
 
-@@ -570,26 +571,23 @@
-     return LocaleData::canonicalize(locale.ascii_bytes());
+@@ -568,28 +569,29 @@
+ Optional<Utf16String> canonicalize_unicode_locale_id(Utf16View locale)
+ {
+-    return LocaleData::canonicalize(locale.ascii_bytes());
++    if (!locale.is_ascii())
++        return {};
++    if (locale.has_ascii_storage() || locale.has_latin1_storage())
++        return LocaleData::canonicalize(locale.ascii_bytes());
++    return LocaleData::canonicalize(MUST(locale.to_utf8()));
  }
 
 +extern "C" size_t manganese_keyword_alias(u8 const*, u8 const*, size_t, u8 const**);
@@ -147,7 +321,7 @@
  }
 
  static Atomic<String const*> s_default_locale { nullptr };
-@@ -630,21 +628,12 @@
+@@ -630,21 +632,12 @@
  static HashTable<String> const& available_locales()
  {
      static NeverDestroyed<HashTable<String>> available_locales { []() {
@@ -174,7 +348,7 @@
 
          define_locales_without_scripts(available_locales);
          return available_locales;
-@@ -673,91 +662,106 @@
+@@ -673,91 +666,106 @@
      s_default_locale.store(nullptr);
  }
 

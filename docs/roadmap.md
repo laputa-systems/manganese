@@ -97,9 +97,13 @@ This is the single plan for this repository: all current and future work, and th
   at `dea9ce43` matched all 784,079 inputs in both directions against
   the two compiled Ladybird controls. Both browsers repeated the
   journey, contract and Test262 results. All 61 locale cases matched
-  `d877b4fe`. Keep canonicalization separate. The raw node-build call
+  `d877b4fe`. The raw node-build call
   rejected 2,876 LibJS-valid tags and changed 13 `jaw` results in the
-  CLDR corpus. At `1c6ea81d` the [case mapper](../oracle/harness/engine-closure/README.md#libjs-case-mapping)
+  CLDR corpus. The [canonical tag adapter](../oracle/harness/engine-closure/README.md#libunicode-canonical-tags)
+  matches both compiled controls on 799,258 LibJS-valid records
+  and 9,063 compact and wide cases. There are 416 differences on
+  rejected inputs. Initial locale construction and tag export still
+  need ICU4C. At `1c6ea81d` the [case mapper](../oracle/harness/engine-closure/README.md#libjs-case-mapping)
   matched 123,536 titlecase records and 222,612 layout edit records
   against both Ladybird revisions. The [sentence adapter](../oracle/harness/engine-closure/README.md#libunicode-sentence-boundaries)
   preserves all 13,523 records in the two standalone comparisons.

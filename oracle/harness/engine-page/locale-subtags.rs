@@ -147,8 +147,9 @@ pub(crate) unsafe extern "C" fn manganese_keyword_alias(
     let key = unsafe { std::slice::from_raw_parts(key, 2) };
     // SAFETY: The caller holds the lowercase type for the stated length.
     let value = unsafe { std::slice::from_raw_parts(value, length) };
+    let namespace = if key[1].is_ascii_digit() { "t" } else { "u" };
     let Ok(index) = KEYWORD_ALIASES.binary_search_by(|&((extension, name, alias), _)| {
-        (extension, name.as_bytes(), alias.as_bytes()).cmp(&("u", key, value))
+        (extension, name.as_bytes(), alias.as_bytes()).cmp(&(namespace, key, value))
     }) else {
         return 0;
     };

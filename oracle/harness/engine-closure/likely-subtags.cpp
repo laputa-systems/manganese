@@ -120,6 +120,43 @@ static int record_quotation_marks(std::set<std::string>& tags, std::set<std::str
     return count == 785169 && !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
 }
 
+static int record_canonical_tags(bool wide_storage)
+{
+    if (wide_storage && Unicode::canonicalize_unicode_locale_id(Utf16View { u"\u00e9", 1 }).has_value())
+        return 2;
+    std::istringstream inventory { std::string(kLocaleInventory) };
+    std::set<std::string> tags;
+    for (std::string tag; inventory >> tag;) {
+        tags.insert(tag);
+        if (tag.contains("-u-"))
+            continue;
+        for (auto const* suffix : { "-u-ca-yes", "-u-kb-yes-xx-yes", "-u-zz-true-co-yes-kh-yes",
+                 "-u-co-phonebk-co-trad-ca-islamicc", "-t-m0-names-m0-ungegn", "-t-d0-name-m0-names-d0-foo",
+                 "-t-M0-TRUE-M0-NAMES-u-kb-yes", "-t-iw-il-d0-name-d0-name-u-ca-yes-x-t-test" })
+            tags.insert(tag + suffix);
+        tags.insert("en-t-" + tag + "-m0-names-m0-ies-jes");
+    }
+    for (auto const* tag : { "jaw", "jaw-BU", "abcdefg-SU", "abcde-IL-u-ca-gregory-t-ja-x-foo",
+             "en-t-jaw", "en-t-en-US-posix", "en-t-abcdefgh-h0-hybrid", "en-t-az-NT",
+             "en-t-uk-cyrl-dd", "en-t-abcde-SU-u-ca-yes", "de-x-t-iw-il-m0-names" })
+        tags.insert(tag);
+    std::string long_tag = "abcde-u-ca-yes-x";
+    for (int i = 0; i < 40; ++i)
+        long_tag += "-local";
+    tags.insert(long_tag);
+
+    for (auto const& tag : tags) {
+        auto canonical = Unicode::canonicalize_unicode_locale_id(StringView { tag.data(), tag.size() });
+        std::u16string wide(tag.begin(), tag.end());
+        auto view = wide_storage ? Utf16View { wide.data(), wide.size() } : Utf16View::from_ascii({ tag.data(), tag.size() });
+        if (!canonical.has_value() || Unicode::canonicalize_unicode_locale_id(view) != canonical)
+            return 2;
+        if (std::printf("%s\t%s\n", tag.c_str(), text(canonical).c_str()) < 0)
+            return 2;
+    }
+    return std::fflush(stdout) == 0 ? 0 : 2;
+}
+
 static int record_keyword_aliases(char const* file)
 {
     std::ifstream input(file);
@@ -190,6 +227,10 @@ int main(int argc, char** argv)
     u_getVersion(version);
     if (version[0] != 78 || version[1] != 3)
         return 2;
+    if (argc == 2 && !std::strcmp(argv[1], "--canonical-tags"))
+        return record_canonical_tags(false);
+    if (argc == 2 && !std::strcmp(argv[1], "--canonical-wide"))
+        return record_canonical_tags(true);
     if (argc == 3 && !std::strcmp(argv[1], "--keyword-aliases"))
         return record_keyword_aliases(argv[2]);
     if (argc == 2 && !std::strcmp(argv[1], "--script-directions"))
