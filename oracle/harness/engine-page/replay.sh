@@ -270,7 +270,8 @@ if [ "$variant" = static ]; then
         Libraries/LibURL/Rust/src/url/scheme.rs Libraries/LibCrypto/Rust/src/lib.rs \
         Libraries/LibCrypto/Rust/Cargo.toml \
         Libraries/LibCrypto/Rust/src/openssl.rs Libraries/LibCrypto/Rust/src/sys.rs \
-        Libraries/LibCrypto/Rust/src/key.rs Libraries/LibCrypto/Rust/src/ml.rs Libraries/LibCrypto/Rust/src/hybrid.rs \
+        Libraries/LibCrypto/Rust/src/key.rs Libraries/LibCrypto/Rust/src/ml.rs \
+        Libraries/LibCrypto/Rust/src/hybrid.rs Libraries/LibCrypto/Rust/src/ec.rs \
         Libraries/LibJS/Rust/Cargo.toml Libraries/LibJS/Rust/src/unicode.rs \
         Libraries/LibJS/Rust/src/runtime/finalization_registry.rs \
         Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
@@ -347,6 +348,9 @@ if [ "$variant" = static ]; then
     cp "$patches/ml-provider.rs" "$root/Libraries/LibCrypto/Rust/src/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/hybrid.patch"
     sha256sum "$patches/ml-provider.patch" "$patches/ml-provider.rs" "$patches/hybrid.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/ec-provider.patch"
+    cp "$patches/ec-provider.rs" "$patches/page-rng.rs" "$root/Libraries/LibCrypto/Rust/src/"
+    sha256sum "$patches/ec-provider.patch" "$patches/ec-provider.rs" "$patches/page-rng.rs"
     cp "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs" "$root/Libraries/LibCrypto/Rust/src/"
     sha256sum "$patches/aes-aead.patch" "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"

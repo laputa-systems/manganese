@@ -1,0 +1,661 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1056,9 +1056,9 @@
+
+ [[package]]
+ name = "ecdsa"
+-version = "0.17.0"
++version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
++checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
+ dependencies = [
+  "der",
+  "digest 0.11.3",
+@@ -2116,6 +2116,9 @@
+  "hmac 0.13.0",
+  "ml-dsa",
+  "ml-kem",
++ "p256",
++ "p384",
++ "p521",
+  "pbkdf2",
+  "polyval",
+  "sha1 0.11.0",
+@@ -3147,6 +3150,20 @@
+  "primefield",
+  "primeorder",
+  "sha2 0.11.1",
++]
++
++[[package]]
++name = "p521"
++version = "0.14.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
++dependencies = [
++ "base16ct",
++ "ecdsa",
++ "elliptic-curve",
++ "primefield",
++ "primeorder",
++ "sha2 0.11.1",
+ ]
+
+ [[package]]
+--- a/Libraries/LibCrypto/Rust/Cargo.toml
++++ b/Libraries/LibCrypto/Rust/Cargo.toml
+@@ -20,6 +20,10 @@
+ ml-dsa = { version = "=0.1.2", default-features = false, features = ["rand_core", "zeroize"] }
+ ml-kem = { version = "=0.3.4", default-features = false, features = ["zeroize"] }
+
++p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
++p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
++p521 = { version = "=0.14.1", default-features = false, features = ["ecdsa", "ecdh"] }
++
+ hkdf = "=0.13.0"
+ pbkdf2 = { version = "=0.13.0", default-features = false }
+ sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -32,6 +32,9 @@
+ mod key_info;
+ mod ml;
+ mod openssl;
++#[path = "page-rng.rs"]
++mod page_rng;
++use page_rng::PageRng;
+ mod rsa;
+ mod sys;
+
+--- a/Libraries/LibCrypto/Rust/src/ec.rs
++++ b/Libraries/LibCrypto/Rust/src/ec.rs
+@@ -8,23 +8,14 @@
+ //! EC keys of the NIST prime curves. A key given by its coordinates or scalar is on the curve whose coordinates have
+ //! that size: 32 bytes for P-256, 48 for P-384 and 66 for P-521.
+
+-use core::ffi::{CStr, c_int};
+-
+ use crate::der;
+ use crate::key::{HandleTag, Key, KeyDecodeError, KeyHandle, KeyPair, SecretBytes, StoredKey};
+-use crate::openssl::{self, ParamBuilder, Pkey, end_parameter, octet_string_parameter, utf8_parameter};
+-use crate::{CryptoError, EcCurve, KeyAlgorithm, sys};
++use crate::openssl::Pkey;
++use crate::{CryptoError, EcCurve, KeyAlgorithm};
+
+-#[derive(Clone)]
+-pub(crate) struct EcPublicKey {
+-    key: Pkey,
+-    curve: EcCurve,
+-}
+-
+-pub(crate) struct EcPrivateKey {
+-    key: Pkey,
+-    curve: EcCurve,
+-}
++#[path = "ec-provider.rs"]
++mod provider;
++pub(crate) use provider::{EcPrivateKey, EcPublicKey};
+
+ impl EcCurve {
+     fn from_scalar_size(scalar_size: usize) -> Result<Self, CryptoError> {
+@@ -44,23 +35,6 @@
+         }
+     }
+
+-    /// The name of the curve's group, as OpenSSL takes it.
+-    fn name(self) -> &'static CStr {
+-        match self {
+-            Self::P256 => c"P-256",
+-            Self::P384 => c"P-384",
+-            Self::P521 => c"P-521",
+-        }
+-    }
+-
+-    fn nid(self) -> c_int {
+-        match self {
+-            Self::P256 => sys::NID_X9_62_PRIME256V1,
+-            Self::P384 => sys::NID_SECP384R1,
+-            Self::P521 => sys::NID_SECP521R1,
+-        }
+-    }
+-
+     /// The contents of the DER encoding of the curve's object identifier.
+     fn oid(self) -> &'static [u8] {
+         match self {
+@@ -89,24 +63,6 @@
+     }
+ }
+
+-/// The coordinates of the public point of `key`, a key on `curve`.
+-fn coordinates(key: &Pkey, curve: EcCurve) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+-    let coordinate = |name| -> Result<Vec<u8>, CryptoError> {
+-        let number = key.number(name).ok_or(CryptoError::Backend)?;
+-        Ok(number.to_padded(curve.scalar_size())?.into_vec())
+-    };
+-    Ok((coordinate(c"qx")?, coordinate(c"qy")?))
+-}
+-
+-fn uncompressed_point(key: &Pkey, curve: EcCurve) -> Result<Vec<u8>, CryptoError> {
+-    let (x, y) = coordinates(key, curve)?;
+-    let mut octets = Vec::with_capacity(1 + x.len() + y.len());
+-    octets.push(0x04);
+-    octets.extend_from_slice(&x);
+-    octets.extend_from_slice(&y);
+-    Ok(octets)
+-}
+-
+ impl EcPublicKey {
+     /// A public key from its SEC 1 encoding, uncompressed or compressed.
+     pub(crate) fn from_octets(data: &[u8]) -> Result<Self, CryptoError> {
+@@ -117,17 +73,7 @@
+             Some(_) => return Err(CryptoError::Invalid("Unsupported EC point format")),
+         };
+         let curve = EcCurve::from_scalar_size(scalar_size)?;
+-        let invalid = |_| CryptoError::Invalid("Invalid EC public key");
+-        let params = [
+-            utf8_parameter(c"group", curve.name()),
+-            octet_string_parameter(c"pub", data),
+-            end_parameter(),
+-        ];
+-        let key = Pkey::from_data(c"EC", sys::EVP_PKEY_PUBLIC_KEY, &params).map_err(invalid)?;
+-        if !openssl::check_key(&key, false, false).map_err(invalid)? {
+-            return Err(invalid(CryptoError::Backend));
+-        }
+-        Ok(Self { key, curve })
++        Self::decode(curve, data)
+     }
+
+     fn from_coordinates(x: &[u8], y: &[u8]) -> Result<Self, CryptoError> {
+@@ -140,62 +86,19 @@
+         octets.extend_from_slice(y);
+         Self::from_octets(&octets)
+     }
+-
+-    fn coordinates(&self) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+-        coordinates(&self.key, self.curve)
+-    }
+-
+-    fn to_uncompressed(&self) -> Result<Vec<u8>, CryptoError> {
+-        uncompressed_point(&self.key, self.curve)
+-    }
+ }
+
+ impl EcPrivateKey {
+-    fn generate(curve: EcCurve) -> Result<Self, CryptoError> {
+-        let params = [utf8_parameter(c"group", curve.name()), end_parameter()];
+-        Ok(Self {
+-            key: Pkey::generate(c"EC", &params)?,
+-            curve,
+-        })
+-    }
+-
+     /// The key of the private value `d`, whose public key, when given, must be the one `d` gives.
+     fn from_scalar(d: &[u8], public_key: Option<&EcPublicKey>) -> Result<Self, CryptoError> {
+         let curve = EcCurve::from_scalar_size(d.len())?;
+-        let point =
+-            openssl::ec_public_point(curve.nid(), d)?.ok_or(CryptoError::Invalid("EC private key is out of range"))?;
++        let key = Self::decode(curve, d)?;
+         if let Some(public_key) = public_key
+-            && public_key.to_uncompressed()? != point
++            && public_key.to_uncompressed() != key.to_uncompressed()
+         {
+             return Err(CryptoError::Invalid("EC public key does not match the private key"));
+         }
+-
+-        let mut builder = ParamBuilder::new()?;
+-        builder.push_utf8(c"group", curve.name())?;
+-        builder.push_number(c"priv", d, true)?;
+-        builder.push_octets(c"pub", &point)?;
+-        let params = builder.build()?;
+-        Ok(Self {
+-            key: Pkey::from_data(c"EC", sys::EVP_PKEY_KEYPAIR, &params)?,
+-            curve,
+-        })
+-    }
+-
+-    fn coordinates(&self) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+-        coordinates(&self.key, self.curve)
+-    }
+-
+-    fn to_uncompressed(&self) -> Result<Vec<u8>, CryptoError> {
+-        uncompressed_point(&self.key, self.curve)
+-    }
+-
+-    fn public_key(&self) -> Result<EcPublicKey, CryptoError> {
+-        EcPublicKey::from_octets(&self.to_uncompressed()?)
+-    }
+-
+-    fn d_bytes(&self) -> Result<SecretBytes, CryptoError> {
+-        let d = self.key.number(c"priv").ok_or(CryptoError::Backend)?;
+-        d.to_padded(self.curve.scalar_size())
++        Ok(key)
+     }
+ }
+
+@@ -225,7 +128,7 @@
+         .ok_or(CryptoError::Backend)?
+         .to_padded(scalar_size)?;
+     let private_key = EcPrivateKey::from_scalar(&d, None)?;
+-    let uncompressed = private_key.to_uncompressed()?;
++    let uncompressed = private_key.to_uncompressed();
+     let mut compressed = uncompressed[..=scalar_size].to_vec();
+     compressed[0] = 0x02 | (uncompressed.last().copied().unwrap_or_default() & 1);
+
+@@ -299,19 +202,19 @@
+
+ pub fn ec_sign(key: &KeyHandle, digest: &[u8]) -> Result<Vec<u8>, CryptoError> {
+     let private_key = private_key(key);
+-    openssl::ecdsa_sign(&private_key.key, digest, private_key.curve.scalar_size())
++    private_key.sign(digest)
+ }
+
+ pub fn ec_verify(key: &KeyHandle, digest: &[u8], signature: &[u8]) -> Result<bool, CryptoError> {
+     let public_key = public_key(key);
+-    if signature.len() != public_key.curve.scalar_size() * 2 {
++    if signature.len() != public_key.curve().scalar_size() * 2 {
+         return Ok(false);
+     }
+-    openssl::ecdsa_verify(&public_key.key, digest, signature)
++    Ok(public_key.verify(digest, signature))
+ }
+
+ pub fn ec_public_key_scalar_size(key: &KeyHandle) -> usize {
+-    public_key(key).curve.scalar_size()
++    public_key(key).curve().scalar_size()
+ }
+
+ pub fn ec_key_from_coordinates(x: &[u8], y: &[u8], d: Option<&[u8]>) -> Option<KeyHandle> {
+@@ -330,8 +233,8 @@
+ // NB: Every EC key is a valid key for its own curve, since building it checks that.
+ pub fn ec_key_is_valid(curve: EcCurve, key: &KeyHandle) -> bool {
+     let key_curve = match &key.0 {
+-        Key::EcPublic(public_key) => public_key.curve,
+-        Key::EcPrivate(private_key) => private_key.curve,
++        Key::EcPublic(public_key) => public_key.curve(),
++        Key::EcPrivate(private_key) => private_key.curve(),
+         _ => panic!("The key is not an EC key"),
+     };
+     key_curve == curve
+@@ -342,17 +245,17 @@
+         Key::EcPublic(public_key) => {
+             return Ok(der::subject_public_key_info(
+                 KeyAlgorithm::Ec.oid(),
+-                Some(&der::object_identifier(public_key.curve.oid())),
+-                &public_key.to_uncompressed()?,
++                Some(&der::object_identifier(public_key.curve().oid())),
++                &public_key.to_uncompressed(),
+             ));
+         }
+         Key::EcPrivate(private_key) => private_key,
+         _ => panic!("The key is not an EC key"),
+     };
+-    let parameters = der::object_identifier(private_key.curve.oid());
++    let parameters = der::object_identifier(private_key.curve().oid());
+     // NB: The ECPrivateKey has its public key and not its parameters, which the PrivateKeyInfo already has.
+-    let public_point = private_key.to_uncompressed()?;
+-    let encoded = SecretBytes::new(encode_private_key(&private_key.d_bytes()?, None, Some(&public_point)));
++    let public_point = private_key.to_uncompressed();
++    let encoded = SecretBytes::new(encode_private_key(&private_key.d_bytes(), None, Some(&public_point)));
+     Ok(der::private_key_info(
+         KeyAlgorithm::Ec.oid(),
+         Some(&parameters),
+@@ -362,31 +265,28 @@
+
+ pub fn ec_export_uncompressed(key: &KeyHandle) -> Result<Vec<u8>, CryptoError> {
+     match &key.0 {
+-        Key::EcPublic(public_key) => public_key.to_uncompressed(),
+-        Key::EcPrivate(private_key) => private_key.to_uncompressed(),
++        Key::EcPublic(public_key) => Ok(public_key.to_uncompressed()),
++        Key::EcPrivate(private_key) => Ok(private_key.to_uncompressed()),
+         _ => panic!("The key is not an EC key"),
+     }
+ }
+
+ pub fn ec_export_public_coordinates(key: &KeyHandle) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+     match &key.0 {
+-        Key::EcPublic(public_key) => public_key.coordinates(),
+-        Key::EcPrivate(private_key) => private_key.coordinates(),
++        Key::EcPublic(public_key) => Ok(public_key.coordinates()),
++        Key::EcPrivate(private_key) => Ok(private_key.coordinates()),
+         _ => panic!("The key is not an EC key"),
+     }
+ }
+
+ pub fn ec_export_private_scalar(key: &KeyHandle) -> Result<Vec<u8>, CryptoError> {
+-    Ok(private_key(key).d_bytes()?.into_vec())
++    Ok(private_key(key).d_bytes().into_vec())
+ }
+
+ pub fn ec_compute_coordinate(key: &KeyHandle, public_key: &KeyHandle) -> Result<SecretBytes, CryptoError> {
+     let private_key = private_key(key);
+     let peer = self::public_key(public_key);
+-    if private_key.curve != peer.curve {
+-        return Err(CryptoError::Invalid("EC keys are on different curves"));
+-    }
+-    openssl::derive(&private_key.key, &peer.key, true)
++    private_key.agree(peer)
+ }
+
+ pub(crate) fn public_key_for_private_key(key: &KeyHandle) -> Option<KeyHandle> {
+@@ -399,7 +299,7 @@
+ impl EcPublicKey {
+     /// The stored form of the key: its coordinates.
+     pub(crate) fn stored(&self) -> StoredKey {
+-        let (x, y) = self.coordinates().expect("OpenSSL gives an EC key's coordinates");
++        let (x, y) = self.coordinates();
+         StoredKey::new(HandleTag::EcPublic, vec![SecretBytes::new(x), SecretBytes::new(y)])
+     }
+ }
+@@ -407,11 +307,11 @@
+ impl EcPrivateKey {
+     /// The stored form of the key: its private value, then its public key's coordinates.
+     pub(crate) fn stored(&self) -> StoredKey {
+-        let (x, y) = self.coordinates().expect("OpenSSL gives an EC key's coordinates");
++        let (x, y) = self.coordinates();
+         StoredKey::new(
+             HandleTag::EcPrivate,
+             vec![
+-                self.d_bytes().expect("OpenSSL gives an EC key's private value"),
++                self.d_bytes(),
+                 SecretBytes::new(x),
+                 SecretBytes::new(y),
+             ],
+@@ -439,7 +339,7 @@
+             };
+             let private_key = EcPrivateKey::from_scalar(buffers[0], public_key.as_ref()).map_err(invalid)?;
+             // NB: A stored key may have its own curve's parameters, and may not have its public key.
+-            if parameters.is_some_and(|parameters| parameters != private_key.curve.arcs()) {
++            if parameters.is_some_and(|parameters| parameters != private_key.curve().arcs()) {
+                 return Err(KeyDecodeError::InvalidComponents);
+             }
+             Ok(KeyHandle(Key::EcPrivate(private_key)))
+--- a/Libraries/LibCrypto/Rust/src/openssl.rs
++++ b/Libraries/LibCrypto/Rust/src/openssl.rs
+@@ -95,9 +95,6 @@
+     BIGNUM,
+     BN_clear_free
+ );
+-owned!(BigNumContext, BN_CTX, BN_CTX_free);
+-owned!(Group, EC_GROUP, EC_GROUP_free);
+-owned!(Point, EC_POINT, EC_POINT_free);
+ owned!(EcdsaSignature, ECDSA_SIG, ECDSA_SIG_free);
+ owned!(ParamArray, OSSL_PARAM, OSSL_PARAM_free);
+ owned!(PublicKeyInfoPointer, X509_PUBKEY, X509_PUBKEY_free);
+@@ -206,29 +203,26 @@
+ }
+
+ /// Parameters that hold big numbers, which an OSSL_PARAM_BLD builds.
+-// NB: The builder reads each big number and octet string when it builds the parameters, so the numbers live as long as
+-//     the builder, and the octet strings outlive it.
+-pub(crate) struct ParamBuilder<'a> {
++// OSSL_PARAM_BLD reads the numbers when building the parameter array.
++pub(crate) struct ParamBuilder {
+     builder: NonNull<sys::OSSL_PARAM_BLD>,
+     numbers: Vec<BigNum>,
+-    octets: PhantomData<&'a [u8]>,
+ }
+
+-impl Drop for ParamBuilder<'_> {
++impl Drop for ParamBuilder {
+     fn drop(&mut self) {
+         // SAFETY: The builder is owned, and is freed only here.
+         unsafe { sys::OSSL_PARAM_BLD_free(self.builder.as_ptr()) };
+     }
+ }
+
+-impl<'a> ParamBuilder<'a> {
++impl ParamBuilder {
+     pub(crate) fn new() -> Result<Self, CryptoError> {
+         // SAFETY: Making a builder takes no arguments.
+         let builder = NonNull::new(unsafe { sys::OSSL_PARAM_BLD_new() }).map_or_else(failed, Ok)?;
+         Ok(Self {
+             builder,
+             numbers: Vec::new(),
+-            octets: PhantomData,
+         })
+     }
+
+@@ -240,23 +234,6 @@
+         Ok(())
+     }
+
+-    pub(crate) fn push_utf8(&mut self, name: &'static CStr, value: &'static CStr) -> Result<(), CryptoError> {
+-        // SAFETY: The builder is live, and the strings are static.
+-        check(unsafe { sys::OSSL_PARAM_BLD_push_utf8_string(self.builder.as_ptr(), name.as_ptr(), value.as_ptr(), 0) })
+-    }
+-
+-    pub(crate) fn push_octets(&mut self, name: &'static CStr, bytes: &'a [u8]) -> Result<(), CryptoError> {
+-        // SAFETY: The builder is live, and the bytes outlive it.
+-        check(unsafe {
+-            sys::OSSL_PARAM_BLD_push_octet_string(
+-                self.builder.as_ptr(),
+-                name.as_ptr(),
+-                bytes.as_ptr().cast(),
+-                bytes.len(),
+-            )
+-        })
+-    }
+-
+     pub(crate) fn push_uint(&mut self, name: &'static CStr, value: c_uint) -> Result<(), CryptoError> {
+         // SAFETY: The builder is live, and the name is static.
+         check(unsafe { sys::OSSL_PARAM_BLD_push_uint(self.builder.as_ptr(), name.as_ptr(), value) })
+@@ -569,37 +546,6 @@
+     })
+ }
+
+-/// Signs `digest`, a message's hash, with `key`.
+-pub(crate) fn sign_digest(key: &Pkey, digest: &[u8]) -> Result<Vec<u8>, CryptoError> {
+-    let context = key.context()?;
+-    // SAFETY: The context is live.
+-    check(unsafe { sys::EVP_PKEY_sign_init(context.as_ptr()) })?;
+-    let mut size = 0;
+-    // SAFETY: A null signature asks for its size.
+-    check(unsafe {
+-        sys::EVP_PKEY_sign(
+-            context.as_ptr(),
+-            ptr::null_mut(),
+-            &raw mut size,
+-            digest.as_ptr(),
+-            digest.len(),
+-        )
+-    })?;
+-    let mut signature = vec![0; size];
+-    // SAFETY: The signature buffer holds `size` bytes.
+-    check(unsafe {
+-        sys::EVP_PKEY_sign(
+-            context.as_ptr(),
+-            signature.as_mut_ptr(),
+-            &raw mut size,
+-            digest.as_ptr(),
+-            digest.len(),
+-        )
+-    })?;
+-    signature.truncate(size);
+-    Ok(signature)
+-}
+-
+ /// Verifies `signature` of `digest`, a message's hash, with `key`.
+ pub(crate) fn verify_digest(key: &Pkey, digest: &[u8], signature: &[u8]) -> Result<bool, CryptoError> {
+     let context = key.context()?;
+@@ -848,86 +794,6 @@
+     }
+ }
+
+-/// The uncompressed public point of the private value `scalar` on the curve `nid`, or None if `scalar` is not in
+-/// [1, n - 1].
+-pub(crate) fn ec_public_point(nid: c_int, scalar: &[u8]) -> Result<Option<Vec<u8>>, CryptoError> {
+-    // SAFETY: Making a group takes the curve's NID; a non-null result is owned.
+-    let group = Group::new(unsafe { sys::EC_GROUP_new_by_curve_name(nid) })?;
+-    let scalar = BigNum::from_bytes(scalar, true)?;
+-    // SAFETY: The group is live, and owns its order.
+-    let order = unsafe { sys::EC_GROUP_get0_order(group.as_ptr()) };
+-    // SAFETY: Both numbers are live.
+-    // NB: SEC 1 requires d to be in [1, n − 1].
+-    if scalar.num_bits() == 0 || unsafe { sys::BN_cmp(scalar.as_ptr(), order) } >= 0 {
+-        return Ok(None);
+-    }
+-
+-    // SAFETY: Making a context takes no arguments.
+-    let context = BigNumContext::new(unsafe { sys::BN_CTX_new() })?;
+-    // SAFETY: The group is live; a non-null result is owned.
+-    let point = Point::new(unsafe { sys::EC_POINT_new(group.as_ptr()) })?;
+-    // SAFETY: The group, point, scalar and context are live.
+-    check(unsafe {
+-        sys::EC_POINT_mul(
+-            group.as_ptr(),
+-            point.as_ptr(),
+-            scalar.as_ptr(),
+-            ptr::null(),
+-            ptr::null(),
+-            context.as_ptr(),
+-        )
+-    })?;
+-    // SAFETY: A null buffer asks for the size.
+-    let size = unsafe {
+-        sys::EC_POINT_point2oct(
+-            group.as_ptr(),
+-            point.as_ptr(),
+-            sys::POINT_CONVERSION_UNCOMPRESSED,
+-            ptr::null_mut(),
+-            0,
+-            context.as_ptr(),
+-        )
+-    };
+-    let mut encoded = vec![0; size];
+-    // SAFETY: The buffer holds `size` bytes.
+-    let written = unsafe {
+-        sys::EC_POINT_point2oct(
+-            group.as_ptr(),
+-            point.as_ptr(),
+-            sys::POINT_CONVERSION_UNCOMPRESSED,
+-            encoded.as_mut_ptr(),
+-            size,
+-            context.as_ptr(),
+-        )
+-    };
+-    if size == 0 || written != size {
+-        return failed();
+-    }
+-    Ok(Some(encoded))
+-}
+-
+-/// The ECDSA signature of `digest` by `key`: r and then s, each of `scalar_size` bytes.
+-pub(crate) fn ecdsa_sign(key: &Pkey, digest: &[u8], scalar_size: usize) -> Result<Vec<u8>, CryptoError> {
+-    let encoded = sign_digest(key, digest)?;
+-    let mut cursor = encoded.as_ptr();
+-    // SAFETY: The cursor points into `encoded`, of the length given; a non-null result is owned.
+-    let signature = EcdsaSignature::new(unsafe {
+-        sys::d2i_ECDSA_SIG(ptr::null_mut(), &raw mut cursor, int_length(encoded.len())?.into())
+-    })?;
+-    let (mut r, mut s) = (ptr::null(), ptr::null());
+-    // SAFETY: The signature is live, and owns r and s.
+-    unsafe { sys::ECDSA_SIG_get0(signature.as_ptr(), &raw mut r, &raw mut s) };
+-    let mut bytes = vec![0; scalar_size * 2];
+-    let (r_bytes, s_bytes) = bytes.split_at_mut(scalar_size);
+-    for (number, number_bytes) in [(r, r_bytes), (s, s_bytes)] {
+-        // SAFETY: The number is live while the signature is, and the buffer holds `scalar_size` bytes.
+-        if unsafe { sys::BN_bn2binpad(number, number_bytes.as_mut_ptr(), int_length(scalar_size)?) } < 0 {
+-            return failed();
+-        }
+-    }
+-    Ok(bytes)
+-}
+-
+ /// Verifies the ECDSA signature of `digest` with `key`, which is r and then s, each of half its length.
+ pub(crate) fn ecdsa_verify(key: &Pkey, digest: &[u8], signature: &[u8]) -> Result<bool, CryptoError> {
+     let (r, s) = signature.split_at(signature.len() / 2);
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -37,10 +37,7 @@
+     ASN1_STRING,
+     ASN1_OBJECT,
+     BIGNUM,
+-    BN_CTX,
+     ECDSA_SIG,
+-    EC_GROUP,
+-    EC_POINT,
+     EVP_CIPHER,
+     EVP_CIPHER_CTX,
+     EVP_MD_CTX,
+@@ -82,12 +79,6 @@
+ pub(crate) const V_ASN1_NULL: c_int = 5;
+ pub(crate) const V_ASN1_OBJECT: c_int = 6;
+
+-pub(crate) const NID_X9_62_PRIME256V1: c_int = 415;
+-pub(crate) const NID_SECP384R1: c_int = 715;
+-pub(crate) const NID_SECP521R1: c_int = 716;
+-
+-pub(crate) const POINT_CONVERSION_UNCOMPRESSED: c_int = 4;
+-
+ unsafe extern "C" {
+     pub(crate) fn ERR_clear_error();
+     #[cfg(test)]
+@@ -107,18 +98,6 @@
+         key: *const c_char,
+         value: *const BIGNUM,
+     ) -> c_int;
+-    pub(crate) fn OSSL_PARAM_BLD_push_utf8_string(
+-        builder: *mut OSSL_PARAM_BLD,
+-        key: *const c_char,
+-        value: *const c_char,
+-        size: usize,
+-    ) -> c_int;
+-    pub(crate) fn OSSL_PARAM_BLD_push_octet_string(
+-        builder: *mut OSSL_PARAM_BLD,
+-        key: *const c_char,
+-        value: *const c_void,
+-        size: usize,
+-    ) -> c_int;
+     pub(crate) fn OSSL_PARAM_BLD_push_uint(builder: *mut OSSL_PARAM_BLD, key: *const c_char, value: c_uint) -> c_int;
+     pub(crate) fn OSSL_PARAM_BLD_to_param(builder: *mut OSSL_PARAM_BLD) -> *mut OSSL_PARAM;
+     pub(crate) fn OSSL_PARAM_free(params: *mut OSSL_PARAM);
+@@ -133,39 +112,10 @@
+     pub(crate) fn BN_cmp(left: *const BIGNUM, right: *const BIGNUM) -> c_int;
+     pub(crate) fn BN_add(result: *mut BIGNUM, left: *const BIGNUM, right: *const BIGNUM) -> c_int;
+     pub(crate) fn BN_value_one() -> *const BIGNUM;
+-    pub(crate) fn BN_CTX_new() -> *mut BN_CTX;
+-    pub(crate) fn BN_CTX_free(context: *mut BN_CTX);
+
+-    pub(crate) fn EC_GROUP_new_by_curve_name(nid: c_int) -> *mut EC_GROUP;
+-    pub(crate) fn EC_GROUP_free(group: *mut EC_GROUP);
+-    pub(crate) fn EC_GROUP_get0_order(group: *const EC_GROUP) -> *const BIGNUM;
+-    pub(crate) fn EC_POINT_new(group: *const EC_GROUP) -> *mut EC_POINT;
+-    pub(crate) fn EC_POINT_free(point: *mut EC_POINT);
+-    pub(crate) fn EC_POINT_mul(
+-        group: *const EC_GROUP,
+-        result: *mut EC_POINT,
+-        generator_scalar: *const BIGNUM,
+-        point: *const EC_POINT,
+-        point_scalar: *const BIGNUM,
+-        context: *mut BN_CTX,
+-    ) -> c_int;
+-    pub(crate) fn EC_POINT_point2oct(
+-        group: *const EC_GROUP,
+-        point: *const EC_POINT,
+-        form: c_int,
+-        buffer: *mut u8,
+-        length: usize,
+-        context: *mut BN_CTX,
+-    ) -> usize;
+     pub(crate) fn ECDSA_SIG_new() -> *mut ECDSA_SIG;
+     pub(crate) fn ECDSA_SIG_free(signature: *mut ECDSA_SIG);
+     pub(crate) fn ECDSA_SIG_set0(signature: *mut ECDSA_SIG, r: *mut BIGNUM, s: *mut BIGNUM) -> c_int;
+-    pub(crate) fn ECDSA_SIG_get0(signature: *const ECDSA_SIG, r: *mut *const BIGNUM, s: *mut *const BIGNUM);
+-    pub(crate) fn d2i_ECDSA_SIG(
+-        signature: *mut *mut ECDSA_SIG,
+-        input: *mut *const u8,
+-        length: c_long,
+-    ) -> *mut ECDSA_SIG;
+     pub(crate) fn i2d_ECDSA_SIG(signature: *const ECDSA_SIG, output: *mut *mut u8) -> c_int;
+
+     #[cfg(test)]
+@@ -398,7 +348,7 @@
+     pub(crate) fn EVP_PKEY_public_check(context: *mut EVP_PKEY_CTX) -> c_int;
+     pub(crate) fn EVP_PKEY_private_check(context: *mut EVP_PKEY_CTX) -> c_int;
+     pub(crate) fn EVP_PKEY_pairwise_check(context: *mut EVP_PKEY_CTX) -> c_int;
+-    pub(crate) fn EVP_PKEY_sign_init(context: *mut EVP_PKEY_CTX) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_sign(
+         context: *mut EVP_PKEY_CTX,
+         signature: *mut u8,

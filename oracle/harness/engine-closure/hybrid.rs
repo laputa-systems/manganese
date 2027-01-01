@@ -7,8 +7,8 @@ mod hybrid_checks {
 
     #[test]
     fn exchange_with_other_provider() {
-        let directory = PathBuf::from(std::env::var_os("HYBRID_VECTORS").unwrap());
-        let record = std::env::var("HYBRID_MODE").unwrap();
+        let directory = PathBuf::from(std::env::var_os("PROVIDER_VECTORS").unwrap());
+        let mode = ProviderMode::from_env();
         let kinds = [HybridKemKind::MlKem768P256, HybridKemKind::MlKem768X25519, HybridKemKind::MlKem1024P384];
         for (index, kind) in kinds.into_iter().enumerate() {
             let pair = hybrid_kem_generate_key_pair(kind).unwrap();
@@ -34,15 +34,15 @@ mod hybrid_checks {
                     }
                 }
                 let path = |field| directory.join(format!("{index}-{case}-{field}"));
-                match record.as_str() {
-                    "write" => {
+                match mode {
+                    ProviderMode::Write => {
                         let (secret, ct) = hybrid_kem_encapsulate(&public).unwrap();
                         let digest = sha_digest(ShaHashKind::Sha256, &secret).unwrap();
                         for (name, data) in [("public", bytes), ("ct", &ct), ("digest", &digest)] {
                             File::create_new(path(name)).unwrap().write_all(data).unwrap();
                         }
                     }
-                    "read" => {
+                    ProviderMode::Read => {
                         assert_eq!(bytes, fs::read(path("public")).unwrap());
                         let ct = fs::read(path("ct")).unwrap();
                         let secret = hybrid_kem_decapsulate(&private, &ct).unwrap();
@@ -50,7 +50,6 @@ mod hybrid_checks {
                         let digest = sha_digest(ShaHashKind::Sha256, &secret).unwrap();
                         assert_eq!(digest, fs::read(path("digest")).unwrap());
                     }
-                    _ => panic!("unknown comparison mode"),
                 }
             }
         }
