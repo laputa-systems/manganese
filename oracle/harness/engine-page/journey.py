@@ -2745,6 +2745,36 @@ def runtime(client: capture.Cdp) -> None:
                          'MLKEM768-P256|MLKEM768-X25519|MLKEM1024-P384|P-256|P-384|P-521'):
             raise ValueError(f'wrong WebCrypto ML or EC result {generated!r}')
         print('WebCrypto ML and EC operations checked', generated, flush=True)
+        rsa = client.evaluate(page, """(async () => {
+            const {subtle} = crypto;
+            const message = new Uint8Array([5, 0, 8]);
+            const pair = await subtle.generateKey({
+                name: 'RSA-PSS', hash: 'SHA-256', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1])
+            }, true, ['sign', 'verify']);
+            const pkcs8 = await subtle.exportKey('pkcs8', pair.privateKey);
+            const spki = await subtle.exportKey('spki', pair.publicKey);
+            for (const name of ['RSA-PSS', 'RSASSA-PKCS1-v1_5', 'RSA-OAEP']) {
+                const cipher = name === 'RSA-OAEP';
+                const algorithm = {name, hash: 'SHA-256'};
+                const key = await subtle.importKey('pkcs8', pkcs8, algorithm, false, [cipher ? 'decrypt' : 'sign']);
+                const peer = await subtle.importKey('spki', spki, algorithm, false, [cipher ? 'encrypt' : 'verify']);
+                if (cipher) {
+                    const options = {name, label: new Uint8Array([0, 255])};
+                    const encrypted = await subtle.encrypt(options, peer, message);
+                    const bytes = new Uint8Array(await subtle.decrypt(options, key, encrypted));
+                    if (String(bytes) !== String(message)) return name;
+                } else {
+                    const options = {name, saltLength: 20};
+                    const signature = await subtle.sign(options, key, message);
+                    if (!await subtle.verify(options, peer, signature, message) ||
+                        await subtle.verify(options, peer, signature, message.subarray(1))) return name;
+                }
+            }
+            return 'ok';
+        })()""", timeout=6)
+        if rsa != 'ok':
+            raise ValueError(f'wrong WebCrypto RSA result {rsa!r}')
+        print('WebCrypto RSA key, signature and encryption checks passed', flush=True)
 
 
 def check(client: capture.Cdp, answer: str, cancel: bool) -> None:

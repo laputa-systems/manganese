@@ -1,0 +1,1137 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -838,6 +838,7 @@
+  "hybrid-array",
+  "num-traits",
+  "rand_core 0.10.1",
++ "serdect",
+  "subtle",
+  "zeroize",
+ ]
+@@ -865,6 +866,16 @@
+ ]
+
+ [[package]]
++name = "crypto-primes"
++version = "0.7.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
++dependencies = [
++ "crypto-bigint",
++ "rand_core 0.10.1",
++]
++
++[[package]]
+ name = "ctr"
+ version = "0.9.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -2121,6 +2132,7 @@
+  "p521",
+  "pbkdf2",
+  "polyval",
++ "rsa",
+  "sha1 0.11.0",
+  "sha2 0.11.1",
+  "sha3",
+@@ -3236,6 +3248,16 @@
+ checksum = "13bee6c73da26345c729282832b60b0363cf3dd9f4bfd81d8551b7a1c889a113"
+
+ [[package]]
++name = "pkcs1"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
++dependencies = [
++ "der",
++ "spki",
++]
++
++[[package]]
+ name = "pkcs8"
+ version = "0.11.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -3693,6 +3715,28 @@
+ ]
+
+ [[package]]
++name = "rsa"
++version = "0.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
++dependencies = [
++ "const-oid",
++ "crypto-bigint",
++ "crypto-common 0.2.2",
++ "crypto-primes",
++ "digest 0.11.3",
++ "hmac 0.13.0",
++ "pkcs1",
++ "pkcs8",
++ "rand_core 0.10.1",
++ "sha1 0.11.0",
++ "sha2 0.11.1",
++ "signature",
++ "spki",
++ "zeroize",
++]
++
++[[package]]
+ name = "rtcp"
+ version = "0.17.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+--- a/Libraries/LibCrypto/Rust/Cargo.toml
++++ b/Libraries/LibCrypto/Rust/Cargo.toml
+@@ -15,7 +15,7 @@
+ graviola = { git = "https://github.com/laputa-systems/graviola", rev = "79dee399cca98e126ca2cd1f81f517a887af639e" }
+
+ sha1 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+-sha3 = { version = "=0.12.0", default-features = false, features = ["zeroize"] }
++sha3 = { version = "=0.12.0", default-features = false, features = ["oid", "zeroize"] }
+ hmac = { version = "=0.13.0", features = ["zeroize"] }
+ ml-dsa = { version = "=0.1.2", default-features = false, features = ["rand_core", "zeroize"] }
+ ml-kem = { version = "=0.3.4", default-features = false, features = ["zeroize"] }
+@@ -23,6 +23,7 @@
+ p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+ p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+ p521 = { version = "=0.14.1", default-features = false, features = ["ecdsa", "ecdh"] }
++rsa = { version = "=0.10.0", default-features = false, features = ["encoding", "pkcs1v15", "sha1"] }
+
+ hkdf = "=0.13.0"
+ pbkdf2 = { version = "=0.13.0", default-features = false }
+--- a/Libraries/LibCrypto/Rust/src/rsa.rs
++++ b/Libraries/LibCrypto/Rust/src/rsa.rs
+@@ -8,74 +8,47 @@
+
+ //! RSA keys.
+
+-use core::ffi::{CStr, c_int};
++use ::rsa::pkcs1::{EncodeRsaPrivateKey, RsaPrivateKeyRef, RsaPublicKeyRef};
++use ::rsa::pkcs8::{EncodePublicKey, der::Decode};
++use ::rsa::traits::PublicKeyParts;
++use ::rsa::{BoxedUint, Oaep, Pkcs1v15Sign, PrivateKey, Pss, PublicKey};
++use subtle::ConstantTimeEq;
+
+ use crate::key::{HandleTag, Key, KeyDecodeError, KeyHandle, KeyPair, SecretBytes, StoredKey};
+-use crate::openssl::{
+-    self, BigNum, Param, ParamBuilder, Pkey, end_parameter, int_parameter, octet_string_parameter, utf8_parameter,
+-};
+-use crate::{CryptoError, KeyAlgorithm, RsaJwkInteger, ShaHashKind, der, sys};
++use crate::{CryptoError, KeyAlgorithm, PageRng, RsaJwkInteger, ShaHashKind, der, sha_digest};
+
+ pub(crate) struct RsaPublicKey {
+-    key: Pkey,
++    key: PublicKey,
+ }
+
+-/// A private key of only n, e and d has no CRT components.
+ pub(crate) struct RsaPrivateKey {
+-    key: Pkey,
++    key: Box<PrivateKey>,
+     has_crt_components: bool,
+ }
+
+-impl RsaJwkInteger {
+-    /// The name of the key's parameter that holds the integer, as OpenSSL takes it.
+-    fn name(&self) -> &'static CStr {
+-        match self {
+-            Self::Modulus => c"n",
+-            Self::PublicExponent => c"e",
+-            Self::PrivateExponent => c"d",
+-            Self::Prime1 => c"rsa-factor1",
+-            Self::Prime2 => c"rsa-factor2",
+-            Self::Exponent1 => c"rsa-exponent1",
+-            Self::Exponent2 => c"rsa-exponent2",
+-            Self::Coefficient => c"rsa-coefficient1",
+-        }
+-    }
+-}
++const MAX_MODULUS_BITS: u32 = 16384;
+
+-/// The integer `integer` of `key`, without leading zeros, or nothing if the key does not have it.
+-fn integer(key: &Pkey, integer: RsaJwkInteger) -> Result<SecretBytes, CryptoError> {
+-    match key.number(integer.name()) {
+-        Some(number) => number.to_bytes(),
+-        None => Ok(SecretBytes::new(Vec::new())),
++fn integer(bytes: &[u8]) -> Result<BoxedUint, CryptoError> {
++    let bytes = &bytes[bytes.iter().take_while(|&&byte| byte == 0).count()..];
++    if bytes.is_empty() || bytes.len() > (MAX_MODULUS_BITS / 8) as usize {
++        return Err(CryptoError::Backend);
+     }
+-}
+-
+-// https://www.rfc-editor.org/rfc/rfc8017#section-3.1
+-// [...] the RSA public exponent e is an integer between 3 and n - 1 [...]
+-// NB: An odd e above 1 is at least 3.
+-fn public_exponent_is_valid(key: &Pkey) -> bool {
+-    let (Some(n), Some(e)) = (key.number(c"n"), key.number(c"e")) else {
+-        return false;
+-    };
+-    e.is_odd() && e.num_bits() > 1 && e.is_less_than(&n)
++    BoxedUint::from_be_slice(bytes, (bytes.len() * 8) as u32).map_err(|_| CryptoError::Backend)
+ }
+
+ impl RsaPublicKey {
+     fn from_components(modulus: &[u8], public_exponent: &[u8]) -> Result<Self, CryptoError> {
+-        let mut builder = ParamBuilder::new()?;
+-        builder.push_number(c"n", modulus, false)?;
+-        builder.push_number(c"e", public_exponent, false)?;
+-        let params = builder.build()?;
+-        Ok(Self {
+-            key: Pkey::from_data(c"RSA", sys::EVP_PKEY_PUBLIC_KEY, &params)?,
+-        })
++        let key = PublicKey::new_with_size_limits(integer(modulus)?, integer(public_exponent)?, 512..=MAX_MODULUS_BITS as usize)
++            .map_err(|_| CryptoError::Backend)?;
++        Ok(Self { key })
+     }
+
+-    fn is_valid(&self) -> Result<bool, CryptoError> {
+-        if !public_exponent_is_valid(&self.key) {
+-            return Ok(false);
+-        }
+-        openssl::check_key(&self.key, false, false)
++    fn component(&self, component: RsaJwkInteger) -> SecretBytes {
++        SecretBytes::new(match component {
++            RsaJwkInteger::Modulus => self.key.n_bytes().into_vec(),
++            RsaJwkInteger::PublicExponent => self.key.e_bytes().into_vec(),
++            _ => panic!("A public key has only n and e"),
++        })
+     }
+ }
+
+@@ -86,61 +59,48 @@
+         private_exponent: &[u8],
+         crt_components: Option<[&[u8]; 5]>,
+     ) -> Result<Self, CryptoError> {
+-        let mut builder = ParamBuilder::new()?;
+-        builder.push_number(c"n", modulus, false)?;
+-        builder.push_number(c"e", public_exponent, false)?;
+-        builder.push_number(c"d", private_exponent, true)?;
+-        if let Some(crt_components) = crt_components {
+-            let names = [
+-                RsaJwkInteger::Prime1,
+-                RsaJwkInteger::Prime2,
+-                RsaJwkInteger::Exponent1,
+-                RsaJwkInteger::Exponent2,
+-                RsaJwkInteger::Coefficient,
+-            ];
+-            for (integer, bytes) in names.into_iter().zip(crt_components) {
+-                builder.push_number(integer.name(), bytes, true)?;
++        let public = RsaPublicKey::from_components(modulus, public_exponent)?;
++        let primes = match crt_components {
++            Some([p, q, ..]) => vec![integer(p)?, integer(q)?],
++            None => Vec::new(),
++        };
++        let key = PrivateKey::from_components(
++            public.key.n().as_ref().clone(), public.key.e().clone(), integer(private_exponent)?, primes,
++        ).map_err(|_| CryptoError::Backend)?;
++        if let Some([_, _, dp, dq, qi]) = crt_components {
++            // The library constructs its own CRT parameters. The supplied ones must agree.
++            let encoded = key.to_pkcs1_der().map_err(|_| CryptoError::Backend)?;
++            let parts = RsaPrivateKeyRef::from_der(encoded.as_bytes()).map_err(|_| CryptoError::Backend)?;
++            let valid = parts.exponent1.as_bytes().ct_eq(dp) & parts.exponent2.as_bytes().ct_eq(dq)
++                & parts.coefficient.as_bytes().ct_eq(qi);
++            if !bool::from(valid) {
++                return Err(CryptoError::Backend);
+             }
+         }
+-        let params = builder.build()?;
+-        Ok(Self {
+-            key: Pkey::from_data(c"RSA", sys::EVP_PKEY_KEYPAIR, &params)?,
+-            has_crt_components: crt_components.is_some(),
+-        })
+-    }
+-
+-    fn from_key(key: Pkey) -> Self {
+-        let has_crt_components = key.number(RsaJwkInteger::Prime1.name()).is_some();
+-        Self {
+-            key,
+-            has_crt_components,
+-        }
++        Ok(Self { key: Box::new(key), has_crt_components: crt_components.is_some() })
+     }
+
+-    fn component(&self, component: RsaJwkInteger) -> Result<SecretBytes, CryptoError> {
+-        let is_crt_component = !matches!(
+-            component,
++    fn component(&self, parts: &RsaPrivateKeyRef<'_>, component: RsaJwkInteger) -> SecretBytes {
++        if !self.has_crt_components && !matches!(component,
+             RsaJwkInteger::Modulus | RsaJwkInteger::PublicExponent | RsaJwkInteger::PrivateExponent
+-        );
+-        if is_crt_component && !self.has_crt_components {
+-            return Ok(SecretBytes::new(Vec::new()));
++        ) {
++            return SecretBytes::new(Vec::new());
+         }
+-        integer(&self.key, component)
+-    }
+-
+-    fn public_key(&self) -> Result<RsaPublicKey, CryptoError> {
+-        RsaPublicKey::from_components(
+-            &integer(&self.key, RsaJwkInteger::Modulus)?,
+-            &integer(&self.key, RsaJwkInteger::PublicExponent)?,
+-        )
++        let value = match component {
++            RsaJwkInteger::Modulus => parts.modulus,
++            RsaJwkInteger::PublicExponent => parts.public_exponent,
++            RsaJwkInteger::PrivateExponent => parts.private_exponent,
++            RsaJwkInteger::Prime1 => parts.prime1,
++            RsaJwkInteger::Prime2 => parts.prime2,
++            RsaJwkInteger::Exponent1 => parts.exponent1,
++            RsaJwkInteger::Exponent2 => parts.exponent2,
++            RsaJwkInteger::Coefficient => parts.coefficient,
++        };
++        SecretBytes::new(value.as_bytes().to_vec())
+     }
+
+-    fn is_valid(&self) -> Result<bool, CryptoError> {
+-        if !public_exponent_is_valid(&self.key) {
+-            return Ok(false);
+-        }
+-        // NB: The pairwise check needs the prime factors, which a key of only n, e and d does not have.
+-        openssl::check_key(&self.key, true, self.has_crt_components)
++    fn public_key(&self) -> RsaPublicKey {
++        RsaPublicKey { key: self.key.to_public_key() }
+     }
+ }
+
+@@ -160,29 +120,25 @@
+
+ pub fn rsa_key_is_valid(key: &KeyHandle) -> Result<bool, CryptoError> {
+     match &key.0 {
+-        Key::RsaPublic(public_key) => public_key.is_valid(),
+-        Key::RsaPrivate(private_key) => private_key.is_valid(),
++        Key::RsaPublic(_) => Ok(true), // PublicKey has a checked constructor.
++        Key::RsaPrivate(key) => Ok(key.key.validate().is_ok()),
+         _ => panic!("The key is not an RSA key"),
+     }
+ }
+
+ pub fn rsa_validate_modulus_length(modulus_length: u32) -> bool {
+-    // OpenSSL refuses to generate keys with shorter moduli, and OPENSSL_RSA_MAX_MODULUS_BITS caps them.
+-    (512..=16384).contains(&modulus_length)
++    (512..=MAX_MODULUS_BITS).contains(&modulus_length)
+ }
+
+ pub fn rsa_generate_key_pair(modulus_length: u32, exponent: &[u8]) -> Result<KeyPair, CryptoError> {
+-    if !rsa_validate_modulus_length(modulus_length) {
++    if !rsa_validate_modulus_length(modulus_length) || !rsa_validate_public_exponent(exponent, modulus_length) {
+         return Err(CryptoError::Backend);
+     }
+-    let mut builder = ParamBuilder::new()?;
+-    builder.push_uint(c"bits", modulus_length)?;
+-    builder.push_number(c"e", exponent, false)?;
+-    let params = builder.build()?;
+-    let private_key = RsaPrivateKey::from_key(Pkey::generate(c"RSA", &params)?);
+-    let public_key = private_key.public_key()?;
++    let key = PrivateKey::new_with_exp(&mut PageRng, modulus_length as usize, integer(exponent)?)
++        .map_err(|_| CryptoError::Backend)?;
++    let private_key = RsaPrivateKey { key: Box::new(key), has_crt_components: true };
+     Ok(KeyPair {
+-        public_key: KeyHandle(Key::RsaPublic(public_key)),
++        public_key: KeyHandle(Key::RsaPublic(private_key.public_key())),
+         private_key: KeyHandle(Key::RsaPrivate(private_key)),
+     })
+ }
+@@ -190,10 +146,10 @@
+ pub fn rsa_read_key_metadata(key: &KeyHandle) -> Result<(u32, Vec<u8>), CryptoError> {
+     let key = match &key.0 {
+         Key::RsaPublic(public_key) => &public_key.key,
+-        Key::RsaPrivate(private_key) => &private_key.key,
++        Key::RsaPrivate(private_key) => private_key.key.as_ref().as_ref(),
+         _ => panic!("The key is not an RSA key"),
+     };
+-    Ok((key.bits(), integer(key, RsaJwkInteger::PublicExponent)?.into_vec()))
++    Ok((key.n().bit_width_vartime(), key.e_bytes().into_vec()))
+ }
+
+ pub fn rsa_key_from_components(is_private: bool, components: &[&[u8]]) -> Option<KeyHandle> {
+@@ -219,60 +175,44 @@
+     Some(KeyHandle(Key::RsaPrivate(private_key)))
+ }
+
+-// NB: OpenSSL writes a SubjectPublicKeyInfo of rsaEncryption with NULL parameters.
+ pub fn rsa_export_der(key: &KeyHandle) -> Result<Vec<u8>, CryptoError> {
+-    let private_key = match &key.0 {
+-        Key::RsaPublic(public_key) => return public_key.key.public_key_info(),
+-        Key::RsaPrivate(private_key) => private_key,
++    match &key.0 {
++        Key::RsaPublic(public) => public.key.to_public_key_der()
++            .map(|der| der.as_bytes().to_vec()).map_err(|_| CryptoError::Backend),
++        Key::RsaPrivate(private) if private.has_crt_components => {
++            let encoded = private.key.to_pkcs1_der().map_err(|_| CryptoError::Backend)?;
++            Ok(der::private_key_info(KeyAlgorithm::Rsa.oid(), Some(&der::NULL), encoded.as_bytes()))
++        }
++        Key::RsaPrivate(_) => Err(CryptoError::Backend),
+         _ => panic!("The key is not an RSA key"),
+-    };
+-    if !private_key.has_crt_components {
+-        return Err(CryptoError::Backend);
+     }
+-    let integers = [
+-        RsaJwkInteger::Modulus,
+-        RsaJwkInteger::PublicExponent,
+-        RsaJwkInteger::PrivateExponent,
+-        RsaJwkInteger::Prime1,
+-        RsaJwkInteger::Prime2,
+-        RsaJwkInteger::Exponent1,
+-        RsaJwkInteger::Exponent2,
+-        RsaJwkInteger::Coefficient,
+-    ]
+-    .map(|integer| self::integer(&private_key.key, integer));
+-    let integers = integers.into_iter().collect::<Result<Vec<_>, _>>()?;
+-    let integers: Vec<&[u8]> = integers.iter().map(|integer| &**integer).collect();
+-    let encoded = SecretBytes::new(der::rsa_private_key(&integers));
+-    // https://www.rfc-editor.org/rfc/rfc3279#section-2.3.1
+-    // The parameters field MUST have ASN.1 type NULL for this algorithm identifier.
+-    Ok(der::private_key_info(
+-        KeyAlgorithm::Rsa.oid(),
+-        Some(&der::NULL),
+-        &encoded,
+-    ))
+ }
+
+-/// The integer of an RSA key, or none for a CRT value of a private key that has none.
+ pub fn rsa_export_jwk_integer(key: &KeyHandle, component: RsaJwkInteger) -> Result<Option<Vec<u8>>, CryptoError> {
+-    let (key, has_crt_components) = match &key.0 {
+-        Key::RsaPublic(public_key) => {
+-            assert!(
+-                matches!(component, RsaJwkInteger::Modulus | RsaJwkInteger::PublicExponent),
+-                "A public key has only n and e"
+-            );
+-            (&public_key.key, false)
++    let bytes = match &key.0 {
++        Key::RsaPublic(public) => public.component(component),
++        Key::RsaPrivate(private) => {
++            let der = private.key.to_pkcs1_der().map_err(|_| CryptoError::Backend)?;
++            let parts = RsaPrivateKeyRef::from_der(der.as_bytes()).map_err(|_| CryptoError::Backend)?;
++            private.component(&parts, component)
+         }
+-        Key::RsaPrivate(private_key) => (&private_key.key, private_key.has_crt_components),
+         _ => panic!("The key is not an RSA key"),
+     };
+-    let is_crt_component = !matches!(
+-        component,
+-        RsaJwkInteger::Modulus | RsaJwkInteger::PublicExponent | RsaJwkInteger::PrivateExponent
+-    );
+-    if is_crt_component && !has_crt_components {
+-        return Ok(None);
+-    }
+-    Ok(Some(integer(key, component)?.into_vec()))
++    Ok((!bytes.is_empty()).then(|| bytes.into_vec()))
++}
++
++macro_rules! with_hash {
++    ($kind:expr, $hash:ident, $operation:expr) => {
++        match $kind {
++            ShaHashKind::Sha1 => { type $hash = sha1::Sha1; $operation }
++            ShaHashKind::Sha256 => { type $hash = sha2::Sha256; $operation }
++            ShaHashKind::Sha384 => { type $hash = sha2::Sha384; $operation }
++            ShaHashKind::Sha512 => { type $hash = sha2::Sha512; $operation }
++            ShaHashKind::Sha3_256 => { type $hash = sha3::Sha3_256; $operation }
++            ShaHashKind::Sha3_384 => { type $hash = sha3::Sha3_384; $operation }
++            ShaHashKind::Sha3_512 => { type $hash = sha3::Sha3_512; $operation }
++        }
++    };
+ }
+
+ pub fn rsa_oaep_cipher(
+@@ -282,25 +222,18 @@
+     label: &[u8],
+     input: &[u8],
+ ) -> Result<Vec<u8>, CryptoError> {
+-    let mut params = vec![
+-        utf8_parameter(c"pad-mode", c"oaep"),
+-        utf8_parameter(c"digest", hash_kind.name()),
+-        utf8_parameter(c"mgf1-digest", hash_kind.name()),
+-    ];
+-    // NB: OpenSSL copies the label.
+-    if !label.is_empty() {
+-        params.push(octet_string_parameter(c"oaep-label", label));
+-    }
+-    params.push(end_parameter());
+-    if encrypt {
+-        return openssl::encrypt(&public_key(key).key, &params, input);
+-    }
+-
+-    let key = &private_key(key).key;
+-    if input.len() != key.size() {
+-        return Err(CryptoError::Backend);
+-    }
+-    openssl::decrypt(key, &params, input)
++    with_hash!(hash_kind, D, {
++        let padding = Oaep::<D>::new_with_label(label);
++        if encrypt {
++            public_key(key).key.encrypt(&mut PageRng, padding, input)
++        } else {
++            let key = private_key(key).key.as_ref();
++            if input.len() != key.size() {
++                return Err(CryptoError::Backend);
++            }
++            key.decrypt_blinded(&mut PageRng, padding, input)
++        }
++    }).map_err(|_| CryptoError::Backend)
+ }
+
+ /// The padding of an RSA signature.
+@@ -310,29 +243,11 @@
+     Pss { salt_length: u32 },
+ }
+
+-impl RsaSignaturePadding {
+-    // NB: OpenSSL takes the salt length as an int and gives negative values special meanings, such as salt length
+-    //     auto-detection, so a length that does not fit in an int must never reach it. No RSA key is large enough for
+-    //     such a salt.
+-    fn pss_salt_length(self) -> Result<Option<c_int>, ()> {
+-        match self {
+-            Self::Pkcs1 => Ok(None),
+-            Self::Pss { salt_length } => c_int::try_from(salt_length).map(Some).map_err(|_| ()),
+-        }
+-    }
+-}
+-
+-/// The signature parameters of the padding, which point at `salt_length`.
+-fn signature_parameters(hash_kind: ShaHashKind, salt_length: Option<&mut c_int>) -> Vec<Param<'_>> {
+-    match salt_length {
+-        Some(salt_length) => vec![
+-            utf8_parameter(c"pad-mode", c"pss"),
+-            utf8_parameter(c"mgf1-digest", hash_kind.name()),
+-            int_parameter(c"saltlen", salt_length),
+-            end_parameter(),
+-        ],
+-        None => vec![utf8_parameter(c"pad-mode", c"pkcs1"), end_parameter()],
+-    }
++fn checked_salt(key: &PublicKey, digest_size: usize, salt_length: u32) -> Option<usize> {
++    let bits = key.n().bit_width_vartime() as usize;
++    let maximum = bits.checked_sub(1)?.div_ceil(8).checked_sub(digest_size + 2)?;
++    let salt = usize::try_from(salt_length).ok()?;
++    (salt <= maximum).then_some(salt)
+ }
+
+ pub fn rsa_sign(
+@@ -341,9 +256,15 @@
+     padding: RsaSignaturePadding,
+     message: &[u8],
+ ) -> Result<Vec<u8>, CryptoError> {
+-    let mut salt_length = padding.pss_salt_length().map_err(|_| CryptoError::Backend)?;
+-    let params = signature_parameters(hash_kind, salt_length.as_mut());
+-    openssl::digest_sign(&private_key(key).key, Some(hash_kind.name()), &params, message)
++    let key = private_key(key).key.as_ref();
++    let digest = sha_digest(hash_kind, message)?;
++    with_hash!(hash_kind, D, match padding {
++        RsaSignaturePadding::Pkcs1 => key.sign_with_rng(&mut PageRng, Pkcs1v15Sign::new::<D>(), &digest),
++        RsaSignaturePadding::Pss { salt_length } => {
++            let salt = checked_salt(key.as_ref(), digest.len(), salt_length).ok_or(CryptoError::Backend)?;
++            key.sign_with_rng(&mut PageRng, Pss::<D>::new_blinded_with_salt(salt), &digest)
++        }
++    }).map_err(|_| CryptoError::Backend)
+ }
+
+ pub fn rsa_verify(
+@@ -353,33 +274,27 @@
+     message: &[u8],
+     signature: &[u8],
+ ) -> Result<bool, CryptoError> {
+-    let Ok(mut salt_length) = padding.pss_salt_length() else {
+-        return Ok(false);
+-    };
+-    let public_key = public_key(key);
+-    if signature.len() != public_key.key.size() {
+-        return Ok(false);
+-    }
+-    // NB: Keys are checked in full when they are imported, so this only keeps the rule on e, which is cheap.
+-    if !public_exponent_is_valid(&public_key.key) {
++    let key = &public_key(key).key;
++    if signature.len() != key.size() {
+         return Ok(false);
+     }
+-    let params = signature_parameters(hash_kind, salt_length.as_mut());
+-    openssl::digest_verify(&public_key.key, Some(hash_kind.name()), &params, message, signature)
++    let digest = sha_digest(hash_kind, message)?;
++    let result = with_hash!(hash_kind, D, match padding {
++        RsaSignaturePadding::Pkcs1 => key.verify(Pkcs1v15Sign::new::<D>(), &digest, signature),
++        RsaSignaturePadding::Pss { salt_length } => {
++            let Some(salt) = checked_salt(key, digest.len(), salt_length) else { return Ok(false); };
++            key.verify(Pss::<D>::new_with_salt(salt), &digest, signature)
++        }
++    });
++    Ok(result.is_ok())
+ }
+
+ /// Whether the big-endian `exponent` is at least 3, is odd, and is less than 2^modulus_length - 1.
+ pub fn rsa_validate_public_exponent(exponent: &[u8], modulus_length: u32) -> bool {
+-    let Ok(exponent) = BigNum::from_bytes(exponent, false) else {
+-        return false;
+-    };
+-    if !exponent.is_odd() || exponent.num_bits() < 2 {
+-        return false;
+-    }
+-    // NB: exponent < 2^modulus_length - 1 exactly when exponent + 1 has at most modulus_length bits.
+-    exponent
+-        .incremented()
+-        .is_ok_and(|incremented| u32::try_from(incremented.num_bits()).is_ok_and(|bits| bits <= modulus_length))
++    let Ok(exponent) = integer(exponent) else { return false; };
++    let width = exponent.bit_width_vartime();
++    let ones = exponent.trailing_ones_vartime();
++    width >= 2 && width <= modulus_length && ones > 0 && ones < modulus_length
+ }
+
+ /// The big-endian `exponent` with no leading zero bytes.
+@@ -392,24 +307,35 @@
+     let Key::RsaPrivate(private_key) = &key.0 else {
+         return None;
+     };
+-    Some(KeyHandle(Key::RsaPublic(private_key.public_key().ok()?)))
+-}
+-
+-pub(crate) fn from_public_key(key: Pkey) -> KeyHandle {
+-    KeyHandle(Key::RsaPublic(RsaPublicKey { key }))
++    Some(KeyHandle(Key::RsaPublic(private_key.public_key())))
+ }
+
+-pub(crate) fn from_private_key(key: Pkey) -> KeyHandle {
+-    KeyHandle(Key::RsaPrivate(RsaPrivateKey::from_key(key)))
++pub(crate) fn from_public_key(raw: &[u8]) -> Result<KeyHandle, CryptoError> {
++    let parts = RsaPublicKeyRef::from_der(raw).map_err(|_| CryptoError::Invalid("Invalid RSA public key"))?;
++    Ok(KeyHandle(Key::RsaPublic(RsaPublicKey::from_components(
++        parts.modulus.as_bytes(), parts.public_exponent.as_bytes(),
++    )?)))
++}
++
++pub(crate) fn from_private_key(raw: &[u8]) -> Result<KeyHandle, CryptoError> {
++    let parts = RsaPrivateKeyRef::from_der(raw).map_err(|_| CryptoError::Invalid("Invalid RSA private key"))?;
++    if parts.other_prime_infos.is_some() {
++        return Err(CryptoError::Invalid("Unsupported RSA private key"));
++    }
++    let private = RsaPrivateKey::from_components(
++        parts.modulus.as_bytes(), parts.public_exponent.as_bytes(), parts.private_exponent.as_bytes(),
++        Some([parts.prime1.as_bytes(), parts.prime2.as_bytes(), parts.exponent1.as_bytes(),
++            parts.exponent2.as_bytes(), parts.coefficient.as_bytes()]),
++    )?;
++    Ok(KeyHandle(Key::RsaPrivate(private)))
+ }
+
+ impl RsaPublicKey {
+     /// The stored form of the key: n and e.
+     pub(crate) fn stored(&self) -> StoredKey {
+-        let integer = |component| integer(&self.key, component).expect("OpenSSL gives an RSA key's components");
+         StoredKey::new(
+             HandleTag::RsaPublic,
+-            vec![integer(RsaJwkInteger::Modulus), integer(RsaJwkInteger::PublicExponent)],
++            vec![self.component(RsaJwkInteger::Modulus), self.component(RsaJwkInteger::PublicExponent)],
+         )
+     }
+ }
+@@ -417,6 +343,8 @@
+ impl RsaPrivateKey {
+     /// The stored form of the key: n, d, e and then its CRT components, which a key without them stores empty.
+     pub(crate) fn stored(&self) -> StoredKey {
++        let encoded = self.key.to_pkcs1_der().expect("the validated key encodes as PKCS#1");
++        let parts = RsaPrivateKeyRef::from_der(encoded.as_bytes()).expect("the key encoding is PKCS#1");
+         let buffers = [
+             RsaJwkInteger::Modulus,
+             RsaJwkInteger::PrivateExponent,
+@@ -428,7 +356,7 @@
+             RsaJwkInteger::Coefficient,
+         ]
+         .into_iter()
+-        .map(|integer| self.component(integer).expect("OpenSSL gives an RSA key's components"))
++        .map(|integer| self.component(&parts, integer))
+         .collect();
+         StoredKey::new(HandleTag::RsaPrivate, buffers)
+     }
+--- a/Libraries/LibCrypto/Rust/src/key_info.rs
++++ b/Libraries/LibCrypto/Rust/src/key_info.rs
+@@ -128,7 +128,6 @@
+ }
+
+ impl KeyInfo {
+-    // NB: OpenSSL decodes the RSA and EC keys of either structure, so those keys are taken from it.
+     fn new(
+         is_private: bool,
+         algorithm: openssl::AlgorithmIdentifier,
+@@ -140,11 +139,10 @@
+         let algorithm = KeyAlgorithm::from_oid(&algorithm.oid);
+         let material = match algorithm {
+             Some(KeyAlgorithm::Rsa) => {
+-                let key = key.expect("OpenSSL decodes RSA keys");
+                 KeyMaterial::Key(if is_private {
+-                    rsa::from_private_key(key)
++                    rsa::from_private_key(&raw_key)?
+                 } else {
+-                    rsa::from_public_key(key)
++                    rsa::from_public_key(&raw_key)?
+                 })
+             }
+             Some(KeyAlgorithm::Ec) => {
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -9,7 +9,9 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+
+-use core::ffi::{CStr, c_int};
++use core::ffi::c_int;
++#[cfg(test)]
++use core::ffi::CStr;
+ use hmac::{Mac, KeyInit};
+ use sha1::{Digest as _, Sha1};
+ use sha3::{Sha3_256, Sha3_384, Sha3_512};
+@@ -177,6 +179,7 @@
+
+ impl ShaHashKind {
+     /// The name of the digest, as OpenSSL takes it.
++    #[cfg(test)]
+     pub(crate) fn name(&self) -> &'static CStr {
+         match self {
+             Self::Sha1 => c"SHA1",
+--- a/Libraries/LibCrypto/Rust/src/openssl.rs
++++ b/Libraries/LibCrypto/Rust/src/openssl.rs
+@@ -7,7 +7,9 @@
+ //! Safe wrappers around the OpenSSL calls that libcrypto_rust makes. A failed call's reasons are dropped from OpenSSL's
+ //! error queue, and it fails with CryptoError::Backend.
+
+-use core::ffi::{CStr, c_int, c_long, c_uint};
++use core::ffi::{CStr, c_int, c_long};
++#[cfg(test)]
++use core::ffi::c_uint;
+ use core::marker::PhantomData;
+ use core::ptr::{self, NonNull};
+
+@@ -96,7 +98,6 @@
+     BN_clear_free
+ );
+ owned!(EcdsaSignature, ECDSA_SIG, ECDSA_SIG_free);
+-owned!(ParamArray, OSSL_PARAM, OSSL_PARAM_free);
+ owned!(PublicKeyInfoPointer, X509_PUBKEY, X509_PUBKEY_free);
+ owned!(
+     /// A PrivateKeyInfo, whose free clears the private key.
+@@ -165,13 +166,6 @@
+     }
+ }
+
+-// SAFETY: OpenSSL builds the array with the end marker, and the array owns the parameters' values.
+-unsafe impl Params for ParamArray {
+-    fn as_params_ptr(&self) -> *const sys::OSSL_PARAM {
+-        self.as_ptr()
+-    }
+-}
+-
+ pub(crate) fn octet_string_parameter<'a>(name: &'static CStr, bytes: &'a [u8]) -> Param<'a> {
+     // SAFETY: Constructing a parameter only records the pointers and length, which the parameter borrows.
+     Param::new(unsafe {
+@@ -179,6 +173,7 @@
+     })
+ }
+
++#[cfg(test)]
+ pub(crate) fn utf8_parameter(name: &'static CStr, value: &'static CStr) -> Param<'static> {
+     // SAFETY: Constructing a parameter only records the pointers, to static strings, and the value's length.
+     Param::new(unsafe {
+@@ -192,6 +187,7 @@
+     Param::new(unsafe { sys::OSSL_PARAM_construct_uint(name.as_ptr(), value) })
+ }
+
++#[cfg(test)]
+ pub(crate) fn int_parameter<'a>(name: &'static CStr, value: &'a mut c_int) -> Param<'a> {
+     // SAFETY: Constructing a parameter only records the pointers, which the parameter borrows.
+     Param::new(unsafe { sys::OSSL_PARAM_construct_int(name.as_ptr(), value) })
+@@ -202,49 +198,6 @@
+     Param::new(unsafe { sys::OSSL_PARAM_construct_end() })
+ }
+
+-/// Parameters that hold big numbers, which an OSSL_PARAM_BLD builds.
+-// OSSL_PARAM_BLD reads the numbers when building the parameter array.
+-pub(crate) struct ParamBuilder {
+-    builder: NonNull<sys::OSSL_PARAM_BLD>,
+-    numbers: Vec<BigNum>,
+-}
+-
+-impl Drop for ParamBuilder {
+-    fn drop(&mut self) {
+-        // SAFETY: The builder is owned, and is freed only here.
+-        unsafe { sys::OSSL_PARAM_BLD_free(self.builder.as_ptr()) };
+-    }
+-}
+-
+-impl ParamBuilder {
+-    pub(crate) fn new() -> Result<Self, CryptoError> {
+-        // SAFETY: Making a builder takes no arguments.
+-        let builder = NonNull::new(unsafe { sys::OSSL_PARAM_BLD_new() }).map_or_else(failed, Ok)?;
+-        Ok(Self {
+-            builder,
+-            numbers: Vec::new(),
+-        })
+-    }
+-
+-    pub(crate) fn push_number(&mut self, name: &'static CStr, bytes: &[u8], secret: bool) -> Result<(), CryptoError> {
+-        let number = BigNum::from_bytes(bytes, secret)?;
+-        // SAFETY: The builder and number are live, and the number lives as long as the builder.
+-        check(unsafe { sys::OSSL_PARAM_BLD_push_BN(self.builder.as_ptr(), name.as_ptr(), number.as_ptr()) })?;
+-        self.numbers.push(number);
+-        Ok(())
+-    }
+-
+-    pub(crate) fn push_uint(&mut self, name: &'static CStr, value: c_uint) -> Result<(), CryptoError> {
+-        // SAFETY: The builder is live, and the name is static.
+-        check(unsafe { sys::OSSL_PARAM_BLD_push_uint(self.builder.as_ptr(), name.as_ptr(), value) })
+-    }
+-
+-    pub(crate) fn build(&self) -> Result<ParamArray, CryptoError> {
+-        // SAFETY: The builder and the numbers and octet strings it was given are live.
+-        ParamArray::new(unsafe { sys::OSSL_PARAM_BLD_to_param(self.builder.as_ptr()) })
+-    }
+-}
+-
+ impl BigNum {
+     pub(crate) fn from_bytes(bytes: &[u8], secret: bool) -> Result<Self, CryptoError> {
+         // SAFETY: Making a number takes no arguments.
+@@ -256,29 +209,6 @@
+         Ok(number)
+     }
+
+-    pub(crate) fn num_bits(&self) -> usize {
+-        // SAFETY: The number is live.
+-        usize::try_from(unsafe { sys::BN_num_bits(self.as_ptr()) }).unwrap_or_default()
+-    }
+-
+-    pub(crate) fn is_odd(&self) -> bool {
+-        // SAFETY: The number is live.
+-        unsafe { sys::BN_is_odd(self.as_ptr()) == 1 }
+-    }
+-
+-    pub(crate) fn is_less_than(&self, other: &Self) -> bool {
+-        // SAFETY: Both numbers are live.
+-        unsafe { sys::BN_cmp(self.as_ptr(), other.as_ptr()) < 0 }
+-    }
+-
+-    pub(crate) fn incremented(&self) -> Result<Self, CryptoError> {
+-        // SAFETY: Making a number takes no arguments.
+-        let result = Self::new(unsafe { sys::BN_new() })?;
+-        // SAFETY: All three numbers are live; BN_value_one() is static.
+-        check(unsafe { sys::BN_add(result.as_ptr(), self.as_ptr(), sys::BN_value_one()) })?;
+-        Ok(result)
+-    }
+-
+     /// The big-endian bytes of the number, padded with zeros to `length`.
+     pub(crate) fn to_padded(&self, length: usize) -> Result<SecretBytes, CryptoError> {
+         let mut bytes = SecretBytes::new(vec![0; length]);
+@@ -288,11 +218,6 @@
+         }
+         Ok(bytes)
+     }
+-
+-    /// The big-endian bytes of the number, without leading zeros.
+-    pub(crate) fn to_bytes(&self) -> Result<SecretBytes, CryptoError> {
+-        self.to_padded(self.num_bits().div_ceil(8))
+-    }
+ }
+
+ impl Pkey {
+@@ -301,6 +226,7 @@
+         PkeyContext::new(unsafe { sys::EVP_PKEY_CTX_new_from_pkey(ptr::null_mut(), self.as_ptr(), ptr::null()) })
+     }
+
++    #[cfg(test)]
+     /// The key of the algorithm `name` that `params` describe, with the parts that `selection` names.
+     pub(crate) fn from_data(
+         name: &CStr,
+@@ -326,21 +252,6 @@
+         Self::new(key)
+     }
+
+-    /// A new key of the algorithm `name`, with the generation parameters `params`.
+-    pub(crate) fn generate(name: &CStr, params: &(impl Params + ?Sized)) -> Result<Self, CryptoError> {
+-        // SAFETY: The name is live; a non-null result is owned.
+-        let context =
+-            PkeyContext::new(unsafe { sys::EVP_PKEY_CTX_new_from_name(ptr::null_mut(), name.as_ptr(), ptr::null()) })?;
+-        // SAFETY: The context is live.
+-        check(unsafe { sys::EVP_PKEY_keygen_init(context.as_ptr()) })?;
+-        // SAFETY: The context and the parameters are live.
+-        check(unsafe { sys::EVP_PKEY_CTX_set_params(context.as_ptr(), params.as_params_ptr()) })?;
+-        let mut key = ptr::null_mut();
+-        // SAFETY: The context is live; a non-null result is owned.
+-        check(unsafe { sys::EVP_PKEY_generate(context.as_ptr(), &raw mut key) })?;
+-        Self::new(key)
+-    }
+-
+     pub(crate) fn from_raw_public_key(name: &CStr, bytes: &[u8]) -> Result<Self, CryptoError> {
+         // SAFETY: The name and bytes are live for the call; a non-null result is owned.
+         Self::new(unsafe {
+@@ -421,17 +332,6 @@
+         Ok(bytes)
+     }
+
+-    /// The size of the key's signatures and ciphertexts, in bytes.
+-    pub(crate) fn size(&self) -> usize {
+-        // SAFETY: The key is live.
+-        usize::try_from(unsafe { sys::EVP_PKEY_get_size(self.as_ptr()) }).unwrap_or_default()
+-    }
+-
+-    pub(crate) fn bits(&self) -> u32 {
+-        // SAFETY: The key is live.
+-        u32::try_from(unsafe { sys::EVP_PKEY_get_bits(self.as_ptr()) }).unwrap_or_default()
+-    }
+-
+     /// The DER SubjectPublicKeyInfo of the key, as OpenSSL writes it.
+     pub(crate) fn public_key_info(&self) -> Result<Vec<u8>, CryptoError> {
+         let encoded = encoding(self.as_ptr(), sys::i2d_PUBKEY);
+@@ -447,23 +347,6 @@
+     }
+ }
+
+-/// Runs OpenSSL's public, private and pairwise checks of `key`, the last two only when asked for.
+-pub(crate) fn check_key(key: &Pkey, private: bool, pairwise: bool) -> Result<bool, CryptoError> {
+-    let context = key.context()?;
+-    // NB: OpenSSL's pairwise check of RSA factors is unbounded, so it must only run on a key whose modulus passed the
+-    //     public check.
+-    // SAFETY: The context is live for each call.
+-    let valid = unsafe {
+-        sys::EVP_PKEY_public_check(context.as_ptr()) == 1
+-            && (!private || sys::EVP_PKEY_private_check(context.as_ptr()) == 1)
+-            && (!pairwise || sys::EVP_PKEY_pairwise_check(context.as_ptr()) == 1)
+-    };
+-    // NB: A failed check leaves its reasons queued.
+-    // SAFETY: Clearing the error queue takes no arguments.
+-    unsafe { sys::ERR_clear_error() };
+-    Ok(valid)
+-}
+-
+ /// Signs `message` with `key`, hashing it with the digest `digest_name` unless the algorithm takes none. The parameters
+ /// end with the end marker.
+ pub(crate) fn digest_sign(
+@@ -650,68 +533,6 @@
+     }
+ }
+
+-/// Encrypts `input` with `key`, with the parameters `params`, which end with the end marker.
+-pub(crate) fn encrypt(key: &Pkey, params: &[Param<'_>], input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+-    let context = key.context()?;
+-    // SAFETY: The context and parameters are live.
+-    check(unsafe { sys::EVP_PKEY_encrypt_init_ex(context.as_ptr(), params.as_params_ptr()) })?;
+-    let mut size = 0;
+-    // SAFETY: A null output asks for its size.
+-    check(unsafe {
+-        sys::EVP_PKEY_encrypt(
+-            context.as_ptr(),
+-            ptr::null_mut(),
+-            &raw mut size,
+-            input.as_ptr(),
+-            input.len(),
+-        )
+-    })?;
+-    let mut output = vec![0; size];
+-    // SAFETY: The output holds `size` bytes.
+-    check(unsafe {
+-        sys::EVP_PKEY_encrypt(
+-            context.as_ptr(),
+-            output.as_mut_ptr(),
+-            &raw mut size,
+-            input.as_ptr(),
+-            input.len(),
+-        )
+-    })?;
+-    output.truncate(size);
+-    Ok(output)
+-}
+-
+-/// Decrypts `input` with `key`, with the parameters `params`, which end with the end marker.
+-pub(crate) fn decrypt(key: &Pkey, params: &[Param<'_>], input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+-    let context = key.context()?;
+-    // SAFETY: The context and parameters are live.
+-    check(unsafe { sys::EVP_PKEY_decrypt_init_ex(context.as_ptr(), params.as_params_ptr()) })?;
+-    let mut size = 0;
+-    // SAFETY: A null output asks for its size.
+-    check(unsafe {
+-        sys::EVP_PKEY_decrypt(
+-            context.as_ptr(),
+-            ptr::null_mut(),
+-            &raw mut size,
+-            input.as_ptr(),
+-            input.len(),
+-        )
+-    })?;
+-    let mut output = vec![0; size];
+-    // SAFETY: The output holds `size` bytes.
+-    check(unsafe {
+-        sys::EVP_PKEY_decrypt(
+-            context.as_ptr(),
+-            output.as_mut_ptr(),
+-            &raw mut size,
+-            input.as_ptr(),
+-            input.len(),
+-        )
+-    })?;
+-    output.truncate(size);
+-    Ok(output)
+-}
+-
+ /// The secret that `key` and the public key `peer` agree on. OpenSSL checks the peer when `validate_peer` is set.
+ pub(crate) fn derive(key: &Pkey, peer: &Pkey, validate_peer: bool) -> Result<SecretBytes, CryptoError> {
+     let context = key.context()?;
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -44,7 +44,6 @@
+     EVP_PKEY,
+     EVP_PKEY_CTX,
+     OSSL_LIB_CTX,
+-    OSSL_PARAM_BLD,
+     PKCS8_PRIV_KEY_INFO,
+     X509_ALGOR,
+     X509_PUBKEY,
+@@ -66,7 +65,7 @@
+     }
+ }
+
+-pub(crate) const EVP_PKEY_PUBLIC_KEY: c_int = 0x86;
++#[cfg(test)]
+ pub(crate) const EVP_PKEY_KEYPAIR: c_int = 0x87;
+
+ #[cfg(test)]
+@@ -86,32 +85,19 @@
+
+     pub(crate) fn OSSL_PARAM_construct_octet_string(key: *const c_char, buffer: *mut c_void, size: usize)
+     -> OSSL_PARAM;
++    #[cfg(test)]
+     pub(crate) fn OSSL_PARAM_construct_utf8_string(key: *const c_char, buffer: *mut c_char, size: usize) -> OSSL_PARAM;
+     #[cfg(test)]
+     pub(crate) fn OSSL_PARAM_construct_uint(key: *const c_char, buffer: *mut c_uint) -> OSSL_PARAM;
++    #[cfg(test)]
+     pub(crate) fn OSSL_PARAM_construct_int(key: *const c_char, buffer: *mut c_int) -> OSSL_PARAM;
+     pub(crate) fn OSSL_PARAM_construct_end() -> OSSL_PARAM;
+-    pub(crate) fn OSSL_PARAM_BLD_new() -> *mut OSSL_PARAM_BLD;
+-    pub(crate) fn OSSL_PARAM_BLD_free(builder: *mut OSSL_PARAM_BLD);
+-    pub(crate) fn OSSL_PARAM_BLD_push_BN(
+-        builder: *mut OSSL_PARAM_BLD,
+-        key: *const c_char,
+-        value: *const BIGNUM,
+-    ) -> c_int;
+-    pub(crate) fn OSSL_PARAM_BLD_push_uint(builder: *mut OSSL_PARAM_BLD, key: *const c_char, value: c_uint) -> c_int;
+-    pub(crate) fn OSSL_PARAM_BLD_to_param(builder: *mut OSSL_PARAM_BLD) -> *mut OSSL_PARAM;
+-    pub(crate) fn OSSL_PARAM_free(params: *mut OSSL_PARAM);
+
+     pub(crate) fn BN_new() -> *mut BIGNUM;
+     pub(crate) fn BN_secure_new() -> *mut BIGNUM;
+     pub(crate) fn BN_clear_free(number: *mut BIGNUM);
+     pub(crate) fn BN_bin2bn(bytes: *const u8, length: c_int, number: *mut BIGNUM) -> *mut BIGNUM;
+     pub(crate) fn BN_bn2binpad(number: *const BIGNUM, bytes: *mut u8, length: c_int) -> c_int;
+-    pub(crate) fn BN_num_bits(number: *const BIGNUM) -> c_int;
+-    pub(crate) fn BN_is_odd(number: *const BIGNUM) -> c_int;
+-    pub(crate) fn BN_cmp(left: *const BIGNUM, right: *const BIGNUM) -> c_int;
+-    pub(crate) fn BN_add(result: *mut BIGNUM, left: *const BIGNUM, right: *const BIGNUM) -> c_int;
+-    pub(crate) fn BN_value_one() -> *const BIGNUM;
+
+     pub(crate) fn ECDSA_SIG_new() -> *mut ECDSA_SIG;
+     pub(crate) fn ECDSA_SIG_free(signature: *mut ECDSA_SIG);
+@@ -290,6 +276,7 @@
+
+     pub(crate) fn EVP_PKEY_free(key: *mut EVP_PKEY);
+     pub(crate) fn EVP_PKEY_up_ref(key: *mut EVP_PKEY) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_CTX_new_from_name(
+         library_context: *mut OSSL_LIB_CTX,
+         name: *const c_char,
+@@ -301,16 +288,15 @@
+         properties: *const c_char,
+     ) -> *mut EVP_PKEY_CTX;
+     pub(crate) fn EVP_PKEY_CTX_free(context: *mut EVP_PKEY_CTX);
+-    pub(crate) fn EVP_PKEY_CTX_set_params(context: *mut EVP_PKEY_CTX, params: *const OSSL_PARAM) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_fromdata_init(context: *mut EVP_PKEY_CTX) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_PKEY_fromdata(
+         context: *mut EVP_PKEY_CTX,
+         key: *mut *mut EVP_PKEY,
+         selection: c_int,
+         params: *mut OSSL_PARAM,
+     ) -> c_int;
+-    pub(crate) fn EVP_PKEY_keygen_init(context: *mut EVP_PKEY_CTX) -> c_int;
+-    pub(crate) fn EVP_PKEY_generate(context: *mut EVP_PKEY_CTX, key: *mut *mut EVP_PKEY) -> c_int;
+     pub(crate) fn EVP_PKEY_get_bn_param(key: *const EVP_PKEY, name: *const c_char, number: *mut *mut BIGNUM) -> c_int;
+     #[cfg(test)]
+     pub(crate) fn EVP_PKEY_get_octet_string_param(
+@@ -336,7 +322,6 @@
+         bytes: *const u8,
+         length: usize,
+     ) -> *mut EVP_PKEY;
+-    pub(crate) fn EVP_PKEY_get_size(key: *const EVP_PKEY) -> c_int;
+     pub(crate) fn EVP_PKEY_is_a(key: *const EVP_PKEY, name: *const c_char) -> c_int;
+     pub(crate) fn EVP_PKEY_get_group_name(
+         key: *const EVP_PKEY,
+@@ -344,10 +329,6 @@
+         size: usize,
+         length: *mut usize,
+     ) -> c_int;
+-    pub(crate) fn EVP_PKEY_get_bits(key: *const EVP_PKEY) -> c_int;
+-    pub(crate) fn EVP_PKEY_public_check(context: *mut EVP_PKEY_CTX) -> c_int;
+-    pub(crate) fn EVP_PKEY_private_check(context: *mut EVP_PKEY_CTX) -> c_int;
+-    pub(crate) fn EVP_PKEY_pairwise_check(context: *mut EVP_PKEY_CTX) -> c_int;
+     #[cfg(test)]
+     pub(crate) fn EVP_PKEY_sign(
+         context: *mut EVP_PKEY_CTX,
+@@ -364,22 +345,6 @@
+         data: *const u8,
+         data_length: usize,
+     ) -> c_int;
+-    pub(crate) fn EVP_PKEY_encrypt_init_ex(context: *mut EVP_PKEY_CTX, params: *const OSSL_PARAM) -> c_int;
+-    pub(crate) fn EVP_PKEY_encrypt(
+-        context: *mut EVP_PKEY_CTX,
+-        output: *mut u8,
+-        output_length: *mut usize,
+-        input: *const u8,
+-        input_length: usize,
+-    ) -> c_int;
+-    pub(crate) fn EVP_PKEY_decrypt_init_ex(context: *mut EVP_PKEY_CTX, params: *const OSSL_PARAM) -> c_int;
+-    pub(crate) fn EVP_PKEY_decrypt(
+-        context: *mut EVP_PKEY_CTX,
+-        output: *mut u8,
+-        output_length: *mut usize,
+-        input: *const u8,
+-        input_length: usize,
+-    ) -> c_int;
+     pub(crate) fn EVP_PKEY_derive_init(context: *mut EVP_PKEY_CTX) -> c_int;
+     pub(crate) fn EVP_PKEY_derive_set_peer_ex(
+         context: *mut EVP_PKEY_CTX,
+--- a/Libraries/LibCrypto/Rust/src/der.rs
++++ b/Libraries/LibCrypto/Rust/src/der.rs
+@@ -53,41 +53,6 @@
+     )
+ }
+
+-/// https://www.rfc-editor.org/rfc/rfc8017#appendix-A.1.2
+-pub(crate) fn rsa_private_key(integers: &[&[u8]]) -> Vec<u8> {
+-    // RSAPrivateKey ::= SEQUENCE {
+-    //     version           Version,
+-    //     modulus           INTEGER,  -- n
+-    //     publicExponent    INTEGER,  -- e
+-    //     privateExponent   INTEGER,  -- d
+-    //     prime1            INTEGER,  -- p
+-    //     prime2            INTEGER,  -- q
+-    //     exponent1         INTEGER,  -- d mod (p-1)
+-    //     exponent2         INTEGER,  -- d mod (q-1)
+-    //     coefficient       INTEGER,  -- (inverse of q) mod p
+-    //     otherPrimeInfos   OtherPrimeInfos OPTIONAL
+-    // }
+-    // NB: The integers are unsigned and have no leading zeros, so a zero byte keeps one whose top bit is set positive.
+-    let version = [INTEGER, 1, 0];
+-    let prefixes: Vec<Vec<u8>> = integers
+-        .iter()
+-        .map(|integer| {
+-            let needs_zero = integer.first().is_none_or(|&byte| byte & 0x80 != 0);
+-            let mut prefix = header(INTEGER, integer.len() + usize::from(needs_zero));
+-            if needs_zero {
+-                prefix.push(0);
+-            }
+-            prefix
+-        })
+-        .collect();
+-    let mut contents: Vec<&[u8]> = vec![&version];
+-    for (prefix, integer) in prefixes.iter().zip(integers) {
+-        contents.push(prefix);
+-        contents.push(integer);
+-    }
+-    element(SEQUENCE, &contents)
+-}
+-
+ /// https://www.rfc-editor.org/rfc/rfc5280#section-4.1
+ pub(crate) fn subject_public_key_info(algorithm: &[u8], parameters: Option<&[u8]>, public_key: &[u8]) -> Vec<u8> {
+     let bit_string = element(BIT_STRING, &[&[0], public_key]);
