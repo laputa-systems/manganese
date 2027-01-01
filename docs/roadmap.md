@@ -113,8 +113,10 @@ This is the single plan for this repository: all current and future work, and th
   matches all 906 donor tags and 950 installed forms on both revisions.
   [Script direction](../oracle/harness/engine-closure/README.md#libunicode-script-direction)
   matches both controls for all 456,976 four-letter codes and 852
-  long-name checks. Locale parsing, word and line segmentation and
-  dependency review remain open.
+  long-name checks. The [option aliases](../oracle/harness/engine-closure/README.md#libunicode-keyword-aliases)
+  match 30,030 records on both revisions using the node-build table.
+  Locale parsing, word and line segmentation and dependency review
+  remain open.
 
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback

@@ -72,7 +72,49 @@
 
  namespace Unicode {
 
-@@ -630,21 +632,12 @@
+@@ -570,26 +572,23 @@
+     return LocaleData::canonicalize(locale.ascii_bytes());
+ }
+
++extern "C" size_t manganese_keyword_alias(u8 const*, u8 const*, size_t, u8 const**);
++
+ Utf16String canonicalize_unicode_extension_values(StringView key, Utf16View value)
+ {
+-    VERIFY(value.is_ascii());
+-    auto lowercase_value = value.to_ascii_lowercase();
+-
+-    UErrorCode status = U_ZERO_ERROR;
+-
+-    icu::LocaleBuilder builder;
+-    builder.setUnicodeLocaleKeyword(icu_string_piece(key), icu_string_piece(lowercase_value.ascii_view()));
+-
+-    auto locale = builder.build(status);
+-    verify_icu_success(status);
+-
+-    auto result = locale.getUnicodeKeywordValue<StringBuilder>(icu_string_piece(key), status);
+-    verify_icu_success(status);
+-
+-    if (result.string_view() == "true"sv)
+-        return {};
+-
+-    return Utf16String::from_ascii_without_validation(result.string_view().bytes());
++    VERIFY(is_key(key) && is_type_identifier(value));
++    auto lowercase = value.to_ascii_lowercase();
++    auto bytes = lowercase.ascii_view().bytes();
++
++    u8 const* alias = nullptr;
++    auto length = manganese_keyword_alias(key.bytes().data(), bytes.data(), bytes.size(), &alias);
++    if (length)
++        bytes = { alias, length };
++    if (StringView(bytes) == "true"sv)
++        return {};
++    if (!length)
++        return lowercase;
++    return Utf16String::from_ascii_without_validation(bytes);
+ }
+
+ static Atomic<String const*> s_default_locale { nullptr };
+@@ -630,21 +629,12 @@
  static HashTable<String> const& available_locales()
  {
      static NeverDestroyed<HashTable<String>> available_locales { []() {
@@ -99,7 +141,7 @@
 
          define_locales_without_scripts(available_locales);
          return available_locales;
-@@ -673,91 +666,87 @@
+@@ -673,91 +663,87 @@
      s_default_locale.store(nullptr);
  }
 

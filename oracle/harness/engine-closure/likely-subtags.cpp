@@ -67,6 +67,28 @@ static bool check_inventory(icu::Locale const* locales, int32_t count, std::set<
     return !available("ars") && !available("no-NO") && !available("az-Arab") && !available("qaa-ZZ");
 }
 
+static int record_keyword_aliases(char const* file)
+{
+    std::ifstream input(file);
+    std::string key;
+    std::string value;
+    size_t count = 0;
+    while (input >> key >> value) {
+        if (key.size() != 2 || value.empty())
+            return 2;
+        auto tag = StringView { key.data(), key.size() };
+        auto canonical = Unicode::canonicalize_unicode_extension_values(tag, Utf16View::from_ascii({ value.data(), value.size() }));
+        std::u16string wide(value.begin(), value.end());
+        for (auto& ch : wide)
+            ch = to_ascii_uppercase(ch);
+        if (Unicode::canonicalize_unicode_extension_values(tag, Utf16View { wide.data(), wide.size() }) != canonical)
+            return 2;
+        std::printf("%s\t%s\t%s\n", key.c_str(), value.c_str(), text(canonical).c_str());
+        ++count;
+    }
+    return count == 30030 && input.eof() && !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
+}
+
 static int record_script_directions()
 {
     size_t recognized = 0;
@@ -115,6 +137,8 @@ int main(int argc, char** argv)
     u_getVersion(version);
     if (version[0] != 78 || version[1] != 3)
         return 2;
+    if (argc == 3 && !std::strcmp(argv[1], "--keyword-aliases"))
+        return record_keyword_aliases(argv[2]);
     if (argc == 2 && !std::strcmp(argv[1], "--script-directions"))
         return record_script_directions();
     if (argc != 3 && !negative)

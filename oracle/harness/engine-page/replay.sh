@@ -411,6 +411,9 @@ if [ "$variant" = static ]; then
     sh "$patches/numbering.sh" "$node_build" >"$root/Libraries/LibJS/Rust/src/unicode/numbering_data.rs"
     printf '%s  %s\n' 99cdec32f108a46169fb9d8bc7db14d4c97cb7f65dcb7356e058ba892ae8c6dc \
         "$root/Libraries/LibJS/Rust/src/unicode/numbering_data.rs" | sha256sum -c -
+    cp "$node_build/build/$triple/icu4x/locale_aliases.rs" "$root/Libraries/LibJS/Rust/src/unicode/keyword_aliases.rs"
+    printf '%s  %s\n' 790a1ab64e966c4f7ca3c968d227f0d14371a31524b54eebf6f500b81eeb1431 \
+        "$root/Libraries/LibJS/Rust/src/unicode/keyword_aliases.rs" | sha256sum -c -
     cp "$patches/locale-subtags.rs" "$root/Libraries/LibJS/Rust/src/unicode/locale_subtags.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/locale-subtags.patch"
     sha256sum "$patches/locale-subtags.patch" "$patches/locale-subtags.rs"

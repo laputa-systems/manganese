@@ -3,6 +3,7 @@ use icu_locale::subtags::{Language, Region, Script, language, region, script};
 use std::ffi::{CStr, c_char};
 
 include!("locale_aliases.rs");
+include!("keyword_aliases.rs");
 include!("numbering_data.rs");
 
 fn expand(expander: &LocaleExpander, mut id: LanguageIdentifier, minimize: bool) -> LanguageIdentifier {
@@ -128,6 +129,31 @@ pub(crate) unsafe extern "C" fn manganese_likely_subtags(
     let Some(fields) = fields else { return false };
     *result = fields;
     true
+}
+
+/// Returns the byte length of a static alias, or zero without writing a pointer.
+/// # Safety
+/// The key must be readable for two bytes and the nonempty value for
+/// `length` bytes. Neither may change or overlap `result` during this call.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn manganese_keyword_alias(
+    key: *const u8,
+    value: *const u8,
+    length: usize,
+    result: &mut *const u8,
+) -> usize {
+    // SAFETY: The caller checked the two-byte key and holds its storage.
+    let key = unsafe { std::slice::from_raw_parts(key, 2) };
+    // SAFETY: The caller holds the lowercase type for the stated length.
+    let value = unsafe { std::slice::from_raw_parts(value, length) };
+    let Ok(index) = KEYWORD_ALIASES.binary_search_by(|&((extension, name, alias), _)| {
+        (extension, name.as_bytes(), alias.as_bytes()).cmp(&("u", key, value))
+    }) else {
+        return 0;
+    };
+    let alias = KEYWORD_ALIASES[index].1.as_bytes();
+    *result = alias.as_ptr();
+    alias.len()
 }
 
 type AvailableLocale = extern "C" fn(*const c_char, usize) -> bool;

@@ -55,6 +55,8 @@ sh "$p/locale-aliases.sh" "$NODE_BUILD" >"$d/locale_aliases.rs"
 printf '%s  %s\n' 32d58604cf9badddaa5886919e962642451acad3875cffebebf0fa8232d2ca21 "$d/locale_aliases.rs" | sha256sum -c -
 sh "$p/numbering.sh" "$NODE_BUILD" >"$d/numbering_data.rs"
 printf '%s  %s\n' 99cdec32f108a46169fb9d8bc7db14d4c97cb7f65dcb7356e058ba892ae8c6dc "$d/numbering_data.rs" | sha256sum -c -
+cp "$NODE_BUILD/build/x86_64-unknown-linux-musl/icu4x/locale_aliases.rs" "$d/keyword_aliases.rs"
+printf '%s  %s\n' 790a1ab64e966c4f7ca3c968d227f0d14371a31524b54eebf6f500b81eeb1431 "$d/keyword_aliases.rs" | sha256sum -c -
 cp "$p/locale-subtags.rs" "$d/lib.rs"
 cat >"$d/Cargo.toml" <<'TOML'
 [workspace]
@@ -108,6 +110,19 @@ link() {
 }
 link control "$d/test.o" "$d/control.o"
 link replacement "$d/test.o" "$d/replacement.o" "$d/target/release/libsubtags_test.a"
+unzip -p "$d/data.zip" 'cldr-bcp47/bcp47/*.json' >"$d/bcp47"
+jaq -esr -f "$root/engine-closure/keyword-aliases.jaq" "$d/bcp47" >"$d/key-values.tsv"
+printf '%s  %s\n' 130ef4ef81a17d091a47df016202d7009ab50bf256447efc27266a1799514a5c "$d/key-values.tsv" | sha256sum -c -
+for call in LocaleBuilder::setUnicodeLocaleKeyword Locale::getUnicodeKeywordValue; do
+    rg "$call" "$d/control.undefined"
+    if rg "$call" "$d/replacement.undefined"; then exit 1; fi
+done
+rg ' U manganese_keyword_alias$' "$d/replacement.undefined"
+for name in control replacement; do
+    "$d/$name" --keyword-aliases "$d/key-values.tsv" >"$d/$name.aliases"
+done
+printf '%s  %s\n' dc72ccf85d74830474e1a855b3d683600244dcbe8be136060e8fca3bb97bb07b "$d/control.aliases" | sha256sum -c -
+cmp "$d/control.aliases" "$d/replacement.aliases"
 for name in control replacement; do
     "$d/$name" --script-directions >"$d/$name.directions"
     "$d/$name" "$d/corpus" "$d/$name.tsv"

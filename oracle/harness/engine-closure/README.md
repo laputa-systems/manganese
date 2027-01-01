@@ -1210,6 +1210,33 @@ The direction records from each Ladybird control hash to
 The replacement `Locale.cpp` no longer calls the three `uscript_`
 functions.
 
+### LibUnicode keyword aliases
+
+The [locale adapter](../engine-page/locale-subtags.rs) uses the
+generated `locale_aliases.rs` from node-build directly. The browser
+copies it as `keyword_aliases.rs` to keep the keyword table separate
+from the subtag aliases. Both target archives provide the same table.
+Use its 60 `u` aliases. The five `t` entries apply to transformed
+extensions. Preserve Ladybird's ASCII lowercase conversion and empty
+result for `true`. For example, `kn=yes` maps to the empty value,
+but `ca=yes` stays `yes`. Applying the full node-build locale
+canonicalizer here would drop `yes` for every key.
+
+Run the [subtag comparison](#libunicode-likely-subtags) against both
+donors. The [corpus](keyword-aliases.jaq) crosses the 29 CLDR Unicode
+keys and an unknown key with 1,001 values. Compare lowercase in
+compact storage with uppercase in wide storage. Each control and
+replacement gives the same 30,030 records, SHA-256
+`dc72ccf85d74830474e1a855b3d683600244dcbe8be136060e8fca3bb97bb07b`.
+Changing the compiled `islamicc` alias to `islamic-tbla` changes only
+that calendar record. An empty option violates the caller's contract
+and trips verification in both builds. The adapter uses Ladybird's
+key and type parsers before borrowing either input.
+
+Check that `Locale.cpp` drops `setUnicodeLocaleKeyword` and
+`getUnicodeKeywordValue`. Full locale canonicalization and the builder
+used to reassemble likely subtags still use ICU4C.
+
 ### LibUnicode global keyword lists
 
 The [keyword overlay](../engine-page/keyword-values.patch) replaces
