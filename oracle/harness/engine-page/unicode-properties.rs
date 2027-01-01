@@ -53,3 +53,59 @@ pub(crate) extern "C" fn manganese_unicode_binary_property(code_point: u32, prop
         _ => false,
     }
 }
+
+enum LayoutProperty {
+    BidiClass,
+    LineBreak,
+    GraphemeClusterBreak,
+    VerticalOrientation,
+    JoiningType,
+    EastAsianWidth,
+}
+
+// CharacterTypes.cpp passes the index into this table. ICU4C returns zero
+// for out-of-range code points in integer-property queries.
+// SAFETY: This uniquely named symbol is paired with the C++ declaration.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn manganese_unicode_layout_property(code_point: u32, selector: u8) -> u8 {
+    use icu_properties::props::{
+        BidiClass, EastAsianWidth, GraphemeClusterBreak, JoiningType, LineBreak, VerticalOrientation,
+    };
+    const PROPERTIES: [LayoutProperty; 6] = [
+        LayoutProperty::BidiClass,
+        LayoutProperty::LineBreak,
+        LayoutProperty::GraphemeClusterBreak,
+        LayoutProperty::VerticalOrientation,
+        LayoutProperty::JoiningType,
+        LayoutProperty::EastAsianWidth,
+    ];
+    if code_point > 0x10ffff {
+        return 0;
+    }
+    let Some(property) = PROPERTIES.get(usize::from(selector)) else {
+        return 0;
+    };
+    match property {
+        LayoutProperty::BidiClass => CodePointMapData::<BidiClass>::new().get32(code_point).to_icu4c_value(),
+        LayoutProperty::LineBreak => CodePointMapData::<LineBreak>::new().get32(code_point).to_icu4c_value(),
+        LayoutProperty::GraphemeClusterBreak => CodePointMapData::<GraphemeClusterBreak>::new().get32(code_point).to_icu4c_value(),
+        LayoutProperty::VerticalOrientation => CodePointMapData::<VerticalOrientation>::new().get32(code_point).to_icu4c_value(),
+        LayoutProperty::JoiningType => CodePointMapData::<JoiningType>::new().get32(code_point).to_icu4c_value(),
+        LayoutProperty::EastAsianWidth => CodePointMapData::<EastAsianWidth>::new().get32(code_point).to_icu4c_value(),
+    }
+}
+
+// ICU's paired bracket for a closing bracket is its mirroring glyph. The
+// comparison checks this relation for every code point, including non-scalars.
+// SAFETY: This uniquely named symbol is paired with the C++ declaration.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn manganese_unicode_paired_bracket_key(code_point: u32) -> i32 {
+    use icu_properties::props::{BidiMirroringGlyph, BidiPairedBracketType};
+    let glyph = CodePointMapData::<BidiMirroringGlyph>::new().get32(code_point);
+    match glyph.paired_bracket_type {
+        BidiPairedBracketType::Open => code_point as i32,
+        BidiPairedBracketType::Close => -(glyph.mirroring_glyph.map(u32::from).unwrap_or(code_point) as i32),
+        BidiPairedBracketType::None => 0,
+        _ => 0,
+    }
+}

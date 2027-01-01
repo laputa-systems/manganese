@@ -1,4 +1,5 @@
 #include <AK/StringUtils.h>
+#include <AK/Utf16View.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <unicode/uchar.h>
 #include <unicode/uniset.h>
@@ -8,11 +9,16 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 extern "C" u8 unicode_layout_general_category(u32);
 extern "C" u8 unicode_layout_line_break_class(u32);
 extern "C" u8 unicode_layout_autospace_class(u32);
 extern "C" u8 unicode_layout_cjk_script_class(u32);
+extern "C" u8 unicode_layout_joining_type(u32);
+extern "C" u8 unicode_layout_vertical_orientation(u32);
+extern "C" i32 unicode_layout_paired_bracket_key(u32);
+extern "C" size_t unicode_layout_find_forced_line_break(u16 const*, size_t, bool);
 
 static constexpr std::array<uint32_t, 8> groups {
     U_GC_LC_MASK, U_GC_L_MASK, U_GC_M_MASK, U_GC_N_MASK,
@@ -31,8 +37,8 @@ static bool negative = false;
 
 static void check(u32 cp, char const* kind, unsigned id, unsigned actual, unsigned expected)
 {
-    if (negative && cp == 0 && id == USCRIPT_COMMON && std::strcmp(kind, "script-extension") == 0)
-        expected ^= 1;
+    if (negative && cp == 0 && std::strcmp(kind, "grapheme") == 0)
+        actual ^= 1;
     ++checks;
     if (actual != expected) {
         ++failures;
@@ -55,6 +61,13 @@ int main(int argc, char** argv)
     FILE* out = std::fopen(argv[1], "wbx");
     if (!out)
         return 2;
+    std::filesystem::path layout_path(argv[1]);
+    layout_path += ".layout";
+    FILE* layout = std::fopen(layout_path.c_str(), "wbx");
+    if (!layout) {
+        std::fclose(out);
+        return 2;
+    }
     std::array<icu::UnicodeSet, U_CHAR_CATEGORY_COUNT + 8> categories;
     std::array<icu::UnicodeSet, properties.size()> binary;
     for (size_t i = 0; i < categories.size(); ++i) {
@@ -145,6 +158,53 @@ int main(int argc, char** argv)
         check(cp, "cjk", 0, static_cast<u8>(actual_cjk), static_cast<u8>(expected_cjk));
         check(cp, "cjk-layout", 0, unicode_layout_cjk_script_class(cp), static_cast<u8>(expected_cjk));
         ++cjk_counts[static_cast<u8>(actual_cjk)];
+        // Record every changed C++ result separately from the established record.
+        // The proof compares these bytes with a separately linked donor object.
+        auto bidi = static_cast<u8>(Unicode::bidirectional_class(cp));
+        auto line = static_cast<u8>(Unicode::line_break_class(cp));
+        auto grapheme = Unicode::code_point_extends_grapheme_cluster(cp);
+        auto joining = static_cast<u8>(Unicode::joining_type(cp));
+        auto vertical = static_cast<u8>(Unicode::vertical_orientation(cp));
+        auto bracket = Unicode::paired_bracket_key(cp);
+        auto gcb = u_getIntPropertyValue(icp, UCHAR_GRAPHEME_CLUSTER_BREAK);
+        check(cp, "grapheme", 0, grapheme, gcb == U_GCB_EXTEND || gcb == U_GCB_ZWJ || gcb == U_GCB_SPACING_MARK);
+        check(cp, "line-wrapper", 0, unicode_layout_line_break_class(cp), line);
+        check(cp, "joining-wrapper", 0, unicode_layout_joining_type(cp), joining);
+        check(cp, "vertical-wrapper", 0, unicode_layout_vertical_orientation(cp), vertical);
+        auto bracket_type = u_getIntPropertyValue(icp, UCHAR_BIDI_PAIRED_BRACKET_TYPE);
+        auto expected_bracket = bracket_type == U_BPT_OPEN ? static_cast<i32>(cp)
+            : bracket_type == U_BPT_CLOSE ? -u_getBidiPairedBracket(icp) : 0;
+        check(cp, "bracket", 0, static_cast<u32>(bracket), static_cast<u32>(expected_bracket));
+        check(cp, "bracket-wrapper", 0, static_cast<u32>(unicode_layout_paired_bracket_key(cp)), static_cast<u32>(expected_bracket));
+        auto bits = static_cast<u32>(bracket);
+        std::array<u8, 9> layout_record { bidi, line, static_cast<u8>(grapheme), joining, vertical,
+            static_cast<u8>(bits), static_cast<u8>(bits >> 8), static_cast<u8>(bits >> 16), static_cast<u8>(bits >> 24) };
+        if (std::fwrite(layout_record.data(), 1, layout_record.size(), layout) != layout_record.size()) ++failures;
+        if (cp <= 0x10ffff) {
+            std::array<u16, 5> text { 'A', 0, 0, 0, 0 };
+            size_t count = 1;
+            if (cp > 0xffff) {
+                text[count++] = 0xd800 + ((cp - 0x10000) >> 10);
+                text[count++] = 0xdc00 + ((cp - 0x10000) & 0x3ff);
+            } else {
+                text[count++] = cp;
+            }
+            auto lf = count;
+            text[count++] = '\n';
+            auto lb = u_getIntPropertyValue(icp, UCHAR_LINE_BREAK);
+            for (bool preserve : { false, true }) {
+                auto expected = lb == U_LB_MANDATORY_BREAK || lb == U_LB_NEXT_LINE || (preserve && cp == '\n')
+                    ? 1 : preserve ? lf : count;
+                auto actual = unicode_layout_find_forced_line_break(text.data(), count, preserve);
+                check(cp, "forced-line", preserve, actual, expected);
+                check(cp, "forced-line-cpp", preserve, Unicode::find_forced_line_break({ reinterpret_cast<char16_t const*>(text.data()), count }, preserve), expected);
+                if (cp <= 0xff) {
+                    std::array<u8, 3> latin1 { 'A', static_cast<u8>(cp), '\n' };
+                    auto view = Utf16View::from_latin1({ latin1.data(), latin1.size() }, false);
+                    check(cp, "forced-line-latin1", preserve, Unicode::find_forced_line_break(view, preserve), expected);
+                }
+            }
+        }
         auto category = static_cast<u8>(u_charType(icp));
         std::array<unsigned char, 16> record {};
         auto put = [&](size_t bit, bool value) { if (value) record[bit / 8] |= 1u << (bit % 8); };
@@ -198,7 +258,8 @@ int main(int argc, char** argv)
     };
     for (u32 cp = 0; cp <= 0x10ffff; ++cp) run(cp);
     for (u32 cp : { 0x110000u, 0x1fffffu, 0x7fffffffu, 0x80000000u, 0xffffffffu }) run(cp);
-    if (std::fclose(out)) return 2;
+    if (std::fclose(out)) ++failures;
+    if (std::fclose(layout)) ++failures;
     std::printf("script=%zu/%zu extensions=%zu/%zu cjk=%zu/%zu/%zu\n", script_yes, script_no, extension_yes, extension_no, cjk_counts[0], cjk_counts[1], cjk_counts[2]);
     std::printf("checks=%zu failures=%zu negative=%d\n", checks, failures, negative);
     return failures ? 1 : 0;
