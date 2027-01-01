@@ -104,9 +104,13 @@ This is the single plan for this repository: all current and future work, and th
   passed at `abe245e2` (MNG-130), including the same 951 C++ units,
   8,550 members of 14 donor Rust archives, the Vanadium probe and
   the ARM64 node-build producer. It rejects amd64 and mixed inputs.
-  MNG-131 measures page geometry and the target ABI. MNG-132 still
-  requires a full browser link. Browser execution and 16 KiB
-  qualification remain open.
+  The [page geometry check](../oracle/harness/engine-page/README.md#arm64-page-geometry)
+  passed at `4ef14897` (MNG-131). The old Crabc reported 4 KiB
+  on Aurora's 16 KiB kernel. For this probe only, Crabc
+  `9e3b3d6c` reported the actual page size. One binary passed the
+  reservation, discard, allocation and atomic checks on both Sentry
+  guests. The full ARM64 browser link (MNG-132) and browser execution
+  on both kernels remain open.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance
