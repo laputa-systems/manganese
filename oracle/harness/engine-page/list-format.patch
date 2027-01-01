@@ -1,0 +1,218 @@
+--- a/Libraries/LibUnicode/ListFormat.cpp
++++ b/Libraries/LibUnicode/ListFormat.cpp
+@@ -4,129 +4,126 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+
++#include <AK/Checked.h>
+ #include <AK/NonnullOwnPtr.h>
++#include <AK/StringBuilder.h>
++#include <AK/Utf16StringBuilder.h>
+ #include <LibUnicode/ICU.h>
+ #include <LibUnicode/ListFormat.h>
+-
+-#include <unicode/listformatter.h>
++#include "node-icu4x.h"
+
+ namespace Unicode {
+
+-static constexpr UListFormatterType icu_list_format_type(ListFormatType type)
+-{
+-    switch (type) {
+-    case ListFormatType::Conjunction:
+-        return ULISTFMT_TYPE_AND;
+-    case ListFormatType::Disjunction:
+-        return ULISTFMT_TYPE_OR;
+-    case ListFormatType::Unit:
+-        return ULISTFMT_TYPE_UNITS;
+-    }
+-    VERIFY_NOT_REACHED();
+-}
+-
+-static constexpr UListFormatterWidth icu_list_format_width(Style style)
+-{
+-    switch (style) {
+-    case Style::Long:
+-        return ULISTFMT_WIDTH_WIDE;
+-    case Style::Short:
+-        return ULISTFMT_WIDTH_SHORT;
+-    case Style::Narrow:
+-        return ULISTFMT_WIDTH_NARROW;
+-    }
+-    VERIFY_NOT_REACHED();
+-}
+-
+-static Utf16String icu_list_format_field_to_string(i32 field)
+-{
+-    switch (field) {
+-    case ULISTFMT_LITERAL_FIELD:
+-        return "literal"_utf16;
+-    case ULISTFMT_ELEMENT_FIELD:
+-        return "element"_utf16;
+-    }
+-    VERIFY_NOT_REACHED();
+-}
++class ListFormatImpl final : public ListFormat {
++    AK_MAKE_NONCOPYABLE(ListFormatImpl);
+
+-class ListFormatImpl : public ListFormat {
+ public:
+-    ListFormatImpl(NonnullOwnPtr<icu::ListFormatter> formatter)
+-        : m_formatter(move(formatter))
++    explicit ListFormatImpl(NodeIcu4xList* formatter)
++        : m_formatter(formatter)
+     {
++        VERIFY(m_formatter);
+     }
+
+-    virtual ~ListFormatImpl() override = default;
++    virtual ~ListFormatImpl() override
++    {
++        node_icu4x_list_drop(m_formatter);
++    }
+
+     virtual Utf16String format(ReadonlySpan<Utf16String> list) const override
+     {
+-        UErrorCode status = U_ZERO_ERROR;
+-
+-        auto formatted = format_list_impl(list);
+-        if (!formatted.has_value())
++        Output output { list, nullptr };
++        if (!format_into(output))
+             return {};
+-
+-        auto formatted_string = formatted->toTempString(status);
+-        if (icu_failure(status))
+-            return {};
+-
+-        return icu_string_to_utf16_string(formatted_string);
++        return output.text.to_string();
+     }
+
+     virtual Vector<Partition> format_to_parts(ReadonlySpan<Utf16String> list) const override
+     {
+-        UErrorCode status = U_ZERO_ERROR;
+-
+-        auto formatted = format_list_impl(list);
+-        if (!formatted.has_value())
++        Vector<Partition> parts;
++        Output output { list, &parts };
++        if (!format_into(output))
+             return {};
+-
+-        auto formatted_string = formatted->toTempString(status);
+-        if (icu_failure(status))
+-            return {};
+-
+-        Vector<Partition> result;
+-
+-        icu::ConstrainedFieldPosition position;
+-        position.constrainCategory(UFIELD_CATEGORY_LIST);
+-
+-        while (static_cast<bool>(formatted->nextPosition(position, status)) && icu_success(status)) {
+-            auto type = icu_list_format_field_to_string(position.getField());
+-            auto part = formatted_string.tempSubStringBetween(position.getStart(), position.getLimit());
+-
+-            result.empend(type, icu_string_to_utf16_string(part));
+-        }
+-
+-        return result;
++        output.flush_literal();
++        return parts;
+     }
+
+ private:
+-    Optional<icu::FormattedList> format_list_impl(ReadonlySpan<Utf16String> list) const
+-    {
+-        UErrorCode status = U_ZERO_ERROR;
++    struct Output {
++        ReadonlySpan<Utf16String> list;
++        Vector<Partition>* parts;
++        Utf16StringBuilder text {};
++
++        void flush_literal()
++        {
++            if (text.is_empty())
++                return;
++            parts->empend("literal"_utf16, text.to_string());
++            text.clear();
++        }
+
+-        auto icu_list = icu_string_list(list);
++        static void append(void* context, char const* literal, size_t size)
++        {
++            auto& output = *static_cast<Output*>(context);
++            if (literal) {
++                MUST(output.text.try_append(StringView { literal, size }));
++                return;
++            }
++            // The producer returns the original element's index, including for lone surrogates.
++            auto const& value = output.list[size];
++            if (!output.parts) {
++                output.text.append(value);
++                return;
++            }
++            // ICU list fields span non-empty text. Empty elements do not split adjacent literals.
++            if (value.is_empty())
++                return;
++            output.flush_literal();
++            output.parts->empend("element"_utf16, value);
++        }
++    };
+
+-        auto formatted_list = m_formatter->formatStringsToValue(icu_list.data(), icu_length(icu_list.size()), status);
+-        if (icu_failure(status))
+-            return {};
++    bool format_into(Output& output) const
++    {
++        Checked<size_t> total { 0 };
++        for (auto const& entry : output.list) {
++            if (entry.utf16_view().has_latin1_storage())
++                total += entry.length_in_code_units();
++        }
++        if (total.has_overflow())
++            return false;
+
+-        return formatted_list;
++        // Keep the pointers in the descriptor array stable until the synchronous callback finishes.
++        Vector<u16> widened;
++        widened.ensure_capacity(total.value());
++        Vector<NodeIcu4xListElement> elements;
++        elements.ensure_capacity(output.list.size());
++        for (auto const& entry : output.list) {
++            auto view = entry.utf16_view();
++            if (!view.has_latin1_storage()) {
++                elements.unchecked_append({ reinterpret_cast<u16 const*>(view.utf16_span().data()), view.length_in_code_units() });
++                continue;
++            }
++            auto offset = widened.size();
++            for (auto byte : view.latin1_span())
++                widened.unchecked_append(byte);
++            elements.unchecked_append({ entry.is_empty() ? nullptr : widened.data() + offset, view.length_in_code_units() });
++        }
++        return node_icu4x_list_format(m_formatter, elements.data(), elements.size(), Output::append, &output);
+     }
+
+-    NonnullOwnPtr<icu::ListFormatter> m_formatter;
++    NodeIcu4xList* const m_formatter;
+ };
+
+ NonnullOwnPtr<ListFormat> ListFormat::create(Utf16View locale, ListFormatType type, Style style)
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-
+     auto& locale_data = LocaleData::for_locale_or_default(locale);
+-
+-    auto formatter = adopt_own(*icu::ListFormatter::createInstance(locale_data.locale(), icu_list_format_type(type), icu_list_format_width(style), status));
++    UErrorCode status = U_ZERO_ERROR;
++    auto tag = locale_data.locale().toLanguageTag<StringBuilder>(status);
+     verify_icu_success(status);
+-
+-    return adopt_own(*new ListFormatImpl(move(formatter)));
++    auto name = tag.string_view();
++    static_assert(to_underlying(ListFormatType::Conjunction) == 0 && to_underlying(ListFormatType::Disjunction) == 1 && to_underlying(ListFormatType::Unit) == 2);
++    static_assert(to_underlying(Style::Long) == 0 && to_underlying(Style::Short) == 1 && to_underlying(Style::Narrow) == 2);
++    return adopt_own(*new ListFormatImpl(node_icu4x_list_new(name.characters_without_null_termination(), name.length(), to_underlying(type), to_underlying(style))));
+ }
+
+ }
