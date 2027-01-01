@@ -190,8 +190,11 @@ This is the single plan for this repository: all current and future work, and th
   and legacy variant checks. At `d38c365f` all 945 page objects
   and 597 node-build objects passed architecture checks. The link
   still lacked 264 ICU4C symbols across 16 files, eight fewer than
-  at `4544237f`. No binary reached Sentry. MNG-132
-  remains open for the link, ISA inspection and role startup.
+  at `4544237f`. At `e984a880` both object checks passed again.
+  The currency and language substitutions removed two more symbols,
+  leaving 262 ICU4C symbols across the same 16 files. No binary
+  reached Sentry. MNG-132 remains open for the link, ISA inspection
+  and role startup.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance

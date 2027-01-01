@@ -1321,6 +1321,17 @@ symbols, locale canonicalization and two locale keyword conversions
 disappeared. No new names appeared. This run predates the currency
 symbol change.
 
+At `e984a880` the cross-build verified 945 AArch64 page objects
+and 597 node-build objects. The final Crabc link exited 101. The
+unresolved set has 262 entries, all ICU4C, from 16 files. Verify
+`sha256sum -cs SHA256` in `~/.local/share/manganese/arm64-browser-e984a880`.
+Compare `unresolved-browser` with the preceding list using
+`LC_ALL=C comm -3 ../arm64-browser-d38c365f/unresolved-browser unresolved-browser`.
+Only `LocaleDisplayNames::createInstance` and `ucurr_getName_78`
+disappeared. No names appeared. The list hashes to
+`a312e788f8f461f7ff2247b300f43f2742343778ac1d0b7495d6fe4e4ba82940`.
+This link predates the date and time field substitution.
+
 ### ARM64 page geometry
 
 Use the [runtime preflight](#arm64-runtime-preflight) setup on
