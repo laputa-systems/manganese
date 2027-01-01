@@ -190,7 +190,7 @@ int main(int argc, char** argv)
     negative = argc == 4 && std::string(argv[3]) == "--negative";
     if (argc == 4 && !negative)
         return 2;
-    record = fopen(argv[2], "wx");
+    record = fopen(argv[2], "wbx");
     if (!record)
         return 2;
     std::ifstream input(argv[1]);
@@ -316,6 +316,24 @@ int main(int argc, char** argv)
         return IterationDecision::Continue;
     });
     write_value(calls_with_preceding_start);
+    std::vector<char16_t> dense;
+    for (size_t i = 0; i < 8192; ++i)
+        dense.insert(dense.end(), { 0xd83c, 0xdf0d, 0x0301, 'x' });
+    s->set_segmented_text(view(dense));
+    size_t offset = 0;
+    for (size_t i = 0; i < 16384; ++i) {
+        auto boundary = s->next_boundary(offset);
+        offset += i % 2 == 0 ? 3 : 1;
+        check(boundary.has_value() && *boundary == offset && s->current_boundary() == offset, "dense forward");
+    }
+    check(!s->next_boundary(offset).has_value(), "dense end");
+    for (size_t i = 0; i < 16384; ++i) {
+        auto boundary = s->previous_boundary(offset);
+        offset -= i % 2 == 0 ? 1 : 3;
+        check(boundary.has_value() && *boundary == offset && s->current_boundary() == offset, "dense reverse");
+    }
+    check(!s->previous_boundary(offset).has_value(), "dense start");
+
     // A long sparse-boundary input also exercises retained memory accounting.
     std::vector<char16_t> long_text(32768, 0x0300);
     long_text[0] = 0x61;

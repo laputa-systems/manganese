@@ -3,7 +3,6 @@ SPDX-License-Identifier: BSD-2-Clause
 See ../engine-js/LICENSE.ladybird.
 
 diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter.cpp
-index a46189a9..8c0dbf85 100644
 --- a/Libraries/LibUnicode/Segmenter.cpp
 +++ b/Libraries/LibUnicode/Segmenter.cpp
 @@ -4,6 +4,7 @@
@@ -23,7 +22,7 @@ index a46189a9..8c0dbf85 100644
  #include <unicode/brkiter.h>
  #include <unicode/utext.h>
  #include <unicode/utf8.h>
-@@ -497,6 +500,175 @@ private:
+@@ -497,6 +500,180 @@ private:
      size_t m_current { 0 };
  };
 
@@ -42,7 +41,7 @@ index a46189a9..8c0dbf85 100644
 +        copy->m_bytes = m_bytes;
 +        copy->m_units = m_units;
 +        copy->m_boundaries = m_boundaries;
-+        copy->m_current = m_current;
++        copy->m_position = m_position;
 +        copy->m_is_utf8 = m_is_utf8;
 +        return copy;
 +    }
@@ -103,32 +102,26 @@ index a46189a9..8c0dbf85 100644
 +        segment();
 +    }
 +
-+    virtual size_t current_boundary() override { return m_current; }
++    virtual size_t current_boundary() override { return m_boundaries[m_position]; }
 +
 +    virtual Optional<size_t> previous_boundary(size_t index, Inclusive inclusive) override
 +    {
-+        index = align_boundary(index);
-+        auto position = lower_bound_index(m_boundaries, static_cast<u32>(index));
-+        if (inclusive == Inclusive::Yes && position < m_boundaries.size() && m_boundaries[position] == index)
-+            return m_current = index;
-+        if (position == 0) {
-+            m_current = 0;
++        if (seek(index) && inclusive == Inclusive::Yes)
++            return current_boundary();
++        if (m_position == 0)
 +            return {};
-+        }
-+        return m_current = m_boundaries[position - 1];
++        --m_position;
++        return current_boundary();
 +    }
 +
 +    virtual Optional<size_t> next_boundary(size_t index, Inclusive inclusive) override
 +    {
-+        index = align_boundary(index);
-+        auto position = lower_bound_index(m_boundaries, static_cast<u32>(index));
-+        if (inclusive == Inclusive::No && position < m_boundaries.size() && m_boundaries[position] == index)
-+            ++position;
-+        if (position == m_boundaries.size()) {
-+            m_current = m_boundaries.last();
-+            return {};
++        if (seek(index) && inclusive == Inclusive::No) {
++            if (m_position + 1 == m_boundaries.size())
++                return {};
++            ++m_position;
 +        }
-+        return m_current = m_boundaries[position];
++        return current_boundary();
 +    }
 +
 +    virtual void for_each_boundary(String text, SegmentationCallback callback) override
@@ -155,10 +148,22 @@ index a46189a9..8c0dbf85 100644
 +        m_boundaries.clear();
 +        m_boundaries.resize(m_units.size() + 1);
 +        auto count = node_icu4x_segment_boundaries(NODE_ICU4X_GRAPHEME, m_units.data(), m_units.size(), m_boundaries.data(), m_boundaries.size());
-+        VERIFY(count > 0);
++        VERIFY(count > 0 && static_cast<size_t>(count) <= m_boundaries.size());
++        VERIFY(m_boundaries.first() == 0 && m_boundaries[count - 1] == m_units.size());
 +        m_boundaries.shrink(static_cast<size_t>(count));
 +        m_boundaries.shrink_to_fit();
-+        m_current = 0;
++        m_position = 0;
++    }
++
++    // The last boundary is the native text length, so an aligned offset
++    // always has a lower bound. Sequential iteration keeps its position.
++    bool seek(size_t index)
++    {
++        if (current_boundary() == index)
++            return true;
++        index = align_boundary(index);
++        m_position = lower_bound_index(m_boundaries, static_cast<u32>(index));
++        return current_boundary() == index;
 +    }
 +
 +    size_t align_boundary(size_t index) const
@@ -179,27 +184,26 @@ index a46189a9..8c0dbf85 100644
 +
 +    void iterate(SegmentationCallback& callback)
 +    {
-+        m_current = 0;
++        m_position = 0;
 +        while (true) {
-+            if (callback(m_current) == IterationDecision::Break)
-+                return;
 +            // The callback may seek or replace the segmented text.
-+            if (!next_boundary(m_current, Inclusive::No).has_value())
++            if (callback(current_boundary()) == IterationDecision::Break || m_position + 1 == m_boundaries.size())
 +                return;
++            ++m_position;
 +        }
 +    }
 +
 +    String m_bytes;
 +    Vector<u16> m_units;
-+    Vector<u32> m_boundaries;
-+    size_t m_current { 0 };
++    Vector<u32, 1> m_boundaries { 0 };
++    size_t m_position { 0 };
 +    bool m_is_utf8 { false };
 +};
 +
  // What ICU allocates for a break iterator of each granularity that has segmented some text, and for a clone of one.
  // TestICUMemory checks these against ICU's allocations.
  static constexpr size_t icu_memory_size_of_break_iterator(SegmenterGranularity segmenter_granularity)
-@@ -700,10 +872,13 @@ NonnullOwnPtr<Segmenter> Segmenter::create(Utf16View locale, SegmenterGranularit
+@@ -700,10 +877,13 @@ NonnullOwnPtr<Segmenter> Segmenter::create(Utf16View locale, SegmenterGranularit
 
      auto& locale_data = LocaleData::for_locale_or_default(locale);
 

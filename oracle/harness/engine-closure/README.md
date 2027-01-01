@@ -544,6 +544,89 @@ Ladybird's `LibJS/Rust/src/unicode.rs` assigns 0–3 to NFD, NFC, NFKD,
 NFKC. The producer expects 1, 0, 3, 2 respectively. Passing Ladybird's
 ordinals directly in a control copy failed both normalization tests.
 
+### LibUnicode grapheme boundaries
+
+The [grapheme adapter](../engine-page/grapheme.patch) uses node-build's
+UTF-16 grapheme boundaries. It retains the original string for byte
+alignment and translates offsets to UTF-8 once for byte strings. A
+position in the boundary array supports constant-time sequential
+movement in either direction. A seek uses binary search after aligning
+to the containing code point. Explicit ASCII fast paths and the word,
+sentence and line iterators are unchanged. The new grapheme path
+materializes a boundary array when the text changes. Account for its
+retained capacity along with the text. It can use more memory than
+the previous lazy iterator on dense input.
+
+Use the [standalone producer](#icu4x-and-ladybird-text-mapping) above
+with `NODE_BUILD` and `LADYBIRD_ROOT` exported. The [comparison](grapheme.cpp)
+uses the original and replacement C++ objects with the same 766 Unicode
+17 test rows. It checks both offset units, repeated and reverse calls,
+callback state changes, selected malformed strings, isolated surrogates
+and dense and sparse 32,768-unit inputs. Use the pinned clone's current
+position or reset its text before seeking. A clone in this donor does
+not own the string used to align arbitrary seeks.
+
+```sh
+agent-admit --memory-max 2G --wait 16m -- cpu-slot run --cpus 2 -- sh <<'PROOF'
+set -eu
+root=$PWD
+donor=$LADYBIRD_ROOT
+n=$NODE_BUILD
+build=$donor/Build/release
+ports=$donor/Build/release-deps/x64-linux-dynamic
+p=$root/oracle/harness/engine-page
+d=$(mktemp -d "$TMPDIR/grapheme-proof.XXXXXXXX")
+echo "proof_dir=$d"
+test "$(hostname)" = threadripper
+test "$(git -C "$donor" rev-parse HEAD)" = "$(cat oracle/harness/wpt/ladybird.rev)"
+test "$(git -C "$n" rev-parse HEAD)" = e4ffde3047a8540d67a456f207b3c7a9e8c8caf6
+git -C "$donor" diff --exit-code HEAD -- Libraries/LibUnicode/Segmenter.cpp
+printf '%s  %s\n' 64be4577e8a73cae0f4c8652b6432b11dd326da26344235205ffd691a48c21d0 "$n/rust/icu4x/node-icu4x.h" b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d "$n/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a" | sha256sum -c -
+sha256sum "$donor/Libraries/LibUnicode/Segmenter.cpp"
+unzip -p "$n/build/cache/icu4x/ucd-2066d1909b2ea93916ce092da1c0ee4808ea3ef8407c94b4f14f5b7eb263d28e.zip" auxiliary/GraphemeBreakTest.txt > "$d/GraphemeBreakTest.txt"
+printf '%s  %s\n' e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec "$d/GraphemeBreakTest.txt" | sha256sum -c -
+mkdir -p "$d/Libraries/LibUnicode"
+cp "$donor/Libraries/LibUnicode/Segmenter.cpp" "$d/Libraries/LibUnicode/Segmenter.cpp"
+patch --batch --forward -F0 -d "$d" -p1 < "$p/grapheme.patch"
+compile() {
+ clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
+  -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -I"$n/rust/icu4x" -isystem "$ports/include" -c "$1" -o "$2"
+}
+compile "$root/oracle/harness/engine-closure/grapheme.cpp" "$d/test.o"
+compile "$donor/Libraries/LibUnicode/Segmenter.cpp" "$d/original.o"
+compile "$d/Libraries/LibUnicode/Segmenter.cpp" "$d/replacement.o"
+for name in original replacement; do
+ set -- "$d/$name.o"
+ if test "$name" = replacement; then set -- "$@" "$n/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a"; fi
+ clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+  -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+ "$d/$name" "$d/GraphemeBreakTest.txt" "$d/$name.bin" > "$d/$name.log"
+ cat "$d/$name.log"
+ rg -x 'ICU=78.3 rows=766 cases=3798 checks=60971 failures=0 negative=0' "$d/$name.log"
+ llvm-nm -uC "$d/$name.o" > "$d/$name.undefined"
+done
+rg -q 'icu_.*::BreakIterator::createCharacterInstance' "$d/original.undefined"
+rg -q 'node_icu4x_segment_boundaries' "$d/replacement.undefined"
+if rg 'icu_.*::BreakIterator::createCharacterInstance' "$d/replacement.undefined"; then exit 1; fi
+cmp "$d/original.bin" "$d/replacement.bin"
+sha256sum "$d/original.bin" "$d/replacement.bin"
+status=0
+"$d/replacement" "$d/GraphemeBreakTest.txt" "$d/negative.bin" --negative > "$d/negative.log" || status=$?
+test "$status" = 1
+cat "$d/negative.log"
+rg -x 'ICU=78.3 rows=766 cases=3798 checks=60971 failures=1 negative=1' "$d/negative.log"
+cmp "$d/replacement.bin" "$d/negative.bin"
+ln -s "$d/missing" "$d/link"
+status=0
+"$d/replacement" "$d/GraphemeBreakTest.txt" "$d/link" || status=$?
+test "$status" = 2 && test ! -e "$d/missing" || exit 1
+PROOF
+```
+
+Both objects passed 60,971 checks. Their output records matched
+`25f2779b9953aa1d59bf6618120c85f7a383394b492a613e412c7df32790792d`.
+The deliberate boundary discrepancy failed exactly one check.
+
 ### LibJS normalization
 
 The node-build producer may materialize the whole normalized result
