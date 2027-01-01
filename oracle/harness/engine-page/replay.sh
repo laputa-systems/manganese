@@ -357,7 +357,7 @@ if [ "$variant" = static ]; then
         Libraries/LibUnicode/CharacterTypes.cpp Libraries/LibUnicode/String.cpp Libraries/LibUnicode/ListFormat.cpp \
         Libraries/LibUnicode/Segmenter.cpp Libraries/LibUnicode/FullwidthMapping.cpp Libraries/LibUnicode/CaseMapping.cpp \
         Libraries/LibUnicode/ICU.cpp Libraries/LibUnicode/Locale.cpp Libraries/LibUnicode/RelativeTimeFormat.cpp \
-        Libraries/LibUnicode/UnicodeKeywords.cpp; do
+        Libraries/LibUnicode/UnicodeKeywords.cpp Libraries/LibUnicode/DisplayNames.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
@@ -366,7 +366,8 @@ if [ "$variant" = static ]; then
     printf '%s  %s\n' 230f29028647bce96d65f3f752ddb4c28957a4d4ede144699fba7439bce21e96 \
         "$root/Libraries/LibUnicode/keyword-values.h" | sha256sum -c -
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/keyword-values.patch"
-    sha256sum "$patches/keyword-values.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/display-labels.patch"
+    sha256sum "$patches/keyword-values.patch" "$patches/display-labels.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/list-format.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/grapheme.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/fullwidth.patch"

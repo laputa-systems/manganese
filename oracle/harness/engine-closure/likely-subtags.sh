@@ -26,8 +26,8 @@ trap 'interrupt QUIT' QUIT
 trap 'interrupt TERM' TERM
 echo "proof_dir=$d"
 git -C "$donor" rev-parse HEAD
-git -C "$donor" diff --exit-code HEAD -- "$u/Locale.cpp" "$u/ICU.cpp" "$u/UnicodeKeywords.cpp" Cargo.lock
-sha256sum "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$donor/$u/ICU.cpp" "$donor/Cargo.lock" \
+git -C "$donor" diff --exit-code HEAD -- "$u/Locale.cpp" "$u/ICU.cpp" "$u/UnicodeKeywords.cpp" "$u/DisplayNames.cpp" Cargo.lock
+sha256sum "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$donor/$u/ICU.cpp" "$donor/$u/DisplayNames.cpp" "$donor/Cargo.lock" \
     "$build/lib/liblagom-unicode.so" "$ports/lib/libicuuc.so.78.3" "$ports/lib/libicudata.so.78.3"
 
 zip=cldr-25ab2651a1a874dd62a727d3c213d7c6bf0fc269b09d2937f0499b82d99fa58e
@@ -41,7 +41,8 @@ jaq -ers -f "$root/engine-closure/likely-subtags.jaq" "$d/metadata" >"$d/tags"
 sort -u "$d/tags" > "$d/corpus"
 printf '%s  %s\n' 203edb7391dea8bd87c75973771c5b90741eb5376f85d3d4c923a95d171a4465 "$d/corpus" | sha256sum -c -
 mkdir -p "$d/$u"
-cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$donor/$u/ICU.cpp" "$d/$u/"
+cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$donor/$u/ICU.cpp" "$donor/$u/DisplayNames.cpp" "$d/$u/"
+patch -s --batch --forward -F0 -d "$d" -p1 <"$p/display-labels.patch"
 patch -s --batch --forward -F0 -d "$d" -p1 <"$p/keyword-values.patch"
 sh "$p/keyword-values.sh" "$NODE_BUILD" x86_64-unknown-linux-musl >"$d/$u/keyword-values.h"
 printf '%s  %s\n' 230f29028647bce96d65f3f752ddb4c28957a4d4ede144699fba7439bce21e96 "$d/$u/keyword-values.h" | sha256sum -c -
@@ -130,11 +131,34 @@ done
 if rg 'ulocdata_|Locale::canonicalize\(|uloc_toLegacyKey_|uloc_toUnicodeLocaleType_' "$d/data-replacement.undefined"; then exit 1; fi
 rg ' U node_icu4x_canonicalize_locale$' "$d/data-replacement.undefined"
 rg ' U manganese_quotation_marks$' "$d/data-replacement.undefined"
-link control "$d/test.o" "$d/control.o" "$d/data-control.o"
+compile "$donor/$u/DisplayNames.cpp" "$d/labels-control.o"
+compile "$d/$u/DisplayNames.cpp" "$d/labels-replacement.o"
+for name in control replacement; do
+    llvm-nm -uC "$d/labels-$name.o" >"$d/labels-$name.undefined"
+done
+for call in LocaleBuilder::setRegion LocaleBuilder::setScript; do
+    rg -F "$call" "$d/labels-control.undefined"
+done
+if rg 'LocaleBuilder::' "$d/labels-replacement.undefined"; then exit 1; fi
+rg ' U node_icu4x_display_locale_name$' "$d/labels-replacement.undefined"
+link control "$d/test.o" "$d/control.o" "$d/data-control.o" "$d/labels-control.o"
 link_adapter() {
     link "$@" "$archive" -L"$d/target/release" -Wl,-rpath,"$d/target/release" -lsubtags_test
 }
-link_adapter replacement "$d/test.o" "$d/replacement.o" "$d/data-replacement.o"
+link_adapter replacement "$d/test.o" "$d/replacement.o" "$d/data-replacement.o" "$d/labels-replacement.o"
+for name in control replacement; do
+    "$d/$name" --display-labels >"$d/$name.labels"
+done
+test "$(wc -l <"$d/control.labels")" -eq 1871054
+printf '%s  %s\n' 6106f3e2036204ea245fb8c34fd50d3505cf21b3006379b55495723c2ddc6518 "$d/control.labels" | sha256sum -c -
+cmp "$d/control.labels" "$d/replacement.labels"
+"$d/replacement" --display-labels --negative >"$d/negative.labels"
+status=0
+diff -U0 "$d/control.labels" "$d/negative.labels" >"$d/changed.labels" || status=$?
+test "$status" = 1
+test "$(rg -c '^[+-][^+-]' "$d/changed.labels")" = 2
+rg '^-en\tregion\tUS\tUnited States$' "$d/changed.labels"
+rg '^\+en\tregion\tUS\tUnited Kingdom$' "$d/changed.labels"
 for name in control replacement; do
     "$d/$name" --canonical-tags >"$d/$name.canonical"
 done

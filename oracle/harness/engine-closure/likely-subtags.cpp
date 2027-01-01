@@ -1,4 +1,5 @@
 #include <AK/Utf16String.h>
+#include <LibUnicode/DisplayNames.h>
 #include <LibUnicode/Locale.h>
 #include <LibUnicode/TextMapping.h>
 #include <unicode/locid.h>
@@ -120,6 +121,62 @@ static int record_quotation_marks(std::set<std::string>& tags, std::set<std::str
     return count == 785169 && !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
 }
 
+static int record_display_labels(bool negative)
+{
+    int32_t count = 0;
+    auto* locales = icu::Locale::getAvailableLocales(count);
+    std::set<std::string> installed;
+    if (!check_inventory(locales, count, {}, installed))
+        return 2;
+
+    std::set<std::string> scripts;
+    for (int index = 0; index < USCRIPT_CODE_LIMIT; ++index)
+        scripts.insert(uscript_getShortName(static_cast<UScriptCode>(index)));
+    scripts.insert({ "Qaai", "Qaac", "zZzZ", "cYrl", "1234", "US" });
+    std::set<std::string> calendars { "gregorian", "islamicc", "ethiopic-amete-alem", "unknown" };
+    std::istringstream names { std::string(kCalendarInventory) };
+    for (std::string calendar; names >> calendar;)
+        calendars.insert(calendar);
+    if (!names.eof() || calendars.size() != 22 || USCRIPT_CODE_LIMIT != 213)
+        return 2;
+
+    std::set<std::string> regions { "uS", "usa", "A1", "12" };
+    for (char a = 'A'; a <= 'Z'; ++a) {
+        for (char b = 'A'; b <= 'Z'; ++b)
+            regions.insert(std::string { a, b });
+    }
+    for (int i = 0; i < 1000; ++i)
+        regions.insert(std::to_string(1000 + i).substr(1));
+
+    auto record = [&](std::string const& tag) {
+        StringView locale { tag.data(), tag.size() };
+        auto display = [&](auto function, char const* type, std::set<std::string> const& codes) {
+            for (auto const& code : codes) {
+                StringView value { code.data(), code.size() };
+                if (negative && tag == "en" && code == "US" && !std::strcmp(type, "region"))
+                    value = "GB"sv;
+                auto result = function(locale, value);
+                std::printf("%s\t%s\t%s\t%s\n", tag.c_str(), type, code.c_str(), text(result).c_str());
+            }
+        };
+        display(Unicode::region_display_name, "region", regions);
+        display(Unicode::script_display_name, "script", scripts);
+        display(Unicode::calendar_display_name, "calendar", calendars);
+    };
+    for (auto const& tag : installed)
+        record(tag);
+    for (auto const* fallback : { "en-US", "de-DE", "und" }) {
+        UErrorCode status = U_ZERO_ERROR;
+        auto locale = icu::Locale::forLanguageTag(fallback, status);
+        icu::Locale::setDefault(locale, status);
+        if (U_FAILURE(status))
+            return 2;
+        for (auto const* tag : { "und", "qaa", "sh", "az-IR", "az-Arab", "az-Arab-IR", "en-US-u-ca-gregory", "not a tag" })
+            record(tag);
+    }
+    return !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
+}
+
 static int record_canonical_tags(bool wide_storage)
 {
     if (wide_storage && Unicode::canonicalize_unicode_locale_id(Utf16View { u"\u00e9", 1 }).has_value())
@@ -227,6 +284,10 @@ int main(int argc, char** argv)
     u_getVersion(version);
     if (version[0] != 78 || version[1] != 3)
         return 2;
+    if (argc == 2 && !std::strcmp(argv[1], "--display-labels"))
+        return record_display_labels(false);
+    if (argc == 3 && !std::strcmp(argv[1], "--display-labels") && !std::strcmp(argv[2], "--negative"))
+        return record_display_labels(true);
     if (argc == 2 && !std::strcmp(argv[1], "--canonical-tags"))
         return record_canonical_tags(false);
     if (argc == 2 && !std::strcmp(argv[1], "--canonical-wide"))

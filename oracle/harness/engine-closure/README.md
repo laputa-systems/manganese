@@ -1377,6 +1377,36 @@ in `~/.local/share/manganese/canonical-53a2b44a`. The two
 digests. Check the recorded differences with `rg '^V' *-*.diff`.
 Only the two deliberate negative controls should match.
 
+### LibUnicode display labels
+
+[DisplayNames.cpp](../engine-page/display-labels.patch) uses node-build's
+static ICU4X labels for region, script and calendar codes on the 950
+locale forms that Ladybird exposes. LibJS resolves the locale before
+requesting a display name. Keep the donor's region and script parsers,
+capitalization and calendar aliases. A missing label remains absent.
+LibJS decides whether to return the code.
+
+Use the donor's existing resource fallback for unresolved display
+locales. A direct provider call on `az-Arab` supplied 31 labels
+where Ladybird supplied none. `sh` resolves through an alias and
+`qaa` depends on the default locale. Remove this fallback when the
+shared resolver handles these cases and the default-locale controls
+still agree. Language, currency, date field and time zone names are
+separate. In an initial comparison across the 906 installed tags,
+the direct long-currency call omitted 4,867 code-valued results and
+changed 286 labels in `sr-Cyrl-ME`.
+
+Run the [subtag comparison](#libunicode-likely-subtags) against both
+donors. The object must import `node_icu4x_display_locale_name` and
+drop all `LocaleBuilder` references. Compare every two-letter and
+three-digit region, all 213 ICU script codes, the calendar inventory
+and mixed-case, alias and invalid probes. Repeat the unresolved tags
+under English, German and root defaults. The two controls and
+replacements each produce 1,871,054 records with SHA-256
+`6106f3e2036204ea245fb8c34fd50d3505cf21b3006379b55495723c2ddc6518`.
+Substituting `GB` for `US` in the English region query must change
+only the United States label to United Kingdom.
+
 ### LibUnicode global keyword lists
 
 The [keyword overlay](../engine-page/keyword-values.patch) replaces

@@ -131,6 +131,10 @@ This is the single plan for this repository: all current and future work, and th
   now use Ladybird's locale serializer in place of ICU's builder.
   Both controls match for all 784,079 inputs. The separate extension
   comparison matches 44,980 results from the previous Manganese adapter.
+  [Region, script and calendar labels](../oracle/harness/engine-closure/README.md#libunicode-display-labels)
+  use node-build after locale resolution. Both compiled controls
+  match all 1,871,054 records. Unresolved display locales still
+  use Ladybird's existing resource fallback.
   Locale parsing, word and line segmentation and dependency review
   remain open.
 
