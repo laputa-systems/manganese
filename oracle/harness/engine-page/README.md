@@ -3201,6 +3201,17 @@ with libpng. Sample pixel (2, 2) in each 4×4 block. Composite over
 RGB (216, 235, 247) in the upper half and (248, 248, 248) below,
 rounding each channel to the nearest byte. Hash the opaque RGBA
 rows from top to bottom. Compare with the presented frame at (12, 26).
+For the installed suite compare both text bands against the fixed
+hashes in [transcript.py](transcript.py). Each band is 744 × 24
+opaque RGBA pixels beginning at x = 56. The title starts at y = 10
+and includes the extension ID. The message starts at y = 52.
+To reproduce the references independently, verify `sha256sum -cs SHA256`
+in `~/.local/share/manganese/clipboard-9cc8187b`, then copy
+`expected.rs` and the address glyph atlas `address.gray` from there
+into an empty scratch directory. Run `rustc --edition 2024 expected.rs`,
+`./expected address.gray` and `sha256sum title failure success`.
+The reference paints the three literal strings from the glyphs.
+
 Headless mode validates and
 acknowledges the request without opening a window. No system
 notification service is involved.
@@ -3210,7 +3221,9 @@ notification service is involved.
 The transcript journey returns to the video and asks the installed
 worker to copy the SRT text. The reference browser reports the
 same success label. In Tinyland dismiss an initial request with
-Escape and verify that the previous selection is intact. Then
+Escape and verify that the previous selection is intact. Repeat
+with a second window taking keyboard focus. Read the selection only
+after dismissal because the reader itself takes focus. Then
 approve the actual copy with Ctrl+Shift+C. A second
 Wayland client reads the selection through a pipe. Compare every
 byte, including the timestamps, UTF-8 and final newline.
@@ -3226,7 +3239,9 @@ and wait for the pause to take effect. The extension leaves that
 animation running after termination. Compare the entire presented
 frame with the browser screenshot, including the stationary indicator.
 Require the prompt to disappear, the request to reject and a late
-approval to leave the second client's marker intact. After the
+approval to leave the second client's marker intact. On the same
+page request another copy. Require a different worker, a new prompt,
+exact bytes after approval and the success message. After the
 transcript tab closes, require the original blank tab on screen
 before sending `Browser.close`. Otherwise Tinyland can exit while
 the remote host is still reading the final update. Keep treating

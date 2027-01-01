@@ -659,7 +659,20 @@ This is the single plan for this repository: all current and future work, and th
   Verify `SHA256` under `~/.local/share/manganese/worker-session-e8ce90aa`.
   Tansu save and the individual suite workflows need separate checks.
 
-  **Extension notifications and clipboard (MNG-47, partial).**
+  **Extension notifications and clipboard (MNG-47).**
+  The [installed copy test](../oracle/harness/engine-page/README.md#copying-subtitles)
+  at `9cc8187b` passed once headless and three times in Tinyland on
+  each `347874ed` runtime. With the unmodified `a5b5f69e` suite,
+  a second client read the exact SRT bytes after approval. Escape,
+  focus loss and closing the worker before approval left its marker
+  intact. The new worker asked again on the same page. The icon,
+  title with extension ID and both messages matched independent
+  pixel references. Six altered controls caught wrong icon, title,
+  punctuation, final newline, late approval and retry cancellation.
+  Verify `SHA256` in `~/.local/share/manganese/clipboard-9cc8187b`.
+  These local runs used the debugger to supply the page and close
+  the worker. The standalone desktop journey remains open.
+
   At `887b3cde` the earlier suite's pending-copy frame check still
   varied after worker termination. Tinyland differed from the browser
   in 38 bytes on musl and 50 on Crabc in two runs. Both also passed
@@ -675,7 +688,7 @@ This is the single plan for this repository: all current and future work, and th
   Waiting for the original video frame before the second copy fixed
   an intermittent comparison against the previous overlay. All three
   repeat runs and the rebuilt preview passed the second-client and
-  worker termination checks. Repeat after MNG-46.
+  worker termination checks.
 
   Earlier controls and failures follow.
   Run [transcript.py](../oracle/harness/engine-page/README.md#reading-a-video-transcript)
