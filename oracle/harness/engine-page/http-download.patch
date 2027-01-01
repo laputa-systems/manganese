@@ -43,7 +43,7 @@
 -    check_policy(head)?;
 +fn delivery(head: &HttpResponseHeaders, kind: Kind, body: &[u8]) -> io::Result<Option<web_protocol::DownloadName>> {
 +    if let Some(name) = check_policy(head, kind)? { return Ok(Some(name)); }
-     if kind == Kind::ChildDocument && (head.response_code() != 200
+     if kind == Kind::ChildDocument && (!matches!(head.response_code(), 200 | 400..=599)
          || head.has_header(b"X-Frame-Options") || head.has_header(b"Refresh")) {
          return Err(io::Error::new(io::ErrorKind::Unsupported, "Unsupported frame response"));
      }
