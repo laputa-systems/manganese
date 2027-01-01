@@ -2966,8 +2966,25 @@ installed inventory. Only the exact optional declaration
 and adds nothing to the script or request hosts. See
 [optional HTTPS access](#optional-https-access) for consent and
 revocation. The published Crabc browser rejects this manifest
-before DevTools starts. Installation alone covers none of the
-seven component workflows.
+before DevTools starts.
+
+The [installed Allow Right-Click check](right_click.py) asks the
+worker to change the title of a page that blocks selection and
+cancels a context menu event. The browser must reject that request
+before activation. The real popup must enable selection, prevent
+cancellation and let the same script change the title. The test
+terminates the worker and checks that another worker with fresh
+globals can report the tab state and undo the change. It repeats the
+sequence after a restart with the same profile. The page and the
+script's isolated world must keep separate globals throughout.
+
+Add `--tinyland "$TOOLS"` for the [desktop check](desktop_extension.py).
+This part launches without a debugger. Keyboard and pointer input
+open the popup and activate its control. Escape returns focus to the
+page. Check the selected tab and its same-origin sibling before and
+after restoring both. The page dispatches the cancelable DOM event
+from a click handler. This does not exercise a physical secondary
+mouse button.
 
 Reconstruct the pinned distribution from the extensions checkout
 without changing its working tree or running a build tool. The
@@ -2978,6 +2995,9 @@ and `install_current` checks all 30 paths and file digests.
 export TMPDIR="$PWD/.work/tmp"
 SUITE="$TMPDIR/extension-suite-a5b5f69e"
 python3 -B oracle/harness/engine-page/current_suite.py "$HOME/repos/extensions" "$SUITE"
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
+    unshare -Urn python3 -B oracle/harness/engine-page/right_click.py \
+    --current --suite "$SUITE" --browser "$BROWSER"
 cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
     unshare -Urn python3 -B oracle/harness/engine-page/transcript.py \
     --current --suite "$SUITE" --browser "$BROWSER"
