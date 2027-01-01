@@ -1010,9 +1010,6 @@ Compare pinned node-build `e4ffde30` with Ladybird's ICU 78.3
 before selecting a replacement. The following probes did not
 change the browser.
 
-* Date-time field names differed in 69,258 of 175,212 comparisons
-  under `en_US.UTF-8`, 67,627 under `de_DE.UTF-8` and 6,948 under
-  `und`. Fix the default locale explicitly when comparing fallback.
 * Relative time matched 13,440 texts and partitions over 14 locales
   against the page's [group separator overlay](../engine-page/relative-parts.patch).
   Omitting the overlay changed 1,344 partitions. A wider probe using
@@ -1395,7 +1392,8 @@ Only the two deliberate negative controls should match.
 ### LibUnicode display labels
 
 [DisplayNames.cpp](../engine-page/display-labels.patch) uses node-build's
-static ICU4X labels for regions, scripts, calendars and currencies.
+static ICU4X labels for regions, scripts, calendars, currencies and
+date and time fields.
 Keep Ladybird's validation, capitalization and calendar aliases.
 LibJS resolves one of 950 locale forms before requesting a name.
 For other callers, look up the parsed tag using the same ICU4X fallback
@@ -1430,6 +1428,24 @@ by LibJS. In a separate 1,026,216-result C++ comparison, the only
 The adapter returns no name. Both browser controls reject these
 codes with `RangeError` before the lookup. The display locale itself
 may still include options.
+
+For date and time field names pass the resolved resource tag to
+`node_icu4x_display_field`. LibJS validates the twelve field names
+and three widths. The producer supplies a static UTF-8 label even
+at the root. Passing the requested tag instead changed 69,258 of
+175,212 records under `en_US.UTF-8`, 67,627 under `de_DE.UTF-8`
+and 6,948 under `und`. Preserve those controls by running the
+[comparison](likely-subtags.sh) in a separate process for each
+default. Collect the 1,356 producer tags from the pinned CLDR date
+fields and likely subtags. Their union with the 906 installed tags
+has 1,619 entries. Repeat with Islamic calendar and Arabic digits,
+then add unresolved, aliased and invalid inputs. The resulting
+4,867 tags match the donor for every field and width under each
+default, including 180 missing labels. Compare the exact UTF-16
+code units. Substituting month for the long English year changes
+one record. Verify that the new object calls neither the pattern
+generator nor its field lookup. Time zone names at a particular
+instant still use the donor.
 
 Node-build exposes long currency names. Generate the symbol pairs
 from its pinned CLDR archive with [currency-symbols.sh](../engine-page/currency-symbols.sh).

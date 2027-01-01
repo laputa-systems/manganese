@@ -145,7 +145,9 @@ rg ' U ucurr_getName_78$' "$d/labels-control.undefined"
 for call in standard_display_names dialect_display_names; do
     rg -F "LocaleData::$call(" "$d/labels-control.undefined"
 done
-if rg 'LocaleBuilder::|ucurr_|_display_names\(' "$d/labels-replacement.undefined"; then exit 1; fi
+rg -F 'DateTimePatternGenerator::getFieldDisplayName(' "$d/labels-control.undefined"
+rg ' U node_icu4x_display_field$' "$d/labels-replacement.undefined"
+if rg 'DateTimePatternGenerator::|date_time_pattern_generator\(|LocaleBuilder::|ucurr_|_display_names\(' "$d/labels-replacement.undefined"; then exit 1; fi
 rg ' U node_icu4x_display_language$' "$d/labels-replacement.undefined"
 rg ' U manganese_display_locale$' "$d/labels-replacement.undefined"
 rg ' U node_icu4x_display_locale_name$' "$d/labels-replacement.undefined"
@@ -167,6 +169,31 @@ test "$status" = 1
 test "$(rg -c '^[+-][^+-]' "$d/changed.labels")" = 2
 rg '^-en\tregion\tUS\tUnited States$' "$d/changed.labels"
 rg '^\+en\tregion\tUS\tUnited Kingdom$' "$d/changed.labels"
+unzip -p "$d/data.zip" 'cldr-dates-full/main/*/dateFields.json' >"$d/fields.json"
+jaq -er '.main | keys[] | ., (split("-") | select(length == 3 and (.[1]|length) == 4) | .[0] + "-" + .[2])' \
+    "$d/fields.json" >"$d/field-tags"
+jaq -er '.supplemental.likelySubtags | keys[] | select(contains("-"))' \
+    "$d/cldr-core/supplemental/likelySubtags.json" >>"$d/field-tags"
+sort -u "$d/field-tags" >"$d/field-locales"
+printf '%s  %s\n' 2f351276e1b50adc23ccf92d2f43734b1c9dc532716b70851d6ce359346f4c27 "$d/field-locales" | sha256sum -c -
+for default in en_US.UTF-8 de_DE.UTF-8 und; do
+    for name in control replacement; do
+        LC_ALL="$default" "$d/$name" --field-labels "$d/field-locales" >"$d/$name.fields-$default"
+    done
+    test "$(wc -l <"$d/control.fields-$default")" -eq 175212
+    cmp "$d/control.fields-$default" "$d/replacement.fields-$default"
+done
+printf '%s  %s\n' \
+    3a6d2a82276f0b51cbbd725c37dfadfe24e13471e1100eb5b4fdf723cb60b6b2 "$d/control.fields-en_US.UTF-8" \
+    65fb2c7eb71b2b90f79f7f43549a59c51891b61b17b35bc90c378d5b5127e517 "$d/control.fields-de_DE.UTF-8" \
+    889a07ae4a50c5804d531a54bdff7f846d8ebc1d84dd7e54e5cd8844d25658cb "$d/control.fields-und" | sha256sum -c -
+LC_ALL=und "$d/replacement" --field-labels "$d/field-locales" --negative >"$d/negative.fields"
+status=0
+diff -U0 "$d/control.fields-und" "$d/negative.fields" >"$d/changed.fields" || status=$?
+test "$status" = 1
+test "$(rg -c '^[+-][^+-]' "$d/changed.fields")" = 2
+rg '^-en\tyear\t0\t0079006500610072$' "$d/changed.fields"
+rg '^\+en\tyear\t0\t006d006f006e00740068$' "$d/changed.fields"
 unzip -p "$d/data.zip" 'cldr-localenames-full/main/*/languages.json' >"$d/languages.json"
 unzip -p "$d/data.zip" 'cldr-localenames-full/main/*/variants.json' >"$d/variants.json"
 jaq -er '.main[] | .localeDisplayNames.languages | keys[] | select(contains("-alt-") | not)' \
