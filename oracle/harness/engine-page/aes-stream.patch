@@ -1,0 +1,133 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -62,2 +62,3 @@
+  "cpufeatures 0.2.17",
++ "zeroize",
+ ]
+@@ -2061,3 +2062,7 @@
+ dependencies = [
++ "aes",
+  "ak",
++ "cbc",
++ "cipher",
++ "ctr",
+  "graviola",
+--- a/Libraries/LibCrypto/Rust/Cargo.toml
++++ b/Libraries/LibCrypto/Rust/Cargo.toml
+@@ -7,2 +7,6 @@
+ ak = { path = "../../../AK/Rust" }
++aes = { version = "=0.8.4", features = ["zeroize"] }
++cbc = { version = "=0.1.2", features = ["zeroize"] }
++cipher = { version = "=0.4.4", features = ["zeroize"] }
++ctr = { version = "=0.9.2", features = ["zeroize"] }
+ graviola = { git = "https://github.com/laputa-systems/graviola", rev = "79dee399cca98e126ca2cd1f81f517a887af639e" }
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -402,4 +402,2 @@
+ enum AesMode {
+-    Cbc,
+-    Ctr,
+     Gcm,
+@@ -411,4 +409,2 @@
+     let ciphers = match mode {
+-        AesMode::Cbc => [sys::EVP_aes_128_cbc, sys::EVP_aes_192_cbc, sys::EVP_aes_256_cbc],
+-        AesMode::Ctr => [sys::EVP_aes_128_ctr, sys::EVP_aes_192_ctr, sys::EVP_aes_256_ctr],
+         AesMode::Gcm => [sys::EVP_aes_128_gcm, sys::EVP_aes_192_gcm, sys::EVP_aes_256_gcm],
+@@ -454,10 +450,48 @@
+
+-pub fn aes_cbc_cipher(encrypt: bool, key: &[u8], input: &[u8], iv: &[u8]) -> Result<Vec<u8>, CryptoError> {
+-    const IV_LENGTH: usize = 16;
++// Padding and unpadding are supplied by the cipher library, not implemented here.
++fn aes_cbc(encrypt: bool, padded: bool, key: &[u8], input: &[u8], iv: &[u8]) -> Result<Vec<u8>, CryptoError> {
++    use cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::{NoPadding, Pkcs7}};
+
+-    let aes = aes_cipher(AesMode::Cbc, key)?;
+-    if iv.len() != IV_LENGTH {
++    if !matches!(key.len(), 16 | 24 | 32) || iv.len() != 16 || (!padded && !input.len().is_multiple_of(16)) {
+         return Err(CryptoError::Backend);
+     }
+-    cipher(encrypt, aes, key, Some(iv), input, false)
++    // Fleet CBC supports the unpadded 128- and 256-bit cases; AES-192 and padding use RustCrypto.
++    if !padded && key.len() != 24 {
++        let aes = graviola::hazmat::AesCbc::new(key).map_err(|_| CryptoError::Backend)?;
++        let iv: &[u8; 16] = iv.try_into().map_err(|_| CryptoError::Backend)?;
++        let mut output = SecretBytes::new(input.to_vec());
++        if encrypt { aes.encrypt(iv, &mut output) } else { aes.decrypt(iv, &mut output) }
++            .map_err(|_| CryptoError::Backend)?;
++        return Ok(output.into_vec());
++    }
++
++    let length = if encrypt && padded { input.len().checked_add(16).ok_or(CryptoError::Backend)? } else { input.len() };
++    let mut output = SecretBytes::new(vec![0; length]);
++    output[..input.len()].copy_from_slice(input);
++    macro_rules! run {
++        ($aes:ty, $padding:ty) => {{
++            if encrypt {
++                cbc::Encryptor::<$aes>::new_from_slices(key, iv).map_err(|_| CryptoError::Backend)?
++                    .encrypt_padded_mut::<$padding>(&mut output, input.len()).map_err(|_| CryptoError::Backend)?.len()
++            } else {
++                cbc::Decryptor::<$aes>::new_from_slices(key, iv).map_err(|_| CryptoError::Backend)?
++                    .decrypt_padded_mut::<$padding>(&mut output).map_err(|_| CryptoError::Backend)?.len()
++            }
++        }};
++    }
++    let written = match (key.len(), padded) {
++        (16, true) => run!(aes::Aes128, Pkcs7),
++        (24, true) => run!(aes::Aes192, Pkcs7),
++        (32, true) => run!(aes::Aes256, Pkcs7),
++        (24, false) => run!(aes::Aes192, NoPadding),
++        _ => return Err(CryptoError::Backend),
++    };
++    // The padding may have held plaintext; don't leave it in the returned allocation.
++    key::clear(&mut output[written..]);
++    output.truncate(written);
++    Ok(output.into_vec())
++}
++
++pub fn aes_cbc_cipher(encrypt: bool, key: &[u8], input: &[u8], iv: &[u8]) -> Result<Vec<u8>, CryptoError> {
++    aes_cbc(encrypt, true, key, input, iv)
+ }
+@@ -471,17 +505,3 @@
+ ) -> Result<Vec<u8>, CryptoError> {
+-    const BLOCK_LENGTH: usize = 16;
+-
+-    let aes = aes_cipher(AesMode::Cbc, key)?;
+-    if iv.len() != BLOCK_LENGTH || !input.len().is_multiple_of(BLOCK_LENGTH) {
+-        return Err(CryptoError::Backend);
+-    }
+-    let mut context = CipherContext::create()?;
+-    context.init(encrypt, Some(aes), Some(key), Some(iv))?;
+-    context.disable_padding()?;
+-    let mut output = Vec::with_capacity(input.len());
+-    context
+-        .update(input, &mut output)
+-        .and_then(|()| context.finalize(&mut output))
+-        .inspect_err(|_| key::clear_allocation(&mut output))?;
+-    Ok(output)
++    aes_cbc(encrypt, false, key, input, iv)
+ }
+@@ -527,3 +547,3 @@
+ fn aes_ctr_cipher_whole_block_counter(
+-    encrypt: bool,
++    _encrypt: bool,
+     key: &[u8],
+@@ -532,4 +552,17 @@
+ ) -> Result<Vec<u8>, CryptoError> {
+-    let aes = aes_cipher(AesMode::Ctr, key)?;
+-    cipher(encrypt, aes, key, Some(counter), input, false)
++    use cipher::{KeyIvInit, StreamCipher};
++    let mut output = SecretBytes::new(input.to_vec());
++    macro_rules! run {
++        ($aes:ty) => {
++            ctr::Ctr128BE::<$aes>::new_from_slices(key, counter).map_err(|_| CryptoError::Backend)?
++                .try_apply_keystream(&mut output).map_err(|_| CryptoError::Backend)?
++        };
++    }
++    match key.len() {
++        16 => run!(aes::Aes128),
++        24 => run!(aes::Aes192),
++        32 => run!(aes::Aes256),
++        _ => return Err(CryptoError::Backend),
++    }
++    Ok(output.into_vec())
+ }
