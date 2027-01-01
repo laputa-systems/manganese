@@ -18,6 +18,7 @@ case "$#:${1:-}" in
     1:--check-arm64-runtime) variant=arm64-runtime ;;
     1:--check-arm64-ports) variant=arm64-ports ;;
     1:--check-arm64-gc) variant=arm64-gc ;;
+    1:--check-arm64-geometry) variant=arm64-geometry ;;
     1:--check-arm64-page) variant=static; runtime=arm64-page ;;
     1:-h|1:--help)
         echo 'With no arguments build local recording, replay, page services and single-thread collection.'
@@ -39,6 +40,9 @@ case "$#:${1:-}" in
         echo 'Cargo inputs and pinned vcpkg downloads before running the offline build.'
         echo 'Check ports with Brotli, zlib, simdutf, zmij, shaping, Skia, ICU4X and Rustls/Graviola.'
         echo 'The GC check builds TestLibGC and verifies the full and small-cage suites in the guest.'
+        echo 'For --check-arm64-geometry use the release-9e3b3d6c ARM64 archive, ARM64_LIBSTDCXX,'
+        echo 'LADYBIRD_ROOT and the Aurora 7.4.0-aurora26 payload in AURORA_KERNEL_DIST.'
+        echo 'The same probe runs in 4 KiB and 16 KiB Linux guests on Sentry macOS.'
         echo 'Use --check-arm64-page with the ports inputs, PROBE and the ARM64 NODE_BUILD archive.'
         echo 'This offline preflight checks the page objects on Threadripper without running target code.'
         echo 'Ctrl-C stops the build group (130). Allow cleanup. Further interrupts during cleanup are ignored.'
@@ -55,7 +59,11 @@ scratch=$(cd -P "$TMPDIR" && pwd)
 test "$scratch" = "$TMPDIR" || fail 'use a physical TMPDIR'
 project=$PWD
 patches="$project/oracle/harness/engine-page"
-if [ "$variant" = arm64-runtime ]; then
+if [ "$variant" = arm64-geometry ]; then
+    : "${LADYBIRD_ROOT:?}" "${AURORA_KERNEL_DIST:?}"
+    root=$LADYBIRD_ROOT
+fi
+if [ "$variant" = arm64-runtime ] || [ "$variant" = arm64-geometry ]; then
     test "$scratch" = "$project/.work/tmp" || fail 'use this checkout for the ARM64 check'
     . "$patches/arm64_sentry.sh"
     exit 0

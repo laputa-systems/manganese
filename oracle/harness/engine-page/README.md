@@ -1150,6 +1150,67 @@ Some donor objects still reference OpenSSL and ICU4C. Their headers
 do not supply target libraries. Require the replacement providers,
 a full link and separate guest checks at both page sizes.
 
+### ARM64 page geometry
+
+Use the [runtime preflight](#arm64-runtime-preflight) setup on
+Threadripper with the same `ARM64_LIBSTDCXX` and `LADYBIRD_ROOT` as
+the page check. For this check only, use the static release from
+[Crabc's ARM64 page-size fix](https://github.com/joshuarli/crabc/commit/9e3b3d6cb8670098d07a99885dc77a82e5821e3d).
+Set `AURORA_KERNEL_DIST` to the `kernel-aurora` payload in the
+[Mac manifest](https://github.com/laputa-systems/mac/blob/main/sources.lock)
+for `7.4.0-aurora26`. Its SHA-256 is
+`f9c5745e135c3329fb27402781ff3f0cdd1dc22cb297f54b0e90d0b945481a38`.
+The extracted `Image` has SHA-256
+`2c594f8178a1ad9ca4b30b94fe5ec306170229e24782dfbd9794bbc6d42f1551`.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+mkdir -p "$TMPDIR"
+d=$(mktemp -d "$TMPDIR/geometry.XXXXXXXX")
+gh release download release-9e3b3d6cb8670098d07a99885dc77a82e5821e3d \
+    --repo joshuarli/crabc --pattern crabc-static-aarch64-unknown-linux-musl.tar.xz --dir "$d"
+export CRABC_STATIC="$d/crabc-static-aarch64-unknown-linux-musl.tar.xz"
+agent-admit --memory-max 1600M -- cpu-slot run --cpus 2 -- \
+    sh oracle/harness/engine-page/replay.sh --check-arm64-geometry
+```
+
+The [probe](arm_geometry.rs) uses the pinned LibGC memory module
+unchanged. The offline cross-build uses the workspace's locked libc
+and SHA-256 crates, then links a static AArch64 PIE with 16 KiB
+maximum and common page sizes. Run it only on Sentry macOS. The
+existing container guest uses 4 KiB pages. The second run boots a
+diskless QEMU `virt` guest under HVF with the distributed Aurora
+kernel, the probe as its only initramfs file and no network. Require
+a post-check digest of the executable from each guest and a clean
+Aurora power-down. SSH success alone is insufficient.
+
+| Crabc | Kernel page size | sysconf / getpagesize / LibGC | Result |
+|---|---:|---:|---|
+| `68c0a7d5` | 4,096 | 4,096 | Passed |
+| `68c0a7d5` | 16,384 | 4,096 | Failed before reservation |
+| `9e3b3d6c` | 4,096 | 4,096 | Passed |
+| `9e3b3d6c` | 16,384 | 16,384 | Passed |
+
+The old control used the runtime preflight archive with the same
+probe and linker flags. It failed the `AT_PAGESZ` comparison on
+Aurora. The geometry command now rejects that archive at input.
+Other commands retain their existing pins. The new executable had
+SHA-256 `5d0c6be8aa9a155fee23ba40e34360910c44f89619ed69845eef1b337a454953`
+in both guests. The candidate reserved a 32 GiB aligned heap
+inside 64 GiB and committed 2 MiB chunks at both usable ends. In
+each chunk a 16 KiB block had four resident pages on the first guest
+and one on the second. LibGC's `MADV_FREE` retained those pages, as
+permitted. A separate `MADV_DONTNEED` left zero resident pages.
+The block read back as zero and both adjacent blocks stayed intact.
+
+Both guests also reserved the 4 TiB cage with a 32 GiB guard,
+returned a page-aligned allocation and counted 16,384 atomic
+increments from two threads. Verify the binaries and the guest
+logs (including `qualified/geometry` and both replays) with `sha256sum -c SHA256` in
+`~/.local/share/manganese/arm64-geometry-8a5cadff/`.
+This exercises memory primitives. The full collector and browser
+still need qualification on both kernels.
+
 ### Rehearsing an upstream update
 
 The December 27 rehearsal compared the [pin](../wpt/ladybird.rev) with

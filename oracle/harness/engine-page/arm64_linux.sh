@@ -14,6 +14,9 @@ fail() {
 : "${ARM64_LIBSTDCXX:?set ARM64_LIBSTDCXX to Alpine aarch64 libstdc++-dev-15.2.0-r5.apk}"
 wpt_stage=$(mktemp -d "$TMPDIR/arm64.XXXXXXXX")
 digest=e1485cdb1f4b4d5ba46057520ad57aedffcbc3b4df3677729064b1189d339d1f
+if [ "$variant" = arm64-geometry ]; then
+    digest=c3aee4fa92a7c41d6ff844d2c5fcdf6f07d176627a54e227dfbc3bad225ac6a9
+fi
 cp "$CRABC_STATIC" "$wpt_stage/runtime.tar.xz"
 printf '%s  %s\n' "$digest" "$wpt_stage/runtime.tar.xz" | sha256sum -c -
 run_job tar -xJf "$wpt_stage/runtime.tar.xz" --strip-components=1 -C "$wpt_stage"
@@ -47,6 +50,7 @@ sha256sum /usr/bin/clang++ /usr/bin/ld.lld "$wpt_stage/runtime.tar.xz" \
 rustc -vV
 mv "$wpt_stage/probe" "$output/probe"
 case "$variant" in
+    arm64-geometry) . oracle/harness/engine-page/arm64_geometry.sh ;;
     arm64-ports|arm64-gc|arm64-page)
         . oracle/harness/engine-page/arm64_ports.sh
         if [ "$variant" = arm64-page ]; then

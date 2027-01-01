@@ -24,6 +24,12 @@ exec agent-admit -- docker run --rm -i --pull=never --platform linux/arm64 \
         chmod 500 /tmp/check
         case "$2" in
             probe) timeout 15 /tmp/check || { echo "Guest probe exited with $?" >&2; exit 1; } ;;
+            geometry)
+                cd /tmp
+                timeout 20 /tmp/check >result 2>&1 || { cat result >&2; exit 1; }
+                cat result >&2
+                test "$(tail -1 result)" = "MANGANESE_GEOMETRY pagesize=4096 sha256=$1" || exit 1
+                ;;
             gc)
                 cd /tmp
                 export MANGANESE_PAGE_TABLES=1 LIBGC_MARKER_THREADS=1 LIBGC_VERIFY_MINOR_GC=1
@@ -53,4 +59,7 @@ run_on_sentry "$wpt_stage/probe"
 case "$variant" in
     arm64-ports) run_on_sentry "$wpt_stage/arm64-ports" ;;
     arm64-gc) run_on_sentry "$wpt_stage/arm64-gc" gc ;;
+    arm64-geometry)
+        run_on_sentry "$wpt_stage/geometry" geometry
+        . oracle/harness/engine-page/arm64_aurora.sh ;;
 esac
