@@ -1,0 +1,121 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2420,6 +2420,7 @@
+  "ak",
+  "encoding_rs",
+  "getrandom 0.4.2",
++ "idna",
+  "ladybird_allocator",
+  "ladybird_build_support",
+  "libregex_compiler",
+--- a/Libraries/LibURL/Rust/Cargo.toml
++++ b/Libraries/LibURL/Rust/Cargo.toml
+@@ -10,10 +10,11 @@
+ ak = { path = "../../../AK/Rust" }
+ encoding_rs = "0.8.44"
+ getrandom = "0.4"
++idna = "=1.1.0"
+ ladybird_allocator = { path = "../../RustAllocator", optional = true }
+ libregex_compiler = { path = "../../LibRegex/Compiler/Rust" }
+ libregex_rust = { path = "../../LibRegex/Rust" }
+-libunicode_rust = { path = "../../LibUnicode/Rust", features = ["idna"] }
++libunicode_rust = { path = "../../LibUnicode/Rust" }
+ rustc-demangle = "0.1"
+
+ [features]
+--- a/Libraries/LibURL/Rust/src/lib.rs
++++ b/Libraries/LibURL/Rust/src/lib.rs
+@@ -67,15 +67,3 @@
+         on_origin(ctx, origin)
+     });
+ }
+-
+-// LibUnicode's C++ IDNA implementation is not linked into Rust unit tests.
+-#[cfg(test)]
+-#[unsafe(no_mangle)]
+-extern "C" fn unicode_rust_idna_to_ascii(
+-    _domain: *const u16,
+-    _domain_length: usize,
+-    _options: *const std::ffi::c_void,
+-    _context: *mut std::ffi::c_void,
+-    _on_success: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
+-) {
+-}
+--- a/Libraries/LibURL/Rust/src/url/host.rs
++++ b/Libraries/LibURL/Rust/src/url/host.rs
+@@ -8,11 +8,9 @@
+ use std::net::Ipv6Addr;
+
+ use super::UrlInput;
+-use libunicode_rust::idna::ToAsciiOptions;
+
+-fn idna_to_ascii(domain: UrlInput<'_>, options: ToAsciiOptions) -> Option<String> {
+-    libunicode_rust::idna::idna_to_ascii_utf16(&domain.to_utf16(), options)
+-}
++#[path = "url-idna.rs"]
++mod url_idna;
+
+ use super::HostKind;
+ use super::State;
+@@ -76,18 +74,7 @@
+         //     Transitional_Processing set to false,
+         //     VerifyDnsLength set to beStrict,
+         //     and IgnoreInvalidPunycode set to false. [UTS46]
+-        let result = idna_to_ascii(
+-            domain,
+-            ToAsciiOptions {
+-                check_hyphens: be_strict,
+-                check_bidi: true,
+-                check_joiners: true,
+-                use_std3_ascii_rules: be_strict,
+-                transitional_processing: false,
+-                verify_dns_length: be_strict,
+-                ignore_invalid_punycode: false,
+-            },
+-        );
++        let result = url_idna::to_ascii(&domain.to_utf16(), be_strict);
+
+         // 2. If result is a failure value, domain-to-ASCII validation error, return failure.
+         let Some(result) = result else {
+@@ -116,20 +103,7 @@
+         //     and IgnoreInvalidPunycode set to false
+         //  is a failure value, domain-to-ASCII validation error. [UTS46]
+         #[cfg(feature = "debug-validation-errors")]
+-        if idna_to_ascii(
+-            domain,
+-            ToAsciiOptions {
+-                check_hyphens: false,
+-                check_bidi: true,
+-                check_joiners: true,
+-                use_std3_ascii_rules: false,
+-                transitional_processing: false,
+-                verify_dns_length: false,
+-                ignore_invalid_punycode: false,
+-            },
+-        )
+-        .is_none()
+-        {
++        if url_idna::to_ascii(&domain.to_utf16(), false).is_none() {
+             report_validation_error(State::Host, 0, None, "domain-to-ASCII");
+         }
+
+@@ -153,18 +127,7 @@
+         //     Transitional_Processing set to false,
+         //     VerifyDnsLength set to beStrict,
+         //     and IgnoreInvalidPunycode set to false. [UTS46]
+-        let ascii_domain = idna_to_ascii(
+-            domain,
+-            ToAsciiOptions {
+-                check_hyphens: be_strict,
+-                check_bidi: true,
+-                check_joiners: true,
+-                use_std3_ascii_rules: be_strict,
+-                transitional_processing: false,
+-                verify_dns_length: be_strict,
+-                ignore_invalid_punycode: false,
+-            },
+-        );
++        let ascii_domain = url_idna::to_ascii(&domain.to_utf16(), be_strict);
+
+         // 2. If result is a failure value, domain-to-ASCII validation error, return failure.
+         let Some(ascii_domain) = ascii_domain else {

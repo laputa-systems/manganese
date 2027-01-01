@@ -57,7 +57,7 @@ CARGO_BUILD_FINGERPRINT=content cargo build -Zchecksum-freshness --release --lib
     -p compositor_core -p libcompositing_rust -p libfetch_rust -p libgc_rust -p libgc_api_test -p libgfx_rust -p libhttp_rust \
     -p libipc_rust -p libregex_rust -p libtextcodec_rust -p libunicode_rust -p liburl_rust -p libwebcommon_rust \
     -p libxml_rust -p libweb_bindings_rust -p libweb_rust_ffi_headers \
-    --features=allocator,libhttp_rust/cpp,libfetch_rust/cpp,libipc_rust/cpp_transport,libunicode_rust/idna >"$stage/artifacts"
+    --features=allocator,libhttp_rust/cpp,libfetch_rust/cpp,libipc_rust/cpp_transport >"$stage/artifacts"
 
 jaq -ne -f "$patches/interpreter.jaq" "$stage/artifacts" >/dev/null || {
     echo 'expected only the Wasm interpreter' >&2
@@ -80,6 +80,7 @@ while IFS= read -r object; do
     case "$object" in
         Tests/*|Libraries/LibTest/*) echo "test in page link: $object" >&2; exit 1 ;;
         */LibGfx.dir/ImageFormats/JPEGWriter.cpp.o) continue ;;
+        */LibUnicode.dir/IDNA.cpp.o) continue ;;
         */LibCrypto.dir/Authentication/HMAC.cpp.o|*/LibCrypto.dir/Hash/Hash.cpp.o|*/LibCrypto.dir/OpenSSLRandom.cpp.o) continue ;;
         */LibWebCommon.dir/HTML/RendererSeed.cpp.o) continue ;;
         */LibRequests/*/Request.cpp.o) ;;
@@ -94,7 +95,7 @@ done <"$stage/cpp" >"$stage/page-objects"
 jaq -er --arg march "$march" --arg root "$PWD" --arg ports "$ports" --rawfile page "$stage/page-objects" -f "$patches/objects.jaq" \
     "$build/compile_commands.json" >"$stage/units"
 units=$(wc -l <"$stage/units")
-test "$units" -eq 947 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
+test "$units" -eq 946 || { echo 'unexpected CPU, LibWeb or test objects' >&2; exit 1; }
 awk 'FNR == NR { selected[$1] = 1; next }
     !($1 in selected) { print "missing page or CSS object", $1; lost++ }
     END { if (lost) exit 1 }' "$stage/units" "$stage/css-objects" "$stage/page-objects" >&2

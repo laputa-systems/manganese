@@ -304,6 +304,7 @@ if [ "$variant" = static ]; then
         Libraries/LibGfx/Font/Typeface.h \
         Services/Compositor/FontSkia.cpp Libraries/LibGC/HeapBlock.cpp Services/Compositor/SkiaBackendContext.cpp \
         AK/Rust/src/lib.rs AK/Rust/src/region.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
+        Libraries/LibURL/Rust/Cargo.toml Libraries/LibURL/Rust/src/lib.rs Libraries/LibURL/Rust/src/url/host.rs \
         Libraries/LibURL/Rust/src/url/scheme.rs Libraries/LibCrypto/Rust/src/lib.rs \
         Libraries/LibCrypto/Rust/Cargo.toml Libraries/LibWebView/Rust/Cargo.toml \
         Libraries/LibCrypto/Rust/src/openssl.rs Libraries/LibCrypto/Rust/src/sys.rs \
@@ -351,6 +352,9 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/grapheme.patch"
     sha256sum "$patches/list-format.patch" "$patches/grapheme.patch"
     cp Cargo.lock "$root/Cargo.lock"
+    cp "$patches/url-idna.rs" "$root/Libraries/LibURL/Rust/src/url/"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/url-idna.patch"
+    sha256sum "$patches/url-idna.patch" "$patches/url-idna.rs"
     mkdir -p "$root/Libraries/LibJS/Rust/src/unicode"
     cp "$patches/normalization.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/normalization.patch"

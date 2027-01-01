@@ -847,7 +847,7 @@ during LibGC startup on a narrower virtual CPU. Both C libraries stopped
 with SIGILL before `--version` ran. The static overlay now applies
 Ladybird's x86-64-v2 target to the command database, including facade
 inputs. The Rust donor archives and the shell use that target too.
-[Select](objects.jaq) exactly 928 page and 23 collector test units
+[Select](objects.jaq) exactly 923 page and 23 collector test units
 from the pin. Require a compile command per retained unit and check the
 test count separately. Never fall back to native objects from test-web.
 Other archives and the host still require their own portability checks.
@@ -1148,8 +1148,9 @@ Verify the local records under
 `sha256sum -c SHA256`. The check stops before the final browser link.
 The earlier selection still referenced OpenSSL and ICU4C. The
 [page link](archives.sh) now excludes the unused RendererSeed,
-HMAC, Hash and OpenSSLRandom objects and requires 924 page and 23
-collector C++ units. Both targets use this selector. The port set
+HMAC, Hash and OpenSSLRandom objects. [LibURL host conversion](../engine-closure/README.md#liburl-host-conversion)
+also replaces the ICU4C IDNA object. Both targets select 923 page
+and 23 collector C++ units. The port set
 omits OpenSSL and the archive list rejects libcrypto and libssl.
 [Both browser links](browser_linux.sh) also require an unstripped
 symbol table without OpenSSL entry points. Keep the host donor for
