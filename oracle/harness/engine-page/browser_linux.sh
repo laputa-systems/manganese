@@ -6,6 +6,22 @@ set -eu
 wpt_stage=$1
 out=$2
 runtime=$3
+
+check_browser_symbols() {
+    llvm-nm --defined-only -j "$1" >"$wpt_stage/crypto-symbols" || return 1
+    awk '
+        /^main$/ { symbols=1 }
+        /^(OPENSSL_|OpenSSL_|OSSL_|EVP_|CRYPTO_|SSL_|X509_|RAND_bytes$)/ {
+            print "unexpected OpenSSL symbol:", $0
+            bad=1
+            exit
+        }
+        END {
+            if (!bad && !symbols) print "missing browser symbols"
+            exit (bad || !symbols)
+        }' "$wpt_stage/crypto-symbols" >&2
+}
+
 harness=$PWD/oracle/harness/engine-page
 mkdir -p "$TMPDIR/target" "$out/host"
 inspector=crates/manganese/src/devtools/inspector.rs
@@ -165,6 +181,7 @@ set -- bwrap --die-with-parent --unshare-user --dev-bind / / "$@" \
 "$@" sh scripts/native native-release >&2
 binary="$out/host/x86_64-unknown-linux-musl/release/manganese"
 require_static_pie "$binary" "$wpt_stage"
+check_browser_symbols "$binary"
 require_gc_link "$PAGE_MAP" "$wpt_stage"
 sh "$harness/measure.sh" "$PAGE_MAP" >"$wpt_stage/link.tsv"
 cp "$binary" "$wpt_stage/manganese"
@@ -177,6 +194,7 @@ if [ "$runtime" = crabc-browser ]; then
     "$@" sh "$harness/crabc_linux.sh" "$wpt_stage" "$runtime" browser >&2
     candidate=$wpt_stage/crabc-browser
     require_static_pie "$candidate/manganese" "$candidate"
+    check_browser_symbols "$candidate/manganese"
     mv "$candidate/browser.trace" "$out/browser-crabc.trace"
     mv "$candidate/manganese" "$out/manganese-crabc"
     wc -c "$out/manganese-crabc"

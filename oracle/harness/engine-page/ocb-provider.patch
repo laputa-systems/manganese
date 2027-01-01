@@ -1,0 +1,352 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2139,6 +2139,7 @@
+  "hmac 0.13.0",
+  "ml-dsa",
+  "ml-kem",
++ "oxi-ssl-symm",
+  "p256",
+  "p384",
+  "p521",
+@@ -3148,6 +3149,16 @@
+ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+ [[package]]
++name = "oxi-ssl-symm"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c11bfe4e2864d819dab0af7733a315b249c0f9064d031c7fd0f059b71eba9c4c"
++dependencies = [
++ "subtle",
++ "zeroize",
++]
++
++[[package]]
+ name = "p256"
+ version = "0.14.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -5543,9 +5554,9 @@
+
+ [[package]]
+ name = "zeroize"
+-version = "1.9.1"
++version = "1.9.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
++checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+ dependencies = [
+  "zeroize_derive",
+ ]
+--- a/Libraries/LibCrypto/Rust/Cargo.toml
++++ b/Libraries/LibCrypto/Rust/Cargo.toml
+@@ -3,6 +3,9 @@
+ version = "0.1.0"
+ edition = "2024"
+
++[features]
++webview-xpi = []
++
+ [dependencies]
+ ak = { path = "../../../AK/Rust" }
+ aes = { version = "=0.8.4", features = ["zeroize"] }
+@@ -11,6 +14,7 @@
+ cipher = { version = "=0.4.4", features = ["zeroize"] }
+ ctr = { version = "=0.9.2", features = ["zeroize"] }
+ ghash = { version = "=0.5.1", features = ["zeroize"] }
++oxi-ssl-symm = { version = "=1.0.0", default-features = false }
+ polyval = { version = "=0.6.2", features = ["zeroize"] }
+ graviola = { git = "https://github.com/laputa-systems/graviola", rev = "79dee399cca98e126ca2cd1f81f517a887af639e" }
+
+@@ -36,7 +40,7 @@
+ sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
+ subtle = "=2.6.1"
+ tiny-keccak = { version = "=2.0.2", features = ["cshake", "kmac"] }
+-zeroize = { version = "=1.9.1", features = ["alloc"] }
++zeroize = { version = "=1.9.2", features = ["alloc"] }
+
+ [lints]
+ workspace = true
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -21,9 +21,8 @@
+ use graviola::signing::eddsa::{Ed25519SigningKey, Ed25519VerifyingKey};
+ use zeroize::Zeroizing;
+ use key::Key;
+-use openssl::{Cipher, CipherContext};
+ #[cfg(test)]
+-use openssl::{Pkey, end_parameter};
++use openssl::{Cipher, CipherContext, Pkey, end_parameter};
+
+ mod aes_block;
+ mod aes_gcm_parameters;
+@@ -33,11 +32,13 @@
+ mod key;
+ mod key_info;
+ mod ml;
++#[cfg(any(test, feature = "webview-xpi"))]
+ mod openssl;
+ #[path = "page-rng.rs"]
+ mod page_rng;
+ use page_rng::PageRng;
+ mod rsa;
++#[cfg(any(test, feature = "webview-xpi"))]
+ mod sys;
+
+ pub use ec::{
+@@ -58,6 +59,7 @@
+     mldsa_read_public_key, mldsa_sign, mldsa_verify, mlkem_decapsulate, mlkem_encapsulate, mlkem_generate_key_pair,
+     mlkem_private_key_from_seed, mlkem_public_bytes, mlkem_read_public_key,
+ };
++#[cfg(any(test, feature = "webview-xpi"))]
+ pub use openssl::{XpiDigest, verify_detached_xpi_signature, verify_xpi_ecdsa_signature};
+ pub use rsa::{
+     RsaSignaturePadding, rsa_export_der, rsa_export_jwk_integer, rsa_export_public_exponent, rsa_generate_key_pair,
+@@ -544,54 +546,6 @@
+     }
+ }
+
+-/// Encrypts `input`, giving the ciphertext followed by a tag of `tag_length` bytes, or decrypts such a ciphertext.
+-fn aead(
+-    cipher: Cipher,
+-    encrypt: bool,
+-    key: &[u8],
+-    iv: &[u8],
+-    additional_data: &[u8],
+-    tag_length: usize,
+-    input: &[u8],
+-) -> Result<Vec<u8>, CryptoError> {
+-    let (input, tag) = if encrypt {
+-        (input, None)
+-    } else {
+-        let split_index = input
+-            .len()
+-            .checked_sub(tag_length)
+-            .ok_or(CryptoError::Invalid("Ciphertext too short"))?;
+-        let (ciphertext, tag) = input.split_at(split_index);
+-        (ciphertext, Some(tag))
+-    };
+-
+-    let mut context = CipherContext::create()?;
+-    context.init(encrypt, Some(cipher), None, None)?;
+-    context.set_iv_length(iv.len())?;
+-    // NB: In OCB mode the tag length can only be set before the IV is; otherwise a default length is used.
+-    let ocb_ciphers = [sys::EVP_aes_128_ocb, sys::EVP_aes_192_ocb, sys::EVP_aes_256_ocb].map(Cipher::from_static);
+-    if ocb_ciphers.contains(&cipher) {
+-        context.set_tag_length(tag_length)?;
+-    }
+-    context.init(encrypt, None, Some(key), Some(iv))?;
+-    if let Some(tag) = tag {
+-        context.set_tag(tag)?;
+-    }
+-    context.add_additional_data(additional_data)?;
+-
+-    let mut output = Vec::with_capacity(input.len() + tag_length);
+-    // NB: OpenSSL writes a plaintext out before it checks its tag, and a failed finalization does not count the
+-    //     bytes it wrote.
+-    context
+-        .update(input, &mut output)
+-        .and_then(|()| context.finalize(&mut output))
+-        .inspect_err(|_| key::clear_allocation(&mut output))?;
+-    if encrypt {
+-        output.extend_from_slice(&context.tag(tag_length)?);
+-    }
+-    Ok(output)
+-}
+-
+ /// AES-GCM encryption, giving the ciphertext followed by a tag of `tag_length` bytes, or decryption of such a
+ /// ciphertext.
+ pub fn aes_gcm_cipher(
+@@ -620,6 +574,30 @@
+     }.map_err(|_| CryptoError::Backend)
+ }
+
++fn ocb<C: oxi_ssl_symm::BlockCipher>(
++    cipher: oxi_ssl_symm::AesOcb<C>,
++    encrypt: bool,
++    input: &[u8],
++    iv: &[u8],
++    additional_data: &[u8],
++    tag_size: usize,
++) -> Result<Vec<u8>, CryptoError> {
++    if encrypt {
++        let mut output = Vec::with_capacity(input.len() + tag_size);
++        output.extend_from_slice(input);
++        output.resize(input.len() + tag_size, 0);
++        let (message, tag) = output.split_at_mut(input.len());
++        cipher.encrypt_in_place_detached(iv, additional_data, message, tag).map_err(|_| CryptoError::Backend)?;
++        Ok(output)
++    } else {
++        let split = input.len().checked_sub(tag_size).ok_or(CryptoError::Invalid("Ciphertext too short"))?;
++        let (ciphertext, tag) = input.split_at(split);
++        let mut output = ciphertext.to_vec();
++        cipher.decrypt_in_place_detached(iv, additional_data, &mut output, tag).map_err(|_| CryptoError::Backend)?;
++        Ok(output)
++    }
++}
++
+ pub fn aes_ocb_cipher(
+     encrypt: bool,
+     key: &[u8],
+@@ -628,17 +606,20 @@
+     additional_data: &[u8],
+     tag_length: usize,
+ ) -> Result<Vec<u8>, CryptoError> {
+-    let tag_length_bytes = tag_length / 8;
+-    if !(1..=16).contains(&tag_length_bytes) {
++    use oxi_ssl_symm::{Aes128Ocb, Aes192Ocb, Aes256Ocb};
++    let tag_size = tag_length / 8;
++    if !(1..=16).contains(&tag_size) {
+         return Err(CryptoError::Invalid("Invalid AES-OCB tag length"));
+     }
+-    let cipher = Cipher::from_static(match key.len() {
+-        16 => sys::EVP_aes_128_ocb,
+-        24 => sys::EVP_aes_192_ocb,
+-        32 => sys::EVP_aes_256_ocb,
+-        _ => return Err(CryptoError::Invalid("Invalid AES-OCB key length")),
+-    });
+-    aead(cipher, encrypt, key, iv, additional_data, tag_length_bytes, input)
++    if let Ok(key) = key.try_into() {
++        ocb(Aes128Ocb::new(key), encrypt, input, iv, additional_data, tag_size)
++    } else if let Ok(key) = key.try_into() {
++        ocb(Aes192Ocb::new(key), encrypt, input, iv, additional_data, tag_size)
++    } else if let Ok(key) = key.try_into() {
++        ocb(Aes256Ocb::new(key), encrypt, input, iv, additional_data, tag_size)
++    } else {
++        Err(CryptoError::Invalid("Invalid AES-OCB key length"))
++    }
+ }
+
+ pub fn chacha20_poly1305_cipher(
+--- a/Libraries/LibCrypto/Rust/src/openssl.rs
++++ b/Libraries/LibCrypto/Rust/src/openssl.rs
+@@ -91,6 +91,7 @@
+ owned!(MacContext, EVP_MAC_CTX, EVP_MAC_CTX_free);
+ #[cfg(test)]
+ owned!(SignatureAlgorithm, EVP_SIGNATURE, EVP_SIGNATURE_free);
++#[cfg(test)]
+ owned!(CipherContext, EVP_CIPHER_CTX, EVP_CIPHER_CTX_free);
+ owned!(
+     /// A big number, which is cleared when it is freed.
+@@ -731,9 +732,11 @@
+     Ok(())
+ }
+
++#[cfg(test)]
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub(crate) struct Cipher(*const sys::EVP_CIPHER);
+
++#[cfg(test)]
+ impl Cipher {
+     pub(crate) fn from_static(getter: unsafe extern "C" fn() -> *const sys::EVP_CIPHER) -> Self {
+         // SAFETY: The getters return static ciphers.
+@@ -742,10 +745,13 @@
+ }
+
+ // NB: OpenSSL takes cipher input lengths as int, so input goes to it in pieces of at most this size.
++#[cfg(test)]
+ const MAXIMUM_UPDATE_LENGTH: usize = 1 << 30;
+ // NB: Cipher updates write at most a block, or a key wrap's integrity check, more than their input.
++#[cfg(test)]
+ const MAXIMUM_UPDATE_GROWTH: usize = 32;
+
++#[cfg(test)]
+ impl CipherContext {
+     pub(crate) fn create() -> Result<Self, CryptoError> {
+         // SAFETY: Making a context takes no arguments.
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -22,7 +22,7 @@
+ }
+
+ #[cfg(test)]
+-opaque_types!(EVP_KDF, EVP_KDF_CTX, EVP_MAC, EVP_MAC_CTX, EVP_SIGNATURE, EVP_MD, EVP_MD_CTX);
++opaque_types!(EVP_KDF, EVP_KDF_CTX, EVP_MAC, EVP_MAC_CTX, EVP_SIGNATURE, EVP_MD, EVP_MD_CTX, EVP_CIPHER, EVP_CIPHER_CTX);
+
+ opaque_types!(
+     BIO,
+@@ -38,8 +38,6 @@
+     ASN1_OBJECT,
+     BIGNUM,
+     ECDSA_SIG,
+-    EVP_CIPHER,
+-    EVP_CIPHER_CTX,
+     EVP_PKEY,
+     EVP_PKEY_CTX,
+     OSSL_LIB_CTX,
+@@ -69,8 +67,11 @@
+
+ #[cfg(test)]
+ pub(crate) const EVP_CIPHER_CTX_FLAG_WRAP_ALLOW: c_int = 0x1;
++#[cfg(test)]
+ pub(crate) const EVP_CTRL_AEAD_SET_IVLEN: c_int = 0x9;
++#[cfg(test)]
+ pub(crate) const EVP_CTRL_AEAD_GET_TAG: c_int = 0x10;
++#[cfg(test)]
+ pub(crate) const EVP_CTRL_AEAD_SET_TAG: c_int = 0x11;
+
+ unsafe extern "C" {
+@@ -211,7 +212,10 @@
+         output_length: *mut usize,
+         output_size: usize,
+     ) -> c_int;
++}
+
++#[cfg(test)]
++unsafe extern "C" {
+     pub(crate) fn EVP_CIPHER_CTX_new() -> *mut EVP_CIPHER_CTX;
+     pub(crate) fn EVP_CIPHER_CTX_free(context: *mut EVP_CIPHER_CTX);
+     pub(crate) fn EVP_CIPHER_get_key_length(cipher: *const EVP_CIPHER) -> c_int;
+@@ -241,40 +245,27 @@
+         argument: c_int,
+         pointer: *mut c_void,
+     ) -> c_int;
+-    #[cfg(test)]
+     pub(crate) fn EVP_CIPHER_CTX_set_flags(context: *mut EVP_CIPHER_CTX, flags: c_int);
+-    #[cfg(test)]
+     pub(crate) fn EVP_CIPHER_CTX_set_padding(context: *mut EVP_CIPHER_CTX, padding: c_int) -> c_int;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_128_cbc() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_192_cbc() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_256_cbc() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_128_ctr() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_192_ctr() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_256_ctr() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_128_gcm() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_192_gcm() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_256_gcm() -> *const EVP_CIPHER;
+     pub(crate) fn EVP_aes_128_ocb() -> *const EVP_CIPHER;
+     pub(crate) fn EVP_aes_192_ocb() -> *const EVP_CIPHER;
+     pub(crate) fn EVP_aes_256_ocb() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_128_wrap() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_192_wrap() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_aes_256_wrap() -> *const EVP_CIPHER;
+-    #[cfg(test)]
+     pub(crate) fn EVP_chacha20_poly1305() -> *const EVP_CIPHER;
++}
+
++unsafe extern "C" {
+     pub(crate) fn EVP_PKEY_free(key: *mut EVP_PKEY);
+     pub(crate) fn EVP_PKEY_up_ref(key: *mut EVP_PKEY) -> c_int;
+     #[cfg(test)]
+--- a/Libraries/LibWebView/Rust/Cargo.toml
++++ b/Libraries/LibWebView/Rust/Cargo.toml
+@@ -16,7 +16,7 @@
+ getrandom = "0.4"
+ ladybird_allocator = { path = "../../RustAllocator", optional = true }
+ libcompress_rust = { path = "../../LibCompress/Rust" }
+-libcrypto_rust = { path = "../../LibCrypto/Rust" }
++libcrypto_rust = { path = "../../LibCrypto/Rust", features = ["webview-xpi"] }
+ libhttp_rust = { path = "../../LibHTTP/Rust" }
+ libwebcommon_rust = { path = "../../LibWebCommon/Rust" }
+ libunicode_rust = { path = "../../LibUnicode/Rust", features = ["idna"] }

@@ -96,6 +96,58 @@ mod aes_authenticated_checks {
     }
 
     #[test]
+    fn ocb_records_and_tag_lengths() {
+        for key_size in [16, 24, 32] {
+            let key = input(key_size);
+            for nonce_size in 1..=15 {
+                let iv = input(nonce_size);
+                for tag in [64, 96, 128] {
+                    for (size, aad_size) in [(0, 0), (0, 16), (1, 1), (15, 17), (16, 0), (17, 15), (32, 32), (255, 47)] {
+                        let plain = input(size);
+                        let aad = input(aad_size);
+                        let case = format!("OCB key={key_size} nonce={nonce_size} tag={tag} message={size} aad={aad_size}");
+                        let mut record = compare(
+                            aes_ocb_cipher(true, &key, &plain, &iv, &aad, tag),
+                            donor::aes_ocb_cipher(true, &key, &plain, &iv, &aad, tag),
+                            &case,
+                        ).unwrap();
+                        assert_eq!(record.len(), size + tag / 8, "{case}");
+                        let open = |record: &[u8]| compare(
+                            aes_ocb_cipher(false, &key, record, &iv, &aad, tag),
+                            donor::aes_ocb_cipher(false, &key, record, &iv, &aad, tag),
+                            &case,
+                        );
+                        assert_eq!(open(&record).as_ref(), Some(&plain), "{case}");
+                        *record.last_mut().unwrap() ^= 1;
+                        assert!(open(&record).is_none(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ocb_validation_order() {
+        for (key_size, nonce_size, tag, size) in [
+            (0, 0, 0, 0), (15, 0, 64, 0), (16, 0, 128, 16), (16, 16, 128, 16),
+            (24, 12, 136, 17), (32, 12, 96, 11), (33, 12, 128, 16),
+        ] {
+            let key = input(key_size);
+            let nonce = input(nonce_size);
+            let data = input(size);
+            for encrypt in [true, false] {
+                let case = format!("OCB key={key_size} nonce={nonce_size} tag={tag} input={size} encrypt={encrypt}");
+                let result = compare(
+                    aes_ocb_cipher(encrypt, &key, &data, &nonce, &[], tag),
+                    donor::aes_ocb_cipher(encrypt, &key, &data, &nonce, &[], tag),
+                    &case,
+                );
+                assert_eq!(result.is_some(), encrypt && size == 11, "{case}");
+            }
+        }
+    }
+
+    #[test]
     fn gcm_validation_order() {
         for (key_size, iv_size, tag, size) in [
             (0, 0, 16, 0), (15, 12, 16, 16), (33, 12, 16, 0), (16, 0, 16, 16),
