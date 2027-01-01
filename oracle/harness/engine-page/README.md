@@ -2974,6 +2974,28 @@ them within the existing package budget. The browser checks that
 the package remains enabled before replying with `application/wasm`.
 Package documents keep their stricter built-in policy.
 
+Run [suite_worker.py](suite_worker.py) with the same browser and suite.
+It uses one disposable profile for two launches. Allow time for the
+package's real 30-second alarm. The debugger watches registration,
+checks the eight event subscriptions, reads the schedule and retires
+the worker. Each retirement must leave a dead session and exactly one
+destruction event. The test requires a single service worker target
+for each generation, including after two consecutive subtitle requests.
+
+```sh
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 --wait 30m -- \
+    unshare -Urn python3 -B oracle/harness/engine-page/suite_worker.py \
+    --browser "$BROWSER" --suite "$SUITE"
+```
+
+The recording at the YouTube origin can request its own subtitles.
+Another origin has no sender API and a cross-tab request is denied.
+After the first eviction a message must start the next worker without
+changing the alarm. After the second, wait for a new registration
+before sending any message. The Tansu import timer must advance by
+one minute. On relaunch, verify a fresh schedule and actual subtitle
+delivery. The fixture has no Tansu account and imports no live data.
+
 The following checks use the earlier distribution at `7e3cbdc`.
 The [loader](extensions_linux.rs) reads the suite's descriptive
 fields, checks its minimum major against the browser product and

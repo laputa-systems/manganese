@@ -625,8 +625,7 @@ This is the single plan for this repository: all current and future work, and th
   remote scripts and embedded objects. Only the granted worker compiled
   Wasm. The preview passed 105 focused Rust tests and 102 journeys.
   Verify `SHA256SUMS` in `~/.local/share/manganese/worker-policy-5689132`
-  and `~/.local/share/manganese/suite-2653716f`. Worker recovery
-  (MNG-46) and the Tansu save flow remain open.
+  and `~/.local/share/manganese/suite-2653716f`.
 
   **Optional HTTPS access (MNG-44).** Both `831853ad` controls lacked
   `chrome.permissions.contains`. The Crabc `6e4a0613` and musl
@@ -640,6 +639,18 @@ This is the single plan for this repository: all current and future work, and th
   journeys and 178 protected documents. Verify `SHA256` under
   `~/.local/share/manganese/optional-6e4a0613`. Debugger-assisted local
   checks leave the standalone desktop and live workflows open.
+
+  **Installed worker recovery (MNG-46).** The [suite test](../oracle/harness/engine-page/suite_worker.py)
+  found one registered worker per generation in both previews above.
+  Each checked all eight event subscriptions and exact subtitle output.
+  A message woke a second worker after eviction. The original Tansu
+  alarm woke the third without a message and advanced by 60 seconds.
+  Relaunch with the same empty account profile gave a fourth worker
+  and a fresh schedule. A separate origin had no sender API and a
+  cross-tab request failed. Mutating the package, registration stream,
+  worker generation, sender or timer expectation failed the checks.
+  Verify `SHA256` under `~/.local/share/manganese/worker-session-e8ce90aa`.
+  Tansu save and the individual suite workflows need separate checks.
 
   **Extension notifications and clipboard (MNG-47, partial).**
   At `887b3cde` the earlier suite's pending-copy frame check still
