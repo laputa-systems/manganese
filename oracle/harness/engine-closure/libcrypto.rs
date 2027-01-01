@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod parity {
-    use super::{ShaHashKind, end_parameter, hmac_sign, openssl, sha_digest, utf8_parameter};
+    use super::{ShaHashKind, end_parameter, hmac_sign, openssl, sha_digest};
 
     #[test]
     fn hashes_match_reference() {
@@ -12,7 +12,7 @@ mod parity {
                 assert_eq!(sha_digest(kind, &message).ok().unwrap(), old);
                 for size in [0, 1, 16, 64, 65, 128, 129, 256] {
                     let key = vec![0x0b; size];
-                    let params = [utf8_parameter(c"digest", kind.name()), end_parameter()];
+                    let params = [openssl::utf8_parameter(c"digest", kind.name()), end_parameter()];
                     let tag = openssl::mac(c"HMAC", &key, &message, old.len(), &params).ok().unwrap();
                     assert_eq!(hmac_sign(kind, &key, &message).ok().unwrap(), tag);
                 }

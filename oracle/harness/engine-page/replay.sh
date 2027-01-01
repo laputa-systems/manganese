@@ -258,6 +258,8 @@ if [ "$variant" = static ]; then
         AK/Rust/src/lib.rs AK/Rust/src/region.rs AK/Random.cpp Libraries/LibURL/Rust/src/origin.rs \
         Libraries/LibURL/Rust/src/url/scheme.rs Libraries/LibCrypto/Rust/src/lib.rs \
         Libraries/LibCrypto/Rust/Cargo.toml \
+        Libraries/LibCrypto/Rust/src/openssl.rs Libraries/LibCrypto/Rust/src/sys.rs \
+        Libraries/LibCrypto/Rust/src/key.rs \
         Libraries/LibJS/Rust/Cargo.toml Libraries/LibJS/Rust/src/unicode.rs \
         Libraries/LibJS/Rust/src/runtime/finalization_registry.rs \
         Libraries/LibJS/Rust/src/random.rs Libraries/LibWeb/Rust/src/crypto/crypto.rs \
@@ -296,8 +298,13 @@ if [ "$variant" = static ]; then
     cp "$patches/normalization.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/normalization.patch"
     sha256sum "$patches/normalization.patch" "$patches/normalization.rs"
+    cp "$patches/casing.rs" "$patches/greek.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/casing.patch"
+    sha256sum "$patches/casing.patch" "$patches/casing.rs" "$patches/greek.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/graviola.patch"
     sha256sum "$patches/graviola.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/derivation.patch"
+    sha256sum "$patches/derivation.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"
     sha256sum "$patches/html-syntax-parsing.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-nodes.patch"

@@ -110,6 +110,7 @@ if [ "$#" -eq 1 ]; then
     expect 0 '' '' --script="$harness/large-arrays.js"
     expect 0 '' '' --script="$harness/hypot.js"
     expect 0 '' '' --script="$harness/normalization.js"
+    expect 0 '' '' --script="$harness/casing.js"
     printf '%s' 'globalThis.executed = (globalThis.executed || 0) + 1; export default 17;' >dual.js
     printf '%s' '{"answer":"π"}' >dual.json
     printf '%s' 'throw new Error("must stay text");' >raw.js

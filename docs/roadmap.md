@@ -35,11 +35,15 @@ This is the single plan for this repository: all current and future work, and th
   digest below and run `llvm-nm -j --defined-only "$published"` to
   reproduce. The network transport already uses Rustls and Graviola.
   The amd64 static replay now uses [Graviola and RustCrypto](../oracle/harness/engine-closure/README.md#ladybird-digest-and-hmac-providers)
-  for all seven LibCrypto digest and HMAC variants. Both browser builds
-  matched the 15 loopback WebCrypto fields from `d7a1362e`. Their two
-  entry points no longer call OpenSSL directly. Other operations still
-  use it. The musl link map still attributes 3,461,957 text bytes to
-  `libcrypto.a`. Keep the gate closed until the complete link inventory,
+  for all seven LibCrypto digest, HMAC, HKDF and PBKDF2 variants.
+  It uses tiny-keccak for cSHAKE and KMAC. Differential checks against
+  the pinned donor include key and output limits and invalid inputs.
+  Both amd64 builds matched the 15 loopback WebCrypto fields from
+  `6bc993e8`. Argon2, public-key operations, block ciphers and certificate
+  handling still use OpenSSL. The musl link map still attributes
+  3,461,957 text bytes to `libcrypto.a`. The Crabc trace includes 1,063
+  distinct libcrypto members before section collection.
+  Keep the gate closed until the complete link inventory,
   WebCrypto and certificate checks pass on both architectures.
   A stripped symbol table cannot establish absence.
 
@@ -49,10 +53,13 @@ This is the single plan for this repository: all current and future work, and th
   can allocate the whole output before LibJS checks its length.
   The [bounded implementation](../oracle/harness/engine-closure/README.md#libjs-normalization)
   and that producer each passed 400,680 Unicode 17 comparisons.
+  [JavaScript case mapping](../oracle/harness/engine-closure/README.md#libjs-case-mapping)
+  also uses ICU4X for upper and lower case. The bounded adaptation of
+  node-build’s Greek rules matched 16,800 ICU 78.3 results.
   The Crabc and musl shells passed the UTF-16 controls. Both browsers
   retain ICU4C, including normalization for the C++ collator. Both
-  matched the 8,100 H07 normalization fields in isolation. The full
-  replay remains red. Both this build and the earlier hypot build
+  matched all 12,150 H07 casing and normalization fields in isolation.
+  The full replay remains red. Both this build and the earlier hypot build
   matched 12,928/21,850 observations on musl and lost the Crabc renderer
   to OOM after holdout. Keep segmentation separate because the producer
   documents dictionary differences.

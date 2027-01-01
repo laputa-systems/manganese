@@ -1,0 +1,81 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1538,4 +1538,26 @@
+
+ [[package]]
++name = "icu_casemap"
++version = "2.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "070f98b5b82798fcb93654bf96ed9f40064fc44c86f51a09ea711092cd5cc5be"
++dependencies = [
++ "icu_casemap_data",
++ "icu_collections",
++ "icu_locale_core",
++ "icu_properties",
++ "icu_provider",
++ "potential_utf",
++ "writeable",
++ "zerovec",
++]
++
++[[package]]
++name = "icu_casemap_data"
++version = "2.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "846b0857ca091204be3c874bc93daaf89d4777e8d2d20b0d3ffe8f671d98014b"
++
++[[package]]
+ name = "icu_collections"
+ version = "2.2.0"
+@@ -1545,4 +1567,5 @@
+  "displaydoc",
+  "potential_utf",
++ "serde",
+  "utf8_iter",
+  "yoke",
+@@ -2248,5 +2271,8 @@
+  "hashbrown 0.17.1",
+  "iced-x86",
++ "icu_casemap",
++ "icu_locale_core",
+  "icu_normalizer",
++ "icu_properties",
+  "indexmap",
+  "ladybird_allocator",
+@@ -2270,4 +2296,5 @@
+  "rustc-demangle",
+  "smallvec",
++ "writeable",
+ ]
+
+--- a/Libraries/LibJS/Rust/src/unicode.rs
++++ b/Libraries/LibJS/Rust/src/unicode.rs
+@@ -54,4 +54,5 @@
+ }
+
++mod casing;
+ mod normalization;
+ pub use normalization::NormalizationForm;
+@@ -94,4 +95,11 @@
+ ) -> Option<Utf16String> {
+     let locale_code_units: Option<Vec<u16>> = locale.map(|locale| locale.code_units().collect());
++    if mapping != CaseMapping::Titlecase {
++        return text.with_utf16_code_units(|units| {
++            casing::map_units(units, mapping == CaseMapping::Uppercase, locale_code_units.as_deref(), MAX_STRING_LENGTH)
++                .map(|output| Utf16String::from_utf16(&output))
++        });
++    }
++    // The remaining LibUnicode caller is titlecasing, which needs word boundaries.
+     map_text(text, |code_units, output| {
+         let (locale_pointer, locale_length) = locale_code_units
+--- a/Libraries/LibJS/Rust/Cargo.toml
++++ b/Libraries/LibJS/Rust/Cargo.toml
+@@ -18,4 +18,8 @@
+ #   python3 Meta/CMake/flatpak/generate-cargo-sources.py
+ [dependencies]
++icu_casemap = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
++icu_locale_core = "=2.4.0"
++icu_properties = "=2.2.0"
++writeable = "=0.6.4"
+ ak = { path = "../../../AK/Rust" }
+ foldhash = "0.2"

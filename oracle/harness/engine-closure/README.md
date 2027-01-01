@@ -374,6 +374,16 @@ links the donor's dynamic libcrypto to run the original implementations.
 The test compares 91 digests and 728 tags over seven algorithms, thirteen
 message lengths and eight key lengths including zero.
 
+The second overlay uses RustCrypto HKDF and PBKDF2 with the same
+seven hash choices, `subtle` for equality and `zeroize` for secret
+buffers including spare capacity. It uses `tiny-keccak` for cSHAKE and
+KMAC because the pinned SHA-3 library lacks both interfaces. The added
+lock entries are pbkdf2 0.13.0, tiny-keccak 2.0.2 and crunchy 0.2.4.
+[Derivation tests](derivation.rs) compare 266 HKDF and 336 PBKDF2
+results, including rejections. [cSHAKE and KMAC tests](xof.rs) exercise
+binary inputs, key limits and output lengths against the original donor
+functions. Only the test build compiles the old OpenSSL MAC wrapper.
+
 ```sh
 (
 set -eu
@@ -385,9 +395,19 @@ lib=Libraries/LibCrypto/Rust
 mkdir -p "$copy/$lib/src"
 cp Cargo.lock "$copy/"
 cp "$lib/Cargo.toml" "$copy/$lib/"
-cp "$lib/src/lib.rs" "$copy/$lib/src/"
+for file in lib openssl key sys; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
-cat "$patches/../engine-closure/libcrypto.rs" >>"$copy/$lib/src/lib.rs"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
+{
+    echo '#[cfg(test)] mod donor { use super::*; use openssl::utf8_parameter;'
+    awk '/^pub fn hkdf_derive_key\(/{copy=1}
+         /^pub fn timing_safe_compare\(/{copy=0}
+         /^pub fn kmac_validate_parameters\(/{copy=1}
+         /^pub fn argon2_validate_parameters\(/{copy=0}
+         copy' "$lib/src/lib.rs"
+    echo '}'
+    for file in libcrypto derivation xof; do cat "$patches/../engine-closure/$file.rs"; done
+} >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
 export CARGO_TARGET_DIR="$TMPDIR/crypto-test" RUSTC_WRAPPER=
@@ -405,11 +425,11 @@ agent-admit --memory-max 3G -- cpu-slot run --cpus 2 -- \
 )
 ```
 
-For each unstripped browser, inspect the two entry points separately
+For each unstripped browser, inspect the six entry points separately
 from the complete archive inventory.
 
 ```sh
-symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign)$' | paste -sd, -)
+symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign)$' | paste -sd, -)
 test -n "$symbols"
 llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 ```
@@ -417,9 +437,9 @@ llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
 `Runtime.evaluate` with promise resolution on each browser. Compare all
 fields with the previous build, including a rejected HMAC verification.
-The provider change covers digest and HMAC calls. Other LibCrypto
-operations, including key derivation, signature handling and block
-ciphers, still require OpenSSL.
+Argon2, public-key operations, certificate handling and block ciphers
+still require OpenSSL. Check both final link inventories even when
+the differential tests pass.
 
 ## ICU4X and Ladybird text mapping
 
@@ -510,13 +530,50 @@ remained. Check `link.tsv` for musl text contributions and
 `browser-crabc.trace` for Crabc archive inputs. Extraction alone cannot
 establish the number of bytes retained after section collection.
 
+### LibJS case mapping
+
+The static overlay uses ICU4X 2.2 for JavaScript upper and lower case.
+It separates runs at lone surrogates and enforces the LibJS limit in
+UTF-16 units as the mapper writes. Titlecase still uses LibUnicode.
+Greek uppercase needs locale-specific accent, dialytika and iota rules.
+[The adapted tables and logic](../engine-page/greek.rs) come from
+[node-build](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x/src/casing/greek.rs)
+under the [Unicode license](../engine-page/LICENSE-Unicode). The adapter
+uses compiled ICU4X properties and the same bounded writer as other locales.
+
+Run [the output-limit checks](casing.rs) separately from the locked
+browser build. The standalone test resolves transitive dependencies from
+the local cache. The JS shells also run [the public API cases](../engine-js/casing.js).
+
+```sh
+case_dir=$(mktemp -d "$TMPDIR/casing.XXXXXXXX")
+{
+    printf '%s\n' '[workspace]' '[package]' 'name = "case-test"' 'version = "0.1.0"' 'edition = "2024"' '[dependencies]'
+    awk '/^\+(icu_casemap|icu_locale_core|icu_properties|writeable) = / {print substr($0,2)}' oracle/harness/engine-page/casing.patch
+    printf '%s\n' '[[test]]' 'name = "casing"' "path = \"$PWD/oracle/harness/engine-closure/casing.rs\""
+} >"$case_dir/Cargo.toml"
+export RUSTC_WRAPPER=
+agent-admit --memory-max 2G -- cpu-slot run --cpus 2 -- \
+    cargo +1.98.0 test --offline -j2 --manifest-path "$case_dir/Cargo.toml" --test casing
+```
+
+For a differential check, concatenate each code point in U+0370–03FF
+and U+1F00–1FFF with each of seven sequences (empty, grave, acute,
+diaeresis, ypogegrammeni, acute then diaeresis, diaeresis then acute)
+and each of six suffixes (empty, ι, υ, ή, A, U+D800 followed by ι).
+Compare all 16,800 `toLocaleUpperCase('el')` results before and after
+the change using batches of 256 in the page harness. Plain ICU4X
+differed from Node with ICU 78.3 on 3,728 cases. The tailored mapper
+matched all 16,800. The new musl browser also matched the musl
+browser from `6bc993e8` on every case.
+
 Run the complete [page Intl comparison](../engine-page/page_intl.py)
-under its original limits. To isolate normalization, select the 2,025
+under its original limits. To isolate case mapping and normalization, select the 2,025
 `prototype` cases from the digest-checked Hydrogen rows after the
 inventory and defaults. Evaluate the unchanged [Intl probe](../intl/compare.py)
-in batches of 64 in the same page harness. Compare the last four fields
+in batches of 64 in the same page harness. Compare the last six fields
 of each result with those of the corresponding decoded reference row
-(NFC, NFD, NFKC, NFKD). This diagnostic omits other Intl observations
+(lowercase, uppercase, NFC, NFD, NFKC, NFKD). This diagnostic omits other Intl observations
 and cannot qualify the full persona.
 
 ## Source reduction

@@ -1,0 +1,381 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -812,4 +812,10 @@
+
+ [[package]]
++name = "crunchy"
++version = "0.2.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
++
++[[package]]
+ name = "crypto-bigint"
+ version = "0.7.11"
+@@ -2056,7 +2062,13 @@
+  "ak",
+  "graviola",
++ "hkdf",
+  "hmac 0.13.0",
++ "pbkdf2",
+  "sha1 0.11.0",
++ "sha2 0.11.1",
+  "sha3",
++ "subtle",
++ "tiny-keccak",
++ "zeroize",
+ ]
+
+@@ -3061,4 +3073,13 @@
+
+ [[package]]
++name = "pbkdf2"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
++dependencies = [
++ "digest 0.11.3",
++]
++
++[[package]]
+ name = "pem"
+ version = "3.0.6"
+@@ -4156,4 +4177,13 @@
+ ]
+
++[[package]]
++name = "tiny-keccak"
++version = "2.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
++dependencies = [
++ "crunchy",
++]
++
+ [[package]]
+ name = "tinystr"
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -18,3 +18,3 @@
+ use key::Key;
+-use openssl::{Cipher, CipherContext, Pkey, end_parameter, octet_string_parameter, uint_parameter, utf8_parameter};
++use openssl::{Cipher, CipherContext, Pkey, end_parameter, octet_string_parameter, uint_parameter};
+
+@@ -225,4 +225,38 @@
+ }
+
++enum Derivation<'a> {
++    Hkdf { info: &'a [u8] },
++    Pbkdf2 { iterations: u32 },
++}
++
++impl Derivation<'_> {
++    fn derive<D>(&self, salt: &[u8], key: &[u8], output: &mut [u8]) -> Result<(), CryptoError>
++    where
++        D: sha1::Digest + hmac::digest::common::BlockSizeUser + Clone,
++    {
++        match self {
++            Self::Hkdf { info } => hkdf::SimpleHkdf::<D>::new(Some(salt), key)
++                .expand(info, output)
++                .map_err(|_| CryptoError::Backend),
++            Self::Pbkdf2 { iterations } => pbkdf2::pbkdf2::<hmac::SimpleHmac<D>>(key, salt, *iterations, output)
++                .map_err(|_| CryptoError::Backend),
++        }
++    }
++
++    fn run(self, kind: ShaHashKind, salt: &[u8], key: &[u8], length: u32) -> Result<SecretBytes, CryptoError> {
++        let mut output = SecretBytes::new(vec![0; length as usize]);
++        match kind {
++            ShaHashKind::Sha1 => self.derive::<Sha1>(salt, key, &mut output),
++            ShaHashKind::Sha256 => self.derive::<sha2::Sha256>(salt, key, &mut output),
++            ShaHashKind::Sha384 => self.derive::<sha2::Sha384>(salt, key, &mut output),
++            ShaHashKind::Sha512 => self.derive::<sha2::Sha512>(salt, key, &mut output),
++            ShaHashKind::Sha3_256 => self.derive::<Sha3_256>(salt, key, &mut output),
++            ShaHashKind::Sha3_384 => self.derive::<Sha3_384>(salt, key, &mut output),
++            ShaHashKind::Sha3_512 => self.derive::<Sha3_512>(salt, key, &mut output),
++        }?;
++        Ok(output)
++    }
++}
++
+ pub fn hkdf_derive_key(
+     kind: ShaHashKind,
+@@ -232,14 +266,8 @@
+     length: u32,
+ ) -> Result<SecretBytes, CryptoError> {
+-    let params = [
+-        utf8_parameter(c"digest", kind.name()),
+-        octet_string_parameter(c"key", key),
+-        octet_string_parameter(c"salt", salt),
+-        octet_string_parameter(c"info", info),
+-        end_parameter(),
+-    ];
+-    let mut derived = SecretBytes::new(vec![0; length as usize]);
+-    openssl::kdf(c"HKDF", &params, &mut derived)?;
+-    Ok(derived)
++    if length == 0 || length as usize > 255 * hash_digest_size(kind) {
++        return Err(CryptoError::Backend);
++    }
++    Derivation::Hkdf { info }.run(kind, salt, key, length)
+ }
+
+@@ -251,27 +279,11 @@
+     length: u32,
+ ) -> Result<SecretBytes, CryptoError> {
+-    // NB: OpenSSL's PBKDF2 takes the iteration count and the lengths as int.
+-    let fits_in_int = |value: usize| c_int::try_from(value).is_ok();
+-    if ![iterations as usize, password.len(), salt.len(), length as usize]
++    if iterations == 0 || [iterations as usize, password.len(), salt.len(), length as usize]
+         .into_iter()
+-        .all(fits_in_int)
++        .any(|n| c_int::try_from(n).is_err())
+     {
+         return Err(CryptoError::Backend);
+     }
+-    let mut iterations: c_uint = iterations;
+-    // NB: Web Crypto does not impose SP 800-132's lower bounds on the salt, iterations and key length, which OpenSSL
+-    //     checks unless asked for PKCS #5 behaviour.
+-    let mut pkcs5 = 1;
+-    let params = [
+-        utf8_parameter(c"digest", kind.name()),
+-        octet_string_parameter(c"pass", password),
+-        octet_string_parameter(c"salt", salt),
+-        uint_parameter(c"iter", &mut iterations),
+-        openssl::int_parameter(c"pkcs5", &mut pkcs5),
+-        end_parameter(),
+-    ];
+-    let mut derived = SecretBytes::new(vec![0; length as usize]);
+-    openssl::kdf(c"PBKDF2", &params, &mut derived)?;
+-    Ok(derived)
++    Derivation::Pbkdf2 { iterations }.run(kind, salt, password, length)
+ }
+
+@@ -283,18 +295,4 @@
+ }
+
+-// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-185.pdf
+-fn left_encode(output: &mut Vec<u8>, value: u64) {
+-    let bytes = value.to_be_bytes();
+-    let leading_zeros = bytes.iter().take_while(|&&byte| byte == 0).count().min(bytes.len() - 1);
+-    output.push((bytes.len() - leading_zeros) as u8);
+-    output.extend_from_slice(&bytes[leading_zeros..]);
+-}
+-
+-// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-185.pdf
+-fn encode_string(output: &mut Vec<u8>, string: &[u8]) {
+-    left_encode(output, string.len() as u64 * 8);
+-    output.extend_from_slice(string);
+-}
+-
+ pub fn cshake_digest(
+     kind: CShakeKind,
+@@ -304,49 +302,22 @@
+     function_name: Option<&[u8]>,
+ ) -> Result<Vec<u8>, CryptoError> {
++    use tiny_keccak::{CShake, Hasher};
++
+     cshake_validate_parameters(output_length)?;
++    let name = function_name.unwrap_or_default();
++    let customization = customization.unwrap_or_default();
++    let mut hasher = match kind {
++        CShakeKind::CShake128 => CShake::v128(name, customization),
++        CShakeKind::CShake256 => CShake::v256(name, customization),
++    };
++    hasher.update(data);
+     let mut output = vec![0; (output_length / 8) as usize];
+-    cshake(
+-        kind,
+-        data,
+-        function_name.unwrap_or_default(),
+-        customization.unwrap_or_default(),
+-        &mut output,
+-    )?;
++    hasher.finalize(&mut output);
+     Ok(output)
+ }
+
+-fn cshake(
+-    kind: CShakeKind,
+-    data: &[u8],
+-    name: &[u8],
+-    customization: &[u8],
+-    output: &mut [u8],
+-) -> Result<(), CryptoError> {
+-    // If N = "" and S = "", return SHAKE128(X, L) (or SHAKE256(X, L) for cSHAKE256).
+-    if name.is_empty() && customization.is_empty() {
+-        let shake = match kind {
+-            CShakeKind::CShake128 => c"SHAKE128",
+-            CShakeKind::CShake256 => c"SHAKE256",
+-        };
+-        return openssl::extendable_output(shake, &[data], output);
+-    }
+-
+-    // Else return KECCAK[256](bytepad(encode_string(N) || encode_string(S), 168) || X || 00, L) for cSHAKE128, or
+-    // KECCAK[512](bytepad(encode_string(N) || encode_string(S), 136) || X || 00, L) for cSHAKE256.
+-    // NB: OpenSSL's KECCAK-KMAC digests are KECCAK[c](M || 00, L), the function that KMAC builds on.
+-    let (rate, keccak_name) = match kind {
+-        CShakeKind::CShake128 => (168, c"KECCAK-KMAC-128"),
+-        CShakeKind::CShake256 => (136, c"KECCAK-KMAC-256"),
+-    };
+-    let mut prefix = Vec::new();
+-    left_encode(&mut prefix, rate as u64);
+-    encode_string(&mut prefix, name);
+-    encode_string(&mut prefix, customization);
+-    prefix.resize(prefix.len().div_ceil(rate) * rate, 0);
+-    openssl::extendable_output(keccak_name, &[&prefix, data], output)
+-}
+-
+ pub fn timing_safe_compare(left: &[u8], right: &[u8]) -> bool {
+-    openssl::constant_time_equal(left, right)
++    use subtle::ConstantTimeEq;
++    bool::from(left.ct_eq(right))
+ }
+
+@@ -373,16 +344,18 @@
+         return Err(CryptoError::Backend);
+     }
+-    let name = match kind {
+-        KmacKind::Kmac128 => c"KMAC-128",
+-        KmacKind::Kmac256 => c"KMAC-256",
+-    };
+-    let output_size = (output_length / 8) as usize;
+-    let mut size = c_uint::try_from(output_size).map_err(|_| CryptoError::Backend)?;
+-    let mut params = vec![uint_parameter(c"size", &mut size)];
+-    if let Some(customization) = customization {
+-        params.push(octet_string_parameter(c"custom", customization));
++    // OpenSSL accepts keys from 4 through 512 bytes, independently of the kind.
++    if !(4..=512).contains(&key.len()) {
++        return Err(CryptoError::Backend);
+     }
+-    params.push(end_parameter());
+-    openssl::mac(name, key, message, output_size, &params)
++    use tiny_keccak::{Hasher, Kmac};
++    let customization = customization.unwrap_or_default();
++    let mut mac = match kind {
++        KmacKind::Kmac128 => Kmac::v128(key, customization),
++        KmacKind::Kmac256 => Kmac::v256(key, customization),
++    };
++    mac.update(message);
++    let mut output = vec![0; (output_length / 8) as usize];
++    mac.finalize(&mut output);
++    Ok(output)
+ }
+
+--- a/Libraries/LibCrypto/Rust/src/openssl.rs
++++ b/Libraries/LibCrypto/Rust/src/openssl.rs
+@@ -27,11 +27,4 @@
+ }
+
+-/// Whether the slices are equal, in a time that depends on their lengths but not on their contents.
+-pub(crate) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+-    // SAFETY: Both slices are readable for the length, which they share.
+-    left.len() == right.len()
+-        && unsafe { sys::CRYPTO_memcmp(left.as_ptr().cast(), right.as_ptr().cast(), left.len()) == 0 }
+-}
+-
+ /// An OpenSSL result that is 1 for true and 0 for false, such as a verification's.
+ fn check_bool(result: c_int) -> Result<bool, CryptoError> {
+@@ -87,5 +80,7 @@
+ owned!(Kdf, EVP_KDF, EVP_KDF_free);
+ owned!(KdfContext, EVP_KDF_CTX, EVP_KDF_CTX_free);
++#[cfg(test)]
+ owned!(Mac, EVP_MAC, EVP_MAC_free);
++#[cfg(test)]
+ owned!(MacContext, EVP_MAC_CTX, EVP_MAC_CTX_free);
+ owned!(SignatureAlgorithm, EVP_SIGNATURE, EVP_SIGNATURE_free);
+@@ -991,4 +986,5 @@
+ /// The MAC `name` (such as "HMAC") of `message` under `key`, `output_size` bytes long, with the parameters `params`,
+ /// which end with the end marker.
++#[cfg(test)]
+ pub(crate) fn mac(
+     name: &CStr,
+--- a/Libraries/LibCrypto/Rust/src/key.rs
++++ b/Libraries/LibCrypto/Rust/src/key.rs
+@@ -11,5 +11,5 @@
+ use crate::ml::{self, MlDsaPublicKey, MlKemPublicKey, MlPrivateKey};
+ use crate::rsa::{self, RsaPrivateKey, RsaPublicKey};
+-use crate::sys;
++use zeroize::Zeroize;
+ use crate::{HybridKemKind, OkpCurve, OkpKey, okp_key_from_raw};
+
+@@ -159,12 +159,11 @@
+ /// Overwrites `bytes` with zeros in a way the compiler does not remove.
+ pub(crate) fn clear(bytes: &mut [u8]) {
+-    // SAFETY: The pointer and length come from a live mutable slice.
+-    unsafe { sys::OPENSSL_cleanse(bytes.as_mut_ptr().cast(), bytes.len()) };
++    bytes.zeroize();
+ }
+
+-/// Overwrites all of the allocation of `bytes` with zeros, including what lies past its length.
++/// Clear the full allocation, including any secret bytes left after truncation.
+ pub(crate) fn clear_allocation(bytes: &mut Vec<u8>) {
+-    // SAFETY: The pointer and capacity describe the vector's allocation.
+-    unsafe { sys::OPENSSL_cleanse(bytes.as_mut_ptr().cast(), bytes.capacity()) };
++    bytes.as_mut_slice().zeroize();
++    bytes.spare_capacity_mut().zeroize();
+ }
+
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -22,4 +22,7 @@
+ }
+
++#[cfg(test)]
++opaque_types!(EVP_MAC, EVP_MAC_CTX);
++
+ opaque_types!(
+     BIO,
+@@ -43,6 +46,4 @@
+     EVP_KDF,
+     EVP_KDF_CTX,
+-    EVP_MAC,
+-    EVP_MAC_CTX,
+     EVP_MD,
+     EVP_MD_CTX,
+@@ -92,7 +93,5 @@
+
+ unsafe extern "C" {
+-    pub(crate) fn CRYPTO_memcmp(left: *const c_void, right: *const c_void, length: usize) -> c_int;
+     pub(crate) fn ERR_clear_error();
+-    pub(crate) fn OPENSSL_cleanse(pointer: *mut c_void, length: usize);
+     pub(crate) fn RAND_bytes(buffer: *mut u8, length: c_int) -> c_int;
+
+@@ -238,4 +237,5 @@
+         params: *const OSSL_PARAM,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_MAC_fetch(
+         library_context: *mut OSSL_LIB_CTX,
+@@ -243,7 +243,11 @@
+         properties: *const c_char,
+     ) -> *mut EVP_MAC;
++    #[cfg(test)]
+     pub(crate) fn EVP_MAC_free(mac: *mut EVP_MAC);
++    #[cfg(test)]
+     pub(crate) fn EVP_MAC_CTX_new(mac: *mut EVP_MAC) -> *mut EVP_MAC_CTX;
++    #[cfg(test)]
+     pub(crate) fn EVP_MAC_CTX_free(context: *mut EVP_MAC_CTX);
++    #[cfg(test)]
+     pub(crate) fn EVP_MAC_init(
+         context: *mut EVP_MAC_CTX,
+@@ -252,5 +256,7 @@
+         params: *const OSSL_PARAM,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_MAC_update(context: *mut EVP_MAC_CTX, data: *const u8, length: usize) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_MAC_final(
+         context: *mut EVP_MAC_CTX,
+--- a/Libraries/LibCrypto/Rust/Cargo.toml
++++ b/Libraries/LibCrypto/Rust/Cargo.toml
+@@ -12,4 +12,11 @@
+ hmac = { version = "=0.13.0", features = ["zeroize"] }
+
++hkdf = "=0.13.0"
++pbkdf2 = { version = "=0.13.0", default-features = false }
++sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
++subtle = "=2.6.1"
++tiny-keccak = { version = "=2.0.2", features = ["cshake", "kmac"] }
++zeroize = { version = "=1.9.1", features = ["alloc"] }
++
+ [lints]
+ workspace = true
