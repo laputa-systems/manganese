@@ -52,6 +52,38 @@ static void record_collation_fallbacks()
         record_collations(tag);
 }
 
+static void record_calendars(std::string const& tag)
+{
+    auto locale = Utf16String::from_utf8(StringView(tag.data(), tag.size()));
+    record(tag.c_str(), "ca", Unicode::available_calendars(locale.utf16_view()));
+}
+
+static void record_calendar_fallbacks()
+{
+    for (std::string language : { "th", "fa", "ar", "am", "und", "zh", "en", "he", "en-US", "th-TH", "de-AF", "ko-KR" }) {
+        for (char first = 'a'; first <= 'z'; ++first) {
+            for (char second = 'a'; second <= 'z'; ++second) {
+                record_calendars(language + "-u-rg-" + first + second + "zzzz");
+                record_calendars(language + "-u-sd-" + first + second + "100");
+            }
+        }
+        for (auto suffix : { "-u-rg-th10", "-u-rg-th11111", "-u-sd-ir1", "-u-rg-zzzzzz-sd-th10", "-u-rg-001zzzz-sd-ir111", "-u-rg-419zzzz", "-u-sd-mvzzzz-rg-zzzzzz", "-u-rg-thzzzz-ca-ethioaa-sd-sa11", "-u-ca-invalid", "-u-rg", "-u-rg-yes", "-u-ca-iso8601", "-u-rg-afzzzz", "-u-ca-islamic-rgsa", "-u-rg-tha-foo", "-u-rg-iran", "-x-ir", "-u-rg-sa111" })
+            record_calendars(language + suffix);
+    }
+    for (auto tag : { "zh-yue-u-rg-thzzzz", "en-u-rg-thzzzz-rg-irzzzz", "th-u-rg-rg-irzzzz", "th-u-sd-TH10-rg-IRZZZZ", "ar-001", "th-ZZ", "und-Thai", "th-u-rg-uszzzz-sd-irth", "zh-cmn-Hant-u-rg-irzzzz", "en_US", "ar-IL-x-u-rg-irzzzz", "en-t-fa-ir-u-rg-afzzzz", "en-u-ca-ethiopic-amete-alem", "th-u-ca-unknown", "en-u-ca-islamicc", "i-klingon", "fa-a-foo-u-rg-afzzzz", "th-TH-u-rg-true", "und-u-rg-thzzzz", "en--US", "" })
+        record_calendars(tag);
+}
+
+static bool equivalent_storage(std::string const& tag)
+{
+    auto compact = Utf16String::from_utf8(StringView(tag.data(), tag.size()));
+    std::u16string wide(tag.begin(), tag.end());
+    Utf16View view { wide.data(), wide.size() };
+    return Unicode::available_calendars(view) == Unicode::available_calendars(compact.utf16_view())
+        && Unicode::available_collations(view) == Unicode::available_collations(compact.utf16_view())
+        && Unicode::available_number_systems(view) == Unicode::available_number_systems(compact.utf16_view());
+}
+
 int main(int argc, char** argv)
 {
     bool negative = argc == 2 && !std::strcmp(argv[1], "--negative");
@@ -85,5 +117,10 @@ int main(int argc, char** argv)
     for (auto tag : { "und", "ar-u-nu-latn", "en-u-rg-thzzzz", "en-u-rg-afzzzz", "vi-u-co-trad", "th-TH-u-ca-iso8601", "zh-Hant-TW-u-nu-hanidec", "bad tag" })
         record_locale(tag);
     record_collation_fallbacks();
+    record_calendar_fallbacks();
+    for (auto tag : { "zh-yue-u-rg-thzzzz", "zh-cmn-Hant-u-rg-irzzzz", "x-private", "i-klingon", "en", "th-u-rg", "fa-u-rg-zzzzzz-sd-th10", "de-AT-u-co-phonebk", "zh-Hant-TW-u-nu-hanidec", "ar-u-nu-latn", "", "bad tag" }) {
+        if (!equivalent_storage(tag))
+            return 2;
+    }
     return std::fflush(stdout) || std::ferror(stdout) ? 2 : 0;
 }

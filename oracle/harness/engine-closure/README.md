@@ -1173,8 +1173,25 @@ Advertising them would change the result.
 Keep Ladybird's exclusion of `islamic` and `islamic-rgsa` in one
 predicate for both calendar paths. The [CLDR selection](../engine-page/keyword-values.jaq)
 retains the donor's [LSM exclusion](https://unicode-org.atlassian.net/browse/ICU-21687)
-and includes only numeric numbering systems. Locale-specific calendar
-preferences and the preferred numbering system still use ICU4C.
+and includes only numeric numbering systems. The preferred numbering
+system still uses ICU4C.
+
+For calendars, use node-build's supplemental region preferences.
+Resolve a valid `rg` override before the locale's country, a valid
+`sd` subdivision and finally the maximized locale's country. Exclude
+the unknown territory `ZZ` from subdivision prefixes. A bare `rg`
+has the implicit value `true`, so ICU 78 reads its prefix as `TR`.
+Parse the Unicode extension with Ladybird. If a legacy language
+tag such as `zh-yue` needs canonicalization first, use the UTF-8
+entry point so two-byte ASCII storage is also accepted.
+
+After preferred types, ICU 78 appends the other calendars in
+[`ECalType` order](https://github.com/unicode-org/icu/blob/release-78.3/icu4c/source/i18n/calendar.cpp).
+Keep that compatibility order local to the locale-specific list.
+Appending the sorted global inventory changed the order for all
+906 installed locales, with no change in membership. When updating
+the donor, check the enum and replay the comparison before accepting
+a new order.
 
 The locale collation lookup preserves the order in Ladybird's
 `available_collations`. Begin with `default`, then use node-build's
@@ -1202,9 +1219,14 @@ systems. Preserve the first 2,746 records, including all three lists
 for 906 installed locales and eight other inputs. The additional
 11,021 collation records cover every two-letter region for each of
 the 15 languages, explicit scripts, overrides, aliases and invalid
-tags. All 13,767 records hash to
-`d470373d7b39ea33193d21ebd76d75e12cc245e594c0fe9adf88b2579b680689`.
-Swapping the first two global collations changes exactly one row.
+tags. The next 16,461 records check calendar order with `rg`, `sd`,
+implicit and explicit territories, aliases and malformed inputs.
+The test also checks 12 tags with both compact and two-byte storage.
+All 30,228 records hash to
+`777b98f1809a09bcd49c6be1a38b5323b08a5d7c157fb6b4dae5d3f339bd2833`
+with the original code, the keyword overlay alone and the overlay
+linked with the ICU4X subtag implementation. Swapping the first two
+global collations changes exactly one row.
 
 ### LibUnicode fullwidth mapping
 
