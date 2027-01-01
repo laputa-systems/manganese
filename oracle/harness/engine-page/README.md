@@ -2334,8 +2334,15 @@ arguments. The queue still holds 16 entries. File names and ordinary
 messages keep their 4,096-byte cap. File names resolve only against
 the package snapshot. The browser reuses a private world for that extension
 in the target document, including a world set up at document
-start. It returns the result by value. A top-frame file can also run in
-the main world with no extension capabilities. An all-frames
+start. It returns the result by value. For a JavaScript `Map` this
+copies its own enumerable data properties with string keys. The map
+entries are internal, so `new Map([['tea', 2]])` produces `{}`.
+The `promises` and `extension-scripting` journeys compare the page
+and isolated world with Hydrogen r2. The installed Allow Right-Click
+file returns an empty map after it restores the page.
+
+A top-frame file can also run in the main world with no extension
+capabilities. An all-frames
 file in an isolated world is accepted only on a page without
 child frames. A child makes the whole request fail before the
 first script runs. The [Onefile check](#offscreen-archives) exercises

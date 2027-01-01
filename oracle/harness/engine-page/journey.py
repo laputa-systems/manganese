@@ -1959,6 +1959,7 @@ def promises(client: capture.Cdp) -> None:
             ("Promise.resolve(23)", 23),
             ("(async () => {await 0; return 'after'})()", 'after'),
             ("Promise.resolve({count:3,name:'tea'})", {'count': 3, 'name': 'tea'}),
+            ("Promise.resolve(Object.assign(new Map([['internal', 17]]), {order:[2]}))", {'order': [2]}),
             ("Promise.resolve({orders:[{tea:[1,null], '':{}},[]], settled:true})",
              {'orders': [{'tea': [1, None], '': {}}, []], 'settled': True}),
             ("new Promise(done => setTimeout(() => done(7), 50))", 7),
@@ -6927,6 +6928,14 @@ def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) 
         const tabId = request.tabId ?? sender.tab?.id;
         async function apply() {
             const target = {tabId};
+            if (request.map) {
+                const [frame] = await chrome.scripting.executeScript({target, func: () => {
+                    const items = new Map([['internal', 17]]);
+                    items.order = {name:'tea', quantity:2};
+                    return [new Map(), items];
+                }});
+                return frame.result;
+            }
             if (request.hold) {
                 const [frame] = await chrome.scripting.executeScript({
                     target, func: () => new Promise(resolve => {
@@ -7047,6 +7056,12 @@ def extension_scripting(browser: Native | capture.Cdp, *, direct: bool = False) 
                     raise ValueError(f'unexpected scripting result with {permissions}: {result!r}')
                 if text(client, page, 'orders + "/" + document.title') != ('44/Order 2' if grant else '44/Cart'):
                     raise ValueError('script changed the wrong world or failed to update the shared document')
+                if grant:
+                    copied = client.evaluate(session, """chrome.tabs.query({active:true, currentWindow:true}).then(
+                        ([tab]) => chrome.runtime.sendMessage({tabId: tab.id, map:true}))""", timeout=10)
+                    if copied != [{}, {'order': {'name': 'tea', 'quantity': 2}}]:
+                        raise ValueError(f'unexpected scripting map result: {copied!r}')
+                    print('map result copied only its own data fields', flush=True)
                 if isinstance(browser, Native):
                     extension_world_limit(client, page, injected=grant)
                 if grant and isinstance(browser, Native):
