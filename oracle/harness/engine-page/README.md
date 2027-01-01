@@ -1087,6 +1087,58 @@ Two Manganese checkout paths produced the same collector SHA-256
 Verify the logs on Threadripper with `sha256sum -c SHA256SUMS` under
 `~/.local/share/manganese/arm64-gc-d44c3455/`.
 
+### ARM64 page objects
+
+Use the dependency probe's inputs, the static page's offline donor
+and Vanadium checkouts, and the ARM64 build of the same node-build
+ICU4X producer. Prepare the Cargo registry and the vcpkg sources
+before going offline. Run on Threadripper, with the host tools on
+amd64. No ARM64 program runs during this check.
+
+```sh
+export PROBE="$VANADIUM/tools/libweb-probe"
+(
+    cd "$NODE_BUILD"
+    test "$(git rev-parse HEAD)" = e4ffde3047a8540d67a456f207b3c7a9e8c8caf6 || exit 1
+    agent-admit --memory-max 3G -- cpu-slot run --cpus 2 -- \
+        unshare -Urn sh bootstrap/buildlib-tasks build.xsh icu4x-archive \
+        --jobs 2 --target aarch64-unknown-linux-musl
+)
+agent-admit --memory-max 8G --wait 25m -- cpu-slot run --cpus 6 -- \
+    sh oracle/harness/engine-page/replay.sh --check-arm64-page
+```
+
+Keep Ninja's input graph, the URL tests and the stylesheet generator
+on the host. Only the host build of AK needs the host C++ include
+path. Use the Crabc sysroot for target builds. The interpreter has
+no ARM64 JIT entry trampoline. Web Audio uses the existing portable
+resampler on ARM64.
+
+[The archive check](arm64_objects.sh) counts the ELF headers against
+each complete member list and requires little-endian AArch64 ELF64
+relocatable objects. On the overlay based on `ef6425ce` it verified
+928 page and 23 collector C++ units, the six Vanadium probe objects
+and lifetime object, 8,375 members of 14 donor Rust archives, 455
+collector test members, 597 node-build members and 111 port archives.
+The target and source lists matched amd64. The ordered 951 target
+paths (one per line) hashed to
+`909048a795c8f3f37be6d851e242d257dd7b6185f5f3ec2dd8b7ae6f23cb9984`.
+All 951 amd64 compile records and all 14 archive names matched
+the previous selector. The mixed archive, an empty archive, the
+amd64 compositor archive and an amd64 ICU4X archive in the target
+location all failed preflight.
+
+Separately, the static Crabc resampler on the Sentry Linux guest
+matched the prior portable path for 99,000 samples across five
+ratios, four input signals, both tap widths and four chunk sizes.
+The amd64 output matched the original path byte for byte.
+Verify the local records under
+`~/.local/share/manganese/arm64-page-ef6425ce` with
+`sha256sum -c SHA256`. The check stops before the final browser link.
+Some donor objects still reference OpenSSL and ICU4C. Their headers
+do not supply target libraries. Require the replacement providers,
+a full link and separate guest checks at both page sizes.
+
 ### Rehearsing an upstream update
 
 The December 27 rehearsal compared the [pin](../wpt/ladybird.rev) with
