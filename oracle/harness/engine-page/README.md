@@ -1332,6 +1332,21 @@ disappeared. No names appeared. The list hashes to
 `a312e788f8f461f7ff2247b300f43f2742343778ac1d0b7495d6fe4e4ba82940`.
 This link predates the date and time field substitution.
 
+The [list locale experiment](https://github.com/laputa-systems/manganese/commit/c6ff95b801a2d149e708006a340fab065c6f0f81)
+includes the field substitution and uses Vanadium `10a19c53`.
+The page and ICU4X checks again counted 945 and 597 AArch64 objects.
+The final Crabc link exited 101 with 261 distinct ICU 78 symbols
+in 15 files. Relative to `e984a880`, only
+`DateTimePatternGenerator::getFieldDisplayName` disappeared from
+the unresolved set. `ListFormat.cpp` no longer appears in the
+reference list. Moving locale selection to the shared parser leaves
+an ICU dependency in `DisplayNames.cpp`. No executable was produced.
+
+Verify `SHA256` in `~/.local/share/manganese/arm64-browser-c6ff95b8`
+and compare both `unresolved-browser` and `browser-units.txt` with
+`arm64-browser-e984a880`. The sorted symbol list hashes to
+`7fcfe6d69b18362eec800a0625a60ea633751d51e95e239d4f9fed26f3ae4ce3`.
+
 ### ARM64 page geometry
 
 Use the [runtime preflight](#arm64-runtime-preflight) setup on

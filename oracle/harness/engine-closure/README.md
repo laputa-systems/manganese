@@ -1015,8 +1015,41 @@ change the browser.
   Omitting the overlay changed 1,344 partitions. A wider probe using
   reconstructed numeric operands matched 1,985,280 cases over 940
   locales but differed in 10,126 of 2,210,880 cases after adding
-  extreme inputs. This does not isolate the producer. Compare with
-  node-build's exact rounded operands before changing the implementation.
+  extreme inputs. With the seven plural operands read from the rounded
+  ICU 78.3 decimal quantity, all 2,210,880 texts and partitions matched.
+  This comparison used 940 locales, three styles, eight units, two
+  numeric modes and 49 values. The group separator overlay was active.
+
+  To check the rounding separately, convert the magnitude with
+  `AK::convert_to_decimal_exponential_form`, round ties to even at
+  three fractional places (six for US English POSIX), strip trailing
+  fractional zeroes and retain the low 18 digits of the integer operand.
+  Compare N, I, V, W, F, T and E with `DecimalQuantity::getPluralOperand`
+  before comparing formatted parts. This reproduced the full set and
+  matched 549,886 random and near-tie cases at each precision.
+
+  To reproduce the numbering failure, append `-u-nu-<system>` to
+  `en`, `ja`, `ar`, `hi`, `zh`, `fr-CH` and `sd` for each of the
+  donor's 78 numbering systems. Compare long seconds with numeric
+  display set to always, using 1234567.895, 1.5 and 0.0001. The
+  original archive changed text and parts in 1,095 of 1,638 cases.
+  An earlier probe with unsupported numbering tags terminated with
+  SIGSEGV and is excluded. A separate raw alias and fallback probe
+  had 19,323 differences in 91,728 comparisons. The operand check
+  also reported 15,696 errors. Resolve the effective locale before
+  attributing those differences to the producer.
+
+  The [standalone producer experiment](https://github.com/laputa-systems/node-build/commit/2ee567d9f8d3ea190e7129c6bc79fd40c1ca1ce9)
+  uses the number provider for decimals. Build `icu4x-archive` with
+  `sh bootstrap/buildlib-tasks build.xsh icu4x-archive --target x86_64-unknown-linux-musl --jobs 3`.
+  Link the same `tests/icu4x-witness.cc` against the original and
+  candidate archives. The original failed the new exact-parts test.
+  The candidate passed it for English mathematical bold and Swiss
+  French and Sindhi fullwidth digits on both witness runs. The wider
+  locale and target comparisons have not been repeated with it.
+  Verify `SHA256` under `~/.local/share/manganese/relative-ecf2a1a3`
+  for the probes and `relative-digits-2ee567d9` for the archive hashes,
+  driver and both input corpora. The browser producer pin is unchanged.
 
 * Word boundaries matched all 21,384 Unicode 17 cases (1,944 rows
   across eleven locale settings). The word-like flag differed 2,827
