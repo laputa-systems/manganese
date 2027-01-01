@@ -12,7 +12,12 @@ rustls.workspace = true
 rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "79dee399cca98e126ca2cd1f81f517a887af639e", features = ["tls12-cbc"] }
 
 [dev-dependencies]
+icu_casemap = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
+icu_locale_core = "=2.4.0"
+icu_normalizer = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
+icu_properties = "=2.2.0"
 ml-dsa = { version = "=0.1.2", default-features = false }
+writeable = "=0.6.4"
 
 [[example]]
 name = "arm64_tls"

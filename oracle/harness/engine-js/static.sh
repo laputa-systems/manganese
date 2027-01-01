@@ -56,17 +56,22 @@ check_js_map() {
 }
 
 require_static_pie() {
+    case ${3:-x86_64} in
+        x86_64) machine=X86-64 ;;
+        aarch64) machine=AArch64 ;;
+        *) echo "unsupported PIE target: $3" >&2; return 1 ;;
+    esac
     elf="$2/elf"
     LC_ALL=C llvm-readelf -W -h -l -d "$1" >"$elf" || return 1
-    awk '
-        /Machine:.*X86-64/ { x86 = 1 }
+    awk -v machine="$machine" '
+        /Machine:/ && $NF == machine { matched = 1 }
         /Type:.*DYN/ { relocatable = 1 }
         /FLAGS_1.*PIE/ { pie = 1 }
         /GNU_STACK .* RW / { stack = 1 }
         /INTERP|NEEDED|TEXTREL|LOAD .* RWE / { forbidden = 1 }
-        END { exit !(x86 && relocatable && pie && stack && !forbidden) }
+        END { exit !(matched && relocatable && pie && stack && !forbidden) }
     ' "$elf" || {
-        echo "expected static x86-64 PIE with non-executable stack: $1" >&2
+        echo "expected static $machine PIE with non-executable stack: $1" >&2
         return 1
     }
 }

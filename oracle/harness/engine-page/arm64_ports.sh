@@ -1,7 +1,6 @@
 #!/bin/sh
 set -eu
 : "${root:?}" "${patches:?}"
-. oracle/harness/engine-js/static.sh
 : "${wpt_stage:?}" "${lib:?}" "${headers:?}" "${target:?}" "${sysroot:?}"
 stage=$wpt_stage/vcpkg
 mkdir -p "$stage/triplets"
@@ -42,6 +41,7 @@ cat >"$wpt_stage/ports.cpp" <<'EOF'
 #include <brotli/encode.h>
 #include <cstring>
 extern "C" bool check_client_hello();
+extern "C" bool check_unicode();
 #include <simdutf.h>
 #include <zlib.h>
 #include <zmij.h>
@@ -66,7 +66,9 @@ int main() {
         || uncompress(plain, &restored, packed, compressed) != Z_OK
         || restored != sizeof(text) || std::memcmp(plain, text, restored))
         return 4;
-    return check_client_hello() ? 0 : 5;
+    if (!check_unicode())
+        return 5;
+    return check_client_hello() ? 0 : 6;
 }
 EOF
 run_job /usr/bin/clang++ --target="$target" --sysroot="$sysroot" -std=c++20 -march=armv8-a \
@@ -77,11 +79,15 @@ export RUSTFLAGS="--remap-path-prefix=$PWD=. --remap-path-prefix=$wpt_stage=/mnt
 run_job cargo build --offline --locked --target "$target" -j "$CPU_SLOT_COUNT" -p tls-client --example arm64_tls
 tls=$CARGO_TARGET_DIR/$target/debug/examples/libarm64_tls.a
 check_arm64_object "$tls"
+sha256sum "$tls" "$patches/normalization.rs" "$patches/casing.rs" "$patches/greek.rs"
 run_job /usr/bin/ld.lld -m aarch64elf -static -pie -z max-page-size=16384 --gc-sections \
     -o "$wpt_stage/ports" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/ports.o" "$ports"/lib/*.a "$tls" \
     "$lib/libstdc++.a" "$lib/libc.a" "$lib/libcrabc-builtins.a" "$wpt_stage/unwind/libcrabc-unwind.a" "$lib/crtn.o"
+require_static_pie "$wpt_stage/ports" "$wpt_stage" aarch64
 llvm-nm -j --defined-only "$wpt_stage/ports" >"$wpt_stage/symbols"
-rg -qx check_client_hello "$wpt_stage/symbols" || fail 'missing fleet TLS client'
+for symbol in check_client_hello check_unicode; do
+    rg -qx "$symbol" "$wpt_stage/symbols" || fail "missing $symbol"
+done
 if rg '^(EVP_|OPENSSL_|OSSL_|SSL_CTX_|u_init_[0-9]|icudt[0-9])' "$wpt_stage/symbols"; then
     fail 'unexpected OpenSSL or ICU4C symbol in ARM64 probe'
 fi

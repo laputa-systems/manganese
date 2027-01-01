@@ -4942,10 +4942,15 @@ version = "0.1.0"
 dependencies = [
  "cert-verify",
  "futures-io",
+ "icu_casemap",
+ "icu_locale_core",
+ "icu_normalizer",
+ "icu_properties",
  "laputa-brotli",
  "ml-dsa",
  "rustls",
  "rustls-graviola",
+ "writeable",
 ]
 
 [[package]]

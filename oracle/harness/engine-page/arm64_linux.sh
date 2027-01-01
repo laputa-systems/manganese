@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 . oracle/harness/wpt/linux/jobs.sh
+. oracle/harness/engine-js/static.sh
 output=$1
 variant=$2
 root=$3
@@ -55,6 +56,7 @@ done
 run_job /usr/bin/ld.lld -m aarch64elf -static -pie -z max-page-size=16384 --gc-sections \
     -o "$wpt_stage/probe" "$lib/rcrt1.o" "$lib/crti.o" "$wpt_stage/cxx.o" "$lib/libstdc++.a" \
     "$lib/libc.a" "$lib/libcrabc-builtins.a" "$wpt_stage/unwind/libcrabc-unwind.a" "$lib/crtn.o"
+require_static_pie "$wpt_stage/probe" "$wpt_stage" aarch64
 sha256sum /usr/bin/clang++ /usr/bin/ld.lld "$wpt_stage/runtime.tar.xz" \
     "$wpt_stage/cxx.apk" "$wpt_stage/probe"
 rustc -vV
