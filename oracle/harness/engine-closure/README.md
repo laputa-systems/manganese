@@ -998,9 +998,61 @@ change the browser.
   extreme inputs. This does not isolate the producer. Compare with
   node-build's exact rounded operands before changing the implementation.
 
-The sources, runner scripts and digests for the three comparisons are
-under `~/.local/share/manganese/sentence-b1433610/` and
-`~/.local/share/manganese/intl-candidates-b1433610/` on Threadripper.
+* Word boundaries matched all 21,384 Unicode 17 cases (1,944 rows
+  across eleven locale settings). The word-like flag differed 2,827
+  times. A Myanmar sample changed the boundaries themselves. Across
+  that corpus, targeted strings and every single UTF-16 unit there
+  were 11 boundary changes and 3,335 flag-only changes in 87,063 cases.
+* Adjacent code point comparisons matched 4,456,444 times across
+  English, Japanese, Traditional Chinese and Thai. The producer
+  rejected the empty locale and `not a tag` where the donor compared
+  `a` before `b`. These comparisons do not cover substring search.
+* The direct likely-subtag call differed on 34 maximizations and
+  two minimizations over 18,673 inputs. Compare actual strings,
+  including `und-Arab-KH` → `cja-Arab-KH`. The lengths are equal.
+* Canonicalization matched all 906 installed locales. Of the 780,994
+  [likely-subtag inputs](likely-subtags.jaq), LibJS accepted 778,204.
+  The producer rejected 2,876 of those, including `abcde`. It returned
+  different text for 13, all with the language `jaw`. The donor maps it
+  to `jv`. The separate keyword probe showed why Ladybird preserves
+  `en-u-ca-yes` while shortening `en-u-kn-yes` to `en-u-kn`. The producer
+  shortens both. Preserve the distinction in `LocaleData::canonicalize`.
+* Number formatting needs the locale resolved by LibJS and its
+  conversion of the signed-zero operand. With those inputs the donor
+  matched both interpreters at `6529f716` on all 6,336 records. The
+  producer differed on 815 formatted strings and another 77 part
+  sequences with equal strings. Compare the UTF-16 hex fields as bytes
+  to preserve leading zeroes. Comparing the originally requested locale
+  instead produced 1,021 differences.
+
+On Threadripper use `cd ~/.local/share/manganese` and run
+`sha256sum -cs SHA256` inside each comparison directory. Sentence,
+field and relative time inputs are in `sentence-b1433610` and
+`intl-candidates-b1433610`. The other four are in `word-31b3f502`,
+`collator-31b3f502`, `likely-50921b27` and `number-8725003c`.
+In the last directory, use `confirm.sh` and the `mapped-*.tsv`
+files for the resolved-input comparison.
+
+The canonicalization comparison is in `canonical-dea9ce43`. Check
+`SHA256` and `corpus.sha256`. Read `repro.log` alongside `probe.cpp`
+and `validity.rs`. The executables call the unmodified LibUnicode
+implementation, the producer and the LibJS language tag validator
+separately. Compare each success flag before comparing output bytes.
+The second run matched all input, output and validity files.
+
+The donor probe’s `--negative` option changes only `en` to `zz`.
+Check the saved rows from `run.sh`. Each successful value starts
+with `S`, followed by the hexadecimal UTF-8 bytes.
+
+```sh
+set -eu
+cd "$HOME/.local/share/manganese/canonical-dea9ce43"
+sha256sum -cs SHA256
+sha256sum -cs corpus.sha256
+cmp installed.donor installed.producer
+diffs=$(paste installed.txt installed.donor installed.negative | awk '$2 != $3 {print $1, $2, $3}')
+test "$diffs" = 'en S656e S7a7a'
+```
 
 ## ICU4X and Ladybird text mapping
 
@@ -1090,6 +1142,26 @@ Both output files hash to
 Swapping the operation for `en` and `en-Latn-US` must change exactly
 the two corresponding rows. Only the control object may import
 `Locale::addLikelySubtags` or `Locale::minimizeSubtags`.
+
+At `dea9ce43`, both amd64 browsers retained the `d877b4fe` results for
+61 `Intl.Locale` inputs, including eight `RangeError` results. Both
+passed 105 journeys and all 178 protected cases in two profiles.
+All 93,004 admitted Test262 IDs and modes matched the control.
+The Crabc trace still contains 127 ICU common objects, 163 ICU
+internationalization objects and 27,687,488 data bytes. The full H07
+run still exceeded Crabc’s renderer memory limit. Musl matched
+12,928 of 21,850 observations. Each passed all 12,150 casing and
+normalization fields in isolation.
+
+On Threadripper check the receipts under
+`~/.local/share/manganese/subtags-d877b4fe/final`. Run
+`sha256sum -cs SHA256` there and in each of `reviewed`, `browser`
+and `replay`. Evaluate `browser/subtags-page.js` on a blank page
+and compare the returned fields by input. For each browser in
+`replay/binaries.sha256`, compare the corresponding
+`browser/pre-web-subtags-*.json` and `replay/post-web-subtags-*.json`.
+Use the [link trace](#crabc-browser-link-trace-inventory) to repeat
+the native inventory.
 
 ### LibUnicode fullwidth mapping
 

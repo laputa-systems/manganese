@@ -71,17 +71,36 @@ This is the single plan for this repository: all current and future work, and th
   property checks. Including layout, scripts and regex properties, the
   comparison covers 631,705,272 checks. List formatting and grapheme
   segmentation use the pinned node-build producer. Both browsers
-  matched 1,404 JavaScript
-  list and grapheme cases. ICU4C remains linked, including collation
-  and 27,687,488 retained data bytes in the Crabc executable.
-  At `abe245e2` both matched all 12,150 H07 casing and normalization
+  matched 1,404 JavaScript list and grapheme cases.
+
+  The [URL host adapter](../oracle/harness/engine-closure/README.md#liburl-host-conversion),
+  [fullwidth mapping](../oracle/harness/engine-closure/README.md#libunicode-fullwidth-mapping)
+  and [bidirectional layout](../oracle/harness/engine-closure/README.md#libweb-bidirectional-layout)
+  now use Rust behind Ladybird’s interfaces. At `bb635998`, two of
+  14 layout probes changed. Both now position the isolated run in
+  the expected visual order. At `d877b4fe` the [regex and character
+  property checks](../oracle/harness/engine-closure/README.md#libunicode-character-properties)
+  also cover case closure, aliases and emoji strings on both Ladybird
+  revisions. The pinned amd64 browsers passed 105 journeys and 178
+  protected documents in both profiles. Both interpreters passed all
+  93,004 admitted Test262 case IDs and modes against the control.
+
+  ICU4C remains linked. Eighteen of 922 C++ objects still reference
+  ICU4C directly. The Crabc executable retains 27,687,488 ICU data
+  bytes. Both builds matched all 12,150 H07 casing and normalization
   fields in isolation. Musl matched 12,928/21,850 observations on the
   full replay and Crabc ran out of renderer memory after holdout.
-  [Three comparisons](../oracle/harness/engine-closure/README.md#icu4x-comparisons-still-open)
-  exposed sentence suppression, locale fallback and numeric operand
-  differences. Check dictionary segmentation separately.
-  The ARM64 donor results below measure the inherited implementation.
-  They do not approve those dependencies for distribution.
+  Keep the [remaining Intl comparisons](../oracle/harness/engine-closure/README.md#icu4x-comparisons-still-open)
+  separate from accepted substitutions. Preserve locale resolution,
+  segmentation flags, dictionary boundaries and number parts.
+  The [likely-subtag adapter](../oracle/harness/engine-closure/README.md#libunicode-likely-subtags)
+  at `dea9ce43` matched all 784,079 inputs in both directions against
+  the two compiled Ladybird controls. Both browsers repeated the
+  journey, contract and Test262 results. All 61 locale cases matched
+  `d877b4fe`. Keep canonicalization separate. The raw node-build call
+  rejected 2,876 LibJS-valid tags and changed 13 `jaw` results in the
+  CLDR corpus. The ARM64 preflight below covers the regex revision.
+  Dependency review remains open.
 
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback
@@ -106,6 +125,9 @@ This is the single plan for this repository: all current and future work, and th
   passed at `abe245e2` (MNG-130), including the same 951 C++ units,
   8,550 members of 14 donor Rust archives, the Vanadium probe and
   the ARM64 node-build producer. It rejects amd64 and mixed inputs.
+  After the provider changes at `d877b4fe`, 945 C++ targets and their
+  source paths still matched amd64. The cross-build verified 8,882
+  members of the 14 Rust archives and 111 port archives.
   The [page geometry check](../oracle/harness/engine-page/README.md#arm64-page-geometry)
   passed at `4ef14897` (MNG-131). The old Crabc reported 4 KiB
   on Aurora's 16 KiB kernel. For this probe only, Crabc
@@ -941,7 +963,9 @@ This is the single plan for this repository: all current and future work, and th
   published `4efaac42` Crabc file, including the ICU data and both HSTS
   tables from a fresh build. A one-byte edit to the preload names in a
   copy failed the check. Verify `SHA256SUMS` and `DONOR.sha256` in
-  `~/.local/share/manganese/assets-4efaac42`. MNG-126 still needs complete
+  `~/.local/share/manganese/assets-4efaac42`. At `d877b4fe` each
+  development browser matched [35 resources](../oracle/harness/engine-closure/README.md#embedded-browser-resources),
+  including the eight new emoji tables. MNG-126 still needs complete
   transformed-resource coverage and redistribution records, including
   the JPEG profile and Chromium preload list.
 

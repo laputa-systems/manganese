@@ -1178,6 +1178,19 @@ symbol table without OpenSSL entry points. Keep the host donor for
 the [provider comparison](../engine-closure/README.md). ICU4C target
 references, the full link and separate guest checks remain open.
 
+The offline run at `d877b4fe` verified 945 C++ objects, 8,882
+members of the 14 donor Rust archives, 455 collector test members,
+the six probe objects and lifetime object, the 597-member node-build
+archive and 111 port archives. Each C++ compilation record specifies `-march=armv8-a`.
+Check `sha256sum -cs SHA256` under
+`~/.local/share/manganese/arm64-page-d877b4fe` on Threadripper.
+For each of `archives`, `page-objects`, `targets` and `sources` compare
+the files with suffixes `.arm64` and `.amd64`. The sorted difference
+from the earlier 951 targets contains only the six omissions above.
+The ordered 945 target/source pairs hash to
+`5411b0c8f0fc9ff52ae66681679cae0940c836a5cdbbf5b41dfde4a6e8365dac`.
+The cross-build did not execute ARM64 code.
+
 ### ARM64 page geometry
 
 Use the [runtime preflight](#arm64-runtime-preflight) setup on
