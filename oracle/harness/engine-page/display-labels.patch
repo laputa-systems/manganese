@@ -1,6 +1,6 @@
 --- a/Libraries/LibUnicode/DisplayNames.cpp
 +++ b/Libraries/LibUnicode/DisplayNames.cpp
-@@ -4,88 +4,170 @@
+@@ -4,88 +4,180 @@
   * SPDX-License-Identifier: BSD-2-Clause
   */
 
@@ -24,6 +24,7 @@
 +#include <string_view>
 +
 +#include "currency-symbols.h"
++#include "display-locale.h"
 +#include "node-icu4x.h"
 
  namespace Unicode {
@@ -62,6 +63,15 @@
 +    if (!resolved)
 +        resolved = display_resource(icu::Locale::getDefault());
 +    return display_locale(resolved ? StringView { resolved, std::strlen(resolved) } : "und"sv);
++}
++
++StringView display_locale_or_default(Utf16View locale)
++{
++    auto const* entry = locale.is_ascii() ? resolve_display_locale(MUST(locale.to_utf8())) : nullptr;
++    if (!entry)
++        entry = resolve_display_locale(MUST(default_locale().to_utf8()));
++    VERIFY(entry);
++    return { entry->tag.data(), entry->tag.size() };
 +}
 +
  Optional<Utf16String> language_display_name(StringView locale, StringView language, LanguageDisplay display)
@@ -224,7 +234,7 @@
      if (calendar == "gregory"sv)
          calendar = "gregorian"sv;
      if (calendar == "islamicc"sv)
-@@ -93,74 +175,20 @@
+@@ -93,74 +185,20 @@
      if (calendar == "ethioaa"sv)
          calendar = "ethiopic-amete-alem"sv;
 
@@ -308,7 +318,7 @@
  }
 
  Optional<Utf16String> time_zone_display_name(StringView locale, StringView time_zone_identifier, TimeZoneOffset::InDST in_dst, double time)
-@@ -179,51 +207,40 @@
+@@ -179,51 +217,40 @@
      return icu_string_to_utf16_string(time_zone_name);
  }
 
@@ -389,3 +399,13 @@
  }
 
  }
+--- /dev/null
++++ b/Libraries/LibUnicode/display-locale.h
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include <AK/Forward.h>
++
++namespace Unicode {
++StringView display_locale_or_default(Utf16View);
++}
