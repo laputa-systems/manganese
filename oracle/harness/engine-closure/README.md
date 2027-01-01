@@ -727,6 +727,83 @@ sh oracle/harness/engine-closure/native.sh "$d" "$d/node-static.log" \
 cmp "$TMPDIR/checked.tsv" "$d/native.tsv"
 ```
 
+### Integrated key and text providers
+
+The static replay at `abe245e2` produced these development binaries.
+
+| Runtime | Bytes | SHA-256 |
+|---|---:|---|
+| Crabc | 201,047,512 | `bd36d2f5d86aabb12579a41015b2629280f1303f435c5681ee11ed87a438c86e` |
+| musl | 200,612,776 | `2e59cfb73594e3434165bf165971ecb9a9e00138b67b7c9e2e01375949885a19` |
+
+Use the same [static replay and browser checks](#combined-amd64-browser-check)
+as for `ef6425ce`. The Rust graph needed explicit `core::fmt::Result`
+return types for two HTML accessibility output callbacks. Remove
+[that overlay](../engine-page/accessibility-format.patch) once the
+unmodified callbacks compile in the same graph on both targets.
+Kache fell back to local compiler execution during the build.
+
+Both browsers passed all 103 journeys and all 178 required documents
+in both profiles. The 407 WebCrypto fields matched across runtimes.
+Against `ef6425ce`, 314 matched, including all 242 earlier fields.
+The following counts refer to observations in each browser. A fix is
+a change from `OperationError` to a successful check. Extra fields are
+checks that ran only after a preceding operation succeeded.
+
+| Algorithm family | Control fields | Candidate fields | Fixes | Extra fields |
+|---|---:|---:|---:|---:|
+| EC | 42 | 42 | 18 | 0 |
+| Hybrid | 9 | 27 | 6 | 18 |
+| ML-DSA and ML-KEM | 57 | 96 | 12 | 39 |
+
+Use [the runtime journey](../engine-page/journey.py) for the confined
+operations and the donor comparisons above for wire interchange.
+Keep negative results for invalid encapsulation keys, short ciphertexts
+and overlong contexts. The 1,404 list and grapheme cases and the 12,150
+isolated H07 text fields still matched. Full H07 remained at
+12,928/21,850 on musl, with 545/786 explicit en-US cases. Crabc again
+hit the renderer memory limit after the holdout batch.
+
+The 16 native archive identities were verified against the link inputs.
+The five archive rows in the previous table are unchanged. Both OpenSSL
+and ICU4C remain linked. The absence of direct OpenSSL calls at the
+twelve inspected entry points does not clear that gate. Verify the
+retained evidence on Threadripper from this checkout.
+
+```sh
+d="$HOME/.local/share/manganese/providers-abe245e2"
+(cd "$d" && sha256sum -c SHA256)
+TMPDIR="$d" sh "$d/verify-fields.sh"
+sh oracle/harness/engine-closure/native.sh "$d" "$d/layout-static.log" \
+    "$LADYBIRD_ROOT/Build/caches/vcpkg-binary-cache" >"$TMPDIR/checked.tsv"
+cmp "$TMPDIR/checked.tsv" "$d/native.tsv"
+```
+
+### ICU4X comparisons still open
+
+Compare pinned node-build `e4ffde30` with Ladybird's ICU 78.3
+before selecting a replacement. The following probes did not
+change the browser.
+
+* Sentence segmentation matched all 512 Unicode 17 corpus rows.
+  Three of 70 targeted cases differed with standard abbreviation
+  suppression. Test `Mr. A` with `en-u-ss-standard` and
+  `de-u-ss-standard`, and `Dr. A` with `de-u-ss-standard`.
+* Date-time field names differed in 69,258 of 175,212 comparisons
+  under `en_US.UTF-8`, 67,627 under `de_DE.UTF-8` and 6,948 under
+  `und`. Fix the default locale explicitly when comparing fallback.
+* Relative time matched 13,440 texts and partitions over 14 locales
+  against the page's [group separator overlay](../engine-page/relative-parts.patch).
+  Omitting the overlay changed 1,344 partitions. A wider probe using
+  reconstructed numeric operands matched 1,985,280 cases over 940
+  locales but differed in 10,126 of 2,210,880 cases after adding
+  extreme inputs. This does not isolate the producer. Compare with
+  node-build's exact rounded operands before changing the implementation.
+
+The sources, runner scripts and digests for the three comparisons are
+under `~/.local/share/manganese/sentence-b1433610/` and
+`~/.local/share/manganese/intl-candidates-b1433610/` on Threadripper.
+
 ## ICU4X and Ladybird text mapping
 
 Use [node-build's standalone producer](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/docs/ICU4X.md)

@@ -1128,6 +1128,17 @@ the previous selector. The mixed archive, an empty archive, the
 amd64 compositor archive and an amd64 ICU4X archive in the target
 location all failed preflight.
 
+At `abe245e2`, repeat `--check-arm64-page` with the integrated key and
+text providers. The count rose to 8,550 members across the same 14
+Rust archives. All other counts stayed the same. The archive names,
+ordered targets and target/source pairs still matched amd64.
+The target/source pairs (tab-separated, one per line) hashed to
+`21cc84a11be94291746e74ad406199cda87fa953c00b917f7aa6535a1e5eb287`.
+On Threadripper, check `sha256sum -c SHA256` in both receipt directories.
+Compare each of `archives`, `targets` and `sources` with suffix
+`.arm64` in `~/.local/share/manganese/arm64-page-abe245e2/` against
+its `.amd64` counterpart in the directory below.
+
 Separately, the static Crabc resampler on the Sentry Linux guest
 matched the prior portable path for 99,000 samples across five
 ratios, four input signals, both tap widths and four chunk sizes.

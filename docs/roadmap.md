@@ -40,12 +40,13 @@ This is the single plan for this repository: all current and future work, and th
   the pinned donor include key and output limits and invalid inputs.
   AES-CBC, CTR, GCM, key wrap, ChaCha20-Poly1305, Argon2, Ed25519 and
   X25519 use Rust providers behind the existing LibCrypto interfaces.
-  At [`ef6425ce`](../oracle/harness/engine-closure/README.md#combined-amd64-browser-check)
-  both amd64 browsers passed 103 journeys and all 178 protected
-  documents in two profiles. They matched 238 WebCrypto fields from
-  `afa1ca50` and fixed four key generation failures under confinement.
-  Ed448, X448, other public-key operations, AES-OCB and certificate
-  handling still need work. The Crabc trace includes 1,063 libcrypto
+  The EC, hybrid and module-lattice providers are integrated at
+  [`abe245e2`](../oracle/harness/engine-closure/README.md#integrated-key-and-text-providers).
+  Both amd64 browsers passed 103 journeys and all 178 protected
+  documents in two profiles. All 407 WebCrypto observations matched
+  across runtimes. Against `ef6425ce`, 36 failures were fixed and
+  another 57 checks could run. RSA, key import, Ed448, X448, AES-OCB
+  and certificate handling still need work. The Crabc trace includes 1,063 libcrypto
   members. After section collection, 874 retained members still
   contribute 3,461,957 text bytes. The Argon2 provider needs review.
   Keep the gate closed until the complete link inventory,
@@ -65,25 +66,28 @@ This is the single plan for this repository: all current and future work, and th
   scripts and eleven binary properties share ICU4X data with LibJS.
   The C++ controls matched 400,704 normalization cases, 3,582,480
   UTF-8 and 3,337,704 UTF-16 mappings, 2,356 searches and 619,449,493
-  property checks. List formatting and grapheme segmentation now use
-  the pinned node-build producer. Both browsers matched 1,404 JavaScript
+  property checks. Including layout, scripts and regex properties, the
+  comparison covers 631,705,272 checks. List formatting and grapheme
+  segmentation use the pinned node-build producer. Both browsers
+  matched 1,404 JavaScript
   list and grapheme cases. ICU4C remains linked, including collation
   and 27,687,488 retained data bytes in the Crabc executable.
-  At `ef6425ce` both matched all 12,150 H07 casing and normalization
+  At `abe245e2` both matched all 12,150 H07 casing and normalization
   fields in isolation. Musl matched 12,928/21,850 observations on the
   full replay and Crabc ran out of renderer memory after holdout.
-  Check segmentation separately because the producer documents
-  dictionary differences.
+  [Three comparisons](../oracle/harness/engine-closure/README.md#icu4x-comparisons-still-open)
+  exposed sentence suppression, locale fallback and numeric operand
+  differences. Check dictionary segmentation separately.
   The ARM64 donor results below measure the inherited implementation.
   They do not approve those dependencies for distribution.
 
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback
   independently. Give the ARM64 lane first call on the next available
-  build capacity alongside desktop work. Start with MNG-130 and reuse
-  the offline Crabc preflight. Keep host tools separate from target
-  archives. Qualify the same ARM64 binary at 4 KiB and 16 KiB, with
-  explicit allocator and GC checks, before claiming Aurora support.
+  build capacity alongside desktop work. Use the offline Crabc
+  preflight. Keep host tools separate from target archives. Qualify
+  the same ARM64 binary at 4 KiB and 16 KiB with explicit allocator
+  and GC checks before claiming Aurora support.
 
   The [ARM64 dependency probe](../oracle/harness/engine-page/README.md#arm64-dependency-probe)
   runs Brotli, simdutf, zlib, zmij, ICU4X normalization and casing,
@@ -97,10 +101,12 @@ This is the single plan for this repository: all current and future work, and th
   executable passed 168 cases and both small-cage controls. The 951
   amd64 compilation records were identical before and after the
   selector change. The offline [ARM64 page preflight](../oracle/harness/engine-page/README.md#arm64-page-objects)
-  now compiles the same 951 C++ units, all 14 donor Rust archives,
-  the Vanadium probe and the ARM64 node-build producer. It rejects
-  amd64 and mixed inputs. Full provider closure at link, browser
-  execution and 16 KiB qualification remain open.
+  passed at `abe245e2` (MNG-130), including the same 951 C++ units,
+  8,550 members of 14 donor Rust archives, the Vanadium probe and
+  the ARM64 node-build producer. It rejects amd64 and mixed inputs.
+  MNG-131 measures page geometry and the target ABI. MNG-132 still
+  requires a full browser link. Browser execution and 16 KiB
+  qualification remain open.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance
