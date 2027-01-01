@@ -398,8 +398,12 @@ This is the single plan for this repository: all current and future work, and th
   An instrumented guest reported a link count of zero for both regular
   files on the virtio-fs share. The browser requires one link. Keep
   that check and rerun after [BCTL-248](https://github.com/joshuarli/bctl/blob/897f542cc/work/tickets/BCTL-248.json).
-  The [bctl pause](https://github.com/joshuarli/bctl/blob/ff7f38037/work/tickets/campaign-bctl.json)
-  blocks the kernel fix pending [MNG-24/reactor-links](../work/decisions/mng-24-reactor-links.json).
+  On 2027-01-01 the owner authorized [MNG-24/reactor-links](../work/decisions/mng-24-reactor-links.json)
+  for BCTL-248 and its required checks only. The rest of
+  [bctl remains paused](https://github.com/joshuarli/bctl/blob/ff7f38037/work/tickets/campaign-bctl.json).
+  Keep the one-link rule for selections and receipts. Recheck a normal
+  selection, a hard link, a symlink and an absent grant in the appliance
+  after the filesystem passes its Linux and guest comparisons.
   Grant expiry remains untested in the VM. See
   `~/.local/share/manganese/transfer-2a94f7ec` for logs and the
   diagnostic guest patch. The upload branch is opt-in only.
