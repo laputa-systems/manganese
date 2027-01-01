@@ -400,6 +400,15 @@ provider’s output with the other, and checks rejection of altered tags,
 short inputs and invalid key and nonce lengths. The browser entry point
 uses the `raw-secret` import format, a 12-byte IV and a 128-bit tag.
 
+The [GCM and key wrap overlay](../engine-page/aes-aead.patch) shares
+the native WebCrypto crate’s private block, GCM and RFC 3394 code.
+Graviola handles 128- and 256-bit keys with a 12-byte nonce and a full
+GCM tag. Other donor parameters use the same RustCrypto primitives as
+the native crate. Its public key import and generation policies stay
+unchanged. [Compare against the donor](aes-aead.rs) with all three key
+sizes, truncated tags and varied IVs. The LibCrypto boundary retains
+the provider’s 128-byte IV limit and empty key wrap update behavior.
+
 ```sh
 (
 set -eu
@@ -416,6 +425,8 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-aead.patch"
+cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../crates/web-crypto/src/aes_gcm_parameters.rs" "$copy/$lib/src/"
 {
     echo '#[cfg(test)] mod donor { use super::*; use openssl::utf8_parameter;'
     awk '/^pub fn hkdf_derive_key\(/{copy=1}
@@ -423,12 +434,10 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
          /^pub fn kmac_validate_parameters\(/{copy=1}
          /^pub fn argon2_validate_parameters\(/{copy=0}
          /^enum AesMode \{/{copy=1}
-         /^pub fn aes_kw_cipher\(/{copy=0}
-         /^pub fn chacha20_poly1305_cipher\(/{copy=1}
          /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream chacha20-poly1305; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
@@ -437,7 +446,7 @@ export RUSTFLAGS="-Ctarget-feature=-crt-static -Lnative=$deps/lib -Clink-arg=-lc
 export LADYBIRD_LINKS_AK=1 LADYBIRD_STATIC_FLY_STRINGS="$PWD/Build/release/AK/Utf16StaticFlyStrings.rs"
 export LLVM_LIBC_INCLUDE_DIR="$deps/include/llvm-libc"
 export LADYBIRD_PYTHON="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin/python3.13"
-agent-admit --memory-max 3G -- cpu-slot run --cpus 2 -- \
+agent-admit --memory-max 2200M --wait 16m -- cpu-slot run --cpus 2 -- \
     bwrap --die-with-parent --unshare-user --unshare-net --ro-bind / / --proc /proc --dev /dev \
     --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay-src "$copy" --ro-overlay "$PWD" \
     --ro-bind "$host_cargo/git" "$CARGO_HOME/git" \
@@ -451,7 +460,7 @@ For each unstripped browser, inspect the retained entry points separately
 from the complete archive inventory.
 
 ```sh
-symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher|chacha20_poly1305_cipher)$' | paste -sd, -)
+symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher|chacha20_poly1305_cipher|aes_kw_cipher|aes_gcm_cipher)$' | paste -sd, -)
 test -n "$symbols"
 llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 ```
@@ -459,8 +468,8 @@ llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
 `Runtime.evaluate` with promise resolution on each browser. Compare all
 fields with the previous build, including a rejected HMAC verification.
-Argon2, public-key operations, certificate handling, AES-GCM, AES-OCB,
-and key wrapping still require OpenSSL. Check both
+Argon2, public-key operations, certificate handling and AES-OCB
+still require OpenSSL. Check both
 final link inventories even when the differential tests pass.
 
 For the additional CBC and CTR comparison, import raw keys with both
@@ -492,6 +501,36 @@ and musl (`2f79fbfcc4dd96ca19eecf8e329c35c8ee6e04896b288783b4634d1f28b3d5d0`).
 Each passed all 103 journeys. The nine inspected Rust entry points
 had no direct OpenSSL calls. Both binaries retained `EVP_PKEY_new`,
 `OSSL_PROVIDER_load`, `manganese_unicode_normalize` and `manganese_utf16_casing`.
+
+For the GCM and key wrap browser comparison, use 16-, 24- and
+32-byte keys of ascending bytes from zero. Encrypt 17 ascending
+bytes with 11 ascending bytes of additional data. Use ascending IVs
+of 8, 12 and 20 bytes, setting the first byte to the tag length in
+bits (32, 64, 96, 104, 112, 120 or 128). Check the plaintext after
+decryption and compare all 63 records. Wrap each size of extractable
+raw GCM key filled in reverse order with each size of wrapping key.
+Compare the nine wrapped records and re-export the unwrapped keys.
+Altering the first wrapped byte must produce nine `OperationError` results.
+
+At `afa1ca50`, all 143 WebCrypto fields matched `4ceb2f35`. Crabc
+(`2ba62fd39dae4ca51ba4780d413358795ebcb825886fdf2178ef314be8711490`)
+and musl
+(`d46380e676c9b9ef0db7bc5c512383838f0b43906c78b3a48bb24e8e0baed59d`)
+each passed 103 journeys. Eleven retained entry points showed no
+direct OpenSSL calls. The musl link map still counted 3,461,957
+text bytes from `libcrypto.a`. The Crabc trace still listed 1,063
+distinct archive members before section collection. Both defined
+`EVP_PKEY_new` and `OSSL_PROVIDER_load`.
+
+Both browsers defined `manganese_unicode_general_category`,
+`manganese_unicode_binary_property`, `manganese_utf8_casing`,
+`manganese_utf16_casing` and `manganese_unicode_normalize`.
+On musl the text attributed to `libicuuc.a` changed from 644,546
+bytes to 639,807, and `libicui18n.a` stayed at 1,196,350. The
+Crabc trace included 202, 254 and one member of `libicuuc.a`,
+`libicui18n.a` and `libicudata.a` respectively. The isolated H07
+casing and normalization comparison still passed all 12,150 fields.
+The full replay still failed on both runtimes.
 
 ## ICU4X and Ladybird text mapping
 
@@ -671,6 +710,15 @@ resolves explicit and default locales and handles titlecasing. The
 [synchronous callback](../engine-page/utf16-casing.rs) borrows the
 input and output. AK owns the resulting string.
 
+The [UTF-8 overlay](../engine-page/utf8-casing.patch) uses the same
+mapper directly on valid UTF-8 runs. The [adapter](../engine-page/utf8-casing.rs)
+preserves malformed bytes between runs and selects casing rules
+from raw ICU locale IDs. A null locale selects the process default.
+ICU 78.3 lowercases `I` to `i` with `tr@foo=bar` and to `ı` with
+`tr_TR@foo=bar`. The test requires both results.
+The [comparison](utf8-casing.cpp) refuses existing output paths,
+including dangling symlinks.
+
 ```sh
 agent-admit --memory-max 2G --wait 20m -- cpu-slot run --cpus 2 -- sh -es <<'EOF'
 set -u
@@ -689,10 +737,11 @@ ports=$donor/Build/release-deps/x64-linux-dynamic
 } >"$d/Cargo.toml"
 cp "$p/casing.rs" "$p/greek.rs" "$d/"
 cp "$p/utf16-casing.rs" "$d/utf16_casing.rs"
-printf '%s\n' 'mod casing;' 'mod utf16_casing;' >"$d/lib.rs"
+cp "$p/utf8-casing.rs" "$d/utf8_casing.rs"
+printf '%s\n' 'mod casing;' 'mod utf16_casing;' 'mod utf8_casing;' >"$d/lib.rs"
 export RUSTC_WRAPPER= CARGO_TARGET_DIR="$d/target"
 cargo +1.98.0 test --offline -j2 --manifest-path "$d/Cargo.toml" --lib --test casing
-cargo +1.98.0 build --offline --locked -j2 --manifest-path "$d/Cargo.toml"
+cargo +1.98.0 build --offline --locked --release -j2 --manifest-path "$d/Cargo.toml"
 source=Libraries/LibUnicode/Utf16String.cpp
 mkdir -p "$d/Libraries/LibUnicode"
 cp "$donor/$source" "$d/$source"
@@ -706,7 +755,7 @@ compile "$donor/$source" "$d/original.o"
 compile "$d/$source" "$d/replacement.o"
 for name in original replacement; do
     set -- "$d/$name.o"
-    if test "$name" = replacement; then set -- "$@" "$d/target/debug/libcase_test.a"; fi
+    if test "$name" = replacement; then set -- "$@" "$d/target/release/libcase_test.a"; fi
     clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
         -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
     "$d/$name" >"$d/$name.log"
@@ -720,13 +769,52 @@ status=0
 "$d/replacement" --negative >"$d/control.log" || status=$?
 test "$status" = 1
 rg -x 'cases=3337704 failures=1 negative=1' "$d/control.log"
+source=Libraries/LibUnicode/String.cpp
+mkdir -p "$d/Libraries/LibUnicode"
+cp "$donor/$source" "$d/$source"
+GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index --include="$source" "$p/utf8-casing.patch"
+compile "$p/../engine-closure/utf8-casing.cpp" "$d/test.o"
+compile "$donor/$source" "$d/original.o"
+compile "$d/$source" "$d/replacement.o"
+for name in original replacement; do
+    set -- "$d/$name.o"
+    if test "$name" = replacement; then set -- "$@" "$d/target/release/libcase_test.a"; fi
+    clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+        -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+    "$d/$name" "$d/$name.bin" >"$d/$name.log"
+    rg -x 'cases=3582480 failures=0 negative=0 search_cases=2356 search_failures=0' "$d/$name.log"
+    llvm-nm -uC "$d/$name.o" >"$d/$name.undefined"
+done
+
+cmp "$d/original.bin" "$d/replacement.bin"
+sha256sum "$d/original.bin" "$d/replacement.bin"
+rg -q 'CaseMap::utf8(ToLower|ToUpper|Fold)' "$d/original.undefined"
+rg -q 'manganese_utf8_casing$' "$d/replacement.undefined"
+if rg 'CaseMap::utf8(ToLower|ToUpper|Fold)' "$d/replacement.undefined"; then exit 1; fi
+ln -s "$d/missing" "$d/link"
+for path in "$d/link" "$d/replacement.bin"; do
+    status=0
+    "$d/replacement" "$path" || status=$?
+    test "$status" = 2
+done
+test ! -e "$d/missing"
+cmp "$d/original.bin" "$d/replacement.bin"
+status=0
+"$d/replacement" "$d/negative.bin" --negative >"$d/control.log" || status=$?
+test "$status" = 1
+rg -x 'cases=3582480 failures=1 negative=1 search_cases=2356 search_failures=0' "$d/control.log"
 EOF
 ```
 
-Both implementations matched ICU4C for 3,337,704 mappings. These cover
+The UTF-16 objects matched ICU4C for 3,337,704 mappings. These cover
 every Unicode scalar and additional locale and surrogate sequences.
 The injected mismatch produced exactly one failure. Only the original
 object still referenced ICU4C's lower, upper and fold operations.
+
+The UTF-8 comparison matched 3,582,480 mappings and 2,356 searches
+on both paths. Both record files hashed to
+`627a884b2c61aa796379421ca33e736d790fac1af381a5870fa875cc04386b12`.
+The negative run reported the injected error and no search failures.
 
 For a differential check, concatenate each code point in U+0370–03FF
 and U+1F00–1FFF with each of seven sequences (empty, grave, acute,
@@ -746,6 +834,106 @@ in batches of 64 in the same page harness. Compare the last six fields
 of each result with those of the corresponding decoded reference row
 (lowercase, uppercase, NFC, NFD, NFKC, NFKD). This diagnostic omits other Intl observations
 and cannot qualify the full persona.
+
+### LibUnicode character properties
+
+[CharacterTypes.cpp](../engine-page/unicode-properties.patch) uses
+[the ICU4X data already selected for LibJS](../engine-page/unicode-properties.rs)
+for general category and eleven binary properties. Like
+[node-build](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x/src/properties.rs),
+use integer code points so the surrogate range retains its category.
+Other properties, case closure and locale services still use ICU4C.
+
+The [comparison](unicode-properties.cpp) links the original and
+replacement objects separately. Use a fresh directory for each run.
+The programs create their output files exclusively. The negative
+control must fail exactly one check and an existing symlink must be
+rejected without creating its target.
+
+```sh
+agent-admit --memory-max 3G --wait 20m -- cpu-slot run --cpus 2 -- sh -es <<'PROOF'
+set -u
+root=$PWD
+donor=$LADYBIRD_ROOT
+p=$root/oracle/harness/engine-page
+build=$donor/Build/release
+ports=$donor/Build/release-deps/x64-linux-dynamic
+d=$(mktemp -d "$TMPDIR/properties.XXXXXXXX")
+echo "proof_dir=$d"
+test "$(hostname)" = threadripper
+test "$(git -C "$donor" rev-parse HEAD)" = "$(cat oracle/harness/wpt/ladybird.rev)"
+git -C "$donor" diff --exit-code HEAD -- Libraries/LibUnicode/CharacterTypes.cpp
+sha256sum "$donor/Libraries/LibUnicode/CharacterTypes.cpp" "$donor/Cargo.lock" "$ports/lib/libicuuc.so.78.3" "$ports/lib/libicudata.so.78.3"
+export LD_LIBRARY_PATH="$build/lib:$ports/lib"
+mkdir -p "$d/Libraries/LibUnicode"
+cp "$donor/Libraries/LibUnicode/CharacterTypes.cpp" "$d/Libraries/LibUnicode/"
+GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
+    --include=Libraries/LibUnicode/CharacterTypes.cpp "$p/unicode-properties.patch"
+cat > "$d/Cargo.toml" <<'TOML'
+[workspace]
+[package]
+name = "properties-test"
+version = "0.1.0"
+edition = "2024"
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib"]
+[dependencies]
+icu_properties = "=2.2.0"
+TOML
+cp "$p/unicode-properties.rs" "$d/lib.rs"
+cp "$donor/Cargo.lock" "$d/Cargo.lock"
+export RUSTC_WRAPPER= CARGO_TARGET_DIR="$d/target"
+cargo +1.98.0 metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >"$d/metadata.json"
+for name in test donor; do
+    lock=$d/Cargo.lock
+    if test "$name" = donor; then lock=$donor/Cargo.lock; fi
+    jaq --from toml -r '.package[] | select(.source) | [.name, .version, .source, .checksum] | @tsv' \
+        "$lock" >"$d/$name.packages"
+    LC_ALL=C sort -u "$d/$name.packages" >"$d/$name.sorted"
+done
+test -s "$d/test.sorted"
+LC_ALL=C comm -23 "$d/test.sorted" "$d/donor.sorted" >"$d/unpinned"
+test ! -s "$d/unpinned"
+cargo +1.98.0 build --offline --locked -j2 --release --manifest-path "$d/Cargo.toml"
+compile() {
+ clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
+   -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -isystem "$ports/include" -c "$1" -o "$2"
+}
+compile "$root/oracle/harness/engine-closure/unicode-properties.cpp" "$d/test.o"
+compile "$donor/Libraries/LibUnicode/CharacterTypes.cpp" "$d/original.o"
+compile "$d/Libraries/LibUnicode/CharacterTypes.cpp" "$d/replacement.o"
+for name in original replacement; do
+ set -- "$d/$name.o"
+ if test "$name" = replacement; then set -- "$@" "$d/target/release/libproperties_test.a"; fi
+ clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+    -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+ "$d/$name" "$d/$name.bin" > "$d/$name.log"
+ cat "$d/$name.log"
+ rg -x 'ICU=78.3' "$d/$name.log"
+ rg -x 'checks=129237572 failures=0 negative=0' "$d/$name.log"
+ llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_general_category('
+ llvm-nm -uC "$d/$name.o" > "$d/$name.undefined"
+done
+cmp "$d/original.bin" "$d/replacement.bin"
+sha256sum "$d/original.bin" "$d/replacement.bin"
+rg -q 'manganese_unicode_general_category$' "$d/replacement.undefined"
+rg -q 'manganese_unicode_binary_property$' "$d/replacement.undefined"
+ln -s "$d/missing" "$d/link"
+status=0
+"$d/replacement" "$d/link" || status=$?
+test "$status" = 2 && test ! -e "$d/missing" || exit 1
+status=0
+"$d/replacement" "$d/negative.bin" --negative > "$d/negative.log" || status=$?
+test "$status" = 1
+cat "$d/negative.log"
+rg -x 'checks=129237572 failures=1 negative=1' "$d/negative.log"
+PROOF
+```
+
+Both implementations passed 129,237,572 checks including every code
+point and five out-of-range values. Both record files had SHA-256
+`0c0bc66049df007dc3cea7d02787f917864e3d817ac5dc29255942291ef5899b`.
 
 ## Source reduction
 

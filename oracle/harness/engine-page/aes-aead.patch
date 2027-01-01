@@ -1,0 +1,192 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1403,4 +1403,5 @@
+  "opaque-debug",
+  "polyval",
++ "zeroize",
+ ]
+
+@@ -2066,8 +2067,10 @@
+  "cipher",
+  "ctr",
++ "ghash",
+  "graviola",
+  "hkdf",
+  "hmac 0.13.0",
+  "pbkdf2",
++ "polyval",
+  "sha1 0.11.0",
+  "sha2 0.11.1",
+@@ -3173,4 +3176,5 @@
+  "opaque-debug",
+  "universal-hash",
++ "zeroize",
+ ]
+
+--- a/Libraries/LibCrypto/Rust/Cargo.toml
++++ b/Libraries/LibCrypto/Rust/Cargo.toml
+@@ -10,4 +10,6 @@
+ cipher = { version = "=0.4.4", features = ["zeroize"] }
+ ctr = { version = "=0.9.2", features = ["zeroize"] }
++ghash = { version = "=0.5.1", features = ["zeroize"] }
++polyval = { version = "=0.6.2", features = ["zeroize"] }
+ graviola = { git = "https://github.com/laputa-systems/graviola", rev = "79dee399cca98e126ca2cd1f81f517a887af639e" }
+
+--- a/Libraries/LibCrypto/Rust/src/lib.rs
++++ b/Libraries/LibCrypto/Rust/src/lib.rs
+@@ -19,4 +19,6 @@
+ use openssl::{Cipher, CipherContext, Pkey, end_parameter, octet_string_parameter, uint_parameter};
+
++mod aes_block;
++mod aes_gcm_parameters;
+ mod der;
+ mod ec;
+@@ -400,53 +402,4 @@
+ }
+
+-enum AesMode {
+-    Gcm,
+-    Ocb,
+-    Kw,
+-}
+-
+-fn aes_cipher(mode: AesMode, key: &[u8]) -> Result<Cipher, CryptoError> {
+-    let ciphers = match mode {
+-        AesMode::Gcm => [sys::EVP_aes_128_gcm, sys::EVP_aes_192_gcm, sys::EVP_aes_256_gcm],
+-        AesMode::Ocb => [sys::EVP_aes_128_ocb, sys::EVP_aes_192_ocb, sys::EVP_aes_256_ocb],
+-        AesMode::Kw => [sys::EVP_aes_128_wrap, sys::EVP_aes_192_wrap, sys::EVP_aes_256_wrap],
+-    };
+-    let getter = match key.len() {
+-        16 => ciphers[0],
+-        24 => ciphers[1],
+-        32 => ciphers[2],
+-        _ => return Err(CryptoError::Backend),
+-    };
+-    Ok(Cipher::from_static(getter))
+-}
+-
+-/// Encrypts or decrypts `input` whole with a context set up with the cipher, key and IV.
+-fn cipher(
+-    encrypt: bool,
+-    cipher: Cipher,
+-    key: &[u8],
+-    iv: Option<&[u8]>,
+-    input: &[u8],
+-    allow_key_wrapping: bool,
+-) -> Result<Vec<u8>, CryptoError> {
+-    let mut context = CipherContext::create()?;
+-    if allow_key_wrapping {
+-        context.allow_key_wrapping();
+-    }
+-    context.init(encrypt, Some(cipher), Some(key), iv)?;
+-    let mut output = Vec::with_capacity(input.len());
+-    // NB: Key wrapping takes its input whole.
+-    let result = if allow_key_wrapping {
+-        context.update_whole(input, &mut output)
+-    } else {
+-        context.update(input, &mut output)
+-    };
+-    // NB: OpenSSL writes a plaintext out before it checks its padding.
+-    result
+-        .and_then(|()| context.finalize(&mut output))
+-        .inspect_err(|_| key::clear_allocation(&mut output))?;
+-    Ok(output)
+-}
+-
+ fn aes_cbc(encrypt: bool, padded: bool, key: &[u8], input: &[u8], iv: &[u8]) -> Result<Vec<u8>, CryptoError> {
+     use cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::{NoPadding, Pkcs7}};
+@@ -568,6 +521,16 @@
+
+ pub fn aes_kw_cipher(wrap: bool, key: &[u8], input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+-    let aes = aes_cipher(AesMode::Kw, key)?;
+-    cipher(wrap, aes, key, None, input, true)
++    let aes = aes_block::Aes::new(key).map_err(|_| CryptoError::Backend)?;
++    // The donor treats a zero-length update as a no-op. LibWeb rejects empty wrapped keys before unwrapping.
++    if input.is_empty() {
++        return Ok(Vec::new());
++    }
++    if wrap {
++        aes.wrap_key(input).map_err(|_| CryptoError::Backend)
++    } else {
++        aes.unwrap_key(input)
++            .map(|mut plain| core::mem::take(&mut *plain))
++            .map_err(|_| CryptoError::Backend)
++    }
+ }
+
+@@ -630,6 +593,20 @@
+     tag_length: usize,
+ ) -> Result<Vec<u8>, CryptoError> {
+-    let cipher = aes_cipher(AesMode::Gcm, key)?;
+-    aead(cipher, encrypt, key, iv, additional_data, tag_length, input)
++    if !matches!(key.len(), 16 | 24 | 32) {
++        return Err(CryptoError::Backend);
++    }
++    if !encrypt && input.len() < tag_length {
++        return Err(CryptoError::Invalid("Ciphertext too short"));
++    }
++    // Preserve the pinned GCM provider's maximum IV size.
++    if iv.len() > 128 {
++        return Err(CryptoError::Backend);
++    }
++    if encrypt {
++        aes_gcm_parameters::encrypt(key, iv, additional_data, tag_length, input)
++    } else {
++        aes_gcm_parameters::decrypt(key, iv, additional_data, tag_length, input)
++            .map(|mut plain| core::mem::take(&mut *plain))
++    }.map_err(|_| CryptoError::Backend)
+ }
+
+@@ -646,5 +623,10 @@
+         return Err(CryptoError::Invalid("Invalid AES-OCB tag length"));
+     }
+-    let cipher = aes_cipher(AesMode::Ocb, key).map_err(|_| CryptoError::Invalid("Invalid AES-OCB key length"))?;
++    let cipher = Cipher::from_static(match key.len() {
++        16 => sys::EVP_aes_128_ocb,
++        24 => sys::EVP_aes_192_ocb,
++        32 => sys::EVP_aes_256_ocb,
++        _ => return Err(CryptoError::Invalid("Invalid AES-OCB key length")),
++    });
+     aead(cipher, encrypt, key, iv, additional_data, tag_length_bytes, input)
+ }
+--- a/Libraries/LibCrypto/Rust/src/openssl.rs
++++ b/Libraries/LibCrypto/Rust/src/openssl.rs
+@@ -1145,4 +1145,5 @@
+     }
+
++    #[cfg(test)]
+     pub(crate) fn allow_key_wrapping(&mut self) {
+         // SAFETY: The context is live.
+--- a/Libraries/LibCrypto/Rust/src/sys.rs
++++ b/Libraries/LibCrypto/Rust/src/sys.rs
+@@ -77,4 +77,5 @@
+ pub(crate) const EVP_PKEY_KEYPAIR: c_int = 0x87;
+
++#[cfg(test)]
+ pub(crate) const EVP_CIPHER_CTX_FLAG_WRAP_ALLOW: c_int = 0x1;
+ pub(crate) const EVP_CTRL_AEAD_SET_IVLEN: c_int = 0x9;
+@@ -295,4 +296,5 @@
+         pointer: *mut c_void,
+     ) -> c_int;
++    #[cfg(test)]
+     pub(crate) fn EVP_CIPHER_CTX_set_flags(context: *mut EVP_CIPHER_CTX, flags: c_int);
+     #[cfg(test)]
+@@ -310,12 +312,18 @@
+     #[cfg(test)]
+     pub(crate) fn EVP_aes_256_ctr() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_128_gcm() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_192_gcm() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_256_gcm() -> *const EVP_CIPHER;
+     pub(crate) fn EVP_aes_128_ocb() -> *const EVP_CIPHER;
+     pub(crate) fn EVP_aes_192_ocb() -> *const EVP_CIPHER;
+     pub(crate) fn EVP_aes_256_ocb() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_128_wrap() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_192_wrap() -> *const EVP_CIPHER;
++    #[cfg(test)]
+     pub(crate) fn EVP_aes_256_wrap() -> *const EVP_CIPHER;
+     #[cfg(test)]

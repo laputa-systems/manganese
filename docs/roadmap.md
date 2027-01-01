@@ -38,10 +38,10 @@ This is the single plan for this repository: all current and future work, and th
   for all seven LibCrypto digest, HMAC, HKDF and PBKDF2 variants.
   It uses tiny-keccak for cSHAKE and KMAC. Differential checks against
   the pinned donor include key and output limits and invalid inputs.
-  AES-CBC, CTR and ChaCha20-Poly1305 use Rust providers behind the
-  existing LibCrypto interfaces. At `4ceb2f35` both amd64 browsers
-  passed 103 journeys and matched all 62 WebCrypto results from
-  `0833e37f`. Argon2, public-key operations, other ciphers and
+  AES-CBC, CTR, GCM, key wrap and ChaCha20-Poly1305 use Rust providers
+  behind the existing LibCrypto interfaces. At `afa1ca50` both amd64
+  browsers passed 103 journeys and matched all 143 WebCrypto fields
+  from `4ceb2f35`. Argon2, public-key operations, AES-OCB and
   certificate handling still use OpenSSL. The musl link map still
   attributes 3,461,957 text bytes to `libcrypto.a`. The Crabc trace
   still includes 1,063 distinct libcrypto members before section collection.
@@ -58,14 +58,16 @@ This is the single plan for this repository: all current and future work, and th
   [JavaScript case mapping](../oracle/harness/engine-closure/README.md#libjs-case-mapping)
   also uses ICU4X for upper and lower case. The bounded adaptation of
   node-build’s Greek rules matched 16,800 ICU 78.3 results.
-  LibUnicode normalization and AK UTF-16 casing now share ICU4X data
-  with LibJS. The C++ controls matched 400,704 normalization cases and
-  3,337,704 case mappings respectively. Both browsers still link ICU4C,
-  including collation. At `4ceb2f35` both matched all 12,150 H07 casing
-  and normalization fields in isolation. The full replay remains red.
-  Musl matched 12,928/21,850 observations and the Crabc renderer ran
-  out of memory after holdout, as at `58fef56c`. Keep segmentation separate because the producer
-  documents dictionary differences.
+  LibUnicode normalization, UTF-8 and UTF-16 casing, general category
+  and eleven binary properties share ICU4X data with LibJS. The C++
+  controls matched 400,704 normalization cases, 3,582,480 UTF-8 and
+  3,337,704 UTF-16 mappings, 2,356 searches and 129,237,572 property
+  checks. Both browsers still link ICU4C, including collation.
+  At `afa1ca50` both matched all 12,150 H07 casing and normalization
+  fields in isolation. Musl matched 12,928/21,850 observations on the
+  full replay and Crabc ran out of renderer memory after holdout.
+  Check segmentation separately because the producer documents
+  dictionary differences.
   The ARM64 donor results below measure the inherited implementation.
   They do not approve those dependencies for distribution.
 

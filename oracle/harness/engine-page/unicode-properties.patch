@@ -1,0 +1,116 @@
+Copyright (c) 2021-2026, Tim Flynn <trflynn89@ladybird.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+--- a/Libraries/LibJS/Rust/src/unicode.rs
++++ b/Libraries/LibJS/Rust/src/unicode.rs
+@@ -58,6 +58,7 @@
+ pub use normalization::NormalizationForm;
+ mod unicode_normalize;
+ mod utf16_casing;
++mod unicode_properties;
+
+ unsafe extern "C" fn allocate_text(context: *mut c_void, length: usize) -> *mut u16 {
+     // SAFETY: The context is the output buffer the caller passed, which outlives the call.
+--- a/Libraries/LibUnicode/CharacterTypes.cpp
++++ b/Libraries/LibUnicode/CharacterTypes.cpp
+@@ -21,6 +21,9 @@
+ #include <unicode/uscript.h>
+ #include <unicode/uset.h>
+
++extern "C" u8 manganese_unicode_general_category(u32);
++extern "C" bool manganese_unicode_binary_property(u32, u8);
++
+ namespace Unicode {
+
+ template<typename PropertyType>
+@@ -141,7 +144,7 @@
+     auto icu_code_point = static_cast<UChar32>(code_point);
+     auto category_mask = get_icu_mask(general_category);
+
+-    if ((U_GET_GC_MASK(icu_code_point) & category_mask) != 0)
++    if ((U_MASK(manganese_unicode_general_category(code_point)) & category_mask) != 0)
+         return true;
+
+     if (case_sensitivity == CaseSensitivity::CaseSensitive)
+@@ -240,10 +243,28 @@
+     if (property == PROPERTY_ASCII)
+         return is_ascii(code_point);
+     if (property == PROPERTY_ASSIGNED)
+-        return u_isdefined(icu_code_point) != 0;
++        return manganese_unicode_general_category(code_point) != U_UNASSIGNED;
+
+     auto icu_property = static_cast<UProperty>(property.value());
+-    if (u_hasBinaryProperty(icu_code_point, icu_property))
++    // Only properties with a direct, tested ICU4X equivalent are selected here.
++    // Keep ICU's case closure below for case-insensitive queries.
++    auto has_property = [&] {
++        switch (icu_property) {
++        case UCHAR_ID_START: return manganese_unicode_binary_property(code_point, 0);
++        case UCHAR_ID_CONTINUE: return manganese_unicode_binary_property(code_point, 1);
++        case UCHAR_EMOJI: return manganese_unicode_binary_property(code_point, 2);
++        case UCHAR_EMOJI_PRESENTATION: return manganese_unicode_binary_property(code_point, 3);
++        case UCHAR_EMOJI_MODIFIER_BASE: return manganese_unicode_binary_property(code_point, 4);
++        case UCHAR_EXTENDED_PICTOGRAPHIC: return manganese_unicode_binary_property(code_point, 5);
++        case UCHAR_REGIONAL_INDICATOR: return manganese_unicode_binary_property(code_point, 6);
++        case UCHAR_VARIATION_SELECTOR: return manganese_unicode_binary_property(code_point, 7);
++        case UCHAR_DEFAULT_IGNORABLE_CODE_POINT: return manganese_unicode_binary_property(code_point, 8);
++        case UCHAR_WHITE_SPACE: return manganese_unicode_binary_property(code_point, 9);
++        case UCHAR_GRAPHEME_EXTEND: return manganese_unicode_binary_property(code_point, 10);
++        default: return static_cast<bool>(u_hasBinaryProperty(icu_code_point, icu_property));
++        }
++    };
++    if (has_property())
+         return true;
+
+     if (case_sensitivity == CaseSensitivity::CaseSensitive)
+@@ -298,12 +319,12 @@
+
+ bool code_point_has_identifier_start_property(u32 code_point)
+ {
+-    return u_isIDStart(static_cast<UChar32>(code_point));
++    return manganese_unicode_binary_property(code_point, 0);
+ }
+
+ bool code_point_has_identifier_continue_property(u32 code_point)
+ {
+-    return u_isIDPart(static_cast<UChar32>(code_point));
++    return manganese_unicode_binary_property(code_point, 1);
+ }
+
+ bool code_point_has_white_space_property(u32 code_point)
+@@ -586,7 +607,7 @@
+         // Resolved | Original | General_Category
+         // [...]
+         // CM       | SA       | Only Mn or Mc
+-        if ((U_GET_GC_MASK(icu_code_point) & (U_GC_MN_MASK | U_GC_MC_MASK)) != 0)
++        if ((U_MASK(manganese_unicode_general_category(code_point)) & (U_GC_MN_MASK | U_GC_MC_MASK)) != 0)
+             return LineBreakClass::CombiningMark;
+         return LineBreakClass::ComplexContext;
+     case U_LB_COMBINING_MARK:
+@@ -1085,7 +1106,7 @@
+ // LibWeb's layout code mirrors the values of ICU's UCharCategory.
+ extern "C" u8 unicode_layout_general_category(u32 code_point)
+ {
+-    return static_cast<u8>(u_charType(static_cast<UChar32>(code_point)));
++    return manganese_unicode_general_category(code_point);
+ }
+
+ extern "C" size_t unicode_layout_find_forced_line_break(u16 const* text, size_t length, bool preserve_line_feeds)
+@@ -1127,14 +1148,14 @@
+     };
+
+     auto icu_code_point = static_cast<UChar32>(code_point);
+-    auto category_mask = U_GET_GC_MASK(icu_code_point);
++    auto category_mask = U_MASK(manganese_unicode_general_category(code_point));
+
+     // NB: A mark belongs to the typographic character unit of its base, so it takes no class of its own. That includes
+     //     the combining voiced sound marks among the kana, and the halfwidth ones that extend a grapheme without being
+     //     marks. An enclosing mark makes its whole unit a symbol, so its class has to stay apart.
+     if (category_mask & U_GC_ME_MASK)
+         return EnclosingMark;
+-    if ((category_mask & U_GC_M_MASK) || u_hasBinaryProperty(icu_code_point, UCHAR_GRAPHEME_EXTEND))
++    if ((category_mask & U_GC_M_MASK) || manganese_unicode_binary_property(code_point, 10))
+         return Mark;
+
+     // "ideographs: Includes all typographic character units whose base character is listed below:

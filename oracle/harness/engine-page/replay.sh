@@ -294,6 +294,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/FileAPI/BlobURLStore.cpp Libraries/LibWeb/CSS/StyleSheetImport.cpp \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp \
         Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/Normalize.cpp Libraries/LibUnicode/Utf16String.cpp \
+        Libraries/LibUnicode/CharacterTypes.cpp Libraries/LibUnicode/String.cpp \
         Libraries/LibUnicode/RelativeTimeFormat.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
@@ -312,6 +313,12 @@ if [ "$variant" = static ]; then
     cp "$patches/utf16-casing.rs" "$root/Libraries/LibJS/Rust/src/unicode/utf16_casing.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/utf16-casing.patch"
     sha256sum "$patches/utf16-casing.patch" "$patches/utf16-casing.rs"
+    cp "$patches/unicode-properties.rs" "$root/Libraries/LibJS/Rust/src/unicode/unicode_properties.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/unicode-properties.patch"
+    sha256sum "$patches/unicode-properties.patch" "$patches/unicode-properties.rs"
+    cp "$patches/utf8-casing.rs" "$root/Libraries/LibJS/Rust/src/unicode/utf8_casing.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/utf8-casing.patch"
+    sha256sum "$patches/utf8-casing.patch" "$patches/utf8-casing.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/graviola.patch"
     sha256sum "$patches/graviola.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/derivation.patch"
@@ -320,6 +327,9 @@ if [ "$variant" = static ]; then
     sha256sum "$patches/aes-stream.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/chacha20-poly1305.patch"
     sha256sum "$patches/chacha20-poly1305.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/aes-aead.patch"
+    cp "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs" "$root/Libraries/LibCrypto/Rust/src/"
+    sha256sum "$patches/aes-aead.patch" "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"
     sha256sum "$patches/html-syntax-parsing.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/dom-nodes.patch"

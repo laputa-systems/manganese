@@ -8,6 +8,7 @@ use hmac::{Hmac as Sha1Hmac, KeyInit, Mac};
 use sha1::{Digest, Sha1};
 use zeroize::{Zeroize, Zeroizing};
 
+mod aes_block;
 mod aes_gcm_parameters;
 mod aes_modes;
 mod akp;

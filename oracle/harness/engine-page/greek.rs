@@ -9,7 +9,6 @@ use icu_casemap::CaseMapperBorrowed;
 use icu_locale_core::langid;
 use icu_properties::CodePointSetData;
 use icu_properties::props::{CaseIgnorable, Cased};
-use super::BoundedUtf16;
 use writeable::Writeable;
 
 const BASE: u16 = 0x03ff;
@@ -102,7 +101,7 @@ enum Accent {
 pub(super) fn uppercase(
     run: &str,
     mapper: CaseMapperBorrowed<'_>,
-    output: &mut BoundedUtf16,
+    output: &mut impl fmt::Write,
 ) -> fmt::Result {
     let cased = CodePointSetData::new::<Cased>();
     let ignorable = CodePointSetData::new::<CaseIgnorable>();
@@ -143,15 +142,15 @@ pub(super) fn uppercase(
                 base = if base == 0x0399 { 0x03aa } else { 0x03ab };
                 diaeresis = false;
             }
-            output.push(base)?;
+            output.write_char(char::from_u32(u32::from(base)).ok_or(fmt::Error)?)?;
             if diaeresis {
-                output.push(0x0308)?;
+                output.write_char('\u{0308}')?;
             }
             if keep_tonos && !precomposed_accent {
-                output.push(0x0301)?;
+                output.write_char('\u{0301}')?;
             }
             for _ in 0..iotas {
-                output.push(0x0399)?;
+                output.write_char('\u{0399}')?;
             }
             next_accent
         };
