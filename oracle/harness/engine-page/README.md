@@ -3074,16 +3074,28 @@ the private vsock listener path prevents new relay connections.
 Reloading the address with a fresh query must fail while CDP stays
 connected and the origin receives no more requests.
 
-For the file-transfer check, use bctl `feat/manganese-upload-slot`
-at `2a94f7ec3` for the host and rebuild the Manganese guest with
-the same published browser. Keep the original Hydrogen control.
+For the file-transfer check, use bctl [`2a94f7ec3`](https://github.com/joshuarli/bctl/commit/2a94f7ec3bbe2f702f193cfa7bca1478f1eaad34)
+for the host and runtime. Assemble an image with the same published
+browser and the [upload kernel with corrected link counts](https://github.com/joshuarli/bctl/commit/376c0fe938bbb01941b9de798a48f2ad12d1c6da).
+Keep the original Hydrogen control. For the negative control assemble
+the same browser and guest with the kernel from `2a94f7ec3`. Run
+`runtime/build-nanos.sh` and `images/nanos-manganese/build.sh` at
+each revision. The system volume carries kernel modules. Pair it
+with the `nanos-manganese.kernel.img` from the same build. Run
+the second assembly in the first checkout too. Compare the SHA-256
+of `rootfs/usr/local/bin/{bctl-guest,tinyland}` and
+`rootfs/opt/browser/manganese` between builds to rule out changes
+to these programs. Separate checkout paths affected the first two hashes.
 Use the rollback command above with `reactor_transfer.py`. It requires
 the canceled event under the deny policy, an empty share, the completed
 retry and exact bytes in both directions. Only the new Manganese
 session requests `--grant-input-bin`. Selection of the neighboring
-receipt must fail. Once the authorized upload succeeds, the test
-reopens the same session and requires selection of the surviving
-input file to fail without a fresh grant.
+receipt must fail. The granted name must also fail when it is a
+symlink or has a second hard link. Both refusals must leave the
+file input empty. Remove the alias and select the same regular file.
+Once the authorized upload succeeds, the test reopens the same session
+and requires selection of the surviving input to fail without a
+fresh grant.
 
 Use the Linux fixture from bctl's `test/manganese-host-name` branch
 at `f307741690f8ef94579e2deb561bff14f005e114`. Its guest and policy
