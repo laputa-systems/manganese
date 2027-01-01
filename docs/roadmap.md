@@ -99,8 +99,11 @@ This is the single plan for this repository: all current and future work, and th
   journey, contract and Test262 results. All 61 locale cases matched
   `d877b4fe`. Keep canonicalization separate. The raw node-build call
   rejected 2,876 LibJS-valid tags and changed 13 `jaw` results in the
-  CLDR corpus. The ARM64 preflight below covers the regex revision.
-  Dependency review remains open.
+  CLDR corpus. At `1c6ea81d` the [case mapper](../oracle/harness/engine-closure/README.md#libjs-case-mapping)
+  matched 123,536 titlecase records and 222,612 layout edit records
+  against both Ladybird revisions. The [sentence adapter](../oracle/harness/engine-closure/README.md#libunicode-sentence-boundaries)
+  preserves all 13,523 records in the two standalone comparisons.
+  Word and line segmentation and dependency review remain open.
 
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback
@@ -133,8 +136,13 @@ This is the single plan for this repository: all current and future work, and th
   on Aurora's 16 KiB kernel. For this probe only, Crabc
   `9e3b3d6c` reported the actual page size. One binary passed the
   reservation, discard, allocation and atomic checks on both Sentry
-  guests. The full ARM64 browser link (MNG-132) and browser execution
-  on both kernels remain open.
+  guests. At `4a33e771` the [ARM64 file services](../oracle/harness/engine-page/README.md#arm64-file-services)
+  passed 30 tests on Sentry. The amd64 browsers repeated all 105
+  journeys and 178 protected documents in both profiles. Both
+  interpreters matched the control on all 93,004 Test262 modes.
+  The ARM64 browser check now reaches the x86-only sandbox.
+  Preserve its restrictions during the port. The full browser link
+  (MNG-132) and execution on both kernels remain open.
 
   **Engine maturity.** Keep the full web ledger, native dependency
   reduction and upstream maintenance moving. Unrelated conformance

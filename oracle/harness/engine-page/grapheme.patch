@@ -22,22 +22,33 @@ diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter
  #include <unicode/brkiter.h>
  #include <unicode/utext.h>
  #include <unicode/utf8.h>
-@@ -497,6 +500,180 @@ private:
+@@ -497,6 +500,218 @@
      size_t m_current { 0 };
  };
 
++enum class SentenceStatus : u8 {
++    Other,
++    Suppressed,
++    Separator,
++};
++
++extern "C" bool manganese_sentence_statuses(u16 const*, size_t, u32 const*, size_t, u8 const*, size_t, bool, SentenceStatus*);
++
 +// The provider accepts UTF-16 and returns UTF-16 offsets. For String input,
 +// retain the original bytes and translate its output to native byte offsets.
-+class GraphemeSegmenter final : public Segmenter {
++class Icu4xSegmenter final : public Segmenter {
 +public:
-+    GraphemeSegmenter()
-+        : Segmenter(SegmenterGranularity::Grapheme)
++    Icu4xSegmenter(SegmenterGranularity granularity, u32 kind, String filter_locale = {})
++        : Segmenter(granularity)
++        , m_kind(kind)
++        , m_filter_locale(move(filter_locale))
 +    {
 +    }
 +
 +    virtual NonnullOwnPtr<Segmenter> clone() const override
 +    {
-+        auto copy = make<GraphemeSegmenter>();
++        auto copy = make<Icu4xSegmenter>(segmenter_granularity(), m_kind, m_filter_locale);
++        copy->m_sentence_status = m_sentence_status;
 +        copy->m_bytes = m_bytes;
 +        copy->m_units = m_units;
 +        copy->m_boundaries = m_boundaries;
@@ -48,7 +59,7 @@ diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter
 +
 +    virtual size_t memory_size() const override
 +    {
-+        return m_bytes.byte_count() + m_units.capacity() * sizeof(u16) + m_boundaries.capacity() * sizeof(u32);
++        return m_bytes.byte_count() + m_units.capacity() * sizeof(u16) + m_boundaries.capacity() * sizeof(u32) + m_sentence_status.capacity() * sizeof(SentenceStatus) + m_filter_locale.byte_count();
 +    }
 +
 +    virtual void set_segmented_text(String text) override
@@ -106,11 +117,13 @@ diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter
 +
 +    virtual Optional<size_t> previous_boundary(size_t index, Inclusive inclusive) override
 +    {
-+        if (seek(index) && inclusive == Inclusive::Yes)
++        if (seek(index) && inclusive == Inclusive::Yes && !suppressed())
 +            return current_boundary();
 +        if (m_position == 0)
 +            return {};
-+        --m_position;
++        do {
++            --m_position;
++        } while (suppressed());
 +        return current_boundary();
 +    }
 +
@@ -120,6 +133,12 @@ diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter
 +            if (m_position + 1 == m_boundaries.size())
 +                return {};
 +            ++m_position;
++        }
++        // Inclusive forward lookup uses the underlying iterator's
++        // current offset even when the standard filter hides a break.
++        if (inclusive == Inclusive::No) {
++            while (m_position + 1 < m_boundaries.size() && suppressed())
++                ++m_position;
 +        }
 +        return current_boundary();
 +    }
@@ -140,18 +159,32 @@ diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter
 +        iterate(callback);
 +    }
 +
-+    virtual bool is_current_boundary_word_like() const override { return false; }
++    virtual bool is_current_boundary_word_like() const override
++    {
++        return !m_sentence_status.is_empty() && m_sentence_status[m_position] == SentenceStatus::Separator;
++    }
 +
 +private:
++    bool suppressed() const
++    {
++        return !m_sentence_status.is_empty() && m_sentence_status[m_position] == SentenceStatus::Suppressed;
++    }
++
 +    void segment()
 +    {
 +        m_boundaries.clear();
 +        m_boundaries.resize(m_units.size() + 1);
-+        auto count = node_icu4x_segment_boundaries(NODE_ICU4X_GRAPHEME, m_units.data(), m_units.size(), m_boundaries.data(), m_boundaries.size());
++        auto count = node_icu4x_segment_boundaries(m_kind, m_units.data(), m_units.size(), m_boundaries.data(), m_boundaries.size());
 +        VERIFY(count > 0 && static_cast<size_t>(count) <= m_boundaries.size());
 +        VERIFY(m_boundaries.first() == 0 && m_boundaries[count - 1] == m_units.size());
 +        m_boundaries.shrink(static_cast<size_t>(count));
 +        m_boundaries.shrink_to_fit();
++        m_sentence_status.clear();
++        if (segmenter_granularity() == SegmenterGranularity::Sentence && !m_units.is_empty()) {
++            m_sentence_status.resize(m_boundaries.size());
++            VERIFY(manganese_sentence_statuses(m_units.data(), m_units.size(), m_boundaries.data(), m_boundaries.size(),
++                m_filter_locale.bytes().data(), m_filter_locale.byte_count(), m_kind == NODE_ICU4X_SENTENCE_GREEK, m_sentence_status.data()));
++        }
 +        m_position = 0;
 +    }
 +
@@ -189,10 +222,15 @@ diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter
 +            // The callback may seek or replace the segmented text.
 +            if (callback(current_boundary()) == IterationDecision::Break || m_position + 1 == m_boundaries.size())
 +                return;
-+            ++m_position;
++            do {
++                ++m_position;
++            } while (m_position + 1 < m_boundaries.size() && suppressed());
 +        }
 +    }
 +
++    u32 m_kind;
++    String m_filter_locale;
++    Vector<SentenceStatus> m_sentence_status;
 +    String m_bytes;
 +    Vector<u16> m_units;
 +    Vector<u32, 1> m_boundaries { 0 };
@@ -203,12 +241,31 @@ diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter
  // What ICU allocates for a break iterator of each granularity that has segmented some text, and for a clone of one.
  // TestICUMemory checks these against ICU's allocations.
  static constexpr size_t icu_memory_size_of_break_iterator(SegmenterGranularity segmenter_granularity)
-@@ -700,10 +877,13 @@ NonnullOwnPtr<Segmenter> Segmenter::create(Utf16View locale, SegmenterGranularit
+@@ -700,14 +915,36 @@
 
      auto& locale_data = LocaleData::for_locale_or_default(locale);
 
 +    if (segmenter_granularity == SegmenterGranularity::Grapheme)
-+        return make<GraphemeSegmenter>();
++        return make<Icu4xSegmenter>(segmenter_granularity, NODE_ICU4X_GRAPHEME);
++    if (segmenter_granularity == SegmenterGranularity::Sentence) {
++        auto const* name = locale_data.locale().getLanguage();
++        StringView language { name, strlen(name) };
++        auto kind = language == "el"sv ? NODE_ICU4X_SENTENCE_GREEK : NODE_ICU4X_SENTENCE;
++        String filter_locale;
++        if (auto id = parse_unicode_locale_id(locale); id.has_value()) {
++            id->for_each_extension_of_type<LocaleExtension>([&](auto const& extension) {
++                for (auto const& keyword : extension.keywords) {
++                    if (keyword.key.equals_ignoring_ascii_case("ss"sv) && keyword.value.equals_ignoring_ascii_case("standard"sv)) {
++                        auto const* base = locale_data.locale().getBaseName();
++                        filter_locale = MUST(String::from_utf8(StringView { base, strlen(base) }));
++                        return IterationDecision::Break;
++                    }
++                }
++                return IterationDecision::Continue;
++            });
++        }
++        return make<Icu4xSegmenter>(segmenter_granularity, kind, move(filter_locale));
++    }
 +
      auto segmenter = adopt_own_if_nonnull([&]() {
          switch (segmenter_granularity) {
@@ -218,3 +275,18 @@ diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter
          case SegmenterGranularity::Line:
              return icu::BreakIterator::createLineInstance(locale_data.locale(), status);
          case SegmenterGranularity::Sentence:
+-            return icu::BreakIterator::createSentenceInstance(locale_data.locale(), status);
++            VERIFY_NOT_REACHED();
+         case SegmenterGranularity::Word:
+             return icu::BreakIterator::createWordInstance(locale_data.locale(), status);
+         }
+--- a/Libraries/LibJS/Rust/src/unicode.rs
++++ b/Libraries/LibJS/Rust/src/unicode.rs
+@@ -20,6 +20,7 @@
+ pub mod number_format;
+ pub mod relative_time_format;
+ pub mod time_zone;
++mod sentence;
+
+ #[repr(C)]
+ pub(crate) struct UnicodeTextMappingOutput {

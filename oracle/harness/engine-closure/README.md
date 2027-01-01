@@ -983,10 +983,6 @@ Compare pinned node-build `e4ffde30` with Ladybird's ICU 78.3
 before selecting a replacement. The following probes did not
 change the browser.
 
-* Sentence segmentation matched all 512 Unicode 17 corpus rows.
-  Three of 70 targeted cases differed with standard abbreviation
-  suppression. Test `Mr. A` with `en-u-ss-standard` and
-  `de-u-ss-standard`, and `Dr. A` with `de-u-ss-standard`.
 * Date-time field names differed in 69,258 of 175,212 comparisons
   under `en_US.UTF-8`, 67,627 under `de_DE.UTF-8` and 6,948 under
   `und`. Fix the default locale explicitly when comparing fallback.
@@ -1203,14 +1199,16 @@ UTF-16 grapheme boundaries. It retains the original string for byte
 alignment and translates offsets to UTF-8 once for byte strings. A
 position in the boundary array supports constant-time sequential
 movement in either direction. A seek uses binary search after aligning
-to the containing code point. Explicit ASCII fast paths and the word,
-sentence and line iterators are unchanged. The new grapheme path
+to the containing code point. Explicit ASCII fast paths and the word
+and line iterators are unchanged. The grapheme path
 materializes a boundary array when the text changes. Account for its
 retained capacity along with the text. It can use more memory than
 the previous lazy iterator on dense input.
 
 Use the [standalone producer](#icu4x-and-ladybird-text-mapping) above
-with `NODE_BUILD` and `LADYBIRD_ROOT` exported. The [comparison](grapheme.cpp)
+with `NODE_BUILD` and `LADYBIRD_ROOT` exported. Run the
+[fullwidth check](#libunicode-fullwidth-mapping) above. It compiles
+both variants of the [comparison](grapheme.cpp). The harness
 uses the original and replacement C++ objects with the same 766 Unicode
 17 test rows. It checks both offset units, repeated and reverse calls,
 callback state changes, selected malformed strings, isolated surrogates
@@ -1218,66 +1216,42 @@ and dense and sparse 32,768-unit inputs. Use the pinned clone's current
 position or reset its text before seeking. A clone in this donor does
 not own the string used to align arbitrary seeks.
 
-```sh
-agent-admit --memory-max 2G --wait 16m -- cpu-slot run --cpus 2 -- sh <<'PROOF'
-set -eu
-root=$PWD
-donor=$LADYBIRD_ROOT
-n=$NODE_BUILD
-build=$donor/Build/release
-ports=$donor/Build/release-deps/x64-linux-dynamic
-p=$root/oracle/harness/engine-page
-d=$(mktemp -d "$TMPDIR/grapheme-proof.XXXXXXXX")
-echo "proof_dir=$d"
-test "$(hostname)" = threadripper
-test "$(git -C "$donor" rev-parse HEAD)" = "$(cat oracle/harness/wpt/ladybird.rev)"
-test "$(git -C "$n" rev-parse HEAD)" = e4ffde3047a8540d67a456f207b3c7a9e8c8caf6
-git -C "$donor" diff --exit-code HEAD -- Libraries/LibUnicode/Segmenter.cpp
-printf '%s  %s\n' 64be4577e8a73cae0f4c8652b6432b11dd326da26344235205ffd691a48c21d0 "$n/rust/icu4x/node-icu4x.h" b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d "$n/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a" | sha256sum -c -
-sha256sum "$donor/Libraries/LibUnicode/Segmenter.cpp"
-unzip -p "$n/build/cache/icu4x/ucd-2066d1909b2ea93916ce092da1c0ee4808ea3ef8407c94b4f14f5b7eb263d28e.zip" auxiliary/GraphemeBreakTest.txt > "$d/GraphemeBreakTest.txt"
-printf '%s  %s\n' e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec "$d/GraphemeBreakTest.txt" | sha256sum -c -
-mkdir -p "$d/Libraries/LibUnicode"
-cp "$donor/Libraries/LibUnicode/Segmenter.cpp" "$d/Libraries/LibUnicode/Segmenter.cpp"
-patch --batch --forward -F0 -d "$d" -p1 < "$p/grapheme.patch"
-compile() {
- clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
-  -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -I"$n/rust/icu4x" -isystem "$ports/include" -c "$1" -o "$2"
-}
-compile "$root/oracle/harness/engine-closure/grapheme.cpp" "$d/test.o"
-compile "$donor/Libraries/LibUnicode/Segmenter.cpp" "$d/original.o"
-compile "$d/Libraries/LibUnicode/Segmenter.cpp" "$d/replacement.o"
-for name in original replacement; do
- set -- "$d/$name.o"
- if test "$name" = replacement; then set -- "$@" "$n/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a"; fi
- clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
-  -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
- "$d/$name" "$d/GraphemeBreakTest.txt" "$d/$name.bin" > "$d/$name.log"
- cat "$d/$name.log"
- rg -x 'ICU=78.3 rows=766 cases=3798 checks=60971 failures=0 negative=0' "$d/$name.log"
- llvm-nm -uC "$d/$name.o" > "$d/$name.undefined"
-done
-rg -q 'icu_.*::BreakIterator::createCharacterInstance' "$d/original.undefined"
-rg -q 'node_icu4x_segment_boundaries' "$d/replacement.undefined"
-if rg 'icu_.*::BreakIterator::createCharacterInstance' "$d/replacement.undefined"; then exit 1; fi
-cmp "$d/original.bin" "$d/replacement.bin"
-sha256sum "$d/original.bin" "$d/replacement.bin"
-status=0
-"$d/replacement" "$d/GraphemeBreakTest.txt" "$d/negative.bin" --negative > "$d/negative.log" || status=$?
-test "$status" = 1
-cat "$d/negative.log"
-rg -x 'ICU=78.3 rows=766 cases=3798 checks=60971 failures=1 negative=1' "$d/negative.log"
-cmp "$d/replacement.bin" "$d/negative.bin"
-ln -s "$d/missing" "$d/link"
-status=0
-"$d/replacement" "$d/GraphemeBreakTest.txt" "$d/link" || status=$?
-test "$status" = 2 && test ! -e "$d/missing" || exit 1
-PROOF
-```
-
 Both objects passed 60,971 checks. Their output records matched
 `25f2779b9953aa1d59bf6618120c85f7a383394b492a613e412c7df32790792d`.
 The deliberate boundary discrepancy failed exactly one check.
+
+### LibUnicode sentence boundaries
+
+The same [adapter](../engine-page/grapheme.patch) selects the
+node-build sentence iterator, including its Greek tailoring. It
+keeps the raw boundaries for inclusive forward seeks. Backward
+seeks, iteration and exclusive movement also consult a status byte
+per boundary. This preserves how the upstream filtered iterator
+handles a suppressed break, even at the end of the text.
+
+The [Rust status calculation](../engine-page/sentence.rs) uses the
+existing ICU4X sentence properties. ICU's separator rule has status
+100, which the Ladybird interface reports as word-like. The standard
+filter clears that status, including when locale fallback creates a
+filter with no entries. The [generator](../engine-page/sentence-exceptions.sh)
+reads the pinned node-build CLDR archive. It uses parent locales,
+likely scripts and the seven nonempty suppression lists. Check all
+873 entries against the donor independently of the transformation
+into longest matching prefixes and forward matches.
+
+Run the [fullwidth check](#libunicode-fullwidth-mapping) once per
+Ladybird checkout. Use `1f8ec02e` and `495196aa`. The standalone C++
+probe loads the status module as a shared library to separate the
+two Rust runtimes. The browser links the same module inside LibJS.
+The harness checks both encodings of the 512 Unicode 17 rows,
+abbreviation prefixes and suffixes, Greek punctuation, isolated
+surrogates, embedded NUL and all 906 installed locale tags with
+`ss=standard`. Both donor revisions and the replacement produced
+the same 13,523 records and passed 65,358 checks. The pinned record
+digest is `8b990fbf72bac4f3c9a4f0227503725ec4c35b00e51dc2a4307f238b8fda27c2`.
+Changing the expected end boundary failed exactly one check and
+left the recorded observations unchanged. The proof also rejects
+remaining references to the old character or sentence factories.
 
 ### LibURL host conversion
 

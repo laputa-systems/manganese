@@ -364,6 +364,11 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/bidi.patch"
     sha256sum "$patches/bidi.patch" "$patches/bidi-provider.rs"
     mkdir -p "$root/Libraries/LibJS/Rust/src/unicode"
+    cp "$patches/sentence.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
+    sh "$patches/sentence-exceptions.sh" "$node_build" >"$root/Libraries/LibJS/Rust/src/unicode/sentence_exceptions.rs"
+    printf '%s  %s\n' 341224235f07d8143ab36144740f65a87216773476582ca9af79637dacf05ba4 \
+        "$root/Libraries/LibJS/Rust/src/unicode/sentence_exceptions.rs" | sha256sum -c -
+    sha256sum "$patches/sentence.rs" "$patches/sentence-exceptions.sh" "$patches/sentence-exceptions.jaq"
     cp "$patches/normalization.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/normalization.patch"
     sha256sum "$patches/normalization.patch" "$patches/normalization.rs"

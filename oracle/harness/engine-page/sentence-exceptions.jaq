@@ -1,0 +1,40 @@
+def exceptions:
+    .segments as $locale |
+    [ $locale.segmentations.SentenceBreak.standard[]?.suppression |
+        explode | select(length > 0 and all(.[]; . < 65536)) |
+        . as $units |
+        {size: length, prefix: ((index(46) // (length - 1)) + 1), units: $units} ] |
+    select(length > 0) |
+    {language: $locale.identity.language, rules: .};
+# The forward trie only accepts a complete leaf or a match at EOF.
+def leaves:
+    . as $rules |
+    map(. as $short |
+        select(all($rules[]; .size <= $short.size or .units[:$short.size] != $short.units))) |
+    sort_by(-.prefix, .units);
+.[0].supplemental.parentLocales.parentLocale as $parents |
+.[1].supplemental.likelySubtags as $likely |
+[$parents | to_entries[] | select(.value == "und") | .key | split("-")] as $root |
+# ICU's default script table omits Latin entries.
+[$likely | to_entries[] | (.key | split("-")) as $key | (.value | split("-")[1]) as $script |
+    select(($key | length) == 2 and ($key[1] | length) != 4 and $script != "Latn"
+        and $parents[$key[0] + "-" + $script] == "und") | $key] as $regions |
+.[2:] | map(exceptions) | sort_by(.language) |
+select((map(.rules | length) | add) == 873 and ($root | length) == 49 and ($regions | length) == 38) |
+"// SPDX-License-Identifier: Unicode-3.0",
+"// Generated from CLDR sentence suppressions and parent locales, Copyright © Unicode, Inc.",
+"fn inherits_root(language: &[u8], script_or_region: &[u8]) -> bool {",
+"    matches!((language, script_or_region),",
+(($root + $regions) | sort | map("        (b\"\(.[0])\", b\"\(.[1])\")") | join(" |\n")),
+"    )",
+"}",
+"",
+"fn exceptions(language: &[u8]) -> &'static [Exception] {",
+"    match language {",
+(.[] |
+    "        b\"\(.language)\" => &[",
+    (.rules | leaves | .[] | "            (\(.prefix), &[\(.units | map(tostring) | join(", "))]),"),
+    "        ],"),
+"        _ => &[],",
+"    }",
+"}"

@@ -1,5 +1,6 @@
-/* Differential test for LibUnicode/Segmenter.cpp; see the worker proof record. */
+/* Differential test for grapheme and sentence boundaries in LibUnicode/Segmenter.cpp. */
 #include <LibUnicode/Segmenter.h>
+#include <unicode/locid.h>
 #include <unicode/uchar.h>
 #include <unicode/uversion.h>
 #include <cstdio>
@@ -72,10 +73,10 @@ static void save_result(Segmenter& segmenter, Optional<size_t> result)
 }
 
 template<typename Text>
-static void exercise(Text const& text, size_t length, std::vector<size_t> const* expected, SegmenterGranularity granularity = SegmenterGranularity::Grapheme)
+static void exercise(Text const& text, size_t length, std::vector<size_t> const* expected, SegmenterGranularity granularity = SegmenterGranularity::Grapheme, Optional<Utf16View> locale = {})
 {
     ++cases;
-    auto segmenter = Segmenter::create(granularity);
+    auto segmenter = locale.has_value() ? Segmenter::create(*locale, granularity) : Segmenter::create(granularity);
     segmenter->set_segmented_text(text);
     check(segmenter->current_boundary() == 0, "set resets current");
     if (length)
@@ -179,66 +180,94 @@ static String string(std::vector<uint8_t> const& bytes)
     return String::from_utf8_without_validation({ bytes.data(), bytes.size() });
 }
 
-int main(int argc, char** argv)
+static void sentences(std::string const& path)
 {
-    if (argc != 3 && argc != 4)
-        return 2;
-    UVersionInfo version {};
-    u_getVersion(version);
-    if (version[0] != 78 || version[1] != 3)
-        return 2;
-    negative = argc == 4 && std::string(argv[3]) == "--negative";
-    if (argc == 4 && !negative)
-        return 2;
-    record = fopen(argv[2], "wbx");
-    if (!record)
-        return 2;
-    std::ifstream input(argv[1]);
-    if (!input)
-        return 2;
-    std::string line;
-    while (std::getline(input, line)) {
-        line = line.substr(0, line.find('#'));
-        std::istringstream stream(line);
-        std::vector<char16_t> units;
-        std::vector<uint8_t> bytes;
-        std::vector<size_t> unit_boundaries;
-        std::vector<size_t> byte_boundaries;
-        std::string token;
-        while (stream >> token) {
-            auto parsed = parse_ucd_token(token);
-            switch (parsed.kind) {
-            case UcdTokenKind::Boundary:
-                unit_boundaries.push_back(units.size());
-                byte_boundaries.push_back(bytes.size());
-                break;
-            case UcdTokenKind::Join:
-                break;
-            case UcdTokenKind::CodePoint:
-                encode(parsed.code_point, units, bytes);
-                break;
-            }
-        }
-        if (units.empty())
-            continue;
-        ++rows;
-        exercise(view(units), units.size(), &unit_boundaries);
-        exercise(string(bytes), bytes.size(), &byte_boundaries);
-        // Exercise the locale-data lookup and locale-sensitive donor provider.
-        for (auto locale : { u"en", u"th", u"hi", u"ja", u"zh", u"ar", u"my", u"km" }) {
-            auto locale_length = std::char_traits<char16_t>::length(locale);
-            auto local = Segmenter::create(Utf16View(locale, locale_length), SegmenterGranularity::Grapheme);
-            std::vector<size_t> found;
-            local->for_each_boundary(view(units), [&](size_t boundary) {
-                found.push_back(boundary);
-                return IterationDecision::Continue;
-            });
-            check(found == unit_boundaries, "locale UCD boundaries");
-            write_value(found.size());
-            for (auto boundary : found)
-                write_value(boundary);
+    constexpr auto kind = SegmenterGranularity::Sentence;
+    for (auto tag : {
+             u"en", u"de", u"th",
+             u"ar", u"el", u"el-GR",
+             u"fr-u-ss-standard", u"de-u-ss-standard", u"en-u-ss-standard",
+             u"el-u-ss-standard", u"en-US-u-ss-standard", u"en-GB-u-ca-gregory-ss-standard",
+             u"en-u-ss-STANDARD", u"en-x-ss-standard", u"el-GR-u-ss-standard",
+             u"xx-u-ss-standard", u"el-Latn-u-ss-standard", u"el-Grek-u-ss-standard",
+             u"zh-Latn-u-ss-standard", u"en-Grek-u-ss-standard", u"en-Cyrl-u-ss-standard",
+             u"en-US-u-ss-standard", u"en-Latn-u-ss-standard", u"en-US-posix-u-ss-standard",
+             u"de-Cyrl-u-ss-standard", u"ru-Latn-u-ss-standard", u"ru-Cyrl-u-ss-standard",
+             u"hi-Latn-u-ss-standard", u"ht-Latn-u-ss-standard", u"ht-Cyrl-u-ss-standard",
+             u"und-u-ss-standard", u"und-ZZ-u-ss-standard", u"und-Latn-u-ss-standard",
+             u"pa-PK-u-ss-standard", u"uz-AF-u-ss-standard", u"az-RU-u-ss-standard",
+             u"kk-CN-u-ss-standard", u"sr-ME-u-ss-standard", u"zh-Hant-u-ss-standard",
+             u"zh-Hans-u-ss-standard", u"yue-CN-u-ss-standard",
+         }) {
+        Utf16View locale { tag, std::char_traits<char16_t>::length(tag) };
+        for (std::vector<char16_t> const& text : std::vector<std::vector<char16_t>> {
+                 {}, { 0xd800, '!', ' ', 'A', 0xdc00 }, { 'A', '.', 0, 'B' }, { 0x391, ';', ' ', 0x392, '.' },
+                 { 'A', 0x37e, ' ', 'B' }, { 'M', 'r', '.', ' ', 'A' }, { 'D', 'r', '.', ' ', 'A' },
+                 { 'A', 13, 10, 'B', 0x2029, 'A', 0x85, 'C' }, { 0x5b57, 0x3002, 0x6587, 0x3002 },
+                 { 'A', '.', ' ', 'M', '.', ' ', 'A' }, { 'A', '.', ' ', 'B' }, { 'A', '.', ' ' },
+                 { 0x37e, ' ', 'B', '.', '\r', '\n', '\r' }, { ' ', ' ', 0x200e, 0x301 }, { 0x37e, '\n', ' ' },
+                 { 'M', 'r', '.', ' ', 'D', 'r', '.', ' ', 'M', 'r', '.' }, { 'A', '!', 0x301, ' ', ')', 0x301, 'A' } }) {
+            exercise(view(text), text.size(), nullptr, kind, locale);
         }
     }
+    std::ifstream data(path);
+    std::string line;
+    size_t exceptions = 0;
+    while (std::getline(data, line)) {
+        std::istringstream row(line);
+        std::string language;
+        if (!(row >> language))
+            abort();
+        std::u16string tag(language.begin(), language.end());
+        tag += u"-u-ss-standard";
+        Utf16View locale { tag.data(), tag.size() };
+        std::vector<char16_t> units;
+        std::vector<uint8_t> bytes;
+        uint32_t cp;
+        while (row >> cp)
+            encode(cp, units, bytes);
+        if (units.empty() || !row.eof())
+            abort();
+        ++exceptions;
+        std::vector<char16_t> prefix;
+        for (char16_t unit : units) {
+            prefix.push_back(unit);
+            if (unit == '.' && prefix.size() < units.size()) {
+                exercise(view(prefix), prefix.size(), nullptr, kind, locale);
+                auto different = prefix;
+                different.insert(different.end(), { ' ', 'Z', 'z', '.' });
+                exercise(view(different), different.size(), nullptr, kind, locale);
+            }
+        }
+        for (auto after : { "", " A.", "  A.", " A. M.", "\tA.", "\nA." }) {
+            auto test = units;
+            auto utf8 = bytes;
+            for (char c : std::string(after))
+                encode(c, test, utf8);
+            exercise(view(test), test.size(), nullptr, kind, locale);
+            exercise(string(utf8), utf8.size(), nullptr, kind, locale);
+        }
+    }
+    check(data.eof() && exceptions == 873, "CLDR exceptions");
+    int32_t count = 0;
+    auto locales = icu::Locale::getAvailableLocales(count);
+    check(count == 906, "ICU locale count");
+    for (int32_t i = 0; i < count; ++i) {
+        UErrorCode error = U_ZERO_ERROR;
+        auto locale = locales[i];
+        locale.setUnicodeKeywordValue("ss", "standard", error);
+        auto name = locale.toLanguageTag<std::string>(error);
+        if (U_FAILURE(error))
+            abort();
+        std::u16string tag(name.begin(), name.end());
+        Utf16View language { tag.data(), tag.size() };
+        std::vector<char16_t> text { 'M', 'r', '.', ' ', 'D', 'r', '.', ' ', 'A', ';', ' ', 'B', 0x37e, ' ', 'C' };
+        exercise(view(text), text.size(), nullptr, kind, language);
+    }
+}
+
+static void graphemes()
+{
     check(rows == 766, "UCD row count");
     exercise(view({}), 0, nullptr);
     exercise(string({}), 0, nullptr);
@@ -344,6 +373,81 @@ int main(int argc, char** argv)
     check(long_clone->memory_size() > 0, "clone accounted");
     long_clone->set_segmented_text(Utf16View {});
     save_result(*long_clone, long_clone->next_boundary(0, Inclusive::Yes));
+}
+
+int main(int argc, char** argv)
+{
+    bool sentence = argc >= 5 && std::string(argv[3]) == "--sentences";
+    int args = sentence ? 5 : 3;
+    if (argc != args && argc != args + 1)
+        return 2;
+    UVersionInfo version {};
+    u_getVersion(version);
+    if (version[0] != 78 || version[1] != 3)
+        return 2;
+    negative = argc == args + 1 && std::string(argv[args]) == "--negative";
+    if (argc != args && !negative)
+        return 2;
+    record = fopen(argv[2], "wbx");
+    if (!record)
+        return 2;
+    std::ifstream input(argv[1]);
+    if (!input)
+        return 2;
+    std::string line;
+    while (std::getline(input, line)) {
+        line = line.substr(0, line.find('#'));
+        std::istringstream stream(line);
+        std::vector<char16_t> units;
+        std::vector<uint8_t> bytes;
+        std::vector<size_t> unit_boundaries;
+        std::vector<size_t> byte_boundaries;
+        std::string token;
+        while (stream >> token) {
+            auto parsed = parse_ucd_token(token);
+            switch (parsed.kind) {
+            case UcdTokenKind::Boundary:
+                unit_boundaries.push_back(units.size());
+                byte_boundaries.push_back(bytes.size());
+                break;
+            case UcdTokenKind::Join:
+                break;
+            case UcdTokenKind::CodePoint:
+                encode(parsed.code_point, units, bytes);
+                break;
+            }
+        }
+        if (units.empty())
+            continue;
+        ++rows;
+        if (sentence) {
+            exercise(view(units), units.size(), &unit_boundaries, SegmenterGranularity::Sentence);
+            exercise(string(bytes), bytes.size(), &byte_boundaries, SegmenterGranularity::Sentence);
+            continue;
+        }
+        exercise(view(units), units.size(), &unit_boundaries);
+        exercise(string(bytes), bytes.size(), &byte_boundaries);
+        // Exercise the locale-data lookup and locale-sensitive donor provider.
+        for (auto locale : { u"en", u"th", u"hi", u"ja", u"zh", u"ar", u"my", u"km" }) {
+            auto locale_length = std::char_traits<char16_t>::length(locale);
+            auto local = Segmenter::create(Utf16View(locale, locale_length), SegmenterGranularity::Grapheme);
+            std::vector<size_t> found;
+            local->for_each_boundary(view(units), [&](size_t boundary) {
+                found.push_back(boundary);
+                return IterationDecision::Continue;
+            });
+            check(found == unit_boundaries, "locale UCD boundaries");
+            write_value(found.size());
+            for (auto boundary : found)
+                write_value(boundary);
+        }
+    }
+    if (sentence) {
+        check(rows == 512, "sentence row count");
+        sentences(argv[4]);
+    } else {
+        graphemes();
+    }
     if (fclose(record))
         return 2;
     printf("ICU=%u.%u rows=%zu cases=%zu checks=%zu failures=%zu negative=%d\n", version[0], version[1], rows, cases, checks, failures, negative);
