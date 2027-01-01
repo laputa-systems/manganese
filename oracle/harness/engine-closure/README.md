@@ -459,6 +459,26 @@ cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 -- \
     --limits delegated --browser "$browser" --case runtime
 ```
 
+The [ML provider](../engine-page/ml-provider.rs) adapts Ladybird's
+existing [ML-DSA and ML-KEM entry points](../engine-page/ml-provider.patch)
+to the same RustCrypto versions as `crates/web-crypto`. It uses the
+high-level interfaces for all three parameter sets of each algorithm.
+A boxed key retains its type and the renderer supplies randomness
+through the same AK function as the other confined users. The key
+store still needs all three buffers, including the expansion, and
+imports with both forms still check the expansion against the seed.
+RustCrypto deprecates these two expansion exports. Remove them only
+when both the stored format and the combined PKCS#8 check allow it.
+
+The [comparison](ml.rs) uses the original provider for the opposite
+side of each signature and encapsulation. It checks generated and
+imported keys, all stored buffers, DER, context handling, public
+key use and wrong lengths. The standalone process supplies the AK
+random word from the test provider. The browser `runtime` case uses
+the real renderer. At `ef6425ce` all six runtime operations returned
+`OperationError`. Generic DER parsing, the hybrid algorithms and other
+LibCrypto users still require a separate OpenSSL inventory.
+
 Compare the donor and replacement providers outside confinement.
 
 ```sh
@@ -472,7 +492,7 @@ lib=Libraries/LibCrypto/Rust
 mkdir -p "$copy/$lib/src"
 cp Cargo.lock "$copy/"
 cp "$lib/Cargo.toml" "$copy/$lib/"
-for file in lib openssl key sys; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
+for file in lib openssl key sys ml; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
@@ -480,6 +500,11 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-aead.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/argon2.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/okp.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/ml-provider.patch"
+cp "$patches/ml-provider.rs" "$copy/$lib/src/"
+mkdir -p "$copy/AK/Rust/src"
+awk '/^--- a\// { emit = ($2 == "a/AK/Rust/src/lib.rs") } emit' "$patches/page-entropy.patch" >"$copy/random.patch"
+patch --batch --forward -F0 -o "$copy/AK/Rust/src/lib.rs" AK/Rust/src/lib.rs <"$copy/random.patch"
 cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../crates/web-crypto/src/aes_gcm_parameters.rs" "$copy/$lib/src/"
 {
     echo '#[cfg(test)] mod donor { use super::*; use openssl::{octet_string_parameter, uint_parameter, utf8_parameter}; use core::ffi::c_uint;'
@@ -491,7 +516,7 @@ cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../cra
          /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp ml; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
