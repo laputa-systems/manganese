@@ -502,6 +502,36 @@ Each passed all 103 journeys. The nine inspected Rust entry points
 had no direct OpenSSL calls. Both binaries retained `EVP_PKEY_new`,
 `OSSL_PROVIDER_load`, `manganese_unicode_normalize` and `manganese_utf16_casing`.
 
+For the GCM and key wrap browser comparison, use 16-, 24- and
+32-byte keys of ascending bytes from zero. Encrypt 17 ascending
+bytes with 11 ascending bytes of additional data. Use ascending IVs
+of 8, 12 and 20 bytes, setting the first byte to the tag length in
+bits (32, 64, 96, 104, 112, 120 or 128). Check the plaintext after
+decryption and compare all 63 records. Wrap each size of extractable
+raw GCM key filled in reverse order with each size of wrapping key.
+Compare the nine wrapped records and re-export the unwrapped keys.
+Altering the first wrapped byte must produce nine `OperationError` results.
+
+At `afa1ca50`, all 143 WebCrypto fields matched `4ceb2f35`. Crabc
+(`2ba62fd39dae4ca51ba4780d413358795ebcb825886fdf2178ef314be8711490`)
+and musl
+(`d46380e676c9b9ef0db7bc5c512383838f0b43906c78b3a48bb24e8e0baed59d`)
+each passed 103 journeys. Eleven retained entry points showed no
+direct OpenSSL calls. The musl link map still counted 3,461,957
+text bytes from `libcrypto.a`. The Crabc trace still listed 1,063
+distinct archive members before section collection. Both defined
+`EVP_PKEY_new` and `OSSL_PROVIDER_load`.
+
+Both browsers defined `manganese_unicode_general_category`,
+`manganese_unicode_binary_property`, `manganese_utf8_casing`,
+`manganese_utf16_casing` and `manganese_unicode_normalize`.
+On musl the text attributed to `libicuuc.a` changed from 644,546
+bytes to 639,807, and `libicui18n.a` stayed at 1,196,350. The
+Crabc trace included 202, 254 and one member of `libicuuc.a`,
+`libicui18n.a` and `libicudata.a` respectively. The isolated H07
+casing and normalization comparison still passed all 12,150 fields.
+The full replay still failed on both runtimes.
+
 ## ICU4X and Ladybird text mapping
 
 Use [node-build's standalone producer](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/docs/ICU4X.md)
