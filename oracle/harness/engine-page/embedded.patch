@@ -53,7 +53,7 @@
 +unshare -Urn cargo test --locked --offline --release --target "$triple" -p manganese --features embedded \
 +    --bin manganese -- page:: packet::tests:: downloads::tests:: network::attachments_require_ network::wire::tests:: network::dedicated::background:: storage:: extensions:: cli:: devtools::desktop::
 +cargo rustc --locked --offline --target "$triple" -p manganese --features embedded "$@" -- \
-+    -C "link-arg=-Wl,@$PAGE_LINK" -C "link-arg=-Wl,-Map=$PAGE_MAP"
++    -C "link-arg=-Wl,-Map=$PAGE_MAP"
  binary="$CARGO_TARGET_DIR/$triple/$mode/manganese"
  headers=$(llvm-readelf -W -l -d -h "$binary")
  printf '%s\n' "$headers" | awk '

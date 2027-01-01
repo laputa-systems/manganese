@@ -7,6 +7,7 @@ mod clipboard;
 use address::Address;
 use clipboard::Clipboard;
 use crate::downloads::Offer;
+use crate::extensions::permissions::HostPrompt;
 use super::offscreen::ArchiveReply;
 use std::fs::File;
 use std::io;
@@ -59,6 +60,7 @@ struct Banner {
 }
 
 enum Confirmation {
+    Host { request: HostPrompt, loader: String },
     Copy { request: CopyRequest, recipient: smol::channel::WeakSender<String> },
     Upload(address::Upload),
     Save { loader: String, offer: Offer, receipt: Option<ArchiveReply> },
@@ -105,6 +107,7 @@ impl super::Browser {
         for tab in &mut self.tabs {
             let block = tab.page.audio.take();
             let copy = tab.mailbox.copy.take();
+            let host = tab.mailbox.host_prompt.take();
             let download = tab.window_download.take().filter(|_| standalone);
             let Some(desktop) = &mut self.desktop else { continue; };
             if desktop.focus != Focus::Visible { continue; }
@@ -114,7 +117,12 @@ impl super::Browser {
                 audio_loader = Some(tab.loader.as_str());
                 audio_block = block;
             }
-            if let Some(request) = copy {
+            if let Some(request) = host {
+                if request.cancelled() || !self.events.extension_enabled(request.extension()) { continue; }
+                let title = format!("Allow {} to read for this session?", request.extension());
+                let message = format!("{}    Ctrl+Shift+G to allow    Esc to deny", request.label());
+                let _ = desktop.prompt(tab, title, message, Confirmation::Host { request, loader: tab.loader.clone() });
+            } else if let Some(request) = copy {
                 if !tab.document.url().starts_with("https://") { continue; }
                 let Some(extension) = self.extensions.iter().find(|item| item.allows_copy(&tab.mailbox, request.slot))
                     else { continue; };
@@ -329,7 +337,7 @@ impl Desktop {
         }
     }
 
-    fn respond(&mut self, key: &Key, event: &Event, tab: &mut Tab) -> bool {
+    fn respond(&mut self, key: &Key, event: &Event, tab: &mut Tab, publisher: &EventPublisher) -> bool {
         if key.transition != Transition::Pressed { return false; }
         let Event::Key { serial, .. } = event else { return false; };
         let Some(banner) = self.banner.as_ref() else { return false; };
@@ -337,6 +345,7 @@ impl Desktop {
         let confirm = match (action, key.modifiers & !(2 | 16), key.keysyms.as_slice()) {
             (Confirmation::Copy { .. }, 5, [0x43 | 0x63]) | (Confirmation::Save { .. }, 5, [0x53 | 0x73]) => true,
             (Confirmation::Upload(_), 5, [0x55 | 0x75]) => true,
+            (Confirmation::Host { .. }, 5, [0x47 | 0x67]) => true,
             (_, _, [0xff1b]) => false,
             _ => return false,
         };
@@ -346,6 +355,10 @@ impl Desktop {
         let Some(Banner { confirmation: action, message, .. }) = self.banner.take() else { return false; };
         if approved {
             match action {
+                Some(Confirmation::Host { request, loader }) if tab.loader == loader
+                    && !tab.document.is_closed() && publisher.extension_enabled(request.extension()) => {
+                    if let Some(package) = tab.page.extension_package() { request.approve(package); }
+                }
                 Some(Confirmation::Upload(upload)) => {
                     if !upload.select(tab, &message) {
                         self.banner = Some(Banner {
@@ -407,6 +420,9 @@ impl Desktop {
     pub(super) fn pump(&mut self, tabs: &mut [Tab], publisher: &EventPublisher,
                        requests: &super::NavigationReceiver) -> io::Result<bool> {
         if self.banner.as_ref().is_some_and(|banner| Instant::now() >= banner.expires
+            || matches!(&banner.confirmation, Some(Confirmation::Host { request, loader })
+                if request.cancelled() || !publisher.extension_enabled(request.extension())
+                || !tabs.iter().any(|tab| &tab.loader == loader && tab.navigation.is_none() && !tab.document.is_closed()))
             || matches!(&banner.confirmation, Some(Confirmation::Copy { request, recipient })
                 if request.answer.is_closed() || recipient.upgrade().is_none_or(|reply| reply.is_closed()))
             || matches!(&banner.confirmation, Some(Confirmation::Save { receipt: Some(reply), .. }) if !reply.open())) {
@@ -414,6 +430,7 @@ impl Desktop {
             self.dirty = true;
         }
         if publisher.sync_foreground(&mut self.target) {
+            for tab in &mut *tabs { tab.mailbox.activation = None; }
             self.paste = None;
             self.cancel_confirmation();
             self.address = None;
@@ -433,6 +450,7 @@ impl Desktop {
                 self.paste = None;
             }
             if matches!(event, Event::KeyboardLeave { .. }) {
+                if let Some(tab) = current.as_deref_mut() { tab.mailbox.activation = None; }
                 self.cancel_confirmation();
                 if self.address.as_ref().is_some_and(Address::picking) {
                     self.address = None;
@@ -467,7 +485,7 @@ impl Desktop {
                     continue;
                 }
                 if self.focus == Focus::Visible && let Some(tab) = current.as_deref_mut() {
-                    if self.respond(key, &event, tab) { continue; }
+                    if self.respond(key, &event, tab, publisher) { continue; }
                     if let Some(address) = &mut self.address {
                         if key.transition == Transition::Pressed {
                             self.shortcuts.push(key.evdev);
@@ -545,6 +563,7 @@ impl Desktop {
                     {
                         self.shortcuts.push(key.evdev);
                         self.cancel_confirmation();
+                        tab.mailbox.activation = None;
                         self.address = Some(Address::new(tab.document.url()));
                         self.dirty = true;
                         continue;
@@ -555,6 +574,7 @@ impl Desktop {
                     if self.focus == Focus::Visible {
                         publisher.tab_command(self.target.as_deref(), command);
                         if publisher.sync_foreground(&mut self.target) {
+                            if let Some(tab) = current.as_deref_mut() { tab.mailbox.activation = None; }
                             self.cancel_confirmation();
                             self.focus = Focus::Hidden;
                             self.dirty = true;
@@ -564,6 +584,7 @@ impl Desktop {
                     continue;
                 }
             }
+            let pressed = key.as_ref().is_some_and(|key| key.transition == Transition::Pressed);
             let key = key.and_then(key_input);
             let visible = current.as_deref_mut().filter(|_| {
                 self.focus == Focus::Visible && !self.unavailable && self.address.is_none()
@@ -629,6 +650,11 @@ impl Desktop {
                 }
                 _ => {
                     if let (Some(key), Some(tab)) = (key, visible) {
+                        if pressed && matches!(key, KeyboardInput::Down(' ' | '\r')) && !self.awaiting_confirmation()
+                            && tab.navigation.is_none() && tab.page.extension_package().is_some()
+                        {
+                            tab.mailbox.activation = Some(Instant::now());
+                        }
                         input |= page_reply(tab.page.keyboard(key), tab, requests)?.is_some();
                     }
                     continue;
@@ -637,6 +663,11 @@ impl Desktop {
             if let (Some((x, y)), Some(tab)) = (self.pointer, visible)
                 && x < f64::from(tab.width) && y < f64::from(tab.height) {
                 let mouse = MouseInput::new(x, y, action).map_err(io::Error::other)?;
+                if matches!(action, MouseAction::Press { .. }) && !self.awaiting_confirmation()
+                    && tab.navigation.is_none() && tab.page.extension_package().is_some()
+                {
+                    tab.mailbox.activation = Some(Instant::now());
+                }
                 input |= page_reply(tab.dispatch_mouse(mouse), tab, requests)?.is_some();
             }
         }

@@ -6,6 +6,12 @@ use glyph_masks::{MaskFormat, SubpixelOffset};
 use glyph_outlines::{Face, Hinting};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Both the musl browser and its unit tests call the donor's host-permission matcher.
+    println!("cargo:rerun-if-env-changed=MANGANESE_MUSL_PAGE");
+    if let Ok(inputs) = env::var("MANGANESE_MUSL_PAGE") {
+        println!("cargo:rerun-if-changed={inputs}");
+        println!("cargo:rustc-link-arg=-Wl,@{inputs}");
+    }
     println!("cargo:rerun-if-env-changed=LADYBIRD_ROOT");
     let path = PathBuf::from(env::var("LADYBIRD_ROOT")?).join("Base/res/fonts/SerenitySans-Regular.ttf");
     println!("cargo:rerun-if-changed={}", path.display());

@@ -116,8 +116,8 @@ def wait_for(client: capture.Cdp, session: str, expression: str, expected: str, 
         time.sleep(.04)
 
 
-def evict(client: capture.Cdp, *, hydrogen: bool) -> str:
-    worker, session = worker_session(client, IDENTITY)
+def evict(client: capture.Cdp, *, hydrogen: bool, attached: tuple[str, str] | None = None) -> str:
+    worker, session = attached if attached is not None else worker_session(client, IDENTITY)
     if text(client, session, "String(globalThis.lifecycleProbe = 42)") != '42':
         raise ValueError('could not mark the installed worker')
     # Hydrogen reports Inspector.targetCrashed if the debugger stays attached.

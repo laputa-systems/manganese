@@ -151,13 +151,19 @@ async fn get(
 
 async fn extension_asset(
     events: &EventPublisher, extension: &str, target: &str, reference: &str,
-    json_origins: &[url_parser::Origin], intercept_only: bool, deadline: Instant,
+    json_origins: &[url_parser::Origin], package: Option<&crate::extensions::ExtensionPackage>,
+    intercept_only: bool, deadline: Instant,
 ) -> io::Result<background::WorkerAsset> {
     let url = url_parser::Url::parse(reference).map_err(|_| invalid())?;
     let parsed = policy(&url, None)?;
     let origin = url.origin();
     let json = json_origins.contains(&origin);
-    let revoked = || if json { !events.extension_enabled(extension) } else { !events.granted_origin(extension, &origin) };
+    let optional = if json || intercept_only { None } else { package.and_then(|item| item.host_grant(&url)) };
+    let revoked = || match &optional {
+        Some(grant) => grant.revoked() || !events.extension_enabled(extension),
+        None if json => !events.extension_enabled(extension),
+        None => !events.granted_origin(extension, &origin),
+    };
     if url.as_str() != reference || url.fragment().is_some() || (intercept_only && !json) || revoked() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -180,12 +186,15 @@ async fn extension_asset(
     };
     super::checkpoint(deadline, &revoked)?;
     if response.head.response_code() != 200 { return Err(invalid()); }
-    if json && super::has_mime(&response.head, b"application/json") {
+    if (json || optional.is_some()) && super::has_mime(&response.head, b"application/json") {
         super::delivery(&response.head, super::Kind::Xhr, &response.body)?;
         if response.body.len() > super::Kind::Xhr.limit() || std::str::from_utf8(&response.body).is_err() {
             return Err(invalid());
         }
-        return Ok(background::WorkerAsset::Json(response.body));
+        return Ok(match optional {
+            Some(grant) => background::WorkerAsset::OptionalJson(grant, response.body),
+            None => background::WorkerAsset::Json(response.body),
+        });
     }
     if intercept_only || !super::has_mime(&response.head, b"image/png")
         || response.body.len() > super::Kind::Image.limit() || !events.granted_origin(extension, &origin) {

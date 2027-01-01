@@ -1,7 +1,7 @@
 // Event objects adapted from LibWeb/WebExtensions/ExtensionAPI.js at Ladybird 1f8ec02e.
 // Copyright (c) 2026-present, the Ladybird developers.
 // SPDX-License-Identifier: BSD-2-Clause. See ../engine-js/LICENSE.ladybird.
-(createPorts, installStorage, installScripting, installAction, installWebRequest, installOffscreen, installDownloads, installNotifications, installAlarms, hasCommand) => (storage, _query, _options, post) => {
+(createPorts, installStorage, installScripting, installAction, installWebRequest, installOffscreen, installDownloads, installNotifications, installAlarms, installPermissions, hasCommand) => (storage, _query, _options, post) => {
     const pending = new Map();
     let next = 0;
     function request(tab, kind, text) {
@@ -19,6 +19,7 @@
     installOffscreen?.(request);
     installDownloads?.(request);
     installNotifications?.(request);
+    installPermissions?.(request);
     const sent = installWebRequest?.();
     const {parse, stringify} = JSON;
     const id = chrome.runtime.id;

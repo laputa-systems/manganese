@@ -1,4 +1,4 @@
-(createPorts, installPage, clipboardWrite) => (storage, query, options, post, slot) => {
+(createPorts, installPage, clipboardWrite, installPermissions) => (storage, query, options, post, slot) => {
     if (slot === 0 && installPage) installPage(storage, query, options);
     const {parse, stringify} = JSON;
     const pending = new Map();
@@ -6,6 +6,14 @@
     const external = !createPorts;
     const ports = createPorts?.(post, slot);
     if (external) (globalThis.chrome ??= {}).runtime = {};
+    if (slot === 0 && installPage && installPermissions) {
+        installPermissions((_, kind, pattern) => new Promise((resolve, reject) => {
+            if (pending.size >= 16 || serial >= 0xffffffff) throw new Error('Too many extension requests');
+            const id = ++serial;
+            post(slot, id, pattern, kind);
+            pending.set(id, {resolve, reject});
+        }));
+    }
     if (clipboardWrite && slot && globalThis.isSecureContext) {
         const encoder = new TextEncoder();
         const denied = () => new DOMException('Clipboard write denied', 'NotAllowedError');
