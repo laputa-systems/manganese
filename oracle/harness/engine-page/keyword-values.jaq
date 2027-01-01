@@ -22,4 +22,10 @@ def han_scripts:
 (($cldr | map(select($supported[.] or startswith("nb-")))) +
     ($relative | map(select(endswith("-u-va-posix")))) |
     select(length == 906) | inventory("kLocaleInventory"; "^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$")) as $locales |
-$currencies, $systems, $scripts, $locales
+.[6].scriptMetadata as $metadata |
+(.[7] | sort_by(.discr) | select(map(.discr) == [range(0; 213)]) |
+    map($metadata[.short].rtl // "UNKNOWN" |
+        if . == "YES" then "R" elif . == "NO" then "L" elif . == "UNKNOWN" then "?"
+        else error("invalid script direction") end) |
+    "constexpr std::string_view kScriptDirections = \"\(join(""))\";") as $directions |
+$currencies, $systems, $scripts, $locales, $directions

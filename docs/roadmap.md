@@ -111,8 +111,10 @@ This is the single plan for this repository: all current and future work, and th
   numbering adapter uses node-build's CLDR archive and ICU4X fallback.
   The [locale inventory](../oracle/harness/engine-closure/README.md#libunicode-installed-locales)
   matches all 906 donor tags and 950 installed forms on both revisions.
-  Locale parsing, word and line segmentation and dependency review
-  remain open.
+  [Script direction](../oracle/harness/engine-closure/README.md#libunicode-script-direction)
+  matches both controls for all 456,976 four-letter codes and 852
+  long-name checks. Locale parsing, word and line segmentation and
+  dependency review remain open.
 
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback

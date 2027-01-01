@@ -44,7 +44,7 @@ mkdir -p "$d/$u"
 cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$d/$u/"
 patch -s --batch --forward -F0 -d "$d" -p1 <"$p/keyword-values.patch"
 sh "$p/keyword-values.sh" "$NODE_BUILD" x86_64-unknown-linux-musl >"$d/$u/keyword-values.h"
-printf '%s  %s\n' 5578c87f38fe1a850907214b4aded16eccb171ec152471d240ee9dc52ddd690f "$d/$u/keyword-values.h" | sha256sum -c -
+printf '%s  %s\n' 230f29028647bce96d65f3f752ddb4c28957a4d4ede144699fba7439bce21e96 "$d/$u/keyword-values.h" | sha256sum -c -
 cp "$donor/Cargo.lock" "$d/Cargo.lock"
 for patch in normalization casing locale-subtags; do
     GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
@@ -95,7 +95,11 @@ rg 'Locale::addLikelySubtags' "$d/control.undefined"
 rg 'Locale::minimizeSubtags' "$d/control.undefined"
 rg 'Locale::getAvailableLocales' "$d/control.undefined"
 rg ' U manganese_likely_subtags$' "$d/replacement.undefined"
-if rg 'LikelySubtags|minimizeSubtags|Locale::getAvailableLocales' "$d/replacement.undefined"; then exit 1; fi
+for call in uscript_getCode uscript_getUsage uscript_isRightToLeft; do
+    rg "${call}_" "$d/control.undefined"
+done
+rg 'Unicode::script_from_string' "$d/replacement.undefined"
+if rg 'LikelySubtags|minimizeSubtags|Locale::getAvailableLocales|uscript_' "$d/replacement.undefined"; then exit 1; fi
 link() {
     name=$1
     shift
@@ -105,11 +109,14 @@ link() {
 link control "$d/test.o" "$d/control.o"
 link replacement "$d/test.o" "$d/replacement.o" "$d/target/release/libsubtags_test.a"
 for name in control replacement; do
+    "$d/$name" --script-directions >"$d/$name.directions"
     "$d/$name" "$d/corpus" "$d/$name.tsv"
     sha256sum "$d/$name.tsv"
 done
 printf '%s  %s\n' 34484555a6af564621f9b8465441e1c07335dffe1677db1370ea3f069e82d8d6 "$d/control.tsv" | sha256sum -c -
 cmp "$d/control.tsv" "$d/replacement.tsv"
+printf '%s  %s\n' aa7e08d44f239f697ac0fa3c0a71d727365d74f28961b400af0dfcd83a8cd515 "$d/control.directions" | sha256sum -c -
+cmp "$d/control.directions" "$d/replacement.directions"
 "$d/replacement" "$d/corpus" "$d/negative.tsv" --negative
 status=0
 diff -U0 "$d/control.tsv" "$d/negative.tsv" >"$d/changed" || status=$?

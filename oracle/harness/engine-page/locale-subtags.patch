@@ -55,15 +55,23 @@
  unsafe extern "C" fn allocate_text(context: *mut c_void, length: usize) -> *mut u16 {
 --- a/Libraries/LibUnicode/Locale.cpp
 +++ b/Libraries/LibUnicode/Locale.cpp
-@@ -20,6 +20,8 @@
- #include <unicode/locid.h>
- #include <unicode/uscript.h>
+@@ -12,13 +12,15 @@
+ #include <AK/QuickSort.h>
+ #include <AK/StringBuilder.h>
+ #include <AK/Utf16StringBuilder.h>
++#include <LibUnicode/CharacterTypes.h>
+ #include <LibUnicode/ICU.h>
+ #include <LibUnicode/Locale.h>
+ #include <LibUnicode/TextMapping.h>
 
-+#include "keyword-values.h"
+ #include <unicode/localebuilder.h>
+ #include <unicode/locid.h>
+-#include <unicode/uscript.h>
 +
++#include "keyword-values.h"
+
  namespace Unicode {
 
- template<typename ViewType>
 @@ -630,21 +632,12 @@
  static HashTable<String> const& available_locales()
  {
@@ -91,7 +99,7 @@
 
          define_locales_without_scripts(available_locales);
          return available_locales;
-@@ -673,73 +666,49 @@
+@@ -673,91 +666,87 @@
      s_default_locale.store(nullptr);
  }
 
@@ -191,3 +199,53 @@
  }
 
  Optional<bool> is_script_right_to_left(Utf16View script)
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-
+-    UScriptCode script_code = USCRIPT_INVALID_CODE;
+-    auto script_name = MUST(script.to_byte_string());
+-    auto count = uscript_getCode(script_name.characters(), &script_code, 1, &status);
+-    if (icu_failure(status) || count != 1)
+-        return {};
++    StringBuilder name;
++    bool upper = true;
++    bool locale_syntax = false;
++    for (auto ch : script) {
++        if (ch == '_' || ch == '-' || ch == ' ') {
++            locale_syntax |= ch != ' ';
++            name.append('_');
++            upper = true;
++        } else if (is_ascii_alpha(ch)) {
++            name.append(static_cast<char>(upper ? to_ascii_uppercase(ch) : to_ascii_lowercase(ch)));
++            upper = false;
++        } else {
++            return {};
++        }
++    }
+
+-    // ICU's direction predicate returns false for scripts with no direction data. Common and Inherited also do
+-    // not have a writing direction.
+-    if (script_code == USCRIPT_COMMON || script_code == USCRIPT_INHERITED || uscript_getUsage(script_code) <= USCRIPT_USAGE_UNKNOWN)
++    // uscript_getCode first tries locale syntax for separated names.
++    auto alias = name.string_view();
++    if (locale_syntax && alias.is_one_of("Inscriptional_Pahlavi"sv, "Inscriptional_Parthian"sv))
++        return {};
++    if (alias == "Root"sv || (locale_syntax && alias.is_one_of("Old_North_Arabian"sv, "Old_South_Arabian"sv)))
++        alias = "Latn"sv;
++
++    auto code = script_from_string(alias == "Signwriting"sv ? "SignWriting"sv : alias);
++    if (!code.has_value() || code->value() >= kScriptDirections.size())
++        return {};
++    switch (kScriptDirections[code->value()]) {
++    case 'R':
++        return true;
++    case 'L':
++        return false;
++    default:
+         return {};
+-
+-    return static_cast<bool>(uscript_isRightToLeft(script_code));
++    }
+ }
+
+ static void append_to_builder(StringBuilder& builder, StringView string)

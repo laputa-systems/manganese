@@ -1183,6 +1183,33 @@ header. The byte-sorted input tags, one per line, hash to
 `0a49d487e30a1c23aee85bb589223a5e143b5c50d5799299806f4ce599780351`.
 The replacement `Locale.cpp` no longer calls `Locale::getAvailableLocales`.
 
+### LibUnicode script direction
+
+LibJS asks for the direction of a four-letter script subtag, either
+explicit or inferred by `add_likely_subtags`. Use Ladybird's
+`script_from_string` for alias resolution. Index [CLDR direction
+data](../engine-page/keyword-values.jaq) by the same 213 script IDs
+as the [property names](../engine-page/unicode-names.jaq). Both
+inputs come from node-build. Preserve an absent direction for
+Common, Inherited and scripts with no data. `Root` resolves to Latin
+through ICU's locale lookup. The spelling `Miao` names `Plrd` and
+`Qaac` aliases `Copt`.
+
+Run the [subtag comparison](#libunicode-likely-subtags). Compare all
+456,976 four-letter codes in compact and mixed-case wide strings,
+including 180 with a defined direction. For the C++ API also check
+213 long names with original case, lowercase, spaces and hyphens.
+ICU tries locale syntax before looking up a separated name.
+`Old_North_Arabian` and `Old_South_Arabian` produce left-to-right
+there, while the two `Inscriptional_` names give no direction.
+Space-separated names resolve as scripts. The comparison covers script
+names. Arbitrary locale strings fall outside the LibJS call.
+
+The direction records from each Ladybird control hash to
+`aa7e08d44f239f697ac0fa3c0a71d727365d74f28961b400af0dfcd83a8cd515`.
+The replacement `Locale.cpp` no longer calls the three `uscript_`
+functions.
+
 ### LibUnicode global keyword lists
 
 The [keyword overlay](../engine-page/keyword-values.patch) replaces

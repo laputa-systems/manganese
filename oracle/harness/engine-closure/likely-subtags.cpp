@@ -1,9 +1,11 @@
 #include <AK/Utf16String.h>
 #include <LibUnicode/Locale.h>
 #include <unicode/locid.h>
+#include <unicode/uscript.h>
 #include <unicode/uversion.h>
 #include "keyword-values.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -65,14 +67,57 @@ static bool check_inventory(icu::Locale const* locales, int32_t count, std::set<
     return !available("ars") && !available("no-NO") && !available("az-Arab") && !available("qaa-ZZ");
 }
 
+static int record_script_directions()
+{
+    size_t recognized = 0;
+    for (int i = 0; i < 26 * 26 * 26 * 26; ++i) {
+        char tag[5] {};
+        char16_t wide[4];
+        auto n = i;
+        for (int j = 3; j >= 0; --j) {
+            tag[j] = static_cast<char>((j ? 'a' : 'A') + n % 26);
+            wide[j] = static_cast<char16_t>((j ? 'A' : 'a') + n % 26);
+            n /= 26;
+        }
+        auto direction = Unicode::is_script_right_to_left(Utf16View::from_ascii({ tag, 4 }));
+        if (Unicode::is_script_right_to_left(Utf16View { wide, 4 }) != direction)
+            return 2;
+        if (direction.has_value()) {
+            ++recognized;
+            std::printf("%s\t%s\n", tag, *direction ? "YES" : "NO");
+        }
+    }
+    if (recognized != 180 || USCRIPT_CODE_LIMIT != 213)
+        return 2;
+
+    auto record_name = [](std::string const& name) {
+        auto dir = Unicode::is_script_right_to_left(Utf16View::from_ascii({ name.data(), name.size() }));
+        std::printf("%s\t%s\n", name.c_str(), dir.has_value() ? (*dir ? "YES" : "NO") : "?");
+    };
+    for (int i = 0; i < USCRIPT_CODE_LIMIT; ++i) {
+        std::string name = uscript_getName(static_cast<UScriptCode>(i));
+        record_name(name);
+        for (auto& ch : name)
+            ch = to_ascii_lowercase(ch);
+        record_name(name);
+        std::replace(name.begin(), name.end(), '_', ' ');
+        record_name(name);
+        std::replace(name.begin(), name.end(), ' ', '-');
+        record_name(name);
+    }
+    return !std::fflush(stdout) && !std::ferror(stdout) ? 0 : 2;
+}
+
 int main(int argc, char** argv)
 {
     bool negative = argc == 4 && !std::strcmp(argv[3], "--negative");
-    if (argc != 3 && !negative)
-        return 2;
     UVersionInfo version;
     u_getVersion(version);
     if (version[0] != 78 || version[1] != 3)
+        return 2;
+    if (argc == 2 && !std::strcmp(argv[1], "--script-directions"))
+        return record_script_directions();
+    if (argc != 3 && !negative)
         return 2;
     std::ifstream input(argv[1]);
     std::set<std::string> tags;
