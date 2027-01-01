@@ -400,6 +400,15 @@ provider’s output with the other, and checks rejection of altered tags,
 short inputs and invalid key and nonce lengths. The browser entry point
 uses the `raw-secret` import format, a 12-byte IV and a 128-bit tag.
 
+The [GCM and key wrap overlay](../engine-page/aes-aead.patch) shares
+the native WebCrypto crate’s private block, GCM and RFC 3394 code.
+Graviola handles 128- and 256-bit keys with a 12-byte nonce and a full
+GCM tag. Other donor parameters use the same RustCrypto primitives as
+the native crate. Its public key import and generation policies stay
+unchanged. [Compare against the donor](aes-aead.rs) with all three key
+sizes, truncated tags and varied IVs. The LibCrypto boundary retains
+the provider’s 128-byte IV limit and empty key wrap update behavior.
+
 ```sh
 (
 set -eu
@@ -416,6 +425,8 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-aead.patch"
+cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../crates/web-crypto/src/aes_gcm_parameters.rs" "$copy/$lib/src/"
 {
     echo '#[cfg(test)] mod donor { use super::*; use openssl::utf8_parameter;'
     awk '/^pub fn hkdf_derive_key\(/{copy=1}
@@ -423,12 +434,10 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
          /^pub fn kmac_validate_parameters\(/{copy=1}
          /^pub fn argon2_validate_parameters\(/{copy=0}
          /^enum AesMode \{/{copy=1}
-         /^pub fn aes_kw_cipher\(/{copy=0}
-         /^pub fn chacha20_poly1305_cipher\(/{copy=1}
          /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream chacha20-poly1305; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
@@ -437,7 +446,7 @@ export RUSTFLAGS="-Ctarget-feature=-crt-static -Lnative=$deps/lib -Clink-arg=-lc
 export LADYBIRD_LINKS_AK=1 LADYBIRD_STATIC_FLY_STRINGS="$PWD/Build/release/AK/Utf16StaticFlyStrings.rs"
 export LLVM_LIBC_INCLUDE_DIR="$deps/include/llvm-libc"
 export LADYBIRD_PYTHON="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin/python3.13"
-agent-admit --memory-max 3G -- cpu-slot run --cpus 2 -- \
+agent-admit --memory-max 2200M --wait 16m -- cpu-slot run --cpus 2 -- \
     bwrap --die-with-parent --unshare-user --unshare-net --ro-bind / / --proc /proc --dev /dev \
     --bind "$TMPDIR" "$TMPDIR" --overlay-src "$PWD" --overlay-src "$copy" --ro-overlay "$PWD" \
     --ro-bind "$host_cargo/git" "$CARGO_HOME/git" \
@@ -451,7 +460,7 @@ For each unstripped browser, inspect the retained entry points separately
 from the complete archive inventory.
 
 ```sh
-symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher|chacha20_poly1305_cipher)$' | paste -sd, -)
+symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher|chacha20_poly1305_cipher|aes_kw_cipher|aes_gcm_cipher)$' | paste -sd, -)
 test -n "$symbols"
 llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 ```
@@ -459,8 +468,8 @@ llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
 `Runtime.evaluate` with promise resolution on each browser. Compare all
 fields with the previous build, including a rejected HMAC verification.
-Argon2, public-key operations, certificate handling, AES-GCM, AES-OCB,
-and key wrapping still require OpenSSL. Check both
+Argon2, public-key operations, certificate handling and AES-OCB
+still require OpenSSL. Check both
 final link inventories even when the differential tests pass.
 
 For the additional CBC and CTR comparison, import raw keys with both

@@ -1,25 +1,64 @@
 use aes::Aes128;
 use aes::cipher::Block;
 use ghash::GHash;
+use graviola::aead::AesGcm;
 use ghash::universal_hash::{KeyInit, UniversalHash};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 // GHASH does not forward the zeroize feature to its Polyval state.
 use polyval as _;
 
-use crate::{Error, aes_modes::Aes};
+use crate::aes_block::{Aes, AesError};
 
 const COUNTER_MASK: u128 = u32::MAX as u128;
 
-pub(crate) struct Gcm {
+pub(crate) fn encrypt(
+    key: &[u8], iv: &[u8], aad: &[u8], tag_bytes: usize, plaintext: &[u8],
+) -> Result<Vec<u8>, AesError> {
+    validate_gcm_sizes(iv, aad, tag_bytes, plaintext.len())?;
+    let mut result = plaintext.to_vec();
+    let tag = if let (Ok(nonce), 16, 16 | 32) = (iv.try_into(), tag_bytes, key.len()) {
+        let mut tag = [0; 16];
+        AesGcm::new(key).encrypt(nonce, aad, &mut result, &mut tag);
+        tag
+    } else {
+        Gcm::new(key, iv)?.encrypt(aad, &mut result)
+    };
+    result.extend_from_slice(&tag[..tag_bytes]);
+    Ok(result)
+}
+
+pub(crate) fn decrypt(
+    key: &[u8], iv: &[u8], aad: &[u8], tag_bytes: usize, ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, AesError> {
+    let split = ciphertext.len().checked_sub(tag_bytes).ok_or(AesError::TooShort)?;
+    validate_gcm_sizes(iv, aad, tag_bytes, split)?;
+    let (ciphertext, tag) = ciphertext.split_at(split);
+    let mut result = Zeroizing::new(ciphertext.to_vec());
+    if let (Ok(nonce), 16, 16 | 32) = (iv.try_into(), tag_bytes, key.len()) {
+        AesGcm::new(key).decrypt(nonce, aad, &mut result, tag).map_err(|_| AesError::Operation)?;
+    } else {
+        Gcm::new(key, iv)?.decrypt(aad, &mut result, tag)?;
+    }
+    Ok(result)
+}
+
+fn validate_gcm_sizes(iv: &[u8], aad: &[u8], tag_bytes: usize, data_len: usize) -> Result<(), AesError> {
+    if !(1..=16).contains(&tag_bytes) || iv.is_empty() || (data_len as u64) > (1u64 << 36) - 32 || (aad.len() as u64) > u64::MAX / 8 || (iv.len() as u64) > u64::MAX / 8 {
+        return Err(AesError::Operation);
+    }
+    Ok(())
+}
+
+struct Gcm {
     aes: Aes,
     ghash: GHash,
     initial_counter: u128,
 }
 
 impl Gcm {
-    pub(crate) fn new(key: &[u8], iv: &[u8]) -> Result<Self, Error> {
+    fn new(key: &[u8], iv: &[u8]) -> Result<Self, AesError> {
         let aes = Aes::new(key)?;
         let mut hash_key = Block::<Aes128>::default();
         aes.encrypt(&mut hash_key);
@@ -39,14 +78,14 @@ impl Gcm {
         Ok(Self { aes, ghash, initial_counter })
     }
 
-    pub(crate) fn encrypt(self, aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+    fn encrypt(self, aad: &[u8], data: &mut [u8]) -> [u8; 16] {
         self.aes.apply_counter(self.first_data_counter(), COUNTER_MASK, data);
         self.tag(aad, data)
     }
 
-    pub(crate) fn decrypt(self, aad: &[u8], data: &mut [u8], tag: &[u8]) -> Result<(), Error> {
+    fn decrypt(self, aad: &[u8], data: &mut [u8], tag: &[u8]) -> Result<(), AesError> {
         let expected = self.tag(aad, data);
-        if !bool::from(expected[..tag.len()].ct_eq(tag)) { return Err(Error::Operation); }
+        if !bool::from(expected[..tag.len()].ct_eq(tag)) { return Err(AesError::Operation); }
         self.aes.apply_counter(self.first_data_counter(), COUNTER_MASK, data);
         Ok(())
     }
