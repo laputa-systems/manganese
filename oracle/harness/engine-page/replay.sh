@@ -24,6 +24,7 @@ case "$#:${1:-}" in
         echo 'Set LADYBIRD_ROOT to the system allocator pin, PROBE to tools/libweb-probe'
         echo 'and TMPDIR to an absolute checkout scratch directory. Shared outputs go in libweb-variant.'
         echo "Use --static with TMPDIR=$PWD/.work/tmp to link and test engine-static/page/manganese."
+        echo 'For static builds set NODE_BUILD to the node-build checkout with its pinned amd64 ICU4X archive.'
         echo 'This checks the Vanadium pin and source. Use --static-dev to test local Vanadium changes.'
         echo 'Use --static-crabc with CRABC_STATIC and XSH_SOURCE to also test the Crabc interpreter.'
         echo 'Use --static-crabc-browser with the newer Crabc archive to also link the browser.'
@@ -60,6 +61,8 @@ fi
 if [ "$variant" = static ]; then
     . oracle/harness/engine-js/static.sh
     test "$TMPDIR" = "$project/.work/tmp" || fail 'use this checkout for a static build'
+    : "${NODE_BUILD:?set NODE_BUILD to node-build with the pinned amd64 ICU4X producer}"
+    node_build=$(realpath "$NODE_BUILD")
     host_path=$PATH
     host_cargo=${CARGO_HOME:-$HOME/.cargo}
     channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
@@ -114,6 +117,10 @@ fi
 lock_output "$out"
 wpt_stage=$(mktemp -d "$TMPDIR/replay.XXXXXXXX")
 if [ "$variant" = static ]; then
+    cp "$node_build/rust/icu4x/node-icu4x.h" "$wpt_stage/node-icu4x.h"
+    cp "$node_build/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a" "$wpt_stage/libnode_icu4x.a"
+    printf '%s  %s\n' 64be4577e8a73cae0f4c8652b6432b11dd326da26344235205ffd691a48c21d0 "$wpt_stage/node-icu4x.h" \
+        b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d "$wpt_stage/libnode_icu4x.a" | sha256sum -c -
     static_ports "$PWD" "$patches/ports.jaq" "$wpt_stage/vcpkg"
 else
     channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
@@ -294,11 +301,16 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/FileAPI/BlobURLStore.cpp Libraries/LibWeb/CSS/StyleSheetImport.cpp \
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp \
         Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/Normalize.cpp Libraries/LibUnicode/Utf16String.cpp \
-        Libraries/LibUnicode/CharacterTypes.cpp Libraries/LibUnicode/String.cpp \
+        Libraries/LibUnicode/CharacterTypes.cpp Libraries/LibUnicode/String.cpp Libraries/LibUnicode/ListFormat.cpp \
+        Libraries/LibUnicode/Segmenter.cpp \
         Libraries/LibUnicode/RelativeTimeFormat.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
+    mv "$wpt_stage/node-icu4x.h" "$root/Libraries/LibUnicode/"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/list-format.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/grapheme.patch"
+    sha256sum "$patches/list-format.patch" "$patches/grapheme.patch"
     cp Cargo.lock "$root/Cargo.lock"
     mkdir -p "$root/Libraries/LibJS/Rust/src/unicode"
     cp "$patches/normalization.rs" "$root/Libraries/LibJS/Rust/src/unicode/"
@@ -328,6 +340,9 @@ if [ "$variant" = static ]; then
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/chacha20-poly1305.patch"
     sha256sum "$patches/chacha20-poly1305.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/aes-aead.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/argon2.patch"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/okp.patch"
+    sha256sum "$patches/argon2.patch" "$patches/okp.patch"
     cp "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs" "$root/Libraries/LibCrypto/Rust/src/"
     sha256sum "$patches/aes-aead.patch" "$project/crates/web-crypto/src/aes_block.rs" "$project/crates/web-crypto/src/aes_gcm_parameters.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/html-syntax-parsing.patch"

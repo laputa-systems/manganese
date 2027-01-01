@@ -116,5 +116,6 @@ test "$test_count" -eq 23 || { echo 'unexpected LibGC test inputs' >&2; exit 1; 
     while IFS= read -r archive; do
         input "$out/static-cargo/$triple/release/${archive##*/}"
     done <"$stage/archives"
+    input "$stage/libnode_icu4x.a"
     for file in "$ports/lib"/*.a /usr/lib/libstdc++.a "$builtins"; do input "$file"; done
 } >"$stage/page.rsp"

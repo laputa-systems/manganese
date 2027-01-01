@@ -409,6 +409,58 @@ unchanged. [Compare against the donor](aes-aead.rs) with all three key
 sizes, truncated tags and varied IVs. The LibCrypto boundary retains
 the provider’s 128-byte IV limit and empty key wrap update behavior.
 
+The [Argon2 overlay](../engine-page/argon2.patch) uses the unchanged
+`hash_into_with_ad` API of `argon2-rust` 1.1.0 (MIT). Populate the host
+registry with `cargo info argon2-rust@1.1.0` before going offline.
+The lock adds only this package and reuses `memchr` 2.8.4. Enable
+memory wiping and leave the thread pool and default features off.
+Keep version 19 and one thread even for multiple lanes. The
+[donor comparison](argon2.rs) exercises 990 combinations across all
+three variants, including invalid costs, partial memory segments,
+empty and binary inputs and up to 1,024 associated bytes. RustCrypto
+`argon2` 0.6.0 limits its parameter to 32 associated bytes. The donor
+accepts longer input. Only tests retain the OpenSSL KDF wrapper.
+
+Compare `deriveBits` in each browser against the previous build. Use
+`raw-secret` keys of 16 bytes, 256 output bits, an eight-byte nonce,
+two passes, two lanes and 32 KiB. Fill each byte string with ascending
+bytes from zero, wrapping at 256. For each variant compare four
+derivations and five refusals. Derive with no optional fields, with
+a 12-byte secret and 32 associated bytes, with just 1,024 associated
+bytes and with one lane at 8 KiB. Reject version 18, zero lanes, 15
+KiB, zero passes and seven-byte nonces individually. This checks
+interoperability only. The library reports no independent third-party
+security audit. Keep review and deployment approval separate.
+
+The [OKP overlay](../engine-page/okp.patch) uses Graviola's signing
+and static agreement keys for Ed25519 and X25519. Public imports
+retain the 32-byte encoding. Ed25519 checks it at verification and
+keeps the upstream Web Crypto rejection rules. The key handles
+distinguish private and public material without changing the stored
+tags, bytes or public API. [The comparison](okp.rs) checks raw key
+lengths, generation, stored-key round trips, DER, signatures and
+shared secrets against the donor. Ed448 and X448 still use OpenSSL.
+
+Generation imports fresh private bytes through the same API as
+PKCS#8. It asks LibCrypto for the seed. In the static page build
+the [existing page entropy adapter](../engine-page/page-entropy.patch)
+draws from the renderer's OS-seeded generator. Both the original
+OpenSSL generator and Graviola's system RNG need OS access that the
+renderer gives up. The standalone comparison uses the donor's entropy
+source. Run the [runtime case](../engine-page/journey.py) in each
+confined browser. It generates two pairs for each curve and checks
+for distinct public encodings, extracts each public key from its
+private key and verifies a signature or compares both sides of an
+agreement.
+
+```sh
+cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 -- \
+    unshare -Urn python3 -B oracle/harness/engine-page/journey.py \
+    --limits delegated --browser "$browser" --case runtime
+```
+
+Compare the donor and replacement providers outside confinement.
+
 ```sh
 (
 set -eu
@@ -426,22 +478,24 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-aead.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/argon2.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/okp.patch"
 cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../crates/web-crypto/src/aes_gcm_parameters.rs" "$copy/$lib/src/"
 {
-    echo '#[cfg(test)] mod donor { use super::*; use openssl::utf8_parameter;'
+    echo '#[cfg(test)] mod donor { use super::*; use openssl::{octet_string_parameter, uint_parameter, utf8_parameter}; use core::ffi::c_uint;'
     awk '/^pub fn hkdf_derive_key\(/{copy=1}
          /^pub fn timing_safe_compare\(/{copy=0}
          /^pub fn kmac_validate_parameters\(/{copy=1}
          /^pub fn argon2_validate_parameters\(/{copy=0}
-         /^enum AesMode \{/{copy=1}
+         /^pub fn argon2_derive_key\(/{copy=1}
          /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
-export CARGO_TARGET_DIR="$TMPDIR/crypto-test" RUSTC_WRAPPER=
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$TMPDIR/crypto-test" RUSTC_WRAPPER=
 export RUSTFLAGS="-Ctarget-feature=-crt-static -Lnative=$deps/lib -Clink-arg=-lcrypto"
 export LADYBIRD_LINKS_AK=1 LADYBIRD_STATIC_FLY_STRINGS="$PWD/Build/release/AK/Utf16StaticFlyStrings.rs"
 export LLVM_LIBC_INCLUDE_DIR="$deps/include/llvm-libc"
@@ -460,7 +514,7 @@ For each unstripped browser, inspect the retained entry points separately
 from the complete archive inventory.
 
 ```sh
-symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher|chacha20_poly1305_cipher|aes_kw_cipher|aes_gcm_cipher)$' | paste -sd, -)
+symbols=$(llvm-nm -j "$browser" | rg 'libcrypto_rust.*(sha_digest|hmac_sign|hkdf_derive_key|pbkdf2_derive_key|cshake_digest|kmac_sign|aes_cbc_cipher|aes_cbc_cipher_without_padding|aes_ctr_cipher|chacha20_poly1305_cipher|aes_kw_cipher|aes_gcm_cipher|argon2_derive_key)$' | paste -sd, -)
 test -n "$symbols"
 llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 ```
@@ -468,7 +522,7 @@ llvm-objdump -d --disassemble-symbols="$symbols" "$browser"
 Replay [the loopback WebCrypto fixture](../web-crypto/fixture.js) via
 `Runtime.evaluate` with promise resolution on each browser. Compare all
 fields with the previous build, including a rejected HMAC verification.
-Argon2, public-key operations, certificate handling and AES-OCB
+The remaining public-key algorithms, certificate handling and AES-OCB
 still require OpenSSL. Check both
 final link inventories even when the differential tests pass.
 
@@ -573,6 +627,89 @@ forms, isolated surrogate boundaries and six casing examples.
 Ladybird's `LibJS/Rust/src/unicode.rs` assigns 0–3 to NFD, NFC, NFKD,
 NFKC. The producer expects 1, 0, 3, 2 respectively. Passing Ladybird's
 ordinals directly in a control copy failed both normalization tests.
+
+### LibUnicode grapheme boundaries
+
+The [grapheme adapter](../engine-page/grapheme.patch) uses node-build's
+UTF-16 grapheme boundaries. It retains the original string for byte
+alignment and translates offsets to UTF-8 once for byte strings. A
+position in the boundary array supports constant-time sequential
+movement in either direction. A seek uses binary search after aligning
+to the containing code point. Explicit ASCII fast paths and the word,
+sentence and line iterators are unchanged. The new grapheme path
+materializes a boundary array when the text changes. Account for its
+retained capacity along with the text. It can use more memory than
+the previous lazy iterator on dense input.
+
+Use the [standalone producer](#icu4x-and-ladybird-text-mapping) above
+with `NODE_BUILD` and `LADYBIRD_ROOT` exported. The [comparison](grapheme.cpp)
+uses the original and replacement C++ objects with the same 766 Unicode
+17 test rows. It checks both offset units, repeated and reverse calls,
+callback state changes, selected malformed strings, isolated surrogates
+and dense and sparse 32,768-unit inputs. Use the pinned clone's current
+position or reset its text before seeking. A clone in this donor does
+not own the string used to align arbitrary seeks.
+
+```sh
+agent-admit --memory-max 2G --wait 16m -- cpu-slot run --cpus 2 -- sh <<'PROOF'
+set -eu
+root=$PWD
+donor=$LADYBIRD_ROOT
+n=$NODE_BUILD
+build=$donor/Build/release
+ports=$donor/Build/release-deps/x64-linux-dynamic
+p=$root/oracle/harness/engine-page
+d=$(mktemp -d "$TMPDIR/grapheme-proof.XXXXXXXX")
+echo "proof_dir=$d"
+test "$(hostname)" = threadripper
+test "$(git -C "$donor" rev-parse HEAD)" = "$(cat oracle/harness/wpt/ladybird.rev)"
+test "$(git -C "$n" rev-parse HEAD)" = e4ffde3047a8540d67a456f207b3c7a9e8c8caf6
+git -C "$donor" diff --exit-code HEAD -- Libraries/LibUnicode/Segmenter.cpp
+printf '%s  %s\n' 64be4577e8a73cae0f4c8652b6432b11dd326da26344235205ffd691a48c21d0 "$n/rust/icu4x/node-icu4x.h" b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d "$n/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a" | sha256sum -c -
+sha256sum "$donor/Libraries/LibUnicode/Segmenter.cpp"
+unzip -p "$n/build/cache/icu4x/ucd-2066d1909b2ea93916ce092da1c0ee4808ea3ef8407c94b4f14f5b7eb263d28e.zip" auxiliary/GraphemeBreakTest.txt > "$d/GraphemeBreakTest.txt"
+printf '%s  %s\n' e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec "$d/GraphemeBreakTest.txt" | sha256sum -c -
+mkdir -p "$d/Libraries/LibUnicode"
+cp "$donor/Libraries/LibUnicode/Segmenter.cpp" "$d/Libraries/LibUnicode/Segmenter.cpp"
+patch --batch --forward -F0 -d "$d" -p1 < "$p/grapheme.patch"
+compile() {
+ clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
+  -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -I"$n/rust/icu4x" -isystem "$ports/include" -c "$1" -o "$2"
+}
+compile "$root/oracle/harness/engine-closure/grapheme.cpp" "$d/test.o"
+compile "$donor/Libraries/LibUnicode/Segmenter.cpp" "$d/original.o"
+compile "$d/Libraries/LibUnicode/Segmenter.cpp" "$d/replacement.o"
+for name in original replacement; do
+ set -- "$d/$name.o"
+ if test "$name" = replacement; then set -- "$@" "$n/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a"; fi
+ clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+  -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+ "$d/$name" "$d/GraphemeBreakTest.txt" "$d/$name.bin" > "$d/$name.log"
+ cat "$d/$name.log"
+ rg -x 'ICU=78.3 rows=766 cases=3798 checks=60971 failures=0 negative=0' "$d/$name.log"
+ llvm-nm -uC "$d/$name.o" > "$d/$name.undefined"
+done
+rg -q 'icu_.*::BreakIterator::createCharacterInstance' "$d/original.undefined"
+rg -q 'node_icu4x_segment_boundaries' "$d/replacement.undefined"
+if rg 'icu_.*::BreakIterator::createCharacterInstance' "$d/replacement.undefined"; then exit 1; fi
+cmp "$d/original.bin" "$d/replacement.bin"
+sha256sum "$d/original.bin" "$d/replacement.bin"
+status=0
+"$d/replacement" "$d/GraphemeBreakTest.txt" "$d/negative.bin" --negative > "$d/negative.log" || status=$?
+test "$status" = 1
+cat "$d/negative.log"
+rg -x 'ICU=78.3 rows=766 cases=3798 checks=60971 failures=1 negative=1' "$d/negative.log"
+cmp "$d/replacement.bin" "$d/negative.bin"
+ln -s "$d/missing" "$d/link"
+status=0
+"$d/replacement" "$d/GraphemeBreakTest.txt" "$d/link" || status=$?
+test "$status" = 2 && test ! -e "$d/missing" || exit 1
+PROOF
+```
+
+Both objects passed 60,971 checks. Their output records matched
+`25f2779b9953aa1d59bf6618120c85f7a383394b492a613e412c7df32790792d`.
+The deliberate boundary discrepancy failed exactly one check.
 
 ### LibJS normalization
 
@@ -839,7 +976,8 @@ and cannot qualify the full persona.
 
 [CharacterTypes.cpp](../engine-page/unicode-properties.patch) uses
 [the ICU4X data already selected for LibJS](../engine-page/unicode-properties.rs)
-for general category and eleven binary properties. Like
+for general category, eleven binary properties, script membership,
+script extensions and CJK classification. Like
 [node-build](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x/src/properties.rs),
 use integer code points so the surrogate range retains its category.
 Other properties, case closure and locale services still use ICU4C.
@@ -911,14 +1049,20 @@ for name in original replacement; do
  "$d/$name" "$d/$name.bin" > "$d/$name.log"
  cat "$d/$name.log"
  rg -x 'ICU=78.3' "$d/$name.log"
- rg -x 'checks=129237572 failures=0 negative=0' "$d/$name.log"
+ rg -x 'checks=619449493 failures=0 negative=0' "$d/$name.log"
  llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_general_category('
+ llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_script('
+ llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_script_extension('
+ llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::cjk_script_class('
  llvm-nm -uC "$d/$name.o" > "$d/$name.undefined"
 done
 cmp "$d/original.bin" "$d/replacement.bin"
 sha256sum "$d/original.bin" "$d/replacement.bin"
 rg -q 'manganese_unicode_general_category$' "$d/replacement.undefined"
 rg -q 'manganese_unicode_binary_property$' "$d/replacement.undefined"
+rg -q 'manganese_unicode_script$' "$d/replacement.undefined"
+rg -q 'manganese_unicode_has_script$' "$d/replacement.undefined"
+if rg 'uscript_(getScript|hasScript)' "$d/replacement.undefined"; then exit 1; fi
 ln -s "$d/missing" "$d/link"
 status=0
 "$d/replacement" "$d/link" || status=$?
@@ -927,13 +1071,88 @@ status=0
 "$d/replacement" "$d/negative.bin" --negative > "$d/negative.log" || status=$?
 test "$status" = 1
 cat "$d/negative.log"
-rg -x 'checks=129237572 failures=1 negative=1' "$d/negative.log"
+rg -x 'checks=619449493 failures=1 negative=1' "$d/negative.log"
 PROOF
 ```
 
-Both implementations passed 129,237,572 checks including every code
-point and five out-of-range values. Both record files had SHA-256
+Both implementations passed 619,449,493 checks including every code
+point and five out-of-range values. The script comparisons cover all
+ICU 78.3 script IDs and six invalid IDs. The record files for general
+category and binary properties both had SHA-256
 `0c0bc66049df007dc3cea7d02787f917864e3d817ac5dc29255942291ef5899b`.
+
+### LibUnicode list formatting
+
+Build the [standalone node-build producer](#icu4x-and-ladybird-text-mapping)
+above. Set `NODE_BUILD` to the absolute path of that checkout. The
+static amd64 replay copies the C header and Rust archive, checks both
+digests on the staged files and links the archive after the donor Rust
+archives. It does not build or run Node. Altering either source input
+must stop the replay before compilation.
+
+The [adapter](../engine-page/list-format.patch) retains Ladybird's
+locale selection and uses the node-build list formatter and its existing
+CLDR data. The provider calls back synchronously with literal spans or
+element indices. Returning the original UTF-16 elements preserves lone
+surrogates. Empty elements contribute no field and do not interrupt a
+literal. Directly mapping every callback to a separate part disagreed
+with ICU on 26,100 of the initial 110,925 comparisons despite identical
+formatted text.
+
+Run the [comparison](list-format.cpp) in the pinned environment. It
+links the original C++ implementation and the adapter separately. Check
+each code unit and every part boundary for all three types and all
+three widths, including Spanish and Hebrew context, duplicate entries,
+mixed storage, NUL, empty items and unpaired surrogates. The control
+uses the unit pattern for every list and must differ. Neither writer
+can replace an existing file or follow a symlink. Each implementation
+matched 154,548 cases across 954 locale tags with record SHA-256
+`1217cbdf05a0d29b7e812755e7e267e13aa1842a0f28011e4967acb1c129c3d7`.
+
+```sh
+agent-admit --memory-max 1280M --wait 12m -- cpu-slot run --cpus 2 -- sh <<'PROOF'
+set -eu
+d=$(mktemp -d "$TMPDIR/lists.XXXXXXXX")
+donor=$LADYBIRD_ROOT
+build=$donor/Build/release
+ports=$donor/Build/release-deps/x64-linux-dynamic
+p=$PWD/oracle/harness/engine-page
+n=$NODE_BUILD
+producer=$n/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a
+printf '%s  %s\n' 64be4577e8a73cae0f4c8652b6432b11dd326da26344235205ffd691a48c21d0 "$n/rust/icu4x/node-icu4x.h" \
+    b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d "$producer" | sha256sum -c -
+compile() {
+    clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -I"$n/rust/icu4x" -isystem "$ports/include" -c "$1" -o "$2"
+}
+patch --quiet --batch --forward -F0 -o "$d/ListFormat.cpp" "$donor/Libraries/LibUnicode/ListFormat.cpp" < "$p/list-format.patch"
+compile "$d/ListFormat.cpp" "$d/replacement.o"
+check=$PWD/oracle/harness/engine-closure/list-format.cpp
+compile "$check" "$d/test.o"
+compile "$donor/Libraries/LibUnicode/ListFormat.cpp" "$d/original.o"
+ulimit -c 0
+for name in original replacement;do
+    set -- "$d/$name.o"
+    if test "$name" = replacement; then set -- "$@" "$producer"; fi
+    clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" -Wl,--gc-sections -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+    "$d/$name" "$n/rust/icu4x/src/list-locales.txt" "$d/$name.bin"
+    sha256sum "$d/$name.bin"
+done
+cmp "$d/original.bin" "$d/replacement.bin"
+"$d/replacement" "$n/rust/icu4x/src/list-locales.txt" "$d/negative.bin" --negative
+status=0
+cmp -s "$d/negative.bin" "$d/original.bin" || status=$?
+test "$status" = 1
+ln -s "$d/missing" "$d/link"
+status=0
+"$d/replacement" "$n/rust/icu4x/src/list-locales.txt" "$d/link" || status=$?
+test "$status" = 2 && test ! -e "$d/missing" || exit 1
+llvm-nm -uC "$d/replacement.o" > "$d/undefined"
+for func in new format drop; do
+    rg -q "node_icu4x_list_${func}$" "$d/undefined"
+done
+if rg 'icu_[0-9]+::ListFormatter' "$d/undefined"; then exit 1; fi
+PROOF
+```
 
 ## Source reduction
 

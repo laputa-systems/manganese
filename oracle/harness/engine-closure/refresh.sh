@@ -6,7 +6,7 @@ case "$#:${1-}" in
     1:--help|1:-h)
         echo 'Usage: sh oracle/harness/engine-closure/refresh.sh'
         echo 'Run under agent-admit and cpu-slot from a fresh clean Manganese checkout.'
-        echo 'Set LADYBIRD_ROOT, VANADIUM, CRABC_STATIC, SHADOWDRIVER_SOURCE and XSH_SOURCE.'
+        echo 'Set LADYBIRD_ROOT, VANADIUM, CRABC_STATIC, SHADOWDRIVER_SOURCE, XSH_SOURCE and NODE_BUILD.'
         echo 'Ctrl-C stops the offline build (130). Retry in a fresh checkout.'
         exit 0 ;;
     *) echo 'expected no arguments, see --help' >&2; exit 2 ;;

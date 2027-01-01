@@ -14,17 +14,19 @@ See ../engine-js/LICENSE.ladybird.
      // SAFETY: The context is the output buffer the caller passed, which outlives the call.
 --- a/Libraries/LibUnicode/CharacterTypes.cpp
 +++ b/Libraries/LibUnicode/CharacterTypes.cpp
-@@ -21,6 +21,9 @@
+@@ -21,6 +21,11 @@
  #include <unicode/uscript.h>
  #include <unicode/uset.h>
 
++extern "C" u32 manganese_unicode_script(u32);
++extern "C" bool manganese_unicode_has_script(u32, u32);
 +extern "C" u8 manganese_unicode_general_category(u32);
 +extern "C" bool manganese_unicode_binary_property(u32, u8);
 +
  namespace Unicode {
 
  template<typename PropertyType>
-@@ -141,7 +144,7 @@
+@@ -141,7 +146,7 @@
      auto icu_code_point = static_cast<UChar32>(code_point);
      auto category_mask = get_icu_mask(general_category);
 
@@ -33,7 +35,7 @@ See ../engine-js/LICENSE.ladybird.
          return true;
 
      if (case_sensitivity == CaseSensitivity::CaseSensitive)
-@@ -240,10 +243,28 @@
+@@ -240,10 +245,28 @@
      if (property == PROPERTY_ASCII)
          return is_ascii(code_point);
      if (property == PROPERTY_ASSIGNED)
@@ -64,7 +66,7 @@ See ../engine-js/LICENSE.ladybird.
          return true;
 
      if (case_sensitivity == CaseSensitivity::CaseSensitive)
-@@ -298,12 +319,12 @@
+@@ -298,12 +321,12 @@
 
  bool code_point_has_identifier_start_property(u32 code_point)
  {
@@ -79,7 +81,32 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  bool code_point_has_white_space_property(u32 code_point)
-@@ -586,7 +607,7 @@
+@@ -450,22 +473,12 @@
+
+ bool code_point_has_script(u32 code_point, Script script)
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-
+-    auto icu_code_point = static_cast<UChar32>(code_point);
+-    auto icu_script = static_cast<UScriptCode>(script.value());
+-
+-    if (auto result = uscript_getScript(icu_code_point, &status); icu_success(status))
+-        return result == icu_script;
+-    return false;
++    return code_point <= 0x10ffff && manganese_unicode_script(code_point) == script.value();
+ }
+
+ bool code_point_has_script_extension(u32 code_point, Script script)
+ {
+-    auto icu_code_point = static_cast<UChar32>(code_point);
+-    auto icu_script = static_cast<UScriptCode>(script.value());
+-
+-    return static_cast<bool>(uscript_hasScript(icu_code_point, icu_script));
++    return manganese_unicode_has_script(code_point, script.value());
+ }
+
+ static constexpr BidiClass char_direction_to_bidi_class(UCharDirection direction)
+@@ -586,7 +599,7 @@
          // Resolved | Original | General_Category
          // [...]
          // CM       | SA       | Only Mn or Mc
@@ -88,7 +115,25 @@ See ../engine-js/LICENSE.ladybird.
              return LineBreakClass::CombiningMark;
          return LineBreakClass::ComplexContext;
      case U_LB_COMBINING_MARK:
-@@ -1085,7 +1106,7 @@
+@@ -659,14 +672,12 @@
+ {
+     static constexpr Array cjk_scripts { USCRIPT_HAN, USCRIPT_HIRAGANA, USCRIPT_KATAKANA, USCRIPT_BOPOMOFO, USCRIPT_HANGUL };
+
+-    auto icu_code_point = static_cast<UChar32>(code_point);
+-    UErrorCode status = U_ZERO_ERROR;
+-    auto script = uscript_getScript(icu_code_point, &status);
+-    if (icu_failure(status))
++    if (code_point > 0x10ffff)
+         return CJKScriptClass::Other;
++    auto script = manganese_unicode_script(code_point);
+     auto is_neutral = script == USCRIPT_COMMON || script == USCRIPT_INHERITED;
+     for (auto cjk_script : cjk_scripts) {
+-        if (script == cjk_script || (is_neutral && uscript_hasScript(icu_code_point, cjk_script)))
++        if (script == static_cast<u32>(cjk_script) || (is_neutral && manganese_unicode_has_script(code_point, cjk_script)))
+             return CJKScriptClass::CJK;
+     }
+     return is_neutral ? CJKScriptClass::Neutral : CJKScriptClass::Other;
+@@ -1085,7 +1096,7 @@
  // LibWeb's layout code mirrors the values of ICU's UCharCategory.
  extern "C" u8 unicode_layout_general_category(u32 code_point)
  {
@@ -97,7 +142,7 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  extern "C" size_t unicode_layout_find_forced_line_break(u16 const* text, size_t length, bool preserve_line_feeds)
-@@ -1127,14 +1148,14 @@
+@@ -1127,14 +1138,14 @@
      };
 
      auto icu_code_point = static_cast<UChar32>(code_point);
@@ -114,3 +159,13 @@ See ../engine-js/LICENSE.ladybird.
          return Mark;
 
      // "ideographs: Includes all typographic character units whose base character is listed below:
+@@ -1150,8 +1161,7 @@
+     // AD-HOC: Other engines go by the Script property rather than the extended one, which would make ideographic
+     //         punctuation such as U+3002 IDEOGRAPHIC FULL STOP ideographs too. The spec's classes are under review:
+     //         https://github.com/w3c/csswg-drafts/issues/9503
+-    UErrorCode status = U_ZERO_ERROR;
+-    if (uscript_getScript(icu_code_point, &status) == USCRIPT_HAN && !Unicode::icu_failure(status))
++    if (code_point <= 0x10ffff && manganese_unicode_script(code_point) == USCRIPT_HAN)
+         return Ideograph;
+
+     auto east_asian_width = u_getIntPropertyValue(icu_code_point, UCHAR_EAST_ASIAN_WIDTH);

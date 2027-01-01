@@ -635,13 +635,16 @@ Start with the clean [system allocator build](#separate-charge-limit-experiment)
 at [the pin](../wpt/ladybird.rev), including the local Cargo and vcpkg
 inputs. Set `LADYBIRD_ROOT` to that checkout, `VANADIUM` to Vanadium
 at the [recorded revision](vanadium.rev), and `SHADOWDRIVER_SOURCE` to the
-Shadowdriver checkout used above. Use absolute paths. Install the
-[pinned WPT inputs](#paired-web-sample) before running the sample.
+Shadowdriver checkout used above. Set `NODE_BUILD` to the clean
+node-build checkout with the [pinned ICU4X archive](../engine-closure/README.md#icu4x-and-ladybird-text-mapping).
+Static amd64 replays verify the C header and archive before compilation.
+Use absolute paths. Install the [pinned WPT inputs](#paired-web-sample)
+before running the sample.
 
 ```sh
 export TMPDIR="$PWD/.work/tmp"
 export PROBE="$VANADIUM/tools/libweb-probe"
-export LADYBIRD_ROOT SHADOWDRIVER_SOURCE
+export LADYBIRD_ROOT SHADOWDRIVER_SOURCE NODE_BUILD
 p=oracle/harness/engine-page
 agent-admit --memory-max 8G --wait 30m -- cpu-slot run --cpus 5 -- sh "$p/replay.sh" --static
 page="$TMPDIR/engine-static/page"
