@@ -1,0 +1,216 @@
+Copyright (c) 2024, Tim Flynn <trflynn89@serenityos.org>
+SPDX-License-Identifier: BSD-2-Clause
+See ../engine-js/LICENSE.ladybird.
+
+diff --git a/Libraries/LibUnicode/Segmenter.cpp b/Libraries/LibUnicode/Segmenter.cpp
+index a46189a9..8c0dbf85 100644
+--- a/Libraries/LibUnicode/Segmenter.cpp
++++ b/Libraries/LibUnicode/Segmenter.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+
++#include <AK/BinarySearch.h>
+ #include <AK/CharacterTypes.h>
+ #include <AK/GenericShorthands.h>
+ #include <AK/OwnPtr.h>
+@@ -14,6 +15,8 @@
+ #include <LibUnicode/Locale.h>
+ #include <LibUnicode/Segmenter.h>
+
++#include "node-icu4x.h"
++
+ #include <unicode/brkiter.h>
+ #include <unicode/utext.h>
+ #include <unicode/utf8.h>
+@@ -497,6 +500,175 @@ private:
+     size_t m_current { 0 };
+ };
+
++// The provider accepts UTF-16 and returns UTF-16 offsets. For String input,
++// retain the original bytes and translate its output to native byte offsets.
++class GraphemeSegmenter final : public Segmenter {
++public:
++    GraphemeSegmenter()
++        : Segmenter(SegmenterGranularity::Grapheme)
++    {
++    }
++
++    virtual NonnullOwnPtr<Segmenter> clone() const override
++    {
++        auto copy = make<GraphemeSegmenter>();
++        copy->m_bytes = m_bytes;
++        copy->m_units = m_units;
++        copy->m_boundaries = m_boundaries;
++        copy->m_current = m_current;
++        copy->m_is_utf8 = m_is_utf8;
++        return copy;
++    }
++
++    virtual size_t memory_size() const override
++    {
++        return m_bytes.byte_count() + m_units.capacity() * sizeof(u16) + m_boundaries.capacity() * sizeof(u32);
++    }
++
++    virtual void set_segmented_text(String text) override
++    {
++        m_bytes = move(text);
++        m_is_utf8 = true;
++        m_units.clear();
++        auto bytes = m_bytes.bytes();
++        auto length = icu_length(bytes.size());
++        i32 index = 0;
++        while (index < length) {
++            UChar32 code_point;
++            U8_NEXT_OR_FFFD(bytes.data(), index, length, code_point);
++            if (code_point <= 0xffff) {
++                m_units.append(static_cast<u16>(code_point));
++            } else {
++                m_units.append(static_cast<u16>(U16_LEAD(code_point)));
++                m_units.append(static_cast<u16>(U16_TRAIL(code_point)));
++            }
++        }
++        segment();
++        // Convert only boundary offsets, in one additional linear pass.
++        index = 0;
++        size_t units = 0;
++        size_t boundary_index = 1;
++        while (index < length) {
++            UChar32 code_point;
++            U8_NEXT_OR_FFFD(bytes.data(), index, length, code_point);
++            units += code_point > 0xffff ? 2 : 1;
++            while (boundary_index < m_boundaries.size() && m_boundaries[boundary_index] == units)
++                m_boundaries[boundary_index++] = index;
++        }
++        VERIFY(boundary_index == m_boundaries.size());
++        m_units.clear();
++    }
++
++    virtual void set_segmented_text(Utf16View const& text) override
++    {
++        if (text.has_ascii_storage()) {
++            set_segmented_text(MUST(text.to_utf8()));
++            return;
++        }
++        m_is_utf8 = false;
++        m_bytes = {};
++        m_units.clear();
++        auto length = text.length_in_code_units();
++        (void)icu_length(length);
++        m_units.ensure_capacity(length);
++        for (size_t i = 0; i < length; ++i)
++            m_units.unchecked_append(text.code_unit_at(i));
++        segment();
++    }
++
++    virtual size_t current_boundary() override { return m_current; }
++
++    virtual Optional<size_t> previous_boundary(size_t index, Inclusive inclusive) override
++    {
++        index = align_boundary(index);
++        auto position = lower_bound_index(m_boundaries, static_cast<u32>(index));
++        if (inclusive == Inclusive::Yes && position < m_boundaries.size() && m_boundaries[position] == index)
++            return m_current = index;
++        if (position == 0) {
++            m_current = 0;
++            return {};
++        }
++        return m_current = m_boundaries[position - 1];
++    }
++
++    virtual Optional<size_t> next_boundary(size_t index, Inclusive inclusive) override
++    {
++        index = align_boundary(index);
++        auto position = lower_bound_index(m_boundaries, static_cast<u32>(index));
++        if (inclusive == Inclusive::No && position < m_boundaries.size() && m_boundaries[position] == index)
++            ++position;
++        if (position == m_boundaries.size()) {
++            m_current = m_boundaries.last();
++            return {};
++        }
++        return m_current = m_boundaries[position];
++    }
++
++    virtual void for_each_boundary(String text, SegmentationCallback callback) override
++    {
++        if (text.is_empty())
++            return;
++        set_segmented_text(move(text));
++        iterate(callback);
++    }
++
++    virtual void for_each_boundary(Utf16View const& text, SegmentationCallback callback) override
++    {
++        if (text.is_empty())
++            return;
++        set_segmented_text(text);
++        iterate(callback);
++    }
++
++    virtual bool is_current_boundary_word_like() const override { return false; }
++
++private:
++    void segment()
++    {
++        m_boundaries.clear();
++        m_boundaries.resize(m_units.size() + 1);
++        auto count = node_icu4x_segment_boundaries(NODE_ICU4X_GRAPHEME, m_units.data(), m_units.size(), m_boundaries.data(), m_boundaries.size());
++        VERIFY(count > 0);
++        m_boundaries.shrink(static_cast<size_t>(count));
++        m_boundaries.shrink_to_fit();
++        m_current = 0;
++    }
++
++    size_t align_boundary(size_t index) const
++    {
++        if (m_is_utf8) {
++            if (index >= m_bytes.byte_count())
++                return m_bytes.byte_count();
++            auto aligned = icu_length(index);
++            U8_SET_CP_START(m_bytes.bytes().data(), 0, aligned);
++            return aligned;
++        }
++        if (index >= m_units.size())
++            return m_units.size();
++        if (index > 0 && U16_IS_TRAIL(m_units[index]) && U16_IS_LEAD(m_units[index - 1]))
++            return index - 1;
++        return index;
++    }
++
++    void iterate(SegmentationCallback& callback)
++    {
++        m_current = 0;
++        while (true) {
++            if (callback(m_current) == IterationDecision::Break)
++                return;
++            // The callback may seek or replace the segmented text.
++            if (!next_boundary(m_current, Inclusive::No).has_value())
++                return;
++        }
++    }
++
++    String m_bytes;
++    Vector<u16> m_units;
++    Vector<u32> m_boundaries;
++    size_t m_current { 0 };
++    bool m_is_utf8 { false };
++};
++
+ // What ICU allocates for a break iterator of each granularity that has segmented some text, and for a clone of one.
+ // TestICUMemory checks these against ICU's allocations.
+ static constexpr size_t icu_memory_size_of_break_iterator(SegmenterGranularity segmenter_granularity)
+@@ -700,10 +872,13 @@ NonnullOwnPtr<Segmenter> Segmenter::create(Utf16View locale, SegmenterGranularit
+
+     auto& locale_data = LocaleData::for_locale_or_default(locale);
+
++    if (segmenter_granularity == SegmenterGranularity::Grapheme)
++        return make<GraphemeSegmenter>();
++
+     auto segmenter = adopt_own_if_nonnull([&]() {
+         switch (segmenter_granularity) {
+         case SegmenterGranularity::Grapheme:
+-            return icu::BreakIterator::createCharacterInstance(locale_data.locale(), status);
++            VERIFY_NOT_REACHED();
+         case SegmenterGranularity::Line:
+             return icu::BreakIterator::createLineInstance(locale_data.locale(), status);
+         case SegmenterGranularity::Sentence:
