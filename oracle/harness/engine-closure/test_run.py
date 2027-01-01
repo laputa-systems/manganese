@@ -116,6 +116,25 @@ class EmbeddedResources(unittest.TestCase):
                     resources.locate(binary, atlas.name, 'fixture', atlas)
 
 
+class LikelySubtags(unittest.TestCase):
+    def test_interrupted_comparison_discards_staged_files(self):
+        root = Path(__file__).resolve().parents[3]
+        probe = Path(__file__).with_name('likely-subtags.sh').resolve()
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM):
+            with self.subTest(signal=sig), TemporaryDirectory() as directory:
+                git = Path(directory) / 'git'
+                git.write_text(f'#!/bin/sh\nkill -s {sig.name[3:]} "$PPID"\n')
+                git.chmod(0o700)
+                env = {**os.environ, 'PATH': directory + os.pathsep + os.environ['PATH'],
+                       'LADYBIRD_ROOT': directory, 'NODE_BUILD': directory, 'TMPDIR': directory}
+                command = ['prlimit', '--core=0:0', '--', 'sh', probe]
+                result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, -sig, result.stderr)
+                self.assertIn('Interrupted.', result.stderr)
+                self.assertIn('proof_dir=', result.stdout)
+                self.assertEqual(list(Path(directory).iterdir()), [git])
+
+
 class Hydrogen(unittest.TestCase):
     def test_patch_states(self):
         self.assertEqual(set(check_hydrogen.PATCH_TARGETS), set(check_hydrogen.PatchState))

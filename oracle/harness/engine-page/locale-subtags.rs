@@ -1,0 +1,130 @@
+use icu_locale::{LanguageIdentifier, LocaleExpander};
+use icu_locale::subtags::{Language, Region, Script, language, region, script};
+use std::ffi::{CStr, c_char};
+
+include!("locale_aliases.rs");
+
+fn expand(expander: &LocaleExpander, mut id: LanguageIdentifier, minimize: bool) -> LanguageIdentifier {
+    let language = id.language;
+    let region = id.region;
+    id.language = language_alias(language);
+    id.region = region.map(region_alias);
+
+    // The ICU minimizer looks up the uncanonicalized input. Its likely
+    // subtag table includes the original CLDR keys and the cross product
+    // of their aliases. A mixed pair absent from both uses the language
+    // default. See ICU's LikelySubtagsBuilder.makeTable.
+    if minimize && id.script.is_none() && !language.is_unknown() {
+        if (language == id.language && region != id.region && has_language_alias(language))
+            || (language != id.language && region == id.region && region.is_some_and(has_region_alias))
+        {
+            id.region = None;
+        }
+    }
+    expander.maximize(&mut id);
+    if minimize {
+        if !language.is_unknown() {
+            id.language = language;
+        }
+        id.region = region.or(id.region);
+    }
+    id
+}
+
+fn transform(mut id: LanguageIdentifier, minimize: bool) -> Option<LanguageIdentifier> {
+    let expander = LocaleExpander::new_extended();
+    if id.script == Some(script!("Zzzz")) {
+        id.script = None;
+    }
+    if id.region == Some(region!("ZZ")) {
+        id.region = None;
+    }
+    let expanded = expand(&expander, id, minimize);
+    if expanded.script.is_none() || expanded.region.is_none() {
+        return None;
+    }
+    if minimize {
+        // Restart each comparison with the same language. An expansion
+        // can retain "und" (for example, und-Cpmn-CY).
+        for (script, region) in [(None, None), (None, expanded.region), (expanded.script, None)] {
+            let mut trial = expanded.clone();
+            trial.script = script;
+            trial.region = region;
+            if expand(&expander, trial.clone(), true) == expanded {
+                return Some(trial);
+            }
+        }
+    }
+    Some(expanded)
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct Subtags {
+    language: [u8; 9],
+    script: [u8; 5],
+    region: [u8; 4],
+}
+
+fn subtags(language: &[u8], script: &[u8], region: &[u8], minimize: bool) -> Option<Subtags> {
+    let script = if script.is_empty() { None } else { Some(Script::try_from_utf8(script).ok()?) };
+    let region = if region.is_empty() { None } else { Some(Region::try_from_utf8(region).ok()?) };
+    let mut fields = Subtags::default();
+
+    // ICU4X only represents two- and three-letter languages. Longer BCP 47
+    // primary languages have no likely data. ICU still applies a region
+    // alias on maximization of a fully specified language, script and region.
+    let (script, region) = if language.len() > 3 {
+        if minimize || language.len() > 8 || script? == script!("Zzzz") || region? == region!("ZZ") {
+            return None;
+        }
+        fields.language[..language.len()].copy_from_slice(language);
+        (script, region.map(region_alias))
+    } else {
+        let mut id = LanguageIdentifier::UNKNOWN;
+        if !language.is_empty() {
+            id.language = Language::try_from_utf8(language).ok()?;
+        }
+        id.script = script;
+        id.region = region;
+        let id = transform(id, minimize)?;
+        let name = id.language.as_str();
+        fields.language[..name.len()].copy_from_slice(name.as_bytes());
+        (id.script, id.region)
+    };
+    if let Some(script) = script {
+        let name = script.as_str();
+        fields.script[..name.len()].copy_from_slice(name.as_bytes());
+    }
+    if let Some(region) = region {
+        let name = region.as_str();
+        fields.region[..name.len()].copy_from_slice(name.as_bytes());
+    }
+    Some(fields)
+}
+
+/// # Safety
+/// Locale.cpp must pass non-null pointers to initialized NUL-terminated
+/// fields, readable and unchanged for this call. The result must be aligned,
+/// initialized, exclusively writable and disjoint from those strings.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn manganese_likely_subtags(
+    language: *const c_char,
+    script: *const c_char,
+    region: *const c_char,
+    minimize: bool,
+    result: &mut Subtags,
+) -> bool {
+    // SAFETY: All three fields are borrowed directly from the live locale.
+    let fields = unsafe {
+        subtags(
+            CStr::from_ptr(language).to_bytes(),
+            CStr::from_ptr(script).to_bytes(),
+            CStr::from_ptr(region).to_bytes(),
+            minimize,
+        )
+    };
+    let Some(fields) = fields else { return false };
+    *result = fields;
+    true
+}

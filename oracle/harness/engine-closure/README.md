@@ -1044,6 +1044,53 @@ Ladybird's `LibJS/Rust/src/unicode.rs` assigns 0–3 to NFD, NFC, NFKD,
 NFKC. The producer expects 1, 0, 3, 2 respectively. Passing Ladybird's
 ordinals directly in a control copy failed both normalization tests.
 
+### LibUnicode likely subtags
+
+The [overlay](../engine-page/locale-subtags.patch) keeps Ladybird's
+locale parser, builder, extensions, variants and UTF-16 conversion.
+The two operations in [the Rust adapter](../engine-page/locale-subtags.rs)
+use ICU4X `LocaleExpander::new_extended`. The caller supplies three
+borrowed fields and receives bounded, NUL-terminated output. No string
+allocation crosses this interface. The donor lock adds `icu_locale`
+and `icu_locale_data` 2.2.0 with the checksums in Manganese's lock.
+Other calls in `Locale.cpp` and `ICU.cpp` still require ICU4C.
+
+Pass the original language, script and region separately. Converting
+to a language tag first changes some obsolete regions. The direct
+node-build call also missed equal-length changes such as
+`und-Arab-KH` → `cja-Arab-KH`. For minimization follow the
+[ICU 78.3 alias table](https://github.com/unicode-org/icu/blob/release-78.3/tools/cldr/cldr-to-icu/src/main/java/org/unicode/icu/tool/cldrtoicu/localedistance/LikelySubtagsBuilder.java).
+A canonical language with an obsolete region can have different
+script defaults from a language alias paired with that same region.
+For example, `aze-Latn-SU` minimizes to `az-SU` and `azj-Latn-SU`
+retains its script. The [generator](../engine-page/locale-aliases.sh)
+uses the checked CLDR archive from node-build. Missing or changed
+input fails before producing the alias module.
+
+Set `NODE_BUILD` and `LADYBIRD_ROOT` to the producer and compiled donor
+checkouts. Run this once with `1f8ec02e` and again with `495196aa`,
+each with its own libraries. A successful run leaves its output in
+the printed proof directory. Ctrl-C stops the run, discards the
+partial comparison and returns SIGINT (130 in the shell).
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 2 -- \
+    unshare -Urn sh oracle/harness/engine-closure/likely-subtags.sh
+```
+
+The [comparison](likely-subtags.cpp) links the original and replacement
+objects separately. Its [corpus](likely-subtags.jaq) includes all CLDR
+likely-subtag keys and values, all three-letter languages, aliases,
+script and region combinations, 906 installed locales with extensions,
+reserved languages, embedded NUL and lone surrogates. On each revision
+784,079 inputs produced identical maximizations and minimizations.
+Both output files hash to
+`34484555a6af564621f9b8465441e1c07335dffe1677db1370ea3f069e82d8d6`.
+Swapping the operation for `en` and `en-Latn-US` must change exactly
+the two corresponding rows. Only the control object may import
+`Locale::addLikelySubtags` or `Locale::minimizeSubtags`.
+
 ### LibUnicode fullwidth mapping
 
 The [fullwidth overlay](../engine-page/fullwidth.patch) retains

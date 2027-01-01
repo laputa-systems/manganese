@@ -1,0 +1,27 @@
+def simple:
+    to_entries[] | select(.value._reason != "overlong" and (.key | test("^[a-z]{2,3}$"))
+        and (.value._replacement | test("^[a-z]{2,3}$")));
+def territories:
+    to_entries[] | select(.value._reason != "overlong" and (.key | test("^([A-Z]{2}|[0-9]{3})$")))
+    | .value._replacement |= split(" ")[0];
+.supplemental.metadata.alias |
+"// SPDX-License-Identifier: Unicode-3.0",
+"// Generated from CLDR supplemental aliases, Copyright © Unicode, Inc.",
+"fn language_alias(lang: Language) -> Language {",
+"    match lang.as_str() {",
+(.languageAlias | simple | "        \"\(.key)\" => language!(\"\(.value._replacement)\"),"),
+"        _ => lang,",
+"    }",
+"}",
+"fn region_alias(region: Region) -> Region {",
+"    match region.as_str() {",
+(.territoryAlias | territories | "        \"\(.key)\" => region!(\"\(.value._replacement)\"),"),
+"        _ => region,",
+"    }",
+"}",
+"fn has_language_alias(lang: Language) -> bool {",
+"    matches!(lang.as_str(), \([.languageAlias | simple | .value._replacement] | unique | map(@json) | join(" | ")))",
+"}",
+"fn has_region_alias(region: Region) -> bool {",
+"    matches!(region.as_str(), \([.territoryAlias | territories | .value._replacement] | unique | map(@json) | join(" | ")))",
+"}"

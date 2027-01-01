@@ -1,0 +1,27 @@
+def language2:
+    range(97;123) as $a | range(97;123) as $b | [$a,$b] | implode;
+def language3:
+    language2 as $pair | range(97;123) | $pair + ([.] | implode);
+def aligned($languages; $scripts; $regions):
+    $languages[] as $l | $scripts[] as $s | $regions[] as $r |
+    [$l, $s, $r] | map(select(. != "")) | join("-");
+
+.[0].supplemental.likelySubtags as $likely |
+.[1].supplemental.metadata.alias as $aliases |
+.[2].scriptMetadata as $scripts |
+($aliases.territoryAlias | to_entries |
+    map(select(.value._reason != "overlong") | .key, (.value._replacement | split(" ")[0])) | unique) as $regions |
+($aliases.languageAlias | to_entries |
+    map(.key, .value._replacement) | map(select(test("^[a-z]{2,3}$"))) | unique) as $languages |
+($likely | to_entries[] | .key, .value),
+(language3 as $l | ("","-ZZ","-Zzzz","-Latn-US","-Latn-BU","-Hant","-CN","-419","-001","-DD","-Arab-SU","-Qaaa-YY","-u-kn-x-bar") as $s | $l+$s),
+(language2 as $l | $l, ($l+"-ZZ")),
+aligned(["und","en","fr","es","zh","ku","sr","az","qaa","zz"]; ["","Latn","Arab","Hant","Zzzz"];
+    [language2 | ascii_upcase] + [range(0;1000) | ("00"+tostring)[-3:]]),
+aligned($languages+["en","und","qaa","abcde","ru","zh","ja","he","ar","uk","sr","es","tl","zxx"];
+    ["","Latn","Zzzz","Cpmn","Arab","Hant","Cyrl"]; $regions+["","US","CN","001","419","ZZ"]),
+aligned(["und","zh","en","qaa"]; ($scripts|keys); $regions+["","US","CN","001","419","ZZ"]),
+(aligned(["und","tl","en","de","ar","iw","i-klingon","zh","ku","qaa","xau","zz","abcd","abcde","abcdef","abcdefg","abcdefgh","abcdefghi"];
+    ["","Latn","Zzzz","Qaaa","Arab","Hant"]; ["","MM","BU","001","SU","CN","NT","ZZ","YU","IL"]) as $tag |
+    ("","-x-foo","-u-ca-iso8601","-fonipa","-posix","-US-u-nu-thai-x-hi","-a-foobar","-u-rg-uszzzz","-u-ca-gregory-t-ja-x-foo","-1994-biske-rozaj","-u-va-posix") as $suffix |
+    $tag+$suffix)

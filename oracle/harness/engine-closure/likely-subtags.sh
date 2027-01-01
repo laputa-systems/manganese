@@ -1,0 +1,112 @@
+#!/bin/sh
+set -eu
+: "${TMPDIR:?}" "${LADYBIRD_ROOT:?}" "${NODE_BUILD:?}"
+test "$(hostname)" = threadripper
+export LC_ALL=C
+root=$PWD/oracle/harness
+p=$root/engine-page
+u=Libraries/LibUnicode
+donor=$LADYBIRD_ROOT
+build=$donor/Build/release
+ports=$donor/Build/release-deps/x64-linux-dynamic
+export LD_LIBRARY_PATH="$build/lib:$ports/lib"
+d=$(mktemp -d "$TMPDIR/subtags.XXXXXXXX")
+interrupt() {
+    trap - EXIT
+    trap : HUP INT QUIT TERM
+    echo 'Interrupted. Removing the partial subtag comparison.' >&2
+    rm -rf "$d" || echo "Could not remove $d" >&2
+    # ash ignores QUIT after "trap -". Exec resets caught signals to their defaults.
+    exec kill -s "$1" "$$"
+}
+trap 'status=$?; rm -rf "$d" || echo "Could not remove $d" >&2; exit "$status"' EXIT
+trap 'interrupt HUP' HUP
+trap 'interrupt INT' INT
+trap 'interrupt QUIT' QUIT
+trap 'interrupt TERM' TERM
+echo "proof_dir=$d"
+git -C "$donor" rev-parse HEAD
+git -C "$donor" diff --exit-code HEAD -- "$u/Locale.cpp" "$u/ICU.cpp" Cargo.lock
+sha256sum "$donor/$u/Locale.cpp" "$donor/$u/ICU.cpp" "$donor/Cargo.lock" \
+    "$build/lib/liblagom-unicode.so" "$ports/lib/libicuuc.so.78.3" "$ports/lib/libicudata.so.78.3"
+
+zip=cldr-25ab2651a1a874dd62a727d3c213d7c6bf0fc269b09d2937f0499b82d99fa58e
+cp "$NODE_BUILD/build/cache/icu4x/$zip.zip" "$d/data.zip"
+printf '%s  %s\n' "${zip#cldr-}" "$d/data.zip" | sha256sum -c -
+unzip -q "$d/data.zip" cldr-core/supplemental/likelySubtags.json \
+    cldr-core/supplemental/aliases.json cldr-core/scriptMetadata.json -d "$d"
+cat "$d/cldr-core/supplemental/likelySubtags.json" "$d/cldr-core/supplemental/aliases.json" \
+    "$d/cldr-core/scriptMetadata.json" >"$d/metadata"
+jaq -ers -f "$root/engine-closure/likely-subtags.jaq" "$d/metadata" >"$d/tags"
+sort -u "$d/tags" > "$d/corpus"
+printf '%s  %s\n' 203edb7391dea8bd87c75973771c5b90741eb5376f85d3d4c923a95d171a4465 "$d/corpus" | sha256sum -c -
+mkdir -p "$d/$u"
+cp "$donor/$u/Locale.cpp" "$d/$u/"
+cp "$donor/Cargo.lock" "$d/Cargo.lock"
+for patch in normalization casing locale-subtags; do
+    GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
+        --include=Cargo.lock --include="$u/Locale.cpp" "$p/$patch.patch"
+done
+cp "$d/Cargo.lock" "$d/donor.lock"
+sh "$p/locale-aliases.sh" "$NODE_BUILD" >"$d/locale_aliases.rs"
+printf '%s  %s\n' 32d58604cf9badddaa5886919e962642451acad3875cffebebf0fa8232d2ca21 "$d/locale_aliases.rs" | sha256sum -c -
+cp "$p/locale-subtags.rs" "$d/lib.rs"
+cat >"$d/Cargo.toml" <<'TOML'
+[workspace]
+[package]
+name = "subtags-test"
+version = "0.1.0"
+edition = "2024"
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib"]
+[dependencies]
+icu_locale = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
+TOML
+
+export RUSTC_WRAPPER='' CARGO_TARGET_DIR="$d/target"
+cargo +1.98.0 metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >"$d/metadata.json"
+for name in Cargo donor; do
+    jaq --from toml -r '.package[] | select(.source) | [.name, .version, .source, .checksum] | @tsv' \
+        "$d/$name.lock" >"$d/$name.packages"
+    sort -u "$d/$name.packages" >"$d/$name.sorted"
+done
+test -s "$d/Cargo.sorted"
+comm -23 "$d/Cargo.sorted" "$d/donor.sorted" >"$d/unpinned"
+test ! -s "$d/unpinned"
+cargo +1.98.0 build --offline --locked -j2 --release --manifest-path "$d/Cargo.toml"
+
+compile() {
+    clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
+        -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -isystem "$ports/include" -c "$1" -o "$2"
+}
+compile "$root/engine-closure/likely-subtags.cpp" "$d/test.o"
+compile "$donor/$u/Locale.cpp" "$d/control.o"
+compile "$d/$u/Locale.cpp" "$d/replacement.o"
+for file in control replacement; do
+    llvm-nm -uC "$d/$file.o" >"$d/$file.undefined"
+done
+rg 'Locale::addLikelySubtags' "$d/control.undefined"
+rg 'Locale::minimizeSubtags' "$d/control.undefined"
+rg ' U manganese_likely_subtags$' "$d/replacement.undefined"
+if rg 'LikelySubtags|minimizeSubtags' "$d/replacement.undefined"; then exit 1; fi
+link() {
+    name=$1
+    shift
+    clang++ "$d/test.o" "$d/$name.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
+        -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
+    "$d/$name" "$d/corpus" "$d/$name.tsv"
+    sha256sum "$d/$name.tsv"
+}
+link control
+link replacement "$d/target/release/libsubtags_test.a"
+printf '%s  %s\n' 34484555a6af564621f9b8465441e1c07335dffe1677db1370ea3f069e82d8d6 "$d/control.tsv" | sha256sum -c -
+cmp "$d/control.tsv" "$d/replacement.tsv"
+"$d/replacement" "$d/corpus" "$d/negative.tsv" --negative
+status=0
+diff -U0 "$d/control.tsv" "$d/negative.tsv" >"$d/changed" || status=$?
+test "$status" = 1
+test "$(rg -c '^[+-][^+-]' "$d/changed")" = 4
+rg '^[-]en\s' "$d/changed"
+rg '^[-]en-Latn-US\s' "$d/changed"
+trap - EXIT HUP INT QUIT TERM

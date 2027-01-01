@@ -1,0 +1,157 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1649,4 +1649,19 @@
+
+ [[package]]
++name = "icu_locale"
++version = "2.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d5a396343c7208121dc86e35623d3dfe19814a7613cfd14964994cdc9c9a2e26"
++dependencies = [
++ "icu_collections",
++ "icu_locale_core",
++ "icu_locale_data",
++ "icu_provider",
++ "potential_utf",
++ "tinystr",
++ "zerovec",
++]
++
++[[package]]
+ name = "icu_locale_core"
+ version = "2.4.0"
+@@ -1663,4 +1678,10 @@
+
+ [[package]]
++name = "icu_locale_data"
++version = "2.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d5fdcc9ac77c6d74ff5cf6e65ef3181d6af32003b16fce3a77fb451d2f695993"
++
++[[package]]
+ name = "icu_locale_fallback"
+ version = "2.4.0"
+@@ -2396,4 +2417,5 @@
+  "icu_casemap",
+  "icu_collections",
++ "icu_locale",
+  "icu_locale_core",
+  "icu_normalizer",
+--- a/Libraries/LibJS/Rust/Cargo.toml
++++ b/Libraries/LibJS/Rust/Cargo.toml
+@@ -20,4 +20,5 @@
+ icu_casemap = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
+ icu_collections = { version = "=2.2.0", default-features = false, features = ["alloc"] }
++icu_locale = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
+ icu_locale_core = "=2.4.0"
+ icu_properties = "=2.2.0"
+--- a/Libraries/LibJS/Rust/src/unicode.rs
++++ b/Libraries/LibJS/Rust/src/unicode.rs
+@@ -61,4 +61,5 @@
+ mod unicode_properties;
+ mod utf8_casing;
++mod locale_subtags;
+
+ unsafe extern "C" fn allocate_text(context: *mut c_void, length: usize) -> *mut u16 {
+--- a/Libraries/LibUnicode/Locale.cpp
++++ b/Libraries/LibUnicode/Locale.cpp
+@@ -673,73 +673,49 @@
+     s_default_locale.store(nullptr);
+ }
+
+-static void apply_extensions_to_locale(icu::Locale& locale, icu::Locale const& locale_with_extensions)
+-{
+-    UErrorCode status = U_ZERO_ERROR;
+-
+-    icu::LocaleBuilder builder;
+-    builder.setLocale(locale_with_extensions);
+-    builder.setLanguage(locale.getLanguage());
+-    builder.setRegion(locale.getCountry());
+-    builder.setScript(locale.getScript());
+-    builder.setVariant(locale.getVariant());
++struct ManganeseSubtags {
++    char language[9];
++    char script[5];
++    char region[4];
++};
+
+-    locale = builder.build(status);
+-    verify_icu_success(status);
+-}
++extern "C" bool manganese_likely_subtags(char const*, char const*, char const*, bool, ManganeseSubtags*);
+
+-Optional<Utf16String> add_likely_subtags(Utf16View locale)
++static Optional<Utf16String> likely_subtags(Utf16View locale, bool minimize)
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-
+     auto locale_data = LocaleData::for_locale(locale);
+     if (!locale_data.has_value())
+         return {};
+
+-    // ICU doesn't seem to handle maximizing locales that have keywords. For example, "und-x-private" should become
+-    // "en-Latn-US-x-private" (in the same manner that "und" becomes "en-Latn-US"). So here, we maximize the locale
+-    // without keywords, then add them back if needed.
+-    auto maximized = icu::Locale::createFromName(locale_data->locale().getBaseName());
+-
+-    maximized.addLikelySubtags(status);
+-    if (icu_failure(status))
++    UErrorCode status = U_ZERO_ERROR;
++    auto const& original = locale_data->locale();
++    // ICU rejects two script-sized components when adding likely subtags.
++    if (!minimize && strlen(original.getLanguage()) == 4 && *original.getScript())
+         return {};
+
+-    if (strlen(locale_data->locale().getName()) != strlen(locale_data->locale().getBaseName()))
+-        apply_extensions_to_locale(maximized, locale_data->locale());
++    icu::LocaleBuilder builder;
++    builder.setLocale(original);
+
+-    auto result = maximized.toLanguageTag<StringBuilder>(status);
++    ManganeseSubtags fields {};
++    if (manganese_likely_subtags(original.getLanguage(), original.getScript(), original.getCountry(), minimize, &fields)) {
++        builder.setLanguage(fields.language);
++        builder.setScript(fields.script);
++        builder.setRegion(fields.region);
++    }
++    auto result = builder.build(status).toLanguageTag<StringBuilder>(status);
+     if (icu_failure(status))
+         return {};
+-
+     return Utf16String::from_ascii_without_validation(result.string_view().bytes());
+ }
+
+-Optional<Utf16String> remove_likely_subtags(Utf16View locale)
++Optional<Utf16String> add_likely_subtags(Utf16View locale)
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-
+-    auto locale_data = LocaleData::for_locale(locale);
+-    if (!locale_data.has_value())
+-        return {};
+-
+-    // ICU doesn't seem to handle minimizing locales that have keywords. For example, "und-x-private" should become
+-    // "en-x-private" (in the same manner that "und" becomes "en"). So here, we minimize the locale without keywords,
+-    // then add them back if needed.
+-    auto minimized = icu::Locale::createFromName(locale_data->locale().getBaseName());
+-
+-    minimized.minimizeSubtags(status);
+-    if (icu_failure(status))
+-        return {};
+-
+-    if (strlen(locale_data->locale().getName()) != strlen(locale_data->locale().getBaseName()))
+-        apply_extensions_to_locale(minimized, locale_data->locale());
+-
+-    auto result = minimized.toLanguageTag<StringBuilder>(status);
+-    if (icu_failure(status))
+-        return {};
++    return likely_subtags(locale, false);
++}
+
+-    return Utf16String::from_ascii_without_validation(result.string_view().bytes());
++Optional<Utf16String> remove_likely_subtags(Utf16View locale)
++{
++    return likely_subtags(locale, true);
+ }
+
+ Optional<bool> is_script_right_to_left(Utf16View script)

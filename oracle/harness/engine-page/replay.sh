@@ -345,7 +345,7 @@ if [ "$variant" = static ]; then
         Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/Normalize.cpp Libraries/LibUnicode/Utf16String.cpp \
         Libraries/LibUnicode/CharacterTypes.cpp Libraries/LibUnicode/String.cpp Libraries/LibUnicode/ListFormat.cpp \
         Libraries/LibUnicode/Segmenter.cpp Libraries/LibUnicode/FullwidthMapping.cpp \
-        Libraries/LibUnicode/RelativeTimeFormat.cpp; do
+        Libraries/LibUnicode/Locale.cpp Libraries/LibUnicode/RelativeTimeFormat.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
     done
@@ -384,6 +384,13 @@ if [ "$variant" = static ]; then
     cp "$patches/utf8-casing.rs" "$root/Libraries/LibJS/Rust/src/unicode/utf8_casing.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/utf8-casing.patch"
     sha256sum "$patches/utf8-casing.patch" "$patches/utf8-casing.rs"
+    sh "$patches/locale-aliases.sh" "$node_build" >"$root/Libraries/LibJS/Rust/src/unicode/locale_aliases.rs"
+    printf '%s  %s\n' 32d58604cf9badddaa5886919e962642451acad3875cffebebf0fa8232d2ca21 \
+        "$root/Libraries/LibJS/Rust/src/unicode/locale_aliases.rs" | sha256sum -c -
+    cp "$patches/locale-subtags.rs" "$root/Libraries/LibJS/Rust/src/unicode/locale_subtags.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/locale-subtags.patch"
+    sha256sum "$patches/locale-subtags.patch" "$patches/locale-subtags.rs"
+    sha256sum "$patches/locale-aliases.sh" "$patches/locale-aliases.jaq"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/graviola.patch"
     sha256sum "$patches/graviola.patch"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/derivation.patch"
