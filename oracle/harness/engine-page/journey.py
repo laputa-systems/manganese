@@ -79,6 +79,8 @@ class Case(StrEnum):
     CHILD_INPUT = 'child-input'
     CHILD_BUDGET = 'child-budget'
     CHILD_NETWORK = 'child-network'
+    CHILD_MISSING = 'child-missing'
+    SCRIPT_LINK = 'script-link'
     HANDLE_BUDGET = 'handle-budget'
     TAB_TARGETS = 'tab-targets'
     ISOLATED_WORLD = 'isolated-world'
@@ -330,8 +332,6 @@ def application(
                 body = f'<!doctype html><iframe src="{image_origin}/replacement"></iframe>'.encode()
             elif self.path == '/child-sandbox':
                 content, body = 'text/html', b'<!doctype html><iframe sandbox src="/replacement"></iframe>'
-            elif self.path == '/child-query':
-                content, body = 'text/html', b'<!doctype html><iframe src="/replacement?a"></iframe>'
             elif self.path == '/child-userinfo':
                 content = 'text/html'
                 port = self.server.server_address[1]
@@ -3127,6 +3127,46 @@ def child_tree(client: capture.Cdp) -> None:
             print('same URL, inline and blank siblings kept distinct frame and loader IDs through removal')
 
 
+def child_missing(client: capture.Cdp) -> None:
+    assets = {'/parent': ('text/html', b'<!doctype html><title>parent</title><iframe src="/absent?a"></iframe>')}
+    with application('', assets=assets) as (url, _, _, _):
+        base = url.removesuffix('/menu')
+        with capture.visit(client, base + '/parent') as page:
+            shown = text(client, page, """[document.title, frames[0].location.pathname + frames[0].location.search, frames[0].document.title,
+                /Error code: 404/.test(frames[0].document.body.textContent)].join('|')""")
+            if shown != 'parent|/absent?a|Error response|true':
+                raise ValueError(f'missing child replaced its parent or hid the error page: {shown!r}')
+            tree = client.send('Page.getFrameTree', session=page)['frameTree']
+            if [child['frame']['url'] for child in tree.get('childFrames', [])] != [base + '/absent?a']:
+                raise ValueError(f'missing child left the frame tree: {tree!r}')
+        print('a child showed its HTTP 404 document and the parent stayed usable')
+
+
+def script_link(client: capture.Cdp) -> None:
+    assets = {'/links': ('text/html', b"""<!doctype html><title>links</title>
+        <style>body{margin:0}a{display:block;width:200px;height:40px}</style>
+        <a href="javascript:void(document.title+='+ran')">run</a>
+        <a href="javascript:void(document.title+='+stopped')" onclick="event.preventDefault()">stop</a>""")}
+    with application('', assets=assets) as (url, requests, _, _):
+        base = url.removesuffix('/menu')
+        with capture.visit(client, base + '/links') as page:
+            before = text(client, page, 'String(history.length)')
+            click(client, page, 20, 60)
+            click(client, page, 20, 20)
+            shown = text(client, page, "[document.title, location.pathname, history.length].join('|')")
+            if shown != f'links+ran|/links|{before}':
+                raise ValueError(f'javascript: link changed the page or did not run: {shown!r}')
+            client.send('Page.captureScreenshot', session=page)
+        paths = []
+        while not requests.empty():
+            path, _ = requests.get_nowait()
+            if path != '/favicon.ico':
+                paths.append(path)
+        if paths != ['/links']:
+            raise ValueError(f'javascript: link reached the network: {paths!r}')
+        print('a clicked javascript: link ran once without a request or a history entry')
+
+
 def child_network(client: capture.Cdp) -> None:
     bodies = {
         '/tree': b'<!doctype html><body><iframe src="/first"></iframe><iframe src="/second"></iframe>',
@@ -3888,8 +3928,7 @@ def refused_children(client: capture.Cdp) -> None:
     ):
         root = menu.removesuffix('/menu')
         for path, fetches in [
-            ('/child-cross', []), ('/child-sandbox', []), ('/child-query', ['/replacement?a']),
-            ('/child-fragment', []), ('/child-userinfo', []),
+            ('/child-cross', []), ('/child-sandbox', []), ('/child-fragment', []), ('/child-userinfo', []),
             ('/child-restricted', ['/restricted']), ('/child-nested', ['/nested']),
         ]:
             try:
@@ -3924,7 +3963,7 @@ def refused_children(client: capture.Cdp) -> None:
             screenshot(client, page)
         expect_paths(requests, '/replacement')
         expect_paths(peer, '/restricted')
-        print('cross-port, sandboxed, missing, fragmented, userinfo, restricted and nested child loads refused', flush=True)
+        print('cross-port, sandboxed, fragmented, userinfo, restricted and nested child loads refused', flush=True)
 
 
 def child_load(client: capture.Cdp) -> None:
@@ -5481,6 +5520,8 @@ CONTROL_CASES = {
     Case.OBJECT_HANDLES: object_handles,
     Case.CHILD_TREE: child_tree,
     Case.CHILD_NETWORK: child_network,
+    Case.CHILD_MISSING: child_missing,
+    Case.SCRIPT_LINK: script_link,
     Case.POST: post,
     Case.HTTPS: secure_document,
     Case.SESSION_STORAGE: session_storage,

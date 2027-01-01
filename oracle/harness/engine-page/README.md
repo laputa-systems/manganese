@@ -4037,11 +4037,13 @@ Use the static page and the delegated limits described above. Run
 | `child-budget` | At the exact pixel and surface limits the frame matches a CSS box. Pixel, count, width and height overflows each refuse capture. Reducing the size or count restores it. |
 | `child-input` | A trusted click through the frame border focuses the child. It receives text and the parent regains the hit area after removal. |
 | `child-network` | Match three documents in the frame tree to their Network events. Check each response body by request ID. |
+| `child-missing` | Show the HTML body of a 404 in the child and keep the parent and its frame tree usable. |
+| `script-link` | Click a `javascript:` link. Its script runs once with no request and no history entry. |
 | `child-tree` | Read four direct children in order, including two loads of the same URL, a blank and an inline document. Remove each in turn and verify every surviving frame and loader ID. |
 | `child-form` | Submit a GET form to the second of two named frames and leave the first blank. Check direction, UTF-8, duplicate fields, replaced query, child URL and the server's request list. |
 | `child-load` | Two child documents load after eight parser scripts. Relative URLs, bodies, globals and script effects identify the right document. |
 | `child-inline` | An inline document inherits its creator's origin and base URL and keeps a distinct global. |
-| `child-refusal` | Check both the navigation failures and every server request for cross-port, sandboxed, missing, fragmented, credentialed, restricted and nested loads. |
+| `child-refusal` | Check both the navigation failures and every server request for cross-port, sandboxed, fragmented, credentialed, restricted and nested loads. |
 
 The browser assigns a separate frame ID to each initial child request.
 The loader ID matches the request ID. The page's DevTools session
