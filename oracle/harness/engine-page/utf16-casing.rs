@@ -1,6 +1,6 @@
 use core::ffi::c_void;
 
-use super::casing::{fold_units, map_units};
+use super::casing::{self, Mapping};
 
 /// Map the caller's UTF-16 units and borrow the result for the callback.
 /// `language` is the ASCII language from the already-resolved ICU locale.
@@ -26,13 +26,8 @@ pub(crate) unsafe extern "C" fn manganese_utf16_casing(
     // SAFETY: The caller guarantees the same for the language bytes.
     let language = if language_length == 0 { &[] } else { unsafe { core::slice::from_raw_parts(language, language_length) } };
     let locale: Vec<u16> = language.iter().map(|&unit| u16::from(unit)).collect();
-    let output = match mapping {
-        0 => map_units(input, false, Some(&locale), usize::MAX),
-        1 => map_units(input, true, Some(&locale), usize::MAX),
-        2 => fold_units(input, usize::MAX),
-        _ => return false,
-    };
-    let Some(output) = output else { return false };
+    let Some(mapping) = Mapping::from_ffi(mapping) else { return false };
+    let Some(output) = casing::map(input, mapping, Some(&locale), usize::MAX) else { return false };
     // SAFETY: The callback and context are valid, and output lives through the call.
     unsafe { consume(context, output.as_ptr(), output.len()) };
     true

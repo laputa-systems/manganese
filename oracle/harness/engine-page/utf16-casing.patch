@@ -14,23 +14,24 @@ See ../engine-js/LICENSE.ladybird.
      // SAFETY: The context is the output buffer the caller passed, which outlives the call.
 --- a/Libraries/LibUnicode/Utf16String.cpp
 +++ b/Libraries/LibUnicode/Utf16String.cpp
-@@ -5,43 +5,64 @@
+@@ -5,69 +5,88 @@
   */
 
  #include <AK/Utf16String.h>
++#include <AK/Utf16StringBuilder.h>
 +#include <AK/Vector.h>
  #include <LibUnicode/ICU.h>
++#include <LibUnicode/Segmenter.h>
 
- #include <unicode/stringoptions.h>
- #include <unicode/unistr.h>
-
+-#include <unicode/stringoptions.h>
+-#include <unicode/unistr.h>
 +extern "C" bool manganese_utf16_casing(u16 const*, size_t, u8, char const*, size_t, void*, void (*)(void*, u16 const*, size_t));
-+
+
  // This file contains definitions of AK::Utf16String methods which require UCD data.
 
  namespace AK {
 
-+enum class TextCase : u8 { Lower, Upper, Fold };
++enum class TextCase : u8 { Lower, Upper, Fold, Title, TitlePreserving };
 +
 +static Utf16String map_case(Utf16View input, TextCase mapping, char const* language)
 +{
@@ -95,7 +96,37 @@ See ../engine-js/LICENSE.ladybird.
  }
 
  Utf16String Utf16String::to_titlecase(Optional<Utf16View> const& locale, TrailingCodePointTransformation trailing_code_point_transformation) const
-@@ -64,10 +85,7 @@
+ {
+-    Optional<Unicode::LocaleData&> locale_data;
++    Optional<Unicode::LocaleData&> data;
+     if (locale.has_value())
+-        locale_data = Unicode::LocaleData::for_locale(*locale);
+-
+-    u32 options = 0;
+-    if (trailing_code_point_transformation == TrailingCodePointTransformation::PreserveExisting)
+-        options |= U_TITLECASE_NO_LOWERCASE;
+-
+-    auto icu_string = Unicode::icu_string(*this);
+-    locale_data.has_value()
+-        ? icu_string.toTitle(nullptr, locale_data->locale(), options)
+-        : icu_string.toTitle(nullptr, icu::Locale::getDefault(), options);
+-
+-    return Unicode::icu_string_to_utf16_string(icu_string);
++        data = Unicode::LocaleData::for_locale(*locale);
++    auto* language = resolved_language(data);
++    auto words = Unicode::Segmenter::create(locale.value_or(Utf16View {}), Unicode::SegmenterGranularity::Word);
++    auto mapping = trailing_code_point_transformation == TrailingCodePointTransformation::PreserveExisting ? TextCase::TitlePreserving : TextCase::Title;
++    auto text = utf16_view();
++    Utf16StringBuilder builder;
++    size_t start = 0;
++    words->for_each_boundary(text, [&](size_t end) {
++        if (end > start)
++            builder.append(map_case(text.substring_view(start, end - start), mapping, language));
++        start = end;
++        return IterationDecision::Continue;
++    });
++    return builder.to_string();
+ }
 
  Utf16String Utf16String::to_casefold() const
  {

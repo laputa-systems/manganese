@@ -14,14 +14,26 @@ See ../engine-js/LICENSE.ladybird.
      // SAFETY: The context is the output buffer the caller passed, which outlives the call.
 --- a/Libraries/LibUnicode/String.cpp
 +++ b/Libraries/LibUnicode/String.cpp
-@@ -34,17 +34,26 @@
+@@ -8,10 +8,7 @@
+ #include <AK/StringBuilder.h>
+ #include <LibUnicode/CharacterTypes.h>
+ #include <LibUnicode/ICU.h>
+-
+-#include <unicode/bytestream.h>
+-#include <unicode/casemap.h>
+-#include <unicode/stringoptions.h>
++#include <LibUnicode/Segmenter.h>
+
+ // This file contains definitions of AK::String methods which require UCD data.
+
+@@ -34,17 +31,26 @@
      return resolved_locale;
  }
 
 -ErrorOr<String> String::to_lowercase(Optional<StringView> const& locale) const
 +extern "C" bool manganese_utf8_casing(char const*, size_t, u8, char const*, size_t, void*, bool (*)(void*, char const*, size_t));
 +
-+enum class Utf8Case : u8 { Lower, Upper, Fold };
++enum class Utf8Case : u8 { Lower, Upper, Fold, Title, TitlePreserving };
 +
 +static bool map_case(StringView text, Utf8Case mapping, char const* locale, StringBuilder& builder)
  {
@@ -48,7 +60,7 @@ See ../engine-js/LICENSE.ladybird.
          return Error::from_string_literal("Unable to convert string to lowercase");
 
      return builder.to_string_without_validation();
-@@ -52,15 +61,9 @@
+@@ -52,15 +58,9 @@
 
  ErrorOr<String> String::to_uppercase(Optional<StringView> const& locale) const
  {
@@ -65,7 +77,42 @@ See ../engine-js/LICENSE.ladybird.
          return Error::from_string_literal("Unable to convert string to uppercase");
 
      return builder.to_string_without_validation();
-@@ -88,12 +91,7 @@
+@@ -68,32 +68,28 @@
+
+ ErrorOr<String> String::to_titlecase(Optional<StringView> const& locale, TrailingCodePointTransformation trailing_code_point_transformation) const
+ {
+-    UErrorCode status = U_ZERO_ERROR;
+-
+-    StringBuilder builder { bytes_as_string_view().length() };
+-    icu::StringByteSink sink { &builder };
+-
+-    auto resolved_locale = resolve_locale(locale);
+-
+-    u32 options = 0;
+-    if (trailing_code_point_transformation == TrailingCodePointTransformation::PreserveExisting)
+-        options |= U_TITLECASE_NO_LOWERCASE;
+-
+-    icu::CaseMap::utf8ToTitle(resolved_locale.locale, options, nullptr, Unicode::icu_string_piece(*this), sink, nullptr, status);
+-    if (Unicode::icu_failure(status))
++    auto resolved = resolve_locale(locale);
++    auto const* name = resolved.locale ? resolved.locale : icu::Locale::getDefault().getName();
++    auto tag = Utf16String::from_utf8_with_replacement_character({ name, __builtin_strlen(name) });
++    auto words = Unicode::Segmenter::create(tag, Unicode::SegmenterGranularity::Word);
++    auto mapping = trailing_code_point_transformation == TrailingCodePointTransformation::PreserveExisting ? Utf8Case::TitlePreserving : Utf8Case::Title;
++    auto text = bytes_as_string_view();
++    StringBuilder builder { text.length() };
++    size_t start = 0;
++    words->for_each_boundary(*this, [&](size_t end) {
++        if (end > start && !map_case(text.substring_view(start, end - start), mapping, name, builder))
++            return IterationDecision::Break;
++        start = end;
++        return IterationDecision::Continue;
++    });
++    if (start != text.length())
+         return Error::from_string_literal("Unable to convert string to titlecase");
+-
+     return builder.to_string_without_validation();
+ }
 
  static ErrorOr<void> build_casefold_string(StringView string, StringBuilder& builder)
  {

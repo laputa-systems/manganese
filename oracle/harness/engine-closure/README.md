@@ -1519,8 +1519,8 @@ the donor lock with the pinned overlay. The JS shells also run [the
 public API cases](../engine-js/casing.js).
 
 The [UTF-16 overlay](../engine-page/utf16-casing.patch) uses the same
-mapper for lower and upper case, and ICU4X default folding. ICU4C still
-resolves explicit and default locales and handles titlecasing. The
+mapper for lower and upper case, and ICU4X default folding. Ladybird
+resolves explicit and default locales. The
 [synchronous callback](../engine-page/utf16-casing.rs) borrows the
 input and output. AK owns the resulting string.
 
@@ -1533,92 +1533,42 @@ ICU 78.3 lowercases `I` to `i` with `tr@foo=bar` and to `ı` with
 The [comparison](utf8-casing.cpp) refuses existing output paths,
 including dangling symlinks.
 
-```sh
-agent-admit --memory-max 2G --wait 20m -- cpu-slot run --cpus 2 -- sh -es <<'EOF'
-set -u
-test "$(hostname)" = threadripper
-test "$(git -C "$LADYBIRD_ROOT" rev-parse HEAD)" = "$(cat oracle/harness/wpt/ladybird.rev)"
-p=$PWD/oracle/harness/engine-page
-d=$(mktemp -d "$TMPDIR/casing.XXXXXXXX")
-donor=$LADYBIRD_ROOT
-build=$donor/Build/release
-ports=$donor/Build/release-deps/x64-linux-dynamic
-{
-    printf '%s\n' '[workspace]' '[package]' 'name="case-test"' 'version="0.1.0"' 'edition="2024"' \
-        '[lib]' 'path="lib.rs"' 'crate-type=["staticlib"]' '[dependencies]'
-    awk '/^\+(icu_casemap|icu_locale_core|icu_properties|writeable) = / {print substr($0,2)}' "$p/casing.patch"
-    printf '%s\n' '[[test]]' 'name="casing"' "path=\"$p/../engine-closure/casing.rs\""
-} >"$d/Cargo.toml"
-cp "$p/casing.rs" "$p/greek.rs" "$d/"
-cp "$p/utf16-casing.rs" "$d/utf16_casing.rs"
-cp "$p/utf8-casing.rs" "$d/utf8_casing.rs"
-printf '%s\n' 'mod casing;' 'mod utf16_casing;' 'mod utf8_casing;' >"$d/lib.rs"
-export RUSTC_WRAPPER= CARGO_TARGET_DIR="$d/target"
-cargo +1.98.0 test --offline -j2 --manifest-path "$d/Cargo.toml" --lib --test casing
-cargo +1.98.0 build --offline --locked --release -j2 --manifest-path "$d/Cargo.toml"
-source=Libraries/LibUnicode/Utf16String.cpp
-mkdir -p "$d/Libraries/LibUnicode"
-cp "$donor/$source" "$d/$source"
-GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index --include="$source" "$p/utf16-casing.patch"
-compile() {
-    clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
-        -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -isystem "$ports/include" -c "$1" -o "$2"
-}
-compile "$p/../engine-closure/utf16-casing.cpp" "$d/test.o"
-compile "$donor/$source" "$d/original.o"
-compile "$d/$source" "$d/replacement.o"
-for name in original replacement; do
-    set -- "$d/$name.o"
-    if test "$name" = replacement; then set -- "$@" "$d/target/release/libcase_test.a"; fi
-    clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
-        -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
-    "$d/$name" >"$d/$name.log"
-    rg -x 'cases=3337704 failures=0 negative=0' "$d/$name.log"
-    llvm-nm -uC "$d/$name.o" >"$d/$name.undefined"
-done
-rg -q 'icu_.*::UnicodeString::toLower' "$d/original.undefined"
-rg -q 'manganese_utf16_casing$' "$d/replacement.undefined"
-if rg 'icu_.*::UnicodeString::(toLower|toUpper|foldCase)' "$d/replacement.undefined"; then exit 1; fi
-status=0
-"$d/replacement" --negative >"$d/control.log" || status=$?
-test "$status" = 1
-rg -x 'cases=3337704 failures=1 negative=1' "$d/control.log"
-source=Libraries/LibUnicode/String.cpp
-mkdir -p "$d/Libraries/LibUnicode"
-cp "$donor/$source" "$d/$source"
-GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index --include="$source" "$p/utf8-casing.patch"
-compile "$p/../engine-closure/utf8-casing.cpp" "$d/test.o"
-compile "$donor/$source" "$d/original.o"
-compile "$d/$source" "$d/replacement.o"
-for name in original replacement; do
-    set -- "$d/$name.o"
-    if test "$name" = replacement; then set -- "$@" "$d/target/release/libcase_test.a"; fi
-    clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" \
-        -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
-    "$d/$name" "$d/$name.bin" >"$d/$name.log"
-    rg -x 'cases=3582480 failures=0 negative=0 search_cases=2356 search_failures=0' "$d/$name.log"
-    llvm-nm -uC "$d/$name.o" >"$d/$name.undefined"
-done
+The [titlecase comparison](titlecase.cpp) uses both encodings, both
+trailing-case modes, all 1,112,064 Unicode scalar values in word
+contexts and all 2,048 surrogate units. The donor word segmenter
+supplies boundaries for the [ICU4X mapper](../engine-page/casing.rs).
+Skip uncased modifier letters at word starts. Preserve Dutch IJ with
+matching acute accents, even when the rest of the word must stay
+unchanged. In Turkish and Azerbaijani the initial capital I can
+remove a combining dot from a lowercased suffix.
 
-cmp "$d/original.bin" "$d/replacement.bin"
-sha256sum "$d/original.bin" "$d/replacement.bin"
-rg -q 'CaseMap::utf8(ToLower|ToUpper|Fold)' "$d/original.undefined"
-rg -q 'manganese_utf8_casing$' "$d/replacement.undefined"
-if rg 'CaseMap::utf8(ToLower|ToUpper|Fold)' "$d/replacement.undefined"; then exit 1; fi
-ln -s "$d/missing" "$d/link"
-for path in "$d/link" "$d/replacement.bin"; do
-    status=0
-    "$d/replacement" "$path" || status=$?
-    test "$status" = 2
-done
-test ! -e "$d/missing"
-cmp "$d/original.bin" "$d/replacement.bin"
-status=0
-"$d/replacement" "$d/negative.bin" --negative >"$d/control.log" || status=$?
-test "$status" = 1
-rg -x 'cases=3582480 failures=1 negative=1 search_cases=2356 search_failures=0' "$d/control.log"
-EOF
+[Layout case mapping](../engine-page/case-edits.rs) returns the text
+and every length-changing edit through Ladybird’s existing callbacks.
+Group a Greek base and its following accents as one change. Lithuanian
+uppercase can delete a dot and expand another letter in the same
+string. Check the individual offsets even if the total length stays
+constant. On a length failure the caller must receive no allocations
+or edits.
+
+Run [the comparison](casing.sh) from the repository root on Threadripper,
+with `LADYBIRD_ROOT` set to the built donor. Repeat with `495196aa` and
+its own shared libraries. The harness links separate donor and
+replacement objects, checks their imports, and repeats each probe
+with one deliberate mismatch.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+agent-admit --memory-max 3G --wait 30m -- cpu-slot run --cpus 2 -- \
+    unshare -Urn sh oracle/harness/engine-closure/casing.sh
 ```
+
+Both revisions matched 123,536 titlecase cases and 222,612
+[layout mappings](case-edits.cpp), including 21,001 length changes.
+All 222,516 short buffers failed before any allocation or edit.
+The layout control moves one destination offset while preserving
+the text. Only the original objects imported `icu::CaseMap`,
+`icu::Edits` or the `UnicodeString` case transformations. Locale
+selection and the donor word iterator still use ICU4C.
 
 The UTF-16 objects matched ICU4C for 3,337,704 mappings. These cover
 every Unicode scalar and additional locale and surrogate sequences.

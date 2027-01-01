@@ -45,7 +45,7 @@ fn utf16_boundaries_and_limits() {
 fn fold_expansion_at_the_unit_limit() {
     let input = [0x00df, 0xd800, 0x0130];
     let expected = [0x73, 0x73, 0xd800, 0x69, 0x0307];
-    assert_eq!(casing::fold_units(&input, 5).as_deref(), Some(expected.as_slice()));
-    assert_eq!(casing::fold_units(&input, 4), None);
-    assert_eq!(casing::fold_units(&[], 0), Some(Vec::new()));
+    assert_eq!(casing::map(&input, casing::Mapping::Fold, None, 5).as_deref(), Some(expected.as_slice()));
+    assert_eq!(casing::map(&input, casing::Mapping::Fold, None, 4), None);
+    assert_eq!(casing::map(&[], casing::Mapping::Fold, None, 0), Some(Vec::new()));
 }

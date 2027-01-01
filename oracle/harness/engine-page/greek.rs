@@ -98,10 +98,11 @@ enum Accent {
     Combining,
 }
 
-pub(super) fn uppercase(
+pub(in super::super) fn uppercase<W: fmt::Write>(
     run: &str,
     mapper: CaseMapperBorrowed<'_>,
-    output: &mut impl fmt::Write,
+    output: &mut W,
+    mut finish: impl FnMut(usize, &W),
 ) -> fmt::Result {
     let cased = CodePointSetData::new::<Cased>();
     let ignorable = CodePointSetData::new::<CaseIgnorable>();
@@ -109,6 +110,7 @@ pub(super) fn uppercase(
     let mut after_cased = false;
     let mut preceding_accent = None;
     while let Some((offset, ch)) = chars.next() {
+        let mut source_units = ch.len_utf16();
         let data = letter(ch);
         let next_cased = if ignorable.contains(ch) { after_cased } else { cased.contains(ch) };
         let next_accent = if data == 0 {
@@ -126,6 +128,7 @@ pub(super) fn uppercase(
             let mut iotas = usize::from(data & IOTA != 0);
             while let Some(mark) = chars.peek().and_then(|&(_, c)| diacritic(c)) {
                 chars.next();
+                source_units += 1;
                 accented |= mark & ACCENT != 0;
                 diaeresis |= mark & DIAERESIS != 0;
                 iotas += usize::from(mark & IOTA != 0);
@@ -154,6 +157,7 @@ pub(super) fn uppercase(
             }
             next_accent
         };
+        finish(source_units, output);
         after_cased = next_cased;
         preceding_accent = next_accent;
     }

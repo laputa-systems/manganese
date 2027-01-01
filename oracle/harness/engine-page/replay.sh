@@ -344,7 +344,7 @@ if [ "$variant" = static ]; then
         Libraries/LibWeb/Page/Page.cpp Libraries/LibWeb/WebRTC/IncomingAudioThread.cpp Libraries/LibCore/EventLoopImplementationUnix.cpp \
         Libraries/LibCore/MimeData.cpp Libraries/LibUnicode/Normalize.cpp Libraries/LibUnicode/Utf16String.cpp \
         Libraries/LibUnicode/CharacterTypes.cpp Libraries/LibUnicode/String.cpp Libraries/LibUnicode/ListFormat.cpp \
-        Libraries/LibUnicode/Segmenter.cpp Libraries/LibUnicode/FullwidthMapping.cpp \
+        Libraries/LibUnicode/Segmenter.cpp Libraries/LibUnicode/FullwidthMapping.cpp Libraries/LibUnicode/CaseMapping.cpp \
         Libraries/LibUnicode/Locale.cpp Libraries/LibUnicode/RelativeTimeFormat.cpp; do
         mkdir -p "$root/${file%/*}"
         cp "$file" "$root/$file"
@@ -390,6 +390,9 @@ if [ "$variant" = static ]; then
     cp "$patches/locale-subtags.rs" "$root/Libraries/LibJS/Rust/src/unicode/locale_subtags.rs"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/locale-subtags.patch"
     sha256sum "$patches/locale-subtags.patch" "$patches/locale-subtags.rs"
+    cp "$patches/case-edits.rs" "$root/Libraries/LibJS/Rust/src/unicode/case_edits.rs"
+    patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/case-edits.patch"
+    sha256sum "$patches/case-edits.patch" "$patches/case-edits.rs"
     sha256sum "$patches/locale-aliases.sh" "$patches/locale-aliases.jaq"
     patch -s --batch --forward -F0 -d "$root" -p1 <"$patches/graviola.patch"
     sha256sum "$patches/graviola.patch"

@@ -5,7 +5,7 @@ use super::casing::Mapping;
 
 // ICU's UTF-8 CaseMap accepts raw locale IDs. An immediate '@' does not
 // delimit a language, while '-' and '_' do. Only casing tailorings matter.
-fn case_language(name: &[u8]) -> LanguageIdentifier {
+pub(super) fn case_language(name: &[u8]) -> LanguageIdentifier {
     let language = name.split(|byte| matches!(byte, b'-' | b'_')).next().unwrap_or_default();
     for (short, long, locale) in [
         (b"tr", b"tur", langid!("tr")),
@@ -13,6 +13,7 @@ fn case_language(name: &[u8]) -> LanguageIdentifier {
         (b"lt", b"lit", langid!("lt")),
         (b"el", b"ell", langid!("el")),
         (b"hy", b"hye", langid!("hy")),
+        (b"nl", b"nld", langid!("nl")),
     ] {
         if language.eq_ignore_ascii_case(short) || language.eq_ignore_ascii_case(long) {
             return locale;
@@ -50,12 +51,7 @@ pub(crate) unsafe extern "C" fn manganese_utf8_casing(
     name: *const u8, name_length: usize, context: *mut c_void,
     append: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
 ) -> bool {
-    let mapping = match mapping {
-        0 => Mapping::Lower,
-        1 => Mapping::Upper,
-        2 => Mapping::Fold,
-        _ => return false,
-    };
+    let Some(mapping) = Mapping::from_ffi(mapping) else { return false };
     // SAFETY: The caller supplies both borrowed buffers, allowing null for empty spans.
     let input = if length == 0 { &[] } else { unsafe { core::slice::from_raw_parts(text, length) } };
     // SAFETY: The same range contract applies to the locale name.
