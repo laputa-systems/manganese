@@ -251,6 +251,33 @@ separator and inconsistent source tables. The reports cover these
 known resources. They leave the remaining generated data, JPEG profile
 and preload list reviews open.
 
+The `--keyword-values` option checks the five global CLDR inventories.
+Use the header in `$page/inputs/Libraries/LibUnicode/keyword-values.h`
+or regenerate it from the pinned node-build inputs. Keep the arguments
+above, including the two optional inputs for the suffix and emoji tables.
+
+```sh
+set -e
+sh oracle/harness/engine-page/keyword-values.sh "$NODE_BUILD" x86_64-unknown-linux-musl >"$inputs/keyword-values.h"
+set -- "$@" --keyword-values "$inputs/keyword-values.h"
+python3 -B "$tool" "$@" >"$inputs/with-keywords.json"
+python3 -B "$tool" "$@" --verify "$inputs/with-keywords.json"
+```
+
+The checker binds the complete generated header to its replay digest.
+It locates the five space-separated strings in each executable. The
+report counts the entries in the stored data before any runtime filters.
+For instance, the calendar list has 18 entries and the browser exposes
+16 of them. On both `7ada7af8` browsers the five lists contain 906 locale
+names, 18 calendars, 78 numbering systems, 307 currencies and 12
+collations in 7,340 bytes. Both reports cover 40 resources. The checker
+rejected a missing or changed header and a one-byte change to the
+embedded locale list in either executable. Omitting the option preserves
+the previous report. Verify the retained reports with `sha256sum -cs SHA256`
+in `~/.local/share/manganese/keywords-7ada7af8`. Header verification
+covers the input to the build. It does not locate each compiled entry
+of the region-specific preference tables or approve redistribution.
+
 ## Reproduce
 
 Use a clean checkout with the existing [test-web build](../wpt/README.md#local-browser-contracts)

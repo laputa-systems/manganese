@@ -996,7 +996,10 @@ This is the single plan for this repository: all current and future work, and th
   copy failed the check. Verify `SHA256SUMS` and `DONOR.sha256` in
   `~/.local/share/manganese/assets-4efaac42`. At `d877b4fe` each
   development browser matched [35 resources](../oracle/harness/engine-closure/README.md#embedded-browser-resources),
-  including the eight new emoji tables. MNG-126 still needs complete
+  including the eight new emoji tables. At `7ada7af8`, matching the
+  five literal CLDR lists brought the total to 40 on both runtimes.
+  The checker rejected a one-byte change to the locale list in both
+  executable copies. MNG-126 still needs complete
   transformed-resource coverage and redistribution records, including
   the JPEG profile and Chromium preload list.
 
