@@ -2685,6 +2685,46 @@ def runtime(client: capture.Cdp) -> None:
         if generated != 'Ed25519|X25519|Ed448|X448':
             raise ValueError(f'wrong WebCrypto key generation result {generated!r}')
         print('WebCrypto key generation checked', generated, flush=True)
+        generated = client.evaluate(page, """(async () => {
+            const {subtle} = crypto;
+            const same = (x, y) => {
+                const a = new Uint8Array(x);
+                const b = new Uint8Array(y);
+                return a.length === b.length && a.every((byte, i) => byte === b[i]);
+            };
+            const checks = [];
+            for (const name of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87', 'ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024']) {
+                try {
+                    const signing = name.startsWith('ML-DSA');
+                    const usages = signing ? ['sign', 'verify'] : ['decapsulateBits', 'encapsulateBits'];
+                    const pair = await subtle.generateKey(name, true, usages);
+                    const seed = await subtle.exportKey('raw-seed', pair.privateKey);
+                    if (seed.byteLength !== (signing ? 32 : 64)) return name + ': seed';
+                    const key = await subtle.importKey('raw-seed', seed, name, false, [usages[0]]);
+                    const publicKey = await subtle.getPublicKey(key, [usages[1]]);
+                    const raw = key => subtle.exportKey('raw-public', key);
+                    if (!same(await raw(publicKey), await raw(pair.publicKey))) return name + ': public';
+                    if (signing) {
+                        const params = {name, context: new Uint8Array([2, 0, 4])};
+                        const message = new Uint8Array([2, 1]);
+                        const signature = await subtle.sign(params, key, message);
+                        if (!await subtle.verify(params, pair.publicKey, signature, message) ||
+                            await subtle.verify(name, pair.publicKey, signature, message)) return name + ': signature';
+                    } else {
+                        const {sharedKey, ciphertext} = await subtle.encapsulateBits(name, pair.publicKey);
+                        if (sharedKey.byteLength !== 32 ||
+                            !same(sharedKey, await subtle.decapsulateBits(name, key, ciphertext))) return name + ': secret';
+                    }
+                    checks.push(name);
+                } catch (error) {
+                    checks.push(name + ': ' + error.name);
+                }
+            }
+            return checks.join('|');
+        })()""", timeout=6)
+        if generated != 'ML-DSA-44|ML-DSA-65|ML-DSA-87|ML-KEM-512|ML-KEM-768|ML-KEM-1024':
+            raise ValueError(f'wrong WebCrypto module-lattice result {generated!r}')
+        print('WebCrypto module-lattice operations checked', generated, flush=True)
 
 
 def check(client: capture.Cdp, answer: str, cancel: bool) -> None:

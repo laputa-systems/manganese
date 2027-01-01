@@ -459,6 +459,26 @@ cpu-slot run --cpus 2 -- agent-admit --memory-max 384M --pids-max 128 -- \
     --limits delegated --browser "$browser" --case runtime
 ```
 
+The [ML provider](../engine-page/ml-provider.rs) adapts Ladybird's
+existing [ML-DSA and ML-KEM entry points](../engine-page/ml-provider.patch)
+to the same RustCrypto versions as `crates/web-crypto`. It uses the
+high-level interfaces for all three parameter sets of each algorithm.
+A boxed key retains its type and the renderer supplies randomness
+through the same AK function as the other confined users. The key
+store still needs all three buffers, including the expansion, and
+imports with both forms still check the expansion against the seed.
+RustCrypto deprecates these two expansion exports. Remove them only
+when both the stored format and the combined PKCS#8 check allow it.
+
+The [comparison](ml.rs) uses the original provider for the opposite
+side of each signature and encapsulation. It checks generated and
+imported keys, all stored buffers, DER, context handling, public
+key use and wrong lengths. The standalone process supplies the AK
+random word from the test provider. The browser `runtime` case uses
+the real renderer. At `ef6425ce` all six runtime operations returned
+`OperationError`. Generic DER parsing, the hybrid algorithms and other
+LibCrypto users still require a separate OpenSSL inventory.
+
 Compare the donor and replacement providers outside confinement.
 
 ```sh
@@ -472,7 +492,7 @@ lib=Libraries/LibCrypto/Rust
 mkdir -p "$copy/$lib/src"
 cp Cargo.lock "$copy/"
 cp "$lib/Cargo.toml" "$copy/$lib/"
-for file in lib openssl key sys; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
+for file in lib openssl key sys ml; do cp "$lib/src/$file.rs" "$copy/$lib/src/"; done
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/graviola.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/derivation.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-stream.patch"
@@ -480,6 +500,11 @@ patch --batch --forward -F0 -d "$copy" -p1 <"$patches/chacha20-poly1305.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/aes-aead.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/argon2.patch"
 patch --batch --forward -F0 -d "$copy" -p1 <"$patches/okp.patch"
+patch --batch --forward -F0 -d "$copy" -p1 <"$patches/ml-provider.patch"
+cp "$patches/ml-provider.rs" "$copy/$lib/src/"
+mkdir -p "$copy/AK/Rust/src"
+awk '/^--- a\// { emit = ($2 == "a/AK/Rust/src/lib.rs") } emit' "$patches/page-entropy.patch" >"$copy/random.patch"
+patch --batch --forward -F0 -o "$copy/AK/Rust/src/lib.rs" AK/Rust/src/lib.rs <"$copy/random.patch"
 cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../crates/web-crypto/src/aes_gcm_parameters.rs" "$copy/$lib/src/"
 {
     echo '#[cfg(test)] mod donor { use super::*; use openssl::{octet_string_parameter, uint_parameter, utf8_parameter}; use core::ffi::c_uint;'
@@ -491,7 +516,7 @@ cp "$patches/../../../crates/web-crypto/src/aes_block.rs" "$patches/../../../cra
          /^impl OkpCurve /{copy=0}
          copy' "$lib/src/lib.rs"
     echo '}'
-    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp; do cat "$patches/../engine-closure/$file.rs"; done
+    for file in libcrypto derivation xof aes-stream chacha20-poly1305 aes-aead argon2 okp ml; do cat "$patches/../engine-closure/$file.rs"; done
 } >>"$copy/$lib/src/lib.rs"
 deps=$PWD/Build/release-deps/x64-linux-dynamic
 export LD_LIBRARY_PATH="$deps/lib" CARGO_HOME="$PWD/Build/caches/cargo"
@@ -1041,16 +1066,18 @@ and cannot qualify the full persona.
 [CharacterTypes.cpp](../engine-page/unicode-properties.patch) uses
 [the ICU4X data already selected for LibJS](../engine-page/unicode-properties.rs)
 for general category, eleven binary properties, script membership,
-script extensions and CJK classification. Like
+script extensions, CJK classification, bidi and paired brackets, line and
+grapheme breaks, joining type, vertical orientation and East Asian width.
+Like
 [node-build](https://github.com/laputa-systems/node-build/blob/e4ffde3047a8540d67a456f207b3c7a9e8c8caf6/rust/icu4x/src/properties.rs),
 use integer code points so the surrogate range retains its category.
 Other properties, case closure and locale services still use ICU4C.
 
 The [comparison](unicode-properties.cpp) links the original and
 replacement objects separately. Use a fresh directory for each run.
-The programs create their output files exclusively. The negative
-control must fail exactly one check and an existing symlink must be
-rejected without creating its target.
+The programs create both record files exclusively. The negative
+control must fail exactly one check. A symlink at either output
+path must be rejected without creating its target.
 
 ```sh
 agent-admit --memory-max 3G --wait 20m -- cpu-slot run --cpus 2 -- sh -es <<'PROOF'
@@ -1113,7 +1140,7 @@ for name in original replacement; do
  "$d/$name" "$d/$name.bin" > "$d/$name.log"
  cat "$d/$name.log"
  rg -x 'ICU=78.3' "$d/$name.log"
- rg -x 'checks=619449493 failures=0 negative=0' "$d/$name.log"
+ rg -x 'checks=630591155 failures=0 negative=0' "$d/$name.log"
  llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_general_category('
  llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_script('
  llvm-nm -C "$d/$name" | rg -q -F ' T Unicode::code_point_has_script_extension('
@@ -1121,7 +1148,23 @@ for name in original replacement; do
  llvm-nm -uC "$d/$name.o" > "$d/$name.undefined"
 done
 cmp "$d/original.bin" "$d/replacement.bin"
-sha256sum "$d/original.bin" "$d/replacement.bin"
+cmp "$d/original.bin.layout" "$d/replacement.bin.layout"
+sha256sum "$d/original.bin" "$d/replacement.bin" "$d/original.bin.layout" "$d/replacement.bin.layout"
+test "$(sha256sum "$d/replacement.bin" |cut -d' ' -f1)" = 0c0bc66049df007dc3cea7d02787f917864e3d817ac5dc29255942291ef5899b
+test "$(sha256sum "$d/replacement.bin.layout" |cut -d' ' -f1)" = 7e811a3d9cd6e9d670277810f7b676f8dca546759e2007fd0244c5fa42e64d10
+for sym in 'Unicode::bidirectional_class(' 'Unicode::line_break_class(' 'Unicode::code_point_extends_grapheme_cluster(' 'Unicode::joining_type(' 'Unicode::vertical_orientation(' 'Unicode::paired_bracket_key(' 'Unicode::find_forced_line_break(' 'unicode_layout_general_category' 'unicode_layout_line_break_class' 'unicode_layout_autospace_class' 'unicode_layout_joining_type' 'unicode_layout_vertical_orientation' 'unicode_layout_paired_bracket_key' 'unicode_layout_find_forced_line_break'; do
+ for name in original replacement; do
+  llvm-nm --defined-only -C "$d/$name" | rg -F " T $sym" >/dev/null
+ done
+done
+rg -q 'manganese_unicode_layout_property$' "$d/replacement.undefined"
+rg -q 'manganese_unicode_paired_bracket_key$' "$d/replacement.undefined"
+for symbol in u_charDirection_ u_getBidiPairedBracket_ u_getIntPropertyValue_; do
+ rg -q "$symbol" "$d/original.undefined"
+ if rg "$symbol" "$d/replacement.undefined"; then exit 1; fi
+done
+llvm-nm -u "$d/target/release/libproperties_test.a" 2>/dev/null > "$d/rust.undefined"
+if rg 'u_charDirection_|u_getBidiPairedBracket_|u_getIntPropertyValue_' "$d/rust.undefined"; then exit 1; fi
 rg -q 'manganese_unicode_general_category$' "$d/replacement.undefined"
 rg -q 'manganese_unicode_binary_property$' "$d/replacement.undefined"
 rg -q 'manganese_unicode_script$' "$d/replacement.undefined"
@@ -1131,19 +1174,26 @@ ln -s "$d/missing" "$d/link"
 status=0
 "$d/replacement" "$d/link" || status=$?
 test "$status" = 2 && test ! -e "$d/missing" || exit 1
+ln -s "$d/missing" "$d/collision.bin.layout"
+status=0
+"$d/replacement" "$d/collision.bin" || status=$?
+test "$status" = 2 && test ! -e "$d/missing" || exit 1
 status=0
 "$d/replacement" "$d/negative.bin" --negative > "$d/negative.log" || status=$?
 test "$status" = 1
 cat "$d/negative.log"
-rg -x 'checks=619449493 failures=1 negative=1' "$d/negative.log"
+rg -x 'checks=630591155 failures=1 negative=1' "$d/negative.log"
 PROOF
 ```
 
-Both implementations passed 619,449,493 checks including every code
+Both implementations passed 630,591,155 checks including every code
 point and five out-of-range values. The script comparisons cover all
 ICU 78.3 script IDs and six invalid IDs. The record files for general
 category and binary properties both had SHA-256
 `0c0bc66049df007dc3cea7d02787f917864e3d817ac5dc29255942291ef5899b`.
+The layout comparisons include the LibWeb wrappers and forced line
+breaks in UTF-16 text. Both layout files had SHA-256
+`7e811a3d9cd6e9d670277810f7b676f8dca546759e2007fd0244c5fa42e64d10`.
 
 ### LibUnicode list formatting
 
