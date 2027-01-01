@@ -14,4 +14,12 @@ def han_scripts:
 (.[1].supplemental.numberingSystems | to_entries | map(select(.value._type == "numeric") | .key) |
     inventory("kAllNumberSystems"; "^[a-z0-9]{3,8}$")) as $systems |
 (.[2].supplemental.likelySubtags | han_scripts) as $scripts |
-$currencies, $systems, $scripts
+# Node's relative-time inventory includes service aliases and scriptless forms.
+# CLDR supplies the missing regional Bokmål entries. Keep the POSIX variant.
+(.[3].availableLocales.full + .[4].defaultContent) as $cldr |
+.[5] as $relative |
+($relative | map({key: ., value: true}) | from_entries) as $supported |
+(($cldr | map(select($supported[.] or startswith("nb-")))) +
+    ($relative | map(select(endswith("-u-va-posix")))) |
+    select(length == 906) | inventory("kLocaleInventory"; "^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$")) as $locales |
+$currencies, $systems, $scripts, $locales

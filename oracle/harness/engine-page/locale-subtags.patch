@@ -55,7 +55,43 @@
  unsafe extern "C" fn allocate_text(context: *mut c_void, length: usize) -> *mut u16 {
 --- a/Libraries/LibUnicode/Locale.cpp
 +++ b/Libraries/LibUnicode/Locale.cpp
-@@ -673,73 +673,49 @@
+@@ -20,6 +20,8 @@
+ #include <unicode/locid.h>
+ #include <unicode/uscript.h>
+
++#include "keyword-values.h"
++
+ namespace Unicode {
+
+ template<typename ViewType>
+@@ -630,21 +632,12 @@
+ static HashTable<String> const& available_locales()
+ {
+     static NeverDestroyed<HashTable<String>> available_locales { []() {
+-        i32 count = 0;
+-        auto const* locale_list = icu::Locale::getAvailableLocales(count);
+-
+         HashTable<String> available_locales;
+-        available_locales.ensure_capacity(static_cast<size_t>(count));
+-
+-        for (i32 i = 0; i < count; ++i) {
+-            UErrorCode status = U_ZERO_ERROR;
+-
+-            auto locale_name = locale_list[i].toLanguageTag<StringBuilder>(status);
+-            if (icu_failure(status))
+-                continue;
+-
+-            available_locales.set(MUST(locale_name.to_string()));
+-        }
++        StringView tags { kLocaleInventory.data(), kLocaleInventory.size() };
++        available_locales.ensure_capacity(tags.count(' ') + 1);
++        tags.for_each_split_view(' ', SplitBehavior::Nothing, [&](StringView tag) {
++            available_locales.set(MUST(String::from_utf8(tag)));
++        });
+
+         define_locales_without_scripts(available_locales);
+         return available_locales;
+@@ -673,73 +666,49 @@
      s_default_locale.store(nullptr);
  }
 

@@ -109,8 +109,10 @@ This is the single plan for this repository: all current and future work, and th
   and locale-specific collation, calendar and numbering system order
   match both compiled Ladybird revisions on 38,650 records. The
   numbering adapter uses node-build's CLDR archive and ICU4X fallback.
-  Locale parsing, the installed locale inventory, word and line
-  segmentation and dependency review remain open.
+  The [locale inventory](../oracle/harness/engine-closure/README.md#libunicode-installed-locales)
+  matches all 906 donor tags and 950 installed forms on both revisions.
+  Locale parsing, word and line segmentation and dependency review
+  remain open.
 
   **Fleet convergence.** Preserve the Shadowdriver result and rerun
   affected controls on changes. Continue bctl, deployment and rollback

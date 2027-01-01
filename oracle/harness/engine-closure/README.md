@@ -1159,6 +1159,30 @@ and compare the returned fields by input. For each browser in
 Use the [link trace](#crabc-browser-link-trace-inventory) to repeat
 the native inventory.
 
+### LibUnicode installed locales
+
+[Generate the installed inventory](../engine-page/keyword-values.jaq)
+from the pinned node-build relative-time tags and the CLDR full and
+default-content lists. Using CLDR alone adds 216 tags and loses
+`en-US-u-va-posix`. Intersecting those lists with the relative-time
+data gives 903 tags. Keep the US POSIX variant from the latter and the
+two regional Bokmål tags `nb-NO` and `nb-SJ` from CLDR. Using the
+relative-time list by itself also advertises `ars` and `no-NO`.
+
+The [subtag driver](likely-subtags.cpp) compares all 906 input tags
+with ICU 78.3. Reject duplicate and missing entries. Keep Ladybird's
+`define_locales_without_scripts` to add the 44 scriptless forms.
+Compare `is_locale_available` on all 950 installed forms, the subtag
+corpus and absent controls including `az-Arab`. Replacing `af-NA`
+with `qaa-ZZ` in the compiled candidate failed that check, even
+though the inventory length was unchanged.
+
+Run the [likely-subtag comparison](#libunicode-likely-subtags) on both
+revisions. The amd64 and ARM64 node-build inputs produce the same
+header. The byte-sorted input tags, one per line, hash to
+`0a49d487e30a1c23aee85bb589223a5e143b5c50d5799299806f4ce599780351`.
+The replacement `Locale.cpp` no longer calls `Locale::getAvailableLocales`.
+
 ### LibUnicode global keyword lists
 
 The [keyword overlay](../engine-page/keyword-values.patch) replaces

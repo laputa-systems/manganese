@@ -2,11 +2,13 @@
 #include <LibUnicode/Locale.h>
 #include <unicode/locid.h>
 #include <unicode/uversion.h>
+#include "keyword-values.h"
 
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <set>
+#include <sstream>
 #include <string>
 
 static std::string text(Optional<Utf16String> const& result)
@@ -25,6 +27,42 @@ static bool record(FILE* out, char const* key, Utf16View tag, bool negative)
     auto const& first = negative && !std::strcmp(key, "en") ? minimum : maximum;
     auto const& second = negative && !std::strcmp(key, "en-Latn-US") ? maximum : minimum;
     return std::fprintf(out, "%s\t%s\t%s\n", key, text(first).c_str(), text(second).c_str()) > 0;
+}
+
+static bool check_inventory(icu::Locale const* locales, int32_t count, std::set<std::string> const& probes)
+{
+    std::set<std::string> expected;
+    std::istringstream inventory { std::string(kLocaleInventory) };
+    for (std::string tag; inventory >> tag;) {
+        if (!expected.insert(tag).second)
+            return false;
+    }
+    if (!inventory.eof() || count != 906 || expected.size() != 906)
+        return false;
+    auto installed = expected;
+    for (int32_t i = 0; i < count; ++i) {
+        UErrorCode status = U_ZERO_ERROR;
+        auto const& locale = locales[i];
+        auto tag = locale.toLanguageTag<std::string>(status);
+        if (U_FAILURE(status) || !expected.contains(tag))
+            return false;
+        if (*locale.getScript() && *locale.getCountry())
+            installed.insert(std::string(locale.getLanguage()) + "-" + locale.getCountry());
+    }
+    if (installed.size() != 950)
+        return false;
+    auto available = [](std::string const& tag) {
+        return Unicode::is_locale_available(StringView { tag.data(), tag.size() });
+    };
+    for (auto const& tag : installed) {
+        if (!available(tag))
+            return false;
+    }
+    for (auto const& tag : probes) {
+        if (available(tag) != installed.contains(tag))
+            return false;
+    }
+    return !available("ars") && !available("no-NO") && !available("az-Arab") && !available("qaa-ZZ");
 }
 
 int main(int argc, char** argv)
@@ -64,6 +102,8 @@ int main(int argc, char** argv)
         tags.insert(tag);
     tags.insert("en-" + std::string(4096, 'a'));
 
+    if (!check_inventory(locales, count, tags))
+        return 2;
     auto* out = std::fopen(argv[2], "wbx");
     if (!out)
         return 2;

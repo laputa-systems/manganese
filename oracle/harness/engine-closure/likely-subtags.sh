@@ -44,7 +44,7 @@ mkdir -p "$d/$u"
 cp "$donor/$u/Locale.cpp" "$donor/$u/UnicodeKeywords.cpp" "$d/$u/"
 patch -s --batch --forward -F0 -d "$d" -p1 <"$p/keyword-values.patch"
 sh "$p/keyword-values.sh" "$NODE_BUILD" x86_64-unknown-linux-musl >"$d/$u/keyword-values.h"
-printf '%s  %s\n' b5205c6ec3a607d2eb662b29f802770cbc15da59fb32cad05bdfa17381cc1dfa "$d/$u/keyword-values.h" | sha256sum -c -
+printf '%s  %s\n' 5578c87f38fe1a850907214b4aded16eccb171ec152471d240ee9dc52ddd690f "$d/$u/keyword-values.h" | sha256sum -c -
 cp "$donor/Cargo.lock" "$d/Cargo.lock"
 for patch in normalization casing locale-subtags; do
     GIT_CEILING_DIRECTORIES="$TMPDIR" git -C "$d" apply --no-index \
@@ -83,7 +83,7 @@ cargo +1.98.0 build --offline --locked -j2 --release --manifest-path "$d/Cargo.t
 
 compile() {
     clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
-        -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -isystem "$ports/include" -c "$1" -o "$2"
+        -iquote "$d/$u" -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -isystem "$ports/include" -c "$1" -o "$2"
 }
 compile "$root/engine-closure/likely-subtags.cpp" "$d/test.o"
 compile "$donor/$u/Locale.cpp" "$d/control.o"
@@ -93,8 +93,9 @@ for file in control replacement; do
 done
 rg 'Locale::addLikelySubtags' "$d/control.undefined"
 rg 'Locale::minimizeSubtags' "$d/control.undefined"
+rg 'Locale::getAvailableLocales' "$d/control.undefined"
 rg ' U manganese_likely_subtags$' "$d/replacement.undefined"
-if rg 'LikelySubtags|minimizeSubtags' "$d/replacement.undefined"; then exit 1; fi
+if rg 'LikelySubtags|minimizeSubtags|Locale::getAvailableLocales' "$d/replacement.undefined"; then exit 1; fi
 link() {
     name=$1
     shift
