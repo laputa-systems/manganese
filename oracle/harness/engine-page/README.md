@@ -3222,6 +3222,18 @@ Closing the offscreen document, losing the worker reply channel or
 navigating the tab cancels the pending save. Large page capture
 remains open.
 
+One window session covers the interruptions in order. Deny a first
+save, then request another and kill the worker's process while its
+prompt is visible. The prompt must close and the offscreen renderer
+must exit. Only the page's renderer group may remain. A late approval
+must save nothing. The next request starts a new worker and writes
+exactly one archive. Find the worker by its renderer group, the only
+one that outlives the blank page's navigation.
+
+The browser treats input on an idle worker socket as its exit. It
+watches during waits for a prompt, timer or message and then drops
+the worker's reply channels.
+
 ### Reading a video transcript
 
 Run [transcript.py](transcript.py) with the full `--suite` path,

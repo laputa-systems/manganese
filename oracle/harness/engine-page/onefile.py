@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import tempfile
 import time
 import zipfile
@@ -58,37 +59,75 @@ def source_frame(output: Path) -> bytes:
     raise ValueError('missing Onefile source paragraph')
 
 
+def renderers() -> dict[str, int]:
+    manager = Path('/sys/fs/cgroup') / Path('/proc/self/cgroup').read_text().strip()[4:]
+    live = {}
+    for leaf in (manager.parent / 'renderers').glob('page-*'):
+        try:
+            pids = (leaf / 'cgroup.procs').read_text().split()
+        except OSError:  # the browser removed this leaf after the listing
+            continue
+        if pids:
+            live[leaf.name], = map(int, pids)
+    return live
+
+
+def wait_renderers(expected: set[str]) -> None:
+    deadline = time.monotonic() + 6
+    while (live := set(renderers())) != expected:
+        if time.monotonic() >= deadline:
+            raise ValueError(f'expected renderers {sorted(expected)}, saw {sorted(live)}')
+        time.sleep(.025)
+
+
 def standalone(
     browser: Path, tools: Path, root: Path, url: str, png: bytes, page: bytes, popup: bytes, center: tuple[float, float],
 ) -> None:
-    for approve in (False, True):
-        with tempfile.TemporaryDirectory() as home, window_process(
-            browser, tools, f'--load-extension={root}', environment={**os.environ, 'HOME': home},
-        ) as (process, fd, runtime, output):
-            downloads = Path(home) / 'Downloads'
-            wait_color(output, bytes.fromhex('ffffffff'))
-            peer_ctrl(runtime, 38)
-            peer_address(runtime, url)
-            peer_key(runtime, 28)
-            presented_frame(output, page)
+    with tempfile.TemporaryDirectory() as home, window_process(
+        browser, tools, f'--load-extension={root}', environment={**os.environ, 'HOME': home},
+    ) as (process, fd, runtime, output):
+        downloads = Path(home) / 'Downloads'
+
+        def request(previous: bytes | None = None) -> bytes:
             peer_ctrl(runtime, 18, shift=True)
             presented_png(output, popup)
             peer_click(runtime, round(center[0]), round(center[1]))
             prompt = banner(output)
+            # The second line has the archive name, which includes the time in seconds.
+            title = slice(0, 42 * 800 * 4)
+            if previous is not None and prompt[title] != previous[title]:
+                raise ValueError('expected the same archive prompt')
             if downloads.exists():
                 raise ValueError('created a download before confirmation')
-            if approve:
-                peer_ctrl(runtime, 31, shift=True)
-                banner(output, previous=prompt)
-                archive, = downloads.iterdir()
-                validate(archive, url, png)
-            else:
-                peer_key(runtime, 1)
-                presented_frame(output, page)
-            quit_window(process, fd, runtime)
-            if not approve and downloads.exists():
-                raise ValueError('cancelled archive touched Downloads')
-    print('Onefile cancellation and approved save passed without CDP', flush=True)
+            return prompt
+
+        wait_color(output, bytes.fromhex('ffffffff'))
+        before = renderers()
+        peer_ctrl(runtime, 38)
+        peer_address(runtime, url)
+        peer_key(runtime, 28)
+        presented_frame(output, page)
+        # Navigation replaces the blank page. Only the extension worker stays.
+        idle = renderers()
+        worker, = before.keys() & idle.keys()
+        document, = idle.keys() - before.keys()
+
+        prompt = request()
+        peer_key(runtime, 1)
+        presented_frame(output, page)
+        request(prompt)
+        os.kill(renderers()[worker], signal.SIGKILL)
+        presented_frame(output, page)
+        # The relay document must leave with its worker.
+        wait_renderers({document})
+        peer_ctrl(runtime, 31, shift=True)
+        prompt = request(prompt)
+        peer_ctrl(runtime, 31, shift=True)
+        banner(output, previous=prompt)
+        quit_window(process, fd, runtime)
+        archive, = downloads.iterdir()
+        validate(archive, url, png)
+    print('Onefile cancelled, lost its worker and relay, then saved one archive without CDP', flush=True)
 
 
 def exercise(

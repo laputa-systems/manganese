@@ -748,7 +748,8 @@ impl Background {
                             answers.push(Box::pin(async move { Delivery::Answer { serial, json: response.await } }));
                             continue;
                         }
-                        response.await
+                        // Dropping the receiver withdraws a prompt opened for a worker that exits.
+                        or(async { Ok(response.await) }, async { Err(worker.lost().await) }).await?
                     };
                     self.sync_client(&mut worker, &mut window).await?;
                     worker.turn(ToPage::ExtensionResult { id: worker.next, serial, json }, None).await?;
@@ -814,7 +815,8 @@ impl Background {
             let alarm = async { self.alarm_due().await.map(Some) };
             let inspect = async { std::future::poll_fn(|cx| target.poll(cx)).await.map(Delivery::Inspect) };
             let ordinary = async { Ok(or(answer, or(timer, or(call, inspect))).await) };
-            if let Some(call) = or(alarm, ordinary).await? {
+            let lost = async { Err(worker.lost().await) };
+            if let Some(call) = or(or(alarm, ordinary), lost).await? {
                 match call {
                     Delivery::Reset => return Ok(()),
                     ref delivery if !self.granted(delivery, events) => {},
@@ -908,6 +910,14 @@ impl<'a> Agent<'a> {
         }).await?;
         if matches!(reply, FromPage::Failed { .. }) { return Err(invalid()); }
         Ok((reply, attachment))
+    }
+
+    /// Workers only answer commands. Input between commands is an exit or a protocol error.
+    async fn lost(&self) -> io::Error {
+        let input = self.process.read_with(|worker| {
+            Ok(rustix::net::recv(&worker.socket, &mut [0; 1], rustix::net::RecvFlags::PEEK)?)
+        }).await;
+        input.err().unwrap_or_else(|| io::ErrorKind::BrokenPipe.into())
     }
 
     fn serial(&mut self) -> io::Result<NonZeroU32> {
