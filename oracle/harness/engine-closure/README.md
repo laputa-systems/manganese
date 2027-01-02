@@ -2242,69 +2242,33 @@ digests on the staged files and links the archive after the donor Rust
 archives. It does not build or run Node. Altering either source input
 must stop the replay before compilation.
 
-The [adapter](../engine-page/list-format.patch) retains Ladybird's
-locale selection and uses the node-build list formatter and its existing
-CLDR data. The provider calls back synchronously with literal spans or
-element indices. Returning the original UTF-16 elements preserves lone
+The [adapter](../engine-page/list-format.patch) uses node-build's
+ICU4X list formatter and CLDR patterns. A private header connects it
+to the [display locale lookup](../engine-page/display-labels.patch).
+The returned tag borrows the static CLDR table. Available tags take
+the direct path. Other tags still use Ladybird's locale parser and
+default locale. This removes direct ICU4C imports from ListFormat.cpp.
+Locale data and the display name implementation still require ICU4C.
+
+The provider calls back synchronously with literal spans or element
+indices. Returning the original UTF-16 elements preserves lone
 surrogates. Empty elements contribute no field and do not interrupt a
 literal. Directly mapping every callback to a separate part disagreed
 with ICU on 26,100 of the initial 110,925 comparisons despite identical
 formatted text.
 
-Run the [comparison](list-format.cpp) in the pinned environment. It
-links the original C++ implementation and the adapter separately. Check
-each code unit and every part boundary for all three types and all
-three widths, including Spanish and Hebrew context, duplicate entries,
-mixed storage, NUL, empty items and unpaired surrogates. The control
-uses the unit pattern for every list and must differ. Neither writer
-can replace an existing file or follow a symlink. Each implementation
-matched 154,548 cases across 954 locale tags with record SHA-256
-`1217cbdf05a0d29b7e812755e7e267e13aa1842a0f28011e4967acb1c129c3d7`.
-
-```sh
-agent-admit --memory-max 1280M --wait 12m -- cpu-slot run --cpus 2 -- sh <<'PROOF'
-set -eu
-d=$(mktemp -d "$TMPDIR/lists.XXXXXXXX")
-donor=$LADYBIRD_ROOT
-build=$donor/Build/release
-ports=$donor/Build/release-deps/x64-linux-dynamic
-p=$PWD/oracle/harness/engine-page
-n=$NODE_BUILD
-producer=$n/build/x86_64-unknown-linux-musl/icu4x/libnode_icu4x.a
-printf '%s  %s\n' 64be4577e8a73cae0f4c8652b6432b11dd326da26344235205ffd691a48c21d0 "$n/rust/icu4x/node-icu4x.h" \
-    b057250b56dd0786ae8bf2ab9fa15951e9a4afe4f0b9335b68ae3fd570db446d "$producer" | sha256sum -c -
-compile() {
-    clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -I"$n/rust/icu4x" -isystem "$ports/include" -c "$1" -o "$2"
-}
-patch --quiet --batch --forward -F0 -o "$d/ListFormat.cpp" "$donor/Libraries/LibUnicode/ListFormat.cpp" < "$p/list-format.patch"
-compile "$d/ListFormat.cpp" "$d/replacement.o"
-check=$PWD/oracle/harness/engine-closure/list-format.cpp
-compile "$check" "$d/test.o"
-compile "$donor/Libraries/LibUnicode/ListFormat.cpp" "$d/original.o"
-ulimit -c 0
-for name in original replacement;do
-    set -- "$d/$name.o"
-    if test "$name" = replacement; then set -- "$@" "$producer"; fi
-    clang++ "$d/test.o" "$@" -L"$build/lib" -L"$ports/lib" -Wl,-rpath,"$build/lib" -Wl,-rpath,"$ports/lib" -Wl,--gc-sections -llagom-unicode -llagom-ak -licui18n -licuuc -licudata -ldl -lpthread -lm -o "$d/$name"
-    "$d/$name" "$n/rust/icu4x/src/list-locales.txt" "$d/$name.bin"
-    sha256sum "$d/$name.bin"
-done
-cmp "$d/original.bin" "$d/replacement.bin"
-"$d/replacement" "$n/rust/icu4x/src/list-locales.txt" "$d/negative.bin" --negative
-status=0
-cmp -s "$d/negative.bin" "$d/original.bin" || status=$?
-test "$status" = 1
-ln -s "$d/missing" "$d/link"
-status=0
-"$d/replacement" "$n/rust/icu4x/src/list-locales.txt" "$d/link" || status=$?
-test "$status" = 2 && test ! -e "$d/missing" || exit 1
-llvm-nm -uC "$d/replacement.o" > "$d/undefined"
-for func in new format drop; do
-    rg -q "node_icu4x_list_${func}$" "$d/undefined"
-done
-if rg 'icu_[0-9]+::ListFormatter' "$d/undefined"; then exit 1; fi
-PROOF
-```
+Run the [likely subtags comparison](#libunicode-likely-subtags). It
+links the [list driver](list-format.cpp) separately against upstream
+and the combined locale, display and list adapters. The original 954
+tags missed differences in alias handling and fallback, including
+`sh`, `tl` and `qaa`. The driver keeps those 954 tags and extends the
+set to 1,015. For each of the English, German and root defaults, it
+checks 164,430 lists across three types and three widths. It records
+the exact code units and part boundaries for Spanish and Hebrew
+context, duplicate entries, mixed storage, NUL, empty items and
+unpaired surrogates. The replay pins each control digest. Forcing
+the unit pattern for every list must change the output. Both writers
+must refuse existing files and symlinks.
 
 ## Source reduction
 

@@ -56,6 +56,18 @@ int main(int argc, char** argv)
         VERIFY(U_SUCCESS(status));
     }
     locales.insert({ "und", "es-MX-u-ca-islamic", "iw-IL", "ar-XB", "en-US-posix", "zh-Hant-HK", "zh-TW", "uz-Cyrl", "not a tag" });
+    if (locales.size() != 954)
+        return 1;
+
+    locales.insert({ "", "sh", "sh-CS", "mo-RO", "tl", "in-ID", "iw", "ji", "en-US-u-kf-upper", "zh-Hant-TW",
+        "en-gb-oed", "ja-JP-u-ca-japanese", "und-u-co-phonebk", "iw-IL-u-co-phonebk", "es-419", "x-demo", "fr_FR",
+        "zh-min-nan", "no-bok", "it-IT-u-ca-gregorian", "tr-TR-x-İ", "de-u-co-phonebk", "el-GR-u-foo-nu-latn",
+        "art-lojban", "es-x-fallback", "en-u-ca-foobar", "de-1901", "qaa", "fil-PH", "it-IT", "ab-CD" });
+    locales.insert({ "az-Arab", "az-IR", "ars", "und-ZZ", "sh-Cyrl", "unknown", "zh-Hans", "qaa-ZZ", "qaa-Latn",
+        "es-x-demo", "und-CN", "und-Hans", "und-Arab", "und-IT", "und-Latn", "und-US", "und-u-ca-persian",
+        "he-Latn", "fr-Arab", "fr-CA-x-unspecified", "zh-Hant-MO", "zh-CN", "zh-HK", "zh", "zh-YY", "zh-TW-x-local",
+        "en-GB-oxendict", "tl-PH", "sr-YU", "en-Cyrl", "no-NO-NY", "es-ES_tradnl", "pa-PK", "uz-AF", "uz-Arab-AF",
+        "de-DE-1901", "de-CH-1996", "bs-Arab", "fil", "as", "it-VA", "ca-ES-valencia", "root", "eng", "cmn", "yue-CN" });
 
     std::vector<std::u16string> cases[] = {
         {}, { u"A" }, { u"a", u"b" }, { u"A", u"B", u"A" }, { u"a", u"iglesia" },
@@ -103,5 +115,5 @@ int main(int argc, char** argv)
     }
     VERIFY(fclose(file) == 0);
     printf("ICU=%u.%u producer=%zu locales=%zu checks=%zu\n", version[0], version[1], from_producer, locales.size(), checks);
-    return locales.size() == 954 && checks == 154548 ? 0 : 1;
+    return locales.size() == 1015 && checks == 164430 ? 0 : 1;
 }

@@ -1,15 +1,15 @@
 --- a/Libraries/LibUnicode/ListFormat.cpp
 +++ b/Libraries/LibUnicode/ListFormat.cpp
-@@ -4,129 +4,126 @@
+@@ -4,129 +4,121 @@
   * SPDX-License-Identifier: BSD-2-Clause
   */
 
 +#include <AK/Checked.h>
  #include <AK/NonnullOwnPtr.h>
-+#include <AK/StringBuilder.h>
 +#include <AK/Utf16StringBuilder.h>
- #include <LibUnicode/ICU.h>
+-#include <LibUnicode/ICU.h>
  #include <LibUnicode/ListFormat.h>
++#include "display-locale.h"
 -
 -#include <unicode/listformatter.h>
 +#include "node-icu4x.h"
@@ -201,15 +201,13 @@
  {
 -    UErrorCode status = U_ZERO_ERROR;
 -
-     auto& locale_data = LocaleData::for_locale_or_default(locale);
+-    auto& locale_data = LocaleData::for_locale_or_default(locale);
 -
 -    auto formatter = adopt_own(*icu::ListFormatter::createInstance(locale_data.locale(), icu_list_format_type(type), icu_list_format_width(style), status));
-+    UErrorCode status = U_ZERO_ERROR;
-+    auto tag = locale_data.locale().toLanguageTag<StringBuilder>(status);
-     verify_icu_success(status);
+-    verify_icu_success(status);
 -
 -    return adopt_own(*new ListFormatImpl(move(formatter)));
-+    auto name = tag.string_view();
++    auto name = display_locale_or_default(locale);
 +    static_assert(to_underlying(ListFormatType::Conjunction) == 0 && to_underlying(ListFormatType::Disjunction) == 1 && to_underlying(ListFormatType::Unit) == 2);
 +    static_assert(to_underlying(Style::Long) == 0 && to_underlying(Style::Short) == 1 && to_underlying(Style::Narrow) == 2);
 +    return adopt_own(*new ListFormatImpl(node_icu4x_list_new(name.characters_without_null_termination(), name.length(), to_underlying(type), to_underlying(style))));
