@@ -100,7 +100,7 @@ inspect it or use a fresh scratch directory. The builder preserves local
 changes. Skip the build command when the executable is already available.
 The script checks the source and vcpkg revisions
 and refuses changes to either checkout. It needs network access on
-first use, the pinned musl toolchain (Rust 1.98.0), Clang, CMake,
+first use, the Rust toolchain in our `rust-toolchain.toml`, Clang, CMake,
 bubblewrap, Alpine package keys and CPython 3.13 installed through uv.
 The package selection follows the host Alpine repositories. Keep
 the binary digest with each comparison.
@@ -112,6 +112,12 @@ directory. Drop the libedit port overlay when its build supplies the
 ISO feature macros on musl. Drop the forced retry header and signedness
 exception when LibCore's Zygote compiles directly against musl. Neither
 changes the web engine sources.
+
+Ladybird pins an older Rust compiler than ours. [Shared settings](linux/rust.sh)
+select our toolchain and keep the Cargo output layout that Ladybird's
+CargoReplay reads. Drop those two Cargo opt-outs and the embedded metadata
+setting when the pinned Ladybird supports the new layout. The build reports
+deprecated calls without failing on them. Other warnings remain errors.
 
 The runner disables external networking, records executable digests
 and uses two fresh runs per browser. Hydrogen and Manganese visit a

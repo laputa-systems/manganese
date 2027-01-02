@@ -10,6 +10,7 @@ here=$(dirname "$script")
 pin=$(cat "$here/../wpt/ladybird.rev")
 cd "$here/../../.."
 . oracle/harness/wpt/linux/jobs.sh
+channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 cd -P "$LADYBIRD_ROOT"
 lock_donor "$PWD"
 commit=$(git rev-parse HEAD)
@@ -19,7 +20,6 @@ test "$built_commit" = "$pin"
 changes=$(git status --porcelain)
 test -z "$changes"
 rg -qx 'ENABLE_JS_JIT:BOOL=OFF' Build/release/CMakeCache.txt
-channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 export RUSTUP_TOOLCHAIN="$channel-x86_64-unknown-linux-musl"
 bin="$HOME/.rustup/toolchains/$RUSTUP_TOOLCHAIN/bin"
 python="$HOME/.local/share/uv/python/cpython-3.13-linux-x86_64-musl/bin"

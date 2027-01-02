@@ -46,7 +46,7 @@ if [ "$#" = 2 ]; then
     }
 fi
 
-channel=$(jaq -er --from toml '.toolchain.channel' "$root/rust-toolchain.toml")
+channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 export RUSTUP_TOOLCHAIN="$channel-x86_64-unknown-linux-musl"
 build="$root/Build/release"
 graph="$runtime/Build/release"

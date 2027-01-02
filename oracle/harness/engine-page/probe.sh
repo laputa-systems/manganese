@@ -48,7 +48,7 @@ fi
 web=$1
 bindings=$2
 check_bindings() {
-    rustup run 1.98.0 rustc --edition 2024 --crate-type lib --emit metadata -C panic=abort \
+    rustc --edition 2024 --crate-type lib --emit metadata -C panic=abort \
         --out-dir "$out" -L "dependency=$deps" -L "dependency=$cargo_root/release/deps" \
         --extern "libweb_rust=$web" --extern "libweb_bindings_rust=$bindings" "$probe/bindings.rs" "$@"
 }

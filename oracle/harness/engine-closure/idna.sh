@@ -4,6 +4,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 overlay=$here/../engine-page
 : "${TMPDIR:?}" "${IDNA_TEST:?}" "${LADYBIRD_ROOT:?}"
 printf '%s  %s\n' beb5d0be20e896189b03209a82fdc34f06351502bbd4b8e2523583fc2954d9cf "$IDNA_TEST" | sha256sum -c -
+project=$here/../../..
+. "$project/oracle/harness/wpt/linux/rust.sh"
 unset LADYBIRD_LINKS_AK
 cd "$LADYBIRD_ROOT"
 short=$(git rev-parse --short=10 HEAD)

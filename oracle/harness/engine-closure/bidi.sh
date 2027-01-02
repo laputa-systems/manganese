@@ -5,6 +5,8 @@ overlay=$here/../engine-page
 : "${TMPDIR:?}" "${UCD_ZIP:?}" "${LADYBIRD_ROOT:?}"
 printf '%s  %s\n' 2066d1909b2ea93916ce092da1c0ee4808ea3ef8407c94b4f14f5b7eb263d28e "$UCD_ZIP" | sha256sum -c -
 registry=${CARGO_HOME:-"$HOME/.cargo"}/registry
+project=$here/../../..
+. "$project/oracle/harness/wpt/linux/rust.sh"
 unset LADYBIRD_LINKS_AK
 cd "$LADYBIRD_ROOT"
 short=$(git rev-parse --short=10 HEAD)

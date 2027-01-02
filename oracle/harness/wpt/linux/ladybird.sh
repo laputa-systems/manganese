@@ -17,6 +17,8 @@ script=$(realpath "$0")
 here=$(dirname "$script")
 . "$here/jobs.sh"
 pin=$(cat "$here/../ladybird.rev")
+project=$here/../../../..
+. "$here/rust.sh"
 export CMAKE_BUILD_PARALLEL_LEVEL="$CPU_SLOT_COUNT" CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"
 export VCPKG_MAX_CONCURRENCY="$CPU_SLOT_COUNT" VCPKG_DISABLE_METRICS=1 VCPKG_FORCE_SYSTEM_BINARIES=1
 export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -233,12 +235,16 @@ release() {
 }
 export CARGO_HOME="$PWD/Build/caches/cargo" PYTHONPYCACHEPREFIX="$PWD/Build/caches/pycache"
 mkdir -p "$CARGO_HOME"
+# Ladybird builds with -Dwarnings on an older compiler. Report what ours
+# deprecates without failing on it.
+save_config "$CARGO_HOME/config.toml" <<'TOML'
+[target.x86_64-unknown-linux-musl]
+rustflags = ["--force-warn=deprecated"]
+TOML
 unset CARGO_TARGET_DIR
 deps="$PWD/Build/release-deps/$triplet"
 export LD_LIBRARY_PATH="$deps/lib:/usr/lib/qt6/lib"
 export PKG_CONFIG_PATH="$deps/lib/pkgconfig:$deps/share/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig"
-channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
-export RUSTUP_TOOLCHAIN="$channel-x86_64-unknown-linux-musl"
 bin="$HOME/.rustup/toolchains/$RUSTUP_TOOLCHAIN/bin"
 test -x "$bin/cargo" || { echo "missing Rust $RUSTUP_TOOLCHAIN" >&2; exit 1; }
 export PATH="$bin:$PATH"

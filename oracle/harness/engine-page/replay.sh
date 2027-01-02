@@ -64,6 +64,7 @@ case $TMPDIR in /*/.work/tmp|*/.work/tmp/*) ;; *) fail 'expected checkout scratc
 scratch=$(cd -P "$TMPDIR" && pwd)
 test "$scratch" = "$TMPDIR" || fail 'use a physical TMPDIR'
 project=$PWD
+channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 patches="$project/oracle/harness/engine-page"
 if [ "$variant" = arm64-geometry ]; then
     : "${LADYBIRD_ROOT:?}" "${AURORA_KERNEL_DIST:?}"
@@ -87,7 +88,6 @@ if [ "$variant" = static ]; then
     node_build=$(realpath "$NODE_BUILD")
     host_path=$PATH
     host_cargo=${CARGO_HOME:-$HOME/.cargo}
-    channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 fi
 if [ "$variant" != requests ] && [ "$variant" != arm64-ports ] && [ "$variant" != arm64-gc ]; then
     : "${PROBE:?set PROBE to the Vanadium facade directory}"
@@ -160,8 +160,6 @@ if [ "$variant" = static ]; then
     else
         static_ports "$PWD" "$patches/ports.jaq" "$wpt_stage/vcpkg"
     fi
-else
-    channel=$(jaq -er --from toml '.toolchain.channel' rust-toolchain.toml)
 fi
 export LADYBIRD_SOURCE_DIR="$PWD" CC=clang CXX=clang++
 export CMAKE_BUILD_PARALLEL_LEVEL="$CPU_SLOT_COUNT" CARGO_BUILD_JOBS="$CPU_SLOT_COUNT"

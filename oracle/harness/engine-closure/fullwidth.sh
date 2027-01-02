@@ -75,7 +75,7 @@ cp "$p/sentence.rs" "$d/"
 } >"$d/Cargo.toml"
 # The independent static archives export incompatible Rust runtime symbols.
 export RUSTC_WRAPPER="" CARGO_TARGET_DIR="$d/target" RUSTFLAGS="-C target-feature=-crt-static"
-cargo +1.98.0 build --offline -j2 --manifest-path "$d/Cargo.toml"
+cargo build --offline -j2 --manifest-path "$d/Cargo.toml"
 lib=$d/target/debug
 mkdir -p "$d/$u" "$d/Libraries/LibJS/Rust/src"
 cp "$donor/Libraries/LibJS/Rust/src/unicode.rs" "$d/Libraries/LibJS/Rust/src/"
