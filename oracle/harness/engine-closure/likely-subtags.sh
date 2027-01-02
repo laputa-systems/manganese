@@ -82,7 +82,7 @@ TOML
 
 # Keep the standalone adapter's Rust runtime separate from the node-build archive.
 export RUSTC_WRAPPER='' CARGO_TARGET_DIR="$d/target" RUSTFLAGS="-C target-feature=-crt-static"
-cargo +1.98.0 metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >"$d/metadata.json"
+cargo metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >"$d/metadata.json"
 for name in Cargo donor; do
     jaq --from toml -r '.package[] | select(.source) | [.name, .version, .source, .checksum] | @tsv' \
         "$d/$name.lock" >"$d/$name.packages"
@@ -91,7 +91,7 @@ done
 test -s "$d/Cargo.sorted"
 comm -23 "$d/Cargo.sorted" "$d/donor.sorted" >"$d/unpinned"
 test ! -s "$d/unpinned"
-cargo +1.98.0 build --offline --locked -j2 --release --manifest-path "$d/Cargo.toml"
+cargo build --offline --locked -j2 --release --manifest-path "$d/Cargo.toml"
 
 compile() {
     clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \

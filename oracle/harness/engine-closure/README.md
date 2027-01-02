@@ -592,8 +592,8 @@ packages in this overlay. Populate the same Cargo registry as the
 other host inputs before disconnecting.
 
 ```sh
-cargo +1.98.0 info p521@0.14.1
-cargo +1.98.0 info ecdsa@0.17.1
+cargo info p521@0.14.1
+cargo info ecdsa@0.17.1
 ```
 
 The [EC checks](ec.rs) exchange the public and private encodings of
@@ -654,6 +654,8 @@ Compare the donor and replacement providers outside confinement.
 (
 set -eu
 patches=$PWD/oracle/harness/engine-page
+project=$PWD
+. oracle/harness/wpt/linux/rust.sh
 host_cargo=${CARGO_HOME:-$HOME/.cargo}
 copy=$(mktemp -d "$TMPDIR/libcrypto.XXXXXXXX")
 cd "$LADYBIRD_ROOT"
@@ -1764,8 +1766,8 @@ tags for resets at each soft line break. Invert the provider's order
 to retain LibWeb's logical-to-visual indexing.
 
 On Threadripper set the absolute `LADYBIRD_ROOT` and `NODE_BUILD`
-paths used for the other comparisons. Run from Manganese with the
-donor's Rust toolchain on `PATH`.
+paths used for the other comparisons. Run from Manganese. The runner
+selects the Rust toolchain in our `rust-toolchain.toml`.
 
 ```sh
 export TMPDIR="$PWD/.work/tmp"
@@ -1824,6 +1826,8 @@ Rust runtimes out of the same executable.
 
 ```sh
 export CARGO_TARGET_DIR="$TMPDIR/normalize-target"
+project=$PWD
+. oracle/harness/wpt/linux/rust.sh
 (
     cd "$LADYBIRD_ROOT"
     export CARGO_HOME="$PWD/Build/caches/cargo" RUSTC_WRAPPER=
@@ -1834,7 +1838,7 @@ deps="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/deps"
 set -- "$deps"/libicu_normalizer-*.rlib
 test "$#" -eq 1
 agent-admit --memory-max 2G -- cpu-slot run --cpus 2 -- \
-    rustc +1.98.0 --edition=2024 --test --target x86_64-unknown-linux-musl \
+    rustc --edition=2024 --test --target x86_64-unknown-linux-musl \
     --extern "icu_normalizer=$1" -L "dependency=$deps" -L "dependency=$CARGO_TARGET_DIR/debug/deps" \
     oracle/harness/engine-closure/libjs_normalization.rs -o "$TMPDIR/normalize"
 agent-admit --memory-max 512M -- cpu-slot run --cpus 1 -- "$TMPDIR/normalize" --test-threads=1
@@ -1881,7 +1885,7 @@ ports=$donor/Build/release-deps/x64-linux-dynamic
 cp "$p/normalization.rs" "$d/"
 cp "$p/unicode-normalize.rs" "$d/unicode_normalize.rs"
 printf '%s\n' 'mod normalization;' 'mod unicode_normalize;' >"$d/lib.rs"
-rustc +1.98.0 --edition=2024 --crate-type=staticlib --target x86_64-unknown-linux-musl \
+rustc --edition=2024 --crate-type=staticlib --target x86_64-unknown-linux-musl \
     --extern "icu_normalizer=$1" -L "dependency=$deps" -L "dependency=$CARGO_TARGET_DIR/debug/deps" \
     "$d/lib.rs" -o "$d/libnormalize.a"
 mkdir -p "$d/Libraries/LibUnicode"
@@ -2095,7 +2099,7 @@ for patch in normalization casing; do
 done
 cp "$d/Cargo.lock" "$d/patched.lock"
 export RUSTC_WRAPPER= CARGO_TARGET_DIR="$d/target"
-cargo +1.98.0 metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >"$d/metadata.json"
+cargo metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >"$d/metadata.json"
 for name in test donor; do
     lock=$d/Cargo.lock
     if test "$name" = donor; then lock=$d/patched.lock; fi
@@ -2106,7 +2110,7 @@ done
 test -s "$d/test.sorted"
 LC_ALL=C comm -23 "$d/test.sorted" "$d/donor.sorted" >"$d/unpinned"
 test ! -s "$d/unpinned"
-cargo +1.98.0 build --offline --locked -j2 --release --manifest-path "$d/Cargo.toml"
+cargo build --offline --locked -j2 --release --manifest-path "$d/Cargo.toml"
 compile() {
  clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
    -I"$donor" -I"$donor/Libraries" -I"$build" -I"$build/Libraries" -isystem "$ports/include" -c "$1" -o "$2"

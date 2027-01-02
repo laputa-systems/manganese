@@ -49,8 +49,8 @@ cp "$p/case-edits.rs" "$d/case_edits.rs"
 printf '%s\n' 'use core::ffi::c_void;' 'mod case_edits;' >>"$d/lib.rs"
 awk '/^pub\(crate\) struct UnicodeTextMappingOutput / {print "#[repr(C)]"; output=1}output {print}output && /^}/ {exit}' "$donor/Libraries/LibJS/Rust/src/unicode.rs" >>"$d/lib.rs"
 export RUSTC_WRAPPER="" CARGO_TARGET_DIR="$d/target"
-cargo +1.98.0 test --offline -j2 --manifest-path "$d/Cargo.toml" --lib --test casing
-cargo +1.98.0 build --offline --locked --release -j2 --manifest-path "$d/Cargo.toml"
+cargo test --offline -j2 --manifest-path "$d/Cargo.toml" --lib --test casing
+cargo build --offline --locked --release -j2 --manifest-path "$d/Cargo.toml"
 
 compile() {
     clang++ -std=c++23 -Werror -Wall -Wextra -Wno-unqualified-std-cast-call -Wno-user-defined-literals -Wno-unknown-warning-option \
