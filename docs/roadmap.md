@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-**active, resumed 2027-01-01** · Native browser completion. The last product integration, `6102ad7b` with Vanadium `78b71dc5`, cancels the save prompt of an extension worker that dies and closed MNG-49. Both runtimes passed 108 browser cases and 178 protected documents. Verify `SHA256` in `~/.local/share/manganese/worker-exit-6102ad7b`. Of the original 123 functional children, 57 are closed. The open web area tickets, MNG-79 to MNG-108, hold the scores from a full canary at `831e3ea9`. [Every document that missed](web-canary/open-831e3ea9.tsv) is listed.
+**winding down 2027-01-02** · Native browser completion. The last product integration, `6102ad7b` with Vanadium `78b71dc5`, cancels the save prompt of an extension worker that dies and closed MNG-49. Both runtimes passed 108 browser cases and 178 protected documents. Verify `SHA256` in `~/.local/share/manganese/worker-exit-6102ad7b`. Of the original 123 functional children, 57 are closed. The open web area tickets, MNG-79 to MNG-108, hold the scores from a full canary at `831e3ea9`. [Every document that missed](web-canary/open-831e3ea9.tsv) is listed.
 Next: MNG-132, then MNG-142 (child frame navigation and opaque origins), the largest known web loss. MNG-48 waits for the owner's answer to [MNG-48/rule-revocation](../work/decisions/mng-48-rule-revocation.json). On Threadripper run `todo check && todo ready && todo show MNG-132`, then follow the [native sequence](#native-sequence).
 Keep Hydrogen as the default. The [published opt-in build](#native-browser-qualification) still contains OpenSSL and ICU4C. No promotion or signed-in use.
 
